@@ -56,7 +56,7 @@ std::array<uint8_t, 32> plot_id_for_group(
 CudaDeviceQueryResult list_cuda_devices() { return {}; }
 std::string plot_to_file(GpuPlotOptions const&, std::string const&) { return {}; }
 std::vector<std::string> worker_labels(std::vector<int> const& d) { return std::vector<std::string>(d.size(), "test"); }
-size_t batch_worker_count(BatchOptions const&, int) { return 1; }
+size_t batch_worker_count(BatchOptions const&, int, int) { return 1; }
 BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const& opts)
 {
     ++batch_calls; last_options = opts; last_entries = entries;

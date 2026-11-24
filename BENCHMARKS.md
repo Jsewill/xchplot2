@@ -9,6 +9,17 @@ output. Use [`xchplot2 bench`](REFERENCE.md#benchmarking) to measure your system
 
 ## Native CPU plotting
 
+### Batched CPU matching
+
+On a shared Core Ultra 7 270K Plus, the CUDA-only CPU batch command
+published the same k=28, strength-2 member in 37.03 seconds with the
+original native generator and 28.21 seconds with batched matching. Each
+build ran once on the same four pinned E-cores. Timing includes process
+startup, encoding, writing and publication. Both runs used 7.84 GiB of
+peak process RAM and matched the independent pos2-chip file byte for byte.
+
+### Initial native CPU measurements
+
 On November 24, 2026, the CUDA-only batch command published a k=28,
 strength-2 member in 36.83 seconds at 7.84 GiB peak process RAM, using four
 pinned E-cores on a shared Core Ultra 7 270K Plus. The 1,002,771,036-byte
