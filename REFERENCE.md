@@ -91,9 +91,10 @@ a later plot fails. Exit status is 0 for completion, 1 for argument errors,
 Plots are written to an exclusively created `<name>.gplot.partial.XXXXXX`
 file, flushed through its original file descriptor, and atomically renamed on
 completion. The final name is published only after writing succeeds.
-A first `Ctrl-C` asks the plotter to
-finish the plot in flight and stop; a second hard-kills. Concurrent writers
-use separate temporary files; the last completed rename wins. Resume checks
+A first `Ctrl-C` requests a safe stop. GPU workers finish their current plot.
+A CPU worker can stop during member generation and regenerate it on resume.
+A second interrupt terminates immediately. Concurrent writers use separate
+temporary files. The last completed rename wins. Resume checks
 the header identity, memo, chunk index, and file bounds before skipping a plot.
 
 ### Batch manifests
@@ -210,8 +211,15 @@ establish compatibility with a released farmer.
 ## Devices and CPU workers
 
 `xchplot2 devices` lists the IDs accepted by `--devices`. With no selection,
-plotting uses one GPU. CPU plotting is opt-in and uses pos2-chip's CPU
-implementation. Combine selectors with commas:
+plotting uses one GPU. CPU plotting is opt-in and uses xchplot2's native C++ member generator.
+A CPU worker generates and sorts the member in RAM, then hands the fragments to
+the plot writer. Its memory grant covers the table layout for its CPU allowance.
+The SYCL and CUDA-only builds use the same generator. When CPU and GPU workers
+share a batch, the scheduler starts with estimates for the selected k and
+strength. It uses observed completion times to decide whether another member
+on a slower worker will shorten the job.
+
+Combine selectors with commas:
 
 | Selector | Workers |
 |---|---|
@@ -247,8 +255,9 @@ retires after `XCHPLOT2_CPU_WAIT_SECS` (default 300) if memory does not return.
 `XCHPLOT2_CPU_RESERVE_MB` keeps RAM available for other work.
 
 CPU workers run at nice +10 by default and are pinned to their selected NUMA
-node. Pinning controls locality, not pos2-chip's thread count; the CPU plotter
-can still oversubscribe the node. `-v` reports the actual affinity mask:
+node. The native generator sizes its thread team from the available CPUs and
+its input size. Each worker reserves its own table memory before generation.
+The writer uses the existing shared compression pool.
 
 ```text
 [cpu1#0] pinned to NUMA node 1 (cpus 32-63)

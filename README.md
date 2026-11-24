@@ -1,6 +1,6 @@
 # xchplot2
 
-GPU plotter for Chia v2 proofs of space (CHIP-48). Produces single-member
+CPU and CUDA plotter for Chia v2 proofs of space (CHIP-48). Produces single-member
 `.gplot` files for PoS2 1.0, byte-identical to the pinned
 [pos2-chip](https://github.com/Chia-Network/pos2-chip) CPU reference.
 
@@ -55,7 +55,7 @@ for CPU-reference comparisons.
 | NVIDIA | Maxwell or newer. Pre-Turing GPUs require a CUDA 12.x build. RTX 4090 is in the current hardware benchmark set. |
 | VRAM | Tiny needs 1,320 MiB free after context creation at k=28, including native CUDA's default 256 MiB buffer. |
 | Host RAM | Depends on tier and worker count. Lower VRAM tiers generally use more host RAM; see [memory requirements](REFERENCE.md#memory-requirements). |
-| CPU plotting | Opt in with `--devices cpu`, `--devices all`, or `--cpu`; uses pos2-chip's CPU plotter. |
+| CPU plotting | Opt in with `--devices cpu`, `--devices all`, or `--cpu`; uses xchplot2’s native C++ member generator. |
 | OS | Linux is tested. WSL2 uses the Linux build; native Windows remains experimental. macOS is unsupported. |
 
 The [benchmark report](BENCHMARKS.md) records tested hardware and toolchains.

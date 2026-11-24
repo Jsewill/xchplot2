@@ -380,7 +380,7 @@ void read_random_bytes(uint8_t* out, size_t n)
 // the one way a count speaks to selection, and it is what `--no-cpu` used to be.
 //
 // N is an ASK, not a promise: run_batch caps it at what host RAM actually holds
-// (12.1 GiB per worker at k=28) and says so when it does.
+// using the native table layout and reports any reduction.
 //
 // Returns false on malformed input (caller prints usage + exits 1).
 // --max-host-ram: a byte budget for the UNSWAPPABLE host peak.
@@ -1428,12 +1428,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         // name, VRAM/threads, and per-GPU SM count + compute capability.
         // Use the printed `[N]` / `[cpu]` index with `--devices`.
         auto query = pos2gpu::list_cuda_devices();
-        if (!query.error.empty()) {
-            std::printf("CUDA error: %s\n", query.error.c_str());
-            std::printf("(no driver / no NVIDIA GPU / mismatched libcuda?)\n");
-            std::printf("The CPU plotter is always available via `--devices cpu` or `--cpu`.\n");
-            return 1;
-        }
         auto const cpu_nodes = pos2gpu::host_numa_nodes();
         // "1 CPU" was hard-coded, which a multi-socket host makes a lie — it
         // gets one selectable row per node, and the header has to count them.
@@ -1470,21 +1464,22 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 ? "Host CPU plotter (NUMA node " + std::to_string(node.node_id) + ")"
                 : std::string("Host CPU plotter");
             if (node_threads == 0) {
-                std::printf("  %-7s%-32s threads=  ?                          (1-2 orders slower than GPU)\n",
+                std::printf("  %-7s%-32s threads=  ?\n",
                             tag.c_str(), name.c_str());
             } else {
-                std::printf("  %-7s%-32s threads=%-4zu                       (1-2 orders slower than GPU)\n",
+                std::printf("  %-7s%-32s threads=%zu\n",
                             tag.c_str(), name.c_str(), node_threads);
             }
         }
         if (query.devices.empty()) {
+            if (!query.error.empty()) std::fprintf(stderr, "CUDA enumeration: %s\n", query.error.c_str());
             std::printf("\nNo CUDA devices visible.\n"
                         "Check `nvidia-smi -L` and that the driver is loaded.\n"
                         "The CPU plotter is always available via `--devices cpu` or `--cpu`.\n");
         } else {
             std::printf("\nUse `--devices gpu0` (or bare `0`) for a specific GPU,\n"
                         "     `--devices gpu` for every GPU,\n"
-                        "     `--devices cpu` for every CPU node (opt-in; slow),\n"
+                        "     `--devices cpu` for every CPU node (opt-in),\n"
                         "     `--devices cpu0` for one CPU node,\n"
                         "     `--devices all` for every GPU + every CPU node,\n"
                         "  or any comma combination (e.g. `0,2,cpu`).\n"

@@ -110,32 +110,12 @@ struct BatchResult {
 //                     Each worker is one CPU-node id in device_ids — see
 //                     cpu_device_id() in src/gpu/DeviceIds.hpp — so they are
 //                     ordinary work-queue workers. Plotting goes through
-//                     pos2-chip's Plotter directly (no CUDA calls). Set via
+//                     the native C++ member generator. Set via
 //                     `--cpu-workers auto|max|N|off`.
 //
-//                     Why a knee and not "fill RAM" by default: pos2-chip's
-//                     plotter is memory-latency-bound, so concurrent plots
-//                     interleave each other's stalls — but each already fans out
-//                     to every core, so the gain plateaus fast. Aggregate
-//                     steady-state, 32-thread 5950X at k=28: 52.28 s/plot at N=1,
-//                     43.85 at N=2 (+19%), 41.69 at N=4 (+25%), flat after — the
-//                     3rd and 4th together buy ~5%. Past the knee you only
-//                     oversubscribe (at k=22, RAM alone would permit ~500 workers,
-//                     each spawning 32 threads). So auto caps at the knee;
-//                     kCpuWorkersMax (RAM- and core-bounded) pushes past it.
-//
-//                     It also costs a full copy of the plotter's working set per
-//                     worker (12.14 GiB at k=28), which is why resolve_batch_devices
-//                     trims the count against host RAM, subtracting each GPU
-//                     worker's host footprint first.
-//
-//                     Beside a GPU those are the wrong numbers: measured under
-//                     `--devices cpu`, they see what extra workers ADD, never what
-//                     they COST the GPU worker's host-side FSE consumer. On an RTX
-//                     4090 at k=28 the knee of 4 ran a batch 2.39x SLOWER than the
-//                     GPU alone, so auto picks 1 per node whenever a GPU worker is
-//                     present. XCHPLOT2_CPU_ADAPTIVE=1 instead spawns the knee and
-//                     throttles the active count by the GPU's measured plot rate.
+//                       The default allows fewer CPU workers beside GPUs, which also
+//                       use host CPU for compression. Each live CPU member needs
+//                       its own table allocation, independently of the GPU tier.
 //   streaming_tier  — manual override for the streaming pipeline tier
 //                     (when the GPU pool doesn't fit). Accepted values:
 //                     "plain" (~7.4 GiB floor at k=28, ~10-15% faster),
@@ -291,13 +271,7 @@ inline BatchResult run_batch(std::vector<BatchEntry> const& entries,
 // have to agree on what a worker is called, or they cannot be read together.
 std::vector<std::string> worker_labels(std::vector<int> const& device_ids);
 
-// Peak resident host memory of ONE CPU worker plotting at this k.
-//
-// pos2-chip's Plotter, not ours: no streaming tier can shrink it (the CPU
-// branch of run_batch_slice returns long before the tier machinery), so this
-// is a hard, fixed cost per concurrent CPU plot and the only defence against
-// N of them is to not start them. Measured, not modelled from first
-// principles — see the anchors in the .cpp.
+// Host allocation bound, including the per-worker runtime allowance.
 std::uint64_t cpu_worker_peak_bytes(int k);
 
 // Resolve BatchOptions' device selection to the concrete id list
