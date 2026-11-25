@@ -21,7 +21,7 @@ struct GpuPlotOptions {
     int k = 28;
     int strength = 2;
     int plot_index = 0;
-    int meta_group = 0;
+    int collection = 0;
     bool testnet = false; // retained for explicit rejection of obsolete callers
     bool raw = false;
     bool verbose = false;

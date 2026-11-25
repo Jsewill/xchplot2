@@ -112,14 +112,14 @@ void print_usage(char const* prog)
 {
     std::cerr
         << "Usage:\n"
-        << "  " << prog << " test <k> <group_id_hex> [strength] [plot_index] [meta_group] [verbose]\n"
+        << "  " << prog << " test <k> <group_id_hex> [strength] [plot_index] [collection] [verbose]\n"
         << "         [--raw] [-o|--out DIR] [-m|--memo HEX] [-N|--out-name NAME]\n"
         << "         [--gpu-t1] [--gpu-t2] [--gpu-t3] [-G|--gpu-all] [-P|--profile]\n"
         << "  " << prog << " batch <manifest.tsv> [-v|--verbose] [-q|--quiet]\n"
         << "         [--progress|--no-progress] [--devices SPEC]\n"
         << "         [--max-host-ram SIZE] [--temp-dir PATH] [--no-auto-spill]\n"
         << "    Manifest: one plot per non-empty/non-# line, whitespace-separated:\n"
-        << "      k strength plot_index meta_group format group_id_hex memo_hex out_dir out_name\n"
+        << "      k strength plot_index collection format group_id_hex memo_hex out_dir out_name\n"
         << "    Runs GPU compute and CPU FSE in a producer/consumer pipeline so they overlap\n"
         << "    across consecutive plots. ~2x throughput vs separate `test` invocations.\n"
         << "  " << prog << " bench [-k K] [-s S] [-n N] [-o DIR] [--devices SPEC]\n"
@@ -150,7 +150,7 @@ void print_usage(char const* prog)
         << "    --resume, --skip-existing       : recover the saved plot job and skip files\n"
         << "                                      with matching identity, memo, and valid bounds.\n"
         << "    -i, --plot-index N              : member index (must be 0 for single-member groups).\n"
-        << "    -g, --meta-group N              : v2 PoS meta_group field (default 0).\n"
+        << "    -g, --collection N              : Collection number, 0..255 (default 0).\n"
         << "    -S, --seed HEX                  : optional 64 hex chars of master-SK\n"
         << "                                      entropy. Per-plot seed = SHA256(seed || i).\n"
         << "                                      Reproducible across runs. Defaults to\n"
@@ -280,7 +280,7 @@ void print_usage(char const* prog)
         << "    <group_id_hex>  : 64 hex characters\n"
         << "    [strength]     : optional, defaults to 2\n"
         << "    [plot_index]   : optional, defaults to 0\n"
-        << "    [meta_group]   : optional, defaults to 0\n"
+        << "    [collection]   : optional, defaults to 0\n"
         << "    [verbose]      : optional, 0/1, default 0\n"
         << "  test-mode flags:\n"
         << "        --raw         : write a temporary raw member for group assembly\n"
@@ -632,7 +632,7 @@ bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
 
 std::string plot_id_to_filename(int k, std::array<uint8_t, 32> const& plot_id)
 {
-    // The sole member ID includes meta_group as well as the group identity.
+    // The sole member ID includes collection as well as the group identity.
     static char const hex[] = "0123456789abcdef";
     std::string out = "plot-k" + std::to_string(k) + "-";
     out.reserve(out.size() + 64 + 6);
@@ -1156,7 +1156,7 @@ std::vector<pos2gpu::BatchEntry> build_bench_entries(
         e.k = k;
         e.strength = strength;
         e.plot_index = 0;
-        e.meta_group = 0;
+        e.collection = 0;
         e.testnet = testnet;
         read_random_bytes(e.group_id.data(), e.group_id.size());
         e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, 0);
@@ -2101,7 +2101,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         int strength = 2;
         int num = 1;
         int plot_index_base = 0;
-        int meta_group = 0;
+        int collection = 0;
         bool testnet = false;
         bool verbose = false;
         std::string out_dir = ".";
@@ -2144,7 +2144,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if  (a == "--pool-ph"                  && need(1)) pool_ph_hex   = argv[++i];
             else if ((a == "--pool-contract-address" || a == "-c") && need(1)) pool_addr = argv[++i];
             else if ((a == "--plot-index" || a == "-i") && need(1)) plot_index_base = std::atoi(argv[++i]);
-            else if ((a == "--meta-group" || a == "-g") && need(1)) meta_group      = std::atoi(argv[++i]);
+            else if ((a == "--collection" || a == "-g") && need(1)) collection = std::atoi(argv[++i]);
             else if ((a == "--seed"       || a == "-S") && need(1)) seed_hex        = argv[++i];
             else if  (a == "--manifest" && need(1)) manifest_path = argv[++i];
             else if (a == "--testnet" || a == "-T") {
@@ -2254,8 +2254,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::cerr << "Error: single-plot groups use --plot-index 0; use the grouped-job runner for multiple members\n";
             return 1;
         }
-        if (meta_group < 0 || meta_group > 0xFF) {
-            std::cerr << "Error: --meta-group must be in [0, 255]\n";
+        if (collection < 0 || collection > 0xFF) {
+            std::cerr << "Error: --collection must be in [0, 255]\n";
             return 1;
         }
         if (strength < 2 || strength > 63) {
@@ -2319,7 +2319,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     auto const& e = job[i];
                     if (e.k != k || e.strength != strength || e.testnet != testnet ||
                         e.raw || e.plot_index != 0 ||
-                        e.meta_group != meta_group ||
+                        e.collection != collection ||
                         std::filesystem::weakly_canonical(e.out_dir) !=
                             std::filesystem::weakly_canonical(out_dir) ||
                         e.memo.size() != memo_prefix.size() + 32 ||
@@ -2385,10 +2385,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 e.k          = k;
                 e.strength   = strength;
                 e.plot_index = 0;
-                e.meta_group = meta_group;
+                e.collection = collection;
                 e.testnet    = testnet;
                 std::copy(group_id, group_id + 32, e.group_id.begin());
-                e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, uint8_t(meta_group));
+                e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, uint8_t(collection));
                 e.memo       = std::move(memo);
                 e.out_dir    = out_dir;
                 e.out_name   = plot_id_to_filename(k, e.plot_id);
@@ -2486,7 +2486,7 @@ _xchplot2() {
         return 0
     fi
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-v --verbose -q --quiet --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --skip-existing --resume --manifest --config --max-host-ram --temp-dir --no-auto-spill --raw -k -n -f -p -c -o -i -g -S --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-v --verbose -q --quiet --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --skip-existing --resume --manifest --config --max-host-ram --temp-dir --no-auto-spill --raw -k -n -f -p -c -o -i -g --collection -S --help" -- "$cur") )
         return 0
     fi
 }
@@ -2519,6 +2519,7 @@ _xchplot2() {
         '--shard-plot[Single-plot multi-GPU]' \
         '--max-host-ram[Cap the unswappable host peak]:size:(min 4G 8G 16G 32G)' \
         '--manifest[Saved plot job]:file:_files' \
+        '-g[Collection number]:collection:' '--collection[Collection number]:collection:' \
         '--raw[Temporary raw group member (test only)]' \
         '--temp-dir[Where spilled tables live]:dir:_files -/' \
         '--no-auto-spill[Refuse rather than spill when host RAM is short]' \
@@ -2543,6 +2544,7 @@ complete -c xchplot2 -n '__fish_use_subcommand' -a 'completions'   -d 'Emit shel
 complete -c xchplot2 -l tier      -x -a 'plain compact minimal tiny auto'  -d 'Streaming tier'
 complete -c xchplot2 -l devices   -x -a 'all gpu cpu 0 1 2 3'              -d 'Device selector'
 complete -c xchplot2 -l manifest  -r -d 'Saved plot job'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plot' -s g -l collection -x -d 'Collection number'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l raw -d 'Temporary raw group member'
 complete -c xchplot2 -l progress  -d 'Force aggregate progress line on'
 complete -c xchplot2 -l no-progress -d 'Force aggregate progress line off'
@@ -2618,15 +2620,15 @@ complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh f
     }
     if (pos.size() >= 3) opts.strength    = std::atoi(pos[2].c_str());
     if (pos.size() >= 4) opts.plot_index  = std::atoi(pos[3].c_str());
-    if (pos.size() >= 5) opts.meta_group  = std::atoi(pos[4].c_str());
+    if (pos.size() >= 5) opts.collection = std::atoi(pos[4].c_str());
     if (pos.size() >= 6) opts.verbose     = std::atoi(pos[5].c_str()) != 0;
 
     if (opts.plot_index < 0 || opts.plot_index > 65535 ||
-        opts.meta_group < 0 || opts.meta_group > 255 || (!opts.raw && opts.plot_index != 0)) {
-        std::cerr << "Error: group files require index 0; raw member indices must be 0..65535 and meta group 0..255\n";
+        opts.collection < 0 || opts.collection > 255 || (!opts.raw && opts.plot_index != 0)) {
+        std::cerr << "Error: group files require index 0; raw member indices must be 0..65535 and collection 0..255\n";
         return 1;
     }
-    opts.plot_id = pos2gpu::plot_id_for_group(opts.group_id, uint16_t(opts.plot_index), uint8_t(opts.meta_group));
+    opts.plot_id = pos2gpu::plot_id_for_group(opts.group_id, uint16_t(opts.plot_index), uint8_t(opts.collection));
 
     try {
         std::string out = pos2gpu::plot_to_file(opts, output_dir);

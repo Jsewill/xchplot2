@@ -28,12 +28,12 @@ xchplot2 plot -k 28 -n 10 \
 | `-c`, `--pool-contract-address ADDRESS` | Pool contract address, `xch1...` or `txch1...` |
 | `-o`, `--out DIR` | Output directory; default current directory |
 | `-i`, `--plot-index N` | Member index; must be 0 for single-member groups |
-| `-g`, `--meta-group N` | Meta-group field; default 0 |
+| `-g`, `--collection N` | Collection number (default 0). |
 | `-S`, `--seed HEX` | Optional 64 hex characters for reproducible identities |
 | `-v`, `--verbose` | Print additional worker and plotting details |
 
 Supply the farmer key and one of the pool key, puzzle hash, or contract
-address forms. See [plot indices and meta groups](#plot-indices-and-meta-groups)
+address forms. See [plot indices and collections](#plot-indices-and-collections)
 for the grouping distinction. Full help: `xchplot2 --help`.
 
 On a host that is short of RAM for the tier its GPU lands on, add
@@ -110,12 +110,12 @@ xchplot2 batch /path/to/job.tsv --devices gpu --resume
 Each non-comment line has nine whitespace-separated fields in this order:
 
 ```text
-k strength plot_index meta_group format group_id_hex memo_hex out_dir out_name
+k strength plot_index collection format group_id_hex memo_hex out_dir out_name
 ```
 
 `format` is `gplot-v2` for a single-member group (index 0), or `raw-v2`
 for a temporary member consumed by the group assembler. `group_id_hex` is
-64 hex characters; the member ID is derived from it, the index, and meta group.
+64 hex characters; the member ID is derived from it, the index, and collection.
 `memo_hex` encodes up to 255 bytes (`""` represents an empty memo).
 Legacy manifests with a testnet boolean and per-plot ID are rejected.
 Memo and path fields accept double quotes, with backslash escapes
@@ -182,13 +182,14 @@ shell quoting, variable expansion, and nested argument files are unsupported.
 Use the configuration file or directly quoted CLI arguments for paths with
 spaces. Pass `--config` directly on the command line, not inside an argument file.
 
-## Plot indices and meta groups
+## Plot indices and collections
 
 Both are v2 PoS fields and default to 0. `plot -n N` writes N independent
 single-member `.gplot` groups with fresh keys, each at member index 0.
-`--seed` and saved-job resume preserve those identities. The meta group (u8)
+`--seed` and saved-job resume preserve those identities. The collection number (u8)
 selects a challenge-isolation boundary. Every member of a group shares its
-group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || meta_group`.
+group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || collection`.
+Use `--collection N` or `-g N` to choose a number from 0 through 255.
 
 The official version 2 format from
 [pos2-chip PR #118](https://github.com/Chia-Network/pos2-chip/pull/118)
@@ -505,7 +506,7 @@ Notes:
 ### Single test plot
 
 ```bash
-xchplot2 test <k> <group-id-hex> [strength] [plot-index] [meta-group] [verbose]
+xchplot2 test <k> <group-id-hex> [strength] [plot-index] [collection] [verbose]
 ```
 
 This accepts a 64-character hex group ID and derives its member ID. It uses CPU phases by default;

@@ -41,10 +41,10 @@ void validate_batch_entry(BatchEntry const& e)
         throw std::invalid_argument("single-plot groups must start at plot index 0; use raw-v2 members for group assembly");
     if (e.testnet)
         throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots; omit --testnet");
-    if (e.meta_group < 0 || e.meta_group > 255)
-        throw std::invalid_argument("meta group must be in [0, 255]");
-    if (e.plot_id != plot_id_for_group(e.group_id, uint16_t(e.plot_index), uint8_t(e.meta_group)))
-        throw std::invalid_argument("plot ID does not match group/index/meta group");
+    if (e.collection < 0 || e.collection > 255)
+        throw std::invalid_argument("collection must be in [0, 255]");
+    if (e.plot_id != plot_id_for_group(e.group_id, uint16_t(e.plot_index), uint8_t(e.collection)))
+        throw std::invalid_argument("plot ID does not match group/index/collection");
     if (e.memo.size() > 255) throw std::invalid_argument("memo exceeds 255 bytes");
     if (e.out_dir.empty()) throw std::invalid_argument("output directory is empty");
     if (e.out_name.empty() || e.out_name == "." || e.out_name == ".." ||
@@ -104,12 +104,12 @@ std::vector<BatchEntry> parse_manifest(std::string const& path)
         std::istringstream is(line);
         BatchEntry e;
         std::string format_s, group_id_s, memo_s;
-        if (!(is >> e.k >> e.strength >> e.plot_index >> e.meta_group
+        if (!(is >> e.k >> e.strength >> e.plot_index >> e.collection
                  >> format_s >> group_id_s >> std::quoted(memo_s)
                  >> std::quoted(e.out_dir) >> std::quoted(e.out_name))) {
             throw std::runtime_error("manifest line " + std::to_string(line_no) +
                                      ": expected 9 whitespace-separated fields "
-                                     "(k strength plot_index meta_group format "
+                                     "(k strength plot_index collection format "
                                      "group_id_hex memo_hex out_dir out_name)");
         }
         if (format_s != "gplot-v2" && format_s != "raw-v2")
@@ -127,7 +127,7 @@ std::vector<BatchEntry> parse_manifest(std::string const& path)
             throw std::runtime_error("manifest line " + std::to_string(line_no) +
                                      ": memo invalid hex or > 255 bytes");
         }
-        e.plot_id = plot_id_for_group(e.group_id, uint16_t(e.plot_index), uint8_t(e.meta_group));
+        e.plot_id = plot_id_for_group(e.group_id, uint16_t(e.plot_index), uint8_t(e.collection));
         try { validate_batch_entry(e); }
         catch (std::exception const& ex) {
             throw std::invalid_argument("manifest line " + std::to_string(line_no) + ": " + ex.what());
@@ -155,7 +155,7 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         if (e.out_dir.find_first_of("\r\n") != std::string::npos ||
             e.out_name.find_first_of("\r\n") != std::string::npos)
             throw std::invalid_argument("manifest paths cannot contain line breaks");
-        data << e.k << ' ' << e.strength << ' ' << e.plot_index << ' ' << e.meta_group
+        data << e.k << ' ' << e.strength << ' ' << e.plot_index << ' ' << e.collection
              << ' ' << (e.raw ? "raw-v2" : "gplot-v2") << ' ' << hex(e.group_id)
              << ' ' << std::quoted(hex(e.memo))
              << ' ' << std::quoted(e.out_dir) << ' ' << std::quoted(e.out_name) << '\n';

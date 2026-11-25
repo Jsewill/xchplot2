@@ -26,7 +26,7 @@ namespace pos2gpu {
 
 struct BatchEntry;
 std::array<uint8_t, 32> plot_id_for_group(
-    std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t meta_group);
+    std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection);
 // Bounded header/chunk-index validation; checks identity when resuming a batch.
 bool plot_file_matches(std::string const& filename, BatchEntry const& expected);
 

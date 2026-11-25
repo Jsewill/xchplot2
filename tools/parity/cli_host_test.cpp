@@ -162,7 +162,7 @@ int main(int argc, char** argv)
     }
     put(manifest, line("18 2 65535 255 raw-v2"));
     auto const raw_member = pos2gpu::parse_manifest(manifest.string()).front();
-    assert(raw_member.raw && raw_member.plot_index == 65535 && raw_member.meta_group == 255);
+    assert(raw_member.raw && raw_member.plot_index == 65535 && raw_member.collection == 255);
     for (auto command : {"plot", "bench", "test"})
         assert(cli({command, "--testnet", "--config", config.string()}) == 1);
     for (auto name : {"../escape.gplot", "/absolute.gplot", "sub/file.gplot", "..\\escape.gplot"}) {
@@ -267,6 +267,10 @@ int main(int argc, char** argv)
         std::cout.rdbuf(previous);
         return std::pair{code, output.str()};
     };
+    for (auto const* shell : {"bash", "zsh", "fish"}) {
+        auto const [code, script] = capture({"completions", shell});
+        assert(code == 0 && script.find("collection") != script.npos);
+    }
     write_limit = 1; fail_remaining = true;
     auto [failed_code, failed_output] = capture(args);
     assert(failed_code == 3 && std::count(failed_output.begin(), failed_output.end(), '\n') == 1);
@@ -322,19 +326,25 @@ int main(int argc, char** argv)
     auto const seeded_entries = last_entries;
     seeded.push_back("--resume");
     assert(capture(seeded).first == 0 && last_entries == seeded_entries);
-    // A fixed seed shares group keys across meta groups, but their files and
+    // A fixed seed shares group keys across collections, but their files and
     // default job manifests must remain distinct.
-    auto seeded_meta = args;
-    seeded_meta.insert(seeded_meta.end(), {"--seed", std::string(64, 'd')});
-    assert(capture(seeded_meta).first == 0);
-    auto const meta_zero = last_entries;
-    seeded_meta.insert(seeded_meta.end(), {"--meta-group", "1"});
-    assert(capture(seeded_meta).first == 0);
+    auto seeded_collection = args;
+    seeded_collection.insert(seeded_collection.end(), {"--seed", std::string(64, 'd')});
+    assert(capture(seeded_collection).first == 0);
+    auto const collection_zero = last_entries;
+    seeded_collection.insert(seeded_collection.end(), {"-g", "1"});
+    assert(capture(seeded_collection).first == 0);
     for (std::size_t i = 0; i < last_entries.size(); ++i) {
-        assert(last_entries[i].group_id == meta_zero[i].group_id);
-        assert(last_entries[i].plot_id != meta_zero[i].plot_id);
-        assert(last_entries[i].out_name != meta_zero[i].out_name);
+        assert(last_entries[i].group_id == collection_zero[i].group_id);
+        assert(last_entries[i].plot_id != collection_zero[i].plot_id);
+        assert(last_entries[i].out_name != collection_zero[i].out_name);
     }
+    auto const collection_entries = last_entries;
+    seeded_collection[seeded_collection.size() - 2] = "--collection";
+    seeded_collection.push_back("--resume");
+    assert(capture(seeded_collection).first == 0 && last_entries == collection_entries);
+    seeded_collection[seeded_collection.size() - 3] = "--meta-group";
+    assert(capture(seeded_collection).first == 1);
     for (auto const& file : std::filesystem::recursive_directory_iterator(dir))
         assert(file.path().filename().string().find(".partial.") == std::string::npos);
     std::filesystem::remove_all(dir);

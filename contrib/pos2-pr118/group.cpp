@@ -459,7 +459,7 @@ void verify(Job& job, std::string const& path)
 void prepare(int argc, char** argv)
 {
     require(argc == 6 || argc == 7,
-            "prepare K STRENGTH META_GROUP COUNT [INDEX_BASE] (seed, farmer PK, pool key on stdin)");
+            "prepare K STRENGTH COLLECTION COUNT [INDEX_BASE] (seed, farmer PK, pool key on stdin)");
     std::string seed_hex, farmer_hex, pool_hex;
     require(bool(std::cin >> seed_hex >> farmer_hex >> pool_hex), "missing preparation keys");
     auto seed = hex(seed_hex), farmer = hex(farmer_hex), pool = hex(pool_hex);
