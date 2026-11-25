@@ -2,6 +2,7 @@
 #include "compute_output.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputeSession.hpp"
+#include "host/GroupDashboard.hpp"
 #include "host/Json.hpp"
 #include <algorithm>
 #include <charconv>
@@ -30,33 +31,71 @@ bool terminal_input()
 #endif
 }
 struct Candidate { std::string id, name; std::vector<pool::Endpoint> routes; };
-Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selector)
+std::vector<pool::PoolChoice> matching_pools(pool::AdvertisedPools const& advertised, std::span<pool::PoolIdentity const> saved,
+    pool::PairingPolicy minimum, std::string const& selector)
 {
-    require(selector.empty() || (selector.size() >= 4 && selector.size() <= 64 && selector.find_first_not_of("0123456789abcdef") == selector.npos),
-        "--pool requires a full pool ID or a unique prefix of at least four hexadecimal characters");
-    if (!defaults.broker.empty()) return {selector.size() == 64 ? selector : "", defaults.broker, {pool::parse_endpoint(defaults.broker)}};
-    require(defaults.discovery, "LAN discovery is off; select a pairing broker with --broker HOST:PORT");
-    pool::DiscoveryOptions options; options.interfaces = defaults.interfaces; pool::ComputeDiscovery browse(std::move(options));
-    require(browse.status() == "LAN discovery active", browse.status() + ". Select a pairing broker with --broker HOST:PORT.");
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    std::map<std::string, Candidate> groups;
-    for (auto const& service : browse.services())
+    auto rows = pool::pool_choices(advertised, saved, minimum);
+    std::erase_if(rows, [&](auto const& row) { return !row.id.starts_with(selector); });
+    return rows;
+}
+Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selector, std::span<pool::PoolIdentity const> saved, bool tui, bool worker)
+{
+    if (!tui && !selector.empty())
     {
-        if (!service.pairing || !service.pool_id.starts_with(selector)) continue;
-        auto& candidate = groups[service.pool_id]; candidate.id = service.pool_id;
-        if (candidate.name.empty()) candidate.name = service.name;
-        if (std::find(candidate.routes.begin(), candidate.routes.end(), service.endpoint) == candidate.routes.end()) candidate.routes.push_back(service.endpoint);
+        auto matches = [&](auto const& member) { return member.pool_id.starts_with(selector); };
+        require(std::count_if(saved.begin(), saved.end(), matches) <= 1, "ambiguous --pool ID; supply a longer prefix");
+        auto member = std::find_if(saved.begin(), saved.end(), matches);
+        if (member != saved.end() &&
+            ((member->pool_id == selector && (defaults.broker.empty() || worker)) ||
+             (!defaults.broker.empty() && defaults.broker == member->defaults.broker)))
+            return {member->pool_id, member->name, {}};
     }
-    require(!groups.empty(), "No matching pool advertised pairing. On the pool creator run xchplot2 compute setup. Check the network interface and UDP 5353, or select a broker with --broker HOST:PORT. A private invitation also works.");
-    if (groups.size() == 1) return std::move(groups.begin()->second);
-    unsigned number = 0; std::cerr << "Choose a compute pool\n";
-    for (auto const& [id, candidate] : groups)
-        std::cerr << "  " << ++number << ". " << candidate.name << "  " << id.substr(0, 12) << "  " << pool::endpoint_text(candidate.routes.front()) << '\n';
-    require(terminal_input(), "several pools are available; repeat with --pool ID from the list");
-    std::cerr << "Pool number (Enter to cancel): " << std::flush;
-    std::string line; std::getline(std::cin, line); auto parsed = std::from_chars(line.data(), line.data() + line.size(), number);
-    require(parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && number && number <= groups.size(), "pool selection cancelled");
-    return std::move(std::next(groups.begin(), number - 1)->second);
+    if (!defaults.broker.empty())
+        return {selector.size() == 64 ? selector : "", defaults.broker, {pool::parse_endpoint(defaults.broker)}};
+    std::unique_ptr<pool::ComputeDiscovery> browser;
+    if (defaults.discovery)
+    {
+        pool::DiscoveryOptions options; options.interfaces = defaults.interfaces;
+        browser = std::make_unique<pool::ComputeDiscovery>(std::move(options));
+    }
+    pool::AdvertisedPools advertised; pool::PoolChoice selected;
+    if (tui)
+    {
+        selected = pick_compute_pool(browser.get(), saved, defaults.join_policy, selector);
+        if (browser) advertised = browser->pools();
+    }
+    else
+    {
+        if (browser && browser->status() == "LAN discovery active") std::this_thread::sleep_for(std::chrono::seconds(2));
+        if (browser) advertised = browser->pools();
+        auto rows = matching_pools(advertised, saved, defaults.join_policy, selector);
+        if (selector.empty()) std::erase_if(rows, [&](auto const& row) { return !advertised.contains(row.id); });
+        require(!rows.empty(), (browser ? browser->status() : "LAN discovery is off") +
+            ". No matching pool. Use compute discover to list pools, --pool ID for a saved pool or --broker HOST:PORT for a direct route.");
+        if (!selector.empty() && rows.size() > 1)
+            throw std::runtime_error("ambiguous --pool ID; use compute discover --verbose and supply a longer prefix");
+        std::erase_if(rows, [](auto const& row) { return !row.selectable(); });
+        require(!rows.empty(), "the matching pools require a private invitation; use compute worker --join FILE or compute join FILE");
+        unsigned number = 1;
+        if (rows.size() > 1)
+        {
+            std::cerr << "Choose a compute pool\n";
+            for (size_t i = 0; i < rows.size(); ++i)
+                std::cerr << "  " << i + 1 << ". " << group_grow::DashboardTerminal::label(rows[i].name) << "  " << rows[i].id.substr(0, 12)
+                          << "  " << rows[i].endpoint << "  " << rows[i].policy << '\n';
+            require(terminal_input(), "several pools are available; repeat with --pool ID from the list");
+            std::cerr << "Pool number (Enter to cancel): " << std::flush;
+            std::string line; std::getline(std::cin, line); auto parsed = std::from_chars(line.data(), line.data() + line.size(), number);
+            require(parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && number && number <= rows.size(), "pool selection cancelled");
+        }
+        selected = std::move(rows[number - 1]);
+    }
+    if (selected.enrolled) return {selected.id, selected.name, {}};
+    auto found = advertised.find(selected.id);
+    require(found != advertised.end(), "the selected pool stopped advertising; select a pool again");
+    auto routes = found->second.pairing_routes();
+    require(!routes.empty(), "the selected pool stopped accepting enrollment; use a private invitation or select another pool");
+    return {selected.id, selected.name, std::move(routes)};
 }
 std::string canonical_code(std::string text)
 {
@@ -65,10 +104,49 @@ std::string canonical_code(std::string text)
     return text;
 }
 }
-pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, pool::ComputeDefaults const& defaults,
-    std::string const& name, std::string const& purpose, std::string const& selector)
+void validate_compute_pool_selector(std::string_view selector)
 {
-    auto target = choose(defaults, selector);
+    require(selector.size() >= 4 && selector.size() <= 64 && selector.find_first_not_of("0123456789abcdef") == selector.npos,
+        "--pool requires a full pool ID or a unique prefix of at least four hexadecimal characters");
+}
+std::vector<pool::PoolIdentity> saved_compute_pools(std::filesystem::path const& directory)
+{
+    auto primary = pool::load_pool(directory);
+    if (!primary) return {};
+    std::vector<pool::PoolEnrollmentIssue> issues;
+    auto result = pool::additional_plotting_pools(directory, issues);
+    for (auto const& issue : issues) std::cerr << "Skipped saved compute pool " << issue.pool_id << ": " << issue.reason << '\n';
+    result.insert(result.begin(), std::move(*primary)); return result;
+}
+pool::PoolChoice pick_compute_pool(pool::ComputeDiscovery* browser, std::span<pool::PoolIdentity const> saved,
+    pool::PairingPolicy minimum, std::string const& selector, bool list_only, bool include_saved)
+{
+    using Terminal = group_grow::DashboardTerminal;
+    Terminal terminal(false, list_only ? Terminal::PoolPicker::List : Terminal::PoolPicker::Join);
+    require(terminal.interactive(), "--tui needs an interactive terminal; list pools with compute discover and select with --pool ID");
+    group_grow::DashboardFrame frame;
+    while (terminal.browsing_pools())
+    {
+        auto status = browser ? browser->status() : "LAN discovery is off. Use --broker HOST:PORT for a direct route.";
+        if (status == "LAN discovery active") status = "Looking for LAN pools. Check the broker's discovery setting or use --broker HOST:PORT.";
+        auto advertised = browser ? browser->pools() : pool::AdvertisedPools{};
+        auto choices = matching_pools(advertised, saved, minimum, selector);
+        if (!include_saved) std::erase_if(choices, [&](auto const& row) { return !advertised.contains(row.id); });
+        bool changed = terminal.pool_choices(std::move(choices), std::move(status));
+        if (terminal.keys() || changed) terminal.draw(frame);
+        if (terminal.browsing_pools()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    auto result = terminal.chosen_pool(); require(bool(result), "pool selection cancelled"); return std::move(*result);
+}
+pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, pool::ComputeDefaults const& defaults,
+    std::string const& name, std::string const& purpose, std::string const& selector, bool tui)
+{
+    auto saved = saved_compute_pools(directory);
+    constexpr auto invite_only = "this machine requires a private invitation; use compute worker --join FILE or compute join FILE";
+    require(tui || !saved.empty() || defaults.join_policy != pool::PairingPolicy::Invite, invite_only);
+    auto target = choose(defaults, selector, saved, tui, purpose == "worker");
+    if (target.routes.empty())
+        for (auto const& member : saved) if (member.pool_id == target.id) return member;
     auto deadline = Clock::now() + std::chrono::minutes(5);
     pool::Channel channel; std::string error;
     pool::Endpoint selected;
@@ -81,16 +159,39 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
         ". Check the broker's TCP port and pairing setting, or use a private invitation.");
     auto id = channel.pairing_pool();
     require(id.starts_with(selector), "the direct broker belongs to a different pool from --pool");
-    if (auto existing = pool::load_pool(directory))
+    for (auto const& member : saved) if (member.pool_id == id) return member;
+    require(defaults.join_policy != pool::PairingPolicy::Invite, invite_only);
+    // A code-only broker predates the policy query and answers an empty
+    // frame with its normal framing error. Its original exchange still works.
+    channel.send(pool::Message::Pairing, {});
+    auto frame = channel.receive(); pool::Reader offered(frame.payload);
+    auto reply = pool::PairingReply(offered.u8());
+    auto minimum = pool::PairingPolicy::Code;
+    bool signs_here = false;
+    if (reply == pool::PairingReply::Error)
     {
-        if (existing->pool_id == id) return *existing;
-        require(purpose == "plotter", "this worker already has an enrollment");
-        if (auto member = pool::load_pool(directory / ("pool-" + id)))
-        { require(member->pool_id == id, "saved enrollment belongs to another pool"); return *member; }
+        auto reason = offered.string(240);
+        require(reason == "truncated network message", reason);
     }
-    auto applicant = pool::prepare_pairing(directory, id, name, purpose);
+    else
+    {
+        require(reply == pool::PairingReply::Policy, "unexpected broker enrollment response");
+        minimum = pool::PairingPolicy(offered.u8()); signs_here = offered.u8() != 0;
+        require(minimum <= pool::PairingPolicy::Invite, "unknown broker enrollment policy");
+    }
+    offered.finish(); channel.close();
+    require(minimum != pool::PairingPolicy::Invite, "this broker requires a private invitation; use compute worker --join FILE or compute join FILE");
+    auto policy = std::max(defaults.join_policy, minimum);
+    auto applicant = pool::prepare_pairing(directory, id, name, purpose, policy);
+    policy = applicant.request.policy;
     bool announced = false;
-    pool::Writer query(pool::pairing_query_limit); query.string(applicant.ticket); query.bytes(applicant.request.encoded);
+    auto strengthen = [&](pool::PairingPolicy required)
+    {
+        require(required > policy && required <= pool::PairingPolicy::Invite, "invalid change to broker enrollment policy");
+        require(required != pool::PairingPolicy::Invite, "this broker requires a private invitation; use compute worker --join FILE or compute join FILE");
+        applicant = pool::prepare_pairing(directory, id, name, purpose, required); policy = applicant.request.policy;
+        announced = false;
+    };
     auto acknowledge = [&]
     {
         // A lost acknowledgement only retains the receipt until its expiry.
@@ -109,35 +210,49 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
         try
         {
             if (!channel) channel = pool::Channel::connect_pairing(selected, id, deadline);
+            pool::Writer query(pool::pairing_query_limit); query.string(applicant.ticket); query.bytes(applicant.request.encoded);
             channel.send(pool::Message::Pairing, query.data());
             auto frame = channel.receive(); pool::Reader response(frame.payload); auto state = pool::PairingReply(response.u8());
             if (state == pool::PairingReply::Error) throw std::runtime_error(response.string(240));
+            if (state == pool::PairingReply::Policy)
+            {
+                auto required = pool::PairingPolicy(response.u8()); signs_here = response.u8() != 0; response.finish();
+                channel.close(); strengthen(required); continue;
+            }
             if (state == pool::PairingReply::Decided)
             {
                 auto decision = response.bytes(pool::pairing_decision_limit), policy = response.bytes(pool::policy_limit); response.finish();
                 try
                 {
-                    auto member = pool::finish_pairing(applicant, directory, purpose == "worker" ? pool::JoinMode::Reuse : pool::JoinMode::AddPool,
+                    auto member = pool::finish_pairing(applicant, directory, purpose == "worker" && selector.empty() && !tui ? pool::JoinMode::Reuse : pool::JoinMode::AddPool,
                         defaults, channel.pairing_authority(), decision, policy);
                     acknowledge(); return member;
                 }
                 catch (pool::PairingDeclined const&) { acknowledge(); throw; }
+                catch (pool::PairingRequirement const& required)
+                { acknowledge(); channel.close(); strengthen(required.policy); continue; }
             }
             require(state == pool::PairingReply::Pending, "unknown pairing reply"); response.finish();
             if (!announced)
             {
                 std::cerr << "Pairing " << name << " with " << target.name << " (pool " << id.substr(0, 12) << ")\n"
-                    << "Request " << applicant.request.reference << "\nPairing code: " << applicant.code
-                    << "\nOn the pool creator enter this code in the plotting dashboard (a) or run\n"
-                    << "  xchplot2 compute approve " << applicant.code << "\nWaiting for approval. The code expires in "
-                    << applicant.request.expires - uint64_t(now) << " seconds.\n" << std::flush;
+                    << "Request " << applicant.request.reference << '\n';
+                if (policy == pool::PairingPolicy::Code)
+                    std::cerr << "Pairing code: " << applicant.code << "\nOn the broker enter this code in the plotting dashboard (a) or run\n"
+                        << "  xchplot2 compute approve " << applicant.code << '\n';
+                else if (policy == pool::PairingPolicy::Approve)
+                    std::cerr << "On the broker approve this machine in the plotting dashboard (a) or run\n"
+                        << "  xchplot2 compute approve " << applicant.request.reference << '\n';
+                if (!signs_here && policy == pool::PairingPolicy::Open)
+                    std::cerr << "Waiting for the pool's signing broker to enroll this machine.\n";
+                std::cerr << "Request expires in " << applicant.request.expires - uint64_t(now) << " seconds.\n" << std::flush;
                 announced = true;
             }
         }
         catch (pool::TransientTransport const& e) { error = e.what(); }
         channel.close(); std::this_thread::sleep_for(std::chrono::seconds(1));
     }
-    throw std::runtime_error("pairing expired; run the command again to request a new code" + (error.empty() ? "" : ". " + error));
+    throw std::runtime_error("pairing expired; run the command again to request enrollment" + (error.empty() ? "" : ". " + error));
 }
 int run_compute_approval(int argc, char** argv) try
 {
@@ -150,9 +265,9 @@ int run_compute_approval(int argc, char** argv) try
         std::string option = argv[i];
         if (option == "--help" || option == "-h" || option == "--help-all")
         {
-            std::cout << "Usage: xchplot2 compute " << argv[0] << (approve ? " [CODE]" : " [REQUEST]")
+            std::cout << "Usage: xchplot2 compute " << argv[0] << (approve ? " [REQUEST|CODE]" : " [REQUEST]")
                 << " [--broker HOST:PORT] [--directory DIR] [--json]\n"
-                "List pending machines on the pool creator. Approve with the code from the requesting machine. Decline with its request ID.\n"; return 0;
+                "List pending machines on the broker. Use the listed request ID for approval or refusal. Code policy requires the code from the requesting machine.\n"; return 0;
         }
         if (output.parse(option)) continue;
         if (option == "--json" || option == "--no-json") { json = option == "--json"; continue; }
@@ -163,7 +278,7 @@ int run_compute_approval(int argc, char** argv) try
         else throw std::invalid_argument("unknown approval option: " + option);
     }
     output.validate();
-    require(code.empty() || code.size() == 16 || (!approve && code.size() == 12), "use the complete pairing code to approve or the listed request ID to decline");
+    require(code.empty() || code.size() == 16 || code.size() == 12, "use the listed request ID or the complete pairing code");
     auto member = pool::load_pool(directory); require(bool(member) && member->can_invite, "run this command on the machine that created the pool");
     bool browse = brokers.empty(); PoolPairings authority(*member, std::move(brokers), browse);
     if (authority.browsing()) std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -178,25 +293,28 @@ int run_compute_approval(int argc, char** argv) try
             {
                 if (i) std::cout << ',';
                 std::cout << "{\"request\":"; write_json_string(std::cout, req.reference); std::cout << ",\"name\":"; write_json_string(std::cout, req.name);
-                std::cout << ",\"purpose\":"; write_json_string(std::cout, req.purpose); std::cout << ",\"expires\":" << req.expires << '}';
+                std::cout << ",\"purpose\":"; write_json_string(std::cout, req.purpose);
+                std::cout << ",\"policy\":"; write_json_string(std::cout, pool::pairing_policy_name(std::max(req.policy, member->defaults.broker_policy)));
+                std::cout << ",\"expires\":" << req.expires << '}';
             }
-            else std::cout << req.reference << "  " << req.name << "  " << req.purpose << '\n';
+            else std::cout << req.reference << "  " << req.name << "  " << req.purpose << "  "
+                << pool::pairing_policy_name(std::max(req.policy, member->defaults.broker_policy)) << '\n';
         }
         if (json) { std::cout << "],\"diagnostic\":"; write_json_string(std::cout, authority.diagnostic()); std::cout << "}\n"; }
         else
         {
             if (pending.empty()) std::cout << "No pending machines. On the helper run xchplot2 compute worker.\n";
-            else std::cout << "Use xchplot2 compute approve CODE with the requesting machine's code, or xchplot2 compute deny REQUEST with its listed ID.\n";
+            else std::cout << "Use xchplot2 compute approve REQUEST (or approve CODE for code policy), or xchplot2 compute deny REQUEST.\n";
             if (!authority.diagnostic().empty()) std::cerr << authority.diagnostic() << '\n';
         }
         return 0;
     }
-    auto matches = [&](auto const& entry) { return pool::matches_pairing_code(entry.request, code) ||
-        (!approve && canonical_code(entry.request.reference) == code); };
+    auto matches = [&](auto const& entry) { return code.size() == 12 ? canonical_code(entry.request.reference) == code :
+        pool::matches_pairing_code(entry.request, code); };
     auto found = std::find_if(pending.begin(), pending.end(), matches);
     require(found != pending.end(), "no pending request matches. Check the code on the requesting machine. " + authority.diagnostic());
     require(std::count_if(pending.begin(), pending.end(), matches) == 1, "several requests match; start pairing again");
-    authority.decide(*found, approve, code);
+    authority.decide(*found, approve, code.size() == 12 ? std::string_view{} : code);
     if (json) std::cout << "{\"approved\":" << (approve ? "true" : "false") << "}\n";
     else std::cout << (approve ? "Approved " : "Declined ") << found->request.name << ".\n";
     return 0;

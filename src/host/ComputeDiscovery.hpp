@@ -1,5 +1,7 @@
 #pragma once
-#include "host/ComputeNetwork.hpp"
+#include "host/ComputeIdentity.hpp"
+#include "host/ComputePoolChoice.hpp"
+#include <map>
 #include <memory>
 
 namespace group_grow::pool
@@ -10,6 +12,7 @@ struct DiscoveredCompute
     Endpoint endpoint;
     std::string pool_id;
     bool pairing = false;
+    std::optional<PairingPolicy> policy;
 };
 struct DiscoveryOptions
 {
@@ -20,7 +23,22 @@ struct DiscoveryOptions
     std::string role;
     Endpoint endpoint;
     bool pairing = false;
+    std::function<PairingPolicy()> broker_policy;
 };
+struct AdvertisedBroker
+{
+    std::vector<Endpoint> endpoints;
+    bool pairing = false;
+    std::optional<PairingPolicy> policy;
+};
+struct AdvertisedPool
+{
+    std::map<std::pair<std::string, std::string>, AdvertisedBroker> brokers;
+    std::vector<Endpoint> pairing_routes() const;
+};
+using AdvertisedPools = std::map<std::string, AdvertisedPool>;
+std::vector<PoolChoice> pool_choices(AdvertisedPools const&, std::span<PoolIdentity const> saved = {},
+    PairingPolicy minimum = PairingPolicy::Open);
 // Default discovery is confined to active multicast LAN interfaces. Explicit
 // names also permit a VPN or loopback interface. Advertisements are untrusted;
 // every selected peer must authenticate to the enrolled pool over TLS.
@@ -32,6 +50,7 @@ public:
     ComputeDiscovery(ComputeDiscovery const&) = delete;
     ComputeDiscovery& operator=(ComputeDiscovery const&) = delete;
     std::vector<DiscoveredCompute> services() const;
+    AdvertisedPools pools() const;
     // Preserve alternate address families and interfaces for route failover.
     std::vector<Endpoint> brokers() const;
     std::string status() const;

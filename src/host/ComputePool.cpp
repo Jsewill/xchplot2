@@ -771,7 +771,8 @@ struct BrokerServer::Impl
     };
     std::mutex pairing_mutex;
     std::vector<PendingPair> pairing_requests;
-    std::string pairing_pool, pairing_ca;
+    std::optional<PoolIdentity> pairing_identity;
+    std::string pairing_ca;
     void expire_pairing()
     {
         auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -779,33 +780,51 @@ struct BrokerServer::Impl
     }
     Writer poll_pairing(std::span<uint8_t const> message)
     {
+        Writer out(pairing_reply_limit);
+        auto minimum = saved_broker_policy(*pairing_identity);
+        auto offer_policy = [&]
+        {
+            out.u8(uint8_t(PairingReply::Policy)); out.u8(uint8_t(minimum)); out.u8(pairing_identity->can_invite);
+        };
+        if (message.empty()) { offer_policy(); return out; }
         Reader in(message); auto ticket = in.string(64); auto encoded = in.bytes(pairing_request_limit); in.finish();
         require(ticket.size() == 64 && ticket.find_first_not_of("0123456789abcdef") == ticket.npos, "invalid pairing ticket");
-        Writer out(pairing_reply_limit);
         std::lock_guard lock(pairing_mutex); expire_pairing();
         auto existing = std::find_if(pairing_requests.begin(), pairing_requests.end(), [&](auto const& item) { return item.ticket == ticket; });
         if (encoded.empty())
         {
             require(existing != pairing_requests.end() && !existing->decision.empty(), "no completed pairing for this ticket");
             pairing_requests.erase(existing); out.u8(uint8_t(PairingReply::Pending));
+            return out;
         }
-        else if (existing == pairing_requests.end())
+        if (existing == pairing_requests.end())
         {
             require(pairing_requests.size() < max_pairing_requests, "the pending pairing list is full; try again in five minutes");
-            auto request = read_pairing_request(encoded, pairing_pool);
+            auto request = read_pairing_request(encoded, pairing_identity->pool_id);
+            if (request.policy < minimum) { offer_policy(); return out; }
             require(std::none_of(pairing_requests.begin(), pairing_requests.end(), [&](auto const& item)
                 { return item.request.digest == request.digest; }), "pairing request already has a ticket");
-            pairing_requests.push_back({std::move(ticket), std::move(request), {}, false}); out.u8(uint8_t(PairingReply::Pending));
+            pairing_requests.push_back({std::move(ticket), std::move(request), {}, false});
+            existing = std::prev(pairing_requests.end());
         }
+        else require(std::ranges::equal(existing->request.encoded, encoded), "pairing ticket belongs to a different request");
+        if (existing->decision.empty())
+        {
+            if (existing->request.policy < minimum)
+            { pairing_requests.erase(existing); offer_policy(); return out; }
+            if (pairing_identity->can_invite && existing->request.policy == PairingPolicy::Open)
+            {
+                try { existing->decision = decide_pairing(*pairing_identity, existing->request, true, {}, PairingPolicy::Open); }
+                catch (PairingRequirement const& required)
+                { minimum = required.policy; pairing_requests.erase(existing); offer_policy(); return out; }
+                existing->approved = true;
+            }
+        }
+        if (existing->decision.empty()) out.u8(uint8_t(PairingReply::Pending));
         else
         {
-            require(std::ranges::equal(existing->request.encoded, encoded), "pairing ticket belongs to a different request");
-            if (existing->decision.empty()) out.u8(uint8_t(PairingReply::Pending));
-            else
-            {
-                out.u8(uint8_t(PairingReply::Decided)); out.bytes(existing->decision);
-                out.bytes(existing->approved ? pool_policy(options.tls.membership_directory) : std::vector<uint8_t>{});
-            }
+            out.u8(uint8_t(PairingReply::Decided)); out.bytes(existing->decision);
+            out.bytes(existing->approved ? pool_policy(options.tls.membership_directory) : std::vector<uint8_t>{});
         }
         return out;
     }
@@ -934,8 +953,8 @@ struct BrokerServer::Impl
         broker_node_id = certificate_node_id(options.tls.cert_file);
         if (options.tls.pairing_listener)
         {
-            auto member = load_pool(std::filesystem::path(reinterpret_cast<char8_t const*>(options.tls.membership_directory.c_str())));
-            require(bool(member), "pairing broker needs saved enrollment"); pairing_pool = member->pool_id; pairing_ca = public_pool_authority(*member);
+            pairing_identity = load_pool(std::filesystem::path(reinterpret_cast<char8_t const*>(options.tls.membership_directory.c_str())));
+            require(bool(pairing_identity), "pairing broker needs saved enrollment"); pairing_ca = public_pool_authority(*pairing_identity);
         }
         require(options.lease_ms && options.lease_ms <= 3600000 && options.worker_ms && options.worker_ms <= 3600000 &&
             options.max_workers && options.max_workers <= 4096 && options.max_owners && options.max_owners <= 4096 &&
@@ -1682,8 +1701,10 @@ struct BrokerServer::Impl
         {
             require(options.tls.pairing_listener, "broker pairing is off; use a private invitation or start the broker with --pairing on");
             reader.finish(); std::lock_guard lock(pairing_mutex); expire_pairing();
-            response.u8(uint8_t(std::count_if(pairing_requests.begin(), pairing_requests.end(), [](auto const& p) { return p.decision.empty(); })));
-            for (auto const& p : pairing_requests) if (p.decision.empty()) response.bytes(p.request.encoded);
+            auto minimum = saved_broker_policy(*pairing_identity);
+            auto pending = [&](auto const& p) { return p.decision.empty() && p.request.policy >= minimum; };
+            response.u8(uint8_t(std::count_if(pairing_requests.begin(), pairing_requests.end(), pending)));
+            for (auto const& p : pairing_requests) if (pending(p)) response.bytes(p.request.encoded);
             break;
         }
         case Operation::PairingDecision:
@@ -1692,7 +1713,9 @@ struct BrokerServer::Impl
             std::lock_guard lock(pairing_mutex); expire_pairing();
             auto p = std::find_if(pairing_requests.begin(), pairing_requests.end(), [&](auto const& entry) { return entry.request.digest == id; });
             require(p != pairing_requests.end(), "pairing request expired or belongs to another broker");
-            bool approved = !verify_pairing_decision(pairing_ca, p->request, decision).empty();
+            bool approved = false;
+            try { approved = !verify_pairing_decision(pairing_ca, p->request, decision, {}, saved_broker_policy(*pairing_identity)).empty(); }
+            catch (PairingRequirement const&) {} // Forward the signed requirement without issuing membership.
             require(p->decision.empty() || p->approved == approved, "this pairing request was already decided");
             p->approved = approved; p->decision.assign(decision.begin(), decision.end()); break;
         }

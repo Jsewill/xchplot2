@@ -1,5 +1,6 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
+#include "compute_pairing.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeSession.hpp"
@@ -217,7 +218,7 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
     auto directory = pool::pool_directory();
     ComputeOutputOptions output;
     unsigned timeout = 2000;
-    bool json = false, interfaces_set = false;
+    bool json = false, tui = false, interfaces_set = false;
     for (int i = 1; i < argc; ++i)
     {
         std::string option = argv[i];
@@ -228,10 +229,12 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
                 "  --interface NAME   browse this interface; repeat to select several\n"
                 "  --directory DIR    use this enrollment's interface defaults\n"
                 "  --timeout-ms N     discovery window, 100..60000 ms; default 2000\n"
+                "  --tui              browse pools and print the selected full pool ID\n"
                 "  --json             machine-readable announcements\n" << compute_output_help;
             return 0;
         }
         if (option == "--json" || option == "--no-json") { json = option == "--json"; continue; }
+        if (option == "--tui" || option == "--no-tui") { tui = option == "--tui"; continue; }
         if (output.parse(option)) continue;
         require(i + 1 < argc, "missing value for " + option); std::string value = argv[++i];
         if (option == "--interface")
@@ -244,29 +247,58 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
         else throw std::invalid_argument("unknown compute discover option: " + option);
     }
     output.validate();
+    auto saved = saved_compute_pools(directory);
+    pool::ComputeDefaults defaults = saved.empty() ? pool::ComputeDefaults{} : saved.front().defaults;
+    defaults.discovery = true; // An explicit discovery command browses the requested interfaces.
+    if (interfaces_set) defaults.interfaces = std::move(options.interfaces);
+    return list_compute_pools(defaults, saved, output, timeout, json, tui, false);
+}
+catch (std::exception const& error) { std::cerr << "compute discover: " << error.what() << '\n'; return 1; }
+
+int pos2gpu::list_compute_pools(pool::ComputeDefaults const& defaults, std::span<pool::PoolIdentity const> saved,
+    ComputeOutputOptions const& output, unsigned timeout, bool json, bool tui, bool include_saved)
+{
     require(timeout >= 100 && timeout <= 60000, "--timeout-ms requires 100..60000");
-    if (!interfaces_set)
-        if (auto identity = pool::load_pool(directory)) options.interfaces = identity->defaults.interfaces;
-    pool::ComputeDiscovery browser(std::move(options));
-    if (browser.status() == "LAN discovery active") std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
-    struct Routes { std::set<std::string> endpoints; bool pairing = false; };
-    using Brokers = std::map<std::pair<std::string, std::string>, Routes>;
-    std::map<std::string, Brokers> pools;
-    for (auto const& service : browser.services())
+    require(!tui || !json, "--tui selects one pool ID; use --json to list pools for a script");
+    std::unique_ptr<pool::ComputeDiscovery> browser;
+    if (defaults.discovery)
     {
-        auto& routes = pools[service.pool_id][{service.name, service.instance}];
-        routes.endpoints.insert(pool::endpoint_text(service.endpoint));
-        routes.pairing |= service.pairing;
+        pool::DiscoveryOptions options; options.interfaces = defaults.interfaces;
+        browser = std::make_unique<pool::ComputeDiscovery>(std::move(options));
     }
-    if (json) { std::cout << "{\"discovery\":"; string(browser.status()); std::cout << ",\"pools\":["; }
-    else if (!output.quiet && (output.details() || pools.empty())) std::cout << browser.status() << '\n';
-    bool comma = false;
-    for (auto const& [id, brokers] : pools)
+    if (tui)
     {
-        if (json) { if (comma) std::cout << ','; comma = true; std::cout << "{\"pool_id\":"; string(id); std::cout << ",\"brokers\":["; }
-        else if (!output.quiet) std::cout << "Pool " << (output.details() ? id : id.substr(0, 12)) << '\n';
+        auto choice = pick_compute_pool(browser.get(), saved, defaults.join_policy, {}, true, include_saved);
+        std::cout << choice.id << '\n'; return 0;
+    }
+    auto status = browser ? browser->status() : std::string("LAN discovery is off");
+    if (status == "LAN discovery active") std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+    auto pools = browser ? browser->pools() : pool::AdvertisedPools{};
+    auto rows = pool::pool_choices(pools, saved, defaults.join_policy);
+    if (!include_saved) std::erase_if(rows, [&](auto const& row) { return !pools.contains(row.id); });
+    if (json) { std::cout << "{\"discovery\":"; string(status); std::cout << ",\"pools\":["; }
+    else if (!output.quiet && (output.details() || rows.empty())) std::cout << status << '\n';
+    bool comma = false;
+    for (auto const& row : rows)
+    {
+        auto const& id = row.id;
+        if (json)
+        {
+            if (comma) std::cout << ',';
+            comma = true; std::cout << "{\"pool_id\":"; string(id);
+            if (!row.endpoint.empty()) { std::cout << ",\"endpoint\":"; string(row.endpoint); }
+            std::cout << ",\"enrolled\":" << (row.enrolled ? "true" : "false") << ",\"selectable\":" << (row.selectable() ? "true" : "false")
+                      << ",\"worker_default\":" << (row.worker_default ? "true" : "false")
+                      << ",\"advertised\":" << (pools.contains(id) ? "true" : "false") << ",\"brokers\":[";
+        }
+        else if (!output.quiet)
+        {
+            std::cout << "Pool " << (output.details() ? id : id.substr(0, 12)) << "  " << row.policy;
+            if (!pools.contains(id)) std::cout << "  no advertisement" << (row.endpoint.empty() ? "" : "  " + row.endpoint);
+            std::cout << '\n';
+        }
         bool first = true;
-        for (auto const& [service, routes] : brokers)
+        if (auto found = pools.find(id); found != pools.end()) for (auto const& [service, routes] : found->second.brokers)
         {
             auto const& [name, instance] = service;
             auto const& endpoints = routes.endpoints;
@@ -274,33 +306,42 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
             {
                 if (!first) std::cout << ',';
                 std::cout << "{\"name\":"; string(name); std::cout << ",\"instance\":"; string(instance);
-                std::cout << ",\"pairing\":" << (routes.pairing ? "true" : "false") << ",\"endpoints\":[";
+                std::cout << ",\"pairing\":" << (routes.pairing ? "true" : "false");
+                if (routes.policy) { std::cout << ",\"broker_policy\":"; string(pool::pairing_policy_name(*routes.policy)); }
+                std::cout << ",\"join_policy\":"; string(pool::pairing_policy_name(routes.pairing ?
+                    std::max(defaults.join_policy, routes.policy.value_or(pool::PairingPolicy::Code)) : pool::PairingPolicy::Invite));
+                std::cout << ",\"endpoints\":[";
             }
             else if (!output.quiet) std::cout << "  " << name;
             for (auto it = endpoints.begin(); it != endpoints.end(); ++it)
             {
-                if (json) { if (it != endpoints.begin()) std::cout << ','; string(*it); }
-                else if (!output.quiet) std::cout << "  " << *it;
+                if (json) { if (it != endpoints.begin()) std::cout << ','; string(pool::endpoint_text(*it)); }
+                else if (!output.quiet) std::cout << "  " << pool::endpoint_text(*it);
             }
-            if (json) std::cout << "]}"; else if (!output.quiet) std::cout << (routes.pairing ? "  pairing available\n" : "  invitation required\n");
+            if (json) std::cout << "]}";
+            else if (!output.quiet)
+            {
+                if (routes.policy) std::cout << "  enrollment: " << pool::pairing_policy_name(*routes.policy) << '\n';
+                else std::cout << (routes.pairing ? "  pairing available\n" : "  invitation required\n");
+            }
             first = false;
         }
         if (json) std::cout << "]}";
     }
     if (json) std::cout << "]}\n";
-    else if (!output.quiet && pools.empty())
+    else if (!output.quiet && rows.empty())
         std::cout << "No pools advertised. Check the broker's discovery setting and network interface, or use a direct broker address.\n";
-    else if (!output.quiet) std::cout << "Offer this machine with xchplot2 compute worker, or add a pool to plotting jobs with xchplot2 compute join.\n"
-        "For an invitation-only broker, use compute worker --join FILE or compute join FILE.\n";
+    else if (!output.quiet) std::cout << "Select with xchplot2 compute worker --pool ID, or browse with xchplot2 compute worker --tui.\n"
+        "For an invitation-only pool, use xchplot2 compute worker --join FILE.\n";
     return 0;
 }
-catch (std::exception const& error) { std::cerr << "compute discover: " << error.what() << '\n'; return 1; }
 
 int pos2gpu::run_compute_status(int argc, char** argv) try
 {
     std::string const command = argv[0]; bool const control = command != "status";
     require(command == "status" || command == "pause" || command == "drain" || command == "resume", "unknown compute control");
     auto directory = pool::pool_directory(); bool json = false;
+    std::string selector;
     ComputeOutputOptions output;
     unsigned timeout = 5000, limit = 128;
     std::vector<pool::Endpoint> brokers, workers;
@@ -315,6 +356,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
             else if (command == "resume") std::cout << "Allow this machine's running worker to accept new tasks after a pause or drain.\n";
             else std::cout << "Show saved setup and authenticated live worker, plotting job owner and task status.\n";
             std::cout << "  --directory DIR     saved pool membership\n"
+                   "  --pool ID           use a specific saved pool by ID or unique prefix\n"
                    "  --broker HOST:PORT  query a broker; repeat for additional brokers\n"
                    "  --worker HOST:PORT  query or control a worker directly\n"
                    "  --timeout-ms N      network query time in milliseconds, 100..60000; default 5000\n"
@@ -331,6 +373,8 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         if (output.parse(option)) continue;
         require(i + 1 < argc, "missing value for " + option); std::string value = argv[++i];
         if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
+        else if (option == "--pool")
+        { validate_compute_pool_selector(value); selector = value; }
         else if (option == "--broker") brokers.push_back(pool::parse_endpoint(value));
         else if (option == "--worker") workers.push_back(pool::parse_endpoint(value));
         else if (option == "--timeout-ms") timeout = number(value, option);
@@ -344,21 +388,32 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     auto identity = pool::load_pool(directory);
     if (!identity)
     {
-        require(!control && brokers.empty() && workers.empty(), "shared compute is not configured; use compute setup on a plotting host or compute setup --role worker on a helper");
+        require(!control && brokers.empty() && workers.empty() && selector.empty(), "shared compute is not configured; use compute setup on a plotting host or compute setup --role worker on a helper");
         std::cout << (json ? "{\"configured\":false}\n" : "Shared compute is not configured. Run xchplot2 compute setup on a plotting host or xchplot2 compute setup --role worker on a helper.\n"); return 0;
     }
     bool const explicit_workers = !workers.empty();
     bool const explicit_endpoints = explicit_workers || !brokers.empty();
+    auto const local = identity->defaults;
+    auto const worker_pool_id = identity->defaults.worker_pool.empty() ? identity->pool_id : identity->defaults.worker_pool;
+    if (!selector.empty())
+    {
+        auto saved = saved_compute_pools(directory);
+        std::erase_if(saved, [&](auto const& member) { return !member.pool_id.starts_with(selector); });
+        require(saved.size() == 1, saved.empty() ? "no saved enrollment matches --pool" : "ambiguous --pool ID; supply a longer prefix");
+        identity = std::move(saved.front());
+    }
+    else if (control || explicit_workers) identity = pool::saved_worker_pool(*identity);
+    auto const& limits = control || explicit_workers ? local : identity->defaults;
     if (!explicit_endpoints && !identity->defaults.broker.empty()) brokers.push_back(pool::parse_endpoint(identity->defaults.broker));
     auto const deadline = Clock::now() + std::chrono::milliseconds(timeout);
     auto const discovery_until = Clock::now() + std::chrono::milliseconds(std::min(2000u, timeout / 2));
     std::optional<AdditionalPlottingPools> additional;
-    if (!control && !explicit_endpoints) additional.emplace(directory);
+    if (!control && !explicit_endpoints && selector.empty()) additional.emplace(directory);
     std::string discovery_status = explicit_endpoints ? "explicit endpoints selected" : "discovery disabled";
-    if (!explicit_endpoints && identity->defaults.discovery)
+    if (!explicit_endpoints && limits.discovery)
     {
         pool::DiscoveryOptions options; options.pool_id = identity->pool_id; options.node_id = identity->node_id;
-        options.name = identity->name; options.server_name = identity->server_name; options.interfaces = identity->defaults.interfaces;
+        options.name = identity->name; options.server_name = identity->server_name; options.interfaces = limits.interfaces;
         pool::ComputeDiscovery discovery(std::move(options));
         // Match live job inspection: leave time for the initial one-second
         // query retry when another browser consumed the throttled first reply.
@@ -398,19 +453,22 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         std::cout << "{\"configured\":true,\"node_id\":"; string(identity->node_id);
         std::cout << ",\"name\":"; string(identity->name);
         std::cout << ",\"pool_id\":"; string(identity->pool_id);
+        std::cout << ",\"worker_pool_id\":"; string(worker_pool_id);
         std::cout << ",\"policy_generation\":" << identity->policy_generation
             << ",\"certificate_expired\":" << (identity->certificate_expired ? "true" : "false")
             << ",\"authority_expired\":" << (identity->authority_expired ? "true" : "false") << ",\"certificate_expires\":";
         string(identity->certificate_expires); std::cout << ",\"authority_expires\":"; string(identity->authority_expires);
         std::cout << ",\"can_invite\":" << (identity->can_invite ? "true" : "false") << ",\"defaults\":{\"broker\":";
         string(identity->defaults.broker.empty() ? "auto" : identity->defaults.broker);
-        std::cout << ",\"backend\":"; string(identity->defaults.backend);
-        std::cout << ",\"cpus\":" << identity->defaults.cpus << ",\"host_bytes\":" << identity->defaults.host_bytes
-            << ",\"gpu_bytes\":" << identity->defaults.gpu_bytes << ",\"max_brokers\":" << identity->defaults.max_brokers
-            << ",\"broker_port\":" << identity->defaults.broker_port << ",\"worker_port\":" << identity->defaults.worker_port
-            << ",\"discovery\":" << (identity->defaults.discovery ? "true" : "false") << ",\"interfaces\":[";
+        std::cout << ",\"broker_policy\":"; string(pool::pairing_policy_name(identity->defaults.broker_policy));
+        std::cout << ",\"join_policy\":"; string(pool::pairing_policy_name(identity->defaults.join_policy));
+        std::cout << ",\"backend\":"; string(limits.backend);
+        std::cout << ",\"cpus\":" << limits.cpus << ",\"host_bytes\":" << limits.host_bytes
+            << ",\"gpu_bytes\":" << limits.gpu_bytes << ",\"max_brokers\":" << limits.max_brokers
+            << ",\"broker_port\":" << identity->defaults.broker_port << ",\"worker_port\":" << limits.worker_port
+            << ",\"discovery\":" << (limits.discovery ? "true" : "false") << ",\"interfaces\":[";
         bool comma = false;
-        for (auto const& interface : identity->defaults.interfaces)
+        for (auto const& interface : limits.interfaces)
         { if (comma) std::cout << ','; comma = true; string(interface); }
         std::cout << "]},\"additional_pools\":[";
         comma = false;
@@ -426,6 +484,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     {
         std::cout << "Machine: " << identity->name
             << "\nBroker: " << (identity->defaults.broker.empty() ? "automatic for each plotting job" : identity->defaults.broker) << '\n';
+        if (worker_pool_id != identity->pool_id) std::cout << "Worker pool: " << worker_pool_id << '\n';
         if (additional) for (auto const& member : additional->members())
             std::cout << "Enrolled plotting pool " << (output.details() ? member.pool_id : member.pool_id.substr(0, 12))
                 << "  " << (member.defaults.broker.empty() ? "LAN discovery" : member.defaults.broker) << '\n';
@@ -433,17 +492,19 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         {
             std::cout << "Node: " << identity->node_id << "\nPool: " << identity->pool_id.substr(0, 12)
                 << "\nMembership policy: " << identity->policy_generation
+                << "\nEnrollment policies: broker " << pool::pairing_policy_name(identity->defaults.broker_policy)
+                << ", joining " << pool::pairing_policy_name(identity->defaults.join_policy)
                 << "\nCertificate expires: " << identity->certificate_expires << (identity->certificate_expired ? " (renewal required)" : "")
                 << "\nPool authority expires: " << identity->authority_expires << (identity->authority_expired ? " (re-enrollment required)" : "") << '\n';
             auto automatic = [](uint64_t value) { return value ? std::to_string(value) : std::string("automatic"); };
-            std::cout << "LAN discovery: " << (identity->defaults.discovery ? "on" : "off")
-                << "\nOffered defaults: " << identity->defaults.backend << ", CPUs " << automatic(identity->defaults.cpus)
-                << ", host bytes " << automatic(identity->defaults.host_bytes) << ", GPU bytes " << automatic(identity->defaults.gpu_bytes)
-                << ", broker limit " << identity->defaults.max_brokers
+            std::cout << "LAN discovery: " << (limits.discovery ? "on" : "off")
+                << "\nOffered defaults: " << limits.backend << ", CPUs " << automatic(limits.cpus)
+                << ", host bytes " << automatic(limits.host_bytes) << ", GPU bytes " << automatic(limits.gpu_bytes)
+                << ", broker limit " << limits.max_brokers
                 << "\nListener ports: broker " << identity->defaults.broker_port << ", worker "
-                << automatic(identity->defaults.worker_port) << "\nInterfaces:";
-            if (identity->defaults.interfaces.empty()) std::cout << " active LAN interfaces";
-            else for (auto const& interface : identity->defaults.interfaces) std::cout << ' ' << interface;
+                << automatic(limits.worker_port) << "\nInterfaces:";
+            if (limits.interfaces.empty()) std::cout << " active LAN interfaces";
+            else for (auto const& interface : limits.interfaces) std::cout << ' ' << interface;
             std::cout << '\n';
         }
     }

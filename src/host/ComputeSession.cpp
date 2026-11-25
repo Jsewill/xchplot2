@@ -58,6 +58,8 @@ PoolPairings::PoolPairings(pool::PoolIdentity identity, std::vector<pool::Endpoi
 PoolPairings::~PoolPairings() = default;
 bool PoolPairings::browsing() const { return bool(impl_->discovery); }
 std::string const& PoolPairings::diagnostic() const { return impl_->diagnostic; }
+pool::PairingPolicy PoolPairings::broker_policy() const { return pool::saved_broker_policy(impl_->identity); }
+void PoolPairings::set_broker_policy(pool::PairingPolicy policy) { pool::configure_broker_policy(impl_->identity, policy); }
 std::vector<PendingPoolPairing> PoolPairings::pending(std::chrono::steady_clock::time_point deadline)
 {
     auto endpoints = impl_->direct;
@@ -97,15 +99,60 @@ std::vector<PendingPoolPairing> PoolPairings::pending(std::chrono::steady_clock:
     return result;
 }
 void PoolPairings::decide(PendingPoolPairing const& selected, bool approve, std::string_view code)
+{ decide(selected, approve, code, code.empty() ? pool::PairingPolicy::Approve : pool::PairingPolicy::Code); }
+void PoolPairings::decide(PendingPoolPairing const& selected, bool approve, std::string_view code, pool::PairingPolicy method)
 {
     auto tls = impl_->identity.tls; tls.timeout_ms = 2000; tls.max_frame_bytes = 65536;
     auto list = pool::BrokerClient(selected.broker, tls, 1).pairing_requests(impl_->identity.pool_id);
     auto found = std::find_if(list.begin(), list.end(), [&](auto const& req) { return req.digest == selected.request.digest; });
     require(found != list.end(), "pairing request is no longer pending");
-    auto decision = pool::decide_pairing(impl_->identity, *found, approve, code);
+    auto decision = pool::decide_pairing(impl_->identity, *found, approve, code, method);
     // A fresh mutual TLS session transfers the newly signed membership to a
     // dedicated broker before it releases the certificate to the applicant.
     pool::BrokerClient(selected.broker, tls, 1).pairing_decision(found->digest, decision);
+}
+std::jthread PoolPairings::serve_relays(pool::PoolIdentity const& identity, std::shared_ptr<pool::ComputeDiscovery> discovery,
+    std::vector<pool::Endpoint> direct)
+{
+    if (!identity.can_invite || (!discovery && direct.empty())) return {};
+    return std::jthread([identity, discovery = std::move(discovery), direct = std::move(direct)](std::stop_token stop)
+    {
+        using Clock = std::chrono::steady_clock;
+        PoolPairings authority(identity, {}, false);
+        std::mutex mutex; std::condition_variable_any wake; std::unique_lock lock(mutex);
+        while (!stop.stop_requested())
+        {
+            authority.impl_->direct = direct;
+            if (discovery) for (auto const& service : discovery->services())
+                if (service.role == "broker" && service.pairing && !service.instance.starts_with(identity.node_id + '-'))
+                    authority.impl_->direct.push_back(service.endpoint);
+            try
+            {
+                if (!authority.impl_->direct.empty())
+                {
+                    auto minimum = authority.broker_policy();
+                    for (auto const& entry : authority.pending(Clock::now() + std::chrono::milliseconds(500)))
+                    {
+                        if (stop.stop_requested()) return;
+                        try
+                        {
+                            if (entry.request.policy < minimum)
+                            {
+                                auto requirement = pool::pairing_requirement(identity, entry.request);
+                                auto tls = identity.tls; tls.timeout_ms = 2000; tls.max_frame_bytes = 65536;
+                                pool::BrokerClient(entry.broker, tls, 1).pairing_decision(entry.request.digest, requirement);
+                            }
+                            else if (entry.request.policy == pool::PairingPolicy::Open)
+                                authority.decide(entry, true, {}, pool::PairingPolicy::Open);
+                        }
+                        catch (std::exception const&) {} // Another broker can still complete its requests in this pass.
+                    }
+                }
+            }
+            catch (std::exception const&) {} // A disappearing relay or a concurrent decision is rechecked on the next refresh.
+            wake.wait_for(lock, stop, std::chrono::seconds(2), [] { return false; });
+        }
+    });
 }
 
 struct AdditionalPlottingPools::Impl
@@ -559,6 +606,7 @@ struct ComputeSession::Impl
     std::shared_ptr<pool::ComputeDiscovery> discovery;
     std::mutex owner_routes_mutex;
     pool::Endpoint primary_endpoint;
+    std::jthread pairing_relays;
     std::optional<AdditionalPlottingPools> additional;
     std::unique_ptr<pool::ComputeDiscovery> worker_advertisement;
     std::shared_ptr<group_grow::WorkerService> worker;
@@ -592,6 +640,7 @@ struct ComputeSession::Impl
             if (identity.defaults.discovery)
             {
                 auto discover = discovery_options(identity); discover.role = "broker"; discover.endpoint = address; discover.pairing = true;
+                discover.broker_policy = [member = identity] { return pool::saved_broker_policy(member); };
                 discovery = std::make_shared<pool::ComputeDiscovery>(std::move(discover));
             }
             if (verbose) std::cerr << "[compute] Automatic broker on port " << address.port << '\n';
@@ -605,6 +654,7 @@ struct ComputeSession::Impl
         if (discovery && discovery->status() != "LAN discovery active")
             std::cerr << "[compute] " << discovery->status() << '\n';
         primary_endpoint = pool::parse_endpoint(args.pool_broker);
+        pairing_relays = PoolPairings::serve_relays(identity, discovery, broker ? std::vector<pool::Endpoint>{} : std::vector{primary_endpoint});
     }
     std::vector<pool::OwnerBrokerRoute> owner_routes()
     {

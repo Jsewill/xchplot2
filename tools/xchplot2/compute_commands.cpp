@@ -56,6 +56,8 @@ pool::ComputeDefaults configured(pool::ComputeDefaults defaults,
             if (value == "auto") defaults.interfaces.clear(); else defaults.interfaces.push_back(value);
         }
         else if (key == "--discovery") defaults.discovery = enabled(value);
+        else if (key == "--broker-policy") defaults.broker_policy = pool::parse_pairing_policy(value);
+        else if (key == "--join-policy") defaults.join_policy = pool::parse_pairing_policy(value);
         else if (key == "--broker-port" || key == "--worker-port")
         {
             auto const port = number(value, key);
@@ -110,14 +112,18 @@ void help(std::string_view command)
     else if (command == "invite")
         std::cout << "Create a private invitation for one additional machine. Transfer it privately.\n  --name NAME        invited machine's display name (required)\n";
     else if (command == "join")
-        std::cout << "Find an advertised pool and request approval, or join with a private invitation.\n"
+        std::cout << "Join an advertised pool using both machines' enrollment settings, or use a private invitation.\n"
                      "An additional pool makes its workers available to plotting jobs on this machine.\n"
                      "  --broker HOST:PORT      direct route when LAN discovery is unavailable\n"
                      "  --interface NAME        select a discovery interface; repeat to select several\n"
                      "Delete transferred invitation copies after joining; they contain this machine's private key.\n";
-    if (command == "setup" || command == "join") std::cout << "  --pool ID               select a pool for pairing by ID or unique prefix\n";
+    if (command == "setup" || command == "join") std::cout << "  --pool ID               select a pool for enrollment by ID or unique prefix\n"
+        "  --tui                   choose a pool interactively (setup starts a background worker)\n";
+    if (command == "setup" || command == "join" || command == "configure")
+        std::cout << "  --join-policy MODE      local minimum: open (default), approve, code or invite\n";
     if (command == "configure" || command == "setup")
         std::cout << "Save defaults used by subsequent plotting and compute commands.\n"
+                     "  --broker-policy MODE    admit with open (default), approve, code or invite\n"
                      "  --broker auto|HOST:PORT  automatic broker per job, or a dedicated broker\n"
                      "  --broker-port N         dedicated broker listener, default 18444\n"
                      "  --worker-port N         worker listener; setup defaults to 18445 for new enrollments\n"
@@ -235,6 +241,7 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
         auto directory = pool::pool_directory();
         std::string name = command == "init" || command == "setup" || command == "join" ? compute_machine_name() : "", role, selector;
         std::filesystem::path file;
+        bool tui = false;
         std::vector<std::pair<std::string, std::string>> settings;
         ComputeOutputOptions output;
         for (int i = 1; i < argc; ++i)
@@ -242,6 +249,8 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
             std::string key = argv[i];
             if (key == "--help" || key == "-h" || key == "--help-all") { help(command); return 0; }
             if (output.parse(key)) continue;
+            if (key == "--tui" || key == "--no-tui")
+            { require(command == "setup" || command == "join", "--tui belongs to compute setup or join"); tui = key == "--tui"; continue; }
             if (!key.starts_with('-'))
             { require((command == "setup" || command == "invite" || command == "join") && file.empty(), "unexpected argument: " + key + "; use compute " + command + " --help"); file = std::filesystem::path(reinterpret_cast<char8_t const*>(key.c_str())); continue; }
             require(i + 1 < argc, "missing value for " + key); std::string value = argv[++i];
@@ -249,36 +258,71 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
             else if (key == "--name")
             { require(command == "setup" || command == "init" || command == "invite" || command == "join", "--name belongs to compute setup, init, join or invite"); name = value; }
             else if (key == "--pool")
-            { require((command == "setup" || command == "join") && !value.empty(), "--pool requires a pairing pool ID"); selector = value; }
+            { require(command == "setup" || command == "join", "--pool belongs to compute setup or join"); validate_compute_pool_selector(value); selector = value; }
             else if (key == "--role")
             { require(command == "setup" && (value == "plotter" || value == "worker"), "--role requires plotter or worker on compute setup"); role = value; }
             else
-            { require(command == "configure" || command == "setup" || (command == "join" && (key == "--broker" || key == "--interface")),
+            { require(command == "configure" || command == "setup" || (command == "join" && (key == "--broker" || key == "--interface" || key == "--join-policy")),
                 "unknown option: " + key + "; use compute " + command + " --help"); settings.emplace_back(std::move(key), std::move(value)); }
         }
         output.validate();
+        bool const broker_selected = std::any_of(settings.begin(), settings.end(), [](auto const& setting) { return setting.first == "--broker"; });
+        require(!tui || (file.empty() && !broker_selected), "--tui browses saved and advertised pools; a direct broker or invitation selects a pool already");
         if (command == "setup")
         {
             require(selector.empty() || file.empty(), "--pool selects an advertised pool for fileless pairing");
-            auto identity = pool::load_pool(directory); bool const existed = identity.has_value();
+            auto primary = pool::load_pool(directory);
+            if (role.empty() && (tui || (!selector.empty() && (!primary || !primary->can_invite)))) role = "worker";
+            require(!tui || role == "worker", "use compute join --tui to add another pool to plotting, or compute setup --role worker --tui to offer compute");
+            auto identity = primary;
+            bool const selecting = role == "worker" && (tui || !selector.empty());
+            if (primary && !selecting && file.empty() && (role == "worker" || (role.empty() && !primary->can_invite)))
+                identity = pool::saved_worker_pool(*primary);
             auto initial = identity ? identity->defaults : pool::ComputeDefaults{};
             if (!identity) initial.worker_port = 18445;
+            if (selecting)
+            {
+                initial.worker_pool.clear();
+                if (!broker_selected) initial.broker.clear();
+            }
             auto defaults = configured(initial, settings);
-            if (!file.empty()) identity = pool::join_pool(file, directory, pool::JoinMode::Reuse);
-            else if (!identity && role == "worker") identity = pair_compute_machine(directory, defaults, name, "worker", selector);
+            if (!file.empty())
+            {
+                auto enrollment = defaults;
+                enrollment.worker_pool.clear();
+                if (!broker_selected) enrollment.broker.clear();
+                identity = pool::join_pool(file, directory, role == "plotter" ? pool::JoinMode::Reuse : pool::JoinMode::AddPool, enrollment);
+                defaults = configured(identity->defaults, settings);
+            }
+            else if (role == "worker" && (!identity || tui || !selector.empty()))
+            {
+                identity = pair_compute_machine(directory, defaults, name, "worker", selector, tui);
+                defaults = configured(identity->defaults, settings);
+            }
             else if (!identity) { require(selector.empty(), "use compute setup --role worker to pair a helper"); identity = pool::create_pool(directory, name); }
             if (!selector.empty()) require(identity->pool_id.starts_with(selector), "saved enrollment does not match --pool");
             if (role.empty()) role = identity->can_invite ? "plotter" : "worker";
-            bool const broker_selected = std::any_of(settings.begin(), settings.end(),
-                [](auto const& setting) { return setting.first == "--broker"; });
             auto const local_broker = "127.0.0.1:" + std::to_string(defaults.broker_port);
             auto const previous_broker = "127.0.0.1:" + std::to_string(identity->defaults.broker_port);
             bool const start_broker = role == "plotter" && !broker_selected &&
-                (!existed || defaults.broker == previous_broker || defaults.broker == local_broker);
+                (!primary || defaults.broker == previous_broker || defaults.broker == local_broker);
             if (start_broker) defaults.broker = local_broker;
-            bool const changed = defaults != identity->defaults;
+            if ((selecting || !file.empty()) && role == "worker" && primary && primary->pool_id == identity->pool_id)
+                defaults.worker_pool.clear();
+            bool changed = defaults != identity->defaults;
             if (changed) pool::configure_pool(*identity, defaults);
+            if (role == "worker" && primary && primary->pool_id != identity->pool_id)
+            {
+                // Keep the existing worker service and its machine limits. Broker routes belong to each enrollment.
+                auto local_settings = settings;
+                std::erase_if(local_settings, [](auto const& setting) { return setting.first == "--broker"; });
+                auto local = configured(primary->defaults, local_settings);
+                local.worker_pool = identity->pool_id;
+                if (local != primary->defaults) { pool::configure_pool(*primary, local); changed = true; }
+                defaults.worker_port = local.worker_port;
+            }
             std::cout << "Shared compute is configured for " << identity->name << ".\n";
+            if (role == "worker" && !output.quiet) std::cout << "Worker pool: " << identity->pool_id << '\n';
             if (!file.empty()) std::cout << "Delete the transferred invitation copies after joining.\n";
             if (role == "worker" || start_broker)
             {
@@ -293,7 +337,7 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
                     return run_compute_service(int(arguments.size()), arguments.data());
                 };
                 auto result = service("install");
-                if (!result && existed && changed) result = service("restart");
+                if (!result && primary && changed) result = service("restart");
                 if (result)
                 {
                     std::cerr << "Enrollment and resource settings are saved. Complete startup with xchplot2 compute service install --role "
@@ -317,7 +361,9 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
                 }
             }
             if (!output.quiet) std::cout << "Plot, fill and grow will discover enrolled workers automatically.\n"
-                << "On a new helper run xchplot2 compute worker, then approve its code on this machine.\n";
+                << "Broker enrollment policy: " << pool::pairing_policy_name(defaults.broker_policy) << ". "
+                << (defaults.broker_policy == pool::PairingPolicy::Invite ? "Create an invitation with xchplot2 compute invite."
+                                                                         : "On a new helper run xchplot2 compute worker.") << '\n';
             return 0;
         }
         if (command == "init")
@@ -334,9 +380,10 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
             require(selector.empty() || file.empty(), "--pool selects an advertised pool for fileless pairing");
             pool::ComputeDefaults initial;
             if (file.empty())
-                if (auto primary = pool::load_pool(directory)) initial.interfaces = primary->defaults.interfaces;
+                if (auto primary = pool::load_pool(directory))
+                { initial.interfaces = primary->defaults.interfaces; initial.join_policy = primary->defaults.join_policy; initial.discovery = primary->defaults.discovery; }
             initial = configured(initial, settings);
-            auto identity = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector) :
+            auto identity = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector, tui) :
                 pool::join_pool(file, directory, pool::JoinMode::AddPool, initial);
             auto defaults = configured(identity.defaults, settings);
             if (defaults != identity.defaults) pool::configure_pool(identity, defaults);

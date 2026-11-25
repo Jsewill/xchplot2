@@ -8,9 +8,14 @@
 
 namespace group_grow::pool
 {
+// In order of increasing restrictions, so either end can require more.
+enum class PairingPolicy : uint8_t { Open, Approve, Code, Invite };
+char const* pairing_policy_name(PairingPolicy);
+PairingPolicy parse_pairing_policy(std::string_view);
 struct ComputeDefaults
 {
     std::string broker;
+    std::string worker_pool; // Empty uses the primary enrollment for this machine's worker.
     std::vector<std::string> interfaces;
     uint32_t cpus = 0;
     uint32_t max_brokers = 128;
@@ -18,6 +23,7 @@ struct ComputeDefaults
     uint64_t host_bytes = 0, gpu_bytes = 0;
     std::string backend = "auto";
     bool discovery = true;
+    PairingPolicy broker_policy = PairingPolicy::Open, join_policy = PairingPolicy::Open;
     bool operator==(ComputeDefaults const&) const = default;
 };
 struct PoolIdentity
@@ -44,6 +50,7 @@ WorkerIntent load_worker_intent(PoolIdentity const&);
 void save_worker_intent(PoolIdentity const&, WorkerIntent);
 std::filesystem::path pool_directory();
 std::optional<PoolIdentity> load_pool(std::filesystem::path const&);
+PoolIdentity saved_worker_pool(PoolIdentity const& primary);
 PoolIdentity create_pool(std::filesystem::path const&, std::string const& name);
 void invite_pool(PoolIdentity const&, std::filesystem::path const& invitation, std::string const& name);
 enum class JoinMode { Create, Reuse, AddPool };
@@ -52,6 +59,8 @@ PoolIdentity join_pool(std::filesystem::path const& invitation, std::filesystem:
 struct PoolEnrollmentIssue { std::string pool_id, reason; };
 std::vector<PoolIdentity> additional_plotting_pools(std::filesystem::path const& directory, std::vector<PoolEnrollmentIssue>&);
 void configure_pool(PoolIdentity const&, ComputeDefaults const&);
+PairingPolicy saved_broker_policy(PoolIdentity const&);
+void configure_broker_policy(PoolIdentity const&, PairingPolicy);
 void validate_compute_defaults(ComputeDefaults const&);
 // Pairing carries a signed public-key request and an authority-signed
 // decision. Only the applicant holds its key. Its polling ticket is shared
@@ -59,6 +68,7 @@ void validate_compute_defaults(ComputeDefaults const&);
 struct PairingRequest
 {
     std::string pool_id, name, purpose, digest, reference, binding, commitment;
+    PairingPolicy policy = PairingPolicy::Code;
     uint64_t expires = 0;
     std::vector<uint8_t> encoded;
 };
@@ -69,16 +79,24 @@ struct PairingApplicant
     std::filesystem::path pending;
 };
 struct PairingDeclined : std::runtime_error { using std::runtime_error::runtime_error; };
+struct PairingRequirement : std::runtime_error
+{
+    explicit PairingRequirement(PairingPolicy value) : std::runtime_error(std::string("the signing broker requires enrollment policy ") + pairing_policy_name(value)), policy(value) {}
+    PairingPolicy policy;
+};
 inline constexpr uint32_t policy_limit = 262144, pairing_request_limit = 2048, pairing_decision_limit = 4096;
 inline constexpr uint32_t pairing_query_limit = 4 + 64 + 4 + pairing_request_limit;
 inline constexpr uint32_t pairing_reply_limit = 1 + 4 + pairing_decision_limit + 4 + policy_limit;
-enum class PairingReply : uint8_t { Pending, Decided, Error };
+enum class PairingReply : uint8_t { Pending, Decided, Error, Policy };
 PairingRequest read_pairing_request(std::span<uint8_t const>, std::string const& pool_id);
 PairingApplicant prepare_pairing(std::filesystem::path const& directory, std::string const& pool_id,
-    std::string const& name, std::string const& purpose);
+    std::string const& name, std::string const& purpose, PairingPolicy = PairingPolicy::Code);
 bool matches_pairing_code(PairingRequest const&, std::string_view code);
-std::vector<uint8_t> decide_pairing(PoolIdentity const&, PairingRequest const&, bool approve, std::string_view code = {});
-std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest const&, std::span<uint8_t const>, std::string_view applicant_code = {});
+std::vector<uint8_t> decide_pairing(PoolIdentity const&, PairingRequest const&, bool approve, std::string_view code = {},
+    PairingPolicy method = PairingPolicy::Code);
+std::vector<uint8_t> pairing_requirement(PoolIdentity const&, PairingRequest const&);
+std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest const&, std::span<uint8_t const>,
+    std::string_view applicant_code = {}, PairingPolicy minimum = PairingPolicy::Open);
 PoolIdentity finish_pairing(PairingApplicant const&, std::filesystem::path const&, JoinMode, ComputeDefaults const&,
     std::string const& ca_pem, std::span<uint8_t const> decision, std::span<uint8_t const> policy);
 std::string public_pool_authority(PoolIdentity const&);

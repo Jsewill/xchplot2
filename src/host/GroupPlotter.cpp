@@ -34,6 +34,7 @@
 #include "gpu/DeviceIds.hpp"
 #ifdef XCHPLOT2_GROUP_COMMANDS
 #include "host/ComputeSession.hpp"
+#include "host/ComputeDiscovery.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/GroupCalibrationProcess.hpp"
 #include "host/PlotFileWriterParallel.hpp"
@@ -196,6 +197,40 @@ std::shared_ptr<group_grow::WorkProgress> progress_activity(std::weak_ptr<Progre
 }
 std::string progress_waits(uint32_t mask);
 #ifdef XCHPLOT2_GROUP_COMMANDS
+class DashboardPoolBrowser
+{
+    std::unique_ptr<group_grow::pool::ComputeDiscovery> browser_;
+    std::chrono::steady_clock::time_point refresh_{};
+    std::string status_;
+public:
+    void update(group_grow::DashboardTerminal& dashboard, std::string const& directory)
+    {
+        namespace pool = group_grow::pool;
+        if (!dashboard.browsing_pools())
+        { browser_.reset(); status_.clear(); refresh_ = {}; return; }
+        if (std::chrono::steady_clock::now() < refresh_) return;
+        refresh_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        try
+        {
+            if (!browser_ && status_.empty())
+            {
+                auto member = pool::load_pool(directory.empty() ? pool::pool_directory() :
+                    fs::path(reinterpret_cast<char8_t const*>(directory.c_str())));
+                if (member && !member->defaults.discovery) status_ = "LAN discovery is off. Use compute discover on the helper to browse.";
+                else
+                {
+                    pool::DiscoveryOptions options;
+                    if (member) options.interfaces = member->defaults.interfaces;
+                    browser_ = std::make_unique<pool::ComputeDiscovery>(std::move(options));
+                }
+            }
+            auto status = browser_ ? browser_->status() : status_;
+            if (status == "LAN discovery active") status = "Looking for pools advertising on the LAN.";
+            dashboard.pool_choices(browser_ ? pool::pool_choices(browser_->pools()) : std::vector<pool::PoolChoice>{}, std::move(status));
+        }
+        catch (std::exception const& error) { status_ = error.what(); dashboard.pool_choices({}, status_); }
+    }
+};
 class DashboardPairingMonitor
 {
     std::unique_ptr<pos2gpu::PoolPairings> authority_;
@@ -211,6 +246,11 @@ public:
         {
             if (!initialized_) { authority_ = session.pairing_authority(); initialized_ = true; }
             if (!authority_) return;
+            if (auto policy = dashboard.take_broker_policy())
+            {
+                authority_->set_broker_policy(group_grow::pool::parse_pairing_policy(*policy));
+                result_ = "Saved broker enrollment policy."; refresh_ = {};
+            }
             if (auto decision = dashboard.take_pairing_decision())
             {
                 auto found = std::find_if(pending_.begin(), pending_.end(), [&](auto const& p) { return p.request.digest == decision->id; });
@@ -226,14 +266,16 @@ public:
             refresh_ = Clock::now() + std::chrono::seconds(2);
             pending_ = authority_->pending(Clock::now() + std::chrono::milliseconds(500));
             std::vector<group_grow::DashboardPairing> rows;
-            for (auto const& p : pending_) rows.push_back({p.request.digest, p.request.reference, p.request.name, p.request.purpose});
+            auto policy = authority_->broker_policy();
+            for (auto const& p : pending_) rows.push_back({p.request.digest, p.request.reference, p.request.name, p.request.purpose,
+                std::max(policy, p.request.policy) >= group_grow::pool::PairingPolicy::Code});
             auto status = result_;
             if (!authority_->diagnostic().empty())
             {
                 if (!status.empty()) status += " ";
                 status += authority_->diagnostic();
             }
-            dashboard.pairing_requests(std::move(rows), std::move(status));
+            dashboard.pairing_requests(std::move(rows), std::move(status), group_grow::pool::pairing_policy_name(policy));
         }
         catch (std::exception const& error)
         {
@@ -267,6 +309,8 @@ public:
             group_grow::DashboardFrame frame;
 #ifdef XCHPLOT2_GROUP_COMMANDS
             DashboardPairingMonitor pairing;
+            DashboardPoolBrowser pool_browser;
+            if (args_.dashboard) args_.dashboard->enable_pool_browser();
 #endif
             auto next_sample = std::chrono::steady_clock::now();
             std::unique_lock lock(mutex_);
@@ -275,8 +319,11 @@ public:
                 bool const drawn = args_.dashboard && args_.dashboard->active();
                 bool const keys = drawn && args_.dashboard->keys();
 #ifdef XCHPLOT2_GROUP_COMMANDS
-                if (drawn && args_.compute_session && args_.dashboard->interactive())
-                    pairing.update(*args_.dashboard, *args_.compute_session);
+                if (drawn && args_.dashboard->interactive())
+                {
+                    pool_browser.update(*args_.dashboard, args_.pool_directory);
+                    if (args_.compute_session) pairing.update(*args_.dashboard, *args_.compute_session);
+                }
 #endif
                 if (std::chrono::steady_clock::now() < next_sample)
                 {

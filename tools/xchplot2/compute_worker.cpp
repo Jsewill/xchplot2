@@ -39,8 +39,12 @@ void help(bool all)
 #ifdef XCHPLOT2_GROUP_COMMANDS
         "Usage: xchplot2 compute worker [OPTIONS]\n"
         "  Finds a nearby pool on first use, then offers compute until stopped.\n"
-        "  --pool ID               select a pool for first-time pairing\n"
-        "  --name NAME             name shown to the approving pool owner\n"
+        "  --list-pools            list nearby and saved pools, then exit (--json for scripts)\n"
+        "  --timeout-ms N          discovery window for --list-pools, default 2000 ms\n"
+        "  --pool ID               offer to this pool by ID or unique prefix\n"
+        "  --tui                   choose a pool interactively before offering compute\n"
+        "  --join-policy MODE      local minimum: open (default), approve, code or invite\n"
+        "  --name NAME             machine name shown on the broker\n"
         "  --join INVITATION       enroll and run this foreground worker for active plotting jobs\n"
         "  --broker HOST:PORT      direct broker; repeat for additional brokers\n"
         "  --directory DIR         saved compute setup directory\n"
@@ -94,6 +98,9 @@ int main(int argc, char** argv)
 #ifdef XCHPLOT2_GROUP_COMMANDS
         std::filesystem::path invitation;
         std::string selector, name;
+        bool tui = false, list_pools = false, json = false;
+        std::optional<unsigned> browse_ms;
+        std::optional<group_grow::pool::PairingPolicy> join_policy;
 #endif
         std::vector<std::string> interfaces;
         bool discover = true, discovery_set = false, backend_set = false, brokers_set = false;
@@ -103,13 +110,20 @@ int main(int argc, char** argv)
             std::string option(argv[i]);
             if (option == "--help" || option == "-h" || option == "--help-all") { help(option == "--help-all"); return 0; }
             if (output.parse(option)) continue;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            if (option == "--tui" || option == "--no-tui") { tui = option == "--tui"; continue; }
+            if (option == "--list-pools") { list_pools = true; continue; }
+            if (option == "--json" || option == "--no-json") { json = option == "--json"; continue; }
+#endif
             if (option == "--no-discovery") { discover = false; discovery_set = true; continue; }
             if (i + 1 == argc) throw std::runtime_error("missing value for " + option);
             auto const value = argv[++i];
             if (option == "--broker") config.brokers.push_back(group_grow::pool::parse_endpoint(value));
             else if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value));
 #ifdef XCHPLOT2_GROUP_COMMANDS
-            else if (option == "--pool") selector = value;
+            else if (option == "--pool") { pos2gpu::validate_compute_pool_selector(value); selector = value; }
+            else if (option == "--timeout-ms") browse_ms = small(value, option);
+            else if (option == "--join-policy") join_policy = group_grow::pool::parse_pairing_policy(value);
             else if (option == "--name") name = value;
             else if (option == "--join")
             {
@@ -162,30 +176,55 @@ int main(int argc, char** argv)
         if (observe_farming) config.local_harvester = std::move(chia_root);
         else if (!chia_root.empty() || config.farming_deadline_ms)
             throw std::runtime_error("--chia-root and --farming-deadline-ms require worker --harvester local");
-        std::optional<group_grow::pool::PoolIdentity> identity;
+        std::optional<group_grow::pool::PoolIdentity> identity, primary;
 #ifdef XCHPLOT2_GROUP_COMMANDS
+        auto enrollment = directory.empty() ? group_grow::pool::pool_directory() : directory;
+        bool explicit_tls = !config.tls.ca_file.empty() || !config.tls.cert_file.empty() || !config.tls.key_file.empty();
+        if ((tui || list_pools) && (explicit_tls || !invitation.empty() || !config.brokers.empty()))
+            throw std::runtime_error("choose LAN pool browsing, a direct --broker or private credentials");
+        if (list_pools)
+        {
+            if (!selector.empty()) throw std::runtime_error("--list-pools lists all choices; use --pool ID to start the worker");
+            auto saved = pos2gpu::saved_compute_pools(enrollment);
+            auto defaults = saved.empty() ? group_grow::pool::ComputeDefaults{} : saved.front().defaults;
+            if (!interfaces.empty()) defaults.interfaces = interfaces;
+            if (discovery_set) defaults.discovery = discover;
+            if (join_policy) defaults.join_policy = *join_policy;
+            return pos2gpu::list_compute_pools(defaults, saved, output, browse_ms.value_or(2000), json, tui, true);
+        }
+        if (json || browse_ms) throw std::runtime_error("worker --json and --timeout-ms belong with --list-pools");
+        if (!selector.empty() && explicit_tls) throw std::runtime_error("--pool uses saved enrollment or LAN pairing; explicit TLS credentials already select a pool");
         if (!invitation.empty())
         {
             if (!selector.empty()) throw std::runtime_error("choose a private invitation or a pool ID for pairing");
             if (!config.tls.ca_file.empty() || !config.tls.cert_file.empty() || !config.tls.key_file.empty())
                 throw std::runtime_error("--join cannot be combined with explicit TLS credentials");
-            identity = group_grow::pool::join_pool(invitation, directory.empty() ? group_grow::pool::pool_directory() : directory,
-                group_grow::pool::JoinMode::Reuse);
+            primary = group_grow::pool::load_pool(enrollment);
+            auto defaults = primary ? primary->defaults : group_grow::pool::ComputeDefaults{};
+            defaults.worker_pool.clear();
+            defaults.broker.clear();
+            if (join_policy) defaults.join_policy = *join_policy;
+            identity = group_grow::pool::join_pool(invitation, enrollment, group_grow::pool::JoinMode::AddPool, defaults);
             if (!output.quiet) std::cerr << "Using saved enrollment for " << identity->name
                 << ". Delete the transferred invitation copies after joining.\n";
         }
         else if (config.tls.ca_file.empty() && config.tls.cert_file.empty() && config.tls.key_file.empty())
         {
-            auto enrollment = directory.empty() ? group_grow::pool::pool_directory() : directory;
-            identity = group_grow::pool::load_pool(enrollment);
-            if (!identity)
+            primary = group_grow::pool::load_pool(enrollment);
+            if (primary && !tui && selector.empty()) identity = group_grow::pool::saved_worker_pool(*primary);
+            else
             {
-                group_grow::pool::ComputeDefaults defaults; defaults.interfaces = interfaces; defaults.discovery = discover; defaults.worker_port = 18445;
-                if (!config.brokers.empty())
-                    defaults.broker = group_grow::pool::endpoint_text(config.brokers.front());
-                identity = pos2gpu::pair_compute_machine(enrollment, defaults, name.empty() ? pos2gpu::compute_machine_name() : name, "worker", selector);
-                if (!output.quiet) std::cerr << "Enrolled in pool " << identity->pool_id.substr(0, 12)
-                    << ". To offer compute at login, use xchplot2 compute setup --role worker.\n";
+                auto defaults = primary ? primary->defaults : group_grow::pool::ComputeDefaults{};
+                defaults.worker_pool.clear();
+                if (!primary) defaults.worker_port = 18445;
+                if (!interfaces.empty()) defaults.interfaces = interfaces;
+                if (discovery_set) defaults.discovery = discover;
+                if (join_policy) defaults.join_policy = *join_policy;
+                defaults.broker = config.brokers.empty() ? "" : group_grow::pool::endpoint_text(config.brokers.front());
+                if (name.empty()) name = primary ? primary->name : pos2gpu::compute_machine_name();
+                identity = pos2gpu::pair_compute_machine(enrollment, defaults, name, "worker", selector, tui);
+                if (!output.quiet) std::cerr << "Offering to pool " << identity->pool_id.substr(0, 12)
+                    << ". To offer compute at login, use xchplot2 compute setup --role worker --pool " << identity->pool_id << ".\n";
             }
         }
         if (!selector.empty() && (!identity || !identity->pool_id.starts_with(selector)))
@@ -199,20 +238,21 @@ int main(int argc, char** argv)
             config.tls.ca_file = identity->tls.ca_file; config.tls.cert_file = identity->tls.cert_file; config.tls.key_file = identity->tls.key_file;
             config.tls.membership_directory = identity->tls.membership_directory;
             config.server_name = identity->server_name;
-            if (!backend_set) config.backend = identity->defaults.backend;
-            if (!brokers_set) config.max_brokers = identity->defaults.max_brokers;
-            if (!config.capacity.cpu_threads) config.capacity.cpu_threads = identity->defaults.cpus;
-            if (!config.capacity.host_bytes) config.capacity.host_bytes = identity->defaults.host_bytes;
-            if (!config.capacity.gpu_bytes) config.capacity.gpu_bytes = identity->defaults.gpu_bytes;
+            auto const& local = primary ? primary->defaults : identity->defaults;
+            if (!backend_set) config.backend = local.backend;
+            if (!brokers_set) config.max_brokers = local.max_brokers;
+            if (!config.capacity.cpu_threads) config.capacity.cpu_threads = local.cpus;
+            if (!config.capacity.host_bytes) config.capacity.host_bytes = local.host_bytes;
+            if (!config.capacity.gpu_bytes) config.capacity.gpu_bytes = local.gpu_bytes;
             if (config.brokers.empty() && !identity->defaults.broker.empty())
                 config.brokers.push_back(group_grow::pool::parse_endpoint(identity->defaults.broker));
             for (auto& broker : config.brokers) broker.server_name = identity->server_name;
-            if (config.listen.host.empty()) config.listen = {"::", identity->defaults.worker_port};
-            if (interfaces.empty()) interfaces = identity->defaults.interfaces;
+            if (config.listen.host.empty()) config.listen = {"::", local.worker_port};
+            if (interfaces.empty()) interfaces = local.interfaces;
             config.tls.listen_lan = interfaces.empty();
             config.tls.listen_interfaces = interfaces;
             config.tls.listen_interfaces.push_back("lo");
-            if (!discovery_set) discover = identity->defaults.discovery;
+            if (!discovery_set) discover = local.discovery;
             announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
             announcement.name = identity->name; announcement.server_name = identity->server_name; announcement.interfaces = interfaces;
             if (discover)
@@ -236,6 +276,9 @@ int main(int argc, char** argv)
             throw std::runtime_error("discovery is off; configure or supply a direct broker address");
         stopped = 0;
         std::signal(SIGINT, stop); std::signal(SIGTERM, stop);
+        // A profile can offer this machine to one pool at a time, including after switching enrollments.
+        auto profile_reservation = primary && identity && primary->pool_id != identity->pool_id ?
+            group_grow::WorkerService::reserve_identity(primary->tls.cert_file) : nullptr;
         config.identity_reservation = group_grow::WorkerService::reserve_identity(config.tls.cert_file);
         auto capacity = config.capacity;
         if (output.details())

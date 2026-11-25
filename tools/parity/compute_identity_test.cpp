@@ -65,6 +65,32 @@ int main()
             revoke_pool_member(issuer, member.node_id);
             rejects([&] { (void)decide_pairing(issuer, request.request, true, request.code); });
         }
+        {
+            auto issuer = create_pool(root / "open-issuer", "broker");
+            auto path = root / "open-helper";
+            auto ca = public_pool_authority(issuer);
+            auto open = prepare_pairing(path, issuer.pool_id, "helper", "worker", PairingPolicy::Open);
+            auto signed_open = decide_pairing(issuer, open.request, true, {}, PairingPolicy::Open);
+            ComputeDefaults stricter; stricter.join_policy = PairingPolicy::Approve;
+            rejects([&] { (void)finish_pairing(open, path, JoinMode::Reuse, stricter, ca, signed_open, pool_policy(issuer.tls.membership_directory)); });
+            auto guarded = prepare_pairing(path, issuer.pool_id, "helper", "worker", PairingPolicy::Approve);
+            require(guarded.ticket != open.ticket && guarded.request.policy == PairingPolicy::Approve, "changed enrollment reused a weaker request");
+            rejects([&] { (void)finish_pairing(open, path, JoinMode::Reuse, {}, ca, signed_open, pool_policy(issuer.tls.membership_directory)); });
+            auto altered = guarded.request; altered.policy = PairingPolicy::Open;
+            rejects([&] { (void)decide_pairing(issuer, altered, true, {}, PairingPolicy::Open); });
+            configure_broker_policy(issuer, PairingPolicy::Code);
+            auto resources = issuer.defaults; resources.cpus = 1; configure_pool(issuer, resources);
+            resources.cpus = 2; configure_pool(issuer, resources);
+            require(saved_broker_policy(issuer) == PairingPolicy::Code && load_pool(issuer.directory)->defaults.cpus == 2,
+                "editing resources changed the live enrollment policy");
+            rejects([&] { (void)decide_pairing(issuer, guarded.request, true, {}, PairingPolicy::Approve); });
+            configure_broker_policy(issuer, PairingPolicy::Invite);
+            rejects([&] { (void)decide_pairing(issuer, guarded.request, true, guarded.code); });
+            configure_broker_policy(issuer, PairingPolicy::Approve);
+            auto approval = decide_pairing(issuer, guarded.request, true, {}, PairingPolicy::Approve);
+            auto member = finish_pairing(guarded, path, JoinMode::Reuse, stricter, ca, approval, pool_policy(issuer.tls.membership_directory));
+            require(member.defaults.join_policy == PairingPolicy::Approve, "joined machine lost its local minimum");
+        }
         require(!load_pool(root / "missing"), "read-only pool lookup created a profile");
         auto authority = create_pool(root / "authority", "storage machine");
         require(authority.can_invite && !authority.node_id.empty() && !authority.authority_expired && !authority.certificate_expired &&
@@ -155,6 +181,26 @@ int main()
         legacy = *load_pool(worker.directory);
         require(legacy.defaults.max_brokers == 256 && legacy.defaults.broker_port == 18444 && legacy.defaults.worker_port == 0,
             "v2 profile changed its listener behavior");
+        auto v3 = v2; v3.replace(0, 18, "xchplot2-compute-3"); v3.insert(resources + 4, " 23456 23457");
+        { std::ofstream output(worker.directory / "profile"); output << v3; }
+        legacy = *load_pool(worker.directory);
+        require(legacy.defaults.broker_policy == PairingPolicy::Open && legacy.defaults.join_policy == PairingPolicy::Open &&
+            legacy.defaults.broker_port == 23456 && legacy.defaults.worker_port == 23457 && legacy.defaults.interfaces == defaults.interfaces,
+            "v3 profile lost routes or did not inherit open enrollment");
+        auto v4 = v3; v4.replace(0, 18, "xchplot2-compute-4"); v4.insert(v4.find('\n', resources), " approve code");
+        { std::ofstream output(worker.directory / "profile"); output << v4; }
+        legacy = *load_pool(worker.directory);
+        require(saved_worker_pool(legacy).pool_id == worker.pool_id && legacy.defaults.join_policy == PairingPolicy::Code &&
+            legacy.defaults.broker_policy == PairingPolicy::Approve && legacy.defaults.interfaces == defaults.interfaces,
+            "v4 profile changed its worker pool, enrollment restrictions or interfaces");
+        auto other = create_pool(root / "other-pool", "other");
+        auto second_invitation = root / "other-worker.invite"; invite_pool(other, second_invitation, worker.name);
+        auto secondary = join_pool(second_invitation, worker.directory, JoinMode::AddPool);
+        auto preferred = legacy.defaults; preferred.worker_pool = secondary.pool_id;
+        configure_pool(legacy, preferred);
+        require(saved_worker_pool(*load_pool(worker.directory)).node_id == secondary.node_id &&
+            load_pool(worker.directory)->node_id == worker.node_id, "saved worker selection replaced the primary identity");
+        preferred.worker_pool = "../other-pool"; rejects([&] { configure_pool(legacy, preferred); });
 #ifdef _WIN32
         auto key_path = std::filesystem::path(reinterpret_cast<char8_t const*>(worker.tls.key_file.c_str()));
         auto key = pos2gpu::create_private_file_handle(key_path, GENERIC_READ, OPEN_EXISTING); ::CloseHandle(key);

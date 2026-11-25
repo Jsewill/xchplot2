@@ -131,15 +131,22 @@ shared job. You can add a helper while the plotter is running.
 
 1. On the helper, run `xchplot2 compute worker` for this session or
    `xchplot2 compute setup --role worker` to run it in the background.
-2. On the machine that created the pool, press `a` in the plotting dashboard.
-   Select the helper and enter the code shown on its screen to approve it.
-   From a terminal, use `xchplot2 compute approve CODE`.
-3. Open **Workers** to see when the helper becomes eligible and when it
+2. A new helper that finds one eligible pool joins automatically under the
+   default `open` policy. To choose for yourself, run `xchplot2 compute worker --tui`.
+   You can also list choices with `xchplot2 compute worker --list-pools` and
+   start the helper with `xchplot2 compute worker --pool ID`.
+3. Open **Workers** on the plotting host to see when the helper becomes eligible and when it
    delivers its first validated work. The helper reuses its enrollment on
    subsequent starts.
 
-To bring an additional pool into a running fill, run `xchplot2 compute join`
-on the plotting machine and approve its code on that pool's creator.
+Any machine that can reach an open broker can request membership. To require
+approval, set `xchplot2 compute configure --broker-policy approve` or press
+`a`, then `p`, in the broker's plotting dashboard. A helper can set its own
+minimum with `--join-policy`. The stricter setting wins.
+[Enrollment policies](REFERENCE.md#shared-compute)
+
+To bring another pool into a running fill, run `xchplot2 compute join --pool ID`
+on the plotting machine. It follows the same enrollment policies.
 
 For one group, one drive or a whole farm, the scheduler aims to finish the
 last requested file as soon as possible. It uses observed generation,

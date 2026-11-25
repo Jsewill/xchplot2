@@ -24,6 +24,23 @@
 
 namespace group_grow::pool
 {
+char const* pairing_policy_name(PairingPolicy policy)
+{
+    switch (policy)
+    {
+    case PairingPolicy::Open: return "open";
+    case PairingPolicy::Approve: return "approve";
+    case PairingPolicy::Code: return "code";
+    case PairingPolicy::Invite: return "invite";
+    }
+    throw std::invalid_argument("invalid pairing policy");
+}
+PairingPolicy parse_pairing_policy(std::string_view text)
+{
+    for (auto policy : {PairingPolicy::Open, PairingPolicy::Approve, PairingPolicy::Code, PairingPolicy::Invite})
+        if (text == pairing_policy_name(policy)) return policy;
+    throw std::invalid_argument("pairing policy must be open, approve, code or invite");
+}
 namespace
 {
 namespace fs = std::filesystem;
@@ -232,6 +249,9 @@ void validate_node(std::string const& node)
 { require(node.size() == 32 && node.find_first_not_of("0123456789abcdef") == node.npos, "invalid pool node identity"); }
 void validate_defaults(ComputeDefaults const& value)
 {
+    require(value.worker_pool.empty() || (value.worker_pool.size() == 64 &&
+        value.worker_pool.find_first_not_of("0123456789abcdef") == value.worker_pool.npos), "invalid saved worker pool ID");
+    require(value.broker_policy <= PairingPolicy::Invite && value.join_policy <= PairingPolicy::Invite, "invalid saved enrollment policy");
     if (!value.broker.empty()) (void)parse_endpoint(value.broker);
     require(value.cpus <= 1024 && value.max_brokers && value.max_brokers <= 4096 &&
         value.broker_port && (!value.worker_port || value.worker_port != value.broker_port) &&
@@ -251,10 +271,12 @@ std::string profile(std::string const& name, std::string const& node, ComputeDef
 {
     validate_name(name); validate_node(node); validate_defaults(defaults);
     std::ostringstream output;
-    output << "xchplot2-compute-3\n" << std::quoted(name) << ' ' << node << '\n'
+    output << "xchplot2-compute-5\n" << std::quoted(name) << ' ' << node << '\n'
         << std::quoted(defaults.broker) << ' ' << defaults.cpus << ' ' << defaults.host_bytes << ' '
         << defaults.gpu_bytes << ' ' << defaults.backend << ' ' << defaults.discovery << ' ' << defaults.max_brokers
-        << ' ' << defaults.broker_port << ' ' << defaults.worker_port << '\n';
+        << ' ' << defaults.broker_port << ' ' << defaults.worker_port
+        << ' ' << pairing_policy_name(defaults.broker_policy) << ' ' << pairing_policy_name(defaults.join_policy)
+        << ' ' << std::quoted(defaults.worker_pool) << '\n';
     for (auto const& item : defaults.interfaces) output << std::quoted(item) << '\n';
     return output.str();
 }
@@ -567,18 +589,24 @@ static bool private_directory_exists(fs::path const& directory)
 #endif
     return true;
 }
-std::optional<PoolIdentity> load_pool(fs::path const& directory)
+static PoolIdentity read_profile(fs::path const& directory)
 {
-    if (!private_directory_exists(directory)) return {};
     PoolIdentity result; result.directory = directory;
     std::istringstream input(read_private(directory / "profile")); std::string version;
     auto& defaults = result.defaults;
     require(bool(input >> version >> std::quoted(result.name) >> result.node_id >> std::quoted(defaults.broker)
         >> defaults.cpus >> defaults.host_bytes >> defaults.gpu_bytes >> defaults.backend >> defaults.discovery) &&
-        (version == "xchplot2-compute-1" || version == "xchplot2-compute-2" || version == "xchplot2-compute-3"), "invalid saved pool profile");
+        (version == "xchplot2-compute-1" || version == "xchplot2-compute-2" || version == "xchplot2-compute-3" ||
+         version == "xchplot2-compute-4" || version == "xchplot2-compute-5"), "invalid saved pool profile");
     if (version != "xchplot2-compute-1") require(bool(input >> defaults.max_brokers), "invalid saved compute broker limit");
-    if (version == "xchplot2-compute-3")
+    if (version != "xchplot2-compute-1" && version != "xchplot2-compute-2")
         require(bool(input >> defaults.broker_port >> defaults.worker_port), "invalid saved compute listener ports");
+    if (version == "xchplot2-compute-4" || version == "xchplot2-compute-5")
+    {
+        std::string broker, join; require(bool(input >> broker >> join), "missing saved enrollment policy");
+        defaults.broker_policy = parse_pairing_policy(broker); defaults.join_policy = parse_pairing_policy(join);
+    }
+    if (version == "xchplot2-compute-5") require(bool(input >> std::quoted(defaults.worker_pool)), "missing saved worker pool");
     input >> std::ws;
     while (input.peek() != std::char_traits<char>::eof())
     {
@@ -586,6 +614,12 @@ std::optional<PoolIdentity> load_pool(fs::path const& directory)
         defaults.interfaces.push_back(std::move(name)); input >> std::ws;
     }
     validate_name(result.name); validate_node(result.node_id); validate_defaults(defaults);
+    return result;
+}
+std::optional<PoolIdentity> load_pool(fs::path const& directory)
+{
+    if (!private_directory_exists(directory)) return {};
+    auto result = read_profile(directory);
     auto ca = read_certificate(read_private(directory / "ca.pem"));
     auto identity = saved_identity(directory); validate_identity(ca.get(), identity, result.node_id, true);
     result.certificate_expired = X509_cmp_current_time(X509_get0_notAfter(identity.cert.get())) <= 0 ||
@@ -598,6 +632,14 @@ std::optional<PoolIdentity> load_pool(fs::path const& directory)
         path_text(directory / (bundled ? "credentials.pem" : "key.pem"))};
     result.tls.membership_directory = path_text(directory); result.policy_generation = saved_policy(directory, ca.get()).generation;
     result.can_invite = fs::exists(directory / "authority.key"); return result;
+}
+PoolIdentity saved_worker_pool(PoolIdentity const& primary)
+{
+    auto const& id = primary.defaults.worker_pool;
+    if (id.empty() || id == primary.pool_id) return primary;
+    auto member = load_pool(primary.directory / ("pool-" + id));
+    require(member && member->pool_id == id, "saved worker pool is unavailable; select a pool with compute setup --role worker --tui");
+    return std::move(*member);
 }
 PoolIdentity create_pool(fs::path const& directory, std::string const& name)
 {
@@ -700,10 +742,13 @@ PairingRequest decode_pairing(std::span<uint8_t const> encoded, std::string cons
     require(encoded.size() <= pairing_request_limit, "oversized pairing request");
     Reader envelope(encoded); auto body = envelope.bytes(pairing_request_limit); auto sig = envelope.bytes(128); envelope.finish();
     Reader in(body); PairingRequest result;
-    require(in.string(32) == "xchplot2-pair-1" && in.string(64) == pool_id, "pairing request belongs to another pool");
+    auto version = in.string(32);
+    require((version == "xchplot2-pair-1" || version == "xchplot2-pair-2") && in.string(64) == pool_id, "pairing request belongs to another pool");
     result.pool_id = pool_id; result.name = in.string(64); validate_name(result.name);
     result.purpose = in.string(16); require(result.purpose == "worker" || result.purpose == "plotter", "invalid pairing purpose");
     result.expires = in.u64(); check_pairing_time(result.expires);
+    if (version == "xchplot2-pair-2") result.policy = PairingPolicy(in.u8());
+    require(result.policy < PairingPolicy::Invite, "invalid policy for network enrollment");
     auto der = in.bytes(256); result.binding = digest(body.first(body.size() - in.remaining()));
     result.commitment = in.string(64); in.finish();
     require(result.commitment.size() == 64 && result.commitment.find_first_not_of("0123456789abcdef") == result.commitment.npos, "invalid pairing commitment");
@@ -724,9 +769,10 @@ bool matches_pairing_code(PairingRequest const& request, std::string_view code)
 { return pairing_confirmation("xchplot2-pair-request", request.binding, code) == request.commitment; }
 std::string public_pool_authority(PoolIdentity const& member)
 { return read_private(member.directory / "ca.pem"); }
-PairingApplicant prepare_pairing(fs::path const& directory, std::string const& pool_id, std::string const& name, std::string const& purpose)
+PairingApplicant prepare_pairing(fs::path const& directory, std::string const& pool_id, std::string const& name, std::string const& purpose, PairingPolicy policy)
 {
     validate_name(name);
+    require(policy < PairingPolicy::Invite, "invitation required for enrollment");
     require(pool_id.size() == 64 && pool_id.find_first_not_of("0123456789abcdef") == pool_id.npos, "invalid pairing pool ID");
     auto state = fs::absolute(directory).lexically_normal();
     if (!state.has_filename()) state = state.parent_path();
@@ -754,15 +800,17 @@ PairingApplicant prepare_pairing(fs::path const& directory, std::string const& p
             applicant.request = read_pairing_request(in.bytes(pairing_request_limit), pool_id); applicant.code = in.string(19); in.finish();
             require(matches_pairing_code(applicant.request, applicant.code), "saved pairing code belongs to another request");
             require(applicant.request.name == name && applicant.request.purpose == purpose, "another pairing request for this pool is pending on this machine");
-            return applicant;
+            if (applicant.request.policy >= policy) return applicant;
         }
         remove_file(applicant.pending);
     }
     Key key(EVP_EC_gen("prime256v1"), EVP_PKEY_free); require(bool(key), "cannot generate pairing key");
     std::array<unsigned char, 256> der{}; auto dest = der.data();
     auto size = i2d_PUBKEY(key.get(), nullptr); require(size > 0 && size <= int(der.size()) && i2d_PUBKEY(key.get(), &dest) == size, "cannot encode pairing public key");
-    Writer body(pairing_request_limit); body.string("xchplot2-pair-1"); body.string(pool_id); body.string(name); body.string(purpose);
-    body.u64(pairing_now() + 300); body.bytes(std::span(der).first(size));
+    Writer body(pairing_request_limit); body.string(policy == PairingPolicy::Code ? "xchplot2-pair-1" : "xchplot2-pair-2");
+    body.string(pool_id); body.string(name); body.string(purpose); body.u64(pairing_now() + 300);
+    if (policy != PairingPolicy::Code) body.u8(uint8_t(policy));
+    body.bytes(std::span(der).first(size));
     applicant.code = pairing_code(random_token());
     body.string(pairing_confirmation("xchplot2-pair-request", digest(body.data()), applicant.code));
     applicant.request = read_pairing_request(signed_data(body.data(), key.get()), pool_id);
@@ -771,11 +819,17 @@ PairingApplicant prepare_pairing(fs::path const& directory, std::string const& p
     record.string(applicant.ticket); record.bytes(applicant.request.encoded); record.string(applicant.code); export_private(applicant.pending, record.data());
     return applicant;
 }
-std::vector<uint8_t> decide_pairing(PoolIdentity const& pool, PairingRequest const& offered, bool approve, std::string_view code)
+std::vector<uint8_t> decide_pairing(PoolIdentity const& pool, PairingRequest const& offered, bool approve, std::string_view code, PairingPolicy method)
 {
     Key key(nullptr, EVP_PKEY_free); auto request = decode_pairing(offered.encoded, pool.pool_id, &key);
-    require(!approve || matches_pairing_code(request, code), "the code does not match this machine's pairing request");
+    require(!approve || (method >= request.policy && method < PairingPolicy::Invite), "approval does not meet the machine's enrollment policy");
+    require(!approve || method != PairingPolicy::Code || matches_pairing_code(request, code), "the code does not match this machine's pairing request");
     PoolLock lock(pool.directory); auto ca = authority_identity(pool);
+    if (approve)
+    {
+        auto minimum = saved_broker_policy(pool);
+        if (method < minimum) throw PairingRequirement(minimum);
+    }
     auto const node = request.digest.substr(0, 32);
     auto const path = pool.directory / ("paired-" + node);
     auto leaf = read_private(path, true);
@@ -808,22 +862,44 @@ std::vector<uint8_t> decide_pairing(PoolIdentity const& pool, PairingRequest con
         if (leaf.empty()) export_private(path, bytes(std::string(declined)));
         leaf.clear();
     }
-    Writer decision(pairing_decision_limit); decision.string("xchplot2-pair-decision-1"); decision.string(pool.pool_id);
+    Writer decision(pairing_decision_limit);
+    bool with_code = !approve || method == PairingPolicy::Code;
+    decision.string(with_code ? "xchplot2-pair-decision-1" : "xchplot2-pair-decision-2"); decision.string(pool.pool_id);
     decision.string(request.digest); decision.string(leaf);
-    decision.string(approve ? pairing_confirmation("xchplot2-pair-approved", request.digest, code) : "");
+    if (!with_code) decision.u8(uint8_t(method));
+    decision.string(approve && with_code ? pairing_confirmation("xchplot2-pair-approved", request.digest, code) : "");
     return signed_data(decision.data(), ca.key.get());
 }
-std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest const& request, std::span<uint8_t const> encoded, std::string_view applicant_code)
+std::vector<uint8_t> pairing_requirement(PoolIdentity const& pool, PairingRequest const& offered)
+{
+    auto request = read_pairing_request(offered.encoded, pool.pool_id);
+    PoolLock lock(pool.directory); auto minimum = saved_broker_policy(pool);
+    require(minimum > request.policy, "the request already meets the signing broker's enrollment policy");
+    Writer out(pairing_decision_limit); out.string("xchplot2-pair-requirement-1"); out.string(pool.pool_id);
+    out.string(request.digest); out.u8(uint8_t(minimum));
+    return signed_data(out.data(), authority_identity(pool).key.get());
+}
+std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest const& request, std::span<uint8_t const> encoded,
+    std::string_view applicant_code, PairingPolicy minimum)
 {
     auto ca = read_certificate(ca_pem); Reader envelope(encoded);
     auto body = envelope.bytes(pairing_decision_limit); auto sig = envelope.bytes(128); envelope.finish();
     verify_signature(X509_get0_pubkey(ca.get()), body, sig);
     Reader in(body);
-    require(in.string(32) == "xchplot2-pair-decision-1" && in.string(64) == fingerprint(ca.get()) &&
+    auto version = in.string(32);
+    require((version == "xchplot2-pair-decision-1" || version == "xchplot2-pair-decision-2" || version == "xchplot2-pair-requirement-1") && in.string(64) == fingerprint(ca.get()) &&
         request.pool_id == fingerprint(ca.get()) && in.string(64) == request.digest, "decision belongs to another pool or pairing request");
-    auto leaf = in.string(2048); auto proof = in.string(64); in.finish();
-    require(leaf.empty() ? proof.empty() : proof.size() == 64, "invalid pairing decision");
-    if (!leaf.empty() && !applicant_code.empty())
+    if (version == "xchplot2-pair-requirement-1")
+    {
+        auto required = PairingPolicy(in.u8()); in.finish();
+        require(required > request.policy && required <= PairingPolicy::Invite, "invalid signing broker enrollment requirement");
+        throw PairingRequirement(required);
+    }
+    auto leaf = in.string(2048); auto method = version == "xchplot2-pair-decision-1" ? PairingPolicy::Code : PairingPolicy(in.u8());
+    auto proof = in.string(64); in.finish();
+    require(method < PairingPolicy::Invite && proof.size() == (!leaf.empty() && method == PairingPolicy::Code ? 64u : 0u), "invalid pairing decision");
+    require(leaf.empty() || method >= std::max(minimum, request.policy), "approval does not meet the required enrollment policy");
+    if (!leaf.empty() && method == PairingPolicy::Code && !applicant_code.empty())
         require(proof == pairing_confirmation("xchplot2-pair-approved", request.digest, applicant_code),
             "the pool did not confirm the code displayed on this machine");
     return leaf;
@@ -833,7 +909,7 @@ PoolIdentity finish_pairing(PairingApplicant const& applicant, fs::path const& d
 {
     auto const& req = applicant.request; check_pairing_time(req.expires);
     require(matches_pairing_code(req, applicant.code), "missing or incorrect local pairing code");
-    auto leaf = verify_pairing_decision(ca_pem, req, decision, applicant.code);
+    auto leaf = verify_pairing_decision(ca_pem, req, decision, applicant.code, defaults.join_policy);
     PoolLock lock(applicant.pending.parent_path());
     auto saved = read_private(applicant.pending, true);
     if (!saved.empty())
@@ -881,7 +957,7 @@ bool load_bundled_tls_identity(TlsOptions const& options, SSL_CTX* context)
         "cannot load matching network TLS certificate and key");
     return true;
 }
-void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
+static void write_profile(PoolIdentity const& pool, ComputeDefaults const& defaults)
 {
     auto encoded = profile(pool.name, pool.node_id, defaults);
     auto temporary = pool.directory / ("profile.partial." + random_token());
@@ -891,6 +967,25 @@ void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
         replace_file(temporary, pool.directory / "profile");
     }
     catch (...) { std::error_code ignored; fs::remove(temporary, ignored); throw; }
+}
+void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
+{
+    PoolLock lock(pool.directory);
+    auto current = read_profile(pool.directory).defaults;
+    auto merged = defaults;
+    // An unrelated resource edit may have started before a live policy change.
+    if (defaults.broker_policy == pool.defaults.broker_policy) merged.broker_policy = current.broker_policy;
+    if (defaults.join_policy == pool.defaults.join_policy) merged.join_policy = current.join_policy;
+    if (defaults.worker_pool == pool.defaults.worker_pool) merged.worker_pool = current.worker_pool;
+    write_profile(pool, merged);
+}
+PairingPolicy saved_broker_policy(PoolIdentity const& pool)
+{ return read_profile(pool.directory).defaults.broker_policy; }
+void configure_broker_policy(PoolIdentity const& pool, PairingPolicy policy)
+{
+    PoolLock lock(pool.directory);
+    auto current = read_profile(pool.directory); current.defaults.broker_policy = policy;
+    write_profile(current, current.defaults);
 }
 WorkerIntent load_worker_intent(PoolIdentity const& pool)
 {

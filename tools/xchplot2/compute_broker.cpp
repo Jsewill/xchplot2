@@ -11,6 +11,7 @@
 
 #ifdef XCHPLOT2_GROUP_COMMANDS
 #include "group_commands.hpp"
+#include "host/ComputeSession.hpp"
 #endif
 
 namespace
@@ -39,7 +40,8 @@ void help(bool all)
         "  --listen HOST:PORT   override the saved broker port (default 18444)\n"
         "  --interface NAME     sharing/discovery interface; repeat for more\n"
         "  --discovery on|off   LAN advertising, default from saved setup\n"
-        "  --pairing on|off     accept requests for approval, defaults to LAN advertising setting\n"
+        "  --pairing on|off     accept enrollment requests, defaults to LAN advertising setting\n"
+        "  --broker-policy MODE set saved minimum: open (default), approve, code or invite\n"
 #else
         "Usage: pos2_pr118_pool --listen HOST:PORT --tls-ca FILE --tls-cert FILE --tls-key FILE [OPTIONS]\n"
 #endif
@@ -71,6 +73,7 @@ int main(int argc, char** argv) try
     std::filesystem::path directory; std::vector<std::string> interfaces;
     bool discover = true, discovery_set = false;
     std::optional<bool> pairing;
+    std::optional<group_grow::pool::PairingPolicy> broker_policy;
     pos2gpu::ComputeOutputOptions output;
     for (int i = 1; i < argc; ++i)
     {
@@ -93,6 +96,7 @@ int main(int argc, char** argv) try
             if (value != "on" && value != "off") throw std::runtime_error("--pairing requires on or off");
             pairing = value == "on";
         }
+        else if (key == "--broker-policy") broker_policy = group_grow::pool::parse_pairing_policy(value);
         else if (key == "--tls-ca") options.tls.ca_file = value;
         else if (key == "--tls-cert") options.tls.cert_file = value;
         else if (key == "--tls-key") options.tls.key_file = value;
@@ -146,20 +150,41 @@ int main(int argc, char** argv) try
     if (output.details())
         std::cerr << "Broker limits: " << options.max_workers << " workers, " << options.max_owners << " owners, "
             << options.max_tasks << " task records; lease " << options.lease_ms << " ms\n";
-    if (pairing.value_or(false) && !identity) throw std::runtime_error("pairing requires a saved pool enrollment");
-    bool const allow_pairing = identity && pairing.value_or(discover);
+    if ((pairing.value_or(false) || broker_policy) && !identity) throw std::runtime_error("pairing requires a saved pool enrollment");
+    if (broker_policy) group_grow::pool::configure_broker_policy(*identity, *broker_policy);
+    bool const allow_pairing = identity && pairing.value_or(discover || broker_policy.has_value());
     options.tls.pairing_listener = allow_pairing;
     group_grow::pool::BrokerServer server(std::move(options)); auto const endpoint = server.endpoint();
-    std::unique_ptr<group_grow::pool::ComputeDiscovery> discovery;
+    std::shared_ptr<group_grow::pool::ComputeDiscovery> discovery;
     if (identity && discover)
     {
         group_grow::pool::DiscoveryOptions announcement; announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
         announcement.name = identity->name; announcement.server_name = identity->server_name; announcement.interfaces = interfaces;
         announcement.role = "broker"; announcement.endpoint = endpoint; announcement.pairing = allow_pairing;
-        discovery = std::make_unique<group_grow::pool::ComputeDiscovery>(std::move(announcement));
+        if (allow_pairing) announcement.broker_policy = [member = *identity] { return group_grow::pool::saved_broker_policy(member); };
+        discovery = std::make_shared<group_grow::pool::ComputeDiscovery>(std::move(announcement));
         if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
     }
-    if (!output.quiet) std::cout << "Network-compute broker listening on " << endpoint.host << ':' << endpoint.port << '\n' << std::flush;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    std::jthread relays;
+    if (allow_pairing && identity->can_invite)
+    {
+        std::vector<group_grow::pool::Endpoint> direct;
+        if (!identity->defaults.broker.empty())
+        {
+            auto route = group_grow::pool::parse_endpoint(identity->defaults.broker);
+            bool const local = route.host == "127.0.0.1" || route.host == "::1" || route.host == "localhost" || route.host == endpoint.host;
+            if (!local || route.port != endpoint.port) direct.push_back(std::move(route));
+        }
+        relays = pos2gpu::PoolPairings::serve_relays(*identity, discovery, std::move(direct));
+    }
+#endif
+    if (!output.quiet)
+    {
+        std::cout << "Network-compute broker listening on " << endpoint.host << ':' << endpoint.port << '\n';
+        if (allow_pairing) std::cout << "Enrollment policy: " << group_grow::pool::pairing_policy_name(group_grow::pool::saved_broker_policy(*identity)) << '\n';
+        std::cout << std::flush;
+    }
     server.serve(stopping); return 0;
 }
 catch (std::exception const& error) { std::cerr << "compute broker: " << error.what() << '\n'; return 1; }

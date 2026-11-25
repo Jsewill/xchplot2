@@ -442,7 +442,7 @@ struct ComputeDiscovery::Impl
     {
         if (options.role.empty()) return;
         mdns_record_t ptr{}; ptr.name = view(service); ptr.type = MDNS_RECORDTYPE_PTR; ptr.data.ptr.name = view(instance); ptr.ttl = 30;
-        std::array<mdns_record_t, 6> extra{};
+        std::array<mdns_record_t, 7> extra{};
         auto& srv = extra[0]; srv.name = view(instance); srv.type = MDNS_RECORDTYPE_SRV;
         srv.data.srv.name = view(hostname); srv.data.srv.port = options.endpoint.port; srv.ttl = 30;
         auto& ip = extra[1]; ip.name = view(hostname); ip.ttl = 30;
@@ -456,7 +456,15 @@ struct ComputeDiscovery::Impl
         extra[3].data.txt = {view("name"), view(options.name)};
         extra[4].data.txt = {view("version"), view(version)};
         extra[5].data.txt = {view("pair"), view("1")};
-        socket.publish(ptr, std::span(extra).first(options.pairing ? 6 : 5), goodbye, peer, peer_size, query_id, query_type, query_name);
+        size_t count = options.pairing ? 6 : 5;
+        if (options.pairing && options.broker_policy)
+        {
+            auto policy = PairingPolicy::Invite;
+            try { policy = options.broker_policy(); } catch (std::exception const&) {}
+            if (policy == PairingPolicy::Invite) extra[5].data.txt.value = view("0");
+            extra[6].data.txt = {view("policy"), view(pairing_policy_name(policy))}; count = 7;
+        }
+        socket.publish(ptr, std::span(extra).first(count), goodbye, peer, peer_size, query_id, query_type, query_name);
     }
     void receive(Socket const& socket)
     {
@@ -567,6 +575,7 @@ struct ComputeDiscovery::Impl
                 auto count = mdns_record_parse_txt(bytes.data(), bytes.size(), data_offset, length, fields.data(), fields.size());
                 std::string pool, protocol, label;
                 bool pairing = false;
+                std::optional<PairingPolicy> policy;
                 for (size_t j = 0; j < count; ++j)
                 {
                     auto field = text(fields[j].key), value = text(fields[j].value);
@@ -574,12 +583,14 @@ struct ComputeDiscovery::Impl
                     else if (field == "version") protocol = value;
                     else if (field == "name") label = value;
                     else if (field == "pair") pairing = value == "1";
+                    else if (field == "policy") policy = parse_pairing_policy(value);
                 }
                 bool const matches_pool = options.pool_id.empty() ?
                     pool.size() == 64 && pool.find_first_not_of("0123456789abcdef") == pool.npos : pool == options.pool_id;
                 candidate.matching = matches_pool && protocol == version;
                 candidate.service.pool_id = std::move(pool);
                 candidate.service.pairing = pairing;
+                candidate.service.policy = policy;
                 if (label.size() > 64 || std::any_of(label.begin(), label.end(), [](unsigned char c) { return c < 32 || c == 127; }))
                     label = "unnamed machine";
                 candidate.service.name = std::move(label); candidate.txt_expires = expires;
@@ -644,6 +655,66 @@ struct ComputeDiscovery::Impl
 ComputeDiscovery::ComputeDiscovery(DiscoveryOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
 ComputeDiscovery::~ComputeDiscovery() = default;
 std::vector<DiscoveredCompute> ComputeDiscovery::services() const { return impl_->services(); }
+AdvertisedPools ComputeDiscovery::pools() const
+{
+    AdvertisedPools result;
+    for (auto const& service : services())
+    {
+        if (service.role != "broker") continue;
+        auto& broker = result[service.pool_id].brokers[{service.name, service.instance}];
+        if (std::find(broker.endpoints.begin(), broker.endpoints.end(), service.endpoint) == broker.endpoints.end())
+            broker.endpoints.push_back(service.endpoint);
+        broker.pairing |= service.pairing;
+        if (service.policy) broker.policy = service.policy;
+    }
+    return result;
+}
+std::vector<Endpoint> AdvertisedPool::pairing_routes() const
+{
+    std::vector<Endpoint> result;
+    for (auto const& [key, broker] : brokers)
+        if (broker.pairing && broker.policy != PairingPolicy::Invite)
+            for (auto const& endpoint : broker.endpoints)
+                if (std::find(result.begin(), result.end(), endpoint) == result.end()) result.push_back(endpoint);
+    return result;
+}
+std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::span<PoolIdentity const> saved, PairingPolicy minimum)
+{
+    std::map<std::string, PoolChoice> choices;
+    for (auto const& member : saved)
+    {
+        auto const& primary = saved.front();
+        bool preferred = member.pool_id == (primary.defaults.worker_pool.empty() ? primary.pool_id : primary.defaults.worker_pool);
+        choices[member.pool_id] = {member.pool_id, "Saved pool", member.defaults.broker, "enrolled", true, false, preferred};
+    }
+    for (auto const& [id, pool] : advertised)
+    {
+        auto& row = choices[id]; row.id = id;
+        auto accepting = [](auto const& item) { return item.second.pairing && item.second.policy != PairingPolicy::Invite; };
+        auto selected = std::find_if(pool.brokers.begin(), pool.brokers.end(), accepting);
+        if (selected == pool.brokers.end()) selected = pool.brokers.begin();
+        auto const& broker = selected->second;
+        row.name = selected->first.first; row.endpoint = endpoint_text(broker.endpoints.front());
+        row.can_join = accepting(*selected) && minimum != PairingPolicy::Invite;
+        if (row.enrolled) row.policy = "enrolled";
+        else if (!row.can_join) row.policy = "invitation required";
+        else
+        {
+            auto mode = std::max(minimum, broker.policy.value_or(PairingPolicy::Code));
+            row.policy = pairing_policy_name(mode);
+            if (std::any_of(pool.brokers.begin(), pool.brokers.end(), [&](auto const& other) {
+                return accepting(other) && std::max(minimum, other.second.policy.value_or(PairingPolicy::Code)) != mode;
+            })) row.policy = "varies by broker";
+        }
+    }
+    std::vector<PoolChoice> result;
+    for (auto& [id, row] : choices)
+    {
+        if (row.worker_default) row.policy += " (worker default)";
+        result.push_back(std::move(row));
+    }
+    return result;
+}
 std::vector<Endpoint> ComputeDiscovery::brokers() const
 {
     std::vector<Endpoint> result;

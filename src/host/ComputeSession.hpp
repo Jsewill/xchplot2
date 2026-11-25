@@ -3,8 +3,10 @@
 #include "host/GroupOptions.hpp"
 #include <chrono>
 #include <memory>
+#include <thread>
 
 namespace group_grow { struct WorkerConfig; class WorkerService; class CodecScheduler; }
+namespace group_grow::pool { class ComputeDiscovery; }
 namespace pos2gpu
 {
 struct PendingPoolPairing
@@ -19,9 +21,14 @@ public:
     ~PoolPairings();
     std::vector<PendingPoolPairing> pending(std::chrono::steady_clock::time_point deadline);
     void decide(PendingPoolPairing const&, bool approve, std::string_view code);
+    group_grow::pool::PairingPolicy broker_policy() const;
+    void set_broker_policy(group_grow::pool::PairingPolicy);
+    static std::jthread serve_relays(group_grow::pool::PoolIdentity const&,
+        std::shared_ptr<group_grow::pool::ComputeDiscovery>, std::vector<group_grow::pool::Endpoint> direct = {});
     bool browsing() const;
     std::string const& diagnostic() const;
 private:
+    void decide(PendingPoolPairing const&, bool, std::string_view, group_grow::pool::PairingPolicy);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

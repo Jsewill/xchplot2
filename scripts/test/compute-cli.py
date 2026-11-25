@@ -70,6 +70,30 @@ def check(binary, root, service_manager=False):
         assert item["request"] in process.log.read_text() and "code" not in item and display[1] not in json.dumps(item)
         return display[1]
 
+    if sys.platform == "linux":
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+
+        def open_terminal():
+            master, terminal = pty.openpty()
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+            return master, terminal
+
+        def foreground():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        def screen(master, *markers):
+            received = bytearray()
+            deadline = time.monotonic() + 20
+            while not all(marker in received for marker in markers):
+                left = deadline - time.monotonic()
+                assert left > 0 and select.select([master], [], [], left)[0], (markers, bytes(received[-1500:]))
+                received.extend(os.read(master, 8192))
+
     def managed_service():
         # The service name contains this disposable node's random stable ID.
         # Always remove it, including when registration succeeds but start fails.
@@ -181,6 +205,52 @@ def check(binary, root, service_manager=False):
         until(lambda: "Waiting for an authenticated broker connection." in worker.log.read_text(encoding="utf-8"))
         broker = start("authority", "broker", "--worker-ms", 3000, "--pairing", "on",
                        "--lease-ms", 3000, "--verbose", "--no-verbose", port=broker_port)
+        policies = ("open", "approve", "code", "invite")
+        saved = status("authority")["defaults"]
+        assert saved["broker_policy"] == saved["join_policy"] == "open"
+        directories["open-helper"] = root / "open-helper"
+        helper_port = pool.port()
+        auto_helper = start("open-helper", "worker", "--broker", broker_address, "--listen", f"127.0.0.1:{helper_port}",
+                            "--backend", "cpu", "--cpus", 1, "--host-bytes", "512M", "--discovery", "off", port=helper_port)
+        node = status("open-helper")["node_id"]
+        until(lambda: any(w["node_id"] == node for w in status("authority")["workers"]))
+        assert "Pairing code:" not in auto_helper.log.read_text()
+        auto_helper.stop()
+        for broker_mode in policies:
+            if broker_mode != "open":
+                run("authority", "configure", "--broker-policy", broker_mode)
+            for join_mode in policies:
+                name = f"{broker_mode}-{join_mode}"
+                directories[name] = root / name
+                mode = max((broker_mode, join_mode), key=policies.index)
+                args = ["join", "--name", name, "--broker", broker_address]
+                if join_mode != "open":
+                    args.extend(["--join-policy", join_mode])
+                if mode == "invite":
+                    assert "invitation" in run(name, *args, code=1).stderr and not directories[name].exists()
+                    continue
+                joining = launch(name, *args)
+                if mode != "open":
+                    def pending():
+                        items = json.loads(run("authority", "approve", "--broker", broker_address, "--json").stdout)["pending"]
+                        return next((item for item in items if item["name"] == name), None)
+                    request = until(pending)
+                    assert request["policy"] == mode and not directories[name].exists()
+                    credential = request["request"]
+                    if mode == "code":
+                        run("authority", "approve", credential, "--broker", broker_address, code=1)
+                        credential = until(lambda: re.search(r"Pairing code: ([0-9A-Z-]+)", joining.log.read_text()))[1]
+                    run("authority", "approve", credential, "--broker", broker_address)
+                output = joining.finish(timeout=15)
+                assert ("Pairing code:" in output) == (mode == "code")
+                assert status(name)["defaults"]["join_policy"] == join_mode
+        private_invite = root / "private-only.invite"
+        run("authority", "invite", private_invite, "--name", "private-only")
+        directories["private-only"] = root / "private-only"
+        run("private-only", "join", private_invite, "--join-policy", "invite")
+        assert status("private-only")["defaults"]["join_policy"] == "invite"
+        run("authority", "configure", "--broker-policy", "open")
+        print("PASS open defaults and all broker/join policy combinations on a running broker", flush=True)
         until(lambda: "accepting plotting work." in worker.log.read_text(encoding="utf-8"))
         live = until(lambda: (value if (value := status("owner", "--worker", worker_address))["workers"] else None))
         worker_node = live["workers"][0]["node_id"]
@@ -238,12 +308,89 @@ def check(binary, root, service_manager=False):
         def advertised():
             result = run("visitor", "discover", "--interface", "lo", "--timeout-ms", 1500, "--json")
             return next((p for p in json.loads(result.stdout)["pools"] if p["pool_id"] == second_pool), None)
-        assert any(b["pairing"] for b in until(advertised)["brokers"]) and not directories["visitor"].exists()
+        assert any(b["pairing"] and b["broker_policy"] == "open" for b in until(advertised)["brokers"]) and not directories["visitor"].exists()
+        issuer_port = pool.port()
+        signer = start("second", "broker", "--listen", f"127.0.0.1:{issuer_port}", port=issuer_port)
+        directories["relayed-open"] = root / "relayed-open"
+        run("relayed-open", "join", "--broker", second_address)
+        assert status("relayed-open")["pool_id"] == second_pool
+        directories["discovered-open"] = root / "discovered-open"
+        port = pool.port()
+        discovered = start("discovered-open", "worker", "--interface", "lo", "--backend", "cpu", "--host-bytes", "512M",
+                           "--cpus", 1, "--listen", f"127.0.0.1:{port}", port=port)
+        assert status("discovered-open")["pool_id"] == second_pool and "Pairing code:" not in discovered.log.read_text()
+        discovered.stop()
+        run("second", "configure", "--broker-policy", "code")
+        directories["relayed-code"] = root / "relayed-code"
+        guarded = launch("relayed-code", "join", "--name", "guarded", "--broker", second_address)
+        code = pairing(guarded, "second", second_address, "guarded", "plotter")
+        run("second", "approve", code, "--broker", second_address)
+        guarded.finish(timeout=15)
+        run("second", "configure", "--broker-policy", "invite")
+        directories["relayed-invite"] = root / "relayed-invite"
+        assert "invitation" in run("relayed-invite", "join", "--broker", second_address, code=1).stderr
+        assert not directories["relayed-invite"].exists()
+        run("second", "configure", "--broker-policy", "open")
+        signer.stop()
+        run("relay", "configure", "--broker-policy", "code")
         extra_port = pool.port()
         announcement = start("authority", "broker", "--discovery", "on", "--interface", "lo",
                              "--listen", f"127.0.0.1:{extra_port}", port=extra_port)
         choices = run("visitor", "join", "--interface", "lo", code=1)
         assert "--pool ID" in choices.stderr and second_pool[:12] in choices.stderr and not directories["visitor"].exists(), choices
+        first_pool = status("authority", "--broker", broker_address)["pool_id"]
+        def listed():
+            result = run("visitor", "worker", "--list-pools", "--interface", "lo", "--json", "--timeout-ms", 1500)
+            rows = {p["pool_id"]: p for p in json.loads(result.stdout)["pools"]}
+            return rows if first_pool in rows and second_pool in rows else None
+        rows = until(listed)
+        assert all(rows[i]["advertised"] and rows[i]["selectable"] and not rows[i]["enrolled"] for i in (first_pool, second_pool))
+        assert "interactive terminal" in run("visitor", "worker", "--tui", "--interface", "lo", code=1).stderr
+        assert not directories["visitor"].exists()
+        if sys.platform == "linux":
+            for action in ("discover", "cancel", "worker", "departure"):
+                directories["picker"] = root / ("picker-" + action)
+                port = pool.port()
+                args = {"discover": ["discover"], "departure": ["discover"], "cancel": ["setup", "--role", "worker"],
+                        "worker": ["worker", "--backend", "cpu", "--cpus", 1, "--host-bytes", "512M", "--listen", f"127.0.0.1:{port}"]}[action]
+                master, terminal = open_terminal()
+                picker = subprocess.Popen(command("picker", *args, "--tui", "--interface", "lo"), stdin=terminal,
+                                          stderr=terminal, stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
+                try:
+                    screen(master, first_pool[:12].encode(), second_pool[:12].encode())
+                    if action == "cancel":
+                        os.write(master, b"\x1b")
+                        assert picker.wait(timeout=5) == 1 and not directories["picker"].exists()
+                        continue
+                    target = second_pool if action == "discover" else first_pool
+                    os.write(master, b"\x1b[A" if target == min(first_pool, second_pool) else b"\x1b[B")
+                    screen(master, target.encode())
+                    if action == "departure":
+                        announcement.stop()
+                        screen(master, b"The selected pool disappeared")
+                        os.write(master, b"\r")
+                        screen(master, b"The selected pool disappeared")
+                        os.write(master, b"\x1b[B")
+                        target = second_pool
+                        screen(master, target.encode())
+                    os.write(master, b"\r")
+                    if action in ("discover", "departure"):
+                        assert picker.communicate(timeout=5) == (target.encode() + b"\n", None)
+                        assert picker.returncode == 0 and not directories["picker"].exists()
+                    else:
+                        def selected_worker():
+                            if not (directories["picker"] / "profile").exists():
+                                return None
+                            snapshot = status("picker", "--worker", f"127.0.0.1:{port}")
+                            return snapshot if snapshot["workers"] and snapshot["workers"][0]["healthy_brokers"] else None
+                        assert until(selected_worker)["pool_id"] == target
+                finally:
+                    if picker.poll() is None:
+                        picker.terminate()
+                        picker.wait(timeout=10)
+                    picker.stdout.close()
+                    os.close(master)
+                    os.close(terminal)
         denied = launch("visitor", "join", "--name", "visitor", "--interface", "lo", "--pool", second_pool[:12])
         code = pairing(denied, "second", second_address, "visitor", "plotter")
         denied.stop()
@@ -303,48 +450,57 @@ def check(binary, root, service_manager=False):
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         helper.stop()
-        second_broker.stop()
         print("PASS LAN pool choice, relayed approval, decline and retry, reconnect and adding a second pool to a queued fill with full proofs", flush=True)
 
         if sys.platform == "linux":
-            import fcntl
-            import pty
-            import select
-            import struct
-            import termios
+            run("authority", "configure", "--discovery", "on")
             destination = root / "dashboard-fill"
             destination.mkdir()
-            master, terminal = pty.openpty()
-            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
-            def foreground():
-                os.setsid()
-                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            master, terminal = open_terminal()
             with (root / "dashboard-fill.jsonl").open("w+") as output:
                 dashboard = subprocess.Popen([*fill_command(destination, "authority"), "--tui"], stdin=terminal, stderr=terminal,
                                             stdout=output, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
-                def screen(marker):
-                    received = bytearray()
-                    deadline = time.monotonic() + 20
-                    while marker not in received:
-                        left = deadline - time.monotonic()
-                        assert left > 0 and select.select([master], [], [], left)[0], (marker, bytes(received[-1500:]))
-                        received.extend(os.read(master, 8192))
                 try:
                     until(queued_jobs)
                     directories["tui-helper"] = root / "tui-helper"
                     port = pool.port()
+                    os.write(master, b"a")
+                    screen(master, b"Broker enrollment: open")
+                    os.write(master, b"b")
+                    screen(master, b"Choose a pool for the helper", second_pool[:12].encode())
+                    os.write(master, b"\r")
+                    screen(master, b"xchplot2 compute worker --pool", second_pool.encode())
+                    os.write(master, b"\r")
+                    screen(master, b"Broker enrollment: open")
+                    os.write(master, b"p")
+                    screen(master, b"Choose the minimum")
+                    os.write(master, b"a")
+                    screen(master, b"Broker enrollment: approve")
+                    directories["tui-plotter"] = root / "tui-plotter"
+                    joining = launch("tui-plotter", "join", "--name", "dashboard-plotter", "--broker", broker_address)
+                    screen(master, b"dashboard-plotter")
+                    os.write(master, b"\r")
+                    screen(master, b"Approve this machine?")
+                    os.write(master, b"y")
+                    joining.finish(timeout=15)
+                    os.write(master, b"p")
+                    screen(master, b"Choose the minimum")
+                    os.write(master, b"c")
+                    screen(master, b"Broker enrollment: code")
+                    assert status("authority")["defaults"]["broker_policy"] == "code"
+                    os.write(master, b"a")
                     helper = launch("tui-helper", "worker", "--broker", broker_address, "--name", "dashboard-helper",
                                     "--backend", "cpu", "--cpus", 1, "--host-bytes", "512M", "--listen", f"127.0.0.1:{port}", "--discovery", "off")
                     code = pairing(helper, "authority", broker_address, "dashboard-helper", "worker")
-                    screen(b"pending compute pairing")
+                    screen(master, b"pending compute pairing")
                     os.write(master, b"a")
-                    screen(b"dashboard-helper")
+                    screen(master, b"dashboard-helper")
                     os.write(master, b"\r")
-                    screen(b"Enter the pairing code")
+                    screen(master, b"Enter the pairing code")
                     os.write(master, code.encode() + b"\r")
                     pool.wait_listener(helper, port)
                     os.write(master, b"q")
-                    screen(b"\x1b[?1049l")
+                    screen(master, b"\x1b[?1049l")
                     assert dashboard.wait(timeout=180) == 0
                     output.seek(0)
                     report, = [r for line in output if line.startswith("{") and "pool_packed_members" in (r := json.loads(line))]
@@ -360,7 +516,9 @@ def check(binary, root, service_manager=False):
                         dashboard.wait(timeout=15)
                     os.close(master)
                     os.close(terminal)
+            run("authority", "configure", "--discovery", "off")
             print("PASS live dashboard approval, worker delivery and independently verified fill", flush=True)
+        second_broker.stop()
         run("worker", "resume", "--worker", worker_address)
 
         # Replace one enrolled leaf without changing its stable storage namespace.
@@ -490,10 +648,40 @@ def check(binary, root, service_manager=False):
         setup_calls = [json.loads(line) for line in calls.read_text().splitlines()]
         assert ["--user", "--no-pager", "enable", "--now", helper_units[0].name] in setup_calls
         assert ["--user", "--no-pager", "restart", helper_units[0].name] in setup_calls
+        second_invitation = root / "setup-second.invite"
+        run("second", "invite", second_invitation, "--name", "setup-worker")
+        run("setup-worker", "join", second_invitation, "--broker", second_address)
+        offline = json.loads(run("setup-worker", "worker", "--list-pools", "--json").stdout)["pools"]
+        assert {p["pool_id"] for p in offline} == {first_pool, second_pool}
+        assert all(p["enrolled"] and p["selectable"] and not p["advertised"] for p in offline)
+        assert [p["pool_id"] for p in offline if p["worker_default"]] == [first_pool]
+        calls_before = len(calls.read_text().splitlines())
+        run("setup-worker", "setup", "--role", "worker", "--pool", second_pool, "--cpus", 1, env=environment)
+        switched = status("setup-worker")
+        assert switched["worker_pool_id"] == second_pool and switched["node_id"] == helper["node_id"]
+        assert switched["defaults"]["cpus"] == 1 and switched["defaults"]["host_bytes"] == 512 << 20
+        run("setup-worker", "setup", "--role", "worker", "--pool", second_pool, env=environment)
+        changes = [json.loads(line) for line in calls.read_text().splitlines()[calls_before:]]
+        assert changes.count(["--user", "--no-pager", "restart", helper_units[0].name]) == 1
+        assert set(units[0].parent.glob("*.service")) == {units[0], helper_units[0]}
+        test_port = pool.port()
+        address = f"127.0.0.1:{test_port}"
+        selected = start("setup-worker", "worker", "--listen", address, port=test_port)
+        try:
+            own = status("setup-worker", "--worker", address)
+            assert own["pool_id"] == second_pool and own["workers"][0]["capacity"]["cpus"] == 1, own
+            assert json.loads(run("setup-worker", "pause", "--worker", address, "--json").stdout)["workers"][0]["admission"] == "paused"
+            assert json.loads(run("setup-worker", "resume", "--worker", address, "--pool", second_pool[:12], "--json").stdout)["workers"][0]["admission"] == "accepting"
+            duplicate = run("setup-worker", "worker", "--pool", first_pool, "--broker", broker_address, code=1)
+            assert "already" in duplicate.stderr
+        finally:
+            selected.stop()
+        run("setup-worker", "setup", "--role", "worker", "--pool", first_pool[:12], env=environment)
+        assert status("setup-worker")["worker_pool_id"] == first_pool
         run("setup-worker", "service", "remove", env=environment)
         assert not helper_units[0].exists()
         directories["background"] = root / "background"
-        setup = launch("background", "setup", "--role", "worker", "--name", "background", "--broker", broker_address,
+        setup = launch("background", "setup", "--role", "worker", "--join-policy", "code", "--name", "background", "--broker", broker_address,
                        "--backend", "cpu", "--cpus", 1, "--host-bytes", "512M", env=environment)
         code = pairing(setup, "authority", broker_address, "background", "worker")
         run("authority", "approve", code, "--broker", broker_address)

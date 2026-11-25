@@ -2239,29 +2239,69 @@ xchplot2 compute worker
 ```
 
 For a persistent background worker, use `xchplot2 compute setup --role worker`.
-A new machine finds brokers advertising pairing on the LAN. With one pool it
-proceeds directly. With several pools it shows their names, IDs and addresses.
-Select one in a terminal, or supply `--pool ID` to a script. A unique prefix of
-four or more hexadecimal characters is sufficient. `compute discover` lists the
-advertisements and whether each broker accepts pairing. Use `--interface NAME`
-to select an interface or `--broker HOST:PORT` to reach a broker directly.
+A new helper proceeds automatically when it finds one eligible pool. When it
+finds several, it prompts in a terminal and asks scripts to supply a pool ID.
 
-The helper displays a pairing code. On the pool creator, press `a` in the live
-plotting dashboard, select the named request, press Enter and type or paste the
-code from the helper. Press Enter to approve. A terminal on the
-creator can list requests with `xchplot2 compute approve`, approve one with
-`xchplot2 compute approve CODE`, or decline it with `xchplot2 compute deny REQUEST`
-using the listed request ID.
-An attached status dashboard shows how to reach the creator. The request
-expires in five minutes. Restarting the same command during that interval
-resumes the request. After approval the helper saves its identity, starts
-working and reconnects automatically on subsequent starts.
+| On the helper | Result |
+|---|---|
+| `xchplot2 compute worker --list-pools` | List nearby pools and saved memberships, including the worker default. Add `--json` for full IDs and broker endpoints. |
+| `xchplot2 compute worker --tui` | Browse a live list. Use the arrow keys and Enter to offer compute to the selected pool, or press `q` to cancel. |
+| `xchplot2 compute worker --pool ID` | Offer compute to this pool for the current session. A unique prefix of at least four hexadecimal characters works. |
+| `xchplot2 compute setup --role worker --tui` | Choose and save the pool for subsequent worker starts. Use `--pool ID` for the same choice in a script. |
+| `xchplot2 compute discover --tui` | Browse LAN advertisements and print the selected full pool ID to stdout. This leaves enrollment and services untouched. |
+
+Each row shows the enrollment requirement or an existing membership. A private
+pool accepts a first-time helper with `compute worker --join FILE`. Use
+`--interface NAME` to select a discovery interface or `--broker HOST:PORT`
+for a direct connection. A saved membership can be selected even when its broker
+is offline. The worker reconnects when a broker for that pool becomes reachable.
+
+A worker offers to one pool per session and shares its machine limits across
+that pool's brokers. Changing its background pool restarts the existing service
+and preserves its other memberships. To finish accepted work before switching,
+run `compute drain` and wait for `drained` in `compute status`.
+`compute status --json` reports the
+saved `worker_pool_id`. To inspect or pause a foreground worker using a different
+pool, pass its `--pool ID` to `compute status` or `compute pause`.
+On the plotting machine, press `a` (Add helper), then `b` (Browse pools).
+Select a pool to see the command to run on the helper.
+
+Both ends default to `open`. Any machine that can reach an enrollment-enabled
+broker can join automatically when both ends allow it. Choose the broker's
+minimum with `compute setup --broker-policy MODE` or change it live with
+`compute configure --broker-policy MODE`. The plotting dashboard on the
+broker has the same setting under `a` (Add helper), then `p` (Change).
+On the joining machine use `--join-policy MODE` with `compute worker`,
+`compute setup --role worker` or `compute join`. The stricter setting applies.
+
+| Minimum, from least to most restrictive | What happens on the first join |
+|---|---|
+| `open` | The broker enrolls the machine automatically. |
+| `approve` | Review the named machine on the broker. Press `a` in its plotting dashboard or run `compute approve REQUEST` with the listed request ID. |
+| `code` | Enter the code displayed on the joining machine in the broker's dashboard or run `compute approve CODE`. |
+| `invite` | Transfer a private invitation and supply it when joining. |
+
+`compute approve` lists pending requests. Decline one with `compute deny REQUEST`.
+Requests expire after five minutes. Restarting with the same requirements
+resumes a pending request, including any stricter requirement it already
+negotiated. The helper saves its own key and signed membership
+and reconnects automatically. Changing enrollment policy affects new admissions.
+Use `compute revoke` to remove an existing member.
+
+Profiles from versions without explicit enrollment settings inherit `open`
+when used with this version. Set `--broker-policy code` to retain the previous
+approval workflow. A peer running the older pairing protocol still requires its code.
 
 Pairing uses the broker's existing TCP port. An enrolled broker enables pairing
 by default when advertising. Use `compute broker --pairing off` to require a
 private invitation, or `compute broker --discovery off --pairing on` for direct
-pairing on a routed network. The pool creator can approve through a dedicated
-broker by supplying its address to `compute approve --broker HOST:PORT`.
+pairing on a routed network. In the usual setup the machine that creates the
+pool runs its broker and signs new memberships. An additional broker running
+on another enrolled machine can relay requests. For unattended enrollment
+through a relay, keep the signing broker online with discovery or configure
+the relay's direct address on the signing machine with `compute configure
+--broker HOST:PORT`. An active shared plotting job there can also sign requests.
+For manual approval on the signing machine, use `compute approve --broker HOST:PORT`.
 
 On the plotting host, open the dashboard's Workers view or run
 `xchplot2 compute status -v`. Registration confirms contact with the
@@ -2306,7 +2346,7 @@ the same capacity twice.
 
 A plotting machine can use workers from several independent pools. Run these
 commands on the plotting machine, selecting the additional pool's ID from
-discovery and approving the code on that pool's creator.
+discovery. Enrollment follows the policies chosen by the broker and this machine.
 
 ```bash
 xchplot2 compute discover
