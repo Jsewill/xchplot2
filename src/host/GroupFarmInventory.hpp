@@ -43,7 +43,7 @@ struct InventoryPlot
     InventoryFileIdentity identity;
     PlotAlgorithm algorithm = PlotAlgorithm::unknown;
     PlotContainer container = PlotContainer::unknown;
-    uint8_t k = 0, strength = 0, compression_level = 0, meta_group = 0;
+    uint8_t k = 0, strength = 0, compression_level = 0, collection = 0;
     uint16_t members = 0;
     std::string compression_family, plot_id, farmer_public_key, pool_public_key, pool_contract_puzzle_hash, plot_public_key;
     std::string reader, reader_version, host, harvester, solver, workload_id, status, reason;
@@ -83,7 +83,7 @@ struct ReplotReaderObservation
 };
 struct FarmInventory
 {
-    unsigned version = 1;
+    unsigned version = 3;
     std::string host, captured_at, producer_build;
     std::vector<InventoryRoot> roots;
     std::vector<InventoryPlot> plots;
@@ -182,7 +182,7 @@ inline void header(InventoryPlot& p, std::span<uint8_t const> data)
             h.group_size && h.chunk_index_offset >= sizeof(h) + h.memo_length &&
             h.chunk_index_offset < p.identity.stamp.bytes && h.memo_length <= data.size() - sizeof(h), "invalid ordinary group header");
         p.algorithm = PlotAlgorithm::pos2; p.container = PlotContainer::pos2_group;
-        p.plot_id = h.group_id.to_string(); p.k = h.k; p.strength = h.strength; p.meta_group = h.meta_group; p.members = h.group_size;
+        p.plot_id = h.group_id.to_string(); p.k = h.k; p.strength = h.strength; p.collection = h.meta_group; p.members = h.group_size;
         memo(p, data.subspan(sizeof(h), h.memo_length)); p.reader = "pos2-group"; p.reader_version = "2";
         p.compression_family = "pos2-strength";
     }
@@ -393,7 +393,7 @@ inline char const* name(PlotContainer value)
 }
 inline void validate(FarmInventory const& v, InventoryLimits const& limits)
 {
-    validate_limits(limits); require((v.version == 1 || v.version == 2) && !v.roots.empty() && v.roots.size() <= limits.max_roots &&
+    validate_limits(limits); require(v.version >= 1 && v.version <= 3 && !v.roots.empty() && v.roots.size() <= limits.max_roots &&
         v.plots.size() <= limits.max_files && memory(v) < limits.memory_bytes / 2, "farm inventory exceeds its schema or memory bound");
     for (auto const* text : {&v.host, &v.captured_at, &v.producer_build, &v.network.network, &v.network.genesis_challenge,
         &v.network.source, &v.network.version, &v.network.captured_at, &v.network.target_route, &v.network.reader_version, &v.network.reader_identity,
@@ -467,7 +467,8 @@ inline void validate(FarmInventory const& v, InventoryLimits const& limits)
             !p.reader.empty() && !p.reader_version.empty() && hex(p.reader_identity, 32) && !p.plot_public_key.empty() &&
             (p.pool_public_key.empty() != p.pool_contract_puzzle_hash.empty()) && !id.header_digest.empty()), "incomplete native inventory observation");
     }
-    require(v.version == (durable ? 2u : 1u), "farm inventory native evidence differs from its schema");
+    // Versions 1 and 2 also use the schema number to distinguish native evidence.
+    require(v.version == 3 || v.version == (durable ? 2u : 1u), "farm inventory native evidence differs from its schema");
 }
 inline void write_durable_identity(std::ostream& out, file_io::DurableIdentity const& value)
 {
@@ -500,7 +501,7 @@ inline int64_t signed_integer(Json const& object, char const* key)
 inline file_io::DurableIdentity read_durable_identity(Json const& object, unsigned version)
 {
     auto const* value = profile_detail::field(object, "durable_identity"); if (!value) return {};
-    require(version == 2 && value->kind == Json::object && value->fields.size() == 4, "invalid durable native identity schema");
+    require((version == 2 || version == 3) && value->kind == Json::object && value->fields.size() == 4, "invalid durable native identity schema");
     auto const scheme = integer(*value, "scheme"), type = integer(*value, "handle_type");
     require(scheme <= unsigned(file_io::DurableIdentity::Scheme::windows_file_id) && type <= UINT32_MAX, "invalid durable native identity representation");
     file_io::DurableIdentity result{file_io::DurableIdentity::Scheme(scheme), string(*value, "filesystem"), string(*value, "object"), uint32_t(type)};
@@ -566,7 +567,8 @@ inline void write_farm_inventory_json(std::ostream& destination, FarmInventory c
         if (comma) out << ','; comma = true;
         out << "{\"root\":" << p.root; text("relative_path", p.relative_path); out << ",\"identity\":"; inventory_detail::write_identity(out, p.identity);
         text("algorithm", inventory_detail::name(p.algorithm)); text("container", inventory_detail::name(p.container));
-        out << ",\"k\":" << unsigned(p.k) << ",\"strength\":" << unsigned(p.strength) << ",\"meta_group\":" << unsigned(p.meta_group)
+        out << ",\"k\":" << unsigned(p.k) << ",\"strength\":" << unsigned(p.strength)
+            << (v.version < 3 ? ",\"meta_group\":" : ",\"collection\":") << unsigned(p.collection)
             << ",\"members\":" << p.members << ",\"compression_level\":" << unsigned(p.compression_level)
             << ",\"header_validated\":" << (p.header_validated ? "true" : "false") << ",\"alias_of\":";
         if (p.alias_of) out << *p.alias_of; else out << "null";
@@ -613,7 +615,7 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
     validate_limits(limits); auto input = profile_detail::read_text(in, limits.max_output_bytes);
     auto j = profile_detail::JsonReader(input, limits.memory_bytes / 2, limits.memory_bytes / 1024).read();
     auto const version = integer(j, "schema_version");
-    require((version == 1 || version == 2) && string(j, "kind") == "farm-inventory", "unsupported farm inventory schema");
+    require(version >= 1 && version <= 3 && string(j, "kind") == "farm-inventory", "unsupported farm inventory schema");
     FarmInventory result; result.version = unsigned(version); result.host = string(j, "host"); result.captured_at = string(j, "captured_at"); result.producer_build = string(j, "producer_build");
     result.complete = boolean(j, "complete"); auto const& n = required_field(j, "network"); result.network.available = boolean(n, "available");
     result.network.network = string(n, "network"); result.network.genesis_challenge = string(n, "genesis_challenge"); result.network.source = string(n, "source");
@@ -670,7 +672,9 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
         for (auto c : {PlotContainer::unknown, PlotContainer::chiapos_v1, PlotContainer::chiapos_v2, PlotContainer::pos2_group}) if (container == name(c)) { plot.container = c; found = true; }
         require(found, "unsupported inventory container");
         auto byte = [&](char const* key) { auto value = integer(p, key); require(value <= 255, "invalid inventory byte parameter"); return uint8_t(value); };
-        plot.k = byte("k"); plot.strength = byte("strength"); plot.meta_group = byte("meta_group"); plot.compression_level = byte("compression_level");
+        plot.k = byte("k"); plot.strength = byte("strength"); plot.compression_level = byte("compression_level");
+        plot.collection = byte(version < 3 ? "meta_group" : "collection");
+        require(!profile_detail::field(p, version < 3 ? "collection" : "meta_group"), "duplicate inventory collection field");
         auto members = integer(p, "members"); require(members <= 65535, "invalid inventory group size"); plot.members = uint16_t(members);
         plot.header_validated = boolean(p, "header_validated"); auto const& alias = required_field(p, "alias_of"); if (alias.kind != Json::null) plot.alias_of = profile_detail::integer(alias);
         plot.native_identified = boolean(p, "native_identified");
@@ -858,7 +862,6 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
         require(roots.emplace(uint64_t(info.st_dev), uint64_t(info.st_ino)).second, "farm inventory contains duplicate root identities");
         InventoryRoot recorded{file_io::path_text(root.path), farming_directory_identity(root.path), storage_device(root.path), uint64_t(info.st_dev), uint64_t(info.st_ino)};
         (void)file_io::capture_durable_identity(root.handle.fd, &recorded.durable);
-        if (file_io::has_durable_identity(recorded.durable)) result.version = 2;
         root.matches(recorded); size_t const index = result.roots.size();
         retained += 2 * (recorded.path.capacity() + recorded.directory_identity.capacity() + recorded.storage.filesystem.capacity() +
             recorded.durable.filesystem.capacity() + recorded.durable.object.capacity()) + 256;

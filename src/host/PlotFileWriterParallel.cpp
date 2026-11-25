@@ -239,7 +239,7 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
     if (memo_size && !read(memo.data(), memo.size())) return false;
     if (expected && (!expected->raw || id != expected->group_id || k != expected->k ||
         strength != expected->strength || index != expected->plot_index ||
-        group != expected->meta_group || memo != expected->memo)) return false;
+        group != expected->collection || memo != expected->memo)) return false;
     uint64_t count = 0;
     if (!read(&count, sizeof(count)) || count == 0 || count > (1ULL << (k - PlotFile::CHUNK_SPAN_RANGE_BITS)))
         return false;
@@ -277,7 +277,7 @@ bool valid_group_structure(std::string const& filename, BatchEntry const* expect
         if (expected && (expected->raw || header.group_size != 1 ||
             header.group_id != PlotGroupId(expected->group_id) ||
             header.k != expected->k || header.strength != expected->strength ||
-            header.meta_group != expected->meta_group || memo != expected->memo)) return false;
+            header.meta_group != expected->collection || memo != expected->memo)) return false;
         uint64_t const begin = sizeof(header) + memo.size();
         uint64_t const chunks = PlotGroupFile::getChunkCountForK(header.k);
         if (header.chunk_index_offset < begin || header.chunk_index_offset >= size ||
@@ -380,10 +380,10 @@ void warm_writer_pool()
 }
 
 std::array<uint8_t, 32> plot_id_for_group(
-    std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t meta_group)
+    std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection)
 {
     std::array<uint8_t, 32> id{};
-    posCalculatePlotIdForIndex(group_id, id, index, meta_group);
+    posCalculatePlotIdForIndex(group_id, id, index, collection);
     return id;
 }
 
@@ -539,7 +539,7 @@ size_t write_plot_file_parallel(
         bytes_written += bytes;
     };
     uint8_t const strength = uint8_t(entry.strength);
-    uint8_t const meta_group = uint8_t(entry.meta_group);
+    uint8_t const collection = uint8_t(entry.collection);
     uint8_t const memo_size = uint8_t(memo.size());
     BitWriter group_index;
     if (entry.raw) {
@@ -551,7 +551,7 @@ size_t write_plot_file_parallel(
         write(&strength, 1);
         uint16_t const index = uint16_t(entry.plot_index);
         write(&index, sizeof(index));
-        write(&meta_group, 1);
+        write(&collection, 1);
         write(&memo_size, 1);
         write(memo.data(), memo.size());
         write(&num_chunks, sizeof(num_chunks));
@@ -565,7 +565,7 @@ size_t write_plot_file_parallel(
         for (auto size : chunk_sizes) offset += size;
         PlotGroupFile::Header const header{PlotGroupFile::MAGIC,
             PlotGroupFile::FORMAT_VERSION, PlotGroupId(entry.group_id),
-            k, strength, 1, meta_group, offset, memo_size};
+            k, strength, 1, collection, offset, memo_size};
         gsz_encode(chunk_sizes, 1, group_index);
         write(&header, sizeof(header));
         write(memo.data(), memo.size());

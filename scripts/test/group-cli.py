@@ -151,7 +151,7 @@ def replot_rpc_fixture(args):
                               "file_size": stat.st_size, "time_modified": int(stat.st_mtime),
                               "pool_contract_puzzle_hash": route if pooled else None, "pool_public_key": None if pooled else route,
                               "plot_public_key": FARMER if fixture.get("wrong_key") else plot_key,
-                              "group_size": members, "meta_group": meta})
+                              "group_size": members, "collection": meta})
         if endpoint == "get_plots":
             if fixture.get("native_arrival"):
                 plots.append({"filename": fixture["native_arrival"], "plot_id": "9f" * 32})
@@ -463,7 +463,7 @@ def check_farm_guided_plans(run, command, verify, root):
     directory.mkdir()
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
-    limits = ["-k", 18, "--group-members", 2, "--meta-group", 0, "--max-groups", 2,
+    limits = ["-k", 18, "--group-members", 2, "--collection", 0, "--max-groups", 2,
               "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
               "--destination-temp", "off"]
     constrained = [*limits, "--farming-memory-bytes", 1]

@@ -12,7 +12,8 @@ namespace group_grow
 {
 struct FarmingUpdate
 {
-    unsigned version = 3;
+    static constexpr unsigned current_version = 4;
+    unsigned version = current_version;
     std::string id, job_id, source_policy;
     uint64_t source_revision = 0, generation = 0;
     FarmingConfig config;
@@ -34,6 +35,10 @@ inline std::string farming_policy_digest(FarmingState state)
     for (auto& d : state.directories) { d.extents.clear(); d.sealed_files = 0; d.fill_stop.clear(); }
     return stream_state::digest(farming_state_text(state));
 }
+// V3 request IDs bind the original, lexicographically ordered field names.
+inline constexpr std::pair<std::string_view, std::string_view> farming_update_v3_fields[] = {
+    {"meta-group", "collection"}, {"meta-slots", "collection-slots"}, {"fixed-meta", "fixed-collection"}
+};
 inline std::string farming_update_text(FarmingUpdate const& update)
 {
     std::ostringstream out;
@@ -56,7 +61,18 @@ inline std::string farming_update_text(FarmingUpdate const& update)
     if (update.version >= 3)
     {
         out << update.source_revision << ' ' << update.generation << ' ' << update.expected.size() << '\n';
-        for (auto const& [field, value] : update.expected) out << std::quoted(field) << ' ' << std::quoted(value) << '\n';
+        if (update.version == 3)
+        {
+            std::map<std::string_view, std::string_view> saved;
+            for (auto const& [field, value] : update.expected)
+            {
+                std::string_view name = field;
+                for (auto [old, current] : farming_update_v3_fields) if (field == current) name = old;
+                saved.emplace(name, value);
+            }
+            for (auto [field, value] : saved) out << std::quoted(field) << ' ' << std::quoted(value) << '\n';
+        }
+        else for (auto const& [field, value] : update.expected) out << std::quoted(field) << ' ' << std::quoted(value) << '\n';
         out << update.supersedes.size() << '\n';
         for (auto const& id : update.supersedes) out << std::quoted(id) << '\n';
     }
@@ -79,8 +95,8 @@ template<class Visitor> inline void farming_update_fields_visit(FarmingUpdate& t
     GROW_UPDATE_FIELD("farming-max-eligible-groups", config.max_eligible_families_per_resource);
     GROW_UPDATE_FIELD("farming-cpu-work-weight", config.cpu_work_weight); GROW_UPDATE_FIELD("farming-io-work-weight", config.io_work_weight);
     GROW_UPDATE_FIELD("farming-deadline-ms", config.deadline_seconds); GROW_UPDATE_FIELD("farming-challenge-period", config.challenge_seconds);
-    GROW_UPDATE_FIELD("group-members", config.group_members_override); GROW_UPDATE_FIELD("meta-slots", config.meta_slots_override);
-    GROW_UPDATE_FIELD("meta-group", config.meta_group_override); GROW_UPDATE_FIELD("fixed-meta", config.fixed_meta);
+    GROW_UPDATE_FIELD("group-members", config.group_members_override); GROW_UPDATE_FIELD("collection-slots", config.collection_slots_override);
+    GROW_UPDATE_FIELD("collection", config.collection_override); GROW_UPDATE_FIELD("fixed-collection", config.fixed_collection);
     GROW_UPDATE_FIELD("farming-chain-us-per-member", config.chain_seconds_per_member); GROW_UPDATE_FIELD("farming-index-ns-per-entry", config.index_seconds_per_entry);
     GROW_UPDATE_FIELD("farming-index-entry-bytes", config.compressed_index_bytes_per_entry);
     GROW_UPDATE_FIELD("farming-lookup-member-bytes", config.lookup_memory_per_member);
@@ -225,10 +241,10 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
 {
     std::istringstream in(body); std::string magic; std::getline(in, magic);
     require(magic == "ordinary-group-farming-update-v1" || magic == "ordinary-group-farming-update-v2" ||
-        magic == "ordinary-group-farming-update-v3",
+        magic == "ordinary-group-farming-update-v3" || magic == "ordinary-group-farming-update-v4",
         "unsupported farming update request");
     FarmingUpdate result;
-    result.version = magic == "ordinary-group-farming-update-v1" ? 1 : magic == "ordinary-group-farming-update-v2" ? 2 : 3;
+    result.version = unsigned(magic.back() - '0');
     in >> std::quoted(result.id) >> std::quoted(result.job_id) >> std::quoted(result.source_policy);
     require(in && farming_update_digest(result.id) && farming_update_digest(result.job_id) && farming_update_digest(result.source_policy),
         "invalid farming update identity");
@@ -278,6 +294,12 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
         for (size_t i = 0; i < fields; ++i)
         {
             std::string field, value; in >> std::quoted(field) >> std::quoted(value);
+            if (result.version == 3)
+                for (auto [old, current] : farming_update_v3_fields)
+                {
+                    require(field != current, "invalid farming update field precondition");
+                    if (field == old) { field = current; break; }
+                }
             require(in && field.size() <= 512 && value.size() <= (farming_profile_metadata_bytes + std::string_view("1\n").size()) * 16 && desired.contains(field),
                 "invalid farming update field precondition");
             (void)farming_update_expected_values(value);
@@ -1147,7 +1169,7 @@ public:
                 std::find(update.supersedes.begin(), update.supersedes.end(), record.file.update.id) != update.supersedes.end()) --remaining;
         require(remaining < farming_update_slots, "too many unresolved farming updates; resolve or cancel a waiting request before submitting another");
         require(generation < UINT64_MAX, "farming update generation exhausted");
-        update.version = 3; update.job_id = state_.job_id; update.generation = generation + 1;
+        update.version = FarmingUpdate::current_version; update.job_id = state_.job_id; update.generation = generation + 1;
         update.id = farming_update_id(update);
         auto const body = farming_update_text(update);
         check_farming_state_size(body.size(), memory_);

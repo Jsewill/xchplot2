@@ -24,12 +24,12 @@ MASKS = {"cuda": "cuda", "hip": "hip", "level_zero": "ze"}
 
 
 def plot_vectors(k):
-    # Official single-member groups plus raw members at index/meta boundaries.
-    return [dict(name="baseline", k=k, strength=2, plot_index=0, meta_group=0,
+    # Official single-member groups plus raw members at index/collection boundaries.
+    return [dict(name="baseline", k=k, strength=2, plot_index=0, collection=0,
                  raw=False, group_id="ab" * 32, memo="00" * 112),
-            dict(name="index-meta-max", k=18, strength=3, plot_index=65535, meta_group=255,
+            dict(name="index-collection-max", k=18, strength=3, plot_index=65535, collection=255,
                  raw=True, group_id="ff" * 32, memo=bytes(range(255)).hex()),
-            dict(name="strength4", k=18, strength=4, plot_index=1, meta_group=1,
+            dict(name="strength4", k=18, strength=4, plot_index=1, collection=1,
                  raw=True, group_id=bytes(range(32)).hex(), memo="00" * 112)]
 
 
@@ -308,7 +308,7 @@ def main():
                     reference = work / ("reference" + extension)
                     run(f"{prefix}cpu-reference",
                         [binary, "test", vector["k"], vector["group_id"], vector["strength"],
-                         vector["plot_index"], vector["meta_group"], "-m", vector["memo"],
+                         vector["plot_index"], vector["collection"], "-m", vector["memo"],
                          "-o", work, "-N", reference.name, "--config", "/dev/null"]
                         + (["--raw"] if vector["raw"] else []))
                     summary["stage"] = f"{prefix}cpu-reference-hash"
@@ -325,7 +325,7 @@ def main():
                             manifest = work / "manifest.tsv"
                             manifest.write_text(
                                 f"{vector['k']} {vector['strength']} {vector['plot_index']} "
-                                f"{vector['meta_group']} {'raw-v2' if vector['raw'] else 'gplot-v2'} "
+                                f"{vector['collection']} {'raw-v2' if vector['raw'] else 'gplot-v2'} "
                                 f"{vector['group_id']} {vector['memo']} . {plot.name}\n")
                             command = [binary, "batch", manifest, "--devices", "0", "--tier", tier,
                                        "--verbose", "--no-progress", "--config", "/dev/null"]
@@ -333,7 +333,7 @@ def main():
                                         if args.suite in ("correctness", "vram") else env)
                             if spill:
                                 command += ["--max-host-ram", "min", "--temp-dir", work]
-                            elif vector["name"] == "index-meta-max" and tier == "tiny" and tier in info["spill_tiers"]:
+                            elif vector["name"] == "index-collection-max" and tier == "tiny" and tier in info["spill_tiers"]:
                                 # The manifest is a regular file. Only a plan routing tables to disk needs a directory.
                                 command += ["--temp-dir", manifest, "--no-auto-spill"]
                                 run(f"{label}-unusable-spill", [*command, "--max-host-ram", "min"], plot_env, cwd=work,

@@ -68,12 +68,12 @@ fn compute_plot_id_v2(
     plot_pk: &PublicKey,
     pool_key: &[u8],
     plot_index: u16,
-    meta_group: u8,
+    collection: u8,
 ) -> [u8; 32] {
     let mut id = Sha256::new();
     id.update(compute_plot_group_id_v2(strength, plot_pk, pool_key));
     id.update(plot_index.to_be_bytes());
-    id.update([meta_group]);
+    id.update([collection]);
     id.finalize().into()
 }
 
@@ -96,7 +96,7 @@ fn compute_plot_group_id_v2(strength: u8, plot_pk: &PublicKey, pool_key: &[u8]) 
 /// - `pool_key_ptr` / `pool_kind`: either a 48-byte pool public key
 ///    (`pool_kind = POS2_POOL_PK`) or a 32-byte pool contract puzzle hash
 ///    (`pool_kind = POS2_POOL_PH`). Both forms use the V2 taproot term.
-/// - `strength`, `plot_index`, `meta_group`: v2 proof-of-space parameters
+/// - `strength`, `plot_index`, `collection`: v2 proof-of-space parameters
 ///    that feed compute_plot_id_v2.
 ///
 /// Outputs:
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn pos2_keygen_derive_plot(
     pool_kind: i32,
     strength: u8,
     plot_index: u16,
-    meta_group: u8,
+    collection: u8,
     out_plot_id: *mut u8,       // 32 bytes written
     out_memo_buf: *mut u8,      // caller-owned buffer
     inout_memo_len: *mut usize, // in: capacity; out: bytes written
@@ -145,7 +145,7 @@ pub unsafe extern "C" fn pos2_keygen_derive_plot(
     let mut id = Sha256::new();
     id.update(group_id);
     id.update(plot_index.to_be_bytes());
-    id.update([meta_group]);
+    id.update([collection]);
     unsafe {
         std::ptr::copy_nonoverlapping(id.finalize().as_ptr(), out_plot_id, 32);
     }

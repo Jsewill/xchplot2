@@ -127,7 +127,7 @@ def check_canonical(args, path, work):
 def check_pending_pairs(args, root):
     common = [args.grow, "--group-members", 2, "--seed", SEED,
               "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
-              "--strength", 2, "--meta-group", 7, "--backend", "cpu",
+              "--strength", 2, "--collection", 7, "--backend", "cpu",
               "--batch-members", 2, "--workers", 2, "--max-ram", args.max_ram,
               "--capacity-bytes", 67108864, "--construction", "external"]
     root.mkdir(mode=0o700)
@@ -138,7 +138,7 @@ def check_pending_pairs(args, root):
         identity = run([args.reference, "prepare", 18, 2, 7, 1],
                        input=f"{subseed} {FARMER} {POOL}\n").stdout.splitlines()[0].split()
         run([args.grow, directory / f"grow-group-{ordinal:020d}.gplot", "--group-id", identity[0],
-             "--memo", identity[1], "--k", 18, "--strength", 2, "--meta-group", 7,
+             "--memo", identity[1], "--k", 18, "--strength", 2, "--collection", 7,
              "--max-members", 1, "--batch-members", 1, "--construction", "external",
              "--temp-dir", scratch, "--backend", "cpu", "--workers", 1,
              "--capacity-bytes", 33554432, "--max-ram", args.max_ram], code=86, point=point)
@@ -201,7 +201,7 @@ def check_pending_pairs(args, root):
 def check(args, root):
     common = [args.grow, "--group-members", 2, "--seed", SEED,
               "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
-              "--strength", 2, "--meta-group", 7, "--backend", args.backend,
+              "--strength", 2, "--collection", 7, "--backend", args.backend,
               "--batch-members", 2, "--workers", 2, "--max-ram", args.max_ram,
               "--capacity-bytes", 67108864]
     results = {"backend": args.backend, "parity": [], "recovery": [], "rejections": []}
@@ -257,7 +257,7 @@ def check(args, root):
 
     # Invalid requests must be rejected before any existing output changes.
     before = snapshot(main)
-    for options in [["--seed", "bb" * 32], ["--meta-group", 8],
+    for options in [["--seed", "bb" * 32], ["--collection", 8],
                     ["--group-members", 3],
                     ["--max-ram", 16777216, "--window-bytes", 33554432],
                     ["--max-total-members", 4]]:
@@ -344,7 +344,7 @@ def check_mode(args, root, mode):
     construction, storage = mode.split("-", 1)
     common = [args.grow, "--group-members", 2, "--seed", SEED,
               "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
-              "--strength", 2, "--meta-group", 7, "--backend", args.backend,
+              "--strength", 2, "--collection", 7, "--backend", args.backend,
               "--batch-members", 1, "--workers", 2, "--max-ram", args.max_ram,
               "--capacity-bytes", 67108864, "--construction", construction,
               "--member-storage", storage]

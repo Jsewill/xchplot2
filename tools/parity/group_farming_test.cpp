@@ -254,9 +254,9 @@ void test_layout_and_limits()
     p.total_members = 100;
     p.files = 6;
     p.group_members = 17;
-    p.meta_slots = 4;
+    p.collection_slots = 4;
     check(p.file_members(4) == 16 && p.file_members(9) == 17, "forecast balance/extension target changed");
-    check(p.meta(0) == 0 && p.meta(1) == 128 && p.family(4) == 1, "meta/family mapping changed");
+    check(p.collection(0) == 0 && p.collection(1) == 128 && p.family(4) == 1, "collection/family mapping changed");
     p.fixed_members = true;
     check(p.file_members(5) == 15, "fixed terminal forecast did not clip");
     p.resource_lanes = 2;
@@ -265,29 +265,29 @@ void test_layout_and_limits()
     std::set<std::pair<uint64_t, uint8_t>> used;
     for (uint64_t file = 0; file < 9; ++file)
     {
-        check(used.emplace(p.family(file), p.meta(file)).second, "left identity repeats");
+        check(used.emplace(p.family(file), p.collection(file)).second, "left identity repeats");
         if (file < 4)
         {
-            check(used.emplace(q.family(file), q.meta(file)).second, "shared identity repeats");
+            check(used.emplace(q.family(file), q.collection(file)).second, "shared identity repeats");
         }
     }
     rejects([&] { p.family(UINT64_MAX); }, "ordinal overflow accepted");
     for (unsigned bits = 0; bits <= 8; ++bits)
     {
         FarmingDrivePlan schedule;
-        schedule.meta_bits = uint8_t(bits);
-        schedule.meta_slots = uint16_t(1u << bits);
+        schedule.collection_bits = uint8_t(bits);
+        schedule.collection_slots = uint16_t(1u << bits);
         std::set<unsigned> masked;
-        for (unsigned slot = 0; slot < schedule.meta_slots; ++slot)
+        for (unsigned slot = 0; slot < schedule.collection_slots; ++slot)
         {
-            check(masked.insert(schedule.meta(slot) & ((1u << bits) - 1)).second,
+            check(masked.insert(schedule.collection(slot) & ((1u << bits) - 1)).second,
                   "distinct metas alias after the forecast filter");
         }
     }
     FarmingConfig c;
-    c.meta_slots_override = 16;
+    c.collection_slots_override = 16;
     c.future_filter_bits = 3;
-    rejects([&] { farming_plan(c, {hdd()}); }, "future meta alias accepted");
+    rejects([&] { farming_plan(c, {hdd()}); }, "future collection alias accepted");
     c = {};
     c.strength = 17;
     check(farming_filter_bits(c) == 13 && farming_filter_bits(c, true) == 13,
@@ -359,8 +359,8 @@ void test_adversarial_scheduler()
     std::vector<FarmingDrivePlan> layouts(3);
     for (size_t lane = 0; lane < 3; ++lane)
     {
-        layouts[lane].meta_slots = 2;
-        layouts[lane].meta_bits = 8;
+        layouts[lane].collection_slots = 2;
+        layouts[lane].collection_bits = 8;
         layouts[lane].resource_lanes = lane < 2 ? 2 : 1;
         layouts[lane].resource_rank = lane == 1 ? 1 : 0;
         layouts[lane].schedule = lane < 2 ? 0 : 1;
@@ -417,8 +417,8 @@ void test_adversarial_scheduler()
     for (size_t lane = 0; lane < simple.size(); ++lane)
     {
         auto& layout = simple[lane];
-        layout.meta_slots = 256;
-        layout.meta_bits = 8;
+        layout.collection_slots = 256;
+        layout.collection_bits = 8;
         layout.schedule = lane;
     }
     std::vector<std::vector<uint16_t>> values{{1}, {20}, {3}, {8}};
@@ -449,7 +449,7 @@ void test_filter_exclusion()
                     unsigned eligible = 0;
                     for (unsigned file = 0; file < files; ++file)
                     {
-                        eligible += phase == ((sp ^ layout.meta(file)) & mask);
+                        eligible += phase == ((sp ^ layout.collection(file)) & mask);
                     }
                     check(eligible <= 1, "same-family file groups pass the same current/future filter");
                 }
@@ -550,14 +550,14 @@ void test_extent_admission()
     rejects<FarmingResourceError>([&] { farming_assess(c, {drive}, plan.destinations, counts, 1); },
                                   "live planner budget ignored");
     auto bad = plan.destinations;
-    bad[0].meta_base = 1;
-    rejects([&] { farming_assess(c, {drive}, bad, counts); }, "changed meta base accepted");
+    bad[0].collection_base = 1;
+    rejects([&] { farming_assess(c, {drive}, bad, counts); }, "changed collection base accepted");
     auto second = drive;
     drive.resource = second.resource = 9;
     auto shared = farming_plan(c, {drive, second});
     auto shared_counts = extents(shared.destinations);
     bad = shared.destinations;
-    bad[1].meta_slots = 128;
+    bad[1].collection_slots = 128;
     rejects([&] { farming_assess(c, {drive, second}, bad, shared_counts); }, "shared schedules alias");
     rejects([&] { farming_plan(c, {drive, second}, 64ull << 20, bad); },
             "frozen shared schedules alias");
@@ -750,10 +750,10 @@ void test_cohort_costs()
     auto exclusive = forecast_cohorts(shared, drives, plans, configs);
     check(exclusive.feasible && exclusive.max_eligible_families_per_resource == 1,
           "differently calibrated metas lost their family exclusion");
-    configs[1].meta_group_override = plans[1].meta_base = 1;
+    configs[1].collection_override = plans[1].collection_base = 1;
     rejects([&] { forecast_cohorts(shared, drives, plans, configs); },
-            "heterogeneous family schedules accepted incompatible meta identities");
-    configs[1].meta_group_override = plans[1].meta_base = 0;
+            "heterogeneous family schedules accepted incompatible collection identities");
+    configs[1].collection_override = plans[1].collection_base = 0;
     configs[1].k = 26;
     rejects([&] { forecast_cohorts(shared, drives, plans, configs); },
             "cohort family exclusion accepted different k values in one identity schedule");
@@ -856,14 +856,14 @@ void test_cohort_replacement_scheduler()
         auto& plan = plans[lane];
         plan.schedule = lane < 2 ? 0 : lane - 1;
         plan.resource_rank = lane == 1 ? 1 : 0; plan.resource_lanes = lane < 2 ? 2 : 1;
-        plan.meta_slots = lane == 3 ? 4 : 2;
+        plan.collection_slots = lane == 3 ? 4 : 2;
         files.push_back(counts[lane].size());
         for (size_t file = 0; file < counts[lane].size(); ++file)
         {
             choices[{drives[lane].resource, plan.schedule, plan.family(file)}].push_back({lane, file, counts[lane][file]});
         }
     }
-    // Each selection chooses one possible eligible meta per family. Both
+    // Each selection chooses one possible eligible collection per family. Both
     // overlapping lanes, asymmetric independent families, replacement jobs,
     // admission orders and interleaved chunk CPU patterns vary independently.
     for (auto reader : {FarmingReader::stateless, FarmingReader::cached})
@@ -918,7 +918,7 @@ void test_large_cohort_assessment()
         auto const shape = (cohort + cohort / 64) % 4;
         drives[lane].resource = cohort % 64;
         auto& plan = plans[lane];
-        plan.schedule = cohort; plan.resource_rank = uint16_t(lane % 8); plan.resource_lanes = 8; plan.meta_slots = 256;
+        plan.schedule = cohort; plan.resource_rank = uint16_t(lane % 8); plan.resource_lanes = 8; plan.collection_slots = 256;
         configs[lane].k = uint8_t(28 - 2 * shape);
         configs[lane].strength = uint8_t(2 + shape);
         configs[lane].chain_seconds_per_member /= 1 + lane % 4;
@@ -970,7 +970,7 @@ void test_numerical_adjustments()
     std::vector<std::vector<uint16_t>> counts(4, {2});
     for (size_t lane = 0; lane < drives.size(); ++lane)
     {
-        drives[lane].resource = 9; plans[lane].schedule = lane; plans[lane].meta_slots = 256;
+        drives[lane].resource = 9; plans[lane].schedule = lane; plans[lane].collection_slots = 256;
     }
     shared.memory_bytes = 1; shared.deadline_seconds = 0.001L; shared.challenge_seconds = 0.002L;
     auto original = shared;
@@ -1107,9 +1107,9 @@ void test_explicit_family_tradeoff()
     check(weighted.dynamic_work_seconds_per_sp ==
               weighted.cpu_work_seconds_per_sp + config.io_work_weight * weighted.io_work_seconds_per_sp,
           "reported work proxy ignored its explicit relative weight");
-    // More directory lanes than meta slots require sparse-family accounting.
+    // More directory lanes than collection slots require sparse-family accounting.
     config = {};
-    config.meta_slots_override = 1;
+    config.collection_slots_override = 1;
     config.max_eligible_families_per_resource = 8;
     config.memory_bytes = 4000000000ull;
     std::vector<FarmingDestination> drives(3, hdd());
@@ -1121,8 +1121,8 @@ void test_explicit_family_tradeoff()
         auto& layout = layouts[lane];
         layout.resource_lanes = 3;
         layout.resource_rank = uint16_t(lane);
-        layout.meta_slots = 1;
-        layout.meta_bits = 8;
+        layout.collection_slots = 1;
+        layout.collection_bits = 8;
         layout.files = sparse[lane].size();
         layout.group_members = sparse[lane][0];
         for (auto members : sparse[lane])
@@ -1261,7 +1261,7 @@ void test_cached_search_boundary()
 void test_extent_member_churn()
 {
     FarmingConfig config;
-    config.meta_slots_override = 4; config.memory_bytes = 4000000000ull;
+    config.collection_slots_override = 4; config.memory_bytes = 4000000000ull;
     config.max_eligible_families_per_resource = 1000000;
     config.deadline_seconds = config.challenge_seconds = 1000000;
     std::vector<FarmingDestination> drives(2, hdd());
@@ -1270,7 +1270,7 @@ void test_extent_member_churn()
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
         drives[lane].resource = 7;
-        layouts[lane].resource_rank = uint16_t(lane); layouts[lane].resource_lanes = 2; layouts[lane].meta_slots = 4;
+        layouts[lane].resource_rank = uint16_t(lane); layouts[lane].resource_lanes = 2; layouts[lane].collection_slots = 4;
         for (unsigned file = 0; file < 4096; ++file) counts[lane].push_back(uint16_t(file + 1));
     }
     auto original = farming_assess(config, drives, layouts, counts);
@@ -1334,7 +1334,7 @@ void test_fleet()
           "objectives lack admissible work/latency tradeoff");
     for (auto const& layout : energy.destinations)
     {
-        check(layout.meta_slots == 256 && layout.families == 1, "default lost mutual exclusion");
+        check(layout.collection_slots == 256 && layout.families == 1, "default lost mutual exclusion");
     }
     std::ostream& record = std::cout;
     record << std::setprecision(18);
@@ -1379,7 +1379,7 @@ void test_fleet()
         record << "objective=" << (objective == FarmingObjective::energy ? "energy" : "latency")
                << " cores=6 workers=6 files=" << selected.destinations[0].files
                << " group=" << selected.destinations[0].group_members
-               << " metas=" << selected.destinations[0].meta_slots
+               << " metas=" << selected.destinations[0].collection_slots
                << " max_eligible=" << selected.max_eligible_families_per_resource
                << " bound_s=" << selected.response_bound_seconds
                << " work=" << selected.dynamic_work_seconds_per_sp
@@ -1444,7 +1444,7 @@ void test_capacity_refinement()
     std::vector<FarmingDestination> drives(2, hdd());
     std::vector<FarmingDrivePlan> layouts(2);
     for (size_t lane = 0; lane < layouts.size(); ++lane)
-    { drives[lane].resource = 7; layouts[lane].schedule = lane; layouts[lane].meta_slots = 256; }
+    { drives[lane].resource = 7; layouts[lane].schedule = lane; layouts[lane].collection_slots = 256; }
     auto assess = [&](uint64_t cap)
     {
         std::vector<std::vector<uint16_t>> counts{{4}, std::vector<uint16_t>(size_t(cap / 4), 4)};

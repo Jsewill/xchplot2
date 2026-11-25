@@ -293,10 +293,10 @@ def memberships(directories, forecast, expected=None):
             lane_counts.append(count)
         counts.append(lane_counts)
     for values in families.values():
-        assert len(values) == len(set(values)), "shared family reused a meta value"
+        assert len(values) == len(set(values)), "shared family reused a collection number"
         for bits in (forecast["filter_bits"], forecast["future_filter_bits"]):
             assert len(values) == len({meta & ((1 << bits) - 1) for meta in values}), \
-                "shared family meta values alias under a forecast filter"
+                "shared family collection numbers alias under a forecast filter"
     if expected is not None:
         assert counts == expected, (counts, expected, forecast)
     return counts, families
@@ -324,7 +324,7 @@ def canonical(args, path, work):
     validated = re.search(r"(\d+) full proofs validated", proof_output.lower())
     assert validated and int(validated.group(1)) > 0, proof_output
     (work / "proof.log").write_text(proof_output)
-    return {"members": count, "meta_group": meta, "sha256": digest(path),
+    return {"members": count, "collection": meta, "sha256": digest(path),
             "full_proofs_validated": int(validated.group(1))}
 
 
@@ -332,7 +332,7 @@ def saved_external_pairs(args, root, references, results, construction):
     keys = ["--seed", SEED, "--farmer-pk", FARMER, "--pool-ph", POOL]
 
     def identity(ordinal, seed=SEED):
-        # This fixture has one resource/lane and a fixed meta, so each ordinal
+        # This fixture has one resource/lane and a fixed collection, so each ordinal
         # is its own family. Derive through the existing reference key boundary.
         farming_seed = hashlib.sha256(b"xchplot2 directory farming v1" + bytes.fromhex(seed)).digest()
         subseed = hashlib.sha256(farming_seed + ordinal.to_bytes(8, "little")).hexdigest()
@@ -342,7 +342,7 @@ def saved_external_pairs(args, root, references, results, construction):
     def stage(directory, scratch, ordinal, count, point=None, seed=SEED):
         group, memo = identity(ordinal, seed)
         path = directory / f"grow-group-{ordinal:020d}.gplot"
-        command = [args.grow, path, *construction, "--meta-group", 0,
+        command = [args.grow, path, *construction, "--collection", 0,
                    "--group-id", group, "--memo", memo, "--construction", "external",
                    "--temp-dir", scratch, "--max-members", max(1, count),
                    "--batch-members", max(1, count)]
@@ -358,14 +358,14 @@ def saved_external_pairs(args, root, references, results, construction):
         scratch = [parent / f"scratch-{ordinal}" for ordinal in range(groups)]
         for path in scratch:
             path.mkdir(mode=0o700)
-        command = [args.grow, directory, *keys, *construction, "--meta-group", 0,
+        command = [args.grow, directory, *keys, *construction, "--collection", 0,
                    "--group-members", 2, "--max-groups", groups, "--max-total-members", groups * 2,
                    "--farming-max-eligible-groups", groups, "--construction", "external",
                    "--temp-dir", scratch[0], "--batch-members", prior]
         run(command, 86, "external-run-after-checkpoint")
         forecast = plan(run([*command, "--resume", "--plan-only"]))
         lane, = forecast["destinations"]
-        assert [lane[key] for key in ("resource", "resource_rank", "resource_lanes", "meta_slots")] == [0, 0, 1, 1]
+        assert [lane[key] for key in ("resource", "resource_rank", "resource_lanes", "collection_slots")] == [0, 0, 1, 1]
         next_path = stage(directory, scratch[1], 1, following, point, seed)
         resume = [*command, "--resume"]
         for path in scratch[1:]:
@@ -660,7 +660,7 @@ def check(args, root):
     # extensions must count against the same physical resource together.
     joint = directories("joint-family-constraint", 2)
     joint_command = [args.grow, *options(joint), *keys, *construction,
-                     "--group-members", 1, "--meta-group", 0,
+                     "--group-members", 1, "--collection", 0,
                      "--max-total-members", 1, "--max-groups", 2,
                      "--farming-max-eligible-groups", 3]
     original = plan(run(joint_command))
@@ -711,7 +711,7 @@ def check(args, root):
     results["recovery"].append("explicit file and legacy fixed rollover preserve their protocols")
 
     # Multiple directories use planned rollover even with an explicit file
-    # size. On one resource, shared families must have unique meta values.
+    # size. On one resource, shared families must have unique collection numbers.
     multiple = directories("multiple", 2)
     command = [args.grow, *options(multiple), *keys, *construction,
                "--group-members", 2, "--max-total-members", 5, "--max-groups", 3]
@@ -720,7 +720,7 @@ def check(args, root):
     bounded(metrics(grown), multiple, args.max_ram)
     counts, families = memberships(multiple, saved_plan, [[2, 2, 1], [2, 2, 1]])
     assert saved_plan["destinations"][0]["resource"] == saved_plan["destinations"][1]["resource"]
-    if saved_plan["destinations"][0]["meta_slots"] > 1:
+    if saved_plan["destinations"][0]["collection_slots"] > 1:
         assert any(len(values) > 1 for values in families.values()), "planned shared families were not emitted"
     for directory in multiple:
         assert set(directory.iterdir()) == {*outputs(directory), directory / ".xchplot2"}
@@ -806,7 +806,7 @@ def check(args, root):
     # space. The immutable plan must survive while the last file can extend.
     partial = directories("partial", 2)
     partial_command = [args.grow, *options(partial), *keys, *construction,
-                       "--group-members", 2, "--meta-group", 0, "--farming-max-eligible-groups", 16,
+                       "--group-members", 2, "--collection", 0, "--farming-max-eligible-groups", 16,
                        "--max-total-members", 1, "--max-groups", 2]
     initial = run(partial_command)
     initial_plan = plan(initial)
@@ -840,7 +840,7 @@ def check(args, root):
                   ["--farming-memory-bytes", initial_plan["memory_bytes"] + 1],
                   ["--farming-chain-us-per-member", 1000], ["--farming-index-ns-per-entry", 100],
                   ["--farming-reader", "cached"], ["--group-members", 3],
-                  ["--meta-group", 7]):
+                  ["--collection", 7]):
         before = snapshot(partial)
         run([*continuation, *extra], 1)
         assert snapshot(partial) == before, "incompatible resume mutated a saved output"

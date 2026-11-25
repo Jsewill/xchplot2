@@ -36,7 +36,7 @@ xchplot2 plot -k 28 -n 10 \
 | `-j`, `--workers N` | Shared plotting CPU budget for grouped construction |
 | `-r`, `--resume` | Recover the saved job and skip validated completed files |
 | `-i`, `--plot-index N` | Member index; must be 0 for single-member groups |
-| `-g`, `--collection N` | Collection number (default 0). Also accepts `--meta-group`. |
+| `-g`, `--collection N` | Collection number (default 0). |
 | `-S`, `--seed HEX` | Optional 64 hex characters for reproducible identities |
 | `-v`, `--verbose` | Print additional worker and plotting details |
 
@@ -2840,6 +2840,10 @@ file; every file starts at member index zero.
 `--seed` and saved-job resume preserve those identities. The collection number (u8)
 selects a challenge-isolation boundary. Every member of a group shares its
 group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || collection`.
+Use `--collection N` or `-g N` to choose a number from 0 through 255.
+In planner JSON, each destination's `collection_slots` counts the collections
+available per identity family. For PoS2 plots, the `collection` field in
+inventory JSON (schema 3) gives the number read from the plot header.
 
 The official version 2 format from
 [pos2-chip PR #118](https://github.com/Chia-Network/pos2-chip/pull/118)

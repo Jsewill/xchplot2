@@ -65,7 +65,7 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
         filename = "plot_" + std::to_string(opts.k)
                  + "_" + std::to_string(opts.strength)
                  + "_" + std::to_string(opts.plot_index)
-                 + "_" + std::to_string(opts.meta_group)
+                 + "_" + std::to_string(opts.collection)
                  + "_" + group_id_hex
                  + (opts.raw ? ".plot2" : ".gplot");
     }
@@ -88,7 +88,7 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
     entry.k = opts.k;
     entry.strength = opts.strength;
     entry.plot_index = opts.plot_index;
-    entry.meta_group = opts.meta_group;
+    entry.collection = opts.collection;
     entry.raw = opts.raw;
     entry.group_id = opts.group_id;
     entry.plot_id = opts.plot_id;

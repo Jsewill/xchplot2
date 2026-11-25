@@ -209,7 +209,7 @@ def main():
                 else:
                     k, strength, meta, group, memo = parameters[:5]
                     command += ["--backend", args.backend, "--tier", args.tier, "--k", k, "--strength", strength,
-                                "--meta-group", meta, "--group-id", group, "--memo", memo]
+                                "--collection", meta, "--group-id", group, "--memo", memo]
                 result = measure(command, root / f"{label}.log", case, args.sample_ms / 1000, args.nvidia)
                 if result["growth"]["members"] != count:
                     raise RuntimeError(f"{label} stopped at {result['growth']['members']} members; increase --capacity-bytes "

@@ -3039,7 +3039,7 @@ try
         boundary.header.memo_length = uint8_t(boundary.memo.size());
         { Engine engine((root / "boundary-reference").string(), config(), false, boundary); engine.confirm_identity(); require(engine.append(input).accepted, "boundary reference rejected"); }
         { ExternalEngine engine((root / "boundary").string(), config(), ext, false, boundary); engine.confirm_identity(); require(engine.append(input).accepted, "boundary external rejected"); engine.finish(); }
-        require(contents(root / "boundary") == contents(root / "boundary-reference"), "external group/meta identity or memo changed ordinary bytes");
+        require(contents(root / "boundary") == contents(root / "boundary-reference"), "external group/collection identity or memo changed ordinary bytes");
     }
     require(ram_backed_filesystem(0x01021994u) && ram_backed_filesystem(0x858458f6u) &&
         ram_backed_filesystem(0x958458f6u) && !ram_backed_filesystem(0xef53), "scratch filesystem classification changed");

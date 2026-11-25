@@ -29,7 +29,7 @@ inline FarmingState fixture(fs::path const& root)
         directory.directory_identity = farming_directory_identity(path); directory.capacity_bytes = 32 * mib;
         directory.storage.capacity_bytes = directory.capacity_bytes; directory.storage.known_device = true;
         directory.resource = directory.identity_resource = state.directories.size(); directory.identity_resources = 2;
-        directory.layout.schedule = directory.resource; directory.layout.meta_slots = 256;
+        directory.layout.schedule = directory.resource; directory.layout.collection_slots = 256;
         directory.layout.files = 3; directory.layout.group_members = 2; directory.layout.total_members = 6;
         directory.layout.fixed_members = true; directory.extents = {2, 2, 2};
         state.directories.push_back(std::move(directory));

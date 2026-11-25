@@ -55,13 +55,21 @@ def main():
                 assert raw_dir.stat().st_mode & 0o777 == 0o700
                 assert all(path.stat().st_mode & 0o777 == 0o600
                            for path in [output, job_path, *raw, raw_dir / "batch.tsv", raw_dir / "group.inputs"])
-            run(command + ["--resume", "--meta-group", meta])
+            run(command + ["--resume"])
             assert digest(output) == group_hash
             assert all((digest(path), path.stat().st_mtime_ns) == before[path] for path in raw)
             run(command + ["--testnet"], False)
             run(command + ["--seed", ""], False)
             run(command + ["--resume", "--seed", " ".join(["AA"] * 32)])
-            run(command + ["--resume", "--meta-group", 1], False)
+            run(command + ["--resume", "--collection", 1], False)
+
+            assert job["request"]["collection"] == meta
+            job["request"]["meta_group"] = job["request"].pop("collection")
+            legacy = json.dumps(job, sort_keys=True, indent=2) + "\n"
+            job_path.write_text(legacy)
+            run(command + ["--resume", "-g", meta])
+            assert job_path.read_text() == legacy
+            run(command + ["--resume", "--collection", 1], False)
 
             # Recover a partially completed job with the original shared keys.
             output.unlink()
@@ -135,7 +143,7 @@ def main():
             saved = [path.read_bytes() for path in job_paths]
             jobs = [json.loads(data) for data in saved]
             assert jobs[0]["request"]["files"] == 2
-            assert [job["request"]["meta_group"] for job in jobs] == [0, 0]
+            assert [job["request"]["collection"] for job in jobs] == [0, 0]
             assert [job["request"].get("plot_index", 0) for job in jobs] == [0, 2]
             assert jobs[0]["seed"] == jobs[1]["seed"]
             assert jobs[0]["derived"]["group_id"] == jobs[1]["derived"]["group_id"]
@@ -150,7 +158,7 @@ def main():
             fresh.append(jobs[0]["derived"])
             run(command + ["--resume", "--files", 1], False)
             for options in [["--files", 0], ["--files", 32769], ["--plot-index", 65533],
-                            ["--plot-index", -1], ["--plot-index", 65536], ["--meta-group", 256]]:
+                            ["--plot-index", -1], ["--plot-index", 65536], ["--collection", 256]]:
                 run(command + options, False)
 
             # An interruption before the next file's job exists keeps the shared seed.

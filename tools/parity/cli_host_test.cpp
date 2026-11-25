@@ -230,7 +230,7 @@ int main(int argc, char** argv)
         assert(cli({"verify", "unused.gplot", "--config", config.string(), "-n", value}) == 1);
         for (auto const* option : {"--k", "--num", "--strength", "--warmup"})
             assert(cli({"bench", "--config", config.string(), option, value}) == 1);
-        for (auto const* option : {"--k", "--num", "--strength", "--plot-index", "--collection", "--meta-group", "--pipeline-depth"})
+        for (auto const* option : {"--k", "--num", "--strength", "--plot-index", "--collection", "-g", "--pipeline-depth"})
             assert(cli({"plot", "--config", config.string(), option, value}) == 1);
         assert(cli({"batch", manifest.string(), "--config", config.string(), "--pipeline-depth", value}) == 1);
         assert(cli({"test", value, std::string(64, 'a'), "--config", config.string()}) == 1);
@@ -334,7 +334,7 @@ int main(int argc, char** argv)
     }
     put(manifest, line("18 2 65535 255 raw-v2"));
     auto const raw_member = pos2gpu::parse_manifest(manifest.string()).front();
-    assert(raw_member.raw && raw_member.plot_index == 65535 && raw_member.meta_group == 255);
+    assert(raw_member.raw && raw_member.plot_index == 65535 && raw_member.collection == 255);
     for (auto command : {"plot", "bench", "test"})
         assert(cli({command, "--testnet", "--config", config.string()}) == 1);
     for (auto name : {"../escape.gplot", "/absolute.gplot", "sub/file.gplot", "..\\escape.gplot"}) {
@@ -499,21 +499,23 @@ int main(int argc, char** argv)
     assert(capture(seeded).first == 0 && last_entries == seeded_entries);
     // A fixed seed shares group keys across collections, but their files and
     // default job manifests must remain distinct.
-    auto seeded_meta = args;
-    seeded_meta.insert(seeded_meta.end(), {"--seed", std::string(64, 'd')});
-    assert(capture(seeded_meta).first == 0);
-    auto const meta_zero = last_entries;
-    seeded_meta.insert(seeded_meta.end(), {"--meta-group", "1"});
-    assert(capture(seeded_meta).first == 0);
+    auto seeded_collection = args;
+    seeded_collection.insert(seeded_collection.end(), {"--seed", std::string(64, 'd')});
+    assert(capture(seeded_collection).first == 0);
+    auto const collection_zero = last_entries;
+    seeded_collection.insert(seeded_collection.end(), {"-g", "1"});
+    assert(capture(seeded_collection).first == 0);
     for (std::size_t i = 0; i < last_entries.size(); ++i) {
-        assert(last_entries[i].group_id == meta_zero[i].group_id);
-        assert(last_entries[i].plot_id != meta_zero[i].plot_id);
-        assert(last_entries[i].out_name != meta_zero[i].out_name);
+        assert(last_entries[i].group_id == collection_zero[i].group_id);
+        assert(last_entries[i].plot_id != collection_zero[i].plot_id);
+        assert(last_entries[i].out_name != collection_zero[i].out_name);
     }
     auto const collection_entries = last_entries;
-    seeded_meta[seeded_meta.size() - 2] = "--collection";
-    seeded_meta.push_back("--resume");
-    assert(capture(seeded_meta).first == 0 && last_entries == collection_entries);
+    seeded_collection[seeded_collection.size() - 2] = "--collection";
+    seeded_collection.push_back("--resume");
+    assert(capture(seeded_collection).first == 0 && last_entries == collection_entries);
+    seeded_collection[seeded_collection.size() - 3] = "--meta-group";
+    assert(capture(seeded_collection).first == 1);
     // Grouped jobs retain membership in durable manifests, including one-member
     // jobs, so an old batch runner cannot silently treat them as ordinary jobs.
     auto grouped_entry = entry; grouped_entry.grouped = true; grouped_entry.group_members = 7;
@@ -744,9 +746,15 @@ int main(int argc, char** argv)
     assert(last_group_options.group_auto && last_group_options.group_members_set && !last_group_options.group_members);
     assert(cli({"plan", "--config", config.string(), other.string()}) == 0 && !last_group_options.group_members_set);
     assert(cli({"plan", "--config", config.string(), other.string(), "-k", "18", "-s", "3", "--collection", "7"}) == 0);
-    assert(last_group_options.k_set && last_group_options.strength_set && last_group_options.meta_set);
+    assert(last_group_options.k_set && last_group_options.strength_set && last_group_options.collection_set);
     assert(cli({"plan", "--config", config.string(), other.string()}) == 0);
-    assert(!last_group_options.k_set && !last_group_options.strength_set && !last_group_options.meta_set);
+    assert(!last_group_options.k_set && !last_group_options.strength_set && !last_group_options.collection_set);
+    auto const collection_config = dir / "collection.conf";
+    put(collection_config, "[plan]\ncollection=255\n[fill]\ncollection=7\n");
+    assert(cli({"plan", "--config", collection_config.string(), other.string()}) == 0 && last_group_options.collection == 255);
+    assert(cli({"fill", "--config", collection_config.string(), other.string()}) == 0 && last_group_options.collection == 7);
+    assert(cli({"plan", "--config", collection_config.string(), other.string(), "-g", "0"}) == 0 && last_group_options.collection == 0);
+    assert(cli({"fill", "--config", config.string(), other.string(), "--meta-group", "7"}) != 0);
     auto const [status_help_code, status_help] = capture({"status", "--config", config.string(), "--help"});
     assert(status_help_code == 0 && status_help.find("--watch") != std::string::npos && status_help.find("--inspect") != std::string::npos);
     assert(status_help.find("--construction") == std::string::npos);

@@ -83,8 +83,8 @@ struct GroupOptions : GroupComputeOptions
     std::optional<std::string> group, memo;
     std::optional<std::string> farmer, pool_pk, pool_ph, pool_address, seed;
     std::optional<std::string> seed_owner;
-    std::optional<uint64_t> k, strength, meta;
-    bool k_set = false, strength_set = false, meta_set = false;
+    std::optional<uint64_t> k, strength, collection;
+    bool k_set = false, strength_set = false, collection_set = false;
     // Zero is resolved from available host memory before planning or plotting.
     uint64_t max_ram = 0;
     // Preserve an explicit combined budget while migration re-observes its

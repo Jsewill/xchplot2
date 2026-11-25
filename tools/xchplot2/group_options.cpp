@@ -693,7 +693,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             }
             else if (key == "--k" || key == "-k") { result.k = number(value.c_str(), argv[i - 1]); result.k_set = true; }
             else if (key == "--strength" || key == "-s") { result.strength = number(value.c_str(), argv[i - 1]); result.strength_set = true; }
-            else if (key == "--collection" || key == "--meta-group" || key == "-g") { result.meta = number(value.c_str(), argv[i - 1]); result.meta_set = true; }
+            else if (key == "--collection" || key == "-g") { result.collection = number(value.c_str(), argv[i - 1]); result.collection_set = true; }
             else if (key == "--capacity-bytes")
             {
                 result.capacity = number(value.c_str(), argv[i - 1]);
@@ -1045,7 +1045,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         "--max-host-ram must be at least 16 MiB (16M)");
     require(!result.k || *result.k <= 255, "invalid k");
     require(!result.strength || *result.strength <= 255, "invalid strength");
-    require(!result.meta || *result.meta <= 255, "invalid collection number");
+    require(!result.collection || *result.collection <= 255, "invalid collection number");
     load_harvester_profile(result);
     resolve_group_devices(result);
     if (result.save_profile.empty() || !result.local_devices.empty()) configure_group_compute(result);

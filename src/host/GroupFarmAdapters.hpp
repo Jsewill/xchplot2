@@ -203,7 +203,7 @@ struct ReplacementExpectation
     InventoryFileIdentity identity;
     std::string group_id, farmer_public_key, pool_public_key, pool_contract_puzzle_hash, network, genesis_challenge;
     std::string target_route, reader_version, reader_identity, network_version, farmer_version, solver_version;
-    uint8_t k = 0, strength = 0, meta_group = 0;
+    uint8_t k = 0, strength = 0, collection = 0;
     uint16_t members = 0;
 };
 struct ReplacementReadiness
@@ -2380,7 +2380,7 @@ inline SourceRetirementObservation observe_sources_retired(HarvesterAdapterOptio
 }
 inline SourceRetirementObservation observe_source_retired(HarvesterAdapterOptions const& options, InventoryRoot const& root, InventoryPlot const& plot)
 {
-    FarmInventory inventory; inventory.version = file_io::has_durable_identity(root.durable) ? 2 : 1;
+    FarmInventory inventory;
     inventory.roots.push_back(root); inventory.plots.push_back(plot); inventory.plots[0].root = 0;
     std::array<uint64_t, 1> indices{0}; return observe_sources_retired(options, inventory, indices);
 }
@@ -2490,7 +2490,7 @@ public:
             inventory_detail::RootHandle root(expected.path.parent_path());
             auto file = inventory_detail::observe(root, file_io::path_text(expected.path.filename()), options_.limits);
             inventory_detail::require(matches_inventory_identity(expected.identity, file.identity) && file.header_validated && file.algorithm == PlotAlgorithm::pos2 &&
-                file.plot_id == expected.group_id && file.k == expected.k && file.strength == expected.strength && file.meta_group == expected.meta_group && file.members == expected.members &&
+                file.plot_id == expected.group_id && file.k == expected.k && file.strength == expected.strength && file.collection == expected.collection && file.members == expected.members &&
                 file.farmer_public_key == expected.farmer_public_key && file.pool_public_key == expected.pool_public_key && file.pool_contract_puzzle_hash == expected.pool_contract_puzzle_hash,
                 "replacement file/header/public keys differ from the reviewed exact output");
             auto const at = loaded_.find(file_io::path_text(expected.path));
@@ -2505,7 +2505,7 @@ public:
                     inventory_detail::integer(p, "time_modified") == uint64_t(expected.identity.stamp.mtime), "native harvester replacement ID/parameters differ");
                 for (auto field : {"collection", "meta_group"})
                     if (auto const* collection = profile_detail::field(p, field))
-                        inventory_detail::require(profile_detail::integer(*collection) == expected.meta_group, "native harvester replacement collection differs");
+                        inventory_detail::require(profile_detail::integer(*collection) == expected.collection, "native harvester replacement collection differs");
                 if (auto const* count = profile_detail::field(p, "group_size"))
                     inventory_detail::require(profile_detail::integer(*count) == expected.members, "target service replacement group membership differs");
                 else inventory_detail::require(record != farmer_at->second || expected.members == 1,

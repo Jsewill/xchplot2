@@ -180,7 +180,7 @@ def check(args, root):
     if args.cpu:
         path = target("cpu-from-empty")
         cpu_options = ["--group-id", group, "--memo", memo,
-                       "--k", k, "--strength", strength, "--meta-group", meta,
+                       "--k", k, "--strength", strength, "--collection", meta,
                        "--max-members", len(originals), "--batch-members", 3,
                        "--max-ram", args.max_ram, "--capacity-bytes", capacity,
                        "--workers", 2, "--window-bytes", 262144]
@@ -483,7 +483,7 @@ def check(args, root):
     path = target("wrong-request", native)
     before = digest(path)
     wrong_group = "ff" * 32 if group != "ff" * 32 else "00" * 32
-    for options in [["--group-id", wrong_group], ["--meta-group", (meta + 1) % 256],
+    for options in [["--group-id", wrong_group], ["--collection", (meta + 1) % 256],
                     ["--memo", "ff" if memo != "ff" else "00"],
                     ["--max-ram", 16777216, "--window-bytes", 33554432]]:
         run([*common, path, "--resume", *options], 1)

@@ -36,9 +36,9 @@ struct FarmingConfig
     uint64_t max_eligible_families_per_resource = 1;
     long double cpu_work_weight = 1, io_work_weight = 1;
     long double deadline_seconds = 8, challenge_seconds = 75.0L / 8;
-    uint16_t group_members_override = 0, meta_slots_override = 0;
-    uint8_t meta_group_override = 0;
-    bool fixed_meta = false;
+    uint16_t group_members_override = 0, collection_slots_override = 0;
+    uint8_t collection_override = 0;
+    bool fixed_collection = false;
     // Declared service envelopes, not measured worst-case CPU/fragment costs.
     long double chain_seconds_per_member = 0.004L;
     long double index_seconds_per_entry = 0.00000005L;
@@ -60,12 +60,12 @@ struct FarmingDestination
 };
 struct FarmingDrivePlan
 {
-    // Additions use a new identity schedule. Its family/meta interleave stays
+    // Additions use a new identity schedule. Its family/collection interleave stays
     // fixed when directories join or move between physical resources.
     uint64_t schedule = 0;
     uint64_t total_members = 0, files = 0, families = 0, group_bytes = 0;
-    uint16_t group_members = 0, meta_slots = 1;
-    uint8_t meta_bits = 8, meta_base = 0;
+    uint16_t group_members = 0, collection_slots = 1;
+    uint8_t collection_bits = 8, collection_base = 0;
     bool fixed_members = false;
     uint16_t resource_rank = 0, resource_lanes = 1;
     // Forecast counts only. For explicit fixed groups, live growth may fill a
@@ -78,18 +78,18 @@ struct FarmingDrivePlan
     }
     uint64_t resource_file(uint64_t ordinal) const
     {
-        if (!resource_lanes || resource_rank >= resource_lanes || !meta_slots ||
+        if (!resource_lanes || resource_rank >= resource_lanes || !collection_slots ||
             ordinal > (UINT64_MAX - resource_rank) / resource_lanes)
             throw std::runtime_error("invalid farming file ordinal");
         return ordinal * resource_lanes + resource_rank;
     }
-    uint64_t family(uint64_t ordinal) const { return resource_file(ordinal) / meta_slots; }
-    uint8_t meta(uint64_t ordinal) const
+    uint64_t family(uint64_t ordinal) const { return resource_file(ordinal) / collection_slots; }
+    uint8_t collection(uint64_t ordinal) const
     {
-        unsigned value = unsigned(resource_file(ordinal) % meta_slots), reversed = 0;
-        for (unsigned bit = 0; bit < meta_bits; ++bit)
+        unsigned value = unsigned(resource_file(ordinal) % collection_slots), reversed = 0;
+        for (unsigned bit = 0; bit < collection_bits; ++bit)
         { reversed = (reversed << 1) | (value & 1); value >>= 1; }
-        return uint8_t(reversed ^ meta_base);
+        return uint8_t(reversed ^ collection_base);
     }
     bool operator==(FarmingDrivePlan const&) const = default;
 };
@@ -304,9 +304,9 @@ inline void validate(FarmingConfig const& config, std::vector<FarmingDestination
         "invalid farming objective");
     farming_require(destinations.size() <= 1024, "too many farming destinations");
     unsigned const slots = 1u << std::min({8u, filter(config, false), filter(config, true)});
-    farming_require(!config.meta_slots_override || config.meta_slots_override <= slots,
+    farming_require(!config.collection_slots_override || config.collection_slots_override <= slots,
         "farming collection slots alias under a forecast filter");
-    farming_require(!config.fixed_meta || !config.meta_slots_override || config.meta_slots_override == 1,
+    farming_require(!config.fixed_collection || !config.collection_slots_override || config.collection_slots_override == 1,
         "fixed farming collection cannot rotate slots");
     for (auto const& destination : destinations)
         farming_require(std::isfinite(destination.read_bytes_per_second) && destination.read_bytes_per_second >= 0 &&
@@ -432,7 +432,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     {
         validate(configs[lane], {});
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
-        if (extents || layouts[lane].resource_lanes > layouts[lane].meta_slots)
+        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots)
         {
             resource_require(count <= maximum_files - expanded_files, "farming assessment exceeds its file work bound");
             expanded_files += count; add(event_count, count * 2);
@@ -455,17 +455,17 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
         auto const& plan = layouts[lane]; auto const& parameters = configs[lane];
-        unsigned const meta_bits = std::min({8u, filter(parameters, false), filter(parameters, true)});
+        unsigned const collection_bits = std::min({8u, filter(parameters, false), filter(parameters, true)});
         farming_require(plan.resource_rank == prepared->ranks[lane] && plan.resource_lanes == prepared->lanes[lane] &&
-            plan.meta_slots && plan.meta_slots <= (1u << meta_bits) && plan.meta_bits == meta_bits &&
-            plan.meta_base == parameters.meta_group_override && (!parameters.fixed_meta || plan.meta_slots == 1) &&
-            (!parameters.meta_slots_override || plan.meta_slots == parameters.meta_slots_override),
+            plan.collection_slots && plan.collection_slots <= (1u << collection_bits) && plan.collection_bits == collection_bits &&
+            plan.collection_base == parameters.collection_override && (!parameters.fixed_collection || plan.collection_slots == 1) &&
+            (!parameters.collection_slots_override || plan.collection_slots == parameters.collection_slots_override),
             "farming assessment layout aliases resource/collection identities");
         auto const& first = layouts[prepared->first[lane]];
         auto const& identity = configs[prepared->first[lane]];
         farming_require(identity.k == parameters.k && identity.strength == parameters.strength,
             "farming identity schedule combines incompatible plot parameters");
-        farming_require(first.meta_slots == plan.meta_slots && first.meta_bits == plan.meta_bits && first.meta_base == plan.meta_base,
+        farming_require(first.collection_slots == plan.collection_slots && first.collection_bits == plan.collection_bits && first.collection_base == plan.collection_base,
             "farming resource lanes use incompatible family schedules");
         auto const resource = prepared->physical.resource[lane];
         auto& item = work[lane];
@@ -484,7 +484,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
             events.push_back({begin, plan.schedule, uint32_t(resource), uint32_t(lane), members, false});
             events.push_back({end + 1, plan.schedule, uint32_t(resource), uint32_t(lane), members, true});
         };
-        if (extents || plan.resource_lanes > plan.meta_slots)
+        if (extents || plan.resource_lanes > plan.collection_slots)
             for (uint64_t file = 0; file < item.files; ++file)
             {
                 uint16_t const members = extents ? (*extents)[lane][size_t(file)] : plan.file_members(file);
@@ -626,13 +626,13 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
-        if (extents || layouts[lane].resource_lanes > layouts[lane].meta_slots)
+        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots)
         {
             resource_require(count <= maximum_files - expanded_files, "farming assessment exceeds its file work bound");
             expanded_files += count;
         }
         add(files, count);
-        if (extents || layouts[lane].resource_lanes > layouts[lane].meta_slots) add(event_count, count * 2);
+        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots) add(event_count, count * 2);
         else add(event_count, 4);
     }
     PlanningReservation allocation(memory, 64 * 1024 + event_count * (sizeof(Event) + 8) + destinations.size() * 512);
@@ -644,12 +644,12 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     {
         auto const& plan = layouts[lane];
         auto const& parameters = cohort_configs.empty() ? config : cohort_configs[lane];
-        unsigned const meta_bits = std::min({8u, filter(parameters, false), filter(parameters, true)});
+        unsigned const collection_bits = std::min({8u, filter(parameters, false), filter(parameters, true)});
         // A saved identity schedule can now span several physical resources.
         farming_require(plan.resource_rank == prepared->ranks[lane] && plan.resource_lanes == prepared->lanes[lane] &&
-            plan.meta_slots && plan.meta_slots <= (1u << meta_bits) && plan.meta_bits == meta_bits &&
-            plan.meta_base == parameters.meta_group_override && (!parameters.fixed_meta || plan.meta_slots == 1) &&
-            (!parameters.meta_slots_override || plan.meta_slots == parameters.meta_slots_override),
+            plan.collection_slots && plan.collection_slots <= (1u << collection_bits) && plan.collection_bits == collection_bits &&
+            plan.collection_base == parameters.collection_override && (!parameters.fixed_collection || plan.collection_slots == 1) &&
+            (!parameters.collection_slots_override || plan.collection_slots == parameters.collection_slots_override),
             "farming assessment layout aliases resource/collection identities");
         auto const& first = layouts[prepared->first[lane]];
         if (cohort_costs && !cohort_configs.empty())
@@ -658,8 +658,8 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
             farming_require(identity.k == parameters.k && identity.strength == parameters.strength,
                 "farming identity schedule combines incompatible plot parameters");
         }
-        farming_require(first.meta_slots == plan.meta_slots && (!cohort_costs || cohort_configs.empty() ||
-            (first.meta_bits == plan.meta_bits && first.meta_base == plan.meta_base)),
+        farming_require(first.collection_slots == plan.collection_slots && (!cohort_costs || cohort_configs.empty() ||
+            (first.collection_bits == plan.collection_bits && first.collection_base == plan.collection_base)),
             "farming resource lanes use incompatible family schedules");
         auto const resource_index = prepared->physical.resource[lane];
         auto& resource = resources[resource_index];
@@ -675,7 +675,7 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
             events.push_back({end + 1, plan.schedule, uint32_t(resource_index), members, true});
             resource.largest = std::max(resource.largest, members);
         };
-        if (extents || plan.resource_lanes > plan.meta_slots)
+        if (extents || plan.resource_lanes > plan.collection_slots)
             for (uint64_t file = 0; file < count; ++file)
             {
                 uint16_t const members = extents ? (*extents)[lane][size_t(file)] : plan.file_members(file);
@@ -803,8 +803,8 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
 inline FarmingDrivePlan candidate(FarmingConfig const& config, FarmingDestination const& destination,
     uint64_t files, uint16_t slots, uint16_t rank, uint16_t lanes)
 {
-    FarmingDrivePlan plan; plan.meta_slots = slots; plan.resource_rank = rank; plan.resource_lanes = lanes;
-    plan.meta_bits = uint8_t(std::min({8u, filter(config, false), filter(config, true)})); plan.meta_base = config.meta_group_override;
+    FarmingDrivePlan plan; plan.collection_slots = slots; plan.resource_rank = rank; plan.resource_lanes = lanes;
+    plan.collection_bits = uint8_t(std::min({8u, filter(config, false), filter(config, true)})); plan.collection_base = config.collection_override;
     long double const bytes = member_bytes(config), overhead = std::ldexp(2.0L, config.k - 6) + 256;
     if (!files || files > destination.max_groups || files * overhead >= destination.capacity_bytes) return plan;
     uint64_t total = std::min(destination.max_total_members,
@@ -823,8 +823,8 @@ inline FarmingDrivePlan candidate(FarmingConfig const& config, FarmingDestinatio
     uint64_t const smaller = config.group_members_override ? total % members : total / files;
     if (smaller && smaller != members && !shape(config, unsigned(smaller))) return plan;
     plan.group_bytes = size(members * bytes + overhead);
-    if (plan.group_bytes > destination.max_file_bytes) return FarmingDrivePlan{.meta_slots = slots, .meta_bits = plan.meta_bits,
-        .meta_base = plan.meta_base, .resource_rank = rank, .resource_lanes = lanes};
+    if (plan.group_bytes > destination.max_file_bytes) return FarmingDrivePlan{.collection_slots = slots, .collection_bits = plan.collection_bits,
+        .collection_base = plan.collection_base, .resource_rank = rank, .resource_lanes = lanes};
     plan.total_members = total; plan.files = files; plan.group_members = uint16_t(members);
     plan.fixed_members = bool(config.group_members_override); plan.families = plan.family(files - 1) + 1;
     return plan;
@@ -970,7 +970,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             { if (other < lane) ++topology_value.ranks[lane]; ++topology_value.lanes[lane]; }
     }
     unsigned const slots_limit = 1u << std::min({8u, filter(config, false), filter(config, true)});
-    uint16_t const slots = config.fixed_meta ? 1 : config.meta_slots_override ? config.meta_slots_override : uint16_t(slots_limit);
+    uint16_t const slots = config.fixed_collection ? 1 : config.collection_slots_override ? config.collection_slots_override : uint16_t(slots_limit);
     // More distinct metas can only merge mutually exclusive family demand;
     // expected work and memory are unchanged. The full nonalias schedule
     // therefore dominates smaller automatic schedules and leaves growth room.

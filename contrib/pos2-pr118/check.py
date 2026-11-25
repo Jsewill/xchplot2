@@ -26,11 +26,11 @@ def main():
         root = Path(temporary)
         config = root / "empty.conf"
         config.write_text("")
-        for index, meta_group, strength in [(0, 0, 2), (1, 0, 2), (0x1234, 7, 4), (65535, 255, 2)]:
-            plot_id = hashlib.sha256(group_id + index.to_bytes(2, "big") + bytes([meta_group])).digest()
+        for index, collection, strength in [(0, 0, 2), (1, 0, 2), (0x1234, 7, 4), (65535, 255, 2)]:
+            plot_id = hashlib.sha256(group_id + index.to_bytes(2, "big") + bytes([collection])).digest()
             path = root / f"index-{index}.plot2"
             manifest = root / "fixture.manifest"
-            manifest.write_text(f"{args.k} {strength} {index} {meta_group} raw-v2 "
+            manifest.write_text(f"{args.k} {strength} {index} {collection} raw-v2 "
                                 f"{group_id.hex()} 01020304 {root} {path.name}\n")
             command = [str(plotter), "batch", str(manifest), "--config", str(config),
                        "--devices", "gpu0" if args.gpu else "cpu", "--tier", "plain",
@@ -45,12 +45,12 @@ def main():
             with path.open("rb") as source:
                 data = source.read(raw_header.size + 4)
             assert raw_header.unpack_from(data) == (
-                b"pos2", 2, group_id, args.k, strength, index, meta_group, 4)
+                b"pos2", 2, group_id, args.k, strength, index, collection, 4)
             assert data[raw_header.size:raw_header.size + 4] == bytes([1, 2, 3, 4])
             check = [str(reference), str(path), plot_id.hex()]
             if index == 0:
                 grouped = root / "native.gplot"
-                manifest.write_text(f"{args.k} {strength} 0 {meta_group} gplot-v2 "
+                manifest.write_text(f"{args.k} {strength} 0 {collection} gplot-v2 "
                                     f"{group_id.hex()} 01020304 {root} {grouped.name}\n")
                 subprocess.run(command, check=True)
                 check.append(str(grouped))

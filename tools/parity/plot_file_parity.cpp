@@ -61,8 +61,8 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
     entry.k = k; entry.strength = strength; entry.raw = raw;
     entry.group_id = derive_group_id(seed);
     entry.plot_index = raw ? 65535 : 0;
-    entry.meta_group = 255;
-    entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.meta_group);
+    entry.collection = 255;
+    entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.collection);
     if (!lanes) lanes = seed % 3 + 1;
     const auto memory = pos2gpu::cpu::Layout(k, lanes).peak_bytes(strength);
     auto fragments = pos2gpu::native_cpu_fragments(entry.plot_id.data(), k, strength, lanes, memory, {});
@@ -132,7 +132,7 @@ bool file_safety(bool raw)
     pos2gpu::BatchEntry entry;
     entry.k = 18; entry.group_id = derive_group_id(1); entry.memo = {1, 2, 3};
     entry.raw = raw; entry.plot_index = raw ? 65535 : 0;
-    entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.meta_group);
+    entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.collection);
     entry.out_dir = dir.string(); entry.out_name = path.filename().string();
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);
     auto expected = fragments;

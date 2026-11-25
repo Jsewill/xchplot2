@@ -445,7 +445,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "  --compute-only       also measure a RAM-backed pass when available\n"
             "  --json               machine-readable measurements on stdout\n";
     else if (command == "test")
-        out << " K GROUP_ID [STRENGTH] [INDEX] [META] [VERBOSE] [OPTIONS]\n"
+        out << " K GROUP_ID [STRENGTH] [INDEX] [COLLECTION] [VERBOSE] [OPTIONS]\n"
             "Low-level test harness; use plot or fill for farming.\n"
             "  -o, --out DIR        output directory\n"
             "  -m, --memo HEX       caller-supplied memo\n"
@@ -1140,7 +1140,7 @@ std::vector<pos2gpu::BatchEntry> build_bench_entries(
         e.k = k;
         e.strength = strength;
         e.plot_index = 0;
-        e.meta_group = 0;
+        e.collection = 0;
         e.testnet = testnet;
         pos2gpu::read_random_bytes(e.group_id.data(), e.group_id.size());
         e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, 0);
@@ -2451,7 +2451,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         bool group_requested = false;
         std::vector<std::string> group_options;
         int plot_index_base = 0;
-        int meta_group = 0;
+        int collection = 0;
         bool testnet = false;
         bool verbose = false;
         bool skip_existing = false;
@@ -2510,7 +2510,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if  (a == "--pool-ph"                  && need(1)) pool_ph_hex   = argv[++i];
             else if ((a == "--pool-contract-address" || a == "-c") && need(1)) pool_addr = argv[++i];
             else if ((a == "--plot-index" || a == "-i") && need(1)) { if (!parse_integer_arg(argv[++i], plot_index_base, a)) return 1; }
-            else if ((a == "--collection" || a == "--meta-group" || a == "-g") && need(1)) { if (!parse_integer_arg(argv[++i], meta_group, a)) return 1; }
+            else if ((a == "--collection" || a == "-g") && need(1)) { if (!parse_integer_arg(argv[++i], collection, a)) return 1; }
             else if ((a == "--seed"       || a == "-S") && need(1)) seed_hex        = argv[++i];
             else if  (a == "--manifest" && need(1)) manifest_path = argv[++i];
             else if (a == "--testnet" || a == "-T") {
@@ -2712,7 +2712,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::cerr << "Error: ordinary groups start at --plot-index 0; use --group-members to choose membership\n";
             return 1;
         }
-        if (meta_group < 0 || meta_group > 0xFF) {
+        if (collection < 0 || collection > 0xFF) {
             std::cerr << "Error: --collection must be in [0, 255]\n";
             return 1;
         }
@@ -2816,7 +2816,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     auto const& e = job[i];
                     if (e.k != k || e.strength != strength || e.testnet != testnet ||
                         e.raw || e.plot_index != 0 || e.grouped != group_requested || e.group_members != group_members ||
-                        e.meta_group != meta_group ||
+                        e.collection != collection ||
                         std::filesystem::weakly_canonical(e.out_dir) !=
                             std::filesystem::weakly_canonical(out_dir) ||
                         e.memo.size() != memo_prefix.size() + 32 ||
@@ -2884,10 +2884,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 e.plot_index = 0;
                 e.grouped = group_requested;
                 e.group_members = group_members;
-                e.meta_group = meta_group;
+                e.collection = collection;
                 e.testnet    = testnet;
                 std::copy(group_id, group_id + 32, e.group_id.begin());
-                e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, uint8_t(meta_group));
+                e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, uint8_t(collection));
                 e.memo       = std::move(memo);
                 e.out_dir    = out_dir;
                 e.out_name   = plot_id_to_filename(k, e.plot_id);
@@ -3582,7 +3582,7 @@ complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh f
     }
     if (pos.size() >= 3 && !parse_integer_arg(pos[2], opts.strength, "strength")) return 1;
     if (pos.size() >= 4 && !parse_integer_arg(pos[3], opts.plot_index, "plot_index")) return 1;
-    if (pos.size() >= 5 && !parse_integer_arg(pos[4], opts.meta_group, "collection")) return 1;
+    if (pos.size() >= 5 && !parse_integer_arg(pos[4], opts.collection, "collection")) return 1;
     if (pos.size() >= 6) {
         int verbose = 0;
         if (!parse_integer_arg(pos[5], verbose, "verbose")) return 1;
@@ -3594,11 +3594,11 @@ complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh f
     }
 
     if (opts.plot_index < 0 || opts.plot_index > 65535 ||
-        opts.meta_group < 0 || opts.meta_group > 255 || (!opts.raw && opts.plot_index != 0)) {
+        opts.collection < 0 || opts.collection > 255 || (!opts.raw && opts.plot_index != 0)) {
         std::cerr << "Error: group files require index 0; raw member indices must be 0..65535 and collection 0..255\n";
         return 1;
     }
-    opts.plot_id = pos2gpu::plot_id_for_group(opts.group_id, uint16_t(opts.plot_index), uint8_t(opts.meta_group));
+    opts.plot_id = pos2gpu::plot_id_for_group(opts.group_id, uint16_t(opts.plot_index), uint8_t(opts.collection));
 
     try {
         std::string out = pos2gpu::plot_to_file(opts, output_dir);

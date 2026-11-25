@@ -190,7 +190,7 @@ inline void connected_grant_exhaustion(fs::path const& parent, bool model_limit)
     args.window = args.checkpoint_bytes = 64 * 1024; args.construction = "incremental"; args.quiet = true;
     args.seed = std::string(64, 'a'); args.pool_ph = std::string(64, 'b');
     args.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
-    if (model_limit) args.meta = 0; // One eligible family cannot admit a second fixed-meta file.
+    if (model_limit) args.collection = 0; // One eligible family cannot admit a second fixed-collection file.
     Keys keys(args); auto initial_job = farming_arguments(args); auto planned = farming_run(args, &keys, initial_job);
     auto const original = planned->state; auto state = original; planned.reset();
     // A smaller, jointly admitted forecast with the same ample byte quota
@@ -432,12 +432,12 @@ inline void run(fs::path const& parent)
     auto const expanded = state.directories[0].grant_extents;
     (void)expand_farming_grants(state, 64 * 1024 * 1024);
     check(state.directories[0].grant_extents == expanded, "reservation sizing repeatedly enlarged an independent grant");
-    auto joint = before; joint.config.fixed_meta = true; joint.config.group_members_override = 1;
+    auto joint = before; joint.config.fixed_collection = true; joint.config.group_members_override = 1;
     joint.config.max_eligible_families_per_resource = 3;
     for (size_t lane = 0; lane < joint.directories.size(); ++lane)
     {
         auto& directory = joint.directories[lane]; directory.extents = {1}; directory.layout.files = directory.layout.total_members = 1;
-        directory.layout.group_members = directory.layout.meta_slots = 1;
+        directory.layout.group_members = directory.layout.collection_slots = 1;
         directory.layout.resource_rank = uint16_t(lane); directory.layout.resource_lanes = 2;
         directory.resource = directory.storage.resource = 0; directory.layout.schedule = 0;
     }

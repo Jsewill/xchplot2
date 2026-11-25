@@ -18,7 +18,7 @@
 
 namespace group_grow
 {
-// Bump this when owner/base-seed derivation, family/meta identity schedules or
+// Bump this when owner/base-seed derivation, family/collection identity schedules or
 // the Rust group-key derivation changes. Construction checkpoints have separate
 // format, algorithm and native-layout guards; legacy records retain GROW_IDENTITY.
 inline constexpr char farming_key_derivation_identity[] = "directory-farming-keys-1";
@@ -154,7 +154,7 @@ inline bool same_farming_assignment(FarmingState const& before, FarmingDirectory
         x.identity_resources == y.identity_resources && x.identity_resource == y.identity_resource &&
         x.identity_epoch == y.identity_epoch &&
         x.layout.family(ordinal - x.first_file) == y.layout.family(ordinal - y.first_file) &&
-        x.layout.meta(ordinal - x.first_file) == y.layout.meta(ordinal - y.first_file);
+        x.layout.collection(ordinal - x.first_file) == y.layout.collection(ordinal - y.first_file);
 }
 inline bool valid_farming_policy_revision(FarmingState const& before, FarmingState const& after)
 {
@@ -468,28 +468,28 @@ inline void farming_config_write(std::ostream& out, FarmingConfig const& c)
         << unsigned(c.future_filter_bits) << ' ' << unsigned(c.reader) << ' ' << unsigned(c.objective) << ' '
         << c.harvester_cores << ' ' << c.lookup_workers << ' '
         << c.index_cache_bytes << ' ' << c.memory_bytes << ' ' << c.deadline_seconds << ' '
-        << c.challenge_seconds << ' ' << c.group_members_override << ' ' << c.meta_slots_override << ' '
-        << unsigned(c.meta_group_override) << ' ' << c.fixed_meta << ' ' << c.chain_seconds_per_member << ' '
+        << c.challenge_seconds << ' ' << c.group_members_override << ' ' << c.collection_slots_override << ' '
+        << unsigned(c.collection_override) << ' ' << c.fixed_collection << ' ' << c.chain_seconds_per_member << ' '
         << c.index_seconds_per_entry << ' ' << c.compressed_index_bytes_per_entry << ' ' << c.lookup_memory_per_member << ' '
         << c.cpu_work_weight << ' ' << c.io_work_weight << ' ' << c.max_eligible_families_per_resource << '\n';
 }
 inline FarmingConfig farming_config_read(std::istream& in)
 {
     FarmingConfig c;
-    unsigned k, strength, filter, future, reader, objective, members, slots, meta;
+    unsigned k, strength, filter, future, reader, objective, members, slots, collection;
     in >> k >> strength >> filter >> future >> reader >> objective >> c.harvester_cores >> c.lookup_workers >> c.index_cache_bytes >>
-        c.memory_bytes >> c.deadline_seconds >> c.challenge_seconds >> members >> slots >> meta >> c.fixed_meta >> c.chain_seconds_per_member >> c.index_seconds_per_entry >>
+        c.memory_bytes >> c.deadline_seconds >> c.challenge_seconds >> members >> slots >> collection >> c.fixed_collection >> c.chain_seconds_per_member >> c.index_seconds_per_entry >>
         c.compressed_index_bytes_per_entry >> c.lookup_memory_per_member >> c.cpu_work_weight >> c.io_work_weight >>
         c.max_eligible_families_per_resource;
     require(in && k <= 255 && strength <= 255 && filter <= 255 && future <= 255 && reader <= 1 && objective <= 1 &&
-        members <= 65535 && slots <= 256 && meta <= 255 && c.harvester_cores && c.lookup_workers && c.lookup_workers <= 1024 && c.memory_bytes &&
+        members <= 65535 && slots <= 256 && collection <= 255 && c.harvester_cores && c.lookup_workers && c.lookup_workers <= 1024 && c.memory_bytes &&
         c.cpu_work_weight > 0 && std::isfinite(c.cpu_work_weight) && c.io_work_weight > 0 && std::isfinite(c.io_work_weight) &&
         c.max_eligible_families_per_resource &&
         c.deadline_seconds > 0 && c.challenge_seconds > 0, "invalid saved farming profile");
     c.k = uint8_t(k); c.strength = uint8_t(strength); c.filter_bits = uint8_t(filter);
     c.future_filter_bits = uint8_t(future); c.reader = FarmingReader(reader); c.objective = FarmingObjective(objective);
-    c.group_members_override = uint16_t(members); c.meta_slots_override = uint16_t(slots);
-    c.meta_group_override = uint8_t(meta);
+    c.group_members_override = uint16_t(members); c.collection_slots_override = uint16_t(slots);
+    c.collection_override = uint8_t(collection);
     return c;
 }
 // Storage defaults and overrides contain only the fields previously repeated
@@ -597,8 +597,8 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
             << std::quoted(d.directory_identity) << ' ' << d.identity_resources << ' ' << d.identity_resource << ' '
             << d.identity_epoch << ' ' << p.schedule << '\n'
             << p.total_members << ' ' << p.files << ' ' << p.families << ' ' << p.group_bytes << ' '
-            << p.group_members << ' ' << p.meta_slots << ' ' << unsigned(p.meta_bits) << ' '
-            << unsigned(p.meta_base) << ' ' << p.fixed_members << ' ' << p.resource_rank << ' ' << p.resource_lanes << '\n';
+            << p.group_members << ' ' << p.collection_slots << ' ' << unsigned(p.collection_bits) << ' '
+            << unsigned(p.collection_base) << ' ' << p.fixed_members << ' ' << p.resource_rank << ' ' << p.resource_lanes << '\n';
         if (state.version >= 5) farming_storage_write(out, d.storage, farming_storage_overrides(d.storage, defaults));
         else out << d.storage.known_device << ' ' << d.storage.nonrotating << ' ' << d.storage.read_bytes_per_second << ' '
             << d.storage.read_latency_seconds << ' ' << d.storage.read_concurrency << '\n'
@@ -628,7 +628,7 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
                 farming_config_write(out, cohort.config);
                 auto const& p = cohort.layout;
                 out << p.schedule << ' ' << p.total_members << ' ' << p.files << ' ' << p.families << ' ' << p.group_bytes << ' '
-                    << p.group_members << ' ' << p.meta_slots << ' ' << unsigned(p.meta_bits) << ' ' << unsigned(p.meta_base) << ' '
+                    << p.group_members << ' ' << p.collection_slots << ' ' << unsigned(p.collection_bits) << ' ' << unsigned(p.collection_base) << ' '
                     << p.fixed_members << ' ' << p.resource_rank << ' ' << p.resource_lanes << '\n';
             }
         }
@@ -810,22 +810,22 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     uint64_t extent_count = 0, grant_count = 0;
     for (auto& d : state.directories)
     {
-        auto& p = d.layout; unsigned members, slots, bits, meta, rank, lanes;
+        auto& p = d.layout; unsigned members, slots, bits, collection, rank, lanes;
         in >> std::quoted(d.directory) >> std::quoted(d.filesystem) >> d.capacity_bytes >> d.resource >>
             std::quoted(d.directory_identity) >> d.identity_resources >> d.identity_resource >> d.identity_epoch >> p.schedule >>
-            p.total_members >> p.files >> p.families >> p.group_bytes >> members >> slots >> bits >> meta >> p.fixed_members >> rank >> lanes;
+            p.total_members >> p.files >> p.families >> p.group_bytes >> members >> slots >> bits >> collection >> p.fixed_members >> rank >> lanes;
         if (state.version >= 5) d.storage = farming_storage_read(in, defaults);
         else in >> d.storage.known_device >> d.storage.nonrotating >>
             d.storage.read_bytes_per_second >> d.storage.read_latency_seconds >> d.storage.read_concurrency >>
             d.storage.capacity_bytes >> d.storage.max_file_bytes >> d.storage.max_total_members >> d.storage.max_groups;
         require(in && !d.directory.empty() && members <= 65535 && slots && slots <= 256 &&
-            bits <= 8 && meta <= 255 && d.resource < count && lanes && lanes <= count && rank < lanes &&
+            bits <= 8 && collection <= 255 && d.resource < count && lanes && lanes <= count && rank < lanes &&
             !d.directory_identity.empty() && d.identity_resources && d.identity_resources <= count &&
             d.identity_resource < d.identity_resources && d.identity_epoch < state.revision &&
             ((p.files && p.total_members && p.families) || (!p.files && !p.total_members && !p.families)),
             "invalid saved farming layout");
-        p.group_members = uint16_t(members); p.meta_slots = uint16_t(slots);
-        p.meta_bits = uint8_t(bits); p.meta_base = uint8_t(meta); p.resource_rank = uint16_t(rank); p.resource_lanes = uint16_t(lanes);
+        p.group_members = uint16_t(members); p.collection_slots = uint16_t(slots);
+        p.collection_bits = uint8_t(bits); p.collection_base = uint8_t(collection); p.resource_rank = uint16_t(rank); p.resource_lanes = uint16_t(lanes);
         d.storage.resource = d.resource;
         if (state.version >= 4)
         {
@@ -880,15 +880,15 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
                 in >> cohort.first_file >> cohort.identity_resources >> cohort.identity_resource >> cohort.identity_epoch;
                 cohort.config = farming_config_read(in);
                 auto& p = cohort.layout;
-                in >> p.schedule >> p.total_members >> p.files >> p.families >> p.group_bytes >> members >> slots >> bits >> meta
+                in >> p.schedule >> p.total_members >> p.files >> p.families >> p.group_bytes >> members >> slots >> bits >> collection
                     >> p.fixed_members >> rank >> lanes;
-                require(in && members <= UINT16_MAX && slots && slots <= 256 && bits <= 8 && meta <= 255 && lanes && lanes <= count && rank < lanes &&
+                require(in && members <= UINT16_MAX && slots && slots <= 256 && bits <= 8 && collection <= 255 && lanes && lanes <= count && rank < lanes &&
                     cohort.identity_resources && cohort.identity_resources <= count && cohort.identity_resource < cohort.identity_resources &&
                     cohort.identity_epoch < state.revision && cohort.first_file <= d.layout_first &&
                     (!i ? cohort.first_file == 0 : cohort.first_file >= d.cohorts.back().first_file),
                     "invalid saved farming cohort identity");
-                p.group_members = uint16_t(members); p.meta_slots = uint16_t(slots); p.meta_bits = uint8_t(bits);
-                p.meta_base = uint8_t(meta); p.resource_rank = uint16_t(rank); p.resource_lanes = uint16_t(lanes);
+                p.group_members = uint16_t(members); p.collection_slots = uint16_t(slots); p.collection_bits = uint8_t(bits);
+                p.collection_base = uint8_t(collection); p.resource_rank = uint16_t(rank); p.resource_lanes = uint16_t(lanes);
                 farming_detail::validate(cohort.config, {});
                 d.cohorts.push_back(std::move(cohort));
             }

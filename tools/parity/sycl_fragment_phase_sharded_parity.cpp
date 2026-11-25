@@ -59,7 +59,7 @@ bool run_one(int k, bool testnet, std::uint8_t plot_id_seed,
     entry.k          = k;
     entry.strength   = 2;
     entry.plot_index = 0;
-    entry.meta_group = 0;
+    entry.collection = 0;
     entry.testnet    = testnet;
     for (int i = 0; i < 32; ++i) {
         entry.plot_id[i] =

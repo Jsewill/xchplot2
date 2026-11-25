@@ -488,8 +488,8 @@ void requested_identity(Arguments const& args, Identity const& identity)
     if (args.k) require(*args.k == identity.params.get_k(), "--k differs from saved identity");
     if (args.strength)
         require(*args.strength == identity.params.get_strength(), "--strength differs from saved identity");
-    if (args.meta)
-        require(*args.meta == identity.params.get_meta_group(), "--collection differs from saved identity");
+    if (args.collection)
+        require(*args.collection == identity.params.get_meta_group(), "--collection differs from saved identity");
 }
 
 // Use exactly the production CLI's base-seed/subseed and BLS group derivation.
@@ -500,7 +500,7 @@ struct Keys
     std::array<uint8_t, 32> seed{};
     std::vector<uint8_t> farmer, pool;
     int pool_kind = POS2_POOL_PH;
-    uint8_t k = 28, strength = 2, meta = 0;
+    uint8_t k = 28, strength = 2, collection = 0;
 
     explicit Keys(Arguments const& args)
     {
@@ -536,7 +536,7 @@ struct Keys
         }
         k = uint8_t(args.k.value_or(28));
         strength = uint8_t(args.strength.value_or(2));
-        meta = uint8_t(args.meta.value_or(0));
+        collection = uint8_t(args.collection.value_or(0));
         // This also validates the public keys before opening any output.
         validate(derive(0));
     }
@@ -552,7 +552,7 @@ struct Keys
         require(rc == POS2_OK, "group key derivation failed (rc=" + std::to_string(rc) + ")");
         require(length <= memo.size(), "group key derivation returned an invalid memo size");
         memo.resize(length);
-        Identity result{PlotGroupParams(PlotGroupId(group), k, strength, meta), std::move(memo)};
+        Identity result{PlotGroupParams(PlotGroupId(group), k, strength, collection), std::move(memo)};
         validate(result);
         return result;
     }
@@ -569,17 +569,17 @@ Fixtures fixtures(fs::path const& path, uint64_t budget)
     uint64_t const size = fs::file_size(file_io::native_path(path));
     require(size < budget / 16, "fixture manifest exceeds RAM budget");
     auto in = input(file_io::path_text(path));
-    unsigned k, strength, meta;
+    unsigned k, strength, collection;
     std::string group, memo, tail, base, extra;
-    in >> k >> strength >> meta >> group >> memo;
-    require(k <= 255 && strength <= 255 && meta <= 255, "invalid fixture parameters");
+    in >> k >> strength >> collection >> group >> memo;
+    require(k <= 255 && strength <= 255 && collection <= 255, "invalid fixture parameters");
     std::getline(in, tail);
     std::istringstream range(tail);
     if (range >> base)
         require(number(base.c_str()) == 0 && !(range >> extra),
                 "ordinary groups require fixture index base zero");
     Fixtures result{{PlotGroupParams(PlotGroupId(group), uint8_t(k), uint8_t(strength),
-                                    uint8_t(meta)), hex(memo)}, {}, size * 4};
+                                    uint8_t(collection)), hex(memo)}, {}, size * 4};
     validate(result.identity);
     in.exceptions(std::ios::badbit);
     std::string name;
@@ -7144,7 +7144,7 @@ Identity farming_identity(Keys const& keys, group_grow::FarmingDirectory const& 
     }
     sha256_sum(&hash, farming_keys.seed.data());
     auto value = farming_keys.derive(family);
-    value.params = PlotGroupParams(value.params.get_plot_group_id(), keys.k, keys.strength, layout.meta(ordinal));
+    value.params = PlotGroupParams(value.params.get_plot_group_id(), keys.k, keys.strength, layout.collection(ordinal));
     return value;
 }
 Identity farming_identity(Keys const& keys, group_grow::FarmingState const& state,
@@ -7325,7 +7325,7 @@ struct FarmingRun
         struct File
         {
             uint16_t members = 0;
-            uint8_t k = 0, strength = 0, meta = 0;
+            uint8_t k = 0, strength = 0, collection = 0;
             bool operator==(File const&) const = default;
         };
         File next;
@@ -8060,9 +8060,9 @@ struct FarmingRun
             if (!members) { ordinal = until; return; }
             auto file = [&](uint64_t at, uint16_t size)
             { return RolloverForecast::File{size, cohort.config.k, cohort.config.strength,
-                cohort.layout.meta(at - cohort.first_file)}; };
+                cohort.layout.collection(at - cohort.first_file)}; };
             uint64_t const full = std::min(until - ordinal, room / members);
-            uint64_t const period = cohort.layout.meta_slots / std::gcd(cohort.layout.meta_slots, cohort.layout.resource_lanes);
+            uint64_t const period = cohort.layout.collection_slots / std::gcd(cohort.layout.collection_slots, cohort.layout.resource_lanes);
             for (uint64_t i = 0; i < std::min(full, period); ++i)
                 result.add(file(ordinal + i, members), 1 + (full - i - 1) / period);
             ordinal += full; room -= full * members;
@@ -8428,7 +8428,7 @@ group_grow::FarmingConfig farming_configuration(Arguments const& args)
     group_grow::FarmingConfig config = args.farming_profile ? args.farming_profile->config : group_grow::FarmingConfig{};
     config.k = uint8_t(args.k.value_or(28)); config.strength = uint8_t(args.strength.value_or(2));
     config.group_members_override = uint16_t(args.group_members);
-    config.fixed_meta = args.meta.has_value(); config.meta_group_override = uint8_t(args.meta.value_or(0));
+    config.fixed_collection = args.collection.has_value(); config.collection_override = uint8_t(args.collection.value_or(0));
     if (args.farming_reader) config.reader = *args.farming_reader == "cached" ?
         group_grow::FarmingReader::cached : group_grow::FarmingReader::stateless;
     if (args.farming_objective) config.objective = *args.farming_objective == "latency" ?
@@ -8481,7 +8481,7 @@ void farming_requested(Arguments const& args, group_grow::FarmingConfig const& s
     require(!args.group_auto || !saved.group_members_override, "--group-members auto differs from the saved farming plan");
     require(!args.group_members || args.group_members == saved.group_members_override,
         "--group-members differs from the saved farming plan");
-    require(!args.meta || (saved.fixed_meta && *args.meta == saved.meta_group_override),
+    require(!args.collection || (saved.fixed_collection && *args.collection == saved.collection_override),
         "--collection differs from the saved farming plan");
     if (args.farming_profile)
     {
@@ -8493,9 +8493,9 @@ void farming_requested(Arguments const& args, group_grow::FarmingConfig const& s
         requested.k = expected.k;
         requested.strength = expected.strength;
         requested.group_members_override = expected.group_members_override;
-        requested.meta_slots_override = expected.meta_slots_override;
-        requested.fixed_meta = expected.fixed_meta;
-        requested.meta_group_override = expected.meta_group_override;
+        requested.collection_slots_override = expected.collection_slots_override;
+        requested.fixed_collection = expected.fixed_collection;
+        requested.collection_override = expected.collection_override;
         requested.filter_bits = uint8_t(group_grow::farming_filter_bits(requested));
         requested.future_filter_bits = uint8_t(group_grow::farming_filter_bits(requested, true));
         expected.filter_bits = uint8_t(group_grow::farming_filter_bits(expected));
@@ -8675,7 +8675,7 @@ void farming_preview_arguments(Arguments& args, group_grow::FarmingPreview const
     args.k = state.config.k; args.strength = state.config.strength;
     args.group_members = state.config.group_members_override;
     args.group_auto = !args.group_members;
-    if (state.config.fixed_meta) args.meta = state.config.meta_group_override;
+    if (state.config.fixed_collection) args.collection = state.config.collection_override;
     args.target = file_io::native_path(state.directories.front().directory);
     for (size_t i = 1; i < state.directories.size(); ++i)
         args.destinations.push_back(file_io::native_path(state.directories[i].directory));
@@ -8951,7 +8951,7 @@ FarmingJob farming_arguments(Arguments& args)
         args.seed_owner = saved.seed_owner;
         if (!args.k) args.k = saved.config.k;
         if (!args.strength) args.strength = saved.config.strength;
-        if (!args.meta && saved.config.fixed_meta) args.meta = saved.config.meta_group_override;
+        if (!args.collection && saved.config.fixed_collection) args.collection = saved.config.collection_override;
         if (!args.group_members_set && !args.group_members && !args.group_auto)
             args.group_members = saved.config.group_members_override;
         auto limit = [&](bool specified, uint64_t& value, uint64_t original, char const* name)
@@ -9198,8 +9198,8 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         }
     }
     bool const parameters = state.config.k != before.config.k || state.config.strength != before.config.strength ||
-        state.config.group_members_override != before.config.group_members_override || state.config.fixed_meta != before.config.fixed_meta ||
-        state.config.meta_group_override != before.config.meta_group_override || state.config.meta_slots_override != before.config.meta_slots_override;
+        state.config.group_members_override != before.config.group_members_override || state.config.fixed_collection != before.config.fixed_collection ||
+        state.config.collection_override != before.config.collection_override || state.config.collection_slots_override != before.config.collection_slots_override;
     if (farming_membership_obligations(before).unfenced)
     {
         // Each disconnected partition may use only the rights it already
@@ -9351,7 +9351,7 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
                         uint64_t(std::floor(future[i].capacity_bytes / (member_bytes + overhead / group))));
                     files = std::min(future[i].max_groups, farming_detail::ceiling(members, group));
                 }
-                addition = farming_detail::candidate(config, future[i], files, d.layout.meta_slots,
+                addition = farming_detail::candidate(config, future[i], files, d.layout.collection_slots,
                     d.layout.resource_rank, d.layout.resource_lanes);
             }
             require(addition.files <= farming_detail::maximum_files - d.extents.size(), "revised farming forecast exceeds its file work bound");
@@ -9923,7 +9923,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
                     directory.storage.max_groups == run->state.max_groups && directory.storage.max_total_members == run->state.max_total_members,
                     "saved farming preview capacity limits do not describe its initial assignment");
                 auto candidate = group_grow::farming_detail::candidate(run->state.config, directory.storage,
-                    directory.layout.files, directory.layout.meta_slots, directory.layout.resource_rank, directory.layout.resource_lanes);
+                    directory.layout.files, directory.layout.collection_slots, directory.layout.resource_rank, directory.layout.resource_lanes);
                 candidate.schedule = job.policy_changed ? directory.layout.schedule : sum(schedule, resources[i]);
                 require(candidate == directory.layout && directory.identity_resources == resource_count &&
                     directory.identity_resource == resources[i] && directory.identity_epoch == run->state.revision - 1,
@@ -10423,9 +10423,9 @@ void farming_update_arguments(Arguments& args, group_grow::FarmingUpdate const& 
     args.manifest = manifest; args.from_plan.clear(); args.mounts_under.clear(); args.relocations.clear();
     args.resume = args.update = true; args.extend = args.allow_missing = false;
     args.k = update.config.k; args.strength = update.config.strength;
-    args.meta = update.config.fixed_meta ? std::optional<uint64_t>{update.config.meta_group_override} : std::nullopt;
+    args.collection = update.config.fixed_collection ? std::optional<uint64_t>{update.config.collection_override} : std::nullopt;
     args.group_members = update.config.group_members_override; args.group_auto = !args.group_members;
-    args.k_set = args.strength_set = args.meta_set = args.group_members_set = true;
+    args.k_set = args.strength_set = args.collection_set = args.group_members_set = true;
     args.capacity = update.capacity; args.headroom = update.headroom;
     args.max_groups = update.max_groups; args.max_total_members = update.max_total_members;
     args.capacity_set = args.headroom_set = args.max_groups_set = args.max_total_members_set = true;
@@ -10516,7 +10516,7 @@ std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
     std::set<std::string> explicit_fields;
     auto explicit_field = [&](bool set, char const* field) { if (set) explicit_fields.insert(field); };
     explicit_field(args.k_set, "k"); explicit_field(args.strength_set, "strength");
-    explicit_field(args.meta_set, "meta-group"); explicit_field(args.meta_set, "fixed-meta");
+    explicit_field(args.collection_set, "collection"); explicit_field(args.collection_set, "fixed-collection");
     explicit_field(args.group_members_set, "group-members"); explicit_field(args.capacity_set, "capacity-bytes");
     explicit_field(args.headroom_set, "leave-free"); explicit_field(args.max_groups_set, "max-groups");
     explicit_field(args.max_total_members_set, "max-total-members"); explicit_field(args.farming_profile_set, "harvester-profile");
@@ -10724,8 +10724,9 @@ void replot_destination_coverage(Arguments const& args, group_grow::farm::FarmIn
                 "typed metadata observations exceed the inventory memory grant");
             if (at != catalog.end()) record_metadata->plots.at(at->second) = std::move(plot);
             else record_metadata->plots.push_back(std::move(plot));
-            record_metadata->version = std::any_of(record_metadata->roots.begin(), record_metadata->roots.end(), [](auto const& value)
-                { return file_io::has_durable_identity(value.durable); }) ? 2 : 1;
+            if (record_metadata->version < 3)
+                record_metadata->version = std::any_of(record_metadata->roots.begin(), record_metadata->roots.end(), [](auto const& value)
+                    { return file_io::has_durable_identity(value.durable); }) ? 2 : 1;
         }
     }
     for (auto const& file : metadata)
@@ -10951,7 +10952,7 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
     if (!args.devices.empty()) command.insert(command.end(), {"--devices", args.devices});
     else if (args.backend != "cpu") command.insert(command.end(), {"--device", std::to_string(args.device)});
     if (args.tier != "auto") command.insert(command.end(), {"--tier", args.tier});
-    if (args.meta) command.insert(command.end(), {"-g", std::to_string(*args.meta)});
+    if (args.collection) command.insert(command.end(), {"-g", std::to_string(*args.collection)});
     if (args.construction != "auto") command.insert(command.end(), {"--construction", args.construction});
     for (auto const& [key, value] : args.compute_settings) command.insert(command.end(), {key, value});
     for (auto const& path : args.temporary) command.insert(command.end(), {"--temp-dir", file_io::path_text(path)});
@@ -12833,7 +12834,7 @@ Arguments replot_review_options(Arguments const& supplied, group_grow::ReplotRev
     same_limit(args.max_groups_set, args.max_groups, review.farm.max_groups, "--max-groups");
     same_limit(args.max_total_members_set, args.max_total_members, review.farm.max_total_members, "--max-total-members");
     args.k = review.farm.config.k; args.strength = review.farm.config.strength; args.headroom = review.farm.headroom;
-    if (review.farm.config.fixed_meta) args.meta = review.farm.config.meta_group_override;
+    if (review.farm.config.fixed_collection) args.collection = review.farm.config.collection_override;
     if (!args.from_plan.empty() && args.temporary.empty() && !args.destination_temp_set)
     {
         if (!review.owned_roots.empty())
@@ -14715,7 +14716,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             }
             if (args.verbose)
                 out << "    Forecast file shape: " << d.layout.group_members << " members/file; " << d.layout.families
-                    << " identity families, " << d.layout.meta_slots << " collection slots; storage resource " << d.resource
+                    << " identity families, " << d.layout.collection_slots << " collection slots; storage resource " << d.resource
                     << "\n    Storage model: " << json_estimate(d.storage.read_bytes_per_second) << " B/s, "
                     << json_estimate(d.storage.read_latency_seconds) << " s latency, " << d.storage.read_concurrency
                     << " concurrent reads; " << d.sealed_files << " sealed files, " << d.extents.size() << " admitted files\n";
@@ -14885,7 +14886,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             << ",\"members\":" << group_grow::farming_layout_members(d) << ",\"files\":" << group_grow::farming_layout_files(d) << ",\"group_bytes\":" << p.group_bytes
             << ",\"count_scope\":" << json_string(run.state.capacity_fill || !run.state.fixed_extent ? "layout-forecast" : "fixed-assignment")
             << ",\"forecast_files\":" << group_grow::farming_layout_files(d) << ",\"forecast_members\":" << group_grow::farming_layout_members(d)
-            << ",\"group_members\":" << p.group_members << ",\"meta_slots\":" << p.meta_slots << ",\"families\":" << p.families
+            << ",\"group_members\":" << p.group_members << ",\"collection_slots\":" << p.collection_slots << ",\"families\":" << p.families
             << ",\"known_device\":" << (storage.known_device ? "true" : "false")
             << ",\"nonrotating\":" << (storage.nonrotating ? "true" : "false")
             << ",\"read_bytes_per_second\":" << json_estimate(storage.read_bytes_per_second)
@@ -16172,7 +16173,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto scratch = d.scratch ? scratch_pool->scratch_devices(*d.scratch) : std::vector<group_grow::StorageDevice>{};
         auto identity = initial_identity(d.requested);
         if (file)
-        { identity.header.k = file->k; identity.header.strength = file->strength; identity.header.meta_group = file->meta; }
+        { identity.header.k = file->k; identity.header.strength = file->strength; identity.header.meta_group = file->collection; }
         return construction_history(&histories, args, d.path, identity, grant, false,
             d.scratch ? &*d.scratch : nullptr, {}, true, &devices[d.owner], scratch);
     };
@@ -16627,7 +16628,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     (!future && (other.needs_resume || other.needs_finish || other.stream_input_bytes ||
                         (&other == &d && use_stream_input) || other.mode == "staged")) || accepted >= file.members) return work;
                 auto source = other.mode_history;
-                bool const current_context = matching_producer && file.meta == other.requested.params.get_meta_group();
+                bool const current_context = matching_producer && file.collection == other.requested.params.get_meta_group();
                 if (!current_context) source = execution_history(other, grant, &file);
                 else if (!source && !other.scratch)
                 {
@@ -17296,7 +17297,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             if (!io) return defer(ControllerWait::storage_lease);
         }
         auto const history_before = histories.memory_bytes();
-        // Rotating farming meta values introduce more contexts than lanes.
+        // Rotating farming collection numbers introduce more contexts than lanes.
         // Reuse matching observations, but keep the existing bounded table;
         // a new context can use ordinary resource admission without a history.
         auto source = construction_history(&histories, options, d.path, initial_identity(d.requested), share,
@@ -21057,7 +21058,7 @@ void replot_revalidate_target(Arguments const& args, ReplotInputs const& inputs,
         auto identity = identities.identity(keys, size_t(plan.lane), plan.ordinal); ReplacementExpectation expected;
         expected.path = path; expected.identity = file.identity; expected.group_id = output.group_id;
         expected.farmer_public_key = service.farmer_public_key; expected.pool_public_key = service.pool_public_key; expected.pool_contract_puzzle_hash = service.pool_contract_puzzle_hash;
-        expected.k = keys.k; expected.strength = keys.strength; expected.meta_group = identity.params.get_meta_group(); expected.members = directory.layout.file_members(plan.ordinal);
+        expected.k = keys.k; expected.strength = keys.strength; expected.collection = identity.params.get_meta_group(); expected.members = directory.layout.file_members(plan.ordinal);
         auto const& network = inputs.inventory.network; expected.network = network.network; expected.genesis_challenge = network.genesis_challenge;
         expected.target_route = network.target_route; expected.reader_version = network.reader_version; expected.reader_identity = network.reader_identity;
         expected.network_version = network.version; expected.farmer_version = network.farmer_version; expected.solver_version = network.solver_version;
@@ -22391,7 +22392,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         ReplacementExpectation result; result.path = path; result.identity = plot.identity;
         result.group_id = group_tools::hex(identity.params.get_plot_group_id().span()); result.farmer_public_key = service.farmer_public_key;
         result.pool_public_key = service.pool_public_key; result.pool_contract_puzzle_hash = service.pool_contract_puzzle_hash;
-        result.k = keys.k; result.strength = keys.strength; result.meta_group = identity.params.get_meta_group();
+        result.k = keys.k; result.strength = keys.strength; result.collection = identity.params.get_meta_group();
         result.members = directory.layout.file_members(plan.ordinal); result.network = inventory.network.network; result.genesis_challenge = inventory.network.genesis_challenge;
         result.target_route = inventory.network.target_route; result.reader_version = inventory.network.reader_version; result.reader_identity = inventory.network.reader_identity;
         result.network_version = inventory.network.version; result.farmer_version = inventory.network.farmer_version;
@@ -23795,8 +23796,8 @@ Arguments farming_resume_arguments(Arguments args, group_grow::FarmingState cons
     args.manifest.clear();
     // Reload policy from the journal after releasing the writer: another
     // coordinator may have committed the queued revision in the meantime.
-    args.k.reset(); args.strength.reset(); args.meta.reset(); args.farming_profile.reset();
-    args.k_set = args.strength_set = args.meta_set = args.farming_profile_set = false;
+    args.k.reset(); args.strength.reset(); args.collection.reset(); args.farming_profile.reset();
+    args.k_set = args.strength_set = args.collection_set = args.farming_profile_set = false;
     args.group_members = 0; args.group_auto = false; args.group_members_set = false;
     args.resume_set = true;
     args.capacity_set = args.headroom_set = args.max_groups_set = args.max_total_members_set = false;
@@ -24827,7 +24828,7 @@ int run(Arguments const& supplied)
     {
         require(args.group && args.memo, "new destination requires --group-id and --memo");
         initial = Identity{PlotGroupParams(PlotGroupId(*args.group), uint8_t(args.k.value_or(28)),
-                           uint8_t(args.strength.value_or(2)), uint8_t(args.meta.value_or(0))), hex(*args.memo)};
+                           uint8_t(args.strength.value_or(2)), uint8_t(args.collection.value_or(0))), hex(*args.memo)};
     }
     if (initial) validate(*initial);
     Output auxiliary;
@@ -24906,7 +24907,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
         if (named.empty()) args.target = path;
         else args.destinations.push_back(path);
         Identity identity{PlotGroupParams(PlotGroupId(entry.group_id), uint8_t(entry.k),
-            uint8_t(entry.strength), uint8_t(entry.meta_group)), entry.memo};
+            uint8_t(entry.strength), uint8_t(entry.collection)), entry.memo};
         validate(identity);
         named.push_back({std::move(identity), uint16_t(entry.group_members)});
     }

@@ -16,7 +16,7 @@ MIB = ci["MIB"]
 parse = ci["parse_inventory"]
 select = ci["tier_caps"]
 vectors = ci["plot_vectors"](28)
-assert [(v["k"], v["strength"], v["plot_index"], v["meta_group"], v["raw"])
+assert [(v["k"], v["strength"], v["plot_index"], v["collection"], v["raw"])
         for v in vectors] == [(28, 2, 0, 0, False), (18, 3, 65535, 255, True), (18, 4, 1, 1, True)]
 assert vectors[0]["group_id"] == "ab" * 32 and vectors[0]["memo"] == "00" * 112
 assert vectors[1]["group_id"] == "ff" * 32 and bytes.fromhex(vectors[1]["memo"]) == bytes(range(255))
@@ -198,7 +198,7 @@ if kind == "batch":
     k, strength, index, meta, format, group_id, memo, directory, name = Path(sys.argv[2]).read_text().split()
     assert format in ("gplot-v2", "raw-v2") and directory == "."
     params = [k, group_id, strength, index, meta, memo]
-    corrupt = failure == "parity" or (failure == "vector-parity" and name.startswith("index-meta-max-"))
+    corrupt = failure == "parity" or (failure == "vector-parity" and name.startswith("index-collection-max-"))
     Path(name).write_bytes(b"different" if corrupt else json.dumps(params).encode())
 if kind == "verify":
     assert "--full" in sys.argv and sys.argv[sys.argv.index("--trials") + 1] == "100"
@@ -235,8 +235,8 @@ if kind == "verify":
              ("verify", "tiny-proofs", "CalledProcessError", 17),
              ("zero-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
              ("missing-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
-             ("vector-parity", "index-meta-max-tiny-parity", "RuntimeError", None),
-             ("spill-rejection", "index-meta-max-tiny-unusable-spill", "RuntimeError", None),
+             ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
+             ("spill-rejection", "index-collection-max-tiny-unusable-spill", "RuntimeError", None),
              ("none", "complete", None, None),
              ("shared-quick", "complete", None, None),
              ("correctness", "complete", None, None),
@@ -285,7 +285,7 @@ if kind == "verify":
         if failure == "inventory":
             assert (logs / "inventory.txt").read_text().strip() == fixture.strip()
         if failure == "vector-parity":
-            assert summary["failure"]["vector"] == "index-meta-max"
+            assert summary["failure"]["vector"] == "index-collection-max"
             assert [v["status"] for v in summary["vectors"]] == ["passed", "failed", "pending"]
         if not error_type:
             assert "vector" not in summary and len(summary["vectors"]) == 3
@@ -310,7 +310,7 @@ if kind == "verify":
                 assert vector["status"] == "passed" and set(vector["full_proofs_validated"]) == labels
                 assert set(vector["full_proofs_validated"].values()) == {2}
                 params = [str(vector["k"]), vector["group_id"], str(vector["strength"]),
-                          str(vector["plot_index"]), str(vector["meta_group"]), vector["memo"]]
+                          str(vector["plot_index"]), str(vector["collection"]), vector["memo"]]
                 assert vector["reference_sha256"] == hashlib.sha256(json.dumps(params).encode()).hexdigest()
 
 # Exercise the actual boundary script: missing/oversized driver measurements

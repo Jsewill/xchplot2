@@ -2656,7 +2656,7 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
     output_auxiliary(next.path, next.guard, args.max_ram);
     next.guard.members = next.guard.pending_members = uint16_t(next.metrics.members); next.guard.pending = true;
     FarmingRun farm; farm.memory_limit = args.max_ram; farm.lanes.resize(1);
-    FarmingDrivePlan layout; layout.fixed_members = true; layout.group_members = 4; layout.meta_slots = 1;
+    FarmingDrivePlan layout; layout.fixed_members = true; layout.group_members = 4; layout.collection_slots = 1;
     FarmingDestination storage; storage.capacity_bytes = 128 * mib;
     farm.state.directories.push_back({targets.string(), "test", storage.capacity_bytes, 0, layout, storage});
     auto current = snapshot(current_path, 0); output_auxiliary(current_path, current, args.max_ram);
@@ -3077,10 +3077,10 @@ void farm_scale_execution()
 
     FarmingRun farm; farm.state.fixed_extent = true; farm.lanes.resize(1); farm.state.directories.resize(1);
     auto& directory = farm.state.directories[0]; auto& layout = directory.layout;
-    layout.total_members = 133; layout.files = 34; layout.group_members = 4; layout.fixed_members = true; layout.meta_slots = 4;
+    layout.total_members = 133; layout.files = 34; layout.group_members = 4; layout.fixed_members = true; layout.collection_slots = 4;
     Arguments args;
     auto saved = farm.construction_rollovers(args, 0, 4);
-    require(saved.next.members == 4 && saved.next.meta == layout.meta(1) && saved.members == layout.total_members - 4 &&
+    require(saved.next.members == 4 && saved.next.collection == layout.collection(1) && saved.members == layout.total_members - 4 &&
         !saved.open && !saved.unmeasured_members, "fixed farm horizon lost its terminal partial or collection schedule");
     args.max_groups = 4; args.max_total_members = 13;
     saved = farm.construction_rollovers(args, 0, 4);
@@ -4361,8 +4361,8 @@ FarmingState farming_format_fixture(unsigned version)
     c.k = 18; c.strength = 2; c.filter_bits = 9; c.future_filter_bits = 8;
     c.reader = FarmingReader::cached; c.objective = FarmingObjective::latency;
     c.harvester_cores = 3; c.lookup_workers = 4; c.index_cache_bytes = 1024; c.memory_bytes = 8192;
-    c.deadline_seconds = 8; c.challenge_seconds = 16; c.group_members_override = c.meta_slots_override = 2;
-    c.meta_group_override = 1; c.fixed_meta = true; c.chain_seconds_per_member = 0.125L;
+    c.deadline_seconds = 8; c.challenge_seconds = 16; c.group_members_override = c.collection_slots_override = 2;
+    c.collection_override = 1; c.fixed_collection = true; c.chain_seconds_per_member = 0.125L;
     c.index_seconds_per_entry = 0.25L; c.compressed_index_bytes_per_entry = 8; c.lookup_memory_per_member = 64;
     c.cpu_work_weight = 2; c.io_work_weight = 3; c.max_eligible_families_per_resource = 4;
     auto& e = state.estimate;
@@ -4378,7 +4378,7 @@ FarmingState farming_format_fixture(unsigned version)
         d.identity_resources = 2; d.identity_resource = lane;
         auto& p = d.layout;
         p.total_members = 3; p.files = 2; p.families = 1; p.group_bytes = 4096;
-        p.group_members = p.meta_slots = 2; p.meta_bits = 8; p.meta_base = 1; p.fixed_members = true;
+        p.group_members = p.collection_slots = 2; p.collection_bits = 8; p.collection_base = 1; p.fixed_members = true;
         auto& s = d.storage;
         s.resource = lane; s.known_device = true; s.read_bytes_per_second = 128;
         s.read_latency_seconds = 0.5L; s.read_concurrency = 1; s.capacity_bytes = d.capacity_bytes;
@@ -4402,7 +4402,7 @@ void replot_save_diagnostics(fs::path const& root)
     state.capacity_fill = false;
     state.seed.assign(64, '0'); state.seed_owner.clear(); state.farmer.assign(96, '0'); state.pool.assign(64, '0');
     state.config = FarmingConfig{}; state.config.k = 18; state.config.strength = 2;
-    state.config.group_members_override = state.config.meta_slots_override = 1;
+    state.config.group_members_override = state.config.collection_slots_override = 1;
     state.capacity = 4 * 1024 * mib; state.headroom = 0; state.max_groups = state.max_total_members = 1;
     state.directories.resize(1); auto& destination = state.directories.front();
     auto const device = storage_device(directory); auto const host = profile_detail::host_name(); auto const disk = replot_storage_id(device);
@@ -4914,7 +4914,7 @@ void replot_status_protocol(fs::path const& root)
     private_farm.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
     Arguments key_args; key_args.seed = private_farm.seed; key_args.seed_owner = private_farm.seed_owner;
     key_args.farmer = private_farm.farmer; key_args.pool_ph = private_farm.pool;
-    key_args.k = private_farm.config.k; key_args.strength = private_farm.config.strength; key_args.meta = private_farm.config.meta_group_override;
+    key_args.k = private_farm.config.k; key_args.strength = private_farm.config.strength; key_args.collection = private_farm.config.collection_override;
     Keys keys(key_args); private_farm.fingerprint = farming_fingerprint(keys);
 #endif
     std::vector<fs::path> destinations;
@@ -5945,8 +5945,8 @@ void farming_joint_forecasts(fs::path const& root)
         lane.layout.files = lane.layout.families = 1; lane.layout.total_members = membership;
         lane.layout.group_members = config.group_members_override ? config.group_members_override : membership;
         lane.layout.fixed_members = bool(config.group_members_override);
-        lane.layout.meta_bits = uint8_t(std::min({8u, farming_filter_bits(config), farming_filter_bits(config, true)}));
-        lane.layout.meta_base = config.meta_group_override; lane.extents = {membership};
+        lane.layout.collection_bits = uint8_t(std::min({8u, farming_filter_bits(config), farming_filter_bits(config, true)}));
+        lane.layout.collection_base = config.collection_override; lane.extents = {membership};
         state.estimate.destinations = {lane.layout};
         static_cast<FarmingAssessment&>(state.estimate) = farming_assess(config, {lane.storage}, {lane.layout}, {{membership}});
         require(state.estimate.feasible, "single-job joint fixture is infeasible");
@@ -6006,7 +6006,7 @@ void farming_joint_forecasts(fs::path const& root)
     config.index_cache_bytes = uint64_t(1) << (config.k - 3);
     FarmingDestination storage; storage.capacity_bytes = 64 * mib;
     FarmingDrivePlan layout; layout.files = layout.total_members = layout.group_members = layout.families = 1;
-    layout.meta_bits = uint8_t(std::min({8u, farming_filter_bits(config), farming_filter_bits(config, true)}));
+    layout.collection_bits = uint8_t(std::min({8u, farming_filter_bits(config), farming_filter_bits(config, true)}));
     config.memory_bytes = farming_assess(config, {storage}, {layout}, {{1}}).reader_memory_bytes;
     auto const memory_a = fixture("memory-a", '5', config), memory_b = fixture("memory-b", '6', config);
     auto const shared_memory = farming_joint_assessment(options({memory_a, memory_b}));
@@ -6196,7 +6196,7 @@ void cached_publications(fs::path const& root)
 void farming_reader_scope()
 {
     using namespace grow_controller_test;
-    auto state = farming_format_fixture(6); state.config.fixed_meta = false;
+    auto state = farming_format_fixture(6); state.config.fixed_collection = false;
     FarmingProfile profile; profile.config = state.config; profile.source = "foreign baseline snapshot";
     profile.host_name = "foreign harvester"; profile.captured_at = "2026-10-01T00:00:00Z";
     profile.chia_version = "foreign snapshot"; profile.inventory_available = true; profile.inventory_v1_files = 7;
@@ -6297,7 +6297,7 @@ void farming_legacy_format()
 void farming_compact_format()
 {
     auto state = farming_format_fixture(5);
-    state.config.fixed_meta = false;
+    state.config.fixed_collection = false;
     auto& different = state.directories.back().storage;
     different.known_device = false; different.nonrotating = true;
     different.read_bytes_per_second = 192; different.read_latency_seconds = 0.25L; different.read_concurrency = 3;
@@ -7391,7 +7391,7 @@ void farming_extent_admission(fs::path const& root)
     {
         FarmingRun farm; farm.memory_limit = 512 * mib; farm.metadata = 2 * mib;
         auto& config = farm.state.config; config.k = 18; config.group_members_override = 1;
-        config.fixed_meta = true; config.max_eligible_families_per_resource = family_limit;
+        config.fixed_collection = true; config.max_eligible_families_per_resource = family_limit;
         farm.state.fingerprint = std::string(64, '0'); farm.state.manifest_reserved_bytes = 4096;
         farm.state.job_id = farm.state.seed = farm.state.pool = std::string(64, '0');
         farm.state.farmer = std::string(96, '0');
@@ -7402,7 +7402,7 @@ void farming_extent_admission(fs::path const& root)
             auto& storage = destinations[lane]; storage.capacity_bytes = 128 * mib;
             storage.resource = 0; storage.known_device = storage.nonrotating = true;
             auto& layout = layouts[lane]; layout.files = layout.total_members = files;
-            layout.group_members = layout.meta_slots = 1; layout.fixed_members = true;
+            layout.group_members = layout.collection_slots = 1; layout.fixed_members = true;
             layout.resource_rank = uint16_t(lane); layout.resource_lanes = 2;
             layout.families = layout.family(files - 1) + 1;
             auto const directory = root / (std::string(name) + "-" + std::to_string(lane));
@@ -7770,7 +7770,7 @@ void farming_extent_admission(fs::path const& root)
         fs::create_directories(left); fs::create_directory(right);
         Arguments options; options.command = "fill"; options.directory_farm = true;
         options.target = left; options.destinations.push_back(right);
-        options.k = 18; options.group_members = 1; options.meta = 0;
+        options.k = 18; options.group_members = 1; options.collection = 0;
         options.farming_max_eligible_groups = 4;
         options.capacity = 64 * mib; options.headroom = 0; options.max_ram = 512 * mib;
         options.max_groups = options.max_total_members = 1;
@@ -8051,6 +8051,22 @@ void farming_update_protocol(fs::path const& root, FarmingState state, uint64_t 
         farming_update_preconditions(update, state); return update;
     };
     auto changed = propose(state.capacity + mib, state.headroom);
+    for (unsigned version : {3u, FarmingUpdate::current_version})
+    {
+        auto update = farming_update_snapshot(state); update.version = version; update.generation = 1;
+        update.config.fixed_collection = true; update.config.collection_override = 255; update.config.collection_slots_override = 1;
+        farming_update_preconditions(update, state, {"collection", "collection-slots", "fixed-collection"});
+        update.id = farming_update_id(update);
+        auto const body = farming_update_text(update);
+        auto const read = parse_farming_update(body);
+        auto const rebased = farming_update_rebase(read, state);
+        require(body.find(version == 3 ? "\"meta-group\"" : "\"collection\"") != body.npos &&
+            body.find(version == 3 ? "\"meta-slots\"" : "\"collection-slots\"") != body.npos &&
+            body.find(version == 3 ? "\"fixed-meta\"" : "\"fixed-collection\"") != body.npos &&
+            read.expected == update.expected && farming_update_text(read) == body && farming_update_id(read) == update.id &&
+            rebased.config.fixed_collection && rebased.config.collection_override == 255 && rebased.config.collection_slots_override == 1,
+            "collection update lost its saved identity or failed to apply to the current plan");
+    }
     auto legacy = changed; legacy.version = 2; legacy.id = std::string(64, 'f');
     auto legacy_body = farming_update_text(legacy); legacy_body += stream_state::digest(legacy_body) + '\n';
     auto const legacy_path = farming_metadata_path(first, "grow-farm.update", false);

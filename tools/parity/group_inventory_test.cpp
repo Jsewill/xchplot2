@@ -86,8 +86,8 @@ void inventory(fs::path const& directory)
     {
         auto header = h; header.meta_group = meta; auto bytes = group; std::memcpy(bytes.data(), &header, sizeof(header));
         InventoryPlot plot; plot.identity.stamp.bytes = bytes.size(); inventory_detail::header(plot, bytes);
-        require(plot.header_validated && plot.algorithm == PlotAlgorithm::pos2 && plot.meta_group == meta && plot.members == h.group_size,
-            "valid ordinary-group meta byte was rejected or changed by inventory");
+        require(plot.header_validated && plot.algorithm == PlotAlgorithm::pos2 && plot.collection == meta && plot.members == h.group_size,
+            "valid ordinary-group collection byte was rejected or changed by inventory");
     }
     std::array<fs::path, 1> roots{directory}; auto observed = scan_farm_inventory(roots);
     require(observed.complete && observed.plots.size() == 4, "bounded inventory omitted files");
@@ -98,6 +98,8 @@ void inventory(fs::path const& directory)
         bb.container == PlotContainer::chiapos_v2 && bb.compression_family == "bladebit" && bb.compression_level == 5 &&
         native.algorithm == PlotAlgorithm::pos2 && native.members == 4 && find("unknown.drplot").status == "protected", "format observations were conflated");
     auto text = farm_inventory_text(observed); auto restored = parse_farm_inventory(text);
+    require(observed.version == 3 && text.find("\"collection\":") != text.npos && text.find("\"meta_group\":") == text.npos,
+        "new inventory did not publish the collection field");
     require(farm_inventory_text(restored) == text && text.find(std::string(64, '9')) == std::string::npos &&
         text.find("9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a") == std::string::npos, "inventory lost determinism or exposed local memo secret");
     {
@@ -105,13 +107,18 @@ void inventory(fs::path const& directory)
         for (auto& root : legacy_catalog.roots) root.durable = {};
         for (auto& plot : legacy_catalog.plots) plot.identity.durable = {};
         auto const legacy_text = farm_inventory_text(legacy_catalog);
-        require(legacy_text.find("durable_identity") == legacy_text.npos && farm_inventory_text(parse_farm_inventory(legacy_text)) == legacy_text,
+        require(legacy_text.find("durable_identity") == legacy_text.npos && legacy_text.find("\"meta_group\":") != legacy_text.npos &&
+            farm_inventory_text(parse_farm_inventory(legacy_text)) == legacy_text,
             "strict legacy inventory bytes changed without native evidence");
         auto const legacy_source = legacy_catalog.plots[size_t(&find("og.plot") - observed.plots.data())];
         (void)recheck_inventory_source(legacy_catalog.roots[0], legacy_source);
         if (file_io::has_durable_identity(observed.roots[0].durable) && file_io::has_durable_identity(og.identity.durable))
         {
-            require(observed.version == 2 && restored.roots[0].durable == observed.roots[0].durable &&
+            auto v2 = observed; v2.version = 2;
+            auto const v2_text = farm_inventory_text(v2);
+            require(v2_text.find("\"meta_group\":") != v2_text.npos && farm_inventory_text(parse_farm_inventory(v2_text)) == v2_text,
+                "reviewed version 2 inventory changed during recovery");
+            require(restored.roots[0].durable == observed.roots[0].durable &&
                 restored.plots[size_t(&find("og.plot") - observed.plots.data())].identity.durable == og.identity.durable,
                 "prospective inventory evidence lost its explicit schema or roundtrip");
             auto historical_root = observed.roots[0]; historical_root.device ^= UINT64_C(0x80000000);
@@ -331,7 +338,7 @@ void target_prefix_snapshot(HarvesterAdapterOptions const& options, NetworkProje
             auto expected = expectation(i % files); if (i) out << ','; out << "{\"filename\":"; profile_detail::quote(out, file_io::path_text(expected.path));
             out << ",\"size\":130,\"plot_id\":\"" << expected.group_id << "\",\"file_size\":" << expected.identity.stamp.bytes << ",\"time_modified\":" << expected.identity.stamp.mtime
                 << ",\"pool_contract_puzzle_hash\":\"" << expected.pool_contract_puzzle_hash << "\",\"plot_public_key\":\"" << (wrong && i == files - 1 ? std::string(96, '7') : loaded_key)
-                << "\",\"" << field << "\":" << unsigned(expected.meta_group + uint8_t(wrong_meta && i == files - 1)) << ",\"group_size\":" << expected.members << '}';
+                << "\",\"" << field << "\":" << unsigned(expected.collection + uint8_t(wrong_meta && i == files - 1)) << ",\"group_size\":" << expected.members << '}';
         }
         out << "]}";
     };

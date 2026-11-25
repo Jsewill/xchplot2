@@ -66,8 +66,8 @@ inline FarmingProgressAssignment assignment(FarmingCohort const& value)
     result.first_file = value.first_file; result.identity_resources = value.identity_resources;
     result.identity_resource = value.identity_resource; result.identity_epoch = value.identity_epoch;
     result.k = value.config.k; result.strength = value.config.strength;
-    result.layout.schedule = value.layout.schedule; result.layout.meta_slots = value.layout.meta_slots;
-    result.layout.meta_bits = value.layout.meta_bits; result.layout.meta_base = value.layout.meta_base;
+    result.layout.schedule = value.layout.schedule; result.layout.collection_slots = value.layout.collection_slots;
+    result.layout.collection_bits = value.layout.collection_bits; result.layout.collection_base = value.layout.collection_base;
     result.layout.resource_rank = value.layout.resource_rank; result.layout.resource_lanes = value.layout.resource_lanes;
     return result;
 }
@@ -88,7 +88,7 @@ inline bool same_assignment(FarmingProgressAssignment const& a, FarmingProgressA
     return a.k == b.k && a.strength == b.strength && a.identity_resources == b.identity_resources &&
         a.identity_resource == b.identity_resource && a.identity_epoch == b.identity_epoch &&
         a.layout.family(file - a.first_file) == b.layout.family(file - b.first_file) &&
-        a.layout.meta(file - a.first_file) == b.layout.meta(file - b.first_file);
+        a.layout.collection(file - a.first_file) == b.layout.collection(file - b.first_file);
 }
 inline bool protected_assignments(FarmingState const& state, FarmingDirectory const& directory,
     FarmingProgress const& progress, uint64_t files)
@@ -142,7 +142,7 @@ inline void validate(FarmingProgress const& value)
             row.first_file < value.granted_extents.size() && row.identity_resources && row.identity_resources <= 1024 &&
             row.identity_resource < row.identity_resources && row.identity_epoch < value.source_revision &&
             plan.resource_lanes && plan.resource_lanes <= 1024 && plan.resource_rank < plan.resource_lanes &&
-            plan.meta_bits <= 8 && plan.meta_slots && plan.meta_slots <= (1u << plan.meta_bits),
+            plan.collection_bits <= 8 && plan.collection_slots && plan.collection_slots <= (1u << plan.collection_bits),
             "invalid farming progress identity assignment");
     }
     require(value.summary.completed_files <= value.sealed_files &&
@@ -363,8 +363,8 @@ inline std::string farming_progress_text(FarmingProgress const& value)
     {
         auto const& p = row.layout;
         out << row.first_file << ' ' << row.identity_resources << ' ' << row.identity_resource << ' ' << row.identity_epoch << ' '
-            << unsigned(row.k) << ' ' << unsigned(row.strength) << ' ' << p.schedule << ' ' << p.meta_slots << ' '
-            << unsigned(p.meta_bits) << ' ' << unsigned(p.meta_base) << ' ' << p.resource_rank << ' ' << p.resource_lanes << '\n';
+            << unsigned(row.k) << ' ' << unsigned(row.strength) << ' ' << p.schedule << ' ' << p.collection_slots << ' '
+            << unsigned(p.collection_bits) << ' ' << unsigned(p.collection_base) << ' ' << p.resource_rank << ' ' << p.resource_lanes << '\n';
     }
     auto const& summary = value.summary;
     out << std::quoted(summary.observed_at) << ' ' << std::quoted(summary.writer_state) << ' ' << summary.completed_files << ' '
@@ -405,13 +405,13 @@ inline FarmingProgress parse_farming_progress(std::string const& body, uint64_t 
     for (uint64_t i = 0; i < rows; ++i)
     {
         FarmingProgressAssignment row; auto& p = row.layout;
-        unsigned k = 0, strength = 0, slots = 0, bits = 0, meta = 0, rank = 0, lanes = 0;
+        unsigned k = 0, strength = 0, slots = 0, bits = 0, collection = 0, rank = 0, lanes = 0;
         in >> row.first_file >> row.identity_resources >> row.identity_resource >> row.identity_epoch >> k >> strength >> p.schedule >> slots
-            >> bits >> meta >> rank >> lanes;
-        require(in && k <= UINT8_MAX && strength <= UINT8_MAX && slots <= UINT16_MAX && bits <= 8 && meta <= UINT8_MAX &&
+            >> bits >> collection >> rank >> lanes;
+        require(in && k <= UINT8_MAX && strength <= UINT8_MAX && slots <= UINT16_MAX && bits <= 8 && collection <= UINT8_MAX &&
             rank <= UINT16_MAX && lanes <= UINT16_MAX, "invalid farming progress identity row");
-        row.k = uint8_t(k); row.strength = uint8_t(strength); p.meta_slots = uint16_t(slots); p.meta_bits = uint8_t(bits);
-        p.meta_base = uint8_t(meta); p.resource_rank = uint16_t(rank); p.resource_lanes = uint16_t(lanes); result.assignments.push_back(row);
+        row.k = uint8_t(k); row.strength = uint8_t(strength); p.collection_slots = uint16_t(slots); p.collection_bits = uint8_t(bits);
+        p.collection_base = uint8_t(collection); p.resource_rank = uint16_t(rank); p.resource_lanes = uint16_t(lanes); result.assignments.push_back(row);
     }
     auto& summary = result.summary;
     in >> std::quoted(summary.observed_at) >> std::quoted(summary.writer_state) >> summary.completed_files >> summary.completed_members
