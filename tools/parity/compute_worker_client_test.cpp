@@ -1922,7 +1922,7 @@ void session_memory_ownership()
         "an already-running worker identity granted its foreign pages to another session");
 }
 
-void automatic_pool_growth()
+void automatic_pool_growth(bool separate_pool = false)
 {
     pool_test::Directory directory;
     auto owner_id = pool::create_pool(directory.path / "owner", "storage");
@@ -1947,6 +1947,7 @@ void automatic_pool_growth()
     WorkerClientConfig config; config.broker = pool::parse_endpoint(args.pool_broker);
     config.broker.server_name = owner_id.server_name; config.tls = owner_id.tls;
     config.owner_id = args.pool_session_owner; config.ephemeral_owner = true;
+    config.owner_brokers = [&] { return session.owner_brokers(); };
     config.generation_kind = pool::Kind::GenerateCpu; config.task_timeout_ms = 20000;
     config.local_service_provider = [&] { return session.local_worker(); };
     std::mutex mutex; std::vector<WorkerTaskObservation> deliveries; std::vector<size_t> rosters;
@@ -1999,8 +2000,22 @@ void automatic_pool_growth()
     };
     // Enroll and start the peer after an actual lease has delivered its
     // first output. Both normal plotting sessions advertise on loopback.
-    auto invitation = directory.path / "addition.invite"; pool::invite_pool(owner_id, invitation, "addition");
-    auto helper_id = pool::join_pool(invitation, directory.path / "addition");
+    auto invitation = directory.path / "addition.invite";
+    auto helper_id = [&]
+    {
+        if (!separate_pool)
+        {
+            pool::invite_pool(owner_id, invitation, "addition");
+            return pool::join_pool(invitation, directory.path / "addition");
+        }
+        auto other = pool::create_pool(directory.path / "addition", "independent pool");
+        pool::invite_pool(other, invitation, "storage");
+        auto member = pool::join_pool(invitation, owner_id.directory, pool::JoinMode::AddPool);
+        auto saved = member.defaults; saved.interfaces = {"lo"}; pool::configure_pool(member, saved);
+        require(member.pool_id != owner_id.pool_id && pool::load_pool(owner_id.directory)->node_id == owner_id.node_id,
+            "joining a second pool replaced the plotting identity");
+        return other;
+    }();
     auto const helper_identity = pool::certificate_identity(helper_id.tls.cert_file);
     std::vector<uint64_t> remote;
     size_t receipts_before_release;
@@ -2010,6 +2025,8 @@ void automatic_pool_growth()
         remote = generate(false, 2);
         require(wait_for_roster([](auto const& roster) { return roster.routes.size() == 2; }),
             "the owner did not report both workers while the helper was present");
+        require(client.generation_capacity(18, 2).slots == 2,
+            "shared broker registrations duplicated the two one-slot worker offers");
         std::lock_guard lock(mutex);
         require(!deliveries.empty() && deliveries.front().local_direct && deliveries.front().work_units == 1,
             "the cold member did not finish on the original worker");
@@ -2361,6 +2378,7 @@ void status_inspection()
 
 int main() try
 {
+    automatic_pool_growth(true);
     retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
     std::cout << "client retry ownership, bounded cache and absolute task deadlines passed\n";
     return 0;

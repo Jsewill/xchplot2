@@ -275,7 +275,6 @@ void validate_identity(X509* ca, Identity const& identity, std::string const& no
         X509_check_host(identity.cert.get(), node_host.c_str(), node_host.size(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, nullptr) == 1,
         "pool certificate is expired, untrusted, or belongs to another node");
 }
-constexpr uint32_t policy_limit = 262144;
 constexpr uint32_t member_limit = 1024;
 constexpr char policy_marker[] = "\n# xchplot2-compute-policy-1 ";
 constexpr char request_marker[] = "\n# xchplot2-compute-renewal-request-1 ";
@@ -495,7 +494,8 @@ void export_private(fs::path const& destination, std::span<uint8_t const> value)
     catch (...) { std::error_code ignored; fs::remove(temporary, ignored); throw; }
 }
 PoolIdentity publish(fs::path const& directory, std::string const& name, std::string const& node,
-    std::string const& ca, Identity const& identity, std::string const& authority = {}, Policy const& policy = {})
+    std::string const& ca, Identity const& identity, std::string const& authority = {}, Policy const& policy = {},
+    ComputeDefaults const& defaults = {})
 {
     require(!directory.empty() && !directory.filename().empty() && directory.filename() != "." && directory.filename() != "..",
         "pool directory must have a name");
@@ -515,7 +515,7 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
         if (!policy.encoded.empty()) encoded += policy_marker + hex(policy.encoded) + '\n';
         write_private(fs::path(temporary) / "credentials.pem", encoded);
         if (!authority.empty()) write_private(fs::path(temporary) / "authority.key", authority);
-        write_private(fs::path(temporary) / "profile", profile(name, node, {}));
+        write_private(fs::path(temporary) / "profile", profile(name, node, defaults));
 #ifdef _WIN32
         pos2gpu::move_private_path(temporary, directory, false);
 #else
@@ -545,7 +545,7 @@ std::filesystem::path pool_directory()
     return fs::path(value) / ".config/xchplot2/compute";
 #endif
 }
-std::optional<PoolIdentity> load_pool(fs::path const& directory)
+static bool private_directory_exists(fs::path const& directory)
 {
 #ifdef _WIN32
     auto attributes = ::GetFileAttributesW(directory.c_str());
@@ -565,6 +565,11 @@ std::optional<PoolIdentity> load_pool(fs::path const& directory)
     require(S_ISDIR(status.st_mode) && status.st_uid == ::geteuid() && !(status.st_mode & 0077),
         "pool configuration directory must be owned by this user and private (mode 700)");
 #endif
+    return true;
+}
+std::optional<PoolIdentity> load_pool(fs::path const& directory)
+{
+    if (!private_directory_exists(directory)) return {};
     PoolIdentity result; result.directory = directory;
     std::istringstream input(read_private(directory / "profile")); std::string version;
     auto& defaults = result.defaults;
@@ -612,28 +617,255 @@ void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::stri
     output.bytes(policy.encoded); auto local = saved_identity(pool.directory); save_credentials(pool.directory, local, policy);
     export_private(invitation, output.data());
 }
-PoolIdentity join_pool(fs::path const& invitation, fs::path const& directory, bool reuse_matching)
+static PoolIdentity install_member(fs::path const& directory, JoinMode mode, ComputeDefaults const& initial,
+    std::string const& name, std::string const& node, std::string const& ca_text, Identity const& identity, Policy const& policy)
 {
-    auto encoded = read_private(invitation);
-    Reader input({reinterpret_cast<uint8_t const*>(encoded.data()), encoded.size()});
+    auto ca = read_certificate(ca_text); validate_identity(ca.get(), identity, node);
+    auto member = std::find_if(policy.members.begin(), policy.members.end(), [&](auto const& value) { return value.node_id == node; });
+    require(!policy.generation || (member != policy.members.end() && !member->revoked && member->certificate == fingerprint(identity.cert.get())),
+        "invitation is not an active member of its signed policy");
+    auto destination = directory;
+    if (mode != JoinMode::Create)
+    {
+        auto const id = fingerprint(ca.get());
+        auto saved = load_pool(directory);
+        if (mode == JoinMode::AddPool && saved && saved->pool_id != id)
+        {
+            destination = directory / ("pool-" + id);
+            saved = load_pool(destination);
+        }
+        if (saved)
+        {
+            require(saved->pool_id == id && saved->node_id == node,
+                "invitation differs from this machine's saved compute enrollment");
+            return std::move(*saved);
+        }
+    }
+    return publish(destination, name, node, ca_text, identity, {}, policy, initial);
+}
+PoolIdentity join_pool(fs::path const& invitation, fs::path const& directory, JoinMode mode, ComputeDefaults const& initial)
+{
+    auto encoded = read_private(invitation); Reader input(bytes(encoded));
     auto version = input.string(64);
     require(version == "xchplot2-compute-invitation-1" || version == "xchplot2-compute-invitation-2", "unsupported pool invitation");
     auto name = input.string(64), node = input.string(32); validate_name(name); validate_node(node);
     auto ca_text = input.string(65536); auto ca = read_certificate(ca_text);
     Identity identity; identity.cert = read_certificate(input.string(65536)); identity.key = read_key(input.string(65536));
     Policy policy; if (version == "xchplot2-compute-invitation-2") policy = decode_policy(input.bytes(policy_limit), ca.get());
-    input.finish(); validate_identity(ca.get(), identity, node);
-    auto member = std::find_if(policy.members.begin(), policy.members.end(), [&](auto const& value) { return value.node_id == node; });
-    require(!policy.generation || (member != policy.members.end() && !member->revoked && member->certificate == fingerprint(identity.cert.get())),
-        "invitation is not an active member of its signed policy");
-    if (reuse_matching)
-        if (auto saved = load_pool(directory))
+    input.finish(); return install_member(directory, mode, initial, name, node, ca_text, identity, policy);
+}
+
+namespace
+{
+uint64_t pairing_now()
+{ return uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()); }
+void check_pairing_time(uint64_t expires)
+{
+    auto now = pairing_now();
+    require(expires > now && expires <= now + 360, "pairing request expired or clocks disagree; check the clocks and start pairing again");
+}
+std::string pairing_code(std::string const& hash)
+{
+    constexpr char alphabet[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    std::string result; unsigned bits = 0, value = 0;
+    for (auto byte : unhex(hash.substr(0, 20)))
+    {
+        value = (value << 8) | byte; bits += 8;
+        while (bits >= 5)
         {
-            require(saved->pool_id == fingerprint(ca.get()) && saved->node_id == node,
-                "invitation differs from this machine's saved compute enrollment");
-            return std::move(*saved);
+            if (result.size() == 4 || result.size() == 9 || result.size() == 14) result += '-';
+            bits -= 5; result += alphabet[(value >> bits) & 31];
         }
-    return publish(directory, name, node, ca_text, identity, {}, policy);
+    }
+    return result;
+}
+// Separate commitments for selecting the signed request and proving that the
+// authority received the code from the operator. Neither reveals the code to
+// the relay. Bind both to the exact applicant key, pool and request lifetime.
+std::string pairing_confirmation(std::string_view domain, std::string const& binding, std::string_view input)
+{
+    std::string code;
+    for (char c : input)
+    {
+        if (c == '-') continue;
+        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+        code += c;
+    }
+    if (code.size() != 16 || code.find_first_not_of("0123456789ABCDEFGHJKMNPQRSTVWXYZ") != code.npos) return {};
+    Writer value(256); value.string(std::string(domain)); value.string(binding); value.string(code);
+    return digest(value.data());
+}
+PairingRequest decode_pairing(std::span<uint8_t const> encoded, std::string const& pool_id, Key* public_key = nullptr)
+{
+    require(encoded.size() <= pairing_request_limit, "oversized pairing request");
+    Reader envelope(encoded); auto body = envelope.bytes(pairing_request_limit); auto sig = envelope.bytes(128); envelope.finish();
+    Reader in(body); PairingRequest result;
+    require(in.string(32) == "xchplot2-pair-1" && in.string(64) == pool_id, "pairing request belongs to another pool");
+    result.pool_id = pool_id; result.name = in.string(64); validate_name(result.name);
+    result.purpose = in.string(16); require(result.purpose == "worker" || result.purpose == "plotter", "invalid pairing purpose");
+    result.expires = in.u64(); check_pairing_time(result.expires);
+    auto der = in.bytes(256); result.binding = digest(body.first(body.size() - in.remaining()));
+    result.commitment = in.string(64); in.finish();
+    require(result.commitment.size() == 64 && result.commitment.find_first_not_of("0123456789abcdef") == result.commitment.npos, "invalid pairing commitment");
+    auto p = der.data();
+    Key key(d2i_PUBKEY(nullptr, &p, long(der.size())), EVP_PKEY_free);
+    char group[32]{}; size_t size = 0;
+    require(key && p == der.data() + der.size() && EVP_PKEY_get_group_name(key.get(), group, sizeof(group), &size) == 1 &&
+        std::string_view(group) == "prime256v1", "pairing requires a P-256 public key");
+    verify_signature(key.get(), body, sig);
+    result.digest = digest(body); result.reference = result.digest.substr(0, 12); result.encoded.assign(encoded.begin(), encoded.end());
+    if (public_key) *public_key = std::move(key);
+    return result;
+}
+}
+PairingRequest read_pairing_request(std::span<uint8_t const> encoded, std::string const& pool_id)
+{ return decode_pairing(encoded, pool_id); }
+bool matches_pairing_code(PairingRequest const& request, std::string_view code)
+{ return pairing_confirmation("xchplot2-pair-request", request.binding, code) == request.commitment; }
+std::string public_pool_authority(PoolIdentity const& member)
+{ return read_private(member.directory / "ca.pem"); }
+PairingApplicant prepare_pairing(fs::path const& directory, std::string const& pool_id, std::string const& name, std::string const& purpose)
+{
+    validate_name(name);
+    require(pool_id.size() == 64 && pool_id.find_first_not_of("0123456789abcdef") == pool_id.npos, "invalid pairing pool ID");
+    auto state = fs::absolute(directory).lexically_normal();
+    if (!state.has_filename()) state = state.parent_path();
+    require(state.has_filename(), "select a compute enrollment directory below the filesystem root");
+    state += ".pairing";
+    if (state.has_parent_path()) fs::create_directories(state.parent_path());
+    if (!private_directory_exists(state))
+    {
+#ifdef _WIN32
+        try { pos2gpu::create_private_directory(state); }
+        catch (...) { if (!private_directory_exists(state)) throw; }
+#else
+        require(!::mkdir(state.c_str(), 0700) || errno == EEXIST, "cannot create private pairing directory");
+#endif
+        require(private_directory_exists(state), "cannot open private pairing directory");
+    }
+    PoolLock lock(state); PairingApplicant applicant; applicant.pending = state / pool_id;
+    auto saved = read_private(applicant.pending, true);
+    if (!saved.empty())
+    {
+        Reader in(bytes(saved)); auto expires = in.u64();
+        if (expires > pairing_now())
+        {
+            applicant.private_key = in.string(2048); applicant.ticket = in.string(64);
+            applicant.request = read_pairing_request(in.bytes(pairing_request_limit), pool_id); applicant.code = in.string(19); in.finish();
+            require(matches_pairing_code(applicant.request, applicant.code), "saved pairing code belongs to another request");
+            require(applicant.request.name == name && applicant.request.purpose == purpose, "another pairing request for this pool is pending on this machine");
+            return applicant;
+        }
+        remove_file(applicant.pending);
+    }
+    Key key(EVP_EC_gen("prime256v1"), EVP_PKEY_free); require(bool(key), "cannot generate pairing key");
+    std::array<unsigned char, 256> der{}; auto dest = der.data();
+    auto size = i2d_PUBKEY(key.get(), nullptr); require(size > 0 && size <= int(der.size()) && i2d_PUBKEY(key.get(), &dest) == size, "cannot encode pairing public key");
+    Writer body(pairing_request_limit); body.string("xchplot2-pair-1"); body.string(pool_id); body.string(name); body.string(purpose);
+    body.u64(pairing_now() + 300); body.bytes(std::span(der).first(size));
+    applicant.code = pairing_code(random_token());
+    body.string(pairing_confirmation("xchplot2-pair-request", digest(body.data()), applicant.code));
+    applicant.request = read_pairing_request(signed_data(body.data(), key.get()), pool_id);
+    applicant.private_key = pem(key.get()); applicant.ticket = random_token();
+    Writer record(8192); record.u64(applicant.request.expires); record.string(applicant.private_key);
+    record.string(applicant.ticket); record.bytes(applicant.request.encoded); record.string(applicant.code); export_private(applicant.pending, record.data());
+    return applicant;
+}
+std::vector<uint8_t> decide_pairing(PoolIdentity const& pool, PairingRequest const& offered, bool approve, std::string_view code)
+{
+    Key key(nullptr, EVP_PKEY_free); auto request = decode_pairing(offered.encoded, pool.pool_id, &key);
+    require(!approve || matches_pairing_code(request, code), "the code does not match this machine's pairing request");
+    PoolLock lock(pool.directory); auto ca = authority_identity(pool);
+    auto const node = request.digest.substr(0, 32);
+    auto const path = pool.directory / ("paired-" + node);
+    auto leaf = read_private(path, true);
+    constexpr std::string_view declined = "declined\n";
+    if (approve)
+    {
+        require(leaf != declined, "this pairing request was already declined");
+        auto policy = authority_policy(pool, ca);
+        if (leaf.empty())
+        {
+            require(policy.members.size() < member_limit && std::none_of(policy.members.begin(), policy.members.end(),
+                [&](auto const& member) { return member.node_id == node; }), "pairing node already exists or the pool is full");
+            auto issued = issue(node, &ca, key.get()); leaf = pem(issued.cert.get());
+            // Publish the public certificate first so a retry after a lost
+            // approval or a crash signs the same membership exactly once.
+            export_private(path, bytes(leaf));
+        }
+        auto cert = read_certificate(leaf); auto id = fingerprint(cert.get());
+        require(EVP_PKEY_eq(key.get(), X509_get0_pubkey(cert.get())) == 1, "paired certificate belongs to a different key");
+        check_member(policy, node, id);
+        if (!active_member(policy, node, id))
+        {
+            register_member(policy, node, request.name, cert.get()); sign_policy(policy, ca);
+            save_credentials(pool.directory, saved_identity(pool.directory), policy);
+        }
+    }
+    else
+    {
+        require(leaf.empty() || leaf == declined, "this pairing request was already approved");
+        if (leaf.empty()) export_private(path, bytes(std::string(declined)));
+        leaf.clear();
+    }
+    Writer decision(pairing_decision_limit); decision.string("xchplot2-pair-decision-1"); decision.string(pool.pool_id);
+    decision.string(request.digest); decision.string(leaf);
+    decision.string(approve ? pairing_confirmation("xchplot2-pair-approved", request.digest, code) : "");
+    return signed_data(decision.data(), ca.key.get());
+}
+std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest const& request, std::span<uint8_t const> encoded, std::string_view applicant_code)
+{
+    auto ca = read_certificate(ca_pem); Reader envelope(encoded);
+    auto body = envelope.bytes(pairing_decision_limit); auto sig = envelope.bytes(128); envelope.finish();
+    verify_signature(X509_get0_pubkey(ca.get()), body, sig);
+    Reader in(body);
+    require(in.string(32) == "xchplot2-pair-decision-1" && in.string(64) == fingerprint(ca.get()) &&
+        request.pool_id == fingerprint(ca.get()) && in.string(64) == request.digest, "decision belongs to another pool or pairing request");
+    auto leaf = in.string(2048); auto proof = in.string(64); in.finish();
+    require(leaf.empty() ? proof.empty() : proof.size() == 64, "invalid pairing decision");
+    if (!leaf.empty() && !applicant_code.empty())
+        require(proof == pairing_confirmation("xchplot2-pair-approved", request.digest, applicant_code),
+            "the pool did not confirm the code displayed on this machine");
+    return leaf;
+}
+PoolIdentity finish_pairing(PairingApplicant const& applicant, fs::path const& directory, JoinMode mode, ComputeDefaults const& defaults,
+    std::string const& ca_pem, std::span<uint8_t const> decision, std::span<uint8_t const> policy_bytes)
+{
+    auto const& req = applicant.request; check_pairing_time(req.expires);
+    require(matches_pairing_code(req, applicant.code), "missing or incorrect local pairing code");
+    auto leaf = verify_pairing_decision(ca_pem, req, decision, applicant.code);
+    PoolLock lock(applicant.pending.parent_path());
+    auto saved = read_private(applicant.pending, true);
+    if (!saved.empty())
+    {
+        Reader in(bytes(saved)); (void)in.u64(); (void)in.string(2048);
+        require(in.string(64) == applicant.ticket, "this pairing request was replaced");
+    }
+    if (leaf.empty()) { remove_file(applicant.pending); throw PairingDeclined("the pool owner declined this pairing request"); }
+    Identity identity; identity.cert = read_certificate(leaf); identity.key = read_key(applicant.private_key);
+    auto ca = read_certificate(ca_pem); auto policy = decode_policy(policy_bytes, ca.get()); auto node = req.digest.substr(0, 32);
+    require(active_member(policy, node, fingerprint(identity.cert.get())), "approved certificate is missing from the signed active membership");
+    auto member = install_member(directory, mode, defaults, req.name, node, ca_pem, identity, policy);
+    remove_file(applicant.pending); return member;
+}
+std::vector<PoolIdentity> additional_plotting_pools(fs::path const& directory, std::vector<PoolEnrollmentIssue>& issues)
+{
+    std::vector<PoolIdentity> result;
+    for (auto const& entry : fs::directory_iterator(directory))
+    {
+        auto name = path_text(entry.path().filename());
+        if (!name.starts_with("pool-") || name.size() != 69 || name.find_first_not_of("0123456789abcdef", 5) != name.npos) continue;
+        try
+        {
+            auto identity = load_pool(entry.path());
+            if (!identity) continue;
+            require(identity->pool_id == name.substr(5), "additional compute enrollment has a different pool identity");
+            result.push_back(std::move(*identity));
+        }
+        catch (std::exception const& error) { issues.push_back({name.substr(5), error.what()}); }
+    }
+    std::sort(result.begin(), result.end(), [](auto const& a, auto const& b) { return a.pool_id < b.pool_id; });
+    return result;
 }
 void validate_compute_defaults(ComputeDefaults const& defaults) { validate_defaults(defaults); }
 bool load_bundled_tls_identity(TlsOptions const& options, SSL_CTX* context)

@@ -220,6 +220,10 @@ The grouped suite covers read-only plans, all construction engines' crash
 recovery, saved enrollment, several brokers sharing a worker, worker
 replacement and broker outages. The compute suite checks authenticated status,
 pause/drain/resume, renewal, revocation and background service commands.
+The compute fixtures cover first-time LAN pairing through a dedicated broker,
+CLI and dashboard approval, and adding an independent pool to a queued fill.
+They verify completed plots with full proofs and exercise continued work when
+a pool leaves.
 Linux service checks use an isolated test manager. Native Windows archive
 checks run the same suites on NTFS, including a temporary Task Scheduler task
 with `--service-manager`; the harness removes that task before returning.
@@ -248,6 +252,13 @@ These are build and install checks, not GPU driver or hardware certification.
 Hosted WSL2 jobs also lack GPUs; actual WSL GPU support depends on the card
 and its Windows driver. Vendor kernel execution and production plotting use
 the GPU suites below.
+
+Apple Silicon qualification is pending. On a Mac with the experimental
+AdaptiveCpp Metal backend, build the generic SYCL target, check the matching
+kernels against the CPU reference, then generate and verify a full plot
+member. Record peak unified memory and time per completed member.
+The upstream build requirements are in the
+[AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md).
 
 ## GPU CI
 

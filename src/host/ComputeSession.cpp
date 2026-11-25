@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -17,8 +18,6 @@ namespace
 namespace pool = group_grow::pool;
 void require(bool value, char const* message)
 { if (!value) throw std::invalid_argument(message); }
-std::string endpoint_text(pool::Endpoint const& endpoint)
-{ return (endpoint.host.find(':') == endpoint.host.npos ? endpoint.host : '[' + endpoint.host + ']') + ':' + std::to_string(endpoint.port); }
 pool::DiscoveryOptions discovery_options(pool::PoolIdentity const& identity)
 {
     pool::DiscoveryOptions result; result.pool_id = identity.pool_id; result.node_id = identity.node_id;
@@ -39,6 +38,146 @@ void prepare_automatic_offer(pool::PoolIdentity const& identity, group_grow::Wor
     group_grow::fit_worker_broker_budget(config); group_grow::default_worker_resources(config);
 }
 } // namespace
+
+struct PoolPairings::Impl
+{
+    pool::PoolIdentity identity;
+    std::vector<pool::Endpoint> direct;
+    std::unique_ptr<pool::ComputeDiscovery> discovery;
+    std::string diagnostic;
+    size_t next_endpoint = 0;
+    std::vector<PendingPoolPairing> known;
+};
+PoolPairings::PoolPairings(pool::PoolIdentity identity, std::vector<pool::Endpoint> direct, bool browse) : impl_(std::make_unique<Impl>())
+{
+    require(identity.can_invite, "approve pairing on the machine that created this pool");
+    if (direct.empty() && !identity.defaults.broker.empty()) direct.push_back(pool::parse_endpoint(identity.defaults.broker));
+    if (browse && identity.defaults.discovery) impl_->discovery = std::make_unique<pool::ComputeDiscovery>(discovery_options(identity));
+    impl_->identity = std::move(identity); impl_->direct = std::move(direct);
+}
+PoolPairings::~PoolPairings() = default;
+bool PoolPairings::browsing() const { return bool(impl_->discovery); }
+std::string const& PoolPairings::diagnostic() const { return impl_->diagnostic; }
+std::vector<PendingPoolPairing> PoolPairings::pending(std::chrono::steady_clock::time_point deadline)
+{
+    auto endpoints = impl_->direct;
+    if (impl_->discovery) for (auto const& service : impl_->discovery->services())
+        if (service.role == "broker" && service.pairing) endpoints.push_back(service.endpoint);
+    impl_->diagnostic.clear();
+    if (endpoints.empty()) impl_->diagnostic = "No pairing broker found. Start an enrolled broker or select it with --broker HOST:PORT.";
+    std::set<std::string> visited;
+    std::erase_if(endpoints, [&](auto const& endpoint) { return !visited.insert(pool::endpoint_text(endpoint)).second; });
+    auto const now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    std::erase_if(impl_->known, [&](auto const& p) { return p.request.expires <= uint64_t(now) || !visited.contains(pool::endpoint_text(p.broker)); });
+    for (size_t i = 0; i < endpoints.size(); ++i)
+    {
+        auto left = deadline - std::chrono::steady_clock::now();
+        if (left <= left.zero()) break;
+        impl_->next_endpoint %= endpoints.size();
+        auto endpoint = endpoints[impl_->next_endpoint++];
+        endpoint.server_name = impl_->identity.server_name;
+        // Give other brokers a turn when a route is slow. Keep still-valid
+        // observations from brokers outside this refresh's time budget.
+        auto slice = std::max(std::chrono::milliseconds(100),
+            std::chrono::duration_cast<std::chrono::milliseconds>(left) / int64_t(endpoints.size() - i));
+        auto tls = impl_->identity.tls; tls.timeout_ms = 750; tls.max_frame_bytes = 65536; tls.read_only_membership = true;
+        try
+        {
+            auto client = pool::BrokerClient(endpoint, tls, 1).with_deadline(std::min(deadline, std::chrono::steady_clock::now() + slice));
+            auto requests = client.pairing_requests(impl_->identity.pool_id);
+            std::erase_if(impl_->known, [&](auto const& p) { return p.broker == endpoint; });
+            for (auto& request : requests) impl_->known.push_back({std::move(request), endpoint});
+        }
+        catch (std::exception const& e) { impl_->diagnostic = pool::endpoint_text(endpoint) + ": " + e.what(); }
+    }
+    std::set<std::string> requests;
+    std::vector<PendingPoolPairing> result;
+    for (auto const& p : impl_->known) if (requests.insert(p.request.digest).second) result.push_back(p);
+    std::sort(result.begin(), result.end(), [](auto const& a, auto const& b) { return a.request.reference < b.request.reference; });
+    return result;
+}
+void PoolPairings::decide(PendingPoolPairing const& selected, bool approve, std::string_view code)
+{
+    auto tls = impl_->identity.tls; tls.timeout_ms = 2000; tls.max_frame_bytes = 65536;
+    auto list = pool::BrokerClient(selected.broker, tls, 1).pairing_requests(impl_->identity.pool_id);
+    auto found = std::find_if(list.begin(), list.end(), [&](auto const& req) { return req.digest == selected.request.digest; });
+    require(found != list.end(), "pairing request is no longer pending");
+    auto decision = pool::decide_pairing(impl_->identity, *found, approve, code);
+    // A fresh mutual TLS session transfers the newly signed membership to a
+    // dedicated broker before it releases the certificate to the applicant.
+    pool::BrokerClient(selected.broker, tls, 1).pairing_decision(found->digest, decision);
+}
+
+struct AdditionalPlottingPools::Impl
+{
+    using Clock = std::chrono::steady_clock;
+    std::filesystem::path directory;
+    Clock::time_point next_scan{}, reload_profiles{};
+    std::optional<std::filesystem::file_time_type> stamp;
+    std::vector<pool::PoolIdentity> members;
+    std::vector<pool::PoolEnrollmentIssue> issues;
+    std::map<std::vector<std::string>, std::unique_ptr<pool::ComputeDiscovery>> browsers;
+    void refresh()
+    {
+        auto const now = Clock::now();
+        if (now < next_scan) return;
+        next_scan = now + std::chrono::seconds(1);
+        std::error_code error;
+        auto const modified = std::filesystem::last_write_time(directory, error);
+        if (!error && stamp == modified && now < reload_profiles) return;
+        // Joining or removing a membership changes the parent immediately.
+        // Also pick up route edits and renewed credentials inside existing profiles.
+        reload_profiles = now + std::chrono::seconds(30);
+        issues.clear();
+        try { members = pool::additional_plotting_pools(directory, issues); }
+        catch (std::exception const& e) { members.clear(); issues.push_back({{}, e.what()}); }
+        stamp = modified;
+        std::set<std::vector<std::string>> needed;
+        for (auto const& member : members)
+        {
+            if (member.certificate_expired || member.authority_expired)
+            { issues.push_back({member.pool_id, "expired compute enrollment"}); continue; }
+            if (!member.defaults.broker.empty() || !member.defaults.discovery) continue;
+            auto const& interfaces = member.defaults.interfaces;
+            if (needed.insert(interfaces).second && !browsers.contains(interfaces))
+            {
+                pool::DiscoveryOptions options; options.interfaces = interfaces;
+                browsers.emplace(interfaces, std::make_unique<pool::ComputeDiscovery>(std::move(options)));
+            }
+        }
+        std::erase_if(browsers, [&](auto const& item) { return !needed.contains(item.first); });
+    }
+};
+AdditionalPlottingPools::AdditionalPlottingPools(std::filesystem::path directory) : impl_(std::make_unique<Impl>())
+{ impl_->directory = std::move(directory); impl_->refresh(); }
+AdditionalPlottingPools::~AdditionalPlottingPools() = default;
+std::vector<pool::PoolIdentity> const& AdditionalPlottingPools::members() const { return impl_->members; }
+std::vector<pool::PoolEnrollmentIssue> const& AdditionalPlottingPools::issues() const { return impl_->issues; }
+bool AdditionalPlottingPools::browsing() const { return !impl_->browsers.empty(); }
+std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers()
+{
+    impl_->refresh();
+    std::vector<pool::OwnerBrokerRoute> routes;
+    for (auto const& member : impl_->members)
+    {
+        if (member.certificate_expired || member.authority_expired) continue;
+        if (!member.defaults.broker.empty())
+        {
+            auto endpoint = pool::parse_endpoint(member.defaults.broker); endpoint.server_name = member.server_name;
+            routes.push_back({std::move(endpoint), member.tls, {}, member.pool_id});
+        }
+        else if (member.defaults.discovery)
+        {
+            for (auto const& service : impl_->browsers.at(member.defaults.interfaces)->services())
+            {
+                if (service.pool_id != member.pool_id) continue;
+                auto endpoint = service.endpoint; endpoint.server_name = member.server_name;
+                routes.push_back({std::move(endpoint), member.tls, service.instance, member.pool_id});
+            }
+        }
+    }
+    return routes;
+}
 
 group_grow::WorkerConfig make_group_compute_offer(GroupOptions const& args, std::shared_ptr<group_grow::CodecScheduler> scheduler)
 {
@@ -78,6 +217,11 @@ group_grow::WorkerConfig make_group_compute_offer(GroupOptions const& args, std:
 
 bool saved_compute_available(std::filesystem::path const& directory)
 { return bool(pool::load_pool(directory.empty() ? pool::pool_directory() : directory)); }
+bool pinned_compute_broker(GroupOptions const& args)
+{
+    auto selected = args.compute_settings.find("--compute-broker");
+    return selected != args.compute_settings.end() && selected->second != "auto";
+}
 void prepare_group_compute(GroupOptions& args)
 {
     require(args.compute_mode == "auto" || args.compute_mode == "off", "--compute requires auto or off");
@@ -140,7 +284,7 @@ void prepare_group_compute(GroupOptions& args)
     }
     if (args.local_compute) private_resources();
     else if (args.pool_listen.empty() && identity->defaults.worker_port)
-        args.pool_listen = endpoint_text({"::", identity->defaults.worker_port});
+        args.pool_listen = pool::endpoint_text({"::", identity->defaults.worker_port});
     if (!args.pool_offer_ram) args.pool_offer_ram = std::max(args.max_ram / 2, std::min(uint64_t(256) << 20, args.max_ram / 4 * 3));
     auto limit = [](uint64_t selected, uint64_t saved) { return !selected ? saved : !saved ? selected : std::min(selected, saved); };
     args.pool_offer_ram_limit = limit(args.pool_offer_ram_limit, identity->defaults.host_bytes);
@@ -227,24 +371,51 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         tls.timeout_ms = 1000;
         require(args.max_ram > pool::BrokerClient::memory_bytes(1) + (4ULL << 20),
             "compute inspection transport and bounded records exceed the available host memory");
-        std::vector<pool::Endpoint> brokers, direct_workers;
+        std::vector<pool::OwnerBrokerRoute> brokers;
+        std::vector<pool::Endpoint> direct_workers;
+        std::optional<AdditionalPlottingPools> additional;
+        auto server_name = args.pool_server_name.empty() && identity ? identity->server_name : args.pool_server_name;
+        auto primary_route = [&](pool::Endpoint endpoint, std::string instance = {})
+        {
+            endpoint.server_name = server_name;
+            brokers.push_back({std::move(endpoint), tls, std::move(instance), identity ? identity->pool_id : std::string{}});
+        };
         auto route = args.pool_broker;
         if (route.empty() && identity) route = identity->defaults.broker;
-        if (!route.empty() && route != "auto") brokers.push_back(pool::parse_endpoint(route));
+        if (!route.empty() && route != "auto") primary_route(pool::parse_endpoint(route));
         result.discovery = "not requested; explicit broker selected";
-        if (brokers.empty() && identity && identity->defaults.discovery && !expired())
+        bool const pinned = pinned_compute_broker(args);
+        if (identity && !pinned) additional.emplace(identity->directory);
+        std::unique_ptr<pool::ComputeDiscovery> discovery;
+        if (brokers.empty() && identity && !pinned && identity->defaults.discovery && !expired())
+            discovery = std::make_unique<pool::ComputeDiscovery>(discovery_options(*identity));
+        if (discovery || (additional && additional->browsing()))
         {
-            pool::ComputeDiscovery discovery(discovery_options(*identity));
-            auto const until = std::min(deadline, Clock::now() + std::chrono::seconds(2));
+            auto const start = Clock::now();
+            auto const until = std::min(start + (deadline - start) / 2, start + std::chrono::seconds(2));
             while (!expired() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            brokers = discovery.brokers(); result.discovery = discovery.status();
-            for (auto const& service : discovery.services()) if (service.role == "worker")
+            result.discovery = discovery ? discovery->status() : "browsed additional plotting pools";
+        }
+        else if (brokers.empty()) result.discovery = "disabled in saved compute settings";
+        if (discovery) for (auto const& service : discovery->services())
+        {
+            if (service.role == "broker") primary_route(service.endpoint, service.instance);
+            else if (service.role == "worker")
             {
                 if (direct_workers.size() == 128) { issue("", "worker discovery exceeded the bounded endpoint listing"); break; }
                 direct_workers.push_back(service.endpoint);
             }
         }
-        else if (brokers.empty()) result.discovery = "disabled in saved compute settings";
+        if (additional)
+        {
+            for (auto peer : additional->brokers())
+            {
+                peer.tls.read_only_membership = true; peer.tls.max_frame_bytes = tls.max_frame_bytes;
+                peer.tls.timeout_ms = tls.timeout_ms; peer.tls.deadline = deadline;
+                brokers.push_back(std::move(peer));
+            }
+            for (auto const& error : additional->issues()) issue(error.pool_id, error.reason);
+        }
         if (brokers.size() > 128) { brokers.resize(128); issue("", "broker discovery exceeded the bounded endpoint listing"); }
         std::set<std::string> endpoints, workers;
         bool generation_compatible = false, codec_compatible = false;
@@ -278,19 +449,20 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             else if (worker.admission == pool::WorkerAdmission::Draining) ++result.draining;
             else if (worker.admission == pool::WorkerAdmission::Drained) ++result.drained;
         };
-        for (auto endpoint : brokers)
+        std::set<std::pair<std::string, uint16_t>> authenticated_brokers;
+        for (auto const& broker : brokers)
         {
-            auto const address = endpoint_text(endpoint);
-            if (!endpoints.insert(address).second) continue;
+            auto const& endpoint = broker.endpoint;
+            auto const address = pool::endpoint_text(endpoint);
+            if (!endpoints.insert(broker.pool_id + ':' + address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
             if (!pool::numeric_host(endpoint.host))
             {
                 issue(address, "hostname resolution is not deadline bounded; select a numeric broker route with its enrolled TLS server name"); continue;
             }
-            endpoint.server_name = args.pool_server_name.empty() && identity ? identity->server_name : args.pool_server_name;
             try
             {
-                pool::BrokerClient base(endpoint, tls, 1); auto client = base.with_deadline(deadline);
+                pool::BrokerClient base(endpoint, broker.tls, 1); auto client = base.with_deadline(deadline);
                 uint64_t cursor = 0; unsigned remaining = 128;
                 do
                 {
@@ -298,6 +470,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                     auto page = client.status({pool::StatusSection::Workers, cursor, std::min(remaining, pool::max_status_page_size)});
                     if (!cursor)
                     {
+                        if (!authenticated_brokers.emplace(page.identity, endpoint.port).second) break;
                         ++result.brokers; result.checked = true;
                         result.broker_resources.push_back({page.identity, page.host});
                     }
@@ -316,7 +489,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         endpoints.clear();
         for (auto endpoint : direct_workers)
         {
-            auto const address = endpoint_text(endpoint);
+            auto const address = pool::endpoint_text(endpoint);
             if (!endpoints.insert(address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
             if (!pool::numeric_host(endpoint.host))
@@ -384,6 +557,9 @@ struct ComputeSession::Impl
     std::jthread broker_thread;
     std::thread worker_thread;
     std::shared_ptr<pool::ComputeDiscovery> discovery;
+    std::mutex owner_routes_mutex;
+    pool::Endpoint primary_endpoint;
+    std::optional<AdditionalPlottingPools> additional;
     std::unique_ptr<pool::ComputeDiscovery> worker_advertisement;
     std::shared_ptr<group_grow::WorkerService> worker;
     uint64_t owned_worker_bytes = 0;
@@ -400,6 +576,7 @@ struct ComputeSession::Impl
         if (args.pool_broker == "auto")
         {
             pool::BrokerOptions options; options.listen = {"::", 0}; options.tls = identity.tls;
+            options.tls.pairing_listener = identity.defaults.discovery;
             options.tls.timeout_ms = 1000; options.tls.max_frame_bytes = 65536;
             options.tls.listen_lan = identity.defaults.interfaces.empty();
             options.tls.listen_interfaces = identity.defaults.interfaces;
@@ -411,22 +588,41 @@ struct ComputeSession::Impl
             auto address = broker->endpoint();
             broker_thread = std::jthread([this](std::stop_token token)
             { std::stop_callback stop(token, [this] { stopping.store(true); }); broker->serve(stopping); });
-            args.pool_broker = endpoint_text({"127.0.0.1", address.port});
+            args.pool_broker = pool::endpoint_text({"127.0.0.1", address.port});
             if (identity.defaults.discovery)
             {
-                auto discover = discovery_options(identity); discover.role = "broker"; discover.endpoint = address;
+                auto discover = discovery_options(identity); discover.role = "broker"; discover.endpoint = address; discover.pairing = true;
                 discovery = std::make_shared<pool::ComputeDiscovery>(std::move(discover));
             }
             if (verbose) std::cerr << "[compute] Automatic broker on port " << address.port << '\n';
         }
         else
         {
-            if (identity.defaults.discovery && args.automatic_local_compute)
+            if (identity.defaults.discovery)
                 discovery = std::make_shared<pool::ComputeDiscovery>(discovery_options(identity));
             if (verbose) std::cerr << "[compute] Using broker " << args.pool_broker << '\n';
         }
         if (discovery && discovery->status() != "LAN discovery active")
             std::cerr << "[compute] " << discovery->status() << '\n';
+        primary_endpoint = pool::parse_endpoint(args.pool_broker);
+    }
+    std::vector<pool::OwnerBrokerRoute> owner_routes()
+    {
+        std::lock_guard lock(owner_routes_mutex);
+        if (!additional) additional.emplace(identity.directory);
+        auto routes = additional->brokers();
+        if (discovery)
+        {
+            bool const local = primary_endpoint.host == "127.0.0.1" || primary_endpoint.host == "::1" || primary_endpoint.host == "localhost";
+            for (auto const& service : discovery->services())
+            {
+                if (service.role != "broker") continue;
+                if (service.endpoint.port == primary_endpoint.port && (service.endpoint.host == primary_endpoint.host ||
+                    (local && service.instance.starts_with(identity.node_id + '-')))) continue;
+                routes.push_back({service.endpoint, identity.tls, service.instance, identity.pool_id});
+            }
+        }
+        return routes;
     }
     ~Impl()
     {
@@ -486,6 +682,12 @@ ComputeSession::~ComputeSession() = default;
 void ComputeSession::offer_local(group_grow::WorkerConfig config) { impl_->offer(std::move(config)); }
 std::shared_ptr<group_grow::WorkerService> ComputeSession::local_worker() const
 { std::lock_guard lock(impl_->mutex); return impl_->worker; }
+std::vector<pool::OwnerBrokerRoute> ComputeSession::owner_brokers() const { return impl_->owner_routes(); }
+std::unique_ptr<PoolPairings> ComputeSession::pairing_authority() const
+{
+    if (!impl_->identity.can_invite) return {};
+    return std::make_unique<PoolPairings>(impl_->identity, std::vector{impl_->primary_endpoint}, true);
+}
 uint64_t ComputeSession::owned_worker_bytes() const
 { std::lock_guard lock(impl_->mutex); return impl_->owned_worker_bytes; }
 } // namespace pos2gpu

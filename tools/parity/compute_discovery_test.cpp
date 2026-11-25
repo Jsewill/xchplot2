@@ -99,8 +99,23 @@ int main()
         options.endpoint.port = 18445;
         auto second = std::make_unique<ComputeDiscovery>(options);
         eventually([&] { return browser.brokers().size() == 2; }, "concurrent brokers on one machine collided");
-        options.pool_id = random_token(); options.endpoint.port = 18446;
+        options.pool_id = random_token(); options.endpoint.port = 18446; options.pairing = true;
         ComputeDiscovery other_pool(options);
+        DiscoveryOptions public_options; public_options.interfaces = {"lo"};
+        ComputeDiscovery public_browser(public_options);
+        eventually([&]
+        {
+            bool enrolled = false, other = false;
+            for (auto const& service : public_browser.services())
+            {
+                if (service.role != "broker" || !service.endpoint.server_name.empty())
+                    throw std::runtime_error("public discovery supplied a trusted route");
+                enrolled |= service.pool_id == enrolled_pool && service.endpoint.port == 18445 && !service.pairing;
+                other |= service.pool_id == options.pool_id && service.endpoint.port == 18446 && service.pairing;
+            }
+            return enrolled && other;
+        }, "public discovery did not find both independent pools");
+        if (!public_browser.brokers().empty()) throw std::runtime_error("public announcements entered authenticated broker selection");
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         if (browser.brokers().size() != 2) throw std::runtime_error("discovery included a foreign pool");
         first.reset();

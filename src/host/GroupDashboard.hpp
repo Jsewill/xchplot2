@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -620,6 +621,17 @@ class DashboardJob
 
 // This terminal is an observer. Only stdin belonging to the same foreground
 // terminal supplies keys. In particular a piped plan or password is never read.
+struct DashboardPairing
+{
+    std::string id, reference, name, purpose;
+};
+struct DashboardPairingDecision
+{
+    std::string id;
+    bool approve;
+    std::string code;
+};
+
 class DashboardTerminal
 {
     std::mutex mutex_;
@@ -629,6 +641,10 @@ class DashboardTerminal
     size_t tab_ = 0, row_ = 0, scroll_ = 0;
     std::pair<unsigned, unsigned> dimensions_{};
     DashboardFrame attached_frame_;
+    std::vector<DashboardPairing> pairings_;
+    std::string pairing_status_, selected_pairing_, displayed_pairing_, review_pairing_, entered_code_;
+    std::optional<DashboardPairingDecision> pairing_decision_;
+    bool pairing_authority_ = false, declining_ = false;
     static constexpr std::array views{"Overview", "Resources", "Workers", "Decisions", "Farm"};
 #ifdef _WIN32
     HANDLE output_ = INVALID_HANDLE_VALUE;
@@ -749,6 +765,18 @@ class DashboardTerminal
         std::lock_guard lock(mutex_);
         return input_;
     }
+    void pairing_requests(std::vector<DashboardPairing> requests, std::string status)
+    {
+        std::lock_guard lock(mutex_);
+        pairing_authority_ = true;
+        pairings_ = std::move(requests);
+        pairing_status_ = std::move(status);
+    }
+    std::optional<DashboardPairingDecision> take_pairing_decision()
+    {
+        std::lock_guard lock(mutex_);
+        return std::exchange(pairing_decision_, std::nullopt);
+    }
     // Restore the normal screen before a published path, warning or final
     // result is printed. The next snapshot resumes the alternate screen.
     void suspend()
@@ -813,6 +841,51 @@ class DashboardTerminal
             escape_ = 0;
 #endif
             changed = true;
+            if (help_ && adding_ && !review_pairing_.empty())
+            {
+                if (declining_)
+                {
+                    if (c == 'y') pairing_decision_ = DashboardPairingDecision{review_pairing_, false, {}};
+                    review_pairing_.clear(); break;
+                }
+                if (c == 7) { review_pairing_.clear(); entered_code_.clear(); break; }
+                if (c == 21) entered_code_.clear();
+                else if ((c == 8 || c == 127) && !entered_code_.empty()) entered_code_.pop_back();
+                else if (c == '\r' || c == '\n')
+                {
+                    if (entered_code_.size() == 16)
+                    {
+                        pairing_decision_ = DashboardPairingDecision{review_pairing_, true, std::move(entered_code_)};
+                        entered_code_.clear(); review_pairing_.clear();
+                    }
+                    break;
+                }
+                else
+                {
+                    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+                    if (c > 0 && c <= 127 && entered_code_.size() < 16 &&
+                        std::string_view("0123456789ABCDEFGHJKMNPQRSTVWXYZ").find(char(c)) != std::string_view::npos)
+                        entered_code_.push_back(char(c));
+                }
+                continue;
+            }
+            if (help_ && adding_ && !displayed_pairing_.empty())
+            {
+                auto selected = std::find_if(pairings_.begin(), pairings_.end(), [&](auto const& p) { return p.id == displayed_pairing_; });
+                if (c == '\r' || c == '\n' || c == 'd')
+                {
+                    if (selected != pairings_.end()) review_pairing_ = selected->id;
+                    declining_ = c == 'd'; entered_code_.clear();
+                    break;
+                }
+                if (selected != pairings_.end() && (c == 'j' || c == 'k'))
+                {
+                    if (c == 'j' && std::next(selected) != pairings_.end()) ++selected;
+                    if (c == 'k' && selected != pairings_.begin()) --selected;
+                    selected_pairing_ = selected->id;
+                    break;
+                }
+            }
             if (filtering_)
             {
                 auto& filter = filters_[tab_];
@@ -850,9 +923,10 @@ class DashboardTerminal
                 bool const add = c == 'a';
                 help_ = !help_ || adding_ != add;
                 adding_ = add;
+                review_pairing_.clear();
                 details_ = false;
                 scroll_ = 0;
-                continue;
+                break;
             }
             if (c == '\r' || c == '\n')
             {
@@ -960,9 +1034,11 @@ class DashboardTerminal
             nav += i == tab_ ? std::string("[") + views[i] + "]" : views[i];
         }
         line(width >= nav.size() ? nav : std::string(views[tab_]) + "   Tab to change view");
+        displayed_pairing_.clear();
         if (!help_ && !details_)
         {
             line(frame.summary);
+            if (!attached && !pairings_.empty()) line(std::to_string(pairings_.size()) + " pending compute pairing   a Review");
             if (frame.omitted[tab_]) line(std::to_string(frame.omitted[tab_]) + " additional rows beyond this view");
         }
         if (help_ && !adding_)
@@ -971,26 +1047,52 @@ class DashboardTerminal
             wrap("Tab or 1-5 changes view. Up and Down select a row. Enter opens or closes its details.");
             wrap("/ filters the current view by name or detail. Type a search and press Enter. Use / then Enter to "
                  "show all rows.");
-            wrap("Press a for the commands to add a helper.");
+            wrap("Press a to add a helper or review a pairing request.");
             wrap(attached ? "q or Ctrl-C closes this observer." : "q returns to progress. Ctrl-C stops plotting.");
         }
         else if (help_)
         {
-            if (frame.sharing == DashboardFrame::Sharing::local)
+            if (!attached && pairing_authority_ && !pairings_.empty())
+            {
+                auto id = review_pairing_.empty() ? selected_pairing_ : review_pairing_;
+                auto selected = std::find_if(pairings_.begin(), pairings_.end(), [&](auto const& p) { return p.id == id; });
+                if (selected == pairings_.end())
+                {
+                    review_pairing_.clear();
+                    selected = pairings_.begin();
+                }
+                selected_pairing_ = displayed_pairing_ = selected->id;
+                wrap(selected->name + "  (" + selected->purpose + ")");
+                wrap("Request " + selected->reference + "   " + std::to_string(selected - pairings_.begin() + 1) + " of " + std::to_string(pairings_.size()));
+                if (!review_pairing_.empty())
+                {
+                    if (declining_) wrap("Decline this request?");
+                    else
+                    {
+                        wrap("Enter the pairing code shown on the requesting machine");
+                        std::string code;
+                        for (auto c : entered_code_) { if (code.size() == 4 || code.size() == 9 || code.size() == 14) code += '-'; code += c; }
+                        wrap("Code  " + code + "_");
+                    }
+                }
+                else wrap("Use the code from the requesting machine to approve it.");
+            }
+            else if (frame.sharing == DashboardFrame::Sharing::local)
             {
                 wrap("This job uses local compute.");
                 wrap("For the next shared job, run xchplot2 compute setup on the plotting host and use automatic "
                      "compute.");
             }
             else
+            {
+                review_pairing_.clear();
                 wrap("Add a helper during plotting");
-            wrap("1. Create an invitation on the pool administrator.");
-            wrap("xchplot2 compute invite helper.invite --name helper");
-            wrap("2. Transfer the invitation privately. On the helper run");
-            wrap("xchplot2 compute setup helper.invite");
-            wrap("3. Open Workers to see eligibility and the first delivery.");
-            wrap("xchplot2 compute status -v shows registrations and queue details.");
-            wrap(attached ? "q or Ctrl-C closes this observer." : "q returns to progress. Ctrl-C stops plotting.");
+                wrap("On the helper run xchplot2 compute worker for this session, or xchplot2 compute setup --role worker for background service.");
+                wrap(pairing_authority_ && !attached ? "New pairing requests will appear here."
+                     : "On the pool creator run xchplot2 compute approve CODE.");
+                wrap("Open Workers to see registration and delivery.");
+            }
+            if (!attached && !pairing_status_.empty()) wrap(pairing_status_);
         }
         else
         {
@@ -1023,7 +1125,10 @@ class DashboardTerminal
             scroll_ = std::min(scroll_, overlay.size() > room ? overlay.size() - room : 0);
             for (size_t i = scroll_; i < overlay.size() && used + 1 < height; ++i)
                 line(overlay[i]);
-            if (input_) line(width >= 34 ? "Arrows Scroll  Enter Back  q Close" : "Up/Down  Enter Back  q Exit");
+            if (input_ && help_ && adding_ && !displayed_pairing_.empty())
+                line(review_pairing_.empty() ? "Up/Down Select  Enter Approve  d Decline  a Back" :
+                     declining_ ? "y Decline  Other key Back" : "Enter Submit  Ctrl-U Clear  Ctrl-G Back");
+            else if (input_) line(width >= 34 ? "Arrows Scroll  Enter Back  q Close" : "Up/Down  Enter Back  q Exit");
         }
         else if (filtering_)
             line("Enter Apply  Ctrl-U Clear");

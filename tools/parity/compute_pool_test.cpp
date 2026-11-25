@@ -1896,6 +1896,16 @@ void persistent_control(BrokerOptions options, TlsOptions const& owner_tls, TlsO
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     worker.register_worker(offer("persistent", 49504)); auto session = owner.open_owner("persistent");
     auto request = task("probe");
+    {
+        BrokerClient first(endpoint, owner_tls, 1);
+        auto second = first.for_peer(endpoint, worker_tls);
+        auto a = first.open_owner("single-channel-owner");
+        auto b = second.open_owner("single-channel-peer");
+        require(second.generation_hint(b, request) == 1, "second identity could not reuse its control channel");
+        rejects([&] { (void)second.generation_hint(a, request); });
+        require(first.generation_hint(a, request) == 1 && first.metrics().connections == 3,
+            "switching identity on a shared slot did not establish three separately authenticated connections");
+    }
     for (unsigned i = 0; i < 32; ++i) require(owner.generation_hint(session, request) == 1, "idle channels occupied control handlers");
     auto short_task = owner.with_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
     require(short_task.generation_hint(session, request) == 1, "bounded persistent request failed");

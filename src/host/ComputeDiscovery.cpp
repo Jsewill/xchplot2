@@ -401,7 +401,9 @@ struct ComputeDiscovery::Impl
     explicit Impl(DiscoveryOptions value) : options(std::move(value))
     {
         require(options.role.empty() || options.role == "broker" || options.role == "worker", "invalid discovery role");
-        require(options.pool_id.size() == 64 && options.node_id.size() == 32 && !options.server_name.empty(),
+        bool const public_browser = options.role.empty() && options.pool_id.empty() &&
+            options.node_id.empty() && options.server_name.empty();
+        require(public_browser || (options.pool_id.size() == 64 && options.node_id.size() == 32 && !options.server_name.empty()),
             "LAN discovery requires saved pool membership");
         require(options.role.empty() || options.endpoint.port, "advertised compute service needs a listener");
         // A random process suffix lets concurrent plotters on one machine
@@ -440,7 +442,7 @@ struct ComputeDiscovery::Impl
     {
         if (options.role.empty()) return;
         mdns_record_t ptr{}; ptr.name = view(service); ptr.type = MDNS_RECORDTYPE_PTR; ptr.data.ptr.name = view(instance); ptr.ttl = 30;
-        std::array<mdns_record_t, 5> extra{};
+        std::array<mdns_record_t, 6> extra{};
         auto& srv = extra[0]; srv.name = view(instance); srv.type = MDNS_RECORDTYPE_SRV;
         srv.data.srv.name = view(hostname); srv.data.srv.port = options.endpoint.port; srv.ttl = 30;
         auto& ip = extra[1]; ip.name = view(hostname); ip.ttl = 30;
@@ -453,7 +455,8 @@ struct ComputeDiscovery::Impl
         extra[2].data.txt = {view("pool"), view(options.pool_id)};
         extra[3].data.txt = {view("name"), view(options.name)};
         extra[4].data.txt = {view("version"), view(version)};
-        socket.publish(ptr, extra, goodbye, peer, peer_size, query_id, query_type, query_name);
+        extra[5].data.txt = {view("pair"), view("1")};
+        socket.publish(ptr, std::span(extra).first(options.pairing ? 6 : 5), goodbye, peer, peer_size, query_id, query_type, query_name);
     }
     void receive(Socket const& socket)
     {
@@ -540,7 +543,7 @@ struct ComputeDiscovery::Impl
             std::string role;
             if (record_name.ends_with('.' + std::string(broker_service))) role = "broker";
             else if (record_name.ends_with('.' + std::string(worker_service))) role = "worker";
-            if (role.empty() || (klass & 0x7fff) != MDNS_CLASS_IN ||
+            if (role.empty() || (options.pool_id.empty() && role != "broker") || (klass & 0x7fff) != MDNS_CLASS_IN ||
                 (type != MDNS_RECORDTYPE_SRV && type != MDNS_RECORDTYPE_TXT)) continue;
             auto key = record_name + '|' + source;
             std::lock_guard lock(mutex);
@@ -563,14 +566,20 @@ struct ComputeDiscovery::Impl
                 std::array<mdns_record_txt_t, 8> fields{};
                 auto count = mdns_record_parse_txt(bytes.data(), bytes.size(), data_offset, length, fields.data(), fields.size());
                 std::string pool, protocol, label;
+                bool pairing = false;
                 for (size_t j = 0; j < count; ++j)
                 {
                     auto field = text(fields[j].key), value = text(fields[j].value);
                     if (field == "pool") pool = value;
                     else if (field == "version") protocol = value;
                     else if (field == "name") label = value;
+                    else if (field == "pair") pairing = value == "1";
                 }
-                candidate.matching = pool == options.pool_id && protocol == version;
+                bool const matches_pool = options.pool_id.empty() ?
+                    pool.size() == 64 && pool.find_first_not_of("0123456789abcdef") == pool.npos : pool == options.pool_id;
+                candidate.matching = matches_pool && protocol == version;
+                candidate.service.pool_id = std::move(pool);
+                candidate.service.pairing = pairing;
                 if (label.size() > 64 || std::any_of(label.begin(), label.end(), [](unsigned char c) { return c < 32 || c == 127; }))
                     label = "unnamed machine";
                 candidate.service.name = std::move(label); candidate.txt_expires = expires;
@@ -638,6 +647,7 @@ std::vector<DiscoveredCompute> ComputeDiscovery::services() const { return impl_
 std::vector<Endpoint> ComputeDiscovery::brokers() const
 {
     std::vector<Endpoint> result;
+    if (impl_->options.pool_id.empty()) return result;
     for (auto const& service : services())
         if (service.role == "broker" &&
             std::find(result.begin(), result.end(), service.endpoint) == result.end())

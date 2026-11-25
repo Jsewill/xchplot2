@@ -79,7 +79,8 @@ experimental.
 
 Apple Silicon GPU builds are not available. AdaptiveCpp's experimental
 [Metal backend](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md)
-lacks the 64-bit atomics used by the plotting kernels.
+emulates the 64-bit atomics used by the matching kernels. Plot correctness,
+performance and unified-memory budgeting still need testing on Apple Silicon.
 
 `licenses/` contains dependency notices. Releases without binary assets require
 a source build.

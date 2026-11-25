@@ -51,6 +51,16 @@ struct TlsOptions
     // Opt in on direct generation channels. Older peers keep the original
     // empty result terminator when TLS does not negotiate the timed protocol.
     bool generation_timing = false;
+    // Only an enrolled broker listener may negotiate the isolated enrollment protocol.
+    bool pairing_listener = false;
+};
+// A plotting owner selects the endpoint and its enrollment together. Multiple
+// addresses within a pool can describe alternate routes to the same broker.
+struct OwnerBrokerRoute
+{
+    Endpoint endpoint;
+    TlsOptions tls;
+    std::string instance, pool_id;
 };
 // A numeric route avoids the synchronous hostname resolver. Scoped IPv6
 // interface suffixes are local routing information and are accepted here.
@@ -97,7 +107,7 @@ private:
 };
 enum class Message : uint16_t
 {
-    Control = 1, Reply = 2, Error = 3, Policy = 4,
+    Control = 1, Reply = 2, Error = 3, Policy = 4, Pairing = 5,
     Work = 16, Result = 17, Data = 18, End = 19, Cancel = 20
 };
 struct Frame { Message type; std::vector<uint8_t> payload; };
@@ -116,6 +126,10 @@ public:
     static Channel connect(Endpoint const&, TlsOptions const&,
                            std::string const& expected_peer = {},
                            std::chrono::steady_clock::time_point connect_deadline = std::chrono::steady_clock::time_point::max());
+    static Channel connect_pairing(Endpoint const&, std::string const& expected_pool, std::chrono::steady_clock::time_point deadline);
+    bool pairing() const;
+    std::string const& pairing_pool() const;
+    std::string const& pairing_authority() const;
     void send(Message, std::span<uint8_t const> payload);
     Frame receive();
     // Run the callback before the first socket wait or before returning a
@@ -149,6 +163,8 @@ public:
     static uint64_t memory_bytes(uint32_t max_frame_bytes);
     void close() noexcept;
 private:
+    static Channel connect_impl(Endpoint const&, TlsOptions const&, std::string const& pin,
+        std::chrono::steady_clock::time_point deadline, bool pairing);
     struct Impl;
     explicit Channel(std::unique_ptr<Impl>);
     std::unique_ptr<Impl> impl_;
@@ -175,6 +191,7 @@ std::string certificate_identity(std::string const& cert_file);
 // listener or connection, for deterministic embedding preflight.
 void validate_tls_credentials(TlsOptions const&);
 std::string certificate_node_id(std::string const& cert_file);
+std::string endpoint_text(Endpoint const&);
 Endpoint parse_endpoint(std::string const&);
 // Address of the local interface used to reach this peer; sends no data.
 std::string local_address(Endpoint const&, uint32_t* physical_interface = nullptr);

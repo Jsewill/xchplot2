@@ -374,6 +374,7 @@ struct WorkerLocalGrant
 struct WorkerClientConfig
 {
     pool::Endpoint broker;
+    std::function<std::vector<pool::OwnerBrokerRoute>()> owner_brokers;
     pool::TlsOptions tls;
     std::string owner_id, compatibility, codec_compatibility;
     bool ephemeral_owner = false;

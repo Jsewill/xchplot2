@@ -23,6 +23,48 @@ int main()
     {
         pool_test::Directory directory;
         auto root = directory.path / std::filesystem::path(u8"enrollment-\u03bb-\u5b58"); std::filesystem::create_directory(root);
+        {
+            auto issuer = create_pool(root / "pairing-issuer", "creator");
+            auto path = root / "paired-helper";
+            auto request = prepare_pairing(path, issuer.pool_id, "new helper", "worker");
+            auto resumed = prepare_pairing(path / "", issuer.pool_id, "new helper", "worker");
+            require(resumed.code == request.code && resumed.ticket == request.ticket &&
+                resumed.private_key == request.private_key && request.code.size() == 19 && !load_pool(path),
+                "interrupted pairing lost the original request or installed credentials before approval");
+            auto denied = prepare_pairing(root / "declined", issuer.pool_id, "other helper", "worker");
+            auto ca = public_pool_authority(issuer);
+            auto denial = decide_pairing(issuer, denied.request, false);
+            rejects([&] { (void)decide_pairing(issuer, denied.request, true, denied.code); });
+            rejects([&] { (void)verify_pairing_decision(ca, request.request, denial); });
+            rejects([&] { (void)finish_pairing(denied, root / "declined", JoinMode::Reuse, {}, ca, denial, {}); });
+            require(!load_pool(root / "declined") && !std::filesystem::exists(denied.pending), "decline installed or retained credentials");
+            auto invalid = request.request.encoded; invalid.back() ^= 1;
+            rejects([&] { (void)read_pairing_request(invalid, issuer.pool_id); });
+            rejects([&] { (void)read_pairing_request(request.request.encoded, random_token()); });
+            auto before = pool_policy(issuer.tls.membership_directory);
+            require(matches_pairing_code(request.request, request.code) && !matches_pairing_code(request.request, denied.code) &&
+                std::string(request.request.encoded.begin(), request.request.encoded.end()).find(request.code) == std::string::npos,
+                "public request disclosed the approval code or accepted another applicant's code");
+            rejects([&] { (void)decide_pairing(issuer, request.request, true, denied.code); });
+            require(before == pool_policy(issuer.tls.membership_directory), "wrong code changed signed membership");
+            auto decision = decide_pairing(issuer, request.request, true, request.code);
+            rejects([&] { (void)verify_pairing_decision(ca, request.request, decision, denied.code); });
+            auto policy = pool_policy(issuer.tls.membership_directory);
+            auto repeated = decide_pairing(issuer, request.request, true, request.code);
+            require(verify_pairing_decision(ca, request.request, decision) == verify_pairing_decision(ca, request.request, repeated) &&
+                policy == pool_policy(issuer.tls.membership_directory), "repeated approval reissued the certificate or membership");
+            rejects([&] { (void)decide_pairing(issuer, request.request, false); });
+            rejects([&] { (void)finish_pairing(request, path, JoinMode::Reuse, {}, ca, decision, before); });
+            auto wrong_key = request; wrong_key.private_key = denied.private_key;
+            rejects([&] { (void)finish_pairing(wrong_key, path, JoinMode::Reuse, {}, ca, decision, policy); });
+            auto member = finish_pairing(request, path, JoinMode::Reuse, {}, ca, decision, policy);
+            validate_tls_credentials(member.tls);
+            require(member.name == "new helper" && !member.can_invite && !std::filesystem::exists(request.pending),
+                "paired helper did not install its own credentials and clear the pending key");
+            rejects([&] { (void)decide_pairing(member, request.request, true, request.code); });
+            revoke_pool_member(issuer, member.node_id);
+            rejects([&] { (void)decide_pairing(issuer, request.request, true, request.code); });
+        }
         require(!load_pool(root / "missing"), "read-only pool lookup created a profile");
         auto authority = create_pool(root / "authority", "storage machine");
         require(authority.can_invite && !authority.node_id.empty() && !authority.authority_expired && !authority.certificate_expired &&

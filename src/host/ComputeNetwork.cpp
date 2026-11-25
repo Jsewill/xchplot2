@@ -40,7 +40,13 @@ namespace group_grow::pool
 {
 namespace
 {
-constexpr uint32_t max_policy_frame = 262144;
+constexpr std::string_view pairing_protocol = "xchplot2-pair/1";
+bool pairing_selected(SSL* ssl)
+{
+    unsigned char const* selected = nullptr; unsigned size = 0;
+    SSL_get0_alpn_selected(ssl, &selected, &size);
+    return size == pairing_protocol.size() && std::equal(pairing_protocol.begin(), pairing_protocol.end(), selected);
+}
 constexpr auto timed_generation_protocol = []
 {
     constexpr std::string_view name = "xchplot2-generation-time/1";
@@ -321,9 +327,9 @@ std::unique_ptr<X509, decltype(&X509_free)> certificate_from_file(std::string co
 #endif
     return {PEM_read_bio_X509(file.get(), nullptr, nullptr, nullptr), X509_free};
 }
-Context context(TlsOptions const& options, bool server)
+Context context(TlsOptions const& options, bool server, bool applicant = false)
 {
-    require(!options.ca_file.empty() && !options.cert_file.empty() && !options.key_file.empty(),
+    require(applicant || (!options.ca_file.empty() && !options.cert_file.empty() && !options.key_file.empty()),
             "network TLS requires CA, certificate, and private-key files");
     require(options.timeout_ms && options.timeout_ms <= 3600000 && options.max_frame_bytes &&
         options.max_frame_bytes <= 67108864, "invalid network timeout or frame limit");
@@ -337,7 +343,40 @@ Context context(TlsOptions const& options, bool server)
     SSL_CTX_set_max_cert_list(result.get(), 65536);
     SSL_CTX_set_options(result.get(), SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
     SSL_CTX_set_session_cache_mode(result.get(), SSL_SESS_CACHE_OFF);
-    if (options.generation_timing)
+    if (applicant)
+    {
+        std::string protocol(1, char(pairing_protocol.size())); protocol += pairing_protocol;
+        require(SSL_CTX_set_alpn_protos(result.get(), reinterpret_cast<unsigned char const*>(protocol.data()), unsigned(protocol.size())) == 0,
+            "cannot offer pool pairing");
+        // This fresh context is exclusively for enrollment. Validate the
+        // broker's complete chain with its presented root, then pin that root
+        // and its pool-specific SAN before any application bytes are sent.
+        SSL_CTX_set_cert_verify_callback(result.get(), [](X509_STORE_CTX* store, void*) -> int
+        {
+            auto chain = X509_STORE_CTX_get0_untrusted(store);
+            int count = chain ? sk_X509_num(chain) : 0;
+            auto root = count >= 2 && count <= 5 ? sk_X509_value(chain, count - 1) : nullptr;
+            if (!root || X509_check_ca(root) <= 0 || X509_self_signed(root, 1) != 1 ||
+                X509_STORE_add_cert(X509_STORE_CTX_get0_store(store), root) != 1)
+            { X509_STORE_CTX_set_error(store, X509_V_ERR_CERT_REJECTED); return 0; }
+            return X509_verify_cert(store);
+        }, nullptr);
+        return result;
+    }
+    if (server && options.pairing_listener)
+    {
+        require(!options.membership_directory.empty() && !options.generation_timing, "pairing requires an enrolled broker listener");
+        require(SSL_CTX_set_num_tickets(result.get(), 0) == 1, "cannot disable pairing session tickets");
+        SSL_CTX_set_alpn_select_cb(result.get(), [](SSL* ssl, unsigned char const** out, unsigned char* length,
+            unsigned char const* offered, unsigned size, void*) -> int
+        {
+            if (size != pairing_protocol.size() + 1 || offered[0] != pairing_protocol.size() ||
+                !std::equal(pairing_protocol.begin(), pairing_protocol.end(), offered + 1)) return SSL_TLSEXT_ERR_NOACK;
+            SSL_set_verify(ssl, SSL_VERIFY_NONE, nullptr);
+            *out = offered + 1; *length = offered[0]; return SSL_TLSEXT_ERR_OK;
+        }, nullptr);
+    }
+    else if (options.generation_timing)
     {
         if (server) SSL_CTX_set_alpn_select_cb(result.get(),
             [](SSL*, unsigned char const** out, unsigned char* length, unsigned char const* offered,
@@ -358,6 +397,11 @@ Context context(TlsOptions const& options, bool server)
         (SSL_CTX_use_certificate_chain_file(result.get(), options.cert_file.c_str()) == 1 &&
          SSL_CTX_use_PrivateKey_file(result.get(), options.key_file.c_str(), SSL_FILETYPE_PEM) == 1)) &&
         SSL_CTX_check_private_key(result.get()) == 1, "cannot load matching network TLS certificate and key");
+    if (server && options.pairing_listener)
+    {
+        auto ca = certificate_from_file(options.ca_file);
+        require(SSL_CTX_add1_chain_cert(result.get(), ca.get()) == 1, "cannot provide the public pairing authority");
+    }
     return result;
 }
 std::string hex(std::span<unsigned char const> bytes)
@@ -440,7 +484,7 @@ bool valid_message(uint16_t value)
 {
     switch (Message(value))
     {
-    case Message::Control: case Message::Reply: case Message::Error: case Message::Policy:
+    case Message::Control: case Message::Reply: case Message::Error: case Message::Policy: case Message::Pairing:
     case Message::Work: case Message::Result: case Message::Data: case Message::End: case Message::Cancel:
         return true;
     }
@@ -560,6 +604,8 @@ struct Channel::Impl
     Deadline creator_deadline = Deadline::max();
     std::string peer;
     std::string peer_node;
+    bool pairing = false;
+    std::string pairing_pool, pairing_ca;
     std::optional<ChannelMembership> membership;
     std::vector<uint8_t> sent_policy;
     bool policy_exchange = false;
@@ -591,7 +637,7 @@ struct Channel::Impl
         else
         {
             transfer(header, false, until); Reader input(header); auto size = input.u32();
-            require(size <= max_policy_frame, "network pool policy exceeds its byte limit");
+            require(size <= policy_limit, "network pool policy exceeds its byte limit");
             std::vector<uint8_t> policy(size); transfer(policy, false, until); accept_pool_policy(options.membership_directory, policy);
         }
     }
@@ -638,13 +684,20 @@ Channel::~Channel() = default;
 Channel::Channel(Channel&&) noexcept = default;
 Channel& Channel::operator=(Channel&&) noexcept = default;
 Channel Channel::connect(Endpoint const& endpoint, TlsOptions const& options, std::string const& expected_peer, Deadline connect_deadline)
+{ return connect_impl(endpoint, options, expected_peer, connect_deadline, false); }
+Channel Channel::connect_pairing(Endpoint const& endpoint, std::string const& pool, Deadline deadline)
+{
+    TlsOptions options; options.deadline = deadline; options.timeout_ms = 3000; options.max_frame_bytes = pairing_reply_limit;
+    return connect_impl(endpoint, options, pool, deadline, true);
+}
+Channel Channel::connect_impl(Endpoint const& endpoint, TlsOptions const& options, std::string const& expected_peer, Deadline connect_deadline, bool applicant)
 {
     require(!endpoint.host.empty() && endpoint.port, "network endpoint requires host and port");
     initialize_sockets();
     auto const ceiling = std::min(options.deadline, connect_deadline);
     check_deadline(ceiling);
     auto impl = std::make_unique<Impl>(); impl->options = options; impl->creator_deadline = options.deadline;
-    impl->context = context(options, false);
+    impl->context = context(options, false, applicant);
     check_deadline(ceiling);
     addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     if (numeric_host(endpoint.host)) hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
@@ -686,10 +739,10 @@ Channel Channel::connect(Endpoint const& endpoint, TlsOptions const& options, st
     std::array<uint8_t, 16> binary{};
     bool const numeric = ::inet_pton(AF_INET, server_name.c_str(), binary.data()) == 1 ||
         ::inet_pton(AF_INET6, server_name.c_str(), binary.data()) == 1;
-    if (numeric)
+    if (!applicant && numeric)
         require(X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(impl->ssl), server_name.c_str()) == 1,
                 "cannot set TLS IP verification");
-    else
+    else if (!applicant)
     {
         X509_VERIFY_PARAM_set_hostflags(SSL_get0_param(impl->ssl), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
         require(SSL_set_tlsext_host_name(impl->ssl, server_name.c_str()) == 1 &&
@@ -698,6 +751,21 @@ Channel Channel::connect(Endpoint const& endpoint, TlsOptions const& options, st
     handshake(impl->ssl, false, until);
     std::unique_ptr<X509, decltype(&X509_free)> peer(SSL_get1_peer_certificate(impl->ssl), X509_free);
     impl->peer = fingerprint(peer.get());
+    if (applicant)
+    {
+        require(pairing_selected(impl->ssl), "broker does not offer pairing; use an invitation or enable pairing on the broker");
+        auto chain = SSL_get0_verified_chain(impl->ssl); require(chain && sk_X509_num(chain) >= 2, "pairing broker has no verified pool authority");
+        auto ca = sk_X509_value(chain, sk_X509_num(chain) - 1); impl->pairing_pool = fingerprint(ca);
+        require(expected_peer.empty() || expected_peer == impl->pairing_pool, "pairing broker belongs to a different pool");
+        auto dns = "xchplot2-pool-" + impl->pairing_pool.substr(0, 32) + ".local";
+        require(X509_check_host(peer.get(), dns.c_str(), dns.size(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, nullptr) == 1,
+            "pairing broker certificate has a different pool name");
+        std::unique_ptr<BIO, decltype(&BIO_free)> pem(BIO_new(BIO_s_mem()), BIO_free);
+        require(pem && PEM_write_bio_X509(pem.get(), ca) == 1, "cannot read public pairing authority");
+        char* data = nullptr; auto length = BIO_get_mem_data(pem.get(), &data);
+        impl->pairing_ca.assign(data, size_t(length)); impl->pairing = true;
+        return Channel(std::move(impl));
+    }
     require(expected_peer.empty() || expected_peer == impl->peer, "network worker certificate differs from its lease");
     impl->enroll(false, until);
     check_deadline(until); return Channel(std::move(impl));
@@ -705,6 +773,7 @@ Channel Channel::connect(Endpoint const& endpoint, TlsOptions const& options, st
 void Channel::send(Message type, std::span<uint8_t const> payload)
 {
     require(bool(impl_), "network channel is closed");
+    require((type == Message::Pairing) == impl_->pairing, "incorrect protocol for this channel");
     auto const until = operation_deadline(impl_->options);
     require(payload.size() <= impl_->options.max_frame_bytes && valid_message(uint16_t(type)) && type != Message::Policy, "invalid network frame");
     if (impl_->membership) impl_->membership->check();
@@ -757,7 +826,8 @@ void Channel::receive(Frame& frame, std::function<void()> const& before_wait)
         require(reader.u32() == 0x47504331 && reader.u16() == 1, "incompatible network frame protocol");
         auto const type = reader.u16(); auto const bytes = reader.u32(); reader.finish();
         bool const policy = Message(type) == Message::Policy;
-        require(valid_message(type) && bytes <= (policy ? max_policy_frame : impl_->options.max_frame_bytes) &&
+        require((Message(type) == Message::Pairing) == impl_->pairing && valid_message(type) &&
+            bytes <= (impl_->pairing && impl_->pairing_ca.empty() ? pairing_query_limit : policy ? policy_limit : impl_->options.max_frame_bytes) &&
             (!policy || (impl_->policy_exchange && ++updates <= 4)), "invalid network frame type or size");
         frame.type = Message(type);
         if (bytes > frame.payload.capacity()) std::vector<uint8_t>().swap(frame.payload);
@@ -861,13 +931,16 @@ bool Channel::generation_timing() const
     return size == timed_generation_protocol.front() &&
         std::equal(timed_generation_protocol.begin() + 1, timed_generation_protocol.end(), selected);
 }
+bool Channel::pairing() const { return impl_ && impl_->pairing; }
+std::string const& Channel::pairing_pool() const { return impl_->pairing_pool; }
+std::string const& Channel::pairing_authority() const { return impl_->pairing_ca; }
 std::string const& Channel::peer_identity() const
 { require(bool(impl_), "network channel is closed"); return impl_->peer; }
 std::string const& Channel::peer_node_id() const
 { require(bool(impl_), "network channel is closed"); return impl_->peer_node; }
 uint32_t Channel::max_frame_bytes() const
 { require(bool(impl_), "network channel is closed"); return impl_->options.max_frame_bytes; }
-uint32_t Channel::frame_buffer_bytes(uint32_t bytes) { return std::max(bytes, max_policy_frame); }
+uint32_t Channel::frame_buffer_bytes(uint32_t bytes) { return std::max(bytes, policy_limit); }
 uint64_t Channel::memory_bytes(uint32_t bytes)
 {
     // Budget one full receive frame and TLS/socket/certificate scratch. Chain
@@ -956,6 +1029,11 @@ Channel Listener::accept(unsigned poll_ms)
     channel->ssl = SSL_new(channel->context.get());
     require(channel->ssl, "cannot initialize accepted TLS connection"); set_socket(channel->ssl, channel->fd);
     auto const until = operation_deadline(impl_->options); handshake(channel->ssl, true, until);
+    if (impl_->options.pairing_listener && pairing_selected(channel->ssl))
+    {
+        channel->pairing = true; channel->options.max_frame_bytes = pairing_reply_limit;
+        return Channel(std::move(channel));
+    }
     std::unique_ptr<X509, decltype(&X509_free)> peer(SSL_get1_peer_certificate(channel->ssl), X509_free);
     channel->peer = fingerprint(peer.get()); channel->enroll(true, until); check_deadline(until); return Channel(std::move(channel));
 }
@@ -985,6 +1063,8 @@ bool numeric_host(std::string const& value)
             ::inet_pton(AF_INET6, value.substr(0, scope).c_str(), binary.data()) == 1;
     return ::inet_pton(AF_INET, value.c_str(), binary.data()) == 1 || ::inet_pton(AF_INET6, value.c_str(), binary.data()) == 1;
 }
+std::string endpoint_text(Endpoint const& endpoint)
+{ return (endpoint.host.find(':') == endpoint.host.npos ? endpoint.host : '[' + endpoint.host + ']') + ':' + std::to_string(endpoint.port); }
 Endpoint parse_endpoint(std::string const& value)
 {
     size_t delimiter = value.rfind(':');

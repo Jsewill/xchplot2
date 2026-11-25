@@ -195,6 +195,57 @@ std::shared_ptr<group_grow::WorkProgress> progress_activity(std::weak_ptr<Progre
     owner->work.push_back(result); return result;
 }
 std::string progress_waits(uint32_t mask);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+class DashboardPairingMonitor
+{
+    std::unique_ptr<pos2gpu::PoolPairings> authority_;
+    std::vector<pos2gpu::PendingPoolPairing> pending_;
+    std::chrono::steady_clock::time_point refresh_{};
+    std::string result_;
+    bool initialized_ = false;
+public:
+    void update(group_grow::DashboardTerminal& dashboard, pos2gpu::ComputeSession const& session)
+    {
+        using Clock = std::chrono::steady_clock;
+        try
+        {
+            if (!initialized_) { authority_ = session.pairing_authority(); initialized_ = true; }
+            if (!authority_) return;
+            if (auto decision = dashboard.take_pairing_decision())
+            {
+                auto found = std::find_if(pending_.begin(), pending_.end(), [&](auto const& p) { return p.request.digest == decision->id; });
+                if (found == pending_.end()) result_ = "This pairing request is no longer pending.";
+                else
+                {
+                    authority_->decide(*found, decision->approve, decision->code);
+                    result_ = (decision->approve ? "Approved " : "Declined ") + found->request.name + ".";
+                }
+                refresh_ = {};
+            }
+            if (Clock::now() < refresh_) return;
+            refresh_ = Clock::now() + std::chrono::seconds(2);
+            pending_ = authority_->pending(Clock::now() + std::chrono::milliseconds(500));
+            std::vector<group_grow::DashboardPairing> rows;
+            for (auto const& p : pending_) rows.push_back({p.request.digest, p.request.reference, p.request.name, p.request.purpose});
+            auto status = result_;
+            if (!authority_->diagnostic().empty())
+            {
+                if (!status.empty()) status += " ";
+                status += authority_->diagnostic();
+            }
+            dashboard.pairing_requests(std::move(rows), std::move(status));
+        }
+        catch (std::exception const& error)
+        {
+            result_ = error.what();
+            pending_.clear();
+            dashboard.pairing_requests({}, result_);
+            refresh_ = Clock::now() + std::chrono::seconds(2);
+        }
+    }
+};
+#endif
+
 class ProgressReporter
 {
 public:
@@ -214,12 +265,19 @@ public:
             auto last = std::chrono::steady_clock::time_point{};
             std::optional<group_grow::HardwareTelemetry> hardware;
             group_grow::DashboardFrame frame;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            DashboardPairingMonitor pairing;
+#endif
             auto next_sample = std::chrono::steady_clock::now();
             std::unique_lock lock(mutex_);
             while (!stopped_)
             {
                 bool const drawn = args_.dashboard && args_.dashboard->active();
                 bool const keys = drawn && args_.dashboard->keys();
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                if (drawn && args_.compute_session && args_.dashboard->interactive())
+                    pairing.update(*args_.dashboard, *args_.compute_session);
+#endif
                 if (std::chrono::steady_clock::now() < next_sample)
                 {
                     if (keys) args_.dashboard->draw(frame);
@@ -1029,6 +1087,10 @@ struct Backend
     }
     static void observe_pool(group_grow::WorkerClientConfig& client, Arguments const& args)
     {
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        if (args.compute_session && !pos2gpu::pinned_compute_broker(args))
+            client.owner_brokers = [session = args.compute_session] { return session->owner_brokers(); };
+#endif
         if (!client.local_only && !client.tls.cert_file.empty() && !args.protected_resources)
         {
             using Cache = group_grow::ConstructionCache;

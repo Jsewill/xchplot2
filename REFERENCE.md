@@ -2226,28 +2226,42 @@ the most generation requests the owner had outstanding at once, including
 requests waiting for a worker. The `phases` object gives the logical bytes
 read and written in each construction phase.
 
-On the first machine, create a pool and an invitation for another machine:
+Run this once on the plotting machine to create a pool and start its broker.
 
 ```bash
 xchplot2 compute setup --name storage-a
-xchplot2 compute invite worker-b.invite --name worker-b
 ```
 
-Transfer the invitation privately to that machine, then run there:
+On a helper, run the foreground worker for the current session.
 
 ```bash
-xchplot2 compute setup worker-b.invite
+xchplot2 compute worker
 ```
 
-You can issue and accept invitations while an enrolled owner is plotting.
-Existing connections can keep using their credentials during the update.
-For a temporary helper, run `xchplot2 compute worker --join worker-b.invite`
-in its terminal.
-It uses the invited identity and saved resource limits and offers compute
-until you stop the process. Repeating the command for the same enrollment
-preserves the credentials already in use.
-`compute setup` also accepts the same invitation again. Repeating identical
-settings keeps the running helper and its active tasks in place.
+For a persistent background worker, use `xchplot2 compute setup --role worker`.
+A new machine finds brokers advertising pairing on the LAN. With one pool it
+proceeds directly. With several pools it shows their names, IDs and addresses.
+Select one in a terminal, or supply `--pool ID` to a script. A unique prefix of
+four or more hexadecimal characters is sufficient. `compute discover` lists the
+advertisements and whether each broker accepts pairing. Use `--interface NAME`
+to select an interface or `--broker HOST:PORT` to reach a broker directly.
+
+The helper displays a pairing code. On the pool creator, press `a` in the live
+plotting dashboard, select the named request, press Enter and type or paste the
+code from the helper. Press Enter to approve. A terminal on the
+creator can list requests with `xchplot2 compute approve`, approve one with
+`xchplot2 compute approve CODE`, or decline it with `xchplot2 compute deny REQUEST`
+using the listed request ID.
+An attached status dashboard shows how to reach the creator. The request
+expires in five minutes. Restarting the same command during that interval
+resumes the request. After approval the helper saves its identity, starts
+working and reconnects automatically on subsequent starts.
+
+Pairing uses the broker's existing TCP port. An enrolled broker enables pairing
+by default when advertising. Use `compute broker --pairing off` to require a
+private invitation, or `compute broker --discovery off --pairing on` for direct
+pairing on a routed network. The pool creator can approve through a dedicated
+broker by supplying its address to `compute approve --broker HOST:PORT`.
 
 On the plotting host, open the dashboard's Workers view or run
 `xchplot2 compute status -v`. Registration confirms contact with the
@@ -2264,10 +2278,13 @@ physical receiving interface, resource request and output width. A fresh
 delivery on that route must confirm the cached interval. Decisions shows
 the sample count and age when the estimate uses earlier deliveries.
 
-Create a separate invitation for each additional machine. An invitation holds
-that machine's private TLS identity, not the pool's signing key. Delete
-transferred copies after joining. Enrollment is pool membership: every member
-can share with multiple plotting hosts. It is not an exclusive machine pair.
+Private invitation files also support unattended enrollment. On the creator,
+run `xchplot2 compute invite worker-b.invite --name worker-b`. Transfer that
+file privately to the helper and run `xchplot2 compute worker --join worker-b.invite`
+or `xchplot2 compute setup worker-b.invite`. Issue a separate file for each
+machine and delete transferred copies after joining. Reusing the same invitation
+and settings preserves the running helper and its active tasks. Every enrolled
+member can share with multiple plotting hosts.
 `setup` reuses existing enrollment and broker selection, accepts the same resource
 settings as `configure`, and installs and starts a worker on a helper.
 A new plotting-host setup installs and starts a background broker.
@@ -2286,6 +2303,34 @@ Several brokers can use one worker at once. The worker enforces one combined
 CPU, RAM, GPU and task-slot budget across their requests. One executor per
 enrolled machine identity prevents concurrent local jobs from advertising
 the same capacity twice.
+
+A plotting machine can use workers from several independent pools. Run these
+commands on the plotting machine, selecting the additional pool's ID from
+discovery and approving the code on that pool's creator.
+
+```bash
+xchplot2 compute discover
+xchplot2 compute join --pool POOL_ID
+xchplot2 compute status
+```
+
+A running `plot`, `fill` or `grow` job picks up the enrollment and discovers
+its brokers. For a routed network, use `compute join --broker HOST:PORT`.
+A creator-issued file also works with `compute join second-pool.invite`
+and an optional direct broker address. Each pool uses its
+own certificates and revocation policy. The original enrollment continues
+to identify the plotting machine and its seeded plots. `compute status`
+lists added pools and identifies the pool for each authenticated broker.
+An explicit `--compute-broker HOST:PORT` on a plotting command selects
+one broker in the primary enrollment for that job.
+
+The plotting machine assigns unstarted work using the workers and free
+slots each broker reports, the owner's outstanding requests and measured
+delivery times. A helper registered with two brokers in the same pool
+contributes its available slots once. A member already in progress keeps
+its lease and returns to the same plotting machine for assembly.
+Jobs using a reviewed resource profile also check each proposed worker
+against the hardware reservations recorded in that profile.
 
 Run `compute worker` to keep offering capacity independently of a plotting
 job; it stays in the foreground until stopped. Save defaults for future jobs:
@@ -2346,12 +2391,11 @@ A plotting job partitions its host budget between the embedded service, local wo
 construction and optional remote encoding, honoring saved offered limits.
 A worker registers with up to 128 brokers by default. Save another limit with
 `compute configure --max-brokers N`, or override it with
-`compute worker --max-brokers N` (1..4096). Each registration consumes reserved
-transport RAM; automatic local executors lower their registration limit to
-fit the offered memory. Dedicated workers enforce the saved or explicit limit;
-when lowering their host RAM, lower `--max-brokers` too if startup reports an
-insufficient transport budget. For example, a 512 MiB CPU worker can use
-`compute configure --max-brokers 16`.
+`compute worker --max-brokers N` (1..4096). Each registration reserves
+transport RAM. With discovery enabled, workers lower their saved registration
+ceiling as needed to leave room for generation. An explicit
+`compute worker --max-brokers N` requests that transport capacity at startup
+and reports an error if the offered RAM cannot hold it.
 Status reports deferred brokers when the limit is
 reached. Idle registrations rotate to admit waiting brokers; granted or active
 work keeps its registration until its reservation is released.
@@ -2444,6 +2488,11 @@ Use `compute service status` to check the task and `compute status` to confirm
 that the worker has rejoined the pool.
 
 ### Networks and dedicated brokers
+
+Run `xchplot2 compute discover` on a helper or plotting host to see nearby
+brokers before enrolling. It shows the advertised machine name, pool ID and
+address. Use `--interface NAME` to select a network, `-v` for full pool IDs or
+`--json` for scripts. Seeing an announcement does not enroll the machine.
 
 LAN discovery uses mDNS/DNS-SD on active multicast interfaces. It excludes
 loopback and point-to-point VPNs unless selected explicitly. Sharing listeners

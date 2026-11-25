@@ -265,6 +265,41 @@ void mixed_tls()
         rejects([&] { (void)connect_members(server, client, saved_server, !saved_server); });
     }
 }
+void pairing_transport()
+{
+    pool_test::Directory directory;
+    auto issuer = create_pool(directory.path / "issuer", "creator");
+    auto tls = issuer.tls; tls.timeout_ms = 1000; tls.listen_interfaces = {"lo"}; tls.pairing_listener = true;
+    Listener listener({"127.0.0.1", 0, issuer.server_name}, tls);
+    auto endpoint = listener.endpoint(); endpoint.server_name = issuer.server_name;
+    auto accept = [&] { return std::async(std::launch::async, [&] { return listener.accept(1000); }); };
+    auto until = [] { return std::chrono::steady_clock::now() + std::chrono::seconds(2); };
+    {
+        auto accepted = accept();
+        auto client = Channel::connect_pairing(endpoint, issuer.pool_id, until()); auto server = accepted.get();
+        require(client.pairing() && server.pairing() && client.pairing_pool() == issuer.pool_id &&
+            client.pairing_authority() == public_pool_authority(issuer), "pairing did not authenticate the selected pool");
+        rejects([&] { client.send(Message::Control, {}); });
+        rejects([&] { server.send(Message::Reply, {}); });
+        client.send(Message::Pairing, {}); require(server.receive().type == Message::Pairing, "pairing frame did not arrive");
+    }
+    {
+        auto accepted = accept();
+        rejects([&] { (void)Channel::connect_pairing(endpoint, random_token(), until()); });
+        (void)accepted.get();
+    }
+    {
+        auto accepted = accept(); auto client = Channel::connect(endpoint, issuer.tls); auto server = accepted.get();
+        require(!server.pairing() && server.peer_node_id() == issuer.node_id, "pairing listener lost mutual TLS on a normal session");
+        rejects([&] { client.send(Message::Pairing, {}); });
+        client.send(Message::Control, {}); require(server.receive().type == Message::Control, "authenticated control frame did not arrive");
+    }
+    tls.pairing_listener = false;
+    Listener closed({"127.0.0.1", 0}, tls);
+    auto accepted = std::async(std::launch::async, [&] { try { (void)closed.accept(1000); } catch (std::exception const&) {} });
+    rejects([&] { (void)Channel::connect_pairing(closed.endpoint(), issuer.pool_id, until()); });
+    accepted.get();
+}
 void read_only_membership()
 {
     pool_test::Directory directory; auto root = directory.path;
@@ -293,7 +328,7 @@ int main(int argc, char** argv)
     try
     {
         lifecycle();
-        if (argc > 1 && std::string_view(argv[1]) == "--network") { live_revocation(); mixed_tls(); read_only_membership(); }
+        if (argc > 1 && std::string_view(argv[1]) == "--network") { live_revocation(); mixed_tls(); read_only_membership(); pairing_transport(); }
         std::cout << "signed pool policy, revocation, credential rotation and legacy recovery passed\n"; return 0;
     }
     catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }

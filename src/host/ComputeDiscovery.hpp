@@ -8,14 +8,18 @@ struct DiscoveredCompute
 {
     std::string name, instance, role;
     Endpoint endpoint;
+    std::string pool_id;
+    bool pairing = false;
 };
 struct DiscoveryOptions
 {
     std::string pool_id, node_id, name, server_name;
     std::vector<std::string> interfaces;
-    // Empty role only browses. Other values are "broker" and "worker".
+    // Empty role only browses. With no identity it lists public broker
+    // announcements. Other roles advertise an enrolled broker or worker.
     std::string role;
     Endpoint endpoint;
+    bool pairing = false;
 };
 // Default discovery is confined to active multicast LAN interfaces. Explicit
 // names also permit a VPN or loopback interface. Advertisements are untrusted;

@@ -39,6 +39,7 @@ void help(bool all)
         "  --listen HOST:PORT   override the saved broker port (default 18444)\n"
         "  --interface NAME     sharing/discovery interface; repeat for more\n"
         "  --discovery on|off   LAN advertising, default from saved setup\n"
+        "  --pairing on|off     accept requests for approval, defaults to LAN advertising setting\n"
 #else
         "Usage: pos2_pr118_pool --listen HOST:PORT --tls-ca FILE --tls-cert FILE --tls-key FILE [OPTIONS]\n"
 #endif
@@ -55,7 +56,7 @@ void help(bool all)
         "  --max-workers N      registered workers, default 128\n"
         "  --max-owners N       plotting job owners, default 128\n"
         "  --max-tasks N        queued, active, and recent task records, default 4096\n"
-        "Every connection requires a trusted client certificate. Restarting invalidates existing task assignments.\n";
+        "Work and pool control require a trusted client certificate. Restarting invalidates existing task assignments.\n";
     else std::cout << "Use --help-all for TLS, scheduling and connection limits.\n";
     std::cout << pos2gpu::compute_output_help;
 }
@@ -69,6 +70,7 @@ int main(int argc, char** argv) try
     group_grow::pool::BrokerOptions options; options.tls.timeout_ms = 5000; options.tls.max_frame_bytes = 65536;
     std::filesystem::path directory; std::vector<std::string> interfaces;
     bool discover = true, discovery_set = false;
+    std::optional<bool> pairing;
     pos2gpu::ComputeOutputOptions output;
     for (int i = 1; i < argc; ++i)
     {
@@ -85,6 +87,11 @@ int main(int argc, char** argv) try
         {
             if (value != "on" && value != "off" && value != "true" && value != "false") throw std::runtime_error("--discovery requires on or off");
             discover = value == "on" || value == "true"; discovery_set = true;
+        }
+        else if (key == "--pairing")
+        {
+            if (value != "on" && value != "off") throw std::runtime_error("--pairing requires on or off");
+            pairing = value == "on";
         }
         else if (key == "--tls-ca") options.tls.ca_file = value;
         else if (key == "--tls-cert") options.tls.cert_file = value;
@@ -125,7 +132,7 @@ int main(int argc, char** argv) try
         if (!discovery_set) discover = identity->defaults.discovery;
     }
     else if (discovery_set && discover)
-        throw std::runtime_error("LAN discovery needs saved pool membership; use compute setup on a plotting host or compute setup INVITATION on a helper");
+        throw std::runtime_error("LAN discovery needs saved pool membership; use compute setup on a plotting host or compute setup --role worker on a helper");
     if (options.listen.host.empty() || !options.listen.port)
         throw std::runtime_error("broker needs saved pool membership, or --listen and explicit TLS credentials");
     stopping.store(false);
@@ -139,13 +146,16 @@ int main(int argc, char** argv) try
     if (output.details())
         std::cerr << "Broker limits: " << options.max_workers << " workers, " << options.max_owners << " owners, "
             << options.max_tasks << " task records; lease " << options.lease_ms << " ms\n";
+    if (pairing.value_or(false) && !identity) throw std::runtime_error("pairing requires a saved pool enrollment");
+    bool const allow_pairing = identity && pairing.value_or(discover);
+    options.tls.pairing_listener = allow_pairing;
     group_grow::pool::BrokerServer server(std::move(options)); auto const endpoint = server.endpoint();
     std::unique_ptr<group_grow::pool::ComputeDiscovery> discovery;
     if (identity && discover)
     {
         group_grow::pool::DiscoveryOptions announcement; announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
         announcement.name = identity->name; announcement.server_name = identity->server_name; announcement.interfaces = interfaces;
-        announcement.role = "broker"; announcement.endpoint = endpoint;
+        announcement.role = "broker"; announcement.endpoint = endpoint; announcement.pairing = allow_pairing;
         discovery = std::make_unique<group_grow::pool::ComputeDiscovery>(std::move(announcement));
         if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
     }

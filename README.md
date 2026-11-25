@@ -129,11 +129,17 @@ recover old plots already deleted under the allowance.
 Run `xchplot2 compute setup` on the plotting host before starting its first
 shared job. You can add a helper while the plotter is running.
 
-1. On the pool administrator, run `xchplot2 compute invite helper.invite --name helper`.
-2. Transfer that invitation privately to the helper and run `xchplot2 compute setup helper.invite` there.
-3. Open **Workers** in the dashboard to see when the helper becomes eligible
-   and when it delivers its first validated work. Press `a` in the
-   dashboard to bring up these commands.
+1. On the helper, run `xchplot2 compute worker` for this session or
+   `xchplot2 compute setup --role worker` to run it in the background.
+2. On the machine that created the pool, press `a` in the plotting dashboard.
+   Select the helper and enter the code shown on its screen to approve it.
+   From a terminal, use `xchplot2 compute approve CODE`.
+3. Open **Workers** to see when the helper becomes eligible and when it
+   delivers its first validated work. The helper reuses its enrollment on
+   subsequent starts.
+
+To bring an additional pool into a running fill, run `xchplot2 compute join`
+on the plotting machine and approve its code on that pool's creator.
 
 For one group, one drive or a whole farm, the scheduler aims to finish the
 last requested file as soon as possible. It uses observed generation,

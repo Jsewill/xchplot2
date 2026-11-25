@@ -11,6 +11,7 @@
 
 namespace group_grow::pool
 {
+struct PairingRequest;
 inline constexpr uint32_t protocol_version = 8;
 inline constexpr size_t max_retry_failures = 16;
 inline constexpr uint32_t max_generation_batch_members = 8;
@@ -305,6 +306,9 @@ class BrokerClient
 {
 public:
     BrokerClient(Endpoint endpoint, TlsOptions tls, unsigned channels = control_channel_limit);
+    // Independent broker and trust identity within this owner's existing
+    // control-channel budget. Idle connections can be reused by their issuer.
+    BrokerClient for_peer(Endpoint endpoint, TlsOptions tls) const;
     // Independent per-task copy; concurrent callers keep the shared base
     // client unchanged. A nested bound can only shorten its parent deadline.
     BrokerClient with_deadline(std::chrono::steady_clock::time_point) const;
@@ -316,6 +320,8 @@ public:
     bool shared() const noexcept;
     void disconnect_idle();
     OwnerSession open_owner(std::string const& owner_id, bool ephemeral = false);
+    std::vector<PairingRequest> pairing_requests(std::string const& pool_id);
+    void pairing_decision(std::string const& request, std::span<uint8_t const> signed_decision);
     void close_owner(OwnerSession const&);
     std::optional<Lease> acquire(OwnerSession const&, Task const&,
         std::chrono::steady_clock::time_point other_work_until = {});

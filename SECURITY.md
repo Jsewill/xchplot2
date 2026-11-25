@@ -48,12 +48,24 @@ replaced. Report permission, disclosure, or publication failures through the
 channel above.
 See [plotting and recovery](REFERENCE.md#plotting-and-recovery) for behavior.
 
-Compute enrollment and invitations contain private TLS keys and must be kept
-private. Only the pool creator keeps the signing key. Each invitation assigns
-a distinct machine identity; do not clone it across workers. Discovered
-advertisements do not establish trust: work connections authenticate through
-the enrolled CA. Workers receive task identities and bounded fragment/codec
-data, not storage paths, seeds or private plot memos. Trust enrolled workers
+Only the pool creator holds the signing key. During interactive pairing, the
+applicant generates its private key locally and sends a signed public-key
+request over TLS to the selected broker. Enter the applicant's one-time code
+on the pool creator. The signed request binds a hash of the code to the pool,
+machine name, purpose, public key and expiry. Before installing its membership,
+the applicant checks the creator's signature and proof that the creator received
+the code. A dedicated broker can relay the exchange using its own enrollment.
+The enrollment connection
+accepts only pairing messages. Work and control connections require mutual
+TLS and follow the pool's membership policy.
+
+Protect saved enrollments and private invitation files. A file invitation
+contains one machine's private key. Issue one per machine and delete
+transferred copies after joining. A plotting machine enrolled in several pools
+authenticates each broker and its workers with that pool's credentials. Its
+private keys and signed membership policies stay separate. Workers receive task
+identities and bounded fragment/codec data. Storage paths, seeds and private
+plot memos stay on the plotting host. Trust enrolled workers
 to compute correctly; bounded parsing is not verification of every result's
 mathematical provenance. See [shared compute](REFERENCE.md#shared-compute)
 for interface selection, credential renewal and signed revocation policies.

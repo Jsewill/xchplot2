@@ -1,5 +1,6 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
+#include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
 #include <algorithm>
 #include <charconv>
@@ -77,7 +78,8 @@ pool::ComputeDefaults configured(pool::ComputeDefaults defaults,
         defaults.broker = "127.0.0.1:" + std::to_string(defaults.broker_port);
     pool::validate_compute_defaults(defaults); return defaults;
 }
-std::string hostname()
+} // namespace
+std::string pos2gpu::compute_machine_name()
 {
 #ifdef _WIN32
     wchar_t name[256]{}; DWORD size = 256;
@@ -89,25 +91,31 @@ std::string hostname()
     return std::string(name).substr(0, 64);
 #endif
 }
+namespace
+{
 void help(std::string_view command)
 {
     std::cout << "Usage: xchplot2 compute " << command;
-    if (command == "invite" || command == "join") std::cout << " FILE";
-    else if (command == "setup") std::cout << " [INVITATION]";
+    if (command == "invite") std::cout << " FILE";
+    else if (command == "setup" || command == "join") std::cout << " [INVITATION]";
     std::cout << " [OPTIONS]\n";
     if (command == "setup")
         std::cout << "Set up shared compute, reusing saved enrollment when present.\n"
-                     "Without an invitation, create a pool and start a persistent broker.\n"
+                     "Start a persistent broker, or use --role worker to pair and start a background helper.\n"
                      "With an invitation, join and start a persistent worker on this machine.\n"
                      "  --role plotter|worker  start a broker or worker service\n"
-                     "  --name NAME            first machine's display name\n";
+                     "  --name NAME            this machine's display name\n";
     else if (command == "init")
         std::cout << "Create a pool and enroll this machine. Run once on the first machine.\n  --name NAME        this machine's display name\n";
     else if (command == "invite")
         std::cout << "Create a private invitation for one additional machine. Transfer it privately.\n  --name NAME        invited machine's display name (required)\n";
     else if (command == "join")
-        std::cout << "Enroll this machine using the invitation to join the shared compute pool.\n"
+        std::cout << "Find an advertised pool and request approval, or join with a private invitation.\n"
+                     "An additional pool makes its workers available to plotting jobs on this machine.\n"
+                     "  --broker HOST:PORT      direct route when LAN discovery is unavailable\n"
+                     "  --interface NAME        select a discovery interface; repeat to select several\n"
                      "Delete transferred invitation copies after joining; they contain this machine's private key.\n";
+    if (command == "setup" || command == "join") std::cout << "  --pool ID               select a pool for pairing by ID or unique prefix\n";
     if (command == "configure" || command == "setup")
         std::cout << "Save defaults used by subsequent plotting and compute commands.\n"
                      "  --broker auto|HOST:PORT  automatic broker per job, or a dedicated broker\n"
@@ -225,7 +233,7 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
         require(command == "setup" || command == "init" || command == "invite" || command == "join" || command == "configure",
             "unknown compute command; use compute --help");
         auto directory = pool::pool_directory();
-        std::string name = command == "init" || command == "setup" ? hostname() : "", role;
+        std::string name = command == "init" || command == "setup" || command == "join" ? compute_machine_name() : "", role, selector;
         std::filesystem::path file;
         std::vector<std::pair<std::string, std::string>> settings;
         ComputeOutputOptions output;
@@ -239,21 +247,27 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
             require(i + 1 < argc, "missing value for " + key); std::string value = argv[++i];
             if (key == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
             else if (key == "--name")
-            { require(command == "setup" || command == "init" || command == "invite", "--name belongs to compute setup, init or invite"); name = value; }
+            { require(command == "setup" || command == "init" || command == "invite" || command == "join", "--name belongs to compute setup, init, join or invite"); name = value; }
+            else if (key == "--pool")
+            { require((command == "setup" || command == "join") && !value.empty(), "--pool requires a pairing pool ID"); selector = value; }
             else if (key == "--role")
             { require(command == "setup" && (value == "plotter" || value == "worker"), "--role requires plotter or worker on compute setup"); role = value; }
             else
-            { require(command == "configure" || command == "setup", "unknown option: " + key + "; use compute " + command + " --help"); settings.emplace_back(std::move(key), std::move(value)); }
+            { require(command == "configure" || command == "setup" || (command == "join" && (key == "--broker" || key == "--interface")),
+                "unknown option: " + key + "; use compute " + command + " --help"); settings.emplace_back(std::move(key), std::move(value)); }
         }
         output.validate();
         if (command == "setup")
         {
+            require(selector.empty() || file.empty(), "--pool selects an advertised pool for fileless pairing");
             auto identity = pool::load_pool(directory); bool const existed = identity.has_value();
             auto initial = identity ? identity->defaults : pool::ComputeDefaults{};
             if (!identity) initial.worker_port = 18445;
             auto defaults = configured(initial, settings);
-            if (!file.empty()) identity = pool::join_pool(file, directory, true);
-            else if (!identity) identity = pool::create_pool(directory, name);
+            if (!file.empty()) identity = pool::join_pool(file, directory, pool::JoinMode::Reuse);
+            else if (!identity && role == "worker") identity = pair_compute_machine(directory, defaults, name, "worker", selector);
+            else if (!identity) { require(selector.empty(), "use compute setup --role worker to pair a helper"); identity = pool::create_pool(directory, name); }
+            if (!selector.empty()) require(identity->pool_id.starts_with(selector), "saved enrollment does not match --pool");
             if (role.empty()) role = identity->can_invite ? "plotter" : "worker";
             bool const broker_selected = std::any_of(settings.begin(), settings.end(),
                 [](auto const& setting) { return setting.first == "--broker"; });
@@ -303,7 +317,7 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
                 }
             }
             if (!output.quiet) std::cout << "Plot, fill and grow will discover enrolled workers automatically.\n"
-                << "Add a helper with xchplot2 compute invite FILE --name NAME, then run xchplot2 compute setup FILE on that machine.\n";
+                << "On a new helper run xchplot2 compute worker, then approve its code on this machine.\n";
             return 0;
         }
         if (command == "init")
@@ -312,20 +326,28 @@ int pos2gpu::run_compute_setup(int argc, char** argv)
             std::cout << "Created pool " << identity.pool_id.substr(0, 12) << " for " << identity.name << ".\n";
             if (output.details())
                 std::cout << "Plot, fill and grow will use shared compute automatically.\n"
-                          << "Add another machine with: xchplot2 compute invite FILE --name NAME\n";
+                          << "Start a broker here, then run xchplot2 compute worker on each new helper.\n";
             return 0;
         }
         if (command == "join")
         {
-            require(!file.empty(), "compute join requires an invitation file");
-            auto identity = pool::join_pool(file, directory);
+            require(selector.empty() || file.empty(), "--pool selects an advertised pool for fileless pairing");
+            pool::ComputeDefaults initial;
+            if (file.empty())
+                if (auto primary = pool::load_pool(directory)) initial.interfaces = primary->defaults.interfaces;
+            initial = configured(initial, settings);
+            auto identity = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector) :
+                pool::join_pool(file, directory, pool::JoinMode::AddPool, initial);
+            auto defaults = configured(identity.defaults, settings);
+            if (defaults != identity.defaults) pool::configure_pool(identity, defaults);
             std::cout << "Joined pool " << identity.pool_id.substr(0, 12) << " as " << identity.name << ".\n";
-            if (output.details()) std::cout << "Plot normally, or offer this machine with: xchplot2 compute worker\n";
-            std::cout << "Delete the transferred invitation copies after joining.\n";
+            if (identity.directory != directory) std::cout << "Added this pool to plotting on this machine.\n";
+            else if (output.details()) std::cout << "Plot normally, or offer this machine with: xchplot2 compute worker\n";
+            if (!file.empty()) std::cout << "Delete the transferred invitation copies after joining.\n";
             return 0;
         }
         auto identity = pool::load_pool(directory);
-        require(bool(identity), "shared compute is not configured; use compute setup, or compute setup INVITATION to join");
+        require(bool(identity), "shared compute is not configured; use compute setup to create a pool or compute join to join one");
         if (command == "invite")
         {
             require(!file.empty() && !name.empty(), "compute invite requires FILE and --name NAME");

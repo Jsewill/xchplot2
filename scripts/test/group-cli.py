@@ -409,7 +409,7 @@ def check_dashboard(binary, root):
         os.write(primary, b"?")
         until(b"Dashboard help")
         os.write(primary, b"a")
-        until(b"xchplot2 compute setup helper.invite")
+        until(b"xchplot2 compute")
         os.write(primary, b"3")
         until(b"[Workers]")
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))

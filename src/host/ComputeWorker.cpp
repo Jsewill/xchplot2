@@ -4074,9 +4074,10 @@ class TaskRegistry
 {
 public:
     static constexpr size_t maximum = 4096;
-    void reset() { states_.clear(); sequence_ = 0; }
+    void reset() { std::lock_guard lock(mutex_); states_.clear(); sequence_ = 0; }
     std::shared_ptr<TaskState> acquire(WorkerTaskIdentity const& identity, std::string const& session)
     {
+        std::lock_guard lock(mutex_);
         require(!identity.task_id.empty() && identity.retry_, "compute task requires a retry identity");
         auto& retry = *identity.retry_;
         auto registry = retry.registry.lock();
@@ -4084,7 +4085,8 @@ public:
         require(!registry || !retry.state || retry.task_id == identity.task_id, "cannot retarget a compute retry identity");
         if (registry && retry.session == session && retry.state)
         { retry.state->touched = sequence_; return retry.state; }
-        auto found = states_.find(identity.task_id);
+        auto key = session + '/' + identity.task_id;
+        auto found = states_.find(key);
         if (found == states_.end())
         {
             if (states_.size() == maximum)
@@ -4098,13 +4100,14 @@ public:
             }
             require(sequence_ < UINT64_MAX, "compute client task sequence exhausted");
             auto state = std::make_shared<TaskState>(); state->sequence = ++sequence_; state->touched = sequence_;
-            found = states_.emplace(identity.task_id, std::move(state)).first;
+            found = states_.emplace(std::move(key), std::move(state)).first;
         }
         retry.registry = lifetime_; retry.session = session; retry.task_id = identity.task_id; retry.state = found->second;
         retry.state->touched = sequence_;
         return retry.state;
     }
 private:
+    std::mutex mutex_;
     std::shared_ptr<char> lifetime_ = std::make_shared<char>();
     uint64_t sequence_ = 0;
     std::unordered_map<std::string, std::shared_ptr<TaskState>> states_;
@@ -4125,17 +4128,139 @@ struct WorkerPackedRoute::Placement
 struct WorkerClient::Impl
 {
     WorkerClientConfig config;
-    pool::BrokerClient broker;
+    struct Authority
+    {
+        pool::OwnerBrokerRoute route;
+        pool::BrokerClient broker;
+        std::string owner_id;
+        bool ephemeral;
+        pool::OwnerSession owner;
+        std::string retry_session;
+        std::timed_mutex sequence_mutex;
+        std::mutex paths_mutex;
+        std::string paths_session;
+        pool::BrokerClient::GenerationPaths generation_paths;
+        // Scheduling observations below use authorities_mutex. A live lease
+        // keeps its original route, TLS identity and session until cleanup.
+        WorkerGenerationCapacity capacity;
+        Clock::time_point capacity_until{};
+        uint8_t k = 0, strength = 0;
+        bool probe_failed = false;
+        unsigned pending = 0;
+        uint8_t measured_k = 0, measured_strength = 0;
+        pool::GenerationOutput measured_output = pool::GenerationOutput::Packed;
+        long double member_ns = 0;
+        Authority(pool::OwnerBrokerRoute value, std::string id, bool automatic, pool::BrokerClient const* shared = nullptr) :
+            route(std::move(value)), broker(shared ? shared->for_peer(route.endpoint, route.tls) : pool::BrokerClient(route.endpoint, route.tls)),
+            owner_id(std::move(id)), ephemeral(automatic) {}
+        ~Authority()
+        {
+            if (ephemeral && !owner.token.empty()) try { worker_detail::cleanup_control(broker, route.tls).close_owner(owner); }
+            catch (...) { /* An abandoned automatic session expires at the broker. */ }
+        }
+    };
+    std::shared_ptr<Authority> primary;
+    std::vector<std::shared_ptr<Authority>> authorities;
+    std::mutex authorities_mutex, authorities_refresh_mutex;
+    Clock::time_point next_authorities{};
+    std::vector<std::shared_ptr<Authority>> broker_routes()
+    {
+        if (!config.owner_brokers) return {primary};
+        std::unique_lock refresh(authorities_refresh_mutex, std::try_to_lock);
+        {
+            std::lock_guard lock(authorities_mutex);
+            if (!refresh.owns_lock() || Clock::now() < next_authorities) return authorities;
+        }
+        auto const offers = config.owner_brokers();
+        std::vector<std::shared_ptr<Authority>> retired;
+        std::unique_lock lock(authorities_mutex);
+        next_authorities = Clock::now() + std::chrono::seconds(1);
+        auto next = std::vector<std::shared_ptr<Authority>>{primary};
+        auto same = [](pool::OwnerBrokerRoute const& a, pool::OwnerBrokerRoute const& b)
+        { return a.tls.membership_directory == b.tls.membership_directory &&
+            (a.endpoint == b.endpoint || (!a.instance.empty() && a.instance == b.instance)); };
+        for (auto route : offers)
+        {
+            if (!route.endpoint.port || route.tls.membership_directory.empty() ||
+                std::any_of(next.begin(), next.end(), [&](auto const& peer) { return same(peer->route, route); })) continue;
+            auto found = std::find_if(authorities.begin(), authorities.end(), [&](auto const& peer) { return same(peer->route, route); });
+            if (found != authorities.end())
+            {
+                auto const& previous = **found;
+                auto old = std::find_if(offers.begin(), offers.end(), [&](auto const& offer)
+                { return same(previous.route, offer) && offer.endpoint == previous.route.endpoint; });
+                if (old != offers.end())
+                {
+                    route = *old;
+                    if (previous.probe_failed && !route.instance.empty())
+                    {
+                        // Start a separately fenced session on an alternate
+                        // address. Existing leases retain the original route.
+                        auto alternate = [&](auto const& offer) { return same(previous.route, offer) && offer.endpoint != previous.route.endpoint; };
+                        auto candidate = std::find_if(std::next(old), offers.end(), alternate);
+                        if (candidate == offers.end()) candidate = std::find_if(offers.begin(), old, alternate);
+                        if (candidate != offers.end() && candidate != old) route = *candidate;
+                    }
+                }
+                if (previous.route.endpoint == route.endpoint) { next.push_back(*found); continue; }
+            }
+            {
+                route.tls.timeout_ms = config.tls.timeout_ms; route.tls.max_frame_bytes = config.tls.max_frame_bytes;
+                // An alternate LAN address may terminate at the primary broker.
+                // Its independently fenced session must never displace that owner.
+                auto owner = config.owner_id.substr(0, 223) + '-' + pool::random_token().substr(0, 32);
+                next.push_back(std::make_shared<Authority>(std::move(route), std::move(owner), true, &primary->broker));
+            }
+        }
+        retired.swap(authorities); authorities = next;
+        lock.unlock();
+        return next;
+    }
+    struct BrokerReservation
+    {
+        Impl& client;
+        std::shared_ptr<Authority> peer;
+        BrokerReservation(Impl& owner, std::shared_ptr<Authority> route) : client(owner), peer(std::move(route)) {}
+        ~BrokerReservation() { std::lock_guard lock(client.authorities_mutex); --peer->pending; }
+    };
+    std::shared_ptr<BrokerReservation> reserve_broker(pool::Task const& task, std::string const& worker,
+        std::vector<std::shared_ptr<Authority>> const& exclude = {})
+    {
+        auto routes = broker_routes();
+        std::lock_guard lock(authorities_mutex);
+        std::shared_ptr<Authority> best;
+        int best_rank = -1;
+        long double best_cost = 0;
+        for (auto const& peer : routes)
+        {
+            if (std::find(exclude.begin(), exclude.end(), peer) != exclude.end()) continue;
+            auto const& c = peer->capacity;
+            bool const known = peer->k == task.k && peer->strength == task.strength && c.control_ns && Clock::now() < peer->capacity_until;
+            if (!worker.empty() && known && c.roster && c.roster->complete && std::none_of(c.roster->routes.begin(),
+                c.roster->routes.end(), [&](auto const& route) { return route.identity == worker; })) continue;
+            bool const fits = known && (task.kind == pool::Kind::Pack ? c.availability.codec_available :
+                c.slots && (task.independent_members ? c.availability.independent_batch : c.batch) >= task.work_units);
+            unsigned slots = fits ? std::max(1u, c.slots) : 1;
+            bool const free = fits && peer->pending < slots &&
+                (task.kind == pool::Kind::Pack || !c.availability.admission || c.availability.admission->available_slots);
+            int const rank = free ? 4 : fits ? 3 : peer->probe_failed ? 0 : known ? 1 : 2;
+            bool const measured = task.kind != pool::Kind::Pack && peer->measured_k == task.k &&
+                peer->measured_strength == task.strength && peer->measured_output == task.generation_output;
+            long double const service = measured ? peer->member_ns * task.work_units : std::max<long double>(1, c.control_ns);
+            long double const cost = (peer->pending + 1.L) / slots * service + c.control_ns;
+            if (!best || rank > best_rank || (rank == best_rank && cost < best_cost))
+            { best = peer; best_rank = rank; best_cost = cost; }
+        }
+        if (!best) return {};
+        auto held = std::make_shared<BrokerReservation>(*this, best); ++best->pending; return held;
+    }
     Budget generation_admission;
-    pool::OwnerSession owner;
-    std::timed_mutex sequence_mutex;
     worker_detail::TaskRegistry task_states;
     mutable std::mutex planning_mutex;
     std::weak_ptr<WorkerPublication> publication;
     std::atomic<bool> watching_publication{false};
-    std::mutex capacity_refresh_mutex, paths_mutex;
-    std::string paths_session;
-    pool::BrokerClient::GenerationPaths generation_paths;
+    std::mutex capacity_refresh_mutex;
+    size_t next_capacity_peer = 0;
     worker_detail::GenerationPlanning planning;
     struct CapacityHint
     {
@@ -4171,7 +4296,9 @@ struct WorkerClient::Impl
     std::condition_variable pending_changed;
     std::deque<PendingMember*> pending_members;
     bool sending_members = false;
-    explicit Impl(WorkerClientConfig options) : config(std::move(options)), broker(config.broker, config.tls),
+    explicit Impl(WorkerClientConfig options) : config(std::move(options)),
+        primary(std::make_shared<Authority>(pool::OwnerBrokerRoute{config.broker, config.tls, {}},
+            config.owner_id, config.ephemeral_owner)), authorities{primary},
         generation_admission(0, config.max_active_generation, 0), planning(config.task_timeout_ms, config.generation_calibration)
     {
         if (config.compatibility.empty()) config.compatibility = worker_compatibility();
@@ -4186,11 +4313,6 @@ struct WorkerClient::Impl
         require(config.generation_kind == pool::Kind::GenerateCpu || config.generation_kind == pool::Kind::GenerateGpu ||
             config.generation_kind == pool::Kind::GenerateAny, "invalid compute client generation policy");
     }
-    ~Impl()
-    {
-        if (config.ephemeral_owner && !owner.token.empty()) try { cleanup_control().close_owner(owner); }
-        catch (...) { /* An abandoned automatic session expires at the broker. */ }
-    }
     std::shared_ptr<WorkerService> local_service() const
     {
         if (config.local_service_provider) return config.local_service_provider();
@@ -4201,17 +4323,15 @@ struct WorkerClient::Impl
         cancel.deadline = std::min(cancel.deadline, Clock::now() + std::chrono::milliseconds(config.task_timeout_ms));
         cancel.check(); return cancel;
     }
-    pool::BrokerClient cleanup_control() const
-    { return worker_detail::cleanup_control(broker, config.tls); }
     std::unique_ptr<CodecScheduler::Lease> cpu_lease(WorkerCancellation const& cancel)
     {
         cancel.check();
         return config.cpu_scheduler ? std::make_unique<CodecScheduler::Lease>(config.cpu_scheduler.get(), 1,
             [cancel] { cancel.check(); }) : nullptr;
     }
-    std::unique_lock<std::timed_mutex> sequence_lock(WorkerCancellation const& cancel)
+    std::unique_lock<std::timed_mutex> sequence_lock(Authority& authority, WorkerCancellation const& cancel)
     {
-        std::unique_lock lock(sequence_mutex, std::defer_lock);
+        std::unique_lock lock(authority.sequence_mutex, std::defer_lock);
         for (;;)
         {
             cancel.check();
@@ -4226,10 +4346,18 @@ struct WorkerClient::Impl
         if (remaining <= 0) throw WorkerTaskTimeout("compute task deadline expired");
         return unsigned(std::min<uint64_t>(uint64_t(remaining), config.task_timeout_ms));
     }
-    void prepare_session_locked(pool::BrokerClient& control, pool::OwnerSession& session, bool refresh)
+    void prepare_session_locked(Authority& authority, pool::BrokerClient& control, pool::OwnerSession& session, bool refresh)
     {
+        auto& owner = authority.owner;
         if (owner.token.empty() || (refresh && session.token == owner.token))
-        { owner = control.open_owner(config.owner_id, config.ephemeral_owner); task_states.reset(); }
+        {
+            // Retry state spans brokers. Give it a local identity independent
+            // of the session token each remote authority chooses.
+            auto retry_session = pool::random_token();
+            owner = control.open_owner(authority.owner_id, authority.ephemeral);
+            authority.retry_session = std::move(retry_session);
+            if (!config.owner_brokers) task_states.reset();
+        }
         session = owner;
     }
     std::atomic<uint64_t> input_bytes{0}, output_bytes{0}, generations{0}, contributions{0}, codecs{0}, failures{0};
@@ -4275,12 +4403,14 @@ struct WorkerClient::Impl
         {
             cancel.deadline = std::min(cancel.deadline, Clock::now() + std::chrono::milliseconds(std::min(250u, config.task_timeout_ms)));
             cancel.check();
-            auto control = broker.with_deadline(cancel.deadline);
             pool::OwnerSession session; pool::Task shape; shape.compatibility = config.compatibility;
             shape.kind = config.generation_kind; shape.k = k; shape.strength = strength; shape.work_units = width;
             shape.resources.cpu_threads = config.generation_threads;
-            { auto lock = sequence_lock(cancel); prepare_session_locked(control, session, false); }
-            auto const best = bind_generation_paths(control, session) ? control.finite_packed_route(session, shape) : std::nullopt;
+            auto held = reserve_broker(shape, {});
+            if (!held) return {};
+            auto& peer = *held->peer; auto control = peer.broker.with_deadline(cancel.deadline);
+            { auto lock = sequence_lock(peer, cancel); prepare_session_locked(peer, control, session, false); }
+            auto const best = bind_generation_paths(peer, control, session) ? control.finite_packed_route(session, shape) : std::nullopt;
             if (best)
                 for (auto const& route : roster.routes)
                     if (route.identity == best->first) return WorkerPackedRoute{route, best->second};
@@ -4288,13 +4418,13 @@ struct WorkerClient::Impl
         catch (std::exception const&) {} // Advisory placement does not own the real lease.
         return {};
     }
-    bool bind_generation_paths(pool::BrokerClient& control, pool::OwnerSession const& session)
+    bool bind_generation_paths(Authority& peer, pool::BrokerClient& control, pool::OwnerSession const& session)
     {
         if (!config.generation_path) return true;
         try
         {
             std::shared_ptr<pool::GenerationRoster const> roster;
-            { std::lock_guard lock(planning_mutex); roster = generation_capacity.value.roster; }
+            { std::lock_guard lock(authorities_mutex); roster = peer.capacity.roster; }
             pool::BrokerClient::GenerationPaths paths;
             if (roster && roster->complete) for (auto const& route : roster->routes)
                 if (pool::numeric_host(route.endpoint.host))
@@ -4305,10 +4435,10 @@ struct WorkerClient::Impl
                         paths.emplace_back(route.identity, config.generation_path(route, local, adapter));
                     }
                     catch (...) {} // A missing route can still take ordinary leases.
-            std::lock_guard lock(paths_mutex);
-            if (paths_session == session.token && generation_paths == paths) return true;
+            std::lock_guard lock(peer.paths_mutex);
+            if (peer.paths_session == session.token && peer.generation_paths == paths) return true;
             if (control.generation_paths(session, paths))
-            { paths_session = session.token; generation_paths = std::move(paths); }
+            { peer.paths_session = session.token; peer.generation_paths = std::move(paths); }
             return true; // An older broker has no cross-job origin to invalidate.
         }
         catch (...) { return false; } // Do not apply the previous origin if this update failed.
@@ -4391,6 +4521,7 @@ struct WorkerClient::Impl
     struct Connection
     {
         Impl& impl;
+        std::shared_ptr<BrokerReservation> reservation;
         pool::BrokerClient control;
         pool::Lease lease;
         pool::OwnerSession session;
@@ -4466,8 +4597,10 @@ struct WorkerClient::Impl
                     if (operation != Operation::Encode && impl.config.generation_failed)
                         try { impl.config.generation_failed(value, reason); } catch (...) {}
                 }
-                if (declined || retry_same_worker) try { impl.cleanup_control().cancel(session, lease.task.task_id, lease.task.attempt); } catch (...) {}
-                else if (!resource_rejected) try { impl.cleanup_control().abandon(lease); } catch (...) {}
+                auto const& peer = *reservation->peer;
+                auto cleanup = worker_detail::cleanup_control(peer.broker, peer.route.tls);
+                if (declined || retry_same_worker) try { cleanup.cancel(session, lease.task.task_id, lease.task.attempt); } catch (...) {}
+                else if (!resource_rejected) try { cleanup.abandon(lease); } catch (...) {}
             }
         }
         void check_frame(pool::Frame const& frame)
@@ -4522,6 +4655,16 @@ struct WorkerClient::Impl
                 impl.receiver_ns.fetch_add(generation.receiver_ns); impl.frame_read_ns.fetch_add(generation.frame_read_ns);
             }
             impl.observed(value, lease.endpoint, planning_selection, path);
+            if (impl.config.owner_brokers && operation != Operation::Encode && service > 0 && value.work_units)
+            {
+                std::lock_guard lock(impl.authorities_mutex);
+                auto& peer = *reservation->peer;
+                auto sample = static_cast<long double>(service) / value.work_units;
+                bool const same_shape = peer.measured_k == lease.task.k && peer.measured_strength == lease.task.strength &&
+                    peer.measured_output == lease.task.generation_output;
+                peer.member_ns = same_shape ? (3 * peer.member_ns + sample) / 4 : sample;
+                peer.measured_k = lease.task.k; peer.measured_strength = lease.task.strength; peer.measured_output = lease.task.generation_output;
+            }
             if (options.observe) try { options.observe(value); } catch (...) {}
         }
     };
@@ -4533,7 +4676,6 @@ struct WorkerClient::Impl
                                       FailedGpuGeneration const* failed_gpu = nullptr)
     {
         auto const begin = Clock::now();
-        auto control = broker.with_deadline(cancel.deadline);
         pool::Task task; task.task_id = identity.task_id.empty() ? pool::random_token() : identity.task_id;
         require(task.task_id.size() <= 256 && identity.attempt, "invalid compute task identity");
         task.kind = kind; task.k = k; task.strength = strength; task.work_units = work_units;
@@ -4543,6 +4685,13 @@ struct WorkerClient::Impl
         task.compatibility = kind == pool::Kind::Pack ? config.codec_compatibility : config.compatibility;
         task.resources.cpu_threads = kind == pool::Kind::Pack ? 1 : config.generation_threads;
         task.resources.host_bytes = host_bytes; task.resources.slots = 1;
+        if (config.owner_brokers && broker_routes().size() > 1) (void)capacity(k, strength, cancel.deadline);
+        auto const preferred = options.publication ? options.publication->route.identity :
+            options.packed_route ? options.packed_route->route.identity : std::string{};
+        auto held = reserve_broker(task, preferred);
+        if (!held) throw WorkerTaskDeclined();
+        auto control = held->peer->broker.with_deadline(cancel.deadline);
+        auto cleanup_control = [&] { return worker_detail::cleanup_control(held->peer->broker, held->peer->route.tls); };
         std::optional<pool::Lease> lease;
         pool::OwnerSession session;
         std::shared_ptr<worker_detail::TaskState> state;
@@ -4550,22 +4699,56 @@ struct WorkerClient::Impl
         auto acquire = [&]
         {
             auto horizon = options.other_work_until;
-            if (horizon != Clock::time_point{} && horizon <= Clock::now() && !bind_generation_paths(control, session))
+            if (horizon != Clock::time_point{} && horizon <= Clock::now() && !bind_generation_paths(*held->peer, control, session))
                 horizon = {};
             return control.acquire(session, task, horizon);
         };
         auto submit = [&](bool refresh)
         {
-            auto lock = sequence_lock(cancel);
-            prepare_session_locked(control, session, refresh);
-            state = task_states.acquire(identity, session.token);
+            auto lock = sequence_lock(*held->peer, cancel);
+            prepare_session_locked(*held->peer, control, session, refresh);
+            state = task_states.acquire(identity, held->peer->retry_session);
             task.sequence = state->sequence; task.attempt = std::max(identity.attempt, state->next_attempt);
             require(task.attempt < UINT64_MAX, "compute task attempt exhausted"); state->next_attempt = task.attempt + 1;
             submitted = true; lease = acquire();
         };
+        auto change_broker = [&](bool disconnected)
+        {
+            if (!config.owner_brokers || broker_routes().size() < 2) return false;
+            (void)capacity(k, strength, cancel.deadline);
+            std::vector<std::shared_ptr<Authority>> tried;
+            std::exception_ptr failure;
+            for (;;)
+            {
+                tried.push_back(held->peer);
+                auto next = reserve_broker(task, preferred, tried);
+                if (!next) { if (failure) std::rethrow_exception(failure); return false; }
+                {
+                    std::lock_guard lock(authorities_mutex);
+                    auto const& offer = next->peer->capacity;
+                    auto const width = independent ? offer.availability.independent_batch : offer.batch;
+                    if (!disconnected && (!offer.control_ns || (kind == pool::Kind::Pack ? !offer.availability.codec_available :
+                        !offer.slots || width < task.work_units || (offer.availability.admission && !offer.availability.admission->available_slots))))
+                        return false;
+                }
+                // No Work frame has been sent. An unacknowledged cancellation
+                // leaves at most an unused, expiring reservation on the old broker.
+                if (submitted) try { cleanup_control().cancel(session, task.task_id, task.attempt); }
+                catch (pool::TransientTransport const&) {}
+                held = std::move(next); control = held->peer->broker.with_deadline(cancel.deadline);
+                submitted = false; session = {};
+                try
+                {
+                    try { submit(false); } catch (pool::StaleOwnerSession const&) { submit(true); }
+                    return true;
+                }
+                catch (pool::TransientTransport const&) { cancel.check(); failure = std::current_exception(); disconnected = true; }
+            }
+        };
         try
         {
-            try { submit(false); } catch (pool::StaleOwnerSession const&) { submit(true); }
+            try { try { submit(false); } catch (pool::StaleOwnerSession const&) { submit(true); } }
+            catch (pool::TransientTransport const&) { if (!change_broker(true)) throw; }
             auto next_hint = Clock::now();
             while (!lease)
             {
@@ -4586,6 +4769,11 @@ struct WorkerClient::Impl
                     }
                 }
                 if (failed_gpu) throw WorkerGenerationFailed(failed_gpu->what());
+                if (Clock::now() >= next_hint && change_broker(false))
+                {
+                    next_hint = Clock::now() + std::chrono::seconds(1);
+                    continue;
+                }
                 if (operation != Operation::Encode && Clock::now() >= next_hint)
                 {
                     auto const current = capacity(k, strength, cancel.deadline);
@@ -4622,6 +4810,7 @@ struct WorkerClient::Impl
                 cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 try { lease = acquire(); }
                 catch (pool::StaleOwnerSession const&) { submit(true); }
+                catch (pool::TransientTransport const&) { if (!change_broker(true)) throw; }
             }
             cancel.check();
         }
@@ -4631,7 +4820,7 @@ struct WorkerClient::Impl
             if (submitted) try { cleanup_control().cancel(session, task.task_id, task.attempt); } catch (...) {}
             throw;
         }
-        auto connection = std::unique_ptr<Connection>(new Connection{*this, std::move(control), *lease, session, state, {}, begin, operation});
+        auto connection = std::unique_ptr<Connection>(new Connection{*this, held, std::move(control), *lease, session, state, {}, begin, operation});
         if (operation != Operation::Encode && config.generation_capacity_changed)
             (void)capacity(k, strength, cancel.deadline, &*lease);
         require(lease->task.generation_output == task.generation_output && lease->task.independent_members == independent,
@@ -4651,14 +4840,14 @@ struct WorkerClient::Impl
             {
                 bool const concrete = task.kind == pool::Kind::GenerateAny ?
                     (lease->task.kind == pool::Kind::GenerateCpu || lease->task.kind == pool::Kind::GenerateGpu) : lease->task.kind == task.kind;
-                if (lease->owner_identity != pool::certificate_identity(config.tls.cert_file) || lease->owner_id != config.owner_id ||
+                if (lease->owner_identity != pool::certificate_identity(held->peer->route.tls.cert_file) || lease->owner_id != held->peer->owner_id ||
                     lease->owner_session != session.token || lease->owner_generation != session.generation ||
                     lease->task.task_id != task.task_id || lease->task.attempt != task.attempt || lease->task.sequence != task.sequence ||
                     lease->task.k != task.k || lease->task.strength != task.strength || lease->task.work_units != task.work_units ||
                     lease->task.compatibility != task.compatibility || lease->task.chunk_count != task.chunk_count ||
                     lease->task.max_output_bytes != task.max_output_bytes || !concrete)
                     throw WorkerAdmissionRejected("compute lease differs from its authenticated owner request");
-                auto tls = config.tls; tls.deadline = std::min(tls.deadline, cancel.deadline);
+                auto tls = held->peer->route.tls; tls.deadline = std::min(tls.deadline, cancel.deadline);
                 WorkerStatus status;
                 try { status = connection->local_direct ? connection->local_service->status() : WorkerService::remote_status(lease->endpoint, tls); }
                 catch (pool::TransientTransport const&) { throw; }
@@ -4677,7 +4866,7 @@ struct WorkerClient::Impl
         }
         catch (...) { connection->declined = true; throw; }
         if (connection->local_direct) return connection;
-        auto tls = config.tls; tls.deadline = std::min(tls.deadline, cancel.deadline);
+        auto tls = held->peer->route.tls; tls.deadline = std::min(tls.deadline, cancel.deadline);
         tls.generation_timing = kind != pool::Kind::Pack;
         auto const start_connect = Clock::now();
         connection->channel = pool::Channel::connect(lease->endpoint, tls, lease->worker_identity);
@@ -5365,10 +5554,13 @@ std::shared_ptr<WorkerPublication> WorkerClient::publication_route(uint8_t k, ui
     try
     {
         WorkerCancellation cancel; cancel.deadline = Clock::now() + std::chrono::milliseconds(std::min(250u, impl.config.task_timeout_ms));
-        auto control = impl.broker.with_deadline(cancel.deadline); pool::OwnerSession session;
-        { auto lock = impl.sequence_lock(cancel); impl.prepare_session_locked(control, session, false); }
+        pool::OwnerSession session;
         pool::Task task; task.compatibility = impl.config.compatibility; task.kind = impl.config.generation_kind;
         task.k = k; task.strength = strength; task.work_units = ids.size(); task.resources.cpu_threads = impl.config.generation_threads;
+        auto held = impl.reserve_broker(task, capacity.roster->routes.front().identity);
+        if (!held) return {};
+        auto& peer = *held->peer; auto control = peer.broker.with_deadline(cancel.deadline);
+        { auto lock = impl.sequence_lock(peer, cancel); impl.prepare_session_locked(peer, control, session, false); }
         auto const confirmed = control.publication_route(session, task); auto const& r = capacity.roster->routes.front();
         if (!confirmed || confirmed->identity != r.identity || confirmed->instance != r.instance || confirmed->endpoint != r.endpoint ||
             !pool::numeric_host(r.endpoint.host)) return {};
@@ -5414,27 +5606,123 @@ WorkerGenerationCapacity WorkerClient::Impl::capacity(uint8_t k, uint8_t strengt
         before = planning.selections();
     }
     WorkerGenerationCapacity result;
-    try
+    auto peers = broker_routes();
+    auto until = std::min(deadline, Clock::now() + std::chrono::milliseconds(250));
+    std::shared_ptr<pool::GenerationRoster> roster;
+    std::set<std::string> observed_pools;
+    bool full_admission = true;
+    if (peers.size() > 1)
     {
-        WorkerCancellation cancel; cancel.deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(250));
-        auto control = broker.with_deadline(cancel.deadline);
+        roster = std::make_shared<pool::GenerationRoster>();
+        result.availability.codec_available = result.availability.concurrent_codec = false;
+    }
+    size_t const first = next_capacity_peer % peers.size();
+    for (size_t index = 0; index < peers.size(); ++index)
+    {
+        auto now = Clock::now();
+        if (now >= until) break;
+        next_capacity_peer = (first + index + 1) % peers.size();
+        auto& peer = *peers[(first + index) % peers.size()];
+        WorkerGenerationCapacity reading;
+        // Allow time for an initial TLS handshake regardless of pool count.
+        // Resume at the next broker on the next refresh if one is slow.
+        WorkerCancellation cancel;
+        auto const slice = (until - now) / int64_t(peers.size() - index);
+        cancel.deadline = std::min(until, now + std::max<Clock::duration>(slice, std::chrono::milliseconds(50)));
+        auto control = peer.broker.with_deadline(cancel.deadline);
         pool::OwnerSession session;
         pool::Task prototype; prototype.compatibility = config.compatibility;
         prototype.kind = config.generation_kind; prototype.k = k; prototype.strength = strength;
         prototype.resources.cpu_threads = config.generation_threads;
         auto query = [&](bool refresh)
         {
-            { auto lock = sequence_lock(cancel); prepare_session_locked(control, session, refresh); }
+            { auto lock = sequence_lock(peer, cancel); prepare_session_locked(peer, control, session, refresh); }
             auto const begin = Clock::now();
-            result.batch = control.generation_hint(session, prototype, &result.slots, &result.availability, config.codec_compatibility, &result.roster);
-            result.control_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
+            reading.batch = control.generation_hint(session, prototype, &reading.slots, &reading.availability, config.codec_compatibility, &reading.roster);
+            reading.control_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
         };
-        try { query(false); }
-        // Only a changed broker epoch revives an idle owner's advisory
-        // session. Polling cannot displace a replacement in this same epoch.
-        catch (pool::BrokerRestarted const&) { query(true); }
+        try
+        {
+            try { query(false); }
+            catch (pool::BrokerRestarted const&) { query(true); }
+        }
+        catch (std::exception const&) {} // Another pool can still supply useful work.
+        {
+            std::lock_guard lock(authorities_mutex);
+            peer.k = k; peer.strength = strength; peer.capacity = reading; peer.probe_failed = !reading.control_ns;
+            peer.capacity_until = Clock::now() + std::chrono::seconds(std::max<size_t>(3, peers.size() + 1));
+        }
     }
-    catch (std::exception const&) {} // An optional hint never owns the actual lease.
+    // This refresh owns the only writer of per-broker capacity. Reuse the
+    // most recent matching observation for peers awaiting their next turn.
+    for (auto const& item : peers)
+    {
+        auto const& peer = *item;
+        if (peer.k != k || peer.strength != strength || Clock::now() >= peer.capacity_until) continue;
+        auto const& reading = peer.capacity;
+        if (!roster) { result = reading; continue; }
+        if (!reading.control_ns) continue;
+        result.control_ns = std::max(result.control_ns, reading.control_ns);
+        result.batch = std::max(result.batch, reading.batch);
+        auto& a = result.availability;
+        auto const& b = reading.availability;
+        a.codec_available |= b.codec_available; a.concurrent_codec |= b.concurrent_codec;
+        a.independent_batch = std::max(a.independent_batch, b.independent_batch);
+        bool const same_pool = !observed_pools.insert(peer.route.tls.membership_directory).second;
+        bool const exact_overlap = roster->complete && reading.roster && reading.roster->complete;
+        uint64_t shared_slots = 0;
+        uint32_t shared_workers = 0;
+        if (reading.roster)
+        {
+            roster->complete &= reading.roster->complete;
+            for (auto const& r : reading.roster->routes)
+            {
+                auto known = std::find_if(roster->routes.begin(), roster->routes.end(), [&](auto const& saved)
+                { return saved.identity == r.identity && saved.instance == r.instance; });
+                if (known != roster->routes.end())
+                {
+                    shared_slots += std::max(r.cpu_slots, r.gpu_slots); ++shared_workers;
+                    continue;
+                }
+                if (roster->routes.size() == pool::max_status_page_size) roster->complete = false;
+                else roster->routes.push_back(r);
+            }
+            for (auto const& gpu : reading.roster->recovering_gpus)
+                if (roster->recovering_gpus.size() < pool::max_status_page_size &&
+                    std::find(roster->recovering_gpus.begin(), roster->recovering_gpus.end(), gpu) == roster->recovering_gpus.end())
+                    roster->recovering_gpus.push_back(gpu);
+        }
+        else roster->complete = false;
+        // A helper may register with several brokers in its pool. Deduct the
+        // largest possible overlap at this width. Older aggregate reports
+        // still establish a floor when the individual offers are unknown.
+        auto combine = [&](uint32_t existing, uint32_t reported, uint64_t overlap)
+        {
+            uint64_t extra = reported;
+            if (same_pool) extra -= std::min(extra, overlap);
+            return std::max(reported, uint32_t(std::min<uint64_t>(UINT32_MAX, existing + extra)));
+        };
+        if (!exact_overlap) { shared_slots = UINT32_MAX; shared_workers = UINT32_MAX; }
+        result.slots = combine(result.slots, reading.slots, shared_slots);
+        for (size_t width = 1; width < a.independent_slots.size(); ++width)
+            a.independent_slots[width] = combine(a.independent_slots[width], b.independent_slots[width], shared_slots);
+        full_admission &= b.admission.has_value();
+        if (b.admission)
+        {
+            if (!a.admission) a.admission = b.admission;
+            else
+            {
+                auto& total = *a.admission; auto const& observed = *b.admission;
+                total.eligible = combine(total.eligible, observed.eligible, shared_workers);
+                total.registered = std::max(total.eligible, combine(total.registered, observed.registered, UINT32_MAX));
+                total.available_slots = combine(total.available_slots, observed.available_slots, shared_slots);
+                total.other_owner_tasks = combine(total.other_owner_tasks, observed.other_owner_tasks, UINT32_MAX);
+                for (size_t i = 0; i < total.waiting.size(); ++i) total.waiting[i] = combine(total.waiting[i], observed.waiting[i], UINT32_MAX);
+            }
+        }
+    }
+    if (result.control_ns && roster) result.roster = std::move(roster);
+    if (!full_admission) result.availability.admission.reset();
     bool changed;
     {
         std::lock_guard lock(planning_mutex);
@@ -5654,8 +5942,9 @@ uint64_t WorkerClient::memory_bytes()
     // Also reserve hash nodes/buckets (including replacement growth), shared
     // retry records and allocator overhead. Session TLS is per-call.
     // Bound the retained route strings/rows and their replacement snapshot.
+    // Each retry cache key also carries its 64-byte local session and separator.
     return sizeof(Impl) + 2 * (65536 + pool::max_status_page_size * (sizeof(pool::GenerationRoute) + 256)) +
         pool::BrokerClient::memory_bytes() + uint64_t(worker_detail::TaskRegistry::maximum) *
-        (sizeof(worker_detail::TaskState) + sizeof(worker_detail::RetryHandle) + sizeof(std::shared_ptr<worker_detail::TaskState>) + 1024);
+        (sizeof(worker_detail::TaskState) + sizeof(worker_detail::RetryHandle) + sizeof(std::shared_ptr<worker_detail::TaskState>) + 1024 + 65);
 }
 } // namespace group_grow

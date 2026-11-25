@@ -9,6 +9,7 @@
 
 #ifdef XCHPLOT2_GROUP_COMMANDS
 #include "group_commands.hpp"
+#include "compute_pairing.hpp"
 #endif
 
 namespace
@@ -37,7 +38,9 @@ void help(bool all)
     std::cout <<
 #ifdef XCHPLOT2_GROUP_COMMANDS
         "Usage: xchplot2 compute worker [OPTIONS]\n"
-        "  Uses saved pool membership and discovers plotting hosts on the LAN.\n"
+        "  Finds a nearby pool on first use, then offers compute until stopped.\n"
+        "  --pool ID               select a pool for first-time pairing\n"
+        "  --name NAME             name shown to the approving pool owner\n"
         "  --join INVITATION       enroll and run this foreground worker for active plotting jobs\n"
         "  --broker HOST:PORT      direct broker; repeat for additional brokers\n"
         "  --directory DIR         saved compute setup directory\n"
@@ -90,6 +93,7 @@ int main(int argc, char** argv)
         bool observe_farming = false;
 #ifdef XCHPLOT2_GROUP_COMMANDS
         std::filesystem::path invitation;
+        std::string selector, name;
 #endif
         std::vector<std::string> interfaces;
         bool discover = true, discovery_set = false, backend_set = false, brokers_set = false;
@@ -105,6 +109,8 @@ int main(int argc, char** argv)
             if (option == "--broker") config.brokers.push_back(group_grow::pool::parse_endpoint(value));
             else if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value));
 #ifdef XCHPLOT2_GROUP_COMMANDS
+            else if (option == "--pool") selector = value;
+            else if (option == "--name") name = value;
             else if (option == "--join")
             {
                 if (!invitation.empty() || !*value) throw std::runtime_error("--join requires one invitation file");
@@ -160,14 +166,30 @@ int main(int argc, char** argv)
 #ifdef XCHPLOT2_GROUP_COMMANDS
         if (!invitation.empty())
         {
+            if (!selector.empty()) throw std::runtime_error("choose a private invitation or a pool ID for pairing");
             if (!config.tls.ca_file.empty() || !config.tls.cert_file.empty() || !config.tls.key_file.empty())
                 throw std::runtime_error("--join cannot be combined with explicit TLS credentials");
-            identity = group_grow::pool::join_pool(invitation, directory.empty() ? group_grow::pool::pool_directory() : directory, true);
+            identity = group_grow::pool::join_pool(invitation, directory.empty() ? group_grow::pool::pool_directory() : directory,
+                group_grow::pool::JoinMode::Reuse);
             if (!output.quiet) std::cerr << "Using saved enrollment for " << identity->name
                 << ". Delete the transferred invitation copies after joining.\n";
         }
         else if (config.tls.ca_file.empty() && config.tls.cert_file.empty() && config.tls.key_file.empty())
-            identity = group_grow::pool::load_pool(directory.empty() ? group_grow::pool::pool_directory() : directory);
+        {
+            auto enrollment = directory.empty() ? group_grow::pool::pool_directory() : directory;
+            identity = group_grow::pool::load_pool(enrollment);
+            if (!identity)
+            {
+                group_grow::pool::ComputeDefaults defaults; defaults.interfaces = interfaces; defaults.discovery = discover; defaults.worker_port = 18445;
+                if (!config.brokers.empty())
+                    defaults.broker = group_grow::pool::endpoint_text(config.brokers.front());
+                identity = pos2gpu::pair_compute_machine(enrollment, defaults, name.empty() ? pos2gpu::compute_machine_name() : name, "worker", selector);
+                if (!output.quiet) std::cerr << "Enrolled in pool " << identity->pool_id.substr(0, 12)
+                    << ". To offer compute at login, use xchplot2 compute setup --role worker.\n";
+            }
+        }
+        if (!selector.empty() && (!identity || !identity->pool_id.starts_with(selector)))
+            throw std::runtime_error("worker enrollment does not match --pool");
 #endif
         std::shared_ptr<group_grow::pool::ComputeDiscovery> discovery;
         std::unique_ptr<group_grow::pool::ComputeDiscovery> advertisement;
@@ -199,10 +221,14 @@ int main(int argc, char** argv)
                 config.discover_brokers = [discovery] { return discovery->brokers(); };
                 if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
             }
-            group_grow::default_worker_resources(config);
+            if (brokers_set) group_grow::default_worker_resources(config);
+            else group_grow::fit_worker_broker_budget(config);
         }
+        else if (config.tls.ca_file.empty() && config.tls.cert_file.empty() && config.tls.key_file.empty())
+            throw std::runtime_error("this helper is not enrolled. Run xchplot2 compute discover to find nearby pools. "
+                "Ask the pool operator for an invitation, then use xchplot2 compute worker --join FILE here, or xchplot2 compute setup FILE for a background worker");
         else if (discovery_set && discover)
-            throw std::runtime_error("LAN discovery needs saved pool membership; use compute setup on a plotting host or compute setup INVITATION on a helper");
+            throw std::runtime_error("automatic worker discovery requires saved enrollment; supply a direct broker with explicit TLS credentials");
         if ((!identity && (config.brokers.empty() || !config.listen.port)) || config.tls.ca_file.empty() ||
             config.tls.cert_file.empty() || config.tls.key_file.empty())
             throw std::runtime_error("worker needs saved pool membership, or explicit broker/listen endpoints and CA/cert/key");

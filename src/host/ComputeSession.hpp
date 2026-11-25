@@ -1,4 +1,5 @@
 #pragma once
+#include "host/ComputeIdentity.hpp"
 #include "host/GroupOptions.hpp"
 #include <chrono>
 #include <memory>
@@ -6,9 +7,43 @@
 namespace group_grow { struct WorkerConfig; class WorkerService; class CodecScheduler; }
 namespace pos2gpu
 {
+struct PendingPoolPairing
+{
+    group_grow::pool::PairingRequest request;
+    group_grow::pool::Endpoint broker;
+};
+class PoolPairings
+{
+public:
+    PoolPairings(group_grow::pool::PoolIdentity identity, std::vector<group_grow::pool::Endpoint> direct, bool browse);
+    ~PoolPairings();
+    std::vector<PendingPoolPairing> pending(std::chrono::steady_clock::time_point deadline);
+    void decide(PendingPoolPairing const&, bool approve, std::string_view code);
+    bool browsing() const;
+    std::string const& diagnostic() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+// Reuse the same saved routes and discovery policy in a running job and in
+// read-only status. Each route carries the credentials for its own authority.
+class AdditionalPlottingPools
+{
+public:
+    explicit AdditionalPlottingPools(std::filesystem::path directory);
+    ~AdditionalPlottingPools();
+    std::vector<group_grow::pool::OwnerBrokerRoute> brokers();
+    std::vector<group_grow::pool::PoolIdentity> const& members() const;
+    std::vector<group_grow::pool::PoolEnrollmentIssue> const& issues() const;
+    bool browsing() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 // Read-only resolution of saved membership and resource defaults. It neither
 // creates a pool nor starts any compute. Called before option validation.
 void prepare_group_compute(GroupOptions&);
+bool pinned_compute_broker(GroupOptions const&);
 bool saved_compute_available(std::filesystem::path const& directory = {});
 // Read-only construction of the same finalized offer used by the backend.
 // Saved membership, broker transport limits and default resources are resolved;
@@ -51,6 +86,8 @@ public:
     ComputeSession& operator=(ComputeSession const&) = delete;
     void offer_local(group_grow::WorkerConfig);
     std::shared_ptr<group_grow::WorkerService> local_worker() const;
+    std::vector<group_grow::pool::OwnerBrokerRoute> owner_brokers() const;
+    std::unique_ptr<PoolPairings> pairing_authority() const;
     // Total partition, including service baseline, only while this session
     // owns the worker identity and its startup/live allocations.
     uint64_t owned_worker_bytes() const;

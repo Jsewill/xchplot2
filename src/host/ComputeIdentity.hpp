@@ -46,9 +46,42 @@ std::filesystem::path pool_directory();
 std::optional<PoolIdentity> load_pool(std::filesystem::path const&);
 PoolIdentity create_pool(std::filesystem::path const&, std::string const& name);
 void invite_pool(PoolIdentity const&, std::filesystem::path const& invitation, std::string const& name);
-PoolIdentity join_pool(std::filesystem::path const& invitation, std::filesystem::path const& directory, bool reuse_matching = false);
+enum class JoinMode { Create, Reuse, AddPool };
+PoolIdentity join_pool(std::filesystem::path const& invitation, std::filesystem::path const& directory,
+    JoinMode = JoinMode::Create, ComputeDefaults const& initial = {});
+struct PoolEnrollmentIssue { std::string pool_id, reason; };
+std::vector<PoolIdentity> additional_plotting_pools(std::filesystem::path const& directory, std::vector<PoolEnrollmentIssue>&);
 void configure_pool(PoolIdentity const&, ComputeDefaults const&);
 void validate_compute_defaults(ComputeDefaults const&);
+// Pairing carries a signed public-key request and an authority-signed
+// decision. Only the applicant holds its key. Its polling ticket is shared
+// with the selected broker over the pairing TLS connection.
+struct PairingRequest
+{
+    std::string pool_id, name, purpose, digest, reference, binding, commitment;
+    uint64_t expires = 0;
+    std::vector<uint8_t> encoded;
+};
+struct PairingApplicant
+{
+    PairingRequest request;
+    std::string private_key, ticket, code;
+    std::filesystem::path pending;
+};
+struct PairingDeclined : std::runtime_error { using std::runtime_error::runtime_error; };
+inline constexpr uint32_t policy_limit = 262144, pairing_request_limit = 2048, pairing_decision_limit = 4096;
+inline constexpr uint32_t pairing_query_limit = 4 + 64 + 4 + pairing_request_limit;
+inline constexpr uint32_t pairing_reply_limit = 1 + 4 + pairing_decision_limit + 4 + policy_limit;
+enum class PairingReply : uint8_t { Pending, Decided, Error };
+PairingRequest read_pairing_request(std::span<uint8_t const>, std::string const& pool_id);
+PairingApplicant prepare_pairing(std::filesystem::path const& directory, std::string const& pool_id,
+    std::string const& name, std::string const& purpose);
+bool matches_pairing_code(PairingRequest const&, std::string_view code);
+std::vector<uint8_t> decide_pairing(PoolIdentity const&, PairingRequest const&, bool approve, std::string_view code = {});
+std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest const&, std::span<uint8_t const>, std::string_view applicant_code = {});
+PoolIdentity finish_pairing(PairingApplicant const&, std::filesystem::path const&, JoinMode, ComputeDefaults const&,
+    std::string const& ca_pem, std::span<uint8_t const> decision, std::span<uint8_t const> policy);
+std::string public_pool_authority(PoolIdentity const&);
 bool load_bundled_tls_identity(TlsOptions const&, SSL_CTX*);
 std::vector<PoolMember> pool_members(PoolIdentity const&);
 void revoke_pool_member(PoolIdentity const&, std::string const& node);
