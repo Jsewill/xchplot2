@@ -386,10 +386,10 @@ class DashboardJob
             changed_supply = joined || left || slots != last_slots_ || std::any_of(routes.begin(), routes.end(),
                 [&](auto const& route) { return std::find(previous_routes_.begin(), previous_routes_.end(), route) == previous_routes_.end(); });
             if (joined)
-                change = (joined == 1 ? first : std::to_string(joined) + " helpers") + " now eligible for new work";
+                change = (joined == 1 ? first : std::to_string(joined) + " workers") + " now eligible for new work";
             if (left)
                 change += (change.empty() ? "" : ". ") + std::to_string(left) +
-                          (left == 1 ? " helper left the eligible pool" : " helpers left the eligible pool");
+                          (left == 1 ? " worker left the eligible pool" : " workers left the eligible pool");
         }
         if (fill_forecast_ && changed_supply)
         {
@@ -400,7 +400,7 @@ class DashboardJob
             fill_pool_changed_ = true; schedule_at_ = {};
         }
         if (change.empty() && registered && registered_ && *registered > *registered_)
-            change = "Helper registered. Waiting for an eligible assignment.";
+            change = "Worker registered. Waiting for an eligible assignment.";
         registered_ = registered;
         admission_rows_ = std::move(admission);
         previous_routes_ = routes;
@@ -601,7 +601,7 @@ class DashboardJob
                              [&](auto const& r) { return r.id == d.worker && r.instance == d.instance; }))
                 delivered(d, d.worker);
         frame.add(DashboardFrame::workers,
-                  shared ? "Press a for helper setup" : "Shared work requires an enrolled plotting host");
+                  shared ? "Press a for worker setup" : "Shared work requires an enrolled plotting host");
         if (decisions_.empty()) frame.add(DashboardFrame::decisions, "Waiting for a construction decision");
         for (auto it = decisions_.rbegin(); it != decisions_.rend(); ++it)
             frame.add(DashboardFrame::decisions, it->value, it->detail);
@@ -636,6 +636,9 @@ struct DashboardPairingDecision
 
 class DashboardTerminal
 {
+  public:
+    enum class PoolPicker { Dashboard, List, Lend, Plot, Remove };
+  private:
     std::mutex mutex_;
     bool enabled_ = false, input_ = false, screen_ = false, help_ = false, adding_ = false, details_ = false,
          filtering_ = false;
@@ -649,7 +652,8 @@ class DashboardTerminal
     std::string broker_policy_;
     std::optional<std::string> policy_change_;
     bool pairing_authority_ = false, declining_ = false, needs_code_ = true, choosing_policy_ = false;
-    bool pool_browser_available_ = false, browsing_pools_ = false, standalone_picker_ = false, require_join_ = false;
+    PoolPicker pool_picker_;
+    bool pool_browser_available_ = false, browsing_pools_ = false, standalone_picker_ = false;
     std::vector<pool::PoolChoice> pools_;
     std::string pool_cursor_, displayed_pool_, pool_status_, pool_notice_;
     std::optional<pool::PoolChoice> chosen_pool_;
@@ -735,9 +739,8 @@ class DashboardTerminal
         auto const* term = std::getenv("TERM");
         return term && std::string_view(term) == "dumb";
     }
-    enum class PoolPicker { Dashboard, List, Join };
     explicit DashboardTerminal(bool json, PoolPicker mode = PoolPicker::Dashboard) :
-        browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_), require_join_(mode == PoolPicker::Join)
+        pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
     {
         if (plain_terminal()) return;
 #ifdef _WIN32
@@ -910,7 +913,7 @@ class DashboardTerminal
                 }
                 else if ((c == '\r' || c == '\n') && cursor != pools_.end() && cursor->id == displayed_pool_)
                 {
-                    if (require_join_ && !cursor->selectable()) pool_notice_ = "Get a private invitation from the broker to enroll in this pool.";
+                    if ((pool_picker_ == PoolPicker::Lend || pool_picker_ == PoolPicker::Plot) && !cursor->selectable()) pool_notice_ = "Get a private invitation from the broker to enroll in this pool.";
                     else
                     {
                         chosen_pool_ = *cursor; browsing_pools_ = false;
@@ -1101,7 +1104,14 @@ class DashboardTerminal
         };
         if (browsing_pools_)
         {
-            line(standalone_picker_ ? "Choose a compute pool" : "Choose a pool for the helper");
+            switch (pool_picker_)
+            {
+            case PoolPicker::List: line("Choose a compute pool"); break;
+            case PoolPicker::Lend: line("Lend this machine to a pool"); break;
+            case PoolPicker::Plot: line("Use a pool for plotting"); break;
+            case PoolPicker::Remove: line("Remove a pool from plotting"); break;
+            case PoolPicker::Dashboard: line("Choose a pool for the worker"); break;
+            }
             auto selected = std::find_if(pools_.begin(), pools_.end(), [&](auto const& p) { return p.id == pool_cursor_; });
             auto index = selected == pools_.end() ? size_t(0) : size_t(selected - pools_.begin());
             auto room = std::max(1u, height > 5 ? height - 5 : 1u);
@@ -1167,20 +1177,21 @@ class DashboardTerminal
             wrap("Tab or 1-5 changes view. Up and Down select a row. Enter opens or closes its details.");
             wrap("/ filters the current view by name or detail. Type a search and press Enter. Use / then Enter to "
                  "show all rows.");
-            wrap("Press a to add a helper or review a pairing request.");
+            wrap("Press a to add a worker or review a pairing request.");
             wrap(attached ? "q or Ctrl-C closes this observer." : "q returns to progress. Ctrl-C stops plotting.");
         }
         else if (help_ && chosen_pool_ && !attached)
         {
             wrap(chosen_pool_->name + "  " + chosen_pool_->policy);
-            wrap(chosen_pool_->can_join ? "Run on the helper" : "Run on an enrolled helper");
-            wrap("xchplot2 compute worker --pool " + chosen_pool_->id);
-            if (!chosen_pool_->can_join) wrap("For a new helper, get a private invitation from this pool and run xchplot2 compute worker --join FILE.");
+            wrap(chosen_pool_->can_join ? "Run on the worker" : "Run on an enrolled worker");
+            wrap("xchplot2 compute join --pool " + chosen_pool_->id);
+            if (!chosen_pool_->can_join) wrap("For a new worker, get a private invitation from this pool and run xchplot2 compute join FILE.");
+            wrap("To use its workers on this plotting host: xchplot2 compute plotting add-pool " + chosen_pool_->id);
             wrap("b Browse pools   Enter Back");
         }
         else if (help_)
         {
-            if (!attached && pool_browser_available_) wrap("b Browse pools for a helper");
+            if (!attached && pool_browser_available_) wrap("b Browse pools for a worker");
             if (!attached && !broker_policy_.empty()) wrap("Broker enrollment: " + broker_policy_ + "   p Change");
             if (!attached && choosing_policy_)
             {
@@ -1219,15 +1230,15 @@ class DashboardTerminal
             else if (frame.sharing == DashboardFrame::Sharing::local)
             {
                 wrap("This job uses local compute.");
-                wrap("For the next shared job, run xchplot2 compute setup on the plotting host and use automatic "
+                wrap("For the next shared job, run xchplot2 compute create on the plotting host and use automatic "
                      "compute.");
             }
             else
             {
                 review_pairing_.clear();
-                wrap("Add a helper during plotting");
-                if (broker_policy_ == "invite") wrap("Create a private invitation with xchplot2 compute invite FILE --name NAME. On the helper run xchplot2 compute worker --join FILE.");
-                else wrap("On the helper run xchplot2 compute worker for this session, or xchplot2 compute setup --role worker for background service.");
+                wrap("Add a worker during plotting");
+                if (broker_policy_ == "invite") wrap("Create a private invitation with xchplot2 compute invite FILE --name NAME. On the worker run xchplot2 compute join FILE.");
+                else wrap("On the worker run xchplot2 compute join for this session, or xchplot2 compute join --background to keep lending at login.");
                 if (pairing_authority_ && !attached) wrap("Machines that need approval appear here.");
                 else wrap("The broker can review pending machines with xchplot2 compute approve.");
                 wrap("Open Workers to see registration and delivery.");
@@ -1274,7 +1285,7 @@ class DashboardTerminal
         else if (filtering_)
             line("Enter Apply  Ctrl-U Clear");
         else if (input_)
-            line(width >= 72   ? "1-5 Views  Arrows Browse  Enter Details  / Filter  a Add helper  ? Help  q Close"
+            line(width >= 72   ? "1-5 Views  Arrows Browse  Enter Details  / Filter  a Add worker  ? Help  q Close"
                  : width >= 35 ? "Tab Views  / Filter  a Add  ? Help  q Exit"
                                : "Tab Views  ? Help  q Exit");
         out << "\033[J";

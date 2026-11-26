@@ -216,7 +216,7 @@ public:
             {
                 auto member = pool::load_pool(directory.empty() ? pool::pool_directory() :
                     fs::path(reinterpret_cast<char8_t const*>(directory.c_str())));
-                if (member && !member->defaults.discovery) status_ = "LAN discovery is off. Use compute discover on the helper to browse.";
+                if (member && !member->defaults.discovery) status_ = "LAN discovery is off. Use compute discover on the worker to browse.";
                 else
                 {
                     pool::DiscoveryOptions options;
@@ -842,6 +842,7 @@ public:
     };
     std::vector<Device> devices;
     std::shared_ptr<group_grow::WorkerIdentityReservation> identity_reservation;
+    std::function<bool()> worker_handoff_requested;
     std::function<void(int, group_grow::WorkerLocalOffer const&)> gpu_health_changed;
     void refresh(Device& lane, uint8_t k, uint8_t strength, unsigned members)
     {
@@ -865,6 +866,11 @@ public:
     void publish_devices()
     {
         std::lock_guard lock(mutex_); published_ = true; released_.notify_all();
+    }
+    void start_devices(std::function<void()> start)
+    {
+        { std::lock_guard lock(startup_mutex_); start_ = std::move(start); }
+        (void)try_start();
     }
     std::shared_ptr<void> reserve_probe(uint64_t bytes)
     {
@@ -990,6 +996,7 @@ public:
 
     group_grow::WorkerGenerationCapacity capacity(uint8_t k, uint8_t strength)
     {
+        if (!try_start()) return {};
         std::lock_guard lock(mutex_);
         if (!published_) return {};
         auto const now = Clock::now();
@@ -1025,6 +1032,11 @@ public:
 
     std::unique_ptr<group_grow::WorkerLocalGrant> acquire(Shape shape, group_grow::WorkerCancellation const& cancel, bool wait)
     {
+        while (!try_start())
+        {
+            if (!wait) return {};
+            cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         std::unique_lock lock(mutex_);
         for (;;)
         {
@@ -1050,6 +1062,49 @@ public:
         }
     }
 private:
+    // A standalone worker or another plotting job can own these same devices.
+    // Keep remote work available and revisit the local reservation on demand.
+    std::mutex startup_mutex_;
+    std::function<void()> start_;
+    bool started_ = false, lending_ = false;
+    Clock::time_point retry_start_{}, check_lending_{};
+    bool try_start()
+    {
+        std::lock_guard lock(startup_mutex_);
+        if (!start_) return true;
+        auto const now = Clock::now();
+        if (worker_handoff_requested && now >= check_lending_)
+        {
+            bool const current = worker_handoff_requested();
+            if (started_ && lending_ && !current) publish_devices();
+            lending_ = current; check_lending_ = now + std::chrono::seconds(1);
+        }
+        if (lending_)
+        {
+            if (!started_) return false;
+            std::vector<Device> retiring;
+            {
+                std::lock_guard state(mutex_);
+                published_ = false; hint_until_ = {};
+                if (probe_cpus_ || std::any_of(devices.begin(), devices.end(), [](auto const& lane) { return lane.held.slots; }))
+                    return false;
+                retiring.swap(devices);
+            }
+            // Join GPU threads outside the admission mutex. Release the
+            // machine identity only after all retained buffers are gone.
+            for (auto& lane : retiring) lane.service->stop();
+            retiring.clear(); identity_reservation.reset(); started_ = false;
+            return false;
+        }
+        if (started_) return true;
+        if (now < retry_start_) return false;
+        try { start_(); }
+        catch (group_grow::WorkerAlreadyRunning const&)
+        { retry_start_ = now + std::chrono::seconds(1); return false; }
+        started_ = true;
+        if (!worker_handoff_requested) start_ = {};
+        return true;
+    }
     struct Grant final : group_grow::WorkerLocalGrant
     {
         PrivateLocalSchedule& owner;
@@ -1107,7 +1162,7 @@ struct Backend
 
     static group_grow::pool::Kind pool_kind(Arguments const& args)
     {
-        if (args.local_compute) return group_grow::pool::Kind::GenerateAny;
+        if (args.local_compute && !args.local_devices.empty()) return group_grow::pool::Kind::GenerateAny;
         return args.backend == "cpu" ? group_grow::pool::Kind::GenerateCpu : args.backend == "gpu" ?
             group_grow::pool::Kind::GenerateGpu : group_grow::pool::Kind::GenerateAny;
     }
@@ -1302,10 +1357,10 @@ struct Backend
         {
             private_schedule = std::make_shared<PrivateLocalSchedule>(
                 unsigned(args.pool_offer_cpus), args.pool_offer_ram, unsigned(args.pool_offer_slots));
-            if (!args.pool_cert.empty())
-                try { private_schedule->identity_reservation = group_grow::WorkerService::reserve_identity(args.pool_cert); }
-                catch (group_grow::WorkerAlreadyRunning const&)
-                { throw std::runtime_error("the enrolled local worker already owns this host's compute offer; use its existing offer or stop it before selecting private devices"); }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            if (args.compute_session) private_schedule->worker_handoff_requested =
+                [session=args.compute_session] { return session->worker_handoff_requested(); };
+#endif
         }
         client.acquire_private_generation = [schedule=private_schedule](uint8_t k, uint8_t strength, unsigned members,
             group_grow::pool::GenerationOutput output, group_grow::WorkerCancellation const& cancel, bool wait)
@@ -1313,9 +1368,9 @@ struct Backend
         client.private_generation_capacity = [schedule=private_schedule](uint8_t k, uint8_t strength)
         { return schedule->capacity(k, strength); };
     }
-    void initialize_local(Arguments const& args, group_grow::WorkerClientConfig& client)
+    void initialize_local(Arguments const& args, group_grow::WorkerClientConfig& client, Identity const& identity)
     {
-        require(!args.protected_resources && !args.local_devices.empty(),
+        require(!args.protected_resources && !args.generation_devices().empty(),
             "multiple local producers require an ordinary construction job; migration uses its reviewed producer resources");
         require(cpu_scheduler && args.pool_offer_ram && args.pool_offer_cpus,
             "selected local producers have no shared CPU and RAM allowance");
@@ -1334,42 +1389,80 @@ struct Backend
             else if (offer.demand.slots)
                 std::osyncstream(std::cerr) << name << " GPU generation is available again\n";
         };
-        schedule->devices.reserve(args.local_devices.size());
-        uint64_t standing = 0;
-        for (auto const& device : args.local_devices)
+        group_grow::WorkerConfig base;
+        base.cpu_scheduler = cpu_scheduler; base.max_brokers = 1;
+        base.tls.max_frame_bytes = uint32_t(args.pool_frame_bytes);
+        base.max_task_bytes = sum(args.window, args.pool_frame_bytes);
+        base.task_timeout_ms = unsigned(args.pool_timeout_ms);
+        base.reserve_gpu_probe = [owner=schedule.get()](uint64_t bytes) { return owner->reserve_probe(bytes); };
+        schedule->start_devices([owner=schedule.get(), base=std::move(base), devices=args.generation_devices(),
+            certificate=args.pool_cert, automatic=args.local_devices.empty(), quiet=args.quiet, vram=args.pool_offer_vram,
+            k=uint8_t(identity.params.get_k()), strength=uint8_t(identity.params.get_strength())]
         {
-            group_grow::WorkerConfig config;
-            config.backend = pos2gpu::is_cpu_device(device.device) ? "cpu" : "gpu";
-            config.device = device.device; config.tier = device.tier;
-            config.cpu_affinity = device.cpu_affinity;
-            config.generation_threads = unsigned(device.cpu_affinity.empty() ? args.pool_offer_cpus :
-                std::min<uint64_t>(device.cpu_affinity.size(), args.pool_offer_cpus));
-            config.capacity = {config.generation_threads, 1, args.pool_offer_ram,
-                config.backend == "gpu" ? args.pool_offer_vram : 0};
-            config.cpu_scheduler = cpu_scheduler;
-            config.reserve_gpu_probe = [owner=schedule.get()](uint64_t bytes) { return owner->reserve_probe(bytes); };
-            config.max_brokers = 1; config.tls.max_frame_bytes = uint32_t(args.pool_frame_bytes);
-            config.max_task_bytes = sum(args.window, args.pool_frame_bytes);
-            config.task_timeout_ms = unsigned(args.pool_timeout_ms);
-            group_grow::default_worker_resources(config);
-            standing = sum(standing, group_grow::worker_service_baseline_bytes(config));
-            require(standing < args.pool_offer_ram,
-                "selected local producers exceed the RAM allowance. Increase --max-host-ram or select fewer devices");
-            // These devices serve only the storage owner. Helpers register
-            // independently at its broker, with their own physical budgets.
-            auto& lane = schedule->devices.emplace_back(); lane.selector = device.device;
-            lane.service = std::make_shared<group_grow::WorkerService>(std::move(config));
-        }
-        schedule->publish_devices();
-        if (!args.quiet)
-        {
-            std::cerr << "Local producers:";
-            for (auto const& device : args.local_devices) std::cerr << ' ' << pos2gpu::device_label(device.device);
-            std::cerr << ", " << args.pool_offer_ram << " shared buffer bytes, " << args.pool_offer_cpus << " shared CPU threads\n";
-        }
+            auto reservation = certificate.empty() ? nullptr : group_grow::WorkerService::reserve_identity(certificate);
+            std::vector<PrivateLocalSchedule::Device> lanes;
+            lanes.reserve(devices.size());
+            uint64_t standing = 0, minimum_task = 0, remaining_vram = vram;
+            for (auto const& device : devices)
+            {
+                auto config = base;
+                bool const cpu = pos2gpu::is_cpu_device(device.device);
+                if (!cpu && vram && !remaining_vram) continue;
+                config.backend = cpu ? "cpu" : "gpu";
+                config.device = device.device; config.tier = device.tier;
+                config.cpu_affinity = device.cpu_affinity;
+                config.generation_threads = config.cpu_affinity.empty() ? owner->cpus :
+                    std::min(unsigned(config.cpu_affinity.size()), owner->cpus);
+                config.capacity = {config.generation_threads, 1, owner->host_bytes, cpu ? 0 : remaining_vram};
+                try
+                {
+                    group_grow::default_worker_resources(config);
+                    auto const bytes = group_grow::worker_service_baseline_bytes(config);
+                    auto const room = owner->host_bytes - standing;
+                    if (automatic && bytes >= room) continue;
+                    require(bytes < owner->host_bytes - standing,
+                        "selected local producers exceed the RAM allowance. Increase --max-host-ram or select fewer devices");
+                    if (automatic && cpu)
+                    {
+                        auto demand = [&] { return group_grow::worker_cpu_task_bytes(k, strength, 1,
+                            config.max_task_bytes, config.generation_threads); };
+                        while (config.generation_threads > 1 && demand() > room - bytes) --config.generation_threads;
+                        if (demand() > room - bytes) continue;
+                        config.capacity.cpu_threads = config.generation_threads;
+                    }
+                    auto service = std::make_shared<group_grow::WorkerService>(std::move(config));
+                    if (automatic)
+                    {
+                        auto const offer = service->local_generation_offer(k, strength, 1);
+                        if (!offer.demand.slots && !offer.gpu_headroom_limited && offer.gpu_recovery.empty()) continue;
+                        if (offer.demand.host_bytes > room - bytes || (!offer.demand.host_bytes && minimum_task > room - bytes)) continue;
+                        if (offer.demand.host_bytes && (!minimum_task || offer.demand.host_bytes < minimum_task))
+                            minimum_task = offer.demand.host_bytes;
+                    }
+                    if (!cpu && vram) remaining_vram -= std::min(remaining_vram, service->status().hardware.partition.gpu_bytes);
+                    auto& lane = lanes.emplace_back(); lane.selector = device.device; lane.service = std::move(service);
+                    standing += bytes;
+                }
+                catch (std::exception const& error)
+                {
+                    if (!automatic || pos2gpu::is_cpu_device(device.device)) throw;
+                    if (!quiet) std::osyncstream(std::cerr) << "Local " << pos2gpu::device_label(device.device)
+                        << " unavailable: " << error.what() << '\n';
+                }
+            }
+            owner->devices = std::move(lanes);
+            if (!owner->devices.empty()) owner->identity_reservation = std::move(reservation);
+            owner->publish_devices();
+            if (!quiet && !owner->devices.empty())
+            {
+                std::osyncstream out(std::cerr); out << "Local producers:";
+                for (auto const& lane : owner->devices) out << ' ' << pos2gpu::device_label(lane.selector);
+                out << ", " << owner->host_bytes << " shared buffer bytes, " << owner->cpus << " shared CPU threads\n";
+            }
+        });
     }
 
-    void initialize_pool(Arguments const& args)
+    void initialize_pool(Arguments const& args, Identity const& identity)
     {
         require(!args.protected_resources || (args.compute_admit_worker && args.compute_admit_task),
             "protected network compute requires reviewed worker and authenticated task admission");
@@ -1381,7 +1474,7 @@ struct Backend
         if (!args.pool_broker.empty()) broker = group_grow::pool::parse_endpoint(args.pool_broker);
         broker.server_name = args.pool_server_name;
         group_grow::WorkerClientConfig client;
-        if (args.local_compute) initialize_local(args, client);
+        if (args.local_compute) initialize_local(args, client, identity);
         else if (args.pool_offer_ram)
         {
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -1570,7 +1663,7 @@ struct Backend
                                     std::chrono::steady_clock::time_point other_work_until = {},
                                     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max())
     {
-        auto const k = uint8_t(identity.params.get_k());
+        auto const k = uint8_t(identity.params.get_k()), strength = uint8_t(identity.params.get_strength());
         uint64_t const bound = fragment_bound(identity.params) / sizeof(uint64_t);
         std::optional<group_grow::CompactMemberReceiver> receiver;
         uint64_t received_count = 0;
@@ -1597,10 +1690,10 @@ struct Backend
         auto retry = [&]
         {
             receiver.reset(); received_count = 0; pool_retries.fetch_add(1);
-            if (acquire_pool_client()->local_available())
+            if (acquire_pool_client()->local_available(k, strength))
             {
                 cancel.check();
-                acquire_pool_client()->generate_local(k, uint8_t(identity.params.get_strength()), plot_id,
+                acquire_pool_client()->generate_local(k, strength, plot_id,
                     receive, cancel);
                 pool_local_fallbacks.fetch_add(1); return false;
             }
@@ -1613,7 +1706,7 @@ struct Backend
             require(attempt < UINT64_MAX, "pool task attempt exhausted"); task.attempt = ++attempt;
             try
             {
-                deltas_checked = acquire_pool_client()->generate(k, uint8_t(identity.params.get_strength()), plot_id,
+                deltas_checked = acquire_pool_client()->generate(k, strength, plot_id,
                     receive, cancel, task, other_work_until);
                 break;
             }
@@ -1629,9 +1722,9 @@ struct Backend
             {
                 receiver.reset(); received_count = 0;
                 if (++permanent_failures < 2) { pool_retries.fetch_add(1); continue; }
-                if (!acquire_pool_client()->local_available()) throw;
+                if (!acquire_pool_client()->local_available(k, strength)) throw;
                 cancel.check();
-                acquire_pool_client()->generate_local(k, uint8_t(identity.params.get_strength()), plot_id,
+                acquire_pool_client()->generate_local(k, strength, plot_id,
                     receive, cancel);
                 pool_local_fallbacks.fetch_add(1); break;
             }
@@ -1657,7 +1750,7 @@ struct Backend
     }
     static uint64_t pool_client_bytes(Arguments const& args)
     {
-        return sum(group_grow::WorkerClient::memory_bytes(), sum(product(args.local_devices.size(), 4096),
+        return sum(group_grow::WorkerClient::memory_bytes(), sum(product(args.generation_devices().size(), 4096),
             args.pool_broker.empty() ? 0 : group_grow::pool::Channel::memory_bytes(uint32_t(args.pool_frame_bytes))));
     }
 #endif
@@ -1732,7 +1825,7 @@ struct Backend
         mode = "cpu";
         if (fixture) { mode = "fixture"; return; }
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-        if (has_compute(args)) { initialize_pool(args); return; }
+        if (has_compute(args)) { initialize_pool(args, identity); return; }
 #endif
         if (args.backend == "cpu") { generation_overlap = false; return; }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -2255,7 +2348,7 @@ struct Producer
                         auto retry = [&]
                         {
                             reset(); backend.pool_retries.fetch_add(1);
-                            if (client->local_available())
+                            if (client->local_available(k, strength))
                             {
                                 local(); return false;
                             }
@@ -2290,7 +2383,7 @@ struct Producer
                                 // Admission rejection occurs before any output.
                                 // Repeating this exact batch cannot reduce its
                                 // codec scratch demand on the same executor.
-                                if (members > 1 || !client->local_available()) throw;
+                                if (members > 1 || !client->local_available(k, strength)) throw;
                                 local(); break;
                             }
                             catch (Interrupted const&) { throw; }
@@ -2298,7 +2391,7 @@ struct Producer
                             {
                                 reset();
                                 if (++permanent_failures < 2) { backend.pool_retries.fetch_add(1); continue; }
-                                if (!client->local_available()) throw;
+                                if (!client->local_available(k, strength)) throw;
                                 local(); break;
                             }
                         }
@@ -9176,6 +9269,15 @@ FarmingJob farming_arguments(Arguments& args)
         auto const* policy = job.preview ? &job.preview->preview.state : job.saved ? &*job.saved : nullptr;
         if (policy && (policy->version < 9 || !policy->shared_scratch_possible)) args.destination_temp = "off";
     }
+    if (!job.saved && args.construction == "external")
+    {
+        auto roots = args.temporary;
+        if (args.destination_temp != "off") for (auto const& path : job.directories)
+            add_destination_temporary(roots, args.destination_temp, path, group_grow::storage_device(path));
+        require(!roots.empty(), "fresh external construction requires --temp-dir PATH or an eligible --destination-temp directory");
+        // Use the writer's read-only scratch snapshot before publishing a plan or starting a job.
+        group_grow::ScratchPool scratch(roots, args.headroom, args.temporary_capacity);
+    }
     return job;
 }
 uint64_t farming_manifest_reservation(group_grow::FarmingState& state, uint64_t text_bytes, uint64_t alignment)
@@ -11219,7 +11321,7 @@ group_grow::farm::FarmInventory prepare_replot_setup(Arguments const& args)
         }
 #else
         if (profile.native.backend == "gpu" && profile.native.compute_owner_identity.empty())
-            compute_preparation.missing.push_back({"gpu", "native.backend", "GPU construction requires a GPU-enabled build or enrolled GPU helper."});
+            compute_preparation.missing.push_back({"gpu", "native.backend", "GPU construction requires a GPU-enabled build or enrolled GPU worker."});
 #endif
     }
     if (!args.farming_resource_settings.empty()) profile = apply_resource_settings(std::move(profile), args.farming_resource_settings);
@@ -13805,6 +13907,7 @@ void print_status_compute(std::ostream& out, StatusComputeObservation const& val
                 << ",\"authority_expired\":" << (live.authority_expired ? "true" : "false")
                 << ",\"certificate_expires\":" << json_string(live.certificate_expires) << ",\"authority_expires\":" << json_string(live.authority_expires)
                 << ",\"service_lifecycle\":" << json_string(live.service_lifecycle)
+                << ",\"worker_pool_id\":" << json_string(live.worker_pool_id)
                 << ",\"local_worker_intent\":" << json_string(live.local_worker_intent)
                 << ",\"local_worker_intent_action\":" << json_string(live.local_worker_intent_action)
                 << ",\"issues\":[";
@@ -13832,7 +13935,8 @@ void print_status_compute(std::ostream& out, StatusComputeObservation const& val
             if (!live.certificate_expires.empty()) out << "  Certificate expires: " << live.certificate_expires << (live.certificate_expired ? " (renewal required)" : "") << '\n';
             if (!live.authority_expires.empty()) out << "  Pool authority expires: " << live.authority_expires << (live.authority_expired ? " (re-enrollment required)" : "") << '\n';
             if (!live.service_lifecycle.empty()) out << "  Service lifecycle: " << live.service_lifecycle << '\n';
-            if (live.local_worker_intent != "not-selected") out << "  Saved local worker intent: " << live.local_worker_intent << "; " << live.local_worker_intent_action << '\n';
+            if (!live.worker_pool_id.empty()) out << "  Saved local worker intent for pool " << live.worker_pool_id.substr(0, 12)
+                << ": " << live.local_worker_intent << "  " << live.local_worker_intent_action << '\n';
             for (auto const& worker : live.worker_resources) if (!worker.gpu_recovery.empty())
                 out << "  " << worker.host << " GPU recovering: " << worker.gpu_recovery << '\n';
             for (auto const& issue : live.issues) out << "  " << issue.endpoint << ": " << issue.reason << '\n';
@@ -24740,7 +24844,11 @@ int run(Arguments const& supplied)
             if (!fs::exists(path)) continue;
             auto inspect = args; inspect.from_plan = path;
 #ifdef XCHPLOT2_GROUP_COMMANDS
-            if (!inspect.local_devices.empty()) pos2gpu::configure_group_compute(inspect);
+            // An ordinary fill may discover its reviewed admission only after
+            // reading this destination. Restore its complete command budget.
+            if (inspect.local_compute && !inspect.workers_set) inspect.workers = 0;
+            pos2gpu::restore_group_compute_request(inspect);
+            pos2gpu::configure_group_compute(inspect);
 #endif
             auto const saved = load_replot_review(inspect);
             std::vector<fs::path> destinations;
@@ -24793,7 +24901,7 @@ int run(Arguments const& supplied)
     if (!args.from_plan.empty() && group_grow::farm::inventory_detail::is_replot_review(args.from_plan))
     {
 #ifdef XCHPLOT2_GROUP_COMMANDS
-        if (!args.local_devices.empty()) pos2gpu::configure_group_compute(args);
+        if (args.local_compute || !args.local_devices.empty()) pos2gpu::configure_group_compute(args);
 #endif
         auto migration = load_replot_review(args);
 #if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))

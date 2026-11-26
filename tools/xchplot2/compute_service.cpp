@@ -51,14 +51,15 @@ int systemctl(std::vector<std::string> arguments, bool quiet = false)
         if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "cannot wait for systemctl");
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
-void check_unit(fs::path const& path, std::string const& marker, bool missing)
+bool check_unit(fs::path const& path, std::string const& marker, bool missing)
 {
     struct stat info{};
     if (::lstat(path.c_str(), &info))
-    { require(errno == ENOENT && missing, "compute service is not installed; run compute service install"); return; }
+    { require(errno == ENOENT && missing, "compute service is not installed; run compute service install"); return false; }
     require(S_ISREG(info.st_mode) && info.st_uid == ::geteuid(), "refusing to replace a service file not owned by this user");
     std::ifstream input(path); std::string line; std::getline(input, line);
     require(input && line == marker, "refusing to modify a service file not generated for this compute identity");
+    return true;
 }
 void publish_unit(fs::path const& path, std::string const& contents)
 {
@@ -85,8 +86,9 @@ void publish_unit(fs::path const& path, std::string const& contents)
 }
 } // namespace
 
-int pos2gpu::run_compute_service(int argc, char** argv) try
+int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifetime) try
 {
+    if (argc > 1 && std::string_view(argv[1]) == "run") return run_compute_worker(argc - 1, argv + 1);
     auto help = []
     {
         std::cout << "Usage: xchplot2 compute service COMMAND [OPTIONS]\n"
@@ -101,7 +103,7 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
             "  --directory DIR       Saved pool membership\n"
             << pos2gpu::compute_output_help <<
             "Resources and network selection come from compute configure.\n"
-            "For workers, run compute drain and wait for drained before stopping.\n"
+            "Use compute leave to finish accepted tasks and stop lending across logins.\n"
             "After restarting a drained worker, run compute resume to accept new tasks.\n"
             "User services run while the user manager is active; logout behavior follows the system's login policy.\n";
     };
@@ -124,7 +126,9 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
     require(command == "install" || command == "start" || command == "stop" || command == "restart" ||
         command == "status" || command == "remove" || command == "print", "unknown compute service command: " + command + "; use compute service --help");
     require(role == "worker" || role == "broker", "--role requires worker or broker");
-    auto identity = pool::load_pool(directory); require(bool(identity), "shared compute is not configured; use compute setup on a plotting host or compute setup --role worker on a helper");
+    auto identity = pool::load_pool(directory); require(bool(identity), "shared compute is not configured; use compute create on a plotting host or compute join on a worker");
+    if (manage_worker_lifetime && role == "worker" && (command == "install" || command == "remove"))
+        return set_worker_service(directory, command == "install", output);
     auto const name = "xchplot2-compute-" + role + '-' + identity->node_id + ".service";
     auto const path = unit_directory() / name;
     auto const marker = "# xchplot2 compute service " + role + ' ' + identity->node_id;
@@ -132,8 +136,8 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
     {
         auto const executable = fs::canonical("/proc/self/exe");
         auto const contents = marker + "\n[Unit]\nDescription=xchplot2 shared compute " + role +
-            "\n\n[Service]\nType=exec\nExecStart=" + quoted(executable.string()) + " compute " + role +
-            " --directory " + quoted(fs::canonical(directory).string()) +
+            "\n\n[Service]\nType=exec\nExecStart=" + quoted(executable.string()) + (role == "worker" ? " compute service run" : " compute broker") +
+            " --directory " + quoted(fs::canonical(directory).string()) + (role == "worker" ? " --config /dev/null" : "") +
             "\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=45\nUMask=0077\n\n[Install]\nWantedBy=default.target\n";
         if (command == "print") { std::cout << contents; return 0; }
         check_unit(path, marker, true); publish_unit(path, contents);
@@ -143,7 +147,8 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
         if (result) std::cerr << "The unit is saved, but systemd did not enable/start it. Check that a systemd user manager is available.\n";
         return result;
     }
-    check_unit(path, marker, false);
+    bool const missing_ok = !manage_worker_lifetime && role == "worker" && (command == "stop" || command == "remove");
+    if (!check_unit(path, marker, missing_ok)) return 0;
     if (command == "remove")
     {
         auto result = systemctl({"disable", "--now", name}, output.quiet); if (result) return result;

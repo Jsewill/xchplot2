@@ -403,11 +403,29 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
     if (enrollment) require(pool::load_worker_intent(*enrollment) == pool::WorkerIntent::Draining, "drain was acknowledged before saving intent");
     require(draining.admission == pool::WorkerAdmission::Draining && draining.accepted_tasks == 1,
         "drain failed to retain the accepted codec request");
+    std::future<void> leaving;
+    if (!enrollment)
+    {
+        service.control(WorkerControl::Resume);
+        leaving = std::async(std::launch::async, [&] { service.drain_and_stop(); });
+        until = Clock::now() + std::chrono::seconds(3);
+        while (Clock::now() < until && service.status().admission != pool::WorkerAdmission::Draining)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        require(service.status().admission == pool::WorkerAdmission::Draining &&
+            leaving.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready, "leaving worker dropped its accepted request");
+        rejects([&] { WorkerService::remote_control(endpoint, tls, WorkerControl::Resume); });
+    }
     channel.send(pool::Message::Data, payload.data()); bool ended = false;
     while (!ended)
     {
         auto frame = channel.receive(); require(frame.type != pool::Message::Error, "drain interrupted accepted work");
         ended = frame.type == pool::Message::End;
+    }
+    if (leaving.valid())
+    {
+        leaving.get();
+        require(owner.status().worker_records.empty(), "departed worker kept its broker registration");
+        return;
     }
     until = Clock::now() + std::chrono::seconds(3);
     do { busy = WorkerService::remote_status(endpoint, tls); if (busy.admission == pool::WorkerAdmission::Drained) break;

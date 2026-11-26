@@ -655,7 +655,7 @@ inline void shared_capacity()
     control.cancel(session, wide.task_id, wide.attempt);
     auto stale_task = request(1, false, true);
     // The held singleton needs one CPU. Leave another available for the
-    // embedded CPU lease on helpers confined to two logical CPUs.
+    // embedded CPU lease on workers confined to two logical CPUs.
     stale_task.resources.cpu_threads = 1;
     auto stale = grant(stale_task, true);
     usable_mib = 32;

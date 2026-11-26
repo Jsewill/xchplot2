@@ -1005,7 +1005,9 @@ Listener::Listener(Endpoint const& endpoint, TlsOptions const& options, unsigned
             { impl_->socket.value = socket.release(); impl_->endpoint.host = "0.0.0.0"; }
         }
     }
-    require(impl_->socket.value != invalid_socket, "cannot bind network listener");
+    if (impl_->socket.value == invalid_socket)
+        throw std::runtime_error("cannot bind network listener at " + endpoint_text(endpoint) +
+            ". Check that this address is assigned to the machine and choose an available port.");
     sockaddr_storage address{}; AddressSize size = sizeof(address);
     require(::getsockname(impl_->socket.value, reinterpret_cast<sockaddr*>(&address), &size) == 0,
             "cannot inspect network listener");

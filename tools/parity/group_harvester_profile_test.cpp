@@ -152,6 +152,11 @@ void compute_settings_tests()
         resumed.pool_timeout_ms == 120000 && resumed.pool_socket_timeout_ms == 2000,
         "local profile continuation lost compute selection");
     check(!apply_group_compute_settings(resumed, document), "unchanged local settings were reapplied");
+    GroupOptions older;
+    apply_group_compute_settings(older, profile_detail::JsonReader(
+        R"({"compute_settings":{"schema":1,"options":{"--compute-offer-ram":"1048576"}}})").read());
+    check(older.pool_offer_ram == 1048576 && older.compute_settings.contains("--offer-ram"),
+        "an existing profile lost its local RAM ceiling");
     GroupOptions override;
     set_group_compute_setting(override, "--compute-local", "on"); set_group_compute_setting(override, "--compute-codec-ram", "auto");
     apply_group_compute_settings(override, document);

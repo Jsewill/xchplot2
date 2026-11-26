@@ -961,8 +961,8 @@ void late_packed_capacity()
             "one owner receiver claimed an independent packed batch");
     }
     settings.max_active_generation = 3; delivered.clear();
-    // Isolate the already measured worker from the now-paid helpers using a
-    // new route fingerprint for each helper, as on an owner interface change.
+    // Isolate the already measured worker from the now-paid workers using a
+    // new route fingerprint for each worker, as on an owner interface change.
     settings.generation_path = [fast](auto const& route, auto const&, uint32_t)
         { return std::string(64, route.identity == fast ? 'b' : 'c'); };
     Backend constrained; constrained.mode = "pool"; constrained.cpu_scheduler = parallel.cpu_scheduler;
@@ -1209,7 +1209,7 @@ void owner_broker_restart()
     require(expired.get() && bounded, "transient owner retry extended its original absolute deadline");
 }
 
-void private_local_delegation(std::optional<fs::path> retained = {}, bool with_helpers = false)
+void private_local_delegation(std::optional<fs::path> retained = {}, bool with_workers = false)
 {
     using namespace grow_controller_test;
     PrivateLocalSchedule model(3, 100);
@@ -1316,9 +1316,28 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_h
     auto result = run_group(args, args.target, nullptr, requested, uint16_t(ids.size()), args.capacity, 0, constructing);
     require(result.members == ids.size() && !publication::pending(args.target) && contents(args.target) == contents(cpu),
         "complete private local publication differs from the independently generated CPU-reference group");
-    if (!with_helpers) return;
+    if (!retained)
+    {
+        auto local = args; local.local_devices.clear(); local.pool_offer_cpus = local.pool_offer_ram = 0;
+        local.pool_directory = pool_test::utf8_path(scratch.path / "unenrolled");
+        pos2gpu::set_group_compute_setting(local, "--offer-ram", "0");
+        pos2gpu::prepare_group_compute(local);
+        require(!local.local_compute && !local.automatic_compute && !local.pool_offer_ram,
+            "an unenrolled job with automatic RAM changed its ordinary generation path");
+        pos2gpu::set_group_compute_setting(local, "--offer-ram", std::to_string(args.pool_offer_ram));
+        pos2gpu::prepare_group_compute(local); pos2gpu::configure_group_compute(local);
+        require(local.local_compute && !local.automatic_compute && local.pool_broker.empty() && !local.automatic_devices.empty() &&
+            local.pool_offer_ram == args.pool_offer_ram && local.max_ram + local.pool_offer_ram == args.max_ram,
+            "unenrolled plotting did not enforce its generation ceiling inside the combined RAM limit");
+        local.target = scratch.path / "capped.gplot";
+        std::unique_ptr<Backend> capped;
+        auto generated = run_group(local, local.target, nullptr, requested, uint16_t(ids.size()), local.capacity, 0, capped);
+        require(generated.members == ids.size() && contents(local.target) == contents(cpu),
+            "capped, unenrolled generation differs from the CPU reference");
+    }
+    if (!with_workers) return;
 
-    // Enroll a helper after the owner has begun generating on its selected
+    // Enroll a worker after the owner has begun generating on its selected
     // devices. Both routes use the same owner receivers and fixed identities.
     pool_test::Directory enrollment;
     auto owner = pool::create_pool(enrollment.path / "owner", "mixed-owner");
@@ -1327,9 +1346,26 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_h
     pool::configure_pool(owner, defaults);
     args.pool_directory = pool_test::utf8_path(owner.directory); args.pool_offer_ram = args.pool_offer_cpus = 0;
     args.pool_offer_vram = args.pool_offer_vram_limit = 2 * defaults.gpu_bytes;
-    auto const total = args.max_ram; pos2gpu::prepare_group_compute(args);
+    auto const total = args.max_ram;
+    auto selected = args; pos2gpu::prepare_group_compute(selected);
+    require(selected.automatic_compute && selected.local_compute && selected.automatic_devices.empty() &&
+        selected.generation_devices().size() == args.local_devices.size(), "enrollment replaced explicit local devices");
+    args.local_devices.clear(); args.command = "fill"; args.backend = "cpu"; args.backend_set = true;
+    auto capped = [&](uint64_t ram)
+    {
+        auto options = args;
+        pos2gpu::set_group_compute_setting(options, "--offer-ram", std::to_string(ram));
+        pos2gpu::prepare_group_compute(options);
+        return options;
+    };
+    auto const minimum = WorkerService::controller_bytes + worker_cpu_task_bytes(18, 2, 1, args.window + args.pool_frame_bytes, 1);
+    require(capped(0).pool_offer_ram == capped(UINT64_MAX).pool_offer_ram &&
+        capped(defaults.host_bytes - 1).pool_offer_ram == defaults.host_bytes - 1 &&
+        capped(minimum).pool_offer_ram == minimum && !capped(minimum - 1).pool_offer_ram && !capped(1).pool_offer_ram,
+        "a local generation RAM ceiling forced an oversized or unusable partition");
+    pos2gpu::prepare_group_compute(args);
     require(args.automatic_compute && args.local_compute && args.pool_offer_ram == defaults.host_bytes &&
-        args.pool_offer_cpus == defaults.cpus && args.pool_offer_vram == defaults.gpu_bytes &&
+        !args.automatic_devices.empty() && args.pool_offer_cpus == defaults.cpus && args.pool_offer_vram == defaults.gpu_bytes &&
         args.max_ram + pos2gpu::ComputeSession::memory_bytes == total,
         "mixed selection dropped enrollment or counted the automatic session and device grants twice");
     pos2gpu::configure_group_compute(args);
@@ -1339,16 +1375,37 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_h
     Backend mixed; mixed.cpu_scheduler = std::make_shared<CodecScheduler>(1);
     mixed.configure_network(args);
     auto mixed_client = mixed.acquire_pool_client(); // The codec can create it before generation starts.
+    mixed.private_schedule->worker_handoff_requested = [&] { return session->worker_handoff_requested(); };
+    auto busy = WorkerService::reserve_identity(args.pool_cert);
     mixed.initialize(args, requested, 0, false);
+    require(!mixed_client->generation_capacity(18, 2).slots && !mixed_client->local_available(18, 2),
+        "a running local worker's devices were counted twice or selected for private fallback");
+    busy.reset();
+    auto wait_slots = [&](unsigned slots)
+    {
+        auto const end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (mixed_client->generation_capacity(18, 2).slots != slots && std::chrono::steady_clock::now() < end)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(mixed_client->generation_capacity(18, 2).slots == slots, "mixed capacity did not follow worker membership");
+    };
+    wait_slots(1);
     bool fenced = false;
     try { (void)WorkerService::reserve_identity(args.pool_cert); } catch (WorkerAlreadyRunning const&) { fenced = true; }
     require(fenced, "a separate local worker could also take the selected devices' partition");
+    auto address = pool::parse_endpoint(args.pool_broker); address.server_name = owner.server_name;
+    pool::BrokerClient broker(address, owner.tls);
+    bool verify_private = true;
     auto generate = [&]
     {
         std::optional<CompactMemberReceiver> receive;
         mixed_client->generate(18, 2, ids.front(), [&](PackedFragmentTile const& tile, uint64_t count)
         {
-            if (!receive) receive.emplace(18, size_t(count));
+            if (!receive)
+            {
+                if (verify_private) require(!broker.status({}).workers && !session->owned_worker_bytes(),
+                    "private generation registered a worker while delivering its member");
+                receive.emplace(18, size_t(count));
+            }
             receive->append(tile);
         });
         require(bool(receive), "mixed generation produced no member");
@@ -1361,22 +1418,45 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_h
     require(mixed_client->generation_capacity(18, 2).slots == 1 && !mixed.fresh_group_slots(requested, 1),
         "an empty broker lost private capacity or offered a remote-only stream");
     generate();
-    auto invitation = enrollment.path / "helper.invite"; pool::invite_pool(owner, invitation, "helper");
-    auto helper = pool::join_pool(invitation, enrollment.path / "helper");
+    verify_private = false;
+    require(!broker.status({}).workers && mixed_client->stats().local_tasks == 1 && !session->owned_worker_bytes(),
+        "automatic local generation opened a registered worker or missed its private delivery");
+    auto invitation = enrollment.path / "worker.invite"; pool::invite_pool(owner, invitation, "worker");
+    auto worker = pool::join_pool(invitation, enrollment.path / "worker");
     WorkerConfig offered; offered.broker = pool::parse_endpoint(args.pool_broker); offered.broker.server_name = owner.server_name;
-    offered.listen = {"127.0.0.1", 0}; offered.tls = helper.tls; offered.server_name = helper.server_name;
+    offered.listen = {"127.0.0.1", 0}; offered.tls = worker.tls; offered.server_name = worker.server_name;
     offered.tls.max_frame_bytes = uint32_t(args.pool_frame_bytes);
     offered.capacity = {1, 1, defaults.host_bytes, 0}; offered.max_task_bytes = args.window + args.pool_frame_bytes;
     offered.cpu_scheduler = std::make_shared<CodecScheduler>(1);
     offered.available_resources = pool_test::fixed_resources(offered.capacity);
-    WorkerService remote(offered); remote.start();
-    auto wait_slots = [&](unsigned slots)
+    // A newly selected lending worker can take over the owner's devices
+    // after accepted private work finishes. Its leases are then ordinary
+    // broker work, even when the plotter and worker share a certificate.
     {
-        auto const end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (mixed_client->generation_capacity(18, 2).slots != slots && std::chrono::steady_clock::now() < end)
+        auto local_grant = mixed.private_schedule->acquire(shape, {}, true);
+        require(bool(local_grant), "owner could not begin a private generation grant");
+        auto lending = pool::lock_running_worker(owner, false);
+        require(bool(lending), "worker could not acquire its process lock");
+        auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (mixed_client->generation_capacity(18, 2).slots && std::chrono::steady_clock::now() < give_up)
+        {
+            pool::request_worker_handoff(owner);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        require(mixed_client->generation_capacity(18, 2).slots == slots, "mixed capacity did not follow helper membership");
-    };
+        }
+        wait_slots(0);
+        bool held = false;
+        try { (void)WorkerService::reserve_identity(args.pool_cert); } catch (WorkerAlreadyRunning const&) { held = true; }
+        require(held, "lending reclaimed an active private generation grant");
+        local_grant->delivered = true; local_grant.reset();
+        wait_slots(0);
+        auto local_config = offered; local_config.tls = owner.tls; local_config.tls.max_frame_bytes = offered.tls.max_frame_bytes;
+        local_config.server_name = owner.server_name;
+        WorkerService local_worker(local_config); local_worker.start();
+        wait_slots(1); generate();
+        require(mixed_client->stats().local_tasks == 1 && broker.status({}).workers == 1,
+            "the plotter ran a duplicate private producer alongside its enrolled worker");
+    }
+    WorkerService remote(offered); remote.start();
     wait_slots(2);
     std::future<void> peer;
     {
@@ -1385,12 +1465,12 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_h
         auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (!remote.status().accepted_tasks && std::chrono::steady_clock::now() < until)
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        require(remote.status().accepted_tasks == 1, "helper never acquired its generation grant");
+        require(remote.status().accepted_tasks == 1, "worker never acquired its generation grant");
         std::async(std::launch::async, generate).get();
     }
     peer.get();
     auto const stats = mixed_client->stats();
-    require(stats.completed_generation == 3 && stats.local_tasks == 2 && stats.output_bytes && !session->local_worker(),
+    require(stats.completed_generation == 4 && stats.local_tasks == 2 && stats.output_bytes && !session->local_worker(),
         "mixed generation failed to use the remote and private grants independently");
 
     // The cold multi-writer decision needs a second physical worker grant.
@@ -1464,7 +1544,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_h
     alternate_service.stop();
     auto const local_before_loss = mixed_client->stats().local_tasks;
     remote.stop(); wait_slots(1);
-    // An earlier helper could have funded a wider batch. Release the
+    // An earlier worker could have funded a wider batch. Release the
     // unstarted identity so the owner can immediately split onto local work.
     std::array<std::array<uint8_t, 32>, pool::max_generation_batch_members> wide;
     for (uint16_t i = 0; i < wide.size(); ++i) wide[i] = requested.params.get_plot_params_for_index(i).get_plot_id().data();
@@ -1473,9 +1553,9 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_h
     bool refused_width = false;
     try { mixed_client->generate_packed(18, 2, wide, [](auto const&, auto) { throw std::runtime_error("unexpected wide output"); }, cancel); }
     catch (pool::UnsupportedResources const&) { refused_width = true; }
-    require(refused_width, "an unstarted large batch waited for the departed helper instead of releasing its work to smaller local grants");
+    require(refused_width, "an unstarted large batch waited for the departed worker instead of releasing its work to smaller local grants");
     generate();
-    require(mixed_client->stats().local_tasks == local_before_loss + 1, "departure of a helper stopped private generation");
+    require(mixed_client->stats().local_tasks == local_before_loss + 1, "departure of a worker stopped private generation");
     session.reset(); generate();
     require(mixed_client->stats().local_tasks == local_before_loss + 2, "a broker outage stopped an admitted private device");
 }
@@ -1534,7 +1614,7 @@ void owner_dashboard_feed()
     require(late && !late->seconds && std::string_view(late->source) == "awaiting-publication" && late->members.expected == 10,
         "elapsed point estimate marked an unpublished fill complete");
     progress.plan_fill(forecast);
-    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "helper", "GPU", "endpoint", 1}});
+    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 1}});
     progress.published(2, 1);
     progress.schedule_fill(2, 2, 1, "physical disk", 0, false, {}, true);
     auto partial = progress.fill_prediction();
@@ -1564,17 +1644,17 @@ void owner_dashboard_feed()
     require(recovering.value == "Local gpu0   GPU recovering" && recovering.detail == "device lost",
         "private GPU recovery lost its driver cause after waiting for memory");
     require(gpu_status({}, false).value.empty(), "available GPU retained its previous worker status");
-    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "helper", "GPU", "endpoint", 1}});
+    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 1}});
     progress.failed_delivery("id", "process", "insufficient memory");
     DashboardFrame snapshot;
     progress.fill(snapshot, true);
     auto const& worker_rows = snapshot.rows[DashboardFrame::workers];
     require(std::any_of(worker_rows.begin(), worker_rows.end(), [](auto const& row)
-        { return row.value.find("helper   1 failed assignment") != row.value.npos && row.detail == "insufficient memory"; }) &&
+        { return row.value.find("worker   1 failed assignment") != row.value.npos && row.detail == "insufficient memory"; }) &&
         std::none_of(worker_rows.begin(), worker_rows.end(), [](auto const& row) { return row.value.find(" delivered") != row.value.npos; }),
-        "an unsuccessful helper did not show its failure separately from delivered work");
-    require(progress.delivery("id", "process", 1, 100, 10, 4, 2, 3, 0) == "helper",
-        "a failed assignment consumed the helper's first validated delivery announcement");
+        "an unsuccessful worker did not show its failure separately from delivered work");
+    require(progress.delivery("id", "process", 1, 100, 10, 4, 2, 3, 0) == "worker",
+        "a failed assignment consumed the worker's first validated delivery announcement");
 #if defined(__linux__) || defined(_WIN32)
     std::string const job(64, 'f');
     DashboardFeed feed(job);

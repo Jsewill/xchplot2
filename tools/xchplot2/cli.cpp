@@ -11,6 +11,7 @@
                                   // types only; the SYCL include lives
                                   // in SyclDeviceList.cpp (acpp-built).
 #include "device_options.hpp"
+#include "size_options.hpp"
 #include "gpu/DeviceIds.hpp"   // device_label() — never print a raw device id
 #include "host/GpuPlotter.hpp"
 #include "host/BatchPlotter.hpp"
@@ -124,62 +125,6 @@ bool parse_integer_arg(std::string const& s, T& out, std::string const& name)
     }
     out = static_cast<T>(value);
     return true;
-}
-
-// Parse a --max-host-ram value: "8G"/"8GiB"/"8g", "8192M"/"8192MiB",
-// "512K", "4T", a raw byte count, or "min"/"0" (== spill everything
-// routable, lowest floor). Binary units (G == GiB). Returns false on a
-// malformed value; on success sets `out_bytes` (0 for min).
-bool parse_host_ram_arg(std::string const& raw, std::uint64_t& out_bytes)
-{
-    std::string s = raw;
-    for (auto& c : s) c = static_cast<char>(std::tolower((unsigned char)c));
-    if (s == "min") { out_bytes = 0; return true; }
-    if (s.empty()) return false;
-
-    // Split trailing unit suffix (k/m/g/t, optional 'i', optional 'b').
-    std::size_t pos = 0;
-    long double value = 0.0L;
-    try { value = std::stold(s, &pos); }
-    catch (...) { return false; }
-    if (!std::isfinite(value) || value < 0.0L) return false;
-
-    std::string unit = s.substr(pos);
-    std::uint64_t mult = 1;
-    if (!unit.empty()) {
-        char u = unit[0];
-        if      (u == 'k') mult = 1ULL << 10;
-        else if (u == 'm') mult = 1ULL << 20;
-        else if (u == 'g') mult = 1ULL << 30;
-        else if (u == 't') mult = 1ULL << 40;
-        else if (u == 'b') mult = 1;
-        else return false;
-        // Allow "gib"/"gb"/"g"; reject anything else.
-        std::string rest = unit.substr(1);
-        if (!(rest.empty() || rest == "b" || rest == "ib")) return false;
-    }
-    value *= static_cast<long double>(mult);
-    if (!std::isfinite(value) || value >= std::ldexp(1.0L, 64)) return false;
-    out_bytes = static_cast<std::uint64_t>(value);
-    return true;
-}
-
-// Apply the XCHPLOT2_MAX_HOST_RAM env fallback when --max-host-ram was not
-// passed on the command line. The flag always wins.
-void resolve_host_ram_env(pos2gpu::BatchOptions& o)
-{
-    // XCHPLOT2_NO_AUTO_SPILL turns off the automatic rescue. Read it first and
-    // unconditionally: it is meaningful with or without an explicit budget.
-    if (char const* v = std::getenv("XCHPLOT2_NO_AUTO_SPILL"); v && v[0]) {
-        std::string const s = v;
-        if (s == "1" || s == "true" || s == "yes" || s == "on")
-            o.auto_host_ram_spill = false;
-    }
-    if (o.has_max_host_ram) return;
-    if (char const* v = std::getenv("XCHPLOT2_MAX_HOST_RAM"); v && v[0]) {
-        std::uint64_t b = 0;
-        if (parse_host_ram_arg(v, b)) { o.has_max_host_ram = true; o.max_host_ram = b; }
-    }
 }
 
 // Tri-state --progress resolution: explicit --progress/--no-progress
@@ -344,8 +289,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      'min' = spill everything routable\n"
         << "                                      (lowest floor). Unset = spill only\n"
         << "                                      if the tier does not fit host RAM\n"
-        << "                                      (see --no-auto-spill). Env:\n"
-        << "                                      XCHPLOT2_MAX_HOST_RAM (flag wins).\n"
+        << "                                      (see --no-auto-spill).\n"
         << "                                      SIZE accepts 8G, 8192M, bytes or 'min'.\n"
         << "    -t, --temp-dir PATH            : where spilled tables live (sets\n"
         << "                                      XCHPLOT2_TEMP_DIR). Prefer fast NVMe.\n"
@@ -354,8 +298,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      --temp-dir automatically. Auto only\n"
         << "                                      fires where the run would otherwise\n"
         << "                                      be a hard error, so it never slows a\n"
-        << "                                      run that already works. Env:\n"
-        << "                                      XCHPLOT2_NO_AUTO_SPILL=1.\n"
+        << "                                      run that already works.\n"
         << "  " << prog << " verify <plotfile> [--trials N] [--full]\n"
         << "    Sample quality chains for N random challenges (default 100).\n"
         << "    --full also solves and validates full proofs; this costs more CPU time.\n"
@@ -1181,7 +1124,7 @@ BenchMeasurement run_bench_pass(
     // throughput number for a configuration that will OOM on a smaller card.
     // Preserve an explicit POS2GPU_ASSERT_VRAM=0 from the user.
     set_env("POS2GPU_ASSERT_VRAM", "1", false);
-    resolve_host_ram_env(run_opts);
+
     try {
         auto const res = pos2gpu::run_batch(entries, run_opts);
         if (res.plots_failed > 0 || res.plots_written == 0) {
@@ -1270,7 +1213,7 @@ bool group_value_option(std::string_view option)
         "--construction", "--member-storage", "--window-bytes", "--checkpoint-bytes",
         "--io-overlap", "--generation-overlap", "--cache-release"
     };
-    return option == "--compute" || option.starts_with("--compute-") ||
+    return option == "--compute" || option.starts_with("--compute-") || option.starts_with("--offer-") ||
         std::find(std::begin(options), std::end(options), option) != std::end(options);
 }
 
@@ -1297,14 +1240,16 @@ std::vector<std::string> group_arguments(std::vector<std::string> const& input)
         }
         if (key == "--max-host-ram" || key == "--max-ram" || key == "-M" || key == "--leave-free" ||
             (key.starts_with("--") && key.ends_with("-bytes")) ||
-            key == "--compute-offer-ram" || key == "--compute-offer-vram" || key == "--compute-codec-ram") {
+            key == "--offer-ram" || key == "--offer-vram" || key == "--compute-codec-ram") {
             if (++i == input.size()) throw std::invalid_argument(key + " requires a size");
             if ((key == "--compute-codec-ram" || key == "--checkpoint-bytes") && input[i] == "auto") {
                 result.insert(result.end(), {key, "auto"}); continue;
             }
             uint64_t bytes = 0;
-            if (!parse_host_ram_arg(input[i], bytes) ||
-                ((key == "--max-host-ram" || key == "--max-ram" || key == "-M") && !bytes))
+            bool const budget = key == "--max-host-ram" || key == "--max-ram" || key == "-M";
+            if (!pos2gpu::parse_byte_size(input[i], bytes, budget))
+                throw std::invalid_argument(key + " requires a byte count or a size such as 8G");
+            if (budget && !bytes)
                 throw std::invalid_argument(key + " requires a positive size such as 8G or 512M; group construction does not spill to min");
             result.insert(result.end(), {(key == "--max-host-ram" || key == "-M") ? "--max-ram" : key, std::to_string(bytes)});
             continue;
@@ -1385,7 +1330,27 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         strip_argc = static_cast<int>(argv_stripped.size());
     }
-    if (config_path.empty()) {
+    auto help_at = [&](int i) {
+        if (i >= strip_argc) return false;
+        std::string_view const token = argv_stripped[i];
+        return token == "--help" || token == "-h" || token == "--help-all";
+    };
+    // Previously installed workers and isolated GPU children use their saved launch arguments.
+    bool const private_worker = strip_argc >= 4 && std::string_view(argv_stripped[1]) == "compute" &&
+        std::string_view(argv_stripped[2]) == "worker" &&
+        ((strip_argc == 5 && std::string_view(argv_stripped[3]) == "--directory") ||
+         (strip_argc == 6 && std::string_view(argv_stripped[3]) == "--gpu-recovery-worker"));
+    int first_option = 2;
+    if (strip_argc > 2 && std::string_view(argv_stripped[1]) == "compute" &&
+        !std::string_view(argv_stripped[2]).starts_with('-')) {
+        first_option = 3;
+        if (strip_argc > 3 && (std::string_view(argv_stripped[2]) == "service" ||
+            std::string_view(argv_stripped[2]) == "plotting") &&
+            !std::string_view(argv_stripped[3]).starts_with('-')) first_option = 4;
+    }
+    if (private_worker || help_at(1) || help_at(first_option)) {
+        config_path.clear();
+    } else if (config_path.empty()) {
 #ifdef _WIN32
         if (char const* data = std::getenv("APPDATA")) {
             auto const default_path = std::filesystem::path(data) / "xchplot2/config.toml";
@@ -1423,7 +1388,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     "--continue-on-error", "--cpu", "--shard-plot",
                     "--pipeline-plot", "--host-bounce", "--auto-spill",
                     "--no-auto-spill", "--keep", "--compute-only", "--full", "--json", "--plan-only",
-                    "--replot", "--discover-farm",
+                    "--replot", "--discover-farm", "--background", "--start",
                     "--extend", "--update", "--cancel-update", "--policy-only", "--upgrade-job", "--status", "--watch", "--inspect", "--live", "--revalidate", "--allow-missing", "--metadata-only", "--assess-jobs", "--calibrate", "--inventory"
                 };
                 std::string const bool_flag = flag.starts_with("--no-") ? "--" + flag.substr(5) : flag;
@@ -1447,8 +1412,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         };
         emit_section("defaults");
         if (!subcmd.empty()) emit_section(subcmd);
-        if (subcmd == "compute" && strip_argc >= 3)
-            emit_section(subcmd + "." + argv_stripped[2]);
+        if (subcmd == "compute" && strip_argc >= 3) {
+            std::string const section = subcmd + "." + argv_stripped[2];
+            emit_section(section);
+            if (section == "compute.plotting" && strip_argc >= 4 && !std::string_view(argv_stripped[3]).starts_with('-'))
+                emit_section(section + "." + argv_stripped[3]);
+        }
     }
 
     // Layer 2: expand @argfile tokens. Inject config tokens between
@@ -1512,11 +1481,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         if (argc < 3 || help) {
             std::cout << "Usage: xchplot2 compute COMMAND [OPTIONS]\n"
-                      << "  setup      Enroll, configure and start a helper in one command\n"
-                      << "  init       Create a pool on the first machine\n"
+                      << "  create     Create a pool and start its broker on this machine\n"
                       << "  invite     Create a private invitation for another machine\n"
-                      << "  join       Enroll this machine or add another pool to running plotting jobs\n"
-                      << "  discover   List advertised LAN pools or select a pool ID with --tui\n"
+                      << "  join       Lend this machine to a pool. Add --background to keep lending at login\n"
+                      << "  leave      Finish accepted work and stop lending\n"
+                      << "  plotting add-pool / remove-pool  Choose which pools supply workers to your plots\n"
+                      << "  discover   List nearby and saved pools, or choose a pool ID with --tui\n"
                       << "  approve / deny  Review membership requests on the signing broker\n"
                       << "  configure  Save resource, network and dedicated broker defaults\n"
                       << "  firewall   Print firewall commands for permitted peers\n"
@@ -1527,7 +1497,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                       << "  renew-request / renew-sign / renew-import  Rotate a node's credentials\n"
                       << "  policy-export / policy-import  Synchronize signed membership offline\n"
                       << "  broker  Schedule shared compute tasks for plotting jobs\n"
-                      << "  worker  Offer CPU/GPU capacity. Use --list-pools, --pool ID or --tui to choose a pool\n"
                       << "Use xchplot2 compute COMMAND --help for connection and resource options.\n";
             return argc < 3 ? 1 : 0;
         }
@@ -1535,18 +1504,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #ifdef XCHPLOT2_GROUP_COMMANDS
         try {
             std::vector<std::string> values(expanded.begin() + 2, expanded.end());
-            for (size_t i = 1; i < values.size(); ++i) {
-                if (values[i] != "--host-bytes" && values[i] != "--gpu-bytes" &&
-                    values[i] != "--max-task-bytes" && values[i] != "--max-frame-bytes") continue;
-                auto const option = values[i];
-                uint64_t bytes = 0;
-                if (++i == values.size() || !parse_host_ram_arg(values[i], bytes))
-                    throw std::invalid_argument(option + " requires a byte count or a size such as 8G");
-                values[i] = std::to_string(bytes);
-            }
             std::vector<char*> arguments; for (auto& value : values) arguments.push_back(value.data());
             if (values.front() == "broker") return pos2gpu::run_compute_broker(int(arguments.size()), arguments.data());
-            if (values.front() == "worker") return pos2gpu::run_compute_worker(int(arguments.size()), arguments.data());
+            // Older generated services and isolated GPU children use the original process entry.
+            if (values.front() == "join" || values.front() == "leave" || private_worker)
+                return pos2gpu::run_compute_worker(int(arguments.size()), arguments.data());
             if (values.front() == "service") return pos2gpu::run_compute_service(int(arguments.size()), arguments.data());
             if (values.front() == "firewall") return pos2gpu::run_compute_firewall(int(arguments.size()), arguments.data());
             if (values.front() == "discover") return pos2gpu::run_compute_discover(int(arguments.size()), arguments.data());
@@ -1555,7 +1517,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 return pos2gpu::run_compute_status(int(arguments.size()), arguments.data());
             if (values.front() == "members" || values.front() == "revoke" || values.front().starts_with("renew-") || values.front().starts_with("policy-"))
                 return pos2gpu::run_compute_membership(int(arguments.size()), arguments.data());
-            return pos2gpu::run_compute_setup(int(arguments.size()), arguments.data());
+            return pos2gpu::run_compute_pool_command(int(arguments.size()), arguments.data());
         } catch (std::exception const& error) { std::cerr << "compute: " << error.what() << '\n'; return 1; }
 #endif
         return 1;
@@ -1745,7 +1707,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             else if ((a == "--max-host-ram" || a == "-M") && need(1)) {
                 std::uint64_t b = 0;
-                if (!parse_host_ram_arg(argv[++i], b)) {
+                if (!pos2gpu::parse_byte_size(argv[++i], b, true)) {
                     std::cerr << "Error: --max-host-ram expects a size like "
                                  "8G / 8192M / <bytes>, or 'min' (got '"
                               << argv[i] << "')\n";
@@ -2078,12 +2040,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 write_json_string(report, out_dir);
                 report << ",\"requested_tier\":";
                 write_json_string(report, opts.streaming_tier.empty() ? "auto" : opts.streaming_tier);
-                auto report_opts = opts;
-                resolve_host_ram_env(report_opts);
                 report << ",\"max_host_ram_bytes\":";
-                if (report_opts.has_max_host_ram) report << report_opts.max_host_ram;
+                if (opts.has_max_host_ram) report << opts.max_host_ram;
                 else report << "null";
-                report << ",\"auto_host_ram_spill\":" << (report_opts.auto_host_ram_spill ? "true" : "false")
+                report << ",\"auto_host_ram_spill\":" << (opts.auto_host_ram_spill ? "true" : "false")
                        << ",\"passes\":[";
                 write_bench_json_pass(report, e2e, "end-to-end");
                 if (compute_only) {
@@ -2215,7 +2175,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             else if ((a == "--max-host-ram" || a == "-M") && i + 1 < argc) {
                 std::uint64_t b = 0;
-                if (!parse_host_ram_arg(argv[++i], b)) {
+                if (!pos2gpu::parse_byte_size(argv[++i], b, true)) {
                     std::cerr << "Error: --max-host-ram expects a size like "
                                  "8G / 8192M / <bytes>, or 'min' (got '"
                               << argv[i] << "')\n";
@@ -2259,7 +2219,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (!opts.quiet) {
                 std::cerr << "[batch] " << entries.size() << " plots queued\n";
             }
-            resolve_host_ram_env(opts);
+
             bool const grouped = std::any_of(entries.begin(), entries.end(), [](auto const& e) { return e.grouped; });
             pos2gpu::BatchResult res;
             if (grouped) {
@@ -2616,7 +2576,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             else if ((a == "--max-host-ram" || a == "-M") && need(1)) {
                 std::uint64_t b = 0;
-                if (!parse_host_ram_arg(argv[++i], b)) {
+                if (!pos2gpu::parse_byte_size(argv[++i], b, true)) {
                     std::cerr << "Error: --max-host-ram expects a size like "
                                  "8G / 8192M / <bytes>, or 'min' (got '"
                               << argv[i] << "')\n";
@@ -2788,7 +2748,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (plot_tui && plot_progress_tri == 0) throw std::invalid_argument("choose --tui or --no-progress");
             opts.tui = plot_tui;
             opts.progress          = plot_tui || resolve_progress(plot_progress_tri, plot_quiet);
-            resolve_host_ram_env(opts);
+
             pos2gpu::GroupOptions parsed_group_options;
             if (group_requested) {
                 group_options = group_arguments(group_options);
@@ -2998,7 +2958,7 @@ _xchplot2() {
         --compute-writers) COMPREPLY=( $(compgen -W "auto" -- "$cur") ); return 0 ;;
         --compute-local|--discovery|--pairing|--io-overlap|--cache-release) COMPREPLY=( $(compgen -W "on off" -- "$cur") ); return 0 ;;
         --broker-policy|--join-policy) COMPREPLY=( $(compgen -W "open approve code invite" -- "$cur") ); return 0 ;;
-        --backend|--compute-offer-backend) COMPREPLY=( $(compgen -W "auto cpu gpu" -- "$cur") ); return 0 ;;
+        --backend|--offer-backend) COMPREPLY=( $(compgen -W "auto cpu gpu" -- "$cur") ); return 0 ;;
         --construction)    COMPREPLY=( $(compgen -W "auto incremental staged merged external" -- "$cur") ); return 0 ;;
         --checkpoint-bytes) COMPREPLY=( $(compgen -W "auto" -- "$cur") ); return 0 ;;
         --alternative)     COMPREPLY=( $(compgen -W "memory eligible-groups deadline cpu-cores lookup-workers capacity" -- "$cur") ); return 0 ;;
@@ -3013,13 +2973,14 @@ _xchplot2() {
             while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
             return 0 ;;
         --farm-adapter) COMPREPLY=( $(compgen -W "chia gigahorse drchia" -- "$cur") ); return 0 ;;
-        --join|--manifest|--save-plan|-F|--from-plan|--replot-inventory|--save-profile|--chia-executable|--paths-from|--paths0-from|--config|--out-name|--dir|--ca|--cert|--key|--tls-ca|--tls-cert|--tls-key|--compute-ca|--compute-cert|--compute-key)
+        --invitation|--manifest|--save-plan|-F|--from-plan|--replot-inventory|--save-profile|--chia-executable|--paths-from|--paths0-from|--config|--out-name|--dir|--ca|--cert|--key|--tls-ca|--tls-cert|--tls-key|--compute-ca|--compute-cert|--compute-key)
             while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
             return 0 ;;
         -f|--farmer-pk|-p|--pool-pk|--pool-ph|-c|--seed|-S) return 0 ;;
-        compute)           COMPREPLY=( $(compgen -W "setup init invite join discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker worker" -- "$cur") ); return 0 ;;
+        compute)           COMPREPLY=( $(compgen -W "create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker" -- "$cur") ); return 0 ;;
+        plotting)          if [[ "${COMP_WORDS[1]}" == compute ]]; then COMPREPLY=( $(compgen -W "add-pool remove-pool" -- "$cur") ); return 0; fi ;;
         service)           if [[ "${COMP_WORDS[1]}" == compute ]]; then COMPREPLY=( $(compgen -W "install start stop restart status remove print" -- "$cur") ); return 0; fi ;;
-        --role)            if [[ "${COMP_WORDS[2]}" == setup ]]; then COMPREPLY=( $(compgen -W "plotter worker" -- "$cur") ); elif [[ "${COMP_WORDS[2]}" == firewall ]]; then COMPREPLY=( $(compgen -W "worker broker both" -- "$cur") ); else COMPREPLY=( $(compgen -W "worker broker" -- "$cur") ); fi; return 0 ;;
+        --role)            if [[ "${COMP_WORDS[2]}" == firewall ]]; then COMPREPLY=( $(compgen -W "worker broker both" -- "$cur") ); else COMPREPLY=( $(compgen -W "worker broker" -- "$cur") ); fi; return 0 ;;
         completions)       COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ); return 0 ;;
     esac
     if [ $COMP_CWORD -eq 1 ]; then
@@ -3035,7 +2996,7 @@ _xchplot2() {
         return 0
     fi
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --memo --out-name --profile --gpu-all --gpu-t1 --gpu-t2 --gpu-t3 --dir --compute --compute-directory --compute-local --directory --join --pool --list-pools --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --reclaim-before-bytes --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --max-ram --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --compute-offer-ram --compute-offer-cpus --compute-offer-vram --compute-offer-slots --compute-offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --host-bytes --cpus --gpu-bytes --slots --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --memo --out-name --profile --gpu-all --gpu-t1 --gpu-t2 --gpu-t3 --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --reclaim-before-bytes --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --max-ram --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
         return 0
     fi
     if [[ "${COMP_WORDS[1]}" == plan || "${COMP_WORDS[1]}" == fill || "${COMP_WORDS[1]}" == status || "${COMP_WORDS[1]}" == pause || "${COMP_WORDS[1]}" == drain || "${COMP_WORDS[1]}" == resume || "${COMP_WORDS[1]}" == retire ]]; then
@@ -3058,7 +3019,11 @@ _xchplot2() {
         return
     fi
     if [[ "${words[2]}" == compute && $CURRENT -eq 3 ]]; then
-        _values 'compute command' setup init invite join discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker worker
+        _values 'compute command' create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker
+        return
+    fi
+    if [[ "${words[2]}" == compute && "${words[3]}" == plotting && $CURRENT -eq 4 ]]; then
+        _values 'plotting command' add-pool remove-pool
         return
     fi
     if [[ "${words[2]}" == compute && "${words[3]}" == service && $CURRENT -eq 4 ]]; then
@@ -3080,15 +3045,15 @@ _xchplot2() {
     _arguments \
         '--compute[Shared compute auto or off]:value:' \
         '--compute-directory[Saved compute setup directory]:value:' \
-        '--compute-local[Offer local compute on or off]:value:' \
+        '--compute-local[Use this machine for local generation]:value:' \
         '--pool[Select a compute pool by ID or unique prefix]:id:' \
-        '--list-pools[List advertised and saved worker pools]' \
+        '--background[Keep lending at login]' '--no-background[Lend in the foreground]' '--no-start[Create pool without starting a persistent broker]' \
         '--pairing[Accept broker pairing requests]:setting:(on off)' \
         '--broker-policy[Broker enrollment minimum]:policy:(open approve code invite)' \
         '--join-policy[Joining machine enrollment minimum]:policy:(open approve code invite)' \
-        '--join[Enroll this foreground worker from an invitation]:invitation:_files' \
+        '--invitation[Use a private invitation for a plotting source]:invitation:_files' \
         '--directory[Saved compute setup directory]:value:' \
-        '--role[Compute setup, service or firewall role]:role:(plotter worker broker both)' \
+        '--role[Compute service or firewall role]:role:(worker broker both)' \
         '--worker[Worker status or control endpoint]:address:' \
         '--limit[Rows per broker status section]:count:' \
         '--max-brokers[Worker broker registration limit]:count:' \
@@ -3164,7 +3129,6 @@ _xchplot2() {
         '--construction[Group construction method]:value:' \
         '--backend[CPU/GPU plot generation]:value:' \
         '--device[GPU device]:value:' \
-        '--max-ram[Combined plotting RAM budget]:value:' \
         '-j[Shared plotting CPU budget]:count:' '--workers[Shared plotting CPU budget]:count:' \
         '--batch-members[Construction batch limit]:value:' \
         '--max-members[Maximum total file membership]:value:' \
@@ -3219,21 +3183,17 @@ _xchplot2() {
         '--compute-frame-bytes[Maximum network message size in bytes]:value:' \
         '--compute-listen[Local worker listener]:value:' \
         '--compute-advertise[Local worker address]:value:' \
-        '--compute-offer-ram[Local shared RAM]:value:' \
-        '--compute-offer-cpus[Local shared CPU]:value:' \
-        '--compute-offer-vram[Local shared VRAM]:value:' \
-        '--compute-offer-slots[Local task slots]:value:' \
-        '--compute-offer-backend[Local CPU/GPU plot generation]:value:' \
+        '--offer-ram[Local shared RAM]:value:' \
+        '--offer-cpus[Local shared CPU]:value:' \
+        '--offer-vram[Local shared VRAM]:value:' \
+        '--offer-slots[Local task slots]:value:' \
+        '--offer-backend[Local CPU/GPU plot generation]:value:' \
         '--listen[Listener address and port]:value:' \
         '--advertise[Address and port reachable by plotting hosts]:value:' \
         '--broker[Broker address and port]:value:' \
         '--tls-ca[Trusted certificate authority file]:value:' \
         '--tls-cert[Service certificate file]:value:' \
         '--tls-key[Service private key file]:value:' \
-        '--host-bytes[Offered host RAM limit in bytes]:value:' \
-        '--cpus[Offered CPU thread limit]:value:' \
-        '--gpu-bytes[Offered GPU RAM limit in bytes]:value:' \
-        '--slots[Maximum active worker tasks]:value:' \
         '--timeout-ms[Query or connection timeout in milliseconds]:value:' \
         '--lease-ms[Renewable task assignment duration in milliseconds]:value:' \
         '--worker-ms[Worker registration expiry in milliseconds]:value:' \
@@ -3291,12 +3251,14 @@ complete -c xchplot2 -n '__fish_use_subcommand' -a 'resume' -d 'Continue paused 
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'retire' -d 'Detach destinations, keep plots'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'grow' -d 'Extend an existing group'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'compute' -d 'Share compute'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and not __fish_seen_subcommand_from setup init invite join discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker worker' -a 'setup init invite join discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker worker'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and not __fish_seen_subcommand_from create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker' -a 'create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute -r -d 'Shared compute auto or off'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-directory -r -d 'Saved compute setup directory'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-local -r -d 'Offer local compute on or off'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-local -r -d 'Use this machine for local generation'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from service; and not __fish_seen_subcommand_from install start stop restart status remove print' -a 'install start stop restart status remove print'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from setup' -l role -r -a 'plotter worker' -d 'Compute setup role'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from plotting; and not __fish_seen_subcommand_from add-pool remove-pool' -a 'add-pool remove-pool'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join' -l background -d 'Keep lending at login'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from create' -l no-start -d 'Create the pool without starting a persistent broker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from service' -l role -r -a 'worker broker' -d 'Background service role'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l worker -r -d 'Worker status or control endpoint'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l limit -r -d 'Rows per broker status section'
@@ -3308,17 +3270,16 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_su
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l zone -r -d 'Firewalld LAN zone'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l role -r -a 'broker worker both' -d 'Inbound listener roles'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from setup join worker status pause drain resume' -l pool -r -d 'Select a pool by ID or unique prefix'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker' -l list-pools -d 'List advertised and saved worker pools'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker discover' -l json -d 'Print the pool list as JSON'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker setup join discover' -l tui -d 'Choose a compute pool interactively'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker setup join discover' -l no-tui -d 'Disable the pool picker'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from discover' -l json -d 'Print the pool list as JSON'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l tui -d 'Choose a compute pool interactively'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l no-tui -d 'Disable the pool picker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from broker' -l pairing -r -a 'on off' -d 'Accept broker pairing requests'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from setup broker configure' -l broker-policy -r -a 'open approve code invite' -d 'Broker enrollment minimum'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from setup worker join configure' -l join-policy -r -a 'open approve code invite' -d 'Joining machine enrollment minimum'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker' -l join -r -F -d 'Enroll this foreground worker from an invitation'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker' -l harvester -r -a local -d 'Observe the worker-local harvester'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker' -l chia-root -r -a '(__fish_complete_directories)' -d 'Worker-local Chia configuration root'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from worker' -l farming-deadline-ms -r -d 'Worker lookup deadline in milliseconds'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from create broker configure' -l broker-policy -r -a 'open approve code invite' -d 'Broker enrollment minimum'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from create join configure add-pool' -l join-policy -r -a 'open approve code invite' -d 'Joining machine enrollment minimum'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from add-pool' -l invitation -r -F -d 'Use a private invitation for a plotting source'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join' -l harvester -r -a local -d 'Observe the worker-local harvester'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join' -l chia-root -r -a '(__fish_complete_directories)' -d 'Worker-local Chia configuration root'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join' -l farming-deadline-ms -r -d 'Worker lookup deadline in milliseconds'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l directory -r -d 'Saved compute setup directory'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l name -r -d 'Machine display name'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l interface -r -d 'Sharing network interface'
@@ -3433,22 +3394,17 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' 
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-frame-bytes -r -d 'Maximum network message size in bytes'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-listen -r -d 'Local worker listener'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-advertise -r -d 'Local worker address'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-offer-ram -r -d 'Local shared RAM'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-offer-cpus -r -d 'Local shared CPU'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-offer-vram -r -d 'Local shared VRAM'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-offer-slots -r -d 'Local task slots'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-offer-backend -r -d 'Local CPU/GPU plot generation'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch compute' -l offer-ram -r -d 'Local shared RAM'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch compute' -l offer-cpus -r -d 'Local shared CPU'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch compute' -l offer-vram -r -d 'Local shared VRAM'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch compute' -l offer-slots -r -d 'Local task slots'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch compute' -l offer-backend -r -d 'Local CPU/GPU plot generation'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l listen -r -d 'Listener address and port'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l advertise -r -d 'Address and port reachable by plotting hosts'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l broker -r -d 'Broker address and port'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l tls-ca -r -d 'Trusted certificate authority file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l tls-cert -r -d 'Service certificate file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l tls-key -r -d 'Service private key file'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l host-bytes -r -d 'Offered host RAM limit in bytes'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l cpus -r -d 'Offered CPU thread limit'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l gpu-bytes -r -d 'Offered GPU RAM limit in bytes'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l slots -r -d 'Maximum active worker tasks'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l backend -r -d 'CPU/GPU plot generation'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l device -r -d 'GPU device index'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l timeout-ms -r -d 'Query or connection timeout in milliseconds'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l lease-ms -r -d 'Renewable task assignment duration in milliseconds'

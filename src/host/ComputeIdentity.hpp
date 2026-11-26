@@ -1,5 +1,6 @@
 #pragma once
 #include "host/ComputeNetwork.hpp"
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <optional>
@@ -10,19 +11,28 @@ namespace group_grow::pool
 {
 // In order of increasing restrictions, so either end can require more.
 enum class PairingPolicy : uint8_t { Open, Approve, Code, Invite };
+// Older enrollments keep their existing service-manager startup behavior.
+enum class WorkerLifetime : uint8_t { Legacy, Foreground, Background, Stopped };
+char const* worker_lifetime_name(WorkerLifetime);
+// Zero leaves the offer automatic unless the other setting supplies a ceiling.
+inline uint64_t capped_offer(uint64_t requested, uint64_t saved)
+{ return !requested ? saved : !saved ? requested : std::min(requested, saved); }
 char const* pairing_policy_name(PairingPolicy);
 PairingPolicy parse_pairing_policy(std::string_view);
 struct ComputeDefaults
 {
     std::string broker;
     std::string worker_pool; // Empty uses the primary enrollment for this machine's worker.
+    WorkerLifetime worker_lifetime = WorkerLifetime::Stopped;
+    std::vector<std::string> worker_arguments;
     std::vector<std::string> interfaces;
-    uint32_t cpus = 0;
+    uint32_t cpus = 0, slots = 0;
     uint32_t max_brokers = 128;
     uint16_t broker_port = 18444, worker_port = 0;
     uint64_t host_bytes = 0, gpu_bytes = 0;
     std::string backend = "auto";
     bool discovery = true;
+    bool plotting_source = false; // This pool can supply workers to plotting jobs started here.
     PairingPolicy broker_policy = PairingPolicy::Open, join_policy = PairingPolicy::Open;
     bool operator==(ComputeDefaults const&) const = default;
 };
@@ -48,6 +58,15 @@ enum class WorkerIntent : uint8_t { Active = 1, Paused, Draining };
 // certificate or transient worker instance. Only the owning worker applies it.
 WorkerIntent load_worker_intent(PoolIdentity const&);
 void save_worker_intent(PoolIdentity const&, WorkerIntent);
+// Serialize join/leave operations separately from the lifetime of their local worker.
+// The running lock is released by the OS on process exit, including after a crash.
+std::shared_ptr<void> lock_worker_command(PoolIdentity const& primary);
+std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait);
+// Signal a waiting worker without competing for the join/leave process lock.
+void request_worker_handoff(PoolIdentity const& primary);
+std::optional<std::filesystem::file_time_type> worker_handoff_stamp(PoolIdentity const& primary);
+bool worker_selection_current(PoolIdentity const& primary);
+void finish_foreground_worker(PoolIdentity const& primary);
 std::filesystem::path pool_directory();
 std::optional<PoolIdentity> load_pool(std::filesystem::path const&);
 PoolIdentity saved_worker_pool(PoolIdentity const& primary);
@@ -55,9 +74,11 @@ PoolIdentity create_pool(std::filesystem::path const&, std::string const& name);
 void invite_pool(PoolIdentity const&, std::filesystem::path const& invitation, std::string const& name);
 enum class JoinMode { Create, Reuse, AddPool };
 PoolIdentity join_pool(std::filesystem::path const& invitation, std::filesystem::path const& directory,
-    JoinMode = JoinMode::Create, ComputeDefaults const& initial = {});
+    JoinMode = JoinMode::Create, ComputeDefaults const& initial = {}, std::string_view pool_selector = {});
 struct PoolEnrollmentIssue { std::string pool_id, reason; };
+std::vector<PoolIdentity> additional_enrollments(std::filesystem::path const& directory, std::vector<PoolEnrollmentIssue>&);
 std::vector<PoolIdentity> additional_plotting_pools(std::filesystem::path const& directory, std::vector<PoolEnrollmentIssue>&);
+void set_plotting_source(PoolIdentity const& primary, PoolIdentity const& member, bool enabled);
 void configure_pool(PoolIdentity const&, ComputeDefaults const&);
 PairingPolicy saved_broker_policy(PoolIdentity const&);
 void configure_broker_policy(PoolIdentity const&, PairingPolicy);

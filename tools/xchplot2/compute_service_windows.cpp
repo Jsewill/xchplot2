@@ -161,8 +161,9 @@ void start(IRegisteredTask* task)
 }
 } // namespace
 
-int pos2gpu::run_compute_service(int argc, char** argv) try
+int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifetime) try
 {
+    if (argc > 1 && std::string_view(argv[1]) == "run") return run_compute_worker(argc - 1, argv + 1);
     auto help = []
     {
         std::cout << "Usage: xchplot2 compute service COMMAND [OPTIONS]\n"
@@ -174,7 +175,7 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
             << pos2gpu::compute_output_help <<
             "The task starts at login and runs as this user, without elevation.\n"
             "Resource and network defaults come from compute configure.\n"
-            "For workers, run compute drain and wait for drained before stopping.\n"
+            "Use compute leave to finish accepted tasks and stop lending across logins.\n"
             "After restarting a drained worker, run compute resume to accept new tasks.\n";
     };
     if (argc < 2) { help(); return 1; }
@@ -196,7 +197,9 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
     require(command == "install" || command == "start" || command == "stop" || command == "restart" ||
         command == "status" || command == "remove" || command == "print", "unknown compute service command: " + command + "; use compute service --help");
     require(role == "worker" || role == "broker", "--role requires worker or broker");
-    auto identity = pool::load_pool(directory); require(bool(identity), "shared compute is not configured; use compute setup on a plotting host or compute setup --role worker on a helper");
+    auto identity = pool::load_pool(directory); require(bool(identity), "shared compute is not configured; use compute create on a plotting host or compute join on a worker");
+    if (manage_worker_lifetime && role == "worker" && (command == "install" || command == "remove"))
+        return set_worker_service(directory, command == "install", output);
     auto const name = wide("xchplot2-compute-" + role + '-' + identity->node_id);
     auto const marker = wide("xchplot2 compute service " + role + ' ' + identity->node_id);
     pos2gpu::PrivateFileSecurity security;
@@ -213,7 +216,8 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
         L"<StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
         L"<RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure></Settings>\n"
         L"<Actions Context=\"User\"><Exec><Command>" + xml(executable()) + L"</Command><Arguments>" +
-        xml(L"compute " + wide(role) + L" --directory " + quoted(fs::canonical(directory).native())) +
+        xml((role == "worker" ? L"compute service run --directory " : L"compute broker --directory ") + quoted(fs::canonical(directory).native()) +
+            (role == "worker" ? L" --config NUL" : L"")) +
         L"</Arguments></Exec></Actions>\n</Task>\n";
     if (command == "print") { std::cout << utf8(definition); return 0; }
     ComApartment apartment;
@@ -225,8 +229,12 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
     Com<IRegisteredTask> task; Bstr task_name(name);
     auto const found = folder->GetTask(task_name.value, task.out());
     if (SUCCEEDED(found)) check_task(task.value, marker);
-    else require(command == "install" && (found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || found == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)),
-        "compute task is not installed or cannot be inspected; run compute service install");
+    else
+    {
+        bool const missing = found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || found == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+        if (missing && !manage_worker_lifetime && role == "worker" && (command == "remove" || command == "stop")) return 0;
+        require(command == "install" && missing, "compute task is not installed or cannot be inspected; run compute service install");
+    }
     if (command == "install")
     {
         Com<IRegisteredTask> registered; Bstr body(definition);

@@ -311,12 +311,15 @@ public:
 class WorkerService
 {
 public:
+    static constexpr uint64_t controller_bytes = 1ULL << 20;
     explicit WorkerService(WorkerConfig);
     ~WorkerService();
     WorkerService(WorkerService const&) = delete;
     WorkerService& operator=(WorkerService const&) = delete;
     void start();
     void stop();
+    // Close admission and retain broker registrations until every accepted lease finishes.
+    void drain_and_stop();
     // Reserve before constructing a GPU executor, so concurrent plotters can
     // reuse an existing service without allocating a second local producer.
     static std::shared_ptr<WorkerIdentityReservation> reserve_identity(std::string const& certificate);
@@ -374,6 +377,8 @@ struct WorkerLocalGrant
 struct WorkerClientConfig
 {
     pool::Endpoint broker;
+    // Automatic plotting returns its complete current selection, including
+    // the primary broker while that enrollment is a plotting source.
     std::function<std::vector<pool::OwnerBrokerRoute>()> owner_brokers;
     pool::TlsOptions tls;
     std::string owner_id, compatibility, codec_compatibility;
@@ -461,6 +466,7 @@ public:
         WorkerTaskOptions const& = {});
     WorkerStats stats() const;
     bool local_available() const;
+    bool local_available(uint8_t k, uint8_t strength) const;
     unsigned max_window_chunks() const;
     uint64_t max_task_bytes() const;
     std::shared_ptr<WorkerPublication> publication_route(uint8_t k, uint8_t strength,

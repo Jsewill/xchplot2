@@ -21,7 +21,7 @@ inline ResourcePreparation prepare_compute_resources(Profile& profile, pos2gpu::
     if (!observed.configured)
     {
         preparation.facts.push_back({"compute.setup", "xchplot2 compute setup", "unknown", "local-enrollment",
-            "Optional shared compute: set up the plotting machine once, invite helpers, then run compute setup INVITATION on each helper."});
+            "To use shared compute, run compute create on the plotting machine and compute join on each worker."});
         return preparation;
     }
     auto resource = [&](std::string const& id, std::string const& host, ResourceKind kind, uint64_t capacity)
@@ -75,7 +75,7 @@ inline ResourcePreparation prepare_compute_resources(Profile& profile, pos2gpu::
         if (worker.host.empty() || !worker.cpus || !worker.slots || !worker.host_bytes || !worker.standing_host_bytes ||
             worker.standing_host_bytes >= worker.host_bytes || !worker.logical_cpus || !worker.total_host_bytes || !worker.capabilities)
         {
-            preparation.missing.push_back({"compute", path, "Start a compatible enrolled worker with compute setup, then repeat setup to obtain its complete physical resource offer."});
+            preparation.missing.push_back({"compute", path, "Start a compatible worker with compute join, then repeat farm setup to record its physical resources."});
             continue;
         }
         bool const gpu = worker.capabilities & compute_generate_gpu;
@@ -217,7 +217,7 @@ inline void bind_replot_compute(pos2gpu::GroupOptions& options, Profile const& p
             "local compute startup transport or runtime residency exceeds its reviewed standing host bound");
         if (config.backend != "cpu" && config.capacity.gpu_bytes)
         {
-            // Runtime discovery can create helpers before task CpuAdmission.
+            // Runtime discovery can start GPU runtime threads before task CpuAdmission.
             // Their whole inherited CPU scope remains reserved for this local
             // GPU service, just as for native GPU construction.
             resource_detail::Graph graph(profile); uint64_t reserved = 0;
@@ -228,7 +228,7 @@ inline void bind_replot_compute(pos2gpu::GroupOptions& options, Profile const& p
                     reserved = resource_detail::add(reserved, demand.reserved_units);
             }
             auto const inherited = profile_detail::logical_cpus();
-            reject(inherited && reserved >= inherited, "local GPU compute omits its inherited runtime-helper CPU scope");
+            reject(inherited && reserved >= inherited, "local GPU compute must reserve the inherited CPU set for GPU runtime threads");
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
             auto const physical = pos2gpu::gpu_physical_identity(config.device);
             reject(!physical.empty() && worker.gpu_identity == "host:" + worker.host + '/' + physical,

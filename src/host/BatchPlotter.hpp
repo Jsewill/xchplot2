@@ -236,7 +236,7 @@ struct BatchOptions {
     // `streaming_tier` for those devices.
     std::string all_gpus_tier;
 
-    // Host-RAM disk-offload budget (--max-host-ram / XCHPLOT2_MAX_HOST_RAM).
+    // Host-RAM disk-offload budget (--max-host-ram).
     // When `has_max_host_ram` is set, the streaming pipeline's large cold
     // pinned tables are spilled to a TempFile-backed disk home, chosen
     // largest-first until the modelled resident host peak fits under
@@ -246,7 +246,7 @@ struct BatchOptions {
     bool     has_max_host_ram = false;
     uint64_t max_host_ram     = 0;   // bytes; 0 = min when has_max_host_ram
 
-    // Automatic disk-offload (--no-auto-spill / XCHPLOT2_NO_AUTO_SPILL=1 turn
+    // Automatic disk-offload (--no-auto-spill turns
     // it off). When no budget was named AND the tier does not fit host RAM,
     // adopt the host's own free RAM as the budget and spill into it rather
     // than refusing to plot. It fires only where the alternative is a hard

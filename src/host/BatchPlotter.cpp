@@ -1933,7 +1933,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             // has and spill into it. AUTO fires only where the alternative is
             // refusing to plot at all, so it can never slow down a run that
             // works today; that asymmetry is what makes it safe to have on by
-            // default. --no-auto-spill / XCHPLOT2_NO_AUTO_SPILL=1 opts out,
+            // default. --no-auto-spill opts out,
             // for anyone who would rather be told no than plot slowly.
             bool        spill_auto  = false;
             bool        do_spill    = opts.has_max_host_ram;
@@ -2232,7 +2232,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                           " GiB.";
                 } else if (!opts.auto_host_ram_spill) {
                     why = " Automatic disk-offload could have run this; it is "
-                          "off because --no-auto-spill / XCHPLOT2_NO_AUTO_SPILL "
+                          "off because --no-auto-spill "
                           "is set.";
                 }
                 throw std::runtime_error(

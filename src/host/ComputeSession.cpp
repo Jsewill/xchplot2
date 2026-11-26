@@ -3,6 +3,12 @@
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeWorker.hpp"
 #include "host/GroupHarvesterProfile.hpp"
+#include "host/GroupFarmFile.hpp"
+#include "host/NumaTopology.hpp"
+#include "gpu/DeviceIds.hpp"
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+#include "gpu/SyclDeviceList.hpp"
+#endif
 #include <algorithm>
 #include <condition_variable>
 #include <iostream>
@@ -159,8 +165,10 @@ struct AdditionalPlottingPools::Impl
 {
     using Clock = std::chrono::steady_clock;
     std::filesystem::path directory;
+    bool all_enrollments = false;
     Clock::time_point next_scan{}, reload_profiles{};
     std::optional<std::filesystem::file_time_type> stamp;
+    std::optional<pool::PoolIdentity> primary;
     std::vector<pool::PoolIdentity> members;
     std::vector<pool::PoolEnrollmentIssue> issues;
     std::map<std::vector<std::string>, std::unique_ptr<pool::ComputeDiscovery>> browsers;
@@ -176,7 +184,9 @@ struct AdditionalPlottingPools::Impl
         // Also pick up route edits and renewed credentials inside existing profiles.
         reload_profiles = now + std::chrono::seconds(30);
         issues.clear();
-        try { members = pool::additional_plotting_pools(directory, issues); }
+        try { primary = pool::load_pool(directory); }
+        catch (std::exception const& e) { primary.reset(); issues.push_back({{}, e.what()}); }
+        try { members = all_enrollments ? pool::additional_enrollments(directory, issues) : pool::additional_plotting_pools(directory, issues); }
         catch (std::exception const& e) { members.clear(); issues.push_back({{}, e.what()}); }
         stamp = modified;
         std::set<std::vector<std::string>> needed;
@@ -195,9 +205,10 @@ struct AdditionalPlottingPools::Impl
         std::erase_if(browsers, [&](auto const& item) { return !needed.contains(item.first); });
     }
 };
-AdditionalPlottingPools::AdditionalPlottingPools(std::filesystem::path directory) : impl_(std::make_unique<Impl>())
-{ impl_->directory = std::move(directory); impl_->refresh(); }
+AdditionalPlottingPools::AdditionalPlottingPools(std::filesystem::path directory, bool all_enrollments) : impl_(std::make_unique<Impl>())
+{ impl_->directory = std::move(directory); impl_->all_enrollments = all_enrollments; impl_->refresh(); }
 AdditionalPlottingPools::~AdditionalPlottingPools() = default;
+std::optional<pool::PoolIdentity> const& AdditionalPlottingPools::primary() const { return impl_->primary; }
 std::vector<pool::PoolIdentity> const& AdditionalPlottingPools::members() const { return impl_->members; }
 std::vector<pool::PoolEnrollmentIssue> const& AdditionalPlottingPools::issues() const { return impl_->issues; }
 bool AdditionalPlottingPools::browsing() const { return !impl_->browsers.empty(); }
@@ -217,7 +228,7 @@ std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers()
         {
             for (auto const& service : impl_->browsers.at(member.defaults.interfaces)->services())
             {
-                if (service.pool_id != member.pool_id) continue;
+                if (service.role != "broker" || service.pool_id != member.pool_id) continue;
                 auto endpoint = service.endpoint; endpoint.server_name = member.server_name;
                 routes.push_back({std::move(endpoint), member.tls, service.instance, member.pool_id});
             }
@@ -266,6 +277,7 @@ bool saved_compute_available(std::filesystem::path const& directory)
 { return bool(pool::load_pool(directory.empty() ? pool::pool_directory() : directory)); }
 bool pinned_compute_broker(GroupOptions const& args)
 {
+    if (args.protected_resources) return true; // Reviewed service admissions bind the owner and broker.
     auto selected = args.compute_settings.find("--compute-broker");
     return selected != args.compute_settings.end() && selected->second != "auto";
 }
@@ -274,43 +286,116 @@ void prepare_group_compute(GroupOptions& args)
     require(args.compute_mode == "auto" || args.compute_mode == "off", "--compute requires auto or off");
     if (args.automatic_compute) return;
     args.local_compute = !args.local_devices.empty();
+    if (!args.automatic_local_compute)
+        require(!args.local_compute && !args.pool_offer_ram && !args.pool_offer_cpus && !args.pool_offer_vram &&
+            !args.pool_offer_backend_set && !args.compute_settings.contains("--offer-slots") &&
+            args.pool_listen.empty() && args.pool_advertise.empty(), "--compute-local off conflicts with local devices or compute offer options");
+    bool const reviewed = args.replot || args.protected_resources || (!args.from_plan.empty() &&
+        group_grow::farm::inventory_detail::is_replot_review(args.from_plan));
+    bool const requested_limits = args.pool_offer_ram || args.pool_offer_cpus || args.pool_offer_vram ||
+        args.pool_offer_backend_set || (args.pool_offer_slots && args.compute_settings.contains("--offer-slots"));
+    bool const automatic_slots = !args.pool_offer_slots || !args.compute_settings.contains("--offer-slots");
+    auto const cpus = std::clamp(group_grow::profile_detail::logical_cpus(), 1u, 1024u);
+    auto const workers = args.workers ? std::min<uint64_t>(args.workers, cpus) : cpus;
+    auto select_devices = [&]
+    {
+        args.automatic_devices.clear();
+        require(!args.backend_set || args.backend == "auto" || args.pool_offer_backend == "auto" ||
+            args.pool_offer_backend == args.backend, "--offer-backend conflicts with the plotting backend");
+        if (args.pool_offer_backend != "gpu" && (!args.backend_set || args.backend != "gpu"))
+            for (auto& node : available_numa_nodes())
+                args.automatic_devices.push_back({cpu_device_id(node.node_id), "auto", std::move(node.cpus)});
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        if (args.pool_offer_backend != "cpu" && (!args.backend_set || args.backend != "cpu"))
+        {
+            std::set<std::string> physical;
+            try
+            {
+                for (auto const& gpu : list_gpu_devices())
+                {
+                    if (args.device_set ? gpu.id != args.device : !gpu.auto_dispatchable) continue;
+                    if (!gpu.physical_identity.empty() && !physical.insert(gpu.physical_identity).second) continue;
+                    args.automatic_devices.push_back({int(gpu.id), args.tier, {}});
+                }
+            }
+            catch (std::exception const& error)
+            { if (args.verbose) std::cerr << "[compute] Local GPU discovery: " << error.what() << '\n'; }
+        }
+#endif
+        args.local_compute = !args.automatic_devices.empty();
+    };
     auto private_resources = [&]
     {
         require(args.automatic_local_compute, "--compute-local off conflicts with selected local devices");
-        require(args.pool_listen.empty() && args.pool_advertise.empty() && !args.pool_offer_backend_set,
-            "selected local devices run for this job; remove local listener, advertise and offer-backend overrides");
-        auto const workers = args.workers ? unsigned(args.workers) : std::max(1u, group_grow::profile_detail::logical_cpus());
-        if (!args.pool_offer_cpus) args.pool_offer_cpus = std::max(1u, workers - 1);
-        if (!args.pool_offer_ram) args.pool_offer_ram = args.max_ram / 4 * 3;
-        if (!args.compute_settings.contains("--compute-offer-slots")) args.pool_offer_slots = args.local_devices.size();
+        require(args.pool_listen.empty() && args.pool_advertise.empty(),
+            "selected local devices run for this job; remove local listener and advertise overrides");
+        require(!args.pool_offer_backend_set || args.pool_offer_backend == "auto" ||
+            std::all_of(args.local_devices.begin(), args.local_devices.end(), [&](auto const& device)
+            { return is_cpu_device(device.device) == (args.pool_offer_backend == "cpu"); }),
+            "--offer-backend conflicts with the selected local devices");
+        args.pool_offer_cpus = pool::capped_offer(args.pool_offer_cpus, std::max<uint64_t>(1, workers - 1));
+        auto host = args.max_ram;
+        if (auto const bound = group_grow::profile_detail::memory_bound(); bound.capacity)
+        {
+            auto const session = args.automatic_compute ? ComputeSession::memory_bytes : 0;
+            host = std::min(host, bound.available - std::min(bound.available, session));
+        }
+        auto const generation = host / 4 * 3;
+        args.pool_offer_ram = args.pool_offer_ram ? std::min(args.pool_offer_ram, generation) : generation;
+        if (automatic_slots) args.pool_offer_slots = args.generation_devices().size();
         if (args.pool_broker.empty())
         {
             require(!args.pool_codec_ram, "remote encoding requires a compute broker");
             args.pool_codec_auto = false;
         }
     };
+    auto fit_private_task = [&]
+    {
+        if (args.automatic_devices.empty() ||
+            !std::all_of(args.automatic_devices.begin(), args.automatic_devices.end(), [](auto const& device) { return is_cpu_device(device.device); }))
+            return;
+        // A saved job can supply k later. Keep a lane if it could fit a
+        // supported member, then check the exact shape before generation.
+        auto const k = uint8_t(args.k.value_or(18)), strength = uint8_t(args.strength.value_or(2));
+        require(args.window <= UINT64_MAX - args.pool_frame_bytes, "local compute transport bound overflows");
+        auto const bytes = group_grow::worker_cpu_task_bytes(k, strength, 1, args.window + args.pool_frame_bytes, 1);
+        if (args.pool_offer_ram >= group_grow::WorkerService::controller_bytes &&
+            bytes <= args.pool_offer_ram - group_grow::WorkerService::controller_bytes) return;
+        require(!args.pool_broker.empty(), "local generation cannot fit a member within --offer-ram and --max-host-ram");
+        args.automatic_devices.clear(); args.local_compute = false;
+        args.pool_offer_ram = args.pool_offer_cpus = args.pool_offer_vram = 0;
+    };
+    auto standalone = [&]
+    {
+        if (!args.local_compute && requested_limits && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
+        {
+            if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend;
+            select_devices();
+            require(args.local_compute || !args.pool_broker.empty(), "no local device matches the requested plotting backend");
+        }
+        if (args.local_compute) { private_resources(); fit_private_task(); }
+    };
     if (args.compute_mode == "off")
     {
         require(args.pool_broker.empty() && args.pool_ca.empty() && args.pool_cert.empty() && args.pool_key.empty() &&
-            (args.local_compute || (!args.pool_offer_ram && !args.pool_offer_cpus && !args.pool_offer_vram)),
-            "--compute off cannot be combined with connection or compute offer options");
-        if (args.local_compute) private_resources();
+            args.pool_listen.empty() && args.pool_advertise.empty(), "--compute off cannot be combined with connection options");
+        standalone();
         return;
     }
     // Explicit credentials retain the existing direct-connection interface.
     if (!args.pool_ca.empty() || !args.pool_cert.empty() || !args.pool_key.empty())
     {
         require(!args.pool_broker.empty(), "explicit shared compute credentials require a broker");
-        if (args.local_compute) private_resources();
+        standalone();
         return;
     }
     auto identity = pool::load_pool(args.pool_directory.empty() ? pool::pool_directory() :
         std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
     if (!identity)
     {
-        require(args.pool_broker.empty(), "shared compute needs saved pool membership; use compute setup on a plotting host or compute setup INVITATION on a helper");
-        require(args.automatic_local_compute, "--compute-local needs saved pool membership; use compute setup on a plotting host or compute setup INVITATION on a helper");
-        if (args.local_compute) private_resources();
+        require(args.pool_broker.empty(), "shared compute needs saved pool membership; use compute create or compute plotting add-pool");
+        require(args.automatic_local_compute, "--compute-local needs saved pool membership; use compute create or compute plotting add-pool");
+        standalone();
         return;
     }
     args.automatic_compute = true;
@@ -323,27 +408,40 @@ void prepare_group_compute(GroupOptions& args)
     require(args.max_ram > ComputeSession::memory_bytes + (32ULL << 20),
         "automatic compute needs more than 160 MiB of host RAM; increase --max-host-ram or use --compute off");
     args.max_ram -= ComputeSession::memory_bytes;
-    if (!args.automatic_local_compute && !args.local_compute)
+    if (!args.automatic_local_compute) return;
+    if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend_set ? args.backend : identity->defaults.backend;
+    // Reviewed migrations and explicit listeners admit a whole worker.
+    if (!args.local_compute && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
     {
-        require(!args.pool_offer_ram && !args.pool_offer_cpus && !args.pool_offer_vram && args.pool_listen.empty() && args.pool_advertise.empty(),
-            "--compute-local off cannot be combined with local compute offer options");
-        return;
+        select_devices();
+        if (!args.local_compute)
+        {
+            args.pool_offer_ram = args.pool_offer_cpus = args.pool_offer_vram = 0;
+            return; // A matching remote producer may still join the broker.
+        }
     }
     if (args.local_compute) private_resources();
-    else if (args.pool_listen.empty() && identity->defaults.worker_port)
-        args.pool_listen = pool::endpoint_text({"::", identity->defaults.worker_port});
-    if (!args.pool_offer_ram) args.pool_offer_ram = std::max(args.max_ram / 2, std::min(uint64_t(256) << 20, args.max_ram / 4 * 3));
-    auto limit = [](uint64_t selected, uint64_t saved) { return !selected ? saved : !saved ? selected : std::min(selected, saved); };
-    args.pool_offer_ram_limit = limit(args.pool_offer_ram_limit, identity->defaults.host_bytes);
+    else
+    {
+        if (args.pool_listen.empty() && identity->defaults.worker_port)
+            args.pool_listen = pool::endpoint_text({"::", identity->defaults.worker_port});
+        if (!args.pool_offer_ram) args.pool_offer_ram = std::max(args.max_ram / 2, std::min(uint64_t(256) << 20, args.max_ram / 4 * 3));
+    }
+    args.pool_offer_ram_limit = pool::capped_offer(args.pool_offer_ram_limit, identity->defaults.host_bytes);
     if (args.pool_offer_ram_limit) args.pool_offer_ram = std::min(args.pool_offer_ram, args.pool_offer_ram_limit);
-    auto const workers = args.workers ? unsigned(args.workers) : std::max(1u, group_grow::profile_detail::logical_cpus());
-    if (!args.pool_offer_cpus) args.pool_offer_cpus = std::max(1u, workers - 1);
-    args.pool_offer_cpu_limit = limit(args.pool_offer_cpu_limit, identity->defaults.cpus);
+    if (!args.pool_offer_cpus) args.pool_offer_cpus = std::max<uint64_t>(1, workers - 1);
+    args.pool_offer_cpu_limit = pool::capped_offer(args.pool_offer_cpu_limit, identity->defaults.cpus);
     if (args.pool_offer_cpu_limit) args.pool_offer_cpus = std::min(args.pool_offer_cpus, args.pool_offer_cpu_limit);
+    if (identity->defaults.slots)
+    {
+        if (args.local_compute || !automatic_slots)
+            args.pool_offer_slots = std::min<uint64_t>(args.pool_offer_slots, identity->defaults.slots);
+        else args.pool_offer_slots = identity->defaults.slots;
+    }
     if (!args.pool_offer_vram) args.pool_offer_vram = identity->defaults.gpu_bytes;
-    args.pool_offer_vram_limit = limit(args.pool_offer_vram_limit, identity->defaults.gpu_bytes);
+    args.pool_offer_vram_limit = pool::capped_offer(args.pool_offer_vram_limit, identity->defaults.gpu_bytes);
     if (args.pool_offer_vram_limit) args.pool_offer_vram = std::min(args.pool_offer_vram, args.pool_offer_vram_limit);
-    if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend_set ? args.backend : identity->defaults.backend;
+    fit_private_task();
 }
 
 ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline)
@@ -382,7 +480,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                 result.next_action = "continue fill when intended; execution rechecks device and task admission"; return result;
             }
             result.status = "not-configured"; result.reason = "no saved compute enrollment or explicit connection was selected";
-            result.next_action = "continue with local execution, or use compute setup on a plotting host or compute setup INVITATION on a helper to enroll this machine"; return result;
+            result.next_action = "continue with local execution, or use compute create or compute plotting add-pool on this machine"; return result;
         }
 #ifdef _WIN32
         result.service_lifecycle = "background compute uses Task Scheduler for the logged-in user; changed defaults, executable or imported credentials require compute service restart; manager state was not queried";
@@ -395,19 +493,19 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             tls = identity->tls; result.certificate_expired = identity->certificate_expired;
             result.authority_expired = identity->authority_expired; result.certificate_expires = identity->certificate_expires;
             result.authority_expires = identity->authority_expires;
-            auto const intent = pool::load_worker_intent(*identity);
-            result.local_worker_intent = intent == pool::WorkerIntent::Paused ? "paused" : intent == pool::WorkerIntent::Draining ? "draining" : "active";
-            result.local_worker_intent_action = intent == pool::WorkerIntent::Active ?
-                "saved local controls allow new tasks; this setting alone does not show whether a worker is running" :
-                "saved pause/drain settings survive service restarts; use compute resume on the intended worker to accept new tasks";
-            if (identity->authority_expired || identity->certificate_expired)
+            result.worker_pool_id = identity->defaults.worker_pool.empty() ? identity->pool_id : identity->defaults.worker_pool;
+            try
             {
-                result.status = identity->authority_expired ? "authority-expired" : "renewal-required";
-                result.reason = identity->authority_expired ? "the saved pool authority has expired" : "this machine's enrolled certificate has expired";
-                result.blocking = true;
-                result.next_action = identity->authority_expired ? "create a new pool and re-enroll its members" :
-                    "use compute renew-request, have the authority sign it with compute renew-sign, then use compute renew-import and restart active compute services";
-                return result;
+                auto const intent = pool::load_worker_intent(pool::saved_worker_pool(*identity));
+                result.local_worker_intent = intent == pool::WorkerIntent::Paused ? "paused" : intent == pool::WorkerIntent::Draining ? "draining" : "active";
+                result.local_worker_intent_action = intent == pool::WorkerIntent::Active ?
+                    "saved local controls allow new tasks; this setting alone does not show whether a worker is running" :
+                    "saved pause/drain settings survive service restarts; use compute resume on the intended worker to accept new tasks";
+            }
+            catch (std::exception const& error)
+            {
+                result.local_worker_intent = "unavailable";
+                issue(result.worker_pool_id, error.what());
             }
         }
         else
@@ -427,14 +525,28 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             endpoint.server_name = server_name;
             brokers.push_back({std::move(endpoint), tls, std::move(instance), identity ? identity->pool_id : std::string{}});
         };
-        auto route = args.pool_broker;
-        if (route.empty() && identity) route = identity->defaults.broker;
-        if (!route.empty() && route != "auto") primary_route(pool::parse_endpoint(route));
-        result.discovery = "not requested; explicit broker selected";
         bool const pinned = pinned_compute_broker(args);
         if (identity && !pinned) additional.emplace(identity->directory);
+        bool use_primary = !identity || identity->defaults.plotting_source || pinned;
+        if (identity && use_primary && (identity->authority_expired || identity->certificate_expired))
+        {
+            auto reason = identity->authority_expired ? "the saved pool authority has expired" : "this machine's enrolled certificate has expired";
+            if (!additional || additional->members().empty())
+            {
+                result.status = identity->authority_expired ? "authority-expired" : "renewal-required";
+                result.reason = reason; result.blocking = !private_devices;
+                result.next_action = identity->authority_expired ? "create a new pool and re-enroll its members" :
+                    "use compute renew-request, have the authority sign it with compute renew-sign, then use compute renew-import and restart active compute services";
+                return result;
+            }
+            issue(identity->pool_id, reason); use_primary = false;
+        }
+        auto route = args.pool_broker;
+        if (route.empty() && identity) route = identity->defaults.broker;
+        if (use_primary && !route.empty() && route != "auto") primary_route(pool::parse_endpoint(route));
+        result.discovery = "not requested; explicit broker selected";
         std::unique_ptr<pool::ComputeDiscovery> discovery;
-        if (brokers.empty() && identity && !pinned && identity->defaults.discovery && !expired())
+        if (use_primary && brokers.empty() && identity && !pinned && identity->defaults.discovery && !expired())
             discovery = std::make_unique<pool::ComputeDiscovery>(discovery_options(*identity));
         if (discovery || (additional && additional->browsing()))
         {
@@ -462,6 +574,15 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                 brokers.push_back(std::move(peer));
             }
             for (auto const& error : additional->issues()) issue(error.pool_id, error.reason);
+            if (!use_primary && additional->members().empty() && additional->issues().empty())
+            {
+                result.status = private_devices ? "local-execution-selected" : "no-plotting-sources";
+                result.reason = "no saved pool is selected to supply workers to this job";
+                result.blocking = !private_devices;
+                result.next_action = private_devices ? "continue using local devices, or add capacity with compute plotting add-pool" :
+                    "use compute plotting add-pool to select a source for this job";
+                return result;
+            }
         }
         if (brokers.size() > 128) { brokers.resize(128); issue("", "broker discovery exceeded the bounded endpoint listing"); }
         std::set<std::string> endpoints, workers;
@@ -586,7 +707,11 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             result.status = "compatible-workers-observed";
             result.reason = "authenticated observations report accepting workers with compatible generation and codec contracts";
         }
-        if (private_devices) result.unknowns += "; the job can also use its selected local devices subject to runtime admission";
+        if (private_devices)
+        {
+            result.unknowns += "; the job can also use its selected local devices subject to runtime admission";
+            if (!result.accepting_generation) result.next_action = "continue using local devices, or inspect the selected plotting pools with compute status";
+        }
     }
     catch (std::exception const& error)
     {
@@ -612,6 +737,8 @@ struct ComputeSession::Impl
     std::shared_ptr<group_grow::WorkerService> worker;
     uint64_t owned_worker_bytes = 0;
     mutable std::mutex mutex;
+    std::optional<std::filesystem::file_time_type> handoff_stamp = pool::worker_handoff_stamp(identity);
+    std::chrono::steady_clock::time_point handoff_until{};
     std::condition_variable changed;
     bool offering = false, verbose = false;
     explicit Impl(GroupOptions& args) : identity(required_pool(
@@ -623,11 +750,14 @@ struct ComputeSession::Impl
             args.pool_session_owner = args.pool_owner + '-' + pool::random_token().substr(0, 32);
         if (args.pool_broker == "auto")
         {
-            pool::BrokerOptions options; options.listen = {"::", 0}; options.tls = identity.tls;
-            options.tls.pairing_listener = identity.defaults.discovery;
+            // Plotting members can host a broker for their pool's workers.
+            // A lending-only enrollment needs only loopback coordination.
+            bool const host_pool = identity.can_invite || identity.defaults.plotting_source || args.protected_resources;
+            pool::BrokerOptions options; options.listen = {host_pool ? "::" : "127.0.0.1", 0}; options.tls = identity.tls;
+            options.tls.pairing_listener = host_pool && identity.defaults.discovery;
             options.tls.timeout_ms = 1000; options.tls.max_frame_bytes = 65536;
-            options.tls.listen_lan = identity.defaults.interfaces.empty();
-            options.tls.listen_interfaces = identity.defaults.interfaces;
+            options.tls.listen_lan = host_pool && identity.defaults.interfaces.empty();
+            if (host_pool) options.tls.listen_interfaces = identity.defaults.interfaces;
             options.tls.listen_interfaces.push_back("lo");
             // The automatic service fits within its explicit RAM partition.
             // Larger dedicated pools can configure their own registry bounds.
@@ -639,8 +769,12 @@ struct ComputeSession::Impl
             args.pool_broker = pool::endpoint_text({"127.0.0.1", address.port});
             if (identity.defaults.discovery)
             {
-                auto discover = discovery_options(identity); discover.role = "broker"; discover.endpoint = address; discover.pairing = true;
-                discover.broker_policy = [member = identity] { return pool::saved_broker_policy(member); };
+                auto discover = discovery_options(identity);
+                if (host_pool)
+                {
+                    discover.role = "broker"; discover.endpoint = address; discover.pairing = true;
+                    discover.broker_policy = [member = identity] { return pool::saved_broker_policy(member); };
+                }
                 discovery = std::make_shared<pool::ComputeDiscovery>(std::move(discover));
             }
             if (verbose) std::cerr << "[compute] Automatic broker on port " << address.port << '\n';
@@ -651,9 +785,12 @@ struct ComputeSession::Impl
                 discovery = std::make_shared<pool::ComputeDiscovery>(discovery_options(identity));
             if (verbose) std::cerr << "[compute] Using broker " << args.pool_broker << '\n';
         }
-        if (discovery && discovery->status() != "LAN discovery active")
+        // A dedicated broker already supplies a direct route. Discovery can
+        // still find alternatives without requiring a LAN configuration change.
+        if (broker && discovery && discovery->status() != "LAN discovery active")
             std::cerr << "[compute] " << discovery->status() << '\n';
         primary_endpoint = pool::parse_endpoint(args.pool_broker);
+        primary_endpoint.server_name = identity.server_name;
         pairing_relays = PoolPairings::serve_relays(identity, discovery, broker ? std::vector<pool::Endpoint>{} : std::vector{primary_endpoint});
     }
     std::vector<pool::OwnerBrokerRoute> owner_routes()
@@ -661,15 +798,25 @@ struct ComputeSession::Impl
         std::lock_guard lock(owner_routes_mutex);
         if (!additional) additional.emplace(identity.directory);
         auto routes = additional->brokers();
-        if (discovery)
+        auto const& primary = additional->primary();
+        if (!primary || !primary->defaults.plotting_source || primary->certificate_expired || primary->authority_expired) return routes;
+        bool includes_primary = bool(broker);
+        if (broker) routes.insert(routes.begin(), {primary_endpoint, primary->tls, {}, primary->pool_id});
+        if (!primary->defaults.broker.empty())
+        {
+            auto endpoint = pool::parse_endpoint(primary->defaults.broker); endpoint.server_name = primary->server_name;
+            includes_primary |= endpoint == primary_endpoint;
+            routes.insert(routes.begin(), {std::move(endpoint), primary->tls, {}, primary->pool_id});
+        }
+        if (discovery && primary->defaults.discovery)
         {
             bool const local = primary_endpoint.host == "127.0.0.1" || primary_endpoint.host == "::1" || primary_endpoint.host == "localhost";
             for (auto const& service : discovery->services())
             {
                 if (service.role != "broker") continue;
-                if (service.endpoint.port == primary_endpoint.port && (service.endpoint.host == primary_endpoint.host ||
+                if (includes_primary && service.endpoint.port == primary_endpoint.port && (service.endpoint.host == primary_endpoint.host ||
                     (local && service.instance.starts_with(identity.node_id + '-')))) continue;
-                routes.push_back({service.endpoint, identity.tls, service.instance, identity.pool_id});
+                routes.push_back({service.endpoint, primary->tls, service.instance, primary->pool_id});
             }
         }
         return routes;
@@ -732,6 +879,18 @@ ComputeSession::~ComputeSession() = default;
 void ComputeSession::offer_local(group_grow::WorkerConfig config) { impl_->offer(std::move(config)); }
 std::shared_ptr<group_grow::WorkerService> ComputeSession::local_worker() const
 { std::lock_guard lock(impl_->mutex); return impl_->worker; }
+bool ComputeSession::worker_handoff_requested() const
+{
+    std::lock_guard lock(impl_->mutex);
+    auto const stamp = pool::worker_handoff_stamp(impl_->identity);
+    auto const now = std::chrono::steady_clock::now();
+    // A waiting worker refreshes its own process-lock timestamp. Creating
+    // the file for an ordinary service command is not a handoff request.
+    if (stamp && impl_->handoff_stamp && *stamp != *impl_->handoff_stamp)
+        impl_->handoff_until = now + std::chrono::seconds(2);
+    impl_->handoff_stamp = stamp;
+    return now < impl_->handoff_until;
+}
 std::vector<pool::OwnerBrokerRoute> ComputeSession::owner_brokers() const { return impl_->owner_routes(); }
 std::unique_ptr<PoolPairings> ComputeSession::pairing_authority() const
 {

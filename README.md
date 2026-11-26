@@ -126,39 +126,42 @@ recover old plots already deleted under the allowance.
 |---|---|
 | [xchplot2 compute](REFERENCE.md#shared-compute) | Set up sharing, offer capacity, or run a dedicated broker |
 
-Run `xchplot2 compute setup` on the plotting host before starting its first
-shared job. You can add a helper while the plotter is running.
+A normal `fill` uses the plotting machine's available CPU, GPU and RAM
+automatically. For a shared job, run `xchplot2 compute create` once on the
+plotting host to start its broker. The plotter generates members locally
+while workers generate other members of the same job.
 
-1. On the helper, run `xchplot2 compute worker` for this session or
-   `xchplot2 compute setup --role worker` to run it in the background.
-2. A new helper that finds one eligible pool joins automatically under the
-   default `open` policy. To choose for yourself, run `xchplot2 compute worker --tui`.
-   You can also list choices with `xchplot2 compute worker --list-pools` and
-   start the helper with `xchplot2 compute worker --pool ID`.
-3. Open **Workers** on the plotting host to see when the helper becomes eligible and when it
-   delivers its first validated work. The helper reuses its enrollment on
-   subsequent starts.
+1. On a worker, run `xchplot2 compute join`. Add `--background` to keep
+   lending after closing the terminal and at future logins.
+2. One eligible pool is selected automatically on first use. If several are
+   available, choose with `xchplot2 compute join --tui`, or run
+   `xchplot2 compute discover` and pass `--pool ID`.
+3. Open **Workers** on the plotting host to see the worker's first validated
+   delivery. Run `xchplot2 compute leave` on the worker to finish accepted work
+   and stop lending.
 
 Any machine that can reach an open broker can request membership. To require
 approval, set `xchplot2 compute configure --broker-policy approve` or press
-`a`, then `p`, in the broker's plotting dashboard. A helper can set its own
+`a`, then `p`, in the broker's plotting dashboard. A worker can set its own
 minimum with `--join-policy`. The stricter setting wins.
 [Enrollment policies](REFERENCE.md#shared-compute)
 
-To bring another pool into a running fill, run `xchplot2 compute join --pool ID`
-on the plotting machine. It follows the same enrollment policies.
+A single `fill` can use the local machine and workers from several pools at
+once. On the plotting machine, run `xchplot2 compute plotting add-pool ID`
+for each pool. A running pooled fill picks up the change. Use
+`compute plotting remove-pool ID` to stop assigning new work to that pool.
 
 For one group, one drive or a whole farm, the scheduler aims to finish the
 last requested file as soon as possible. It uses observed generation,
 transfer, encoding and storage times to assign work, and adjusts those
 assignments as workers join, leave or change how much work they can take.
 GPU workers update the plot sizes they can produce as other applications
-take or release video memory. A helper on a slow link can shorten
+take or release video memory. A worker on a slow link can shorten
 a large fill even when a small job would finish before its first member
 arrived. The Overview and final summary show elapsed seconds per newly
 published member. A resumed job counts inherited members separately.
 
-For a temporary helper, `xchplot2 compute worker --join helper.invite` runs
+For a temporary worker, `xchplot2 compute join worker.invite` runs
 in the foreground. For broker discovery, direct addresses and firewall ports,
 see the [network guide](REFERENCE.md#networks-and-dedicated-brokers).
 

@@ -133,6 +133,22 @@ std::vector<NumaNode> host_numa_nodes()
     return nodes;
 }
 
+std::vector<NumaNode> available_numa_nodes()
+{
+    auto nodes = host_numa_nodes();
+    auto const inherited = current_thread_cpus();
+    if (!inherited.empty())
+    {
+        for (auto& node : nodes)
+        {
+            if (node.cpus.empty()) node.cpus = inherited;
+            else std::erase_if(node.cpus, [&](int cpu) { return !std::binary_search(inherited.begin(), inherited.end(), cpu); });
+        }
+        std::erase_if(nodes, [](auto const& node) { return node.cpus.empty(); });
+    }
+    return nodes;
+}
+
 bool pin_thread_to_cpus(std::vector<int> const& cpus)
 {
     if (cpus.empty()) return false;

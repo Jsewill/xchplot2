@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host/GroupPlotter.hpp"
+#include <filesystem>
 
 namespace pos2gpu {
 inline bool is_group_command(std::string_view command)
@@ -39,11 +40,13 @@ GroupOptions group_batch_options(BatchOptions const&, std::vector<std::string> c
 int run_group_command(std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started);
 int run_compute_broker(int argc, char** argv);
 int run_compute_worker(int argc, char** argv);
-int run_compute_setup(int argc, char** argv);
+int run_compute_pool_command(int argc, char** argv);
 int run_compute_firewall(int argc, char** argv);
 int run_compute_membership(int argc, char** argv);
 int run_compute_discover(int argc, char** argv);
 int run_compute_approval(int argc, char** argv);
 int run_compute_status(int argc, char** argv);
-int run_compute_service(int argc, char** argv);
+struct ComputeOutputOptions;
+int set_worker_service(std::filesystem::path const&, bool install, ComputeOutputOptions const&);
+int run_compute_service(int argc, char** argv, bool manage_worker_lifetime = true);
 } // namespace pos2gpu

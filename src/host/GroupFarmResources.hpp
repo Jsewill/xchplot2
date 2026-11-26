@@ -1268,7 +1268,7 @@ inline ResourcePreparation prepare_resource_declarations(Profile const& profile)
             "compute", path, "Select the enrolled owner and broker identities and the broker's physical host; repeat setup with the selected broker running or use its known local automatic broker.");
         demands(native.compute_services, path + ".compute_services");
         need(native.compute_workers.empty(), "compute", path + ".compute_workers",
-            "Start an enrolled helper with compute setup INVITATION, then repeat setup to import its authenticated hardware and executor partition.");
+            "Start an enrolled worker with compute join INVITATION, then repeat setup to import its authenticated hardware and executor partition.");
         for (auto const& worker : native.compute_workers)
             need(worker.host != native.host && std::none_of(worker.reservation.begin(), worker.reservation.end(), [&](auto const& demand)
                 { return graph.resources[graph.find(demand.resource)].kind == ResourceKind::network && demand.reserved_units && demand.bounded; }),

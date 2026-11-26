@@ -136,7 +136,7 @@ int main(int argc, char** argv) try
         if (!discovery_set) discover = identity->defaults.discovery;
     }
     else if (discovery_set && discover)
-        throw std::runtime_error("LAN discovery needs saved pool membership; use compute setup on a plotting host or compute setup --role worker on a helper");
+        throw std::runtime_error("LAN discovery needs saved pool membership; use compute create on the broker host or compute join on a worker");
     if (options.listen.host.empty() || !options.listen.port)
         throw std::runtime_error("broker needs saved pool membership, or --listen and explicit TLS credentials");
     stopping.store(false);

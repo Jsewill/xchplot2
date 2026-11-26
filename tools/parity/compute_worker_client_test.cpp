@@ -605,11 +605,11 @@ void planning_feedback()
     {
         auto& pair = new_planner();
         pair.capacity(18, 2, roster, 0, now);
-        auto quick = fast_packed, helper = slow_packed;
+        auto quick = fast_packed, second_route = slow_packed;
         quick.execution_ns = 300; quick.transfer_ns = 100;
-        helper.execution_ns = 4000; helper.transfer_ns = 4000;
-        helper.generation = {4000, 4000, 4000, 0};
-        train(pair, quick, route); train(pair, helper, route);
+        second_route.execution_ns = 4000; second_route.transfer_ns = 4000;
+        second_route.generation = {4000, 4000, 4000, 0};
+        train(pair, quick, route); train(pair, second_route, route);
         auto ordinary = [&](unsigned paid)
         {
             WorkerPackedRoute target;
@@ -628,7 +628,7 @@ void planning_feedback()
         require(pair.dispatch_width(18, 2, pool::Kind::GenerateAny, Output::Packed, 3, 3, 2, 3, 1, now, 0, &unpriced, true) == 3 &&
             unpriced.route.identity.empty(), "a measured GPU priced the unmeasured CPU backend on the same worker");
         pair.capacity(18, 2, roster, pair.selections(), now);
-        helper.execution_ns = 200; helper.transfer_ns = 200; observe(pair, helper, route);
+        second_route.execution_ns = 200; second_route.transfer_ns = 200; observe(pair, second_route, route);
         WorkerPackedRoute open;
         require(pair.dispatch_width(18, 2, quick.kind, Output::Packed, 3, 3, 2, 3, 1, now, 0, &open, true) == 3 &&
             open.route.identity.empty(), "a competitive measured singleton was pinned behind the incumbent");
@@ -689,7 +689,7 @@ void planning_feedback()
         { return joining.dispatch_width(18, 2, pool::Kind::GenerateGpu, Output::Packed, 3, 3, 3, 3, 1,
             now + std::chrono::nanoseconds(ns), 0, &planned); };
         require(width(100) == 1 && width(10000) == 3 && planned.route.identity == fast_packed.worker_identity,
-            "a second measured helper kept a fast route on singletons during another worker's long first transfer");
+            "a second measured worker kept a fast route on singletons during another worker's long first transfer");
         auto active_fast = joining.selected(fast_packed, route, now + std::chrono::nanoseconds(9700));
         require(width(10000) == 3 && planned.route.identity == fast_packed.worker_identity,
             "a wide batch stopped following the earlier measured release when an unpriced slot was occupied");
@@ -760,11 +760,11 @@ void planning_feedback()
     {
         auto& shared_link = new_planner();
         shared_link.capacity(18, 2, roster, 0, now);
-        auto full = triple, shorter = packed_pair, helper = alternate;
+        auto full = triple, shorter = packed_pair, singleton_route = alternate;
         full.generation = {1, 1800, 1800, 0}; shorter.generation = {1, 1200, 1200, 0};
-        helper.generation = {1, 8000, 8000, 0};
-        full.ingress_interface = shorter.ingress_interface = helper.ingress_interface = 7;
-        train(shared_link, full, route); train(shared_link, shorter, route); train(shared_link, helper, route);
+        singleton_route.generation = {1, 8000, 8000, 0};
+        full.ingress_interface = shorter.ingress_interface = singleton_route.ingress_interface = 7;
+        train(shared_link, full, route); train(shared_link, shorter, route); train(shared_link, singleton_route, route);
         shared_link.selected(full, route, now);
         require(!shared_link.useful_packed_singleton(18, 2, pool::Kind::GenerateGpu, 3, 2, now,
             now + std::chrono::nanoseconds(12000), assigned_singleton), "a saturated shared ingress funded another packed receiver");
@@ -1925,7 +1925,17 @@ void session_memory_ownership()
 void automatic_pool_growth(bool separate_pool = false)
 {
     pool_test::Directory directory;
-    auto owner_id = pool::create_pool(directory.path / "owner", "storage");
+    std::optional<RunningBroker> primary_broker;
+    auto owner_id = [&]
+    {
+        if (!separate_pool) return pool::create_pool(directory.path / "owner", "storage");
+        auto source = pool::create_pool(directory.path / "issuer", "first pool");
+        auto invitation = directory.path / "first.invite"; pool::invite_pool(source, invitation, "storage");
+        pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = source.tls;
+        primary_broker.emplace(std::move(options));
+        pool::ComputeDefaults defaults; defaults.broker = pool::endpoint_text(primary_broker->server.endpoint());
+        return pool::join_pool(invitation, directory.path / "owner", pool::JoinMode::Create, defaults);
+    }();
     auto options = [&](pool::PoolIdentity const& identity)
     {
         auto defaults = identity.defaults; defaults.interfaces = {"lo"}; defaults.max_brokers = 2;
@@ -1955,6 +1965,14 @@ void automatic_pool_growth(bool separate_pool = false)
     config.generation_capacity_changed = [&](uint8_t, uint8_t, WorkerGenerationCapacity const& value)
     { if (value.roster && value.roster->complete) { std::lock_guard lock(mutex); rosters.push_back(value.roster->routes.size()); } };
     WorkerClient client(config);
+    if (separate_pool)
+    {
+        require(args.pool_owner == owner_id.node_id && session.owner_brokers().empty(),
+            "a lending-only primary changed the seed owner or entered the plotting routes");
+        pool::set_plotting_source(owner_id, owner_id, true);
+        auto until = Clock::now() + std::chrono::seconds(5);
+        while (session.owner_brokers().empty() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     auto empty = client.generation_capacity(18, 2);
     require(empty.roster && empty.roster->complete && empty.roster->routes.empty() && !empty.slots,
         "cold automatic owner did not expose its empty broker before the first worker arrived");
@@ -1979,6 +1997,15 @@ void automatic_pool_growth(bool separate_pool = false)
     auto const queued_by = Clock::now() + std::chrono::seconds(5);
     while (!control.status().queued && Clock::now() < queued_by) std::this_thread::sleep_for(std::chrono::milliseconds(25));
     require(control.status().queued == 1, "empty broker failed to retain the pending owner's request");
+    if (separate_pool)
+    {
+        pool::set_plotting_source(owner_id, owner_id, false);
+        auto until = Clock::now() + std::chrono::seconds(5);
+        while (control.status().queued && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(!control.status().queued && cold.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready,
+            "a remote-only plotting job left a queued task on the removed primary source or stopped waiting for a source");
+        pool::set_plotting_source(owner_id, owner_id, true);
+    }
     session.offer_local(offer(args));
     auto baseline = cold.get();
     auto original = std::async(std::launch::async, [&] { return generate(true); });
@@ -1999,9 +2026,10 @@ void automatic_pool_growth(bool separate_pool = false)
         return false;
     };
     // Enroll and start the peer after an actual lease has delivered its
-    // first output. Both normal plotting sessions advertise on loopback.
+    // first output. The additional worker advertises on loopback.
     auto invitation = directory.path / "addition.invite";
-    auto helper_id = [&]
+    std::optional<pool::PoolIdentity> subscription;
+    auto second_worker_id = [&]
     {
         if (!separate_pool)
         {
@@ -2010,35 +2038,48 @@ void automatic_pool_growth(bool separate_pool = false)
         }
         auto other = pool::create_pool(directory.path / "addition", "independent pool");
         pool::invite_pool(other, invitation, "storage");
-        auto member = pool::join_pool(invitation, owner_id.directory, pool::JoinMode::AddPool);
-        auto saved = member.defaults; saved.interfaces = {"lo"}; pool::configure_pool(member, saved);
-        require(member.pool_id != owner_id.pool_id && pool::load_pool(owner_id.directory)->node_id == owner_id.node_id,
+        subscription = pool::join_pool(invitation, owner_id.directory, pool::JoinMode::AddPool);
+        auto saved = subscription->defaults; saved.interfaces = {"lo"}; pool::configure_pool(*subscription, saved);
+        pool::set_plotting_source(owner_id, *subscription, true);
+        require(subscription->pool_id != owner_id.pool_id && pool::load_pool(owner_id.directory)->node_id == owner_id.node_id,
             "joining a second pool replaced the plotting identity");
         return other;
     }();
-    auto const helper_identity = pool::certificate_identity(helper_id.tls.cert_file);
+    auto const second_worker_identity = pool::certificate_identity(second_worker_id.tls.cert_file);
     std::vector<uint64_t> remote;
     size_t receipts_before_release;
     {
-        auto helper_args = options(helper_id); pos2gpu::ComputeSession helper(helper_args);
-        helper.offer_local(offer(helper_args));
+        auto second_worker_args = options(second_worker_id); pos2gpu::ComputeSession second_worker(second_worker_args);
+        second_worker.offer_local(offer(second_worker_args));
         remote = generate(false, 2);
         require(wait_for_roster([](auto const& roster) { return roster.routes.size() == 2; }),
-            "the owner did not report both workers while the helper was present");
+            "the owner did not report both workers while the second worker was present");
         require(client.generation_capacity(18, 2).slots == 2,
             "shared broker registrations duplicated the two one-slot worker offers");
+        if (separate_pool)
+        {
+            // The original lease is still delivering. Its retirement affects
+            // only future work; the independently enrolled source stays usable.
+            pool::set_plotting_source(owner_id, owner_id, false);
+            require(wait_for_roster([&](auto const& roster) { return roster.routes.size() == 1 &&
+                roster.routes.front().identity == second_worker_identity; }), "removed primary kept offering new work");
+            pool::set_plotting_source(owner_id, owner_id, true);
+            pool::set_plotting_source(owner_id, *subscription, false);
+            require(wait_for_roster([&](auto const& roster) { return roster == *initial.roster; }),
+                "a removed secondary kept supplying capacity while its broker and worker were online");
+        }
         std::lock_guard lock(mutex);
         require(!deliveries.empty() && deliveries.front().local_direct && deliveries.front().work_units == 1,
             "the cold member did not finish on the original worker");
         unsigned members = 0;
         for (auto const& received : std::span(deliveries).subspan(1))
         {
-            require(received.worker_identity == helper_identity && !received.local_direct &&
+            require(received.worker_identity == second_worker_identity && !received.local_direct &&
                 received.member_id_count && received.work_units == received.member_id_count,
-                "a held original worker or another executor supplied the helper's members");
+                "a held original worker or another executor supplied the second worker's members");
             members += received.member_id_count;
         }
-        require(members == 2, "the authenticated helper did not deliver both members while the original worker was held");
+        require(members == 2, "the authenticated second worker did not deliver both members while the original worker was held");
         receipts_before_release = deliveries.size();
     }
     release.set_value(); auto local = original.get();
@@ -2284,6 +2325,24 @@ void status_inspection()
     require(local_intent.local_worker_intent == "paused" && !local_intent.checked && local_intent.status == "unavailable" &&
         pool::load_worker_intent(enrolled) == pool::WorkerIntent::Paused,
         "saved admission intent was reported as live capacity or changed by inspection");
+    pool::set_plotting_source(enrolled, enrolled, false);
+    require(inspect().status == "no-plotting-sources", "remote-only inspection treated a lending enrollment as a plotting source");
+    args.local_compute = true;
+    auto local = inspect();
+    require(local.status == "local-execution-selected" && !local.blocking,
+        "a job with local devices was blocked by an empty plotting pool list");
+    args.local_compute = false;
+    pool::set_plotting_source(enrolled, enrolled, true);
+    auto other = pool::create_pool(directory.path / "other", "other broker");
+    auto invitation = directory.path / "other.invite";
+    pool::invite_pool(other, invitation, "status worker");
+    auto worker = pool::join_pool(invitation, enrolled.directory, pool::JoinMode::AddPool, defaults);
+    defaults.worker_pool = worker.pool_id;
+    pool::configure_pool(enrolled, defaults);
+    pool::save_worker_intent(worker, pool::WorkerIntent::Draining);
+    auto switched = inspect();
+    require(switched.worker_pool_id == worker.pool_id && switched.local_worker_intent == "draining" &&
+        pool::load_worker_intent(enrolled) == pool::WorkerIntent::Paused, "job status read the primary pool's worker intent");
     auto ca = pool_test::issue(directory.path, "status-ca");
     auto identity = pool_test::issue(directory.path, "status-host", &ca);
     auto tls = pool_test::tls(ca, identity);

@@ -37,15 +37,23 @@ inline bool set_group_compute_setting(GroupOptions& args, std::string key, std::
     else if (key == "--compute-key") args.pool_key = path();
     else if (key == "--compute-listen") args.pool_listen = value;
     else if (key == "--compute-advertise") args.pool_advertise = value;
-    else if (key == "--compute-offer-backend")
+    else if (key == "--offer-backend")
     {
-        profile_require(value == "cpu" || value == "gpu" || value == "auto", "--compute-offer-backend requires cpu, gpu or auto");
+        profile_require(value == "cpu" || value == "gpu" || value == "auto", "--offer-backend requires cpu, gpu or auto");
         args.pool_offer_backend = value; args.pool_offer_backend_set = true;
     }
-    else if (key == "--compute-offer-ram") args.pool_offer_ram = args.pool_offer_ram_limit = integer();
-    else if (key == "--compute-offer-cpus") args.pool_offer_cpus = args.pool_offer_cpu_limit = integer();
-    else if (key == "--compute-offer-vram") args.pool_offer_vram = args.pool_offer_vram_limit = integer();
-    else if (key == "--compute-offer-slots") args.pool_offer_slots = integer();
+    else if (key == "--offer-ram") args.pool_offer_ram = args.pool_offer_ram_limit = integer();
+    else if (key == "--offer-cpus")
+    {
+        args.pool_offer_cpus = args.pool_offer_cpu_limit = integer();
+        profile_require(args.pool_offer_cpus <= 1024, "--offer-cpus must be between 0 and 1024");
+    }
+    else if (key == "--offer-vram") args.pool_offer_vram = args.pool_offer_vram_limit = integer();
+    else if (key == "--offer-slots")
+    {
+        args.pool_offer_slots = integer();
+        profile_require(args.pool_offer_slots <= 1024, "--offer-slots must be between 0 and 1024");
+    }
     else if (key == "--compute-output")
     {
         profile_require(value == "auto" || value == "packed" || value == "encoded", "--compute-output requires auto, packed or encoded");
@@ -96,7 +104,11 @@ inline bool apply_group_compute_settings(GroupOptions& args, group_grow::profile
         options && options->kind == Json::object && options->fields.size() <= 21, "unsupported local compute settings");
     GroupOptions selected;
     for (auto const& [key, value] : options->fields)
-        profile_require(set_group_compute_setting(selected, key, text(value)), "unknown local compute setting");
+    {
+        // Previously saved profiles used compute-prefixed offer names in schema 1.
+        auto const option = key.starts_with("--compute-offer-") ? "--" + key.substr(10) : key;
+        profile_require(set_group_compute_setting(selected, option, text(value)), "unknown local compute setting");
+    }
     auto const mode = args.compute_settings.find("--compute"), local = args.compute_settings.find("--compute-local");
     bool const disabled = mode != args.compute_settings.end() && mode->second == "off";
     bool const local_disabled = local != args.compute_settings.end() && local->second == "off";
@@ -105,7 +117,7 @@ inline bool apply_group_compute_settings(GroupOptions& args, group_grow::profile
         auto inherited = std::move(selected.compute_settings); selected = GroupOptions{};
         for (auto const& [key, value] : inherited)
         {
-            bool const offer = key.starts_with("--compute-offer-") || key == "--compute-listen" || key == "--compute-advertise";
+            bool const offer = key.starts_with("--offer-") || key == "--compute-listen" || key == "--compute-advertise";
             if (disabled ? key != "--compute" && key != "--compute-directory" : offer) continue;
             (void)set_group_compute_setting(selected, key, value);
         }

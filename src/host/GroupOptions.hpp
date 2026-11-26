@@ -33,6 +33,7 @@ struct GroupComputeOptions
     std::function<void(group_grow::WorkerConfig const&)> compute_admit_worker;
     std::function<void(group_grow::WorkerTaskAdmission const&)> compute_admit_task;
     std::string pool_offer_backend = "cpu", pool_output = "auto";
+    std::vector<GroupLocalDevice> automatic_devices;
     unsigned pool_writers = 0;
     uint64_t pool_offer_ram = 0, pool_offer_cpus = 0, pool_offer_vram = 0, pool_offer_slots = 1, pool_inflight = 64;
     uint64_t pool_offer_ram_limit = 0, pool_offer_cpu_limit = 0, pool_offer_vram_limit = 0;
@@ -98,6 +99,7 @@ struct GroupOptions : GroupComputeOptions
     uint64_t checkpoint_bytes = default_checkpoint_bytes, device = 0;
     std::string devices;
     std::vector<GroupLocalDevice> local_devices;
+    auto const& generation_devices() const { return local_devices.empty() ? automatic_devices : local_devices; }
     // A reviewed migration runs a single producer. Its CPU generator can
     // inherit the union of the selected NUMA nodes within that same grant.
     std::vector<int> producer_cpu_affinity;

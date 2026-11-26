@@ -110,7 +110,7 @@ int run_compute_broker(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_worker(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
-int run_compute_setup(int argc, char** argv)
+int run_compute_pool_command(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_membership(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
@@ -120,7 +120,7 @@ int run_compute_approval(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_status(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
-int run_compute_service(int argc, char** argv)
+int run_compute_service(int argc, char** argv, bool)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_firewall(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
@@ -187,6 +187,12 @@ int main(int argc, char** argv)
     assert(cli({"--help", "--config", config.string()}) == 0);
     assert(cli({"-h", "--config", config.string()}) == 0);
     put(config, "this is not valid configuration\n");
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    for (auto const* command : {"plan", "fill", "status", "compute"})
+        assert(capture({command, "--help", "--config", config.string()}).first == 0);
+    assert(capture({"compute", "join", "--help", "--config", config.string()}).first == 0);
+    assert(cli({"compute", "join", "--name", "--help", "--config", config.string()}) != 0);
+#endif
     auto const [version_code, version] = capture({"--version", "--config", config.string()});
     assert(version_code == 0 && version.starts_with("xchplot2 ") && version.find(" (") != std::string::npos);
     assert(capture({"-V", "--config", config.string()}).second == version);
@@ -261,7 +267,7 @@ int main(int argc, char** argv)
             assert(script.find("'--trials[Random challenges]:count:'") != std::string::npos);
             assert(script.find("'-n[Random challenges]:count:'") != std::string::npos);
         }
-        for (auto const* option : {"trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "init", "invite", "join", "configure", "status", "host-bytes", "gpu-bytes", "max-frame-bytes", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
+        for (auto const* option : {"trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "create", "invite", "join", "leave", "plotting", "add-pool", "remove-pool", "background", "configure", "status", "offer-ram", "offer-vram", "max-frame-bytes", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
             assert(script.find(option) != std::string::npos);
     }
     put(config, "[batch]\ndevices=\"0\"\nquiet=0\nprogress=false\ncpu=false\nauto-spill=false\n");
@@ -882,9 +888,18 @@ int main(int argc, char** argv)
     for (auto const* option : {"-d", "-M", "-j", "-t", "--paths-from", "--paths0-from", "--manifest", "--relocate", "--discover-drives", "--leave-free", "--destination"})
         assert(cli({"plan", dir.string(), "--config", config.string(), option}) != 0);
     assert(group_calls == before_missing_value);
-    put(config, "[compute.worker]\nhost-bytes=\"1000000000\"\n");
-    assert(cli({"compute", "worker", "--config", config.string(), "--host-bytes", "2000000000"}) == 0);
-    assert((last_compute == std::vector<std::string>{"worker", "--host-bytes", "1000000000", "--host-bytes", "2000000000"}));
+    put(config, "[compute.join]\noffer-ram=\"1000000000\"\n");
+    assert(cli({"compute", "join", "--config", config.string(), "--offer-ram", "2000000000"}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--offer-ram", "1000000000", "--offer-ram", "2000000000"}));
+    put(config, "[compute.join]\nbackground=true\n");
+    assert(cli({"compute", "join", "--config", config.string(), "--no-background"}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--background", "--no-background"}));
+    put(config, "[compute.plotting.add-pool]\njoin-policy=\"approve\"\n");
+    assert(cli({"compute", "plotting", "add-pool", "abcd", "--config", config.string(), "--join-policy", "open"}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "add-pool", "abcd", "--join-policy", "approve", "--join-policy", "open"}));
+    put(config, "[defaults]\nquiet=true\n[compute.worker]\nrole=\"broker\"\n");
+    assert(cli({"compute", "worker", "--directory", dir.string(), "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"worker", "--directory", dir.string()}));
     put(config, "");
     for (auto const* command : {"members", "revoke", "renew-request", "renew-sign", "renew-import",
                                "policy-export", "policy-import", "status", "pause", "drain", "resume", "service"}) {

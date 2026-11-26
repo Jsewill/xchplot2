@@ -2,20 +2,33 @@
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "compute_output.hpp"
+#include "size_options.hpp"
 
 #include <csignal>
 #include <iostream>
+#include <map>
 #include <thread>
 
 #ifdef XCHPLOT2_GROUP_COMMANDS
+#include "host/Cancel.hpp"
 #include "group_commands.hpp"
 #include "compute_pairing.hpp"
 #endif
 
 namespace
 {
+namespace pool = group_grow::pool;
+namespace fs = std::filesystem;
+using pos2gpu::ComputeOutputOptions;
+using Settings = std::vector<std::pair<std::string, std::string>>;
+void require(bool value, std::string const& message) { if (!value) throw std::invalid_argument(message); }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+bool worker_stopped() { return pos2gpu::cancel_requested(); }
+#else
 volatile std::sig_atomic_t stopped = 0;
 void stop(int) { stopped = 1; }
+bool worker_stopped() { return stopped != 0; }
+#endif
 uint64_t number(char const* text, std::string const& option)
 {
     std::string value(text);
@@ -30,38 +43,44 @@ unsigned small(char const* value, std::string const& option)
     if (result > UINT32_MAX) throw std::runtime_error(option + " must be no greater than 4294967295");
     return unsigned(result);
 }
-void help(bool all)
+void help(std::string_view command, bool all)
 {
-#ifndef XCHPLOT2_GROUP_COMMANDS
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    if (command == "leave")
+    {
+        std::cout << "Usage: xchplot2 compute leave [--pool ID] [--directory DIR]\n"
+            "Stop lending to the selected pool. Finish accepted tasks and disable the background worker.\n"
+            "Pool credentials and plotting subscriptions are kept for future use.\n" << pos2gpu::compute_output_help;
+        return;
+    }
+    std::cout << "Usage: xchplot2 compute join [INVITATION] [OPTIONS]\n"
+        "  Lend this machine to one pool until Ctrl-C. Use compute discover to list pools.\n"
+        "  --background            lend now and at login through this user's worker service\n"
+        "  --pool ID               select a pool by ID or unique prefix\n"
+        "  --tui                   choose a saved or nearby pool interactively\n"
+        "  --join-policy MODE      enrollment minimum: open (default), approve, code or invite\n"
+        "  --name NAME             this machine's display name on first enrollment\n"
+        "  --broker HOST:PORT      direct broker route; repeat for additional routes\n"
+        "  --directory DIR         saved compute enrollment\n"
+        "  --interface NAME        sharing/discovery interface; repeat to select several\n"
+        "  --discovery on|off      LAN discovery, default from saved settings\n"
+        "  --worker-port N         listener port (0 for an available port). New background workers default to 18445\n";
+#else
     all = true;
+    std::cout << "Usage: pos2_pr118_grow_worker --broker HOST:PORT --listen HOST:PORT\n";
 #endif
     std::cout <<
-#ifdef XCHPLOT2_GROUP_COMMANDS
-        "Usage: xchplot2 compute worker [OPTIONS]\n"
-        "  Finds a nearby pool on first use, then offers compute until stopped.\n"
-        "  --list-pools            list nearby and saved pools, then exit (--json for scripts)\n"
-        "  --timeout-ms N          discovery window for --list-pools, default 2000 ms\n"
-        "  --pool ID               offer to this pool by ID or unique prefix\n"
-        "  --tui                   choose a pool interactively before offering compute\n"
-        "  --join-policy MODE      local minimum: open (default), approve, code or invite\n"
-        "  --name NAME             machine name shown on the broker\n"
-        "  --join INVITATION       enroll and run this foreground worker for active plotting jobs\n"
-        "  --broker HOST:PORT      direct broker; repeat for additional brokers\n"
-        "  --directory DIR         saved compute setup directory\n"
-        "  --interface NAME        sharing/discovery interface; repeat for more\n"
-        "  --discovery on|off      LAN discovery, default from saved setup\n"
-        "  --listen HOST:PORT      override the saved worker listener port\n"
-#else
-        "Usage: pos2_pr118_grow_worker --broker HOST:PORT --listen HOST:PORT\n"
-#endif
-        "  --cpus N --host-bytes SIZE   offered CPU threads and host RAM limit\n"
-        "  --harvester local        pause new tasks during slow lookups on this worker\n"
-        "  --backend cpu|gpu|auto   offered generation backend, default auto with saved setup\n"
-        "  --gpu-bytes N --device N --tier NAME   GPU RAM limit in bytes, device and tier\n";
+        "  --offer-cpus N           CPU threads offered to the pool\n"
+        "  --offer-ram SIZE         RAM offered to the pool\n"
+        "  --offer-vram SIZE        GPU memory offered to the pool\n"
+        "  --offer-slots N          concurrent pool tasks (0 uses the saved limit or 1)\n"
+        "  --offer-backend auto|cpu|gpu  offered generation backend\n"
+        "  --device N --tier NAME   GPU device and memory tier\n"
+        "  --harvester local        pause new tasks during slow lookups on this worker\n";
     if (all) std::cout <<
+        "  --listen HOST:PORT        override the saved worker listener address\n"
         "  --advertise HOST:PORT     address reachable by plotting hosts\n"
-        "  --ca FILE --cert FILE --key FILE  mutual TLS credentials\n"
-        "  --slots N                maximum active tasks, default 1\n"
+        "  --ca FILE --cert FILE --key FILE  foreground worker with direct mutual TLS credentials\n"
         "  --chia-root DIR          configuration of the selected local harvester\n"
         "  --farming-deadline-ms N  lookup deadline for the selected harvester\n"
         "  --generation-threads N   CPU threads per generation task, default CPUs / slots\n"
@@ -75,233 +94,155 @@ void help(bool all)
     else std::cout << "Use --help-all for TLS, transport and task limits.\n";
     std::cout << pos2gpu::compute_output_help;
 }
-}
-#ifdef XCHPLOT2_GROUP_COMMANDS
-int pos2gpu::run_compute_worker(int argc, char** argv)
-#else
-int main(int argc, char** argv)
-#endif
+struct WorkerOptions
 {
+    group_grow::WorkerConfig config;
+    fs::path chia_root;
+    bool observe_farming = false, brokers_set = false;
+    void parse(std::string const& option, std::string const& argument)
+    {
+        auto const value = argument.c_str();
+        if (option == "--broker") config.brokers.push_back(pool::parse_endpoint(value));
+        else if (option == "--listen") config.listen = group_grow::pool::parse_endpoint(value);
+        else if (option == "--advertise") config.advertise = group_grow::pool::parse_endpoint(value);
+        else if (option == "--ca") config.tls.ca_file = value;
+        else if (option == "--cert") config.tls.cert_file = value;
+        else if (option == "--key") config.tls.key_file = value;
+        else if (option == "--harvester")
+        {
+            if (std::string_view(value) != "local") throw std::runtime_error("worker --harvester requires local");
+            observe_farming = true;
+        }
+        else if (option == "--chia-root") chia_root = std::filesystem::path(reinterpret_cast<char8_t const*>(value));
+        else if (option == "--farming-deadline-ms")
+        {
+            config.farming_deadline_ms = small(value, option);
+            if (!config.farming_deadline_ms) throw std::runtime_error("--farming-deadline-ms must be positive");
+        }
+        else if (option == "--offer-cpus") config.capacity.cpu_threads = small(value, option);
+        else if (option == "--offer-slots")
+        {
+            auto slots = small(value, option);
+            if (slots > 1024) throw std::runtime_error("--offer-slots must be between 0 and 1024");
+            config.capacity.slots = slots ? slots : 1;
+        }
+        else if (option == "--offer-ram") config.capacity.host_bytes = pos2gpu::compute_byte_size(value, option);
+        else if (option == "--offer-vram") config.capacity.gpu_bytes = pos2gpu::compute_byte_size(value, option);
+        else if (option == "--generation-threads") config.generation_threads = small(value, option);
+        else if (option == "--offer-backend") config.backend = value;
+        else if (option == "--tier") config.tier = value;
+        else if (option == "--device")
+        { auto const device = small(value, option); if (device > INT32_MAX) throw std::runtime_error("--device must be between 0 and 2147483647"); config.device = int(device); }
+        else if (option == "--max-frame-bytes")
+        {
+            auto const bytes = pos2gpu::compute_byte_size(value, option);
+            if (bytes > UINT32_MAX) throw std::runtime_error(option + " must be no greater than 4294967295");
+            config.tls.max_frame_bytes = uint32_t(bytes);
+        }
+        else if (option == "--max-task-bytes") config.max_task_bytes = pos2gpu::compute_byte_size(value, option);
+        else if (option == "--max-window-chunks") config.max_window_chunks = small(value, option);
+        else if (option == "--max-batch-members") config.max_batch_members = small(value, option);
+        else if (option == "--task-timeout-ms") config.task_timeout_ms = small(value, option);
+        else if (option == "--tls-timeout-ms") config.tls.timeout_ms = small(value, option);
+        else if (option == "--max-brokers") { config.max_brokers = small(value, option); brokers_set = true; }
+        else throw std::runtime_error("unknown worker option: " + option);
+    }
+    void validate()
+    {
+        if (observe_farming) config.local_harvester = chia_root;
+        else require(chia_root.empty() && !config.farming_deadline_ms, "--chia-root and --farming-deadline-ms require --harvester local");
+    }
+};
+
+int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
+    pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr)
+{
+    options.validate();
+    auto& config = options.config;
+    bool const discover = identity && primary->defaults.discovery;
+    std::shared_ptr<pool::ComputeDiscovery> discovery;
+    std::unique_ptr<pool::ComputeDiscovery> advertisement;
+    pool::DiscoveryOptions announcement;
+    if (identity)
+    {
+        config.tls.ca_file = identity->tls.ca_file; config.tls.cert_file = identity->tls.cert_file; config.tls.key_file = identity->tls.key_file;
+        config.tls.membership_directory = identity->tls.membership_directory;
+        config.server_name = identity->server_name;
+        auto const& local = primary->defaults;
+        config.backend = local.backend;
+        config.max_brokers = options.brokers_set ? std::min<size_t>(config.max_brokers, local.max_brokers) : local.max_brokers;
+        config.capacity = {local.cpus, local.slots ? local.slots : 1, local.host_bytes, local.gpu_bytes};
+        if (!identity->defaults.broker.empty())
+            config.brokers.insert(config.brokers.begin(), pool::parse_endpoint(identity->defaults.broker));
+        for (auto& broker : config.brokers) broker.server_name = identity->server_name;
+        if (config.listen.host.empty()) config.listen = {"::", local.worker_port};
+        auto const& interfaces = local.interfaces;
+        config.tls.listen_lan = interfaces.empty();
+        config.tls.listen_interfaces = interfaces;
+        config.tls.listen_interfaces.push_back("lo");
+        announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
+        announcement.name = identity->name; announcement.server_name = identity->server_name; announcement.interfaces = interfaces;
+        if (discover)
+        {
+            discovery = std::make_shared<pool::ComputeDiscovery>(announcement);
+            config.discover_brokers = [discovery] { return discovery->brokers(); };
+            if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
+        }
+        if (options.brokers_set) group_grow::default_worker_resources(config);
+        else group_grow::fit_worker_broker_budget(config);
+    }
+    if ((!identity && (config.brokers.empty() || !config.listen.port)) || config.tls.ca_file.empty() ||
+        config.tls.cert_file.empty() || config.tls.key_file.empty())
+        throw std::runtime_error("worker needs saved pool membership, or explicit broker/listen endpoints and CA/cert/key");
+    if (identity && !discover && config.brokers.empty() && !output.quiet)
+        std::cerr << "LAN discovery is off. Configure a direct broker route to register this worker.\n";
+#ifndef XCHPLOT2_GROUP_COMMANDS
+    std::signal(SIGINT, stop); std::signal(SIGTERM, stop);
+#endif
+    // A profile can offer this machine to one pool at a time, including after switching enrollments.
+    std::shared_ptr<group_grow::WorkerIdentityReservation> profile_reservation;
+    auto selected = [&] { return !worker_stopped() && (!primary || pool::worker_selection_current(*primary)); };
+    bool waiting = false;
+    while (selected()) try
+    {
+        if (primary && identity && primary->pool_id != identity->pool_id)
+            profile_reservation = group_grow::WorkerService::reserve_identity(primary->tls.cert_file);
+        config.identity_reservation = group_grow::WorkerService::reserve_identity(config.tls.cert_file);
+        break;
+    }
+    catch (group_grow::WorkerAlreadyRunning const&)
+    {
+        if (!primary) throw;
+        profile_reservation.reset();
+        pool::request_worker_handoff(*primary);
+        if (!waiting && !output.quiet) std::cout << "Waiting for this machine's current compute reservation.\n" << std::flush;
+        waiting = true; std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    if (!config.identity_reservation || !selected()) return 0;
+    auto capacity = config.capacity;
+    if (output.details())
+        std::cerr << "Worker limits: " << capacity.slots << " slots, " << capacity.gpu_bytes << " GPU bytes; backend "
+            << config.backend << ", generation threads " << config.generation_threads << ", broker limit " << config.max_brokers << '\n';
+    group_grow::WorkerService worker(std::move(config)); worker.start();
+    capacity = worker.status().capacity;
+    if (identity && discover)
+    {
+        announcement.role = "worker"; announcement.endpoint = worker.endpoint();
+        advertisement = std::make_unique<pool::ComputeDiscovery>(std::move(announcement));
+    }
+    if (!output.quiet) std::cout << "Worker listening on port " << worker.endpoint().port << ": "
+        << capacity.cpu_threads << " CPU threads, " << capacity.host_bytes / (uint64_t(1) << 20)
+        << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM.\n" << std::flush;
+    uint64_t healthy = UINT64_MAX;
+    std::string gpu_recovery;
+    std::optional<bool> farming_pressure;
+    auto admission = pool::WorkerAdmission::Accepting;
     try
     {
-#ifndef XCHPLOT2_GROUP_COMMANDS
-        // The reference worker is also a standalone executable.
-        if (argc == 8 && std::string_view(argv[1]) == "compute" && std::string_view(argv[2]) == "worker" &&
-            std::string_view(argv[3]) == "--config" && std::string_view(argv[5]) == "--gpu-recovery-worker")
-            return group_grow::run_worker_gpu_child(argv[6], argv[7]);
-#endif
-        if (argc == 4 && std::string_view(argv[1]) == "--gpu-recovery-worker")
-            return group_grow::run_worker_gpu_child(argv[2], argv[3]);
-        group_grow::WorkerConfig config;
-        std::filesystem::path directory, chia_root;
-        bool observe_farming = false;
-#ifdef XCHPLOT2_GROUP_COMMANDS
-        std::filesystem::path invitation;
-        std::string selector, name;
-        bool tui = false, list_pools = false, json = false;
-        std::optional<unsigned> browse_ms;
-        std::optional<group_grow::pool::PairingPolicy> join_policy;
-#endif
-        std::vector<std::string> interfaces;
-        bool discover = true, discovery_set = false, backend_set = false, brokers_set = false;
-        pos2gpu::ComputeOutputOptions output;
-        for (int i = 1; i < argc; ++i)
-        {
-            std::string option(argv[i]);
-            if (option == "--help" || option == "-h" || option == "--help-all") { help(option == "--help-all"); return 0; }
-            if (output.parse(option)) continue;
-#ifdef XCHPLOT2_GROUP_COMMANDS
-            if (option == "--tui" || option == "--no-tui") { tui = option == "--tui"; continue; }
-            if (option == "--list-pools") { list_pools = true; continue; }
-            if (option == "--json" || option == "--no-json") { json = option == "--json"; continue; }
-#endif
-            if (option == "--no-discovery") { discover = false; discovery_set = true; continue; }
-            if (i + 1 == argc) throw std::runtime_error("missing value for " + option);
-            auto const value = argv[++i];
-            if (option == "--broker") config.brokers.push_back(group_grow::pool::parse_endpoint(value));
-            else if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value));
-#ifdef XCHPLOT2_GROUP_COMMANDS
-            else if (option == "--pool") { pos2gpu::validate_compute_pool_selector(value); selector = value; }
-            else if (option == "--timeout-ms") browse_ms = small(value, option);
-            else if (option == "--join-policy") join_policy = group_grow::pool::parse_pairing_policy(value);
-            else if (option == "--name") name = value;
-            else if (option == "--join")
-            {
-                if (!invitation.empty() || !*value) throw std::runtime_error("--join requires one invitation file");
-                invitation = std::filesystem::path(reinterpret_cast<char8_t const*>(value));
-            }
-#endif
-            else if (option == "--interface") interfaces.emplace_back(value);
-            else if (option == "--discovery")
-            {
-                if (std::string_view(value) != "on" && std::string_view(value) != "off" && std::string_view(value) != "true" && std::string_view(value) != "false")
-                    throw std::runtime_error("--discovery requires on or off");
-                discover = std::string_view(value) == "on" || std::string_view(value) == "true"; discovery_set = true;
-            }
-            else if (option == "--listen") config.listen = group_grow::pool::parse_endpoint(value);
-            else if (option == "--advertise") config.advertise = group_grow::pool::parse_endpoint(value);
-            else if (option == "--ca") config.tls.ca_file = value;
-            else if (option == "--cert") config.tls.cert_file = value;
-            else if (option == "--key") config.tls.key_file = value;
-            else if (option == "--harvester")
-            {
-                if (std::string_view(value) != "local") throw std::runtime_error("worker --harvester requires local");
-                observe_farming = true;
-            }
-            else if (option == "--chia-root") chia_root = std::filesystem::path(reinterpret_cast<char8_t const*>(value));
-            else if (option == "--farming-deadline-ms")
-            {
-                config.farming_deadline_ms = small(value, option);
-                if (!config.farming_deadline_ms) throw std::runtime_error("--farming-deadline-ms must be positive");
-            }
-            else if (option == "--cpus") config.capacity.cpu_threads = small(value, option);
-            else if (option == "--slots") config.capacity.slots = small(value, option);
-            else if (option == "--host-bytes") config.capacity.host_bytes = number(value, option);
-            else if (option == "--gpu-bytes") config.capacity.gpu_bytes = number(value, option);
-            else if (option == "--generation-threads") config.generation_threads = small(value, option);
-            else if (option == "--backend") { config.backend = value; backend_set = true; }
-            else if (option == "--tier") config.tier = value;
-            else if (option == "--device")
-            { auto const device = small(value, option); if (device > INT32_MAX) throw std::runtime_error("--device must be between 0 and 2147483647"); config.device = int(device); }
-            else if (option == "--max-frame-bytes") config.tls.max_frame_bytes = small(value, option);
-            else if (option == "--max-task-bytes") config.max_task_bytes = number(value, option);
-            else if (option == "--max-window-chunks") config.max_window_chunks = small(value, option);
-            else if (option == "--max-batch-members") config.max_batch_members = small(value, option);
-            else if (option == "--task-timeout-ms") config.task_timeout_ms = small(value, option);
-            else if (option == "--tls-timeout-ms") config.tls.timeout_ms = small(value, option);
-            else if (option == "--max-brokers") { config.max_brokers = small(value, option); brokers_set = true; }
-            else throw std::runtime_error("unknown worker option: " + option);
-        }
-        output.validate();
-        if (observe_farming) config.local_harvester = std::move(chia_root);
-        else if (!chia_root.empty() || config.farming_deadline_ms)
-            throw std::runtime_error("--chia-root and --farming-deadline-ms require worker --harvester local");
-        std::optional<group_grow::pool::PoolIdentity> identity, primary;
-#ifdef XCHPLOT2_GROUP_COMMANDS
-        auto enrollment = directory.empty() ? group_grow::pool::pool_directory() : directory;
-        bool explicit_tls = !config.tls.ca_file.empty() || !config.tls.cert_file.empty() || !config.tls.key_file.empty();
-        if ((tui || list_pools) && (explicit_tls || !invitation.empty() || !config.brokers.empty()))
-            throw std::runtime_error("choose LAN pool browsing, a direct --broker or private credentials");
-        if (list_pools)
-        {
-            if (!selector.empty()) throw std::runtime_error("--list-pools lists all choices; use --pool ID to start the worker");
-            auto saved = pos2gpu::saved_compute_pools(enrollment);
-            auto defaults = saved.empty() ? group_grow::pool::ComputeDefaults{} : saved.front().defaults;
-            if (!interfaces.empty()) defaults.interfaces = interfaces;
-            if (discovery_set) defaults.discovery = discover;
-            if (join_policy) defaults.join_policy = *join_policy;
-            return pos2gpu::list_compute_pools(defaults, saved, output, browse_ms.value_or(2000), json, tui, true);
-        }
-        if (json || browse_ms) throw std::runtime_error("worker --json and --timeout-ms belong with --list-pools");
-        if (!selector.empty() && explicit_tls) throw std::runtime_error("--pool uses saved enrollment or LAN pairing; explicit TLS credentials already select a pool");
-        if (!invitation.empty())
-        {
-            if (!selector.empty()) throw std::runtime_error("choose a private invitation or a pool ID for pairing");
-            if (!config.tls.ca_file.empty() || !config.tls.cert_file.empty() || !config.tls.key_file.empty())
-                throw std::runtime_error("--join cannot be combined with explicit TLS credentials");
-            primary = group_grow::pool::load_pool(enrollment);
-            auto defaults = primary ? primary->defaults : group_grow::pool::ComputeDefaults{};
-            defaults.worker_pool.clear();
-            defaults.broker.clear();
-            if (join_policy) defaults.join_policy = *join_policy;
-            identity = group_grow::pool::join_pool(invitation, enrollment, group_grow::pool::JoinMode::AddPool, defaults);
-            if (!output.quiet) std::cerr << "Using saved enrollment for " << identity->name
-                << ". Delete the transferred invitation copies after joining.\n";
-        }
-        else if (config.tls.ca_file.empty() && config.tls.cert_file.empty() && config.tls.key_file.empty())
-        {
-            primary = group_grow::pool::load_pool(enrollment);
-            if (primary && !tui && selector.empty()) identity = group_grow::pool::saved_worker_pool(*primary);
-            else
-            {
-                auto defaults = primary ? primary->defaults : group_grow::pool::ComputeDefaults{};
-                defaults.worker_pool.clear();
-                if (!primary) defaults.worker_port = 18445;
-                if (!interfaces.empty()) defaults.interfaces = interfaces;
-                if (discovery_set) defaults.discovery = discover;
-                if (join_policy) defaults.join_policy = *join_policy;
-                defaults.broker = config.brokers.empty() ? "" : group_grow::pool::endpoint_text(config.brokers.front());
-                if (name.empty()) name = primary ? primary->name : pos2gpu::compute_machine_name();
-                identity = pos2gpu::pair_compute_machine(enrollment, defaults, name, "worker", selector, tui);
-                if (!output.quiet) std::cerr << "Offering to pool " << identity->pool_id.substr(0, 12)
-                    << ". To offer compute at login, use xchplot2 compute setup --role worker --pool " << identity->pool_id << ".\n";
-            }
-        }
-        if (!selector.empty() && (!identity || !identity->pool_id.starts_with(selector)))
-            throw std::runtime_error("worker enrollment does not match --pool");
-#endif
-        std::shared_ptr<group_grow::pool::ComputeDiscovery> discovery;
-        std::unique_ptr<group_grow::pool::ComputeDiscovery> advertisement;
-        group_grow::pool::DiscoveryOptions announcement;
-        if (identity)
-        {
-            config.tls.ca_file = identity->tls.ca_file; config.tls.cert_file = identity->tls.cert_file; config.tls.key_file = identity->tls.key_file;
-            config.tls.membership_directory = identity->tls.membership_directory;
-            config.server_name = identity->server_name;
-            auto const& local = primary ? primary->defaults : identity->defaults;
-            if (!backend_set) config.backend = local.backend;
-            if (!brokers_set) config.max_brokers = local.max_brokers;
-            if (!config.capacity.cpu_threads) config.capacity.cpu_threads = local.cpus;
-            if (!config.capacity.host_bytes) config.capacity.host_bytes = local.host_bytes;
-            if (!config.capacity.gpu_bytes) config.capacity.gpu_bytes = local.gpu_bytes;
-            if (config.brokers.empty() && !identity->defaults.broker.empty())
-                config.brokers.push_back(group_grow::pool::parse_endpoint(identity->defaults.broker));
-            for (auto& broker : config.brokers) broker.server_name = identity->server_name;
-            if (config.listen.host.empty()) config.listen = {"::", local.worker_port};
-            if (interfaces.empty()) interfaces = local.interfaces;
-            config.tls.listen_lan = interfaces.empty();
-            config.tls.listen_interfaces = interfaces;
-            config.tls.listen_interfaces.push_back("lo");
-            if (!discovery_set) discover = local.discovery;
-            announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
-            announcement.name = identity->name; announcement.server_name = identity->server_name; announcement.interfaces = interfaces;
-            if (discover)
-            {
-                discovery = std::make_shared<group_grow::pool::ComputeDiscovery>(announcement);
-                config.discover_brokers = [discovery] { return discovery->brokers(); };
-                if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
-            }
-            if (brokers_set) group_grow::default_worker_resources(config);
-            else group_grow::fit_worker_broker_budget(config);
-        }
-        else if (config.tls.ca_file.empty() && config.tls.cert_file.empty() && config.tls.key_file.empty())
-            throw std::runtime_error("this helper is not enrolled. Run xchplot2 compute discover to find nearby pools. "
-                "Ask the pool operator for an invitation, then use xchplot2 compute worker --join FILE here, or xchplot2 compute setup FILE for a background worker");
-        else if (discovery_set && discover)
-            throw std::runtime_error("automatic worker discovery requires saved enrollment; supply a direct broker with explicit TLS credentials");
-        if ((!identity && (config.brokers.empty() || !config.listen.port)) || config.tls.ca_file.empty() ||
-            config.tls.cert_file.empty() || config.tls.key_file.empty())
-            throw std::runtime_error("worker needs saved pool membership, or explicit broker/listen endpoints and CA/cert/key");
-        if (identity && !discover && config.brokers.empty())
-            throw std::runtime_error("discovery is off; configure or supply a direct broker address");
-        stopped = 0;
-        std::signal(SIGINT, stop); std::signal(SIGTERM, stop);
-        // A profile can offer this machine to one pool at a time, including after switching enrollments.
-        auto profile_reservation = primary && identity && primary->pool_id != identity->pool_id ?
-            group_grow::WorkerService::reserve_identity(primary->tls.cert_file) : nullptr;
-        config.identity_reservation = group_grow::WorkerService::reserve_identity(config.tls.cert_file);
-        auto capacity = config.capacity;
-        if (output.details())
-            std::cerr << "Worker limits: " << capacity.slots << " slots, " << capacity.gpu_bytes << " GPU bytes; backend "
-                << config.backend << ", generation threads " << config.generation_threads << ", broker limit " << config.max_brokers << '\n';
-        group_grow::WorkerService worker(std::move(config)); worker.start();
-        capacity = worker.status().capacity;
-        if (identity && discover)
-        {
-            announcement.role = "worker"; announcement.endpoint = worker.endpoint();
-            advertisement = std::make_unique<group_grow::pool::ComputeDiscovery>(std::move(announcement));
-        }
-        if (!output.quiet) std::cout << "Worker listening on port " << worker.endpoint().port << ": "
-            << capacity.cpu_threads << " CPU threads, " << capacity.host_bytes / (uint64_t(1) << 20)
-            << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM.\n" << std::flush;
-        uint64_t healthy = UINT64_MAX;
-        std::string gpu_recovery;
-        std::optional<bool> farming_pressure;
-        auto admission = group_grow::pool::WorkerAdmission::Accepting;
-        while (!stopped)
+        while (selected())
         {
             auto const status = worker.status();
-            if (!output.quiet && observe_farming && (healthy == UINT64_MAX || status.farming_pressure != farming_pressure))
+            if (!output.quiet && options.observe_farming && (healthy == UINT64_MAX || status.farming_pressure != farming_pressure))
             {
                 farming_pressure = status.farming_pressure;
                 std::cout << (!farming_pressure ? "Local lookup pressure is unknown without a recent eligible or slow completion.\n" :
@@ -322,16 +263,302 @@ int main(int argc, char** argv)
                 else
                 {
                     std::cout << "Registered with " << healthy << (healthy == 1 ? " broker" : " brokers");
-                    if (admission == group_grow::pool::WorkerAdmission::Accepting)
+                    if (admission == pool::WorkerAdmission::Accepting)
                         std::cout << "; accepting plotting work. Plotting hosts must also be able to reach this worker's port.\n";
-                    else std::cout << "; worker admission is " << group_grow::pool::admission_name(admission) << ".\n";
+                    else std::cout << "; worker admission is " << pool::admission_name(admission) << ".\n";
                 }
                 std::cout << std::flush;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
-        worker.stop(); return 0;
     }
-    catch (std::exception const& error)
-    { std::cerr << "compute worker: " << error.what() << '\n'; return 1; }
+    catch (...) { worker.drain_and_stop(); throw; }
+    worker.drain_and_stop();
+    return 0;
 }
+
+#ifdef XCHPLOT2_GROUP_COMMANDS
+using Lifetime = pool::WorkerLifetime;
+struct JoinOptions
+{
+    fs::path directory = pool::pool_directory(), invitation;
+    std::string selector, name;
+    bool background = false, tui = false;
+    Settings settings, advanced;
+    std::vector<std::string> brokers;
+    ComputeOutputOptions output;
+};
+
+bool saved_setting(std::string const& key)
+{
+    return key.starts_with("--offer-") || key == "--max-brokers" || key == "--worker-port" ||
+        key == "--interface" || key == "--discovery" || key == "--join-policy";
+}
+pool::ComputeDefaults worker_defaults(pool::ComputeDefaults const& saved, Settings const& settings)
+{
+    auto defaults = pos2gpu::configured_compute_defaults(saved, settings);
+    defaults.cpus = uint32_t(pool::capped_offer(defaults.cpus, saved.cpus));
+    defaults.slots = uint32_t(pool::capped_offer(defaults.slots, saved.slots));
+    defaults.host_bytes = pool::capped_offer(defaults.host_bytes, saved.host_bytes);
+    defaults.gpu_bytes = pool::capped_offer(defaults.gpu_bytes, saved.gpu_bytes);
+    return defaults;
+}
+WorkerOptions worker_options(std::vector<std::string> const& arguments)
+{
+    require(arguments.size() % 2 == 0, "incomplete saved worker arguments");
+    WorkerOptions options;
+    for (size_t i = 0; i < arguments.size(); i += 2) options.parse(arguments[i], arguments[i + 1]);
+    options.validate(); return options;
+}
+void update_arguments(std::vector<std::string>& arguments, Settings const& changes, bool broker_changed)
+{
+    require(arguments.size() % 2 == 0, "incomplete saved worker arguments");
+    std::map<std::string, std::vector<std::string>> values;
+    for (size_t i = 0; i < arguments.size(); i += 2) values[arguments[i]].push_back(arguments[i + 1]);
+    if (broker_changed) values.erase("--broker");
+    for (auto const& change : changes) values.erase(change.first);
+    for (auto const& [key, value] : changes) values[key].push_back(value);
+    arguments.clear();
+    for (auto const& [key, entries] : values)
+        for (auto const& value : entries) arguments.insert(arguments.end(), {key, value});
+}
+std::string worker_pool_id(pool::PoolIdentity const& primary)
+{ return primary.defaults.worker_pool.empty() ? primary.pool_id : primary.defaults.worker_pool; }
+
+void stop_lending(pool::PoolIdentity& primary)
+{
+    if (primary.defaults.worker_lifetime == Lifetime::Stopped) return;
+    auto stopped_defaults = primary.defaults;
+    stopped_defaults.worker_lifetime = Lifetime::Stopped;
+    pool::configure_pool(primary, stopped_defaults); primary.defaults = std::move(stopped_defaults);
+}
+int leave_pool(JoinOptions const& options)
+{
+    auto primary = pool::load_pool(options.directory);
+    if (!primary)
+    {
+        if (!options.output.quiet) std::cout << "This machine has no saved worker enrollment.\n";
+        return 0;
+    }
+    auto command = pool::lock_worker_command(*primary);
+    primary = pool::load_pool(options.directory);
+    require(bool(primary), "worker enrollment changed");
+    auto const selected = worker_pool_id(*primary);
+    if (!options.selector.empty() && pos2gpu::selected_worker_pool(*primary, options.selector).pool_id != selected)
+    {
+        if (!options.output.quiet) std::cout << "This machine is not lending to that pool.\n";
+        return 0;
+    }
+    stop_lending(*primary);
+    if (!options.output.quiet) std::cout << "Leaving pool " << selected << ". Finishing accepted tasks.\n" << std::flush;
+    auto running = pool::lock_running_worker(*primary, true);
+    int const result = pos2gpu::manage_compute_service(options.directory, "worker", "remove", options.output);
+    if (result) std::cerr << "Automatic lending is disabled. Retry compute leave to remove the worker service.\n";
+    else if (!options.output.quiet) std::cout << "Stopped lending. Pool credentials are saved.\n";
+    return result;
+}
+int service_worker(JoinOptions const& options)
+{
+    auto primary = pool::load_pool(options.directory);
+    require(bool(primary), "no saved worker enrollment; use compute join");
+    // Old generated units used 'compute worker --directory DIR'. Only an
+    // unmanaged legacy profile or a background selection can start at login.
+    auto running = pool::lock_running_worker(*primary, false);
+    if (!running) return 0;
+    primary = pool::load_pool(options.directory);
+    require(bool(primary), "worker enrollment changed");
+    if (primary->defaults.worker_lifetime != Lifetime::Legacy && primary->defaults.worker_lifetime != Lifetime::Background) return 0;
+    auto member = pool::saved_worker_pool(*primary);
+    return offer_worker(worker_options(primary->defaults.worker_arguments), options.output, &*primary, &member);
+}
+int join_pool(JoinOptions options, bool restore_service_options = false)
+{
+    auto& changes = options.advanced;
+    WorkerOptions direct;
+    for (auto const& [key, value] : changes) direct.parse(key, value);
+    auto const& tls = direct.config.tls;
+    if (!tls.ca_file.empty() || !tls.cert_file.empty() || !tls.key_file.empty())
+    {
+        require(!options.background && !options.tui && options.invitation.empty() && options.selector.empty(),
+            "explicit TLS credentials require a foreground worker with a direct broker and listener; use saved enrollment for --background");
+        for (auto const& [key, value] : options.settings)
+            if (key == "--discovery") require(value == "off" || value == "false", "automatic discovery requires saved enrollment");
+            else direct.parse(key, value);
+        for (auto const& broker : options.brokers) direct.parse("--broker", broker);
+        return offer_worker(std::move(direct), options.output);
+    }
+    require(!options.tui || (options.invitation.empty() && options.brokers.empty()),
+        "--tui browses pools; a direct broker or invitation already selects a pool");
+    bool const broker_changed = !options.brokers.empty();
+    auto const route = broker_changed && options.brokers.front() != "auto" ? options.brokers.front() : "";
+    for (size_t i = 0; i < options.brokers.size(); ++i)
+    {
+        if (options.brokers[i] == "auto") require(options.brokers.size() == 1, "--broker auto cannot be combined with direct routes");
+        else (void)pool::parse_endpoint(options.brokers[i]);
+        if (i) changes.emplace_back("--broker", options.brokers[i]);
+    }
+    auto primary = pool::load_pool(options.directory);
+    if (restore_service_options) require(bool(primary), "the worker service requires saved enrollment; use compute join");
+    auto enrollment = primary ? primary->defaults : pool::ComputeDefaults{};
+    enrollment.worker_pool.clear(); enrollment.worker_arguments.clear();
+    enrollment.worker_lifetime = Lifetime::Stopped; enrollment.plotting_source = false;
+    enrollment.broker = route;
+    if (!primary && options.background) enrollment.worker_port = 18445;
+    enrollment = worker_defaults(enrollment, options.settings);
+    pool::PoolIdentity member;
+    if (!options.invitation.empty())
+        member = pool::join_pool(options.invitation, options.directory, pool::JoinMode::AddPool, enrollment, options.selector);
+    else if (primary && !options.tui && options.selector.empty() && (route.empty() || route == pool::saved_worker_pool(*primary).defaults.broker))
+        member = pool::saved_worker_pool(*primary);
+    else
+        member = pos2gpu::pair_compute_machine(options.directory, enrollment,
+            options.name.empty() ? (primary ? primary->name : pos2gpu::compute_machine_name()) : options.name,
+            "worker", options.selector, options.tui);
+    if (!options.invitation.empty() && !options.output.quiet) std::cout << "Delete the transferred invitation copies after joining.\n";
+    if (!primary) primary = pool::load_pool(options.directory);
+    require(bool(primary), "worker enrollment is unavailable");
+    auto command = pool::lock_worker_command(*primary);
+    auto running = pool::lock_running_worker(*primary, false);
+    primary = pool::load_pool(options.directory);
+    auto current_member = pool::load_pool(member.directory);
+    require(primary && current_member && current_member->pool_id == member.pool_id && current_member->node_id == member.node_id,
+        "worker enrollment changed during pool selection");
+    member = std::move(*current_member);
+    auto const previous = primary->defaults.worker_lifetime;
+    auto const lifetime = options.background ? Lifetime::Background : Lifetime::Foreground;
+    auto local = worker_defaults(primary->defaults, options.settings);
+    bool const same_pool = worker_pool_id(*primary) == member.pool_id;
+    local.worker_pool = member.pool_id == primary->pool_id ? "" : member.pool_id;
+    local.worker_lifetime = lifetime;
+    if (previous == Lifetime::Stopped && !restore_service_options) local.worker_arguments.clear();
+    update_arguments(local.worker_arguments, changes, broker_changed || !same_pool);
+    auto launch = worker_options(local.worker_arguments);
+    bool const new_route = broker_changed && route != member.defaults.broker;
+    if (broker_changed && primary->pool_id == member.pool_id) local.broker = route;
+    pool::validate_compute_defaults(local);
+
+    bool const changed = local != primary->defaults || new_route;
+    if (!changed && !running && !options.background)
+    {
+        if (!options.output.quiet) std::cout << "Already lending to pool " << member.pool_id << " in the foreground.\n";
+        return 0;
+    }
+    if (changed)
+    {
+        // Publish the departure before waiting. The worker closes admission
+        // locally and holds its process lock through lease completion and shutdown.
+        stop_lending(*primary);
+        if (!running)
+        {
+            if (!options.output.quiet) std::cout << "Finishing accepted tasks before changing the worker.\n" << std::flush;
+            running = pool::lock_running_worker(*primary, true);
+        }
+        if (options.background || previous == Lifetime::Background || previous == Lifetime::Legacy)
+        {
+            auto result = pos2gpu::manage_compute_service(options.directory, "worker", options.background ? "stop" : "remove", options.output);
+            if (result) return result;
+        }
+        if (new_route && member.pool_id != primary->pool_id)
+        {
+            auto defaults = member.defaults; defaults.broker = route;
+            pool::configure_pool(member, defaults); member.defaults = std::move(defaults);
+        }
+        pool::configure_pool(*primary, local); primary->defaults = std::move(local);
+        if (primary->pool_id == member.pool_id) member = *primary;
+    }
+    if (options.background)
+    {
+        running.reset();
+        auto const result = pos2gpu::manage_compute_service(options.directory, "worker", "install", options.output);
+        if (result) std::cerr << "Worker settings are saved. Retry compute join --background to start the service.\n";
+        else if (!options.output.quiet) std::cout << "Background worker configured for pool " << member.pool_id << ". Use compute status to check registration.\n";
+        return result;
+    }
+    command.reset();
+    if (!options.output.quiet) std::cout << "Lending to pool " << member.pool_id << " until Ctrl-C or compute leave.\n" << std::flush;
+    try { offer_worker(std::move(launch), options.output, &*primary, &member); }
+    catch (...) { pool::finish_foreground_worker(*primary); throw; }
+    pool::finish_foreground_worker(*primary);
+    return 0;
+}
+#endif
+} // namespace
+
+#ifdef XCHPLOT2_GROUP_COMMANDS
+int pos2gpu::set_worker_service(fs::path const& directory, bool install, ComputeOutputOptions const& output)
+{
+    JoinOptions options; options.directory = directory; options.output = output; options.background = true;
+    return install ? join_pool(std::move(options), true) : leave_pool(options);
+}
+int pos2gpu::run_compute_worker(int argc, char** argv) try
+{
+    std::string_view const command = argv[0];
+    if (command == "worker" && argc == 4 && std::string_view(argv[1]) == "--gpu-recovery-worker")
+        return group_grow::run_worker_gpu_child(argv[2], argv[3]);
+    JoinOptions options;
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string const key = argv[i];
+        if (key == "--help" || key == "-h" || key == "--help-all") { help(command, key == "--help-all"); return 0; }
+        if (options.output.parse(key)) continue;
+        if (command == "join")
+        {
+            if (key == "--background" || key == "--no-background") { options.background = key == "--background"; continue; }
+            if (key == "--tui" || key == "--no-tui") { options.tui = key == "--tui"; continue; }
+            if (key == "--no-discovery") { options.settings.emplace_back("--discovery", "off"); continue; }
+            if (!key.starts_with('-'))
+            {
+                require(options.invitation.empty() && !key.empty(), "compute join accepts one invitation file");
+                options.invitation = fs::path(reinterpret_cast<char8_t const*>(key.c_str())); continue;
+            }
+        }
+        require(i + 1 < argc, "missing value for " + key);
+        std::string value = argv[++i];
+        if (key == "--directory") options.directory = fs::path(reinterpret_cast<char8_t const*>(value.c_str()));
+        else if ((command == "join" || command == "leave") && key == "--pool")
+        { validate_compute_pool_selector(value); options.selector = value; }
+        else if (command != "join") throw std::invalid_argument("unknown compute " + std::string(command) + " option: " + key);
+        else if (key == "--name") options.name = std::move(value);
+        else if (key == "--broker") options.brokers.push_back(std::move(value));
+        else if (saved_setting(key))
+        {
+            if (key == "--max-brokers") options.advanced.emplace_back(key, value);
+            options.settings.emplace_back(key, std::move(value));
+        }
+        else
+        {
+            if (key == "--chia-root")
+            {
+                auto path = fs::absolute(fs::path(reinterpret_cast<char8_t const*>(value.c_str()))).u8string();
+                value.assign(reinterpret_cast<char const*>(path.data()), path.size());
+            }
+            options.advanced.emplace_back(key, std::move(value));
+        }
+    }
+    options.output.validate();
+    if (command == "leave") return leave_pool(options);
+    if (command == "run" || command == "worker") return service_worker(options);
+    require(command == "join", "unknown compute worker command");
+    return join_pool(std::move(options));
+}
+catch (std::exception const& error) { std::cerr << "compute " << argv[0] << ": " << error.what() << '\n'; return 1; }
+#else
+int main(int argc, char** argv) try
+{
+    if (argc == 8 && std::string_view(argv[1]) == "compute" && std::string_view(argv[2]) == "worker" &&
+        std::string_view(argv[3]) == "--config" && std::string_view(argv[5]) == "--gpu-recovery-worker")
+        return group_grow::run_worker_gpu_child(argv[6], argv[7]);
+    if (argc == 4 && std::string_view(argv[1]) == "--gpu-recovery-worker") return group_grow::run_worker_gpu_child(argv[2], argv[3]);
+    WorkerOptions options; ComputeOutputOptions output;
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string key = argv[i];
+        if (key == "--help" || key == "-h" || key == "--help-all") { help({}, true); return 0; }
+        if (output.parse(key)) continue;
+        require(i + 1 < argc, "missing value for " + key);
+        options.parse(key, argv[++i]);
+    }
+    output.validate(); return offer_worker(std::move(options), output);
+}
+catch (std::exception const& error) { std::cerr << "compute worker: " << error.what() << '\n'; return 1; }
+#endif

@@ -452,7 +452,7 @@ struct StreamingPinnedScratch {
     // to a TempFile-backed disk home (streamed through the shared
     // SpillEngine's 64 MiB of pinned staging) instead of a full pinned
     // allocation. Chosen largest-first by BatchPlotter's budget policy
-    // from --max-host-ram / XCHPLOT2_MAX_HOST_RAM. Default (all false) =
+    // from --max-host-ram. Default (all false) =
     // no spill, byte-identical to the historical all-pinned path.
     // Two redirect classes:
     //   - DMA tables (SpillBuffer, device<->disk via the shared 64 MiB

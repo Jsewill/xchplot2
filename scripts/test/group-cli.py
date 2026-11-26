@@ -466,6 +466,14 @@ def check_farm_guided_plans(run, command, verify, root):
     limits = ["-k", 18, "--group-members", 2, "--collection", 0, "--max-groups", 2,
               "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
               "--destination-temp", "off"]
+    for command_prefix in (["plan"], ["fill", "--plan-only"], ["fill"]):
+        options = [*command_prefix, directory, *runtime, *limits, "-f", FARMER, "--pool-ph", POOL,
+                   "--farming-max-eligible-groups", 2, "--construction", "external", "--json"]
+        assert "--temp-dir" in run(*options, code=2).stderr
+        assert "scratch" in run(*options, "--temp-dir", root / "missing", code=2).stderr
+        if command_prefix != ["fill"]:
+            assert json.loads(run(*options, "--temp-dir", root).stdout)["farming_plan"]
+        assert not any(directory.iterdir())
     constrained = [*limits, "--farming-memory-bytes", 1]
     before = snapshot(directory)
     baseline = json.loads(run("plan", directory, *constrained, "--json", code=2).stdout)
@@ -1412,8 +1420,8 @@ def check(binary, root, reference=None, suite="all"):
         assert resumed["new_durable_members"] == 0 and resumed["inherited_members"] == 2
     for subcommand in [("plan",), ("plot",), ("fill",), ("status",), ("pause",), ("drain",), ("resume",), ("retire",), ("grow",), ("batch",),
                        ("bench",), ("test",), ("verify",), ("devices",), ("parity-check",),
-                       ("compute",), ("compute", "broker"), ("compute", "worker"),
-                       *(("compute", command) for command in ("init", "invite", "join", "configure", "status"))]:
+                       ("compute",), ("compute", "broker"), ("compute", "join"),
+                       *(("compute", command) for command in ("create", "invite", "leave", "plotting", "configure", "status"))]:
         assert "Usage:" in run(*subcommand, "--help").stdout + (root / f"{counter:03d}.log").read_text(encoding="utf-8")
 
     devices = run("devices").stdout
@@ -4168,11 +4176,11 @@ def check_replot(binary, root, reference=None):
     compute_catalog = json.loads(run("plan", "--inventory", compute_farm, *compute_adapter,
                                      "--save-plan", compute_inventory, "--json").stdout)
     membership = directory / "migration ' compute é membership"
-    run("compute", "init", "--directory", membership, "--name", "protected migration fixture")
+    run("compute", "create", "--no-start", "--directory", membership, "--name", "protected migration fixture")
     # Leave saved caps unset so command limits can exercise the reviewed
     # physical envelope without additional membership limits.
     run("compute", "configure", "--directory", membership, "--interface", "lo", "--discovery", "off",
-        "--backend", "cpu", "--cpus", 0, "--host-bytes", 0, "--max-brokers", 16)
+        "--offer-backend", "cpu", "--offer-cpus", 0, "--offer-ram", 0, "--max-brokers", 16)
     import ssl
     credentials = membership / "credentials.pem"
     if not credentials.exists():
@@ -4208,8 +4216,8 @@ def check_replot(binary, root, reference=None):
                        ("--batch-members", 2), ("-M", 2 * ram), ("--capacity-bytes", 2 * ram + 256 * mib)):
         compute_options[compute_options.index(key) + 1] = value
     compute_options += ["--compute-directory", membership, "--compute-owner-id", "protected-migration-owner",
-                        "--compute-offer-ram", "1G", "--compute-offer-cpus", 2, "--compute-offer-slots", 1,
-                        "--compute-offer-backend", "cpu", "--compute-codec-ram", "64M", "--compute-inflight", 1,
+                        "--offer-ram", "1G", "--offer-cpus", 2, "--offer-slots", 1,
+                        "--offer-backend", "cpu", "--compute-codec-ram", "64M", "--compute-inflight", 1,
                         "--compute-timeout-ms", 120000]
     remote_setup_file = directory / "remote selection.json"
     remote_setup = json.loads(run("plan", compute_farm, "--replot", compute_inventory, "--harvester", compute_file,
@@ -4229,9 +4237,11 @@ def check_replot(binary, root, reference=None):
     assert json.loads(remote_setup_file.read_text())["compute_settings"]["options"]["--compute-directory"] == str(membership)
     ordinary = directory / "ordinary shared scheduler"
     ordinary.mkdir()
-    refused_ordinary = run("plan", ordinary, *compute_options, "--json", code=2)
-    assert "local compute offer must leave cpu capacity" in (refused_ordinary.stdout + refused_ordinary.stderr).lower()
-    assert not list(ordinary.iterdir()), "ordinary shared-scheduler refusal changed its destination"
+    # The two-thread offer is a ceiling. Ordinary generation fits it to the
+    # job's one shared thread. Reviewed migration has a separate worker grant.
+    ordinary_plan = json.loads(run("plan", ordinary, *compute_options, "--json").stdout)
+    assert ordinary_plan["feasible"]
+    assert not list(ordinary.iterdir()), "ordinary plan preview changed its destination"
     compute_review = directory / "protected compute.plan"
     before = snapshot(compute_farm)
     uncovered_profile = json.loads(json.dumps(compute_profile))
@@ -4258,18 +4268,18 @@ def check_replot(binary, root, reference=None):
     assert reviewed_compute["feasible"] and reviewed_compute["native_request"]["compute_enabled"] and snapshot(compute_farm) == before
     assert str(membership) not in compute_review.read_text(), "portable review contains private compute connection settings"
     raised_offer = list(compute_options)
-    raised_offer[raised_offer.index("--compute-offer-ram") + 1] = "2G"
+    raised_offer[raised_offer.index("--offer-ram") + 1] = "2G"
     capped = json.loads(run("plan", "--from-plan", compute_review, "--harvester", compute_file,
                            *compute_adapter, *raised_offer, "--json").stdout)
     assert capped["feasible"] and 0 < capped["native_request"]["compute_offer_ram_bytes"] <= native["compute_workers"][0]["host_bytes"]
     assert snapshot(compute_farm) == before, "adaptive compute preview changed its destination"
     huge_offer = list(compute_options)
-    huge_offer[huge_offer.index("--compute-offer-cpus") + 1] = 1025
+    huge_offer[huge_offer.index("--offer-cpus") + 1] = 1025
     refused_huge = run("fill", compute_review, "--harvester", compute_file, *compute_adapter, *huge_offer, *keys, code=2)
-    assert "local compute offer exceeds CPU or slot bounds" in refused_huge.stdout + refused_huge.stderr
+    assert "--offer-cpus must be between 0 and 1024" in refused_huge.stdout + refused_huge.stderr
     assert snapshot(compute_farm) == before and not private_record(compute_farm, "grow-replot.plan").exists()
     bad_offer = list(compute_options)
-    bad_offer[bad_offer.index("--compute-offer-ram") + 1] = "128M"
+    bad_offer[bad_offer.index("--offer-ram") + 1] = "128M"
     refusal = run("fill", compute_review, "--harvester", compute_file, *compute_adapter, *bad_offer, *keys, code=2)
     assert "infeasible under the current execution binding" in refusal.stdout + refusal.stderr
     assert snapshot(compute_farm) == before and not private_record(compute_farm, "grow-replot.plan").exists(), "bad local offer claimed a source before executor admission"
@@ -4331,7 +4341,7 @@ def check_replot(binary, root, reference=None):
         json.dumps(str(automatic_compute)) + "\n", encoding="utf-8")
     automatic_options = [automatic_compute, "--replot", *compute_adapter, "-k", 18,
                          "--group-members", 1, "--max-total-members", 1, "--max-groups", 1, "--headroom-bytes", 0,
-                         "--compute-directory", membership, "--compute-offer-backend", "cpu",
+                         "--compute-directory", membership, "--offer-backend", "cpu",
                          "--compute-owner-id", "protected-migration-owner"]
     automatic_preview = json.loads(run("plan", *automatic_options, "--json").stdout)
     assert automatic_preview["resource_policy"] == "adaptive" and automatic_preview["feasible"], automatic_preview
@@ -4373,10 +4383,10 @@ def check_compute(binary, root):
                         "--tls-cert", cert, "--tls-key", key], "broker")
         pool.wait_listener(broker, broker_port)
         cert, key = identities["worker-a"]
-        worker = start(["compute", "worker", "--broker", endpoint, "--listen", worker_endpoint,
+        worker = start(["compute", "join", "--broker", endpoint, "--listen", worker_endpoint,
                         "--advertise", worker_endpoint, "--ca", ca, "--cert", cert, "--key", key,
-                        "--cpus", 2, "--slots", 2, "--host-bytes", 1024 * 1024 * 1024,
-                        "--generation-threads", 1, "--backend", "cpu"], "worker")
+                        "--offer-cpus", 2, "--offer-slots", 2, "--offer-ram", 1024 * 1024 * 1024,
+                        "--generation-threads", 1, "--offer-backend", "cpu"], "worker")
         pool.wait_listener(worker, worker_port)
         common = ["plot", "-k", 18, "-n", 1, "-f", FARMER, "--pool-ph", POOL,
                   "--group-members", 3, "--backend", "cpu", "--max-host-ram", "512M", "--workers", 2,
@@ -4591,25 +4601,26 @@ def check_automatic_compute(binary, root):
               "--compute-timeout-ms", 60000, "--quiet"]
     plot = ["plot", "-k", 18, *keys, *limits]
     try:
-        run("first", "compute", "init", "--name", "storage A")
+        run("first", "compute", "create", "--no-start", "--name", "storage A")
         for name in ("second", "worker"):
             invitation = directory / (name + ".invite")
             run("first", "compute", "invite", invitation, "--name", name)
-            run(name, "compute", "join", invitation)
+            if name == "second":
+                run(name, "compute", "plotting", "add-pool", "--invitation", invitation)
             if os.name != "nt":
                 assert invitation.stat().st_mode & 0o777 == 0o600
-        for name in states:
-            run(name, "compute", "configure", "--interface", "lo", "--backend", "cpu",
-                "--cpus", 1, "--host-bytes", "512M")
+        for name in ("first", "second"):
+            run(name, "compute", "configure", "--interface", "lo", "--offer-backend", "cpu",
+                "--offer-cpus", 1, "--offer-ram", "512M")
         # A saved listener must also work when concurrent jobs share one executor.
         with socket.socket() as port_socket:
             port_socket.bind(("127.0.0.1", 0))
             worker_port = port_socket.getsockname()[1]
         run("first", "compute", "configure", "--worker-port", worker_port)
-        refused = run("worker", "compute", "worker", "--max-brokers", 128, code=1)
-        assert "reduce --max-brokers or increase --host-bytes" in refused.stderr, refused
-        run("worker", "compute", "configure", "--max-brokers", 16)
-        assert "automatic for each plotting job" in run("second", "compute", "status").stdout
+        refused = run("second", "compute", "join", "--max-brokers", 128, code=1)
+        assert "reduce --max-brokers or increase --offer-ram" in refused.stderr, refused
+        subscription = json.loads(run("second", "compute", "status", "--json").stdout)
+        assert subscription["plotting_source"] and subscription["defaults"]["broker"] == "auto"
         preview = directory / "preview"
         preview.mkdir()
         before = {name: snapshot(state) for name, state in states.items()}
@@ -4652,7 +4663,9 @@ def check_automatic_compute(binary, root):
                 for name in ("first", "second")]
         time.sleep(0.5)
         assert all(process.poll() is None for process, _ in jobs), [path.read_text(encoding="utf-8") for _, path in jobs]
-        worker, worker_log = start("worker", "shared-worker", "compute", "worker")
+        worker, worker_log = start("worker", "shared-worker", "compute", "join", directory / "worker.invite",
+                                   "--interface", "lo", "--offer-backend", "cpu", "--offer-cpus", 1,
+                                   "--offer-ram", "512M", "--max-brokers", 16, "--worker-port", 0)
         remote_paths = [finish(process, path, (worker, worker_log))[0] for process, path in jobs]
         assert all(header(path)[3] == 3 for path in remote_paths)
         assert header(remote_paths[0])[0] != header(remote_paths[1])[0]
@@ -4672,7 +4685,7 @@ def check_automatic_compute(binary, root):
         made = run("first", "fill", "--from-plan", mixed_plan, *keys, "-S", SEED, *mixed_limits)
         mixed_paths = [Path(line) for line in made.stdout.splitlines() if line.endswith(".gplot")]
         assert sorted(map(digest, mixed_paths)) == sorted(map(digest, fill_paths))
-        print("PASS selected local NUMA and enrolled helper fill with matching CPU bytes", flush=True)
+        print("PASS selected local NUMA and enrolled worker fill with matching CPU bytes", flush=True)
 
         # A saved dedicated broker replaces the per-job broker.
         with socket.socket() as port_socket:
@@ -4741,7 +4754,7 @@ def check_automatic_compute(binary, root):
         if worker.poll() is None:
             worker.kill()
             worker.wait(timeout=10)
-        worker, worker_log = start("worker", "restarted-worker", "compute", "worker")
+        worker, worker_log = start("worker", "restarted-worker", "compute", "join")
         recovered = finish(recovering, recovering_log, (worker, worker_log))[0]
         assert digest(recovered) == digest(remote_paths[1]), "worker loss changed the recovered group"
         stop(worker)
@@ -4754,7 +4767,7 @@ def check_automatic_compute(binary, root):
         run("second", "compute", "configure", "--broker", "auto")
         print("PASS worker replacement and local progress during dedicated broker outage", flush=True)
 
-        # Two concurrent jobs on the same enrolled machine reuse one executor.
+        # Concurrent local jobs can each finish within the machine's generation budget.
         same_host = [start("first", f"same-host-{i}", *plot, "--group-members", 3, "-n", 2,
                            "-o", directory / f"same-host-{i}") for i in range(2)]
         for process, path in same_host:

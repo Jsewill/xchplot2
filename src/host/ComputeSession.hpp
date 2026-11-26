@@ -37,9 +37,10 @@ private:
 class AdditionalPlottingPools
 {
 public:
-    explicit AdditionalPlottingPools(std::filesystem::path directory);
+    explicit AdditionalPlottingPools(std::filesystem::path directory, bool all_enrollments = false);
     ~AdditionalPlottingPools();
     std::vector<group_grow::pool::OwnerBrokerRoute> brokers();
+    std::optional<group_grow::pool::PoolIdentity> const& primary() const;
     std::vector<group_grow::pool::PoolIdentity> const& members() const;
     std::vector<group_grow::pool::PoolEnrollmentIssue> const& issues() const;
     bool browsing() const;
@@ -70,6 +71,7 @@ struct ComputeInspection
     struct Broker { std::string identity, host; };
     std::string status = "not-queried", reason, next_action, unknowns, discovery = "not-queried";
     std::string certificate_expires, authority_expires, service_lifecycle, local_worker_intent = "not-selected", local_worker_intent_action;
+    std::string worker_pool_id;
     std::vector<Issue> issues;
     std::vector<Worker> worker_resources;
     std::vector<Broker> broker_resources;
@@ -93,6 +95,7 @@ public:
     ComputeSession& operator=(ComputeSession const&) = delete;
     void offer_local(group_grow::WorkerConfig);
     std::shared_ptr<group_grow::WorkerService> local_worker() const;
+    bool worker_handoff_requested() const;
     std::vector<group_grow::pool::OwnerBrokerRoute> owner_brokers() const;
     std::unique_ptr<PoolPairings> pairing_authority() const;
     // Total partition, including service baseline, only while this session

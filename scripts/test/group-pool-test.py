@@ -161,7 +161,7 @@ def check(args, root):
         address = f"127.0.0.1:{number}"
         return service([args.worker, "--broker", endpoint, "--listen", address,
                         "--advertise", address, "--ca", ca, "--cert", cert, "--key", key,
-                        "--cpus", cpus, "--slots", slots, "--host-bytes", 1024 * MIB,
+                        "--offer-cpus", cpus, "--offer-slots", slots, "--offer-ram", 1024 * MIB,
                         "--generation-threads", 1, "--max-frame-bytes", 65536,
                         "--tls-timeout-ms", 1500, "--task-timeout-ms", 120000], name, number, **options)
 
@@ -462,8 +462,8 @@ def check(args, root):
         number = port()
         address = f"127.0.0.1:{number}"
         offer = ["--pool-listen", address, "--pool-advertise", address,
-                 "--pool-offer-ram", 512 * MIB, "--pool-offer-cpus", 1,
-                 "--pool-offer-slots", 2, "--pool-offer-backend", "cpu"]
+                 "--offer-ram", 512 * MIB, "--offer-cpus", 1,
+                 "--offer-slots", 2, "--offer-backend", "cpu"]
         local = targets("embedded-owner")[0]
         command = [*common(local, 32), *network("owner-a"), *offer, "--construction", "incremental"]
         embedded = Process(command, root / "embedded-owner.log")

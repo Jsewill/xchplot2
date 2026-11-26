@@ -120,10 +120,10 @@ int main()
         auto choices = pool_choices(inventory, {}, PairingPolicy::Invite);
         if (choices.size() != 2 || std::any_of(choices.begin(), choices.end(), [](auto const& p) { return p.selectable(); }))
             throw std::runtime_error("a private-invitation minimum allowed a first-time join");
-        PoolIdentity member; member.pool_id = enrolled_pool;
+        PoolIdentity member; member.pool_id = enrolled_pool; member.defaults.plotting_source = true;
         auto saved = pool_choices(inventory, std::span(&member, 1), PairingPolicy::Invite);
         auto selected = std::find_if(saved.begin(), saved.end(), [&](auto const& p) { return p.id == enrolled_pool; });
-        if (selected == saved.end() || !selected->enrolled || !selected->worker_default || !selected->selectable())
+        if (selected == saved.end() || !selected->enrolled || !selected->worker_default || !selected->plotting_source || !selected->selectable())
             throw std::runtime_error("a private advertised pool hid a usable saved enrollment");
         if (!public_browser.brokers().empty()) throw std::runtime_error("public announcements entered authenticated broker selection");
         std::this_thread::sleep_for(std::chrono::milliseconds(150));

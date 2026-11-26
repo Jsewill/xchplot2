@@ -69,8 +69,6 @@ assert env["POS2GPU_VRAM_MARGIN_MB"] == "256"
 assert "POS2GPU_MAX_VRAM_MB" not in env and "POS2GPU_SKIP_SELFTEST" not in env
 assert "XCHPLOT2_SYCL_CPU_BENCH" not in env
 assert "XCHPLOT2_MAX_HOST_RAM" not in env
-bounded = ci["test_environment"]({"XCHPLOT2_MAX_HOST_RAM": "1G", "POS2GPU_ASSERT_VRAM": "0"}, "cuda", 18)
-assert bounded["XCHPLOT2_MAX_HOST_RAM"] == "18G" and bounded["POS2GPU_ASSERT_VRAM"] == "1"
 diagnostic = ci["test_environment"]({"POS2GPU_ASSERT_VRAM": "1"}, "cuda", strict_memory=False)
 assert diagnostic["POS2GPU_ASSERT_VRAM"] == "0"
 for budget in ("0", "-1", str(2**34)):
@@ -292,6 +290,9 @@ if kind == "verify":
             assert summary["vectors"][0]["k"] == (28 if suite == "correctness" else 18)
             assert summary["reference_sha256"] == summary["vectors"][0]["reference_sha256"]
             calls = [json.loads(line) for line in (root / f"{failure}-calls.jsonl").read_text().splitlines()]
+            if failure == "group-low-budget":
+                budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
+                assert set(budgets) == {"1G", "min"}
             assert sum(command[0] == "test" for command in calls) == 3
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             assert sum(command[0] == "batch" for command in calls) == 28 + (3 if group_ran else 0)

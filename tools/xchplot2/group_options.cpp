@@ -99,17 +99,7 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     }
     if (selection.cpu_selected())
     {
-        auto nodes = pos2gpu::host_numa_nodes();
-        auto const inherited = pos2gpu::current_thread_cpus();
-        if (!inherited.empty())
-        {
-            for (auto& node : nodes)
-            {
-                if (node.cpus.empty()) node.cpus = inherited;
-                else std::erase_if(node.cpus, [&](int cpu) { return !std::binary_search(inherited.begin(), inherited.end(), cpu); });
-            }
-            std::erase_if(nodes, [](auto const& node) { return node.cpus.empty(); });
-        }
+        auto const nodes = pos2gpu::available_numa_nodes();
         if (selection.use_all_cpu_nodes)
             for (auto const& node : nodes) devices.push_back({pos2gpu::cpu_device_id(node.node_id), "auto", node.cpus});
         else for (int id : selection.cpu_node_ids)
@@ -259,11 +249,11 @@ void reference_help()
         "  --pool-frame-bytes N      bounded transport window, default 1048576\n"
         "  --pool-codec-ram auto|N    optional final codec partition, default auto; 0 disables\n"
         "  --pool-listen HOST:PORT --pool-advertise HOST:PORT  offer local compute to all owners\n"
-        "  --pool-offer-ram N        local worker partition within --max-ram\n"
-        "  --pool-offer-cpus N       local worker CPU grant shared with construction\n"
-        "  --pool-offer-vram N       explicit local GPU allocation cap in bytes\n"
-        "  --pool-offer-slots N      concurrent local worker tasks, default 1\n"
-        "  --pool-offer-backend cpu|gpu|auto  local offered producer, default cpu\n"
+        "  --offer-ram N             local worker partition within --max-ram, in bytes\n"
+        "  --offer-cpus N            CPU threads this machine offers to the pool\n"
+        "  --offer-vram N            GPU memory this machine offers, in bytes\n"
+        "  --offer-slots N           concurrent local worker tasks, 0 selects the default\n"
+        "  --offer-backend cpu|gpu|auto  local offered producer, default cpu\n"
         "  --help                    display this help\n"
         "Same-file methods keep construction state inside TARGET. External construction\n"
         "also requires its private checkpoint directory and temporary contributions. New destinations are\n"
@@ -282,7 +272,7 @@ void pos2gpu::configure_group_compute(GroupOptions& result)
 #ifdef XCHPLOT2_GROUP_COMMANDS
     require(result.automatic_local_compute || (result.local_devices.empty() && result.producer_cpu_affinity.empty() &&
         result.replot_gpu_devices.empty()), "--compute-local off conflicts with selected local devices");
-    if (!result.local_devices.empty() && (result.replot || (!result.from_plan.empty() &&
+    if ((result.local_compute || !result.local_devices.empty()) && (result.replot || (!result.from_plan.empty() &&
         group_grow::farm::inventory_detail::is_replot_review(result.from_plan))))
     {
         // A directory resume can discover its private review after parsing.
@@ -309,8 +299,9 @@ void pos2gpu::configure_group_compute(GroupOptions& result)
     result.compute_requested_backend = result.backend;
 #ifdef XCHPLOT2_GROUP_COMMANDS
     if (result.save_profile.empty() || !result.local_devices.empty() || result.replot) prepare_group_compute(result);
-    if (result.local_compute && !result.workers) result.workers = std::max(1u, group_grow::profile_detail::logical_cpus());
+    if (result.local_compute && !result.workers) result.workers = std::clamp(group_grow::profile_detail::logical_cpus(), 1u, 1024u);
 #endif
+    if (!result.pool_offer_slots) result.pool_offer_slots = 1;
     bool const pool_options = !result.pool_owner.empty() || !result.pool_ca.empty() || !result.pool_cert.empty() ||
         !result.pool_key.empty() || !result.pool_listen.empty() || !result.pool_advertise.empty() ||
         result.pool_offer_ram || result.pool_offer_cpus || result.pool_offer_vram || !result.pool_codec_auto;
@@ -345,9 +336,9 @@ void pos2gpu::configure_group_compute(GroupOptions& result)
         require(!offer || shared || migration,
             "local compute offer must leave CPU capacity for receiving and storage");
         require(result.pool_offer_backend == "cpu" || result.pool_offer_backend == "gpu" || result.pool_offer_backend == "auto",
-            command.empty() ? "--pool-offer-backend requires cpu, gpu or auto" : "--compute-offer-backend requires cpu, gpu or auto");
+            "--offer-backend requires cpu, gpu or auto");
         require(!offer || result.local_compute || result.automatic_compute || result.pool_offer_backend == "cpu" || result.pool_offer_vram,
-            command.empty() ? "a local GPU offer requires --pool-offer-vram" : "a local GPU offer requires --compute-offer-vram");
+            "a local GPU offer requires --offer-vram");
         require(result.pool_offer_ram < result.max_ram && result.max_ram - result.pool_offer_ram >= 16 * mib,
             "local compute offer must leave at least 16 MiB for receiving and assembling plots; reduce the offered RAM or raise -M");
         // Reserve the complete service partition before owner construction
@@ -667,7 +658,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 require(!value.empty() && result.mounts_under.size() < 1024, "invalid mount discovery root");
                 result.mounts_under.push_back(path(value));
             }
-            else if ((key == "--compute" || key.starts_with("--pool-")) && set_group_compute_setting(result, key, value)) {}
+            else if ((key == "--compute" || key.starts_with("--pool-") || key.starts_with("--offer-")) && set_group_compute_setting(result, key, value)) {}
             else if (key == "--memo") result.memo = value;
             else if (key == "--farmer-pk" || key == "-f") result.farmer = value;
             else if (key == "--pool-pk" || key == "-p") result.pool_pk = value;
@@ -1037,8 +1028,9 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         "--destination-temp requires off, on, ssd or hdd");
     require(!result.temporary_capacity || !result.temporary.empty() || result.destination_temp != "off",
             "--temp-capacity-bytes requires --temp-dir or --destination-temp");
-    require(result.plan_only || result.construction != "external" || result.resume || !result.temporary.empty() || result.destination_temp != "off",
-            "fresh external construction requires --temp-dir or --destination-temp");
+    // Farm commands resolve saved scratch permissions and eligible destination media in farming_arguments.
+    require(result.directory_farm || result.construction != "external" || result.resume || !result.temporary.empty() || result.destination_temp != "off",
+            "fresh external construction requires --temp-dir PATH or --destination-temp on");
     require(result.fixtures.empty() || result.backend != "gpu", "fixtures cannot use a GPU producer");
     require(result.window > 0, "--window-bytes must be greater than zero bytes");
     require(result.max_ram >= 16 * mib, command.empty() ? "--max-ram must be at least 16 MiB (16777216 bytes)" :

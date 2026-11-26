@@ -1188,7 +1188,7 @@ used the same build for both GPU configurations. The 32 GiB repeat and the
 | 32 / 10 GiB, 4090 first | 4.73 | 4.38 |
 | 4 / 4 GiB, both GPUs first | 4.46 | 5.04 |
 
-With `fill -M 32G` on the storage host and `compute worker --host-bytes 10G`
+With `fill -M 32G` on the storage host and `compute join --offer-ram 10G`
 on each worker, neither GPU configuration needed HDD scratch. Adding the
 Radeon reduced mean time per member by 11.4%, from 4.78 s to 4.23 s.
 In both fills the 4090 delivered 40 members and the Radeon delivered

@@ -222,7 +222,7 @@ WorkerError error_kind(std::exception const& error)
     if (code == WorkerError::Transport) throw pool::TransientTransport("compute worker: " + message);
     if (code == WorkerError::Stale) throw pool::StaleLease("compute worker: " + message);
     require(code == WorkerError::Permanent, "invalid compute worker error code");
-    // Released helpers report this GPU integrity guard through the permanent
+    // Released workers report this GPU integrity guard through the permanent
     // error frame. No candidate output from that attempt can be accepted.
     if (gpu && message.starts_with("T1 match produced 0 entries "))
     {
@@ -244,10 +244,14 @@ uint64_t broker_registration_bytes()
 }
 uint64_t service_overhead(WorkerConfig const& config, size_t brokers)
 {
-    auto const observations = config.local_harvester ? farm::FarmingLogSampler::memory_bound(1) : 0;
+    auto const controller = add(WorkerService::controller_bytes, config.local_harvester ? farm::FarmingLogSampler::memory_bound(1) : 0);
+    // Private executors cannot listen or register. Only their controller state
+    // is resident before a task, and they use the plotting owner's CPU gate.
+    if (config.tls.cert_file.empty() && !config.broker.port && config.brokers.empty() && !config.discover_brokers)
+        return add(controller, config.cpu_scheduler ? 0 : CodecScheduler::memory_bytes(config.capacity.cpu_threads));
     return add(add(multiply(2 * config.capacity.slots + 2, pool::Channel::memory_bytes(config.tls.max_frame_bytes)),
         multiply(2 * config.capacity.slots, config.tls.max_frame_bytes)),
-        add(add(add(mib, observations), multiply(brokers, broker_registration_bytes())), CodecScheduler::memory_bytes(config.capacity.cpu_threads)));
+        add(add(controller, multiply(brokers, broker_registration_bytes())), CodecScheduler::memory_bytes(config.capacity.cpu_threads)));
 }
 std::chrono::milliseconds control_grace(pool::TlsOptions const& tls)
 { return std::chrono::milliseconds(std::min(100u, tls.timeout_ms)); }
@@ -857,7 +861,7 @@ void default_worker_resources(WorkerConfig& config)
     if (!config.capacity.host_bytes)
     {
         config.capacity.host_bytes = profile_detail::physical_memory();
-        require(config.capacity.host_bytes, "cannot determine worker RAM; set --host-bytes");
+        require(config.capacity.host_bytes, "cannot determine worker RAM; set --offer-ram");
     }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (config.backend != "cpu" && !config.capacity.gpu_bytes)
@@ -871,7 +875,7 @@ void default_worker_resources(WorkerConfig& config)
             config.gpu_capacity_measured = true;
         }
         require(config.backend != "gpu" || config.capacity.gpu_bytes,
-            "cannot determine worker GPU memory; set --gpu-bytes");
+            "cannot determine worker GPU memory; set --offer-vram");
     }
 #endif
 }
@@ -928,7 +932,9 @@ struct WorkerService::Impl
     std::mutex dispatch_mutex;
     std::condition_variable dispatch_ready;
     mutable std::mutex admission_mutex;
+    std::condition_variable admission_drained;
     pool::WorkerAdmission admission = pool::WorkerAdmission::Accepting;
+    bool departing = false;
     std::optional<pool::PoolIdentity> control_identity;
     uint64_t accepted_tasks = 0;
     std::atomic<uint64_t> gpu_active{0};
@@ -1032,7 +1038,7 @@ struct WorkerService::Impl
         uint64_t const baseline = service_overhead(config, broker_slots);
         if (baseline >= config.capacity.host_bytes)
             throw std::runtime_error("worker broker/transport budget requires more than " + std::to_string(baseline) +
-                " host bytes before task memory; reduce --max-brokers or increase --host-bytes");
+                " host bytes before task memory; reduce --max-brokers or increase --offer-ram");
         budget = std::make_unique<Budget>(config.capacity.host_bytes, config.capacity.slots, baseline,
             [this] { return available_resources(offered_cpu.active().first).host_bytes; },
             [this] { return !config.available_resources && !config.cpu_scheduler && !config.admit_start && !config.host_reservation ?
@@ -1143,7 +1149,10 @@ struct WorkerService::Impl
             std::lock_guard lock(owner_.admission_mutex);
             --owner_.accepted_tasks;
             if (!owner_.accepted_tasks && owner_.admission == pool::WorkerAdmission::Draining)
-            { owner_.admission = pool::WorkerAdmission::Drained; owner_.heartbeat_ready.notify_all(); }
+            {
+                owner_.admission = pool::WorkerAdmission::Drained;
+                owner_.heartbeat_ready.notify_all(); owner_.admission_drained.notify_all();
+            }
         }
         Acceptance(Acceptance const&) = delete;
         Acceptance& operator=(Acceptance const&) = delete;
@@ -1183,6 +1192,7 @@ struct WorkerService::Impl
         {
             std::lock_guard lock(admission_mutex);
             require(operation >= WorkerControl::Pause && operation <= WorkerControl::Resume, "invalid worker control operation");
+            require(!departing, "this worker is leaving the pool");
             // Complete the private atomic save before changing live admission
             // or acknowledging control. A failed save leaves accepted work and
             // admission untouched. PoolLock never acquires admission_mutex.
@@ -2836,6 +2846,18 @@ struct WorkerService::Impl
         });
     }
 
+    void drain_and_stop()
+    {
+        {
+            std::unique_lock lock(admission_mutex);
+            departing = true;
+            admission = accepted_tasks ? pool::WorkerAdmission::Draining : pool::WorkerAdmission::Drained;
+            heartbeat_ready.notify_all();
+            admission_drained.wait(lock, [&] { return !accepted_tasks; });
+        }
+        stop();
+    }
+
     void stop()
     {
         stopping.store(true); heartbeat_ready.notify_all(); jobs_ready.notify_all(); dispatch_ready.notify_all();
@@ -2861,6 +2883,7 @@ WorkerService::WorkerService(WorkerConfig config) : impl_(std::make_unique<Impl>
 WorkerService::~WorkerService() = default;
 void WorkerService::start() { impl_->start(); }
 void WorkerService::stop() { impl_->stop(); }
+void WorkerService::drain_and_stop() { impl_->drain_and_stop(); }
 pool::Endpoint WorkerService::endpoint() const { return impl_->listener ? impl_->listener->endpoint() : impl_->config.listen; }
 bool WorkerService::owns(pool::Lease const& lease) const
 { return lease.worker_instance == impl_->instance && lease.task.compatibility == worker_compatibility(lease.task.kind); }
@@ -4175,7 +4198,7 @@ struct WorkerClient::Impl
         std::vector<std::shared_ptr<Authority>> retired;
         std::unique_lock lock(authorities_mutex);
         next_authorities = Clock::now() + std::chrono::seconds(1);
-        auto next = std::vector<std::shared_ptr<Authority>>{primary};
+        std::vector<std::shared_ptr<Authority>> next;
         auto same = [](pool::OwnerBrokerRoute const& a, pool::OwnerBrokerRoute const& b)
         { return a.tls.membership_directory == b.tls.membership_directory &&
             (a.endpoint == b.endpoint || (!a.instance.empty() && a.instance == b.instance)); };
@@ -4183,6 +4206,7 @@ struct WorkerClient::Impl
         {
             if (!route.endpoint.port || route.tls.membership_directory.empty() ||
                 std::any_of(next.begin(), next.end(), [&](auto const& peer) { return same(peer->route, route); })) continue;
+            if (same(primary->route, route)) { next.push_back(primary); continue; }
             auto found = std::find_if(authorities.begin(), authorities.end(), [&](auto const& peer) { return same(peer->route, route); });
             if (found != authorities.end())
             {
@@ -4298,7 +4322,7 @@ struct WorkerClient::Impl
     bool sending_members = false;
     explicit Impl(WorkerClientConfig options) : config(std::move(options)),
         primary(std::make_shared<Authority>(pool::OwnerBrokerRoute{config.broker, config.tls, {}},
-            config.owner_id, config.ephemeral_owner)), authorities{primary},
+            config.owner_id, config.ephemeral_owner)),
         generation_admission(0, config.max_active_generation, 0), planning(config.task_timeout_ms, config.generation_calibration)
     {
         if (config.compatibility.empty()) config.compatibility = worker_compatibility();
@@ -4688,8 +4712,37 @@ struct WorkerClient::Impl
         if (config.owner_brokers && broker_routes().size() > 1) (void)capacity(k, strength, cancel.deadline);
         auto const preferred = options.publication ? options.publication->route.identity :
             options.packed_route ? options.packed_route->route.identity : std::string{};
-        auto held = reserve_broker(task, preferred);
-        if (!held) throw WorkerTaskDeclined();
+        std::shared_ptr<BrokerReservation> held;
+        auto take_private = [&]
+        {
+            if (!private_grant) return false;
+            *private_grant = config.acquire_private_generation(k, strength, unsigned(work_units), task.generation_output, cancel, false);
+            return bool(*private_grant);
+        };
+        auto check_private_shape = [&]
+        {
+            if (independent && config.acquire_private_generation)
+                throw pool::UnsupportedResources("no pooled GPU is available for independent contributions");
+            if (private_grant && work_units > 1 && config.private_generation_capacity)
+            {
+                auto const local = config.private_generation_capacity(k, strength);
+                if (local.slots && local.batch < work_units)
+                    throw pool::UnsupportedResources("only a smaller batch fits the remaining local devices");
+            }
+        };
+        auto select_broker = [&]
+        {
+            while (!(held = reserve_broker(task, preferred)))
+            {
+                if (!config.owner_brokers || operation == Operation::Encode || operation == Operation::Fresh ||
+                    options.publication || options.packed_route) throw WorkerTaskDeclined();
+                if (take_private()) return false;
+                check_private_shape();
+                cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            return true;
+        };
+        if (!select_broker()) return {};
         auto control = held->peer->broker.with_deadline(cancel.deadline);
         auto cleanup_control = [&] { return worker_detail::cleanup_control(held->peer->broker, held->peer->route.tls); };
         std::optional<pool::Lease> lease;
@@ -4714,7 +4767,9 @@ struct WorkerClient::Impl
         };
         auto change_broker = [&](bool disconnected)
         {
-            if (!config.owner_brokers || broker_routes().size() < 2) return false;
+            if (!config.owner_brokers) return false;
+            auto const routes = broker_routes();
+            if (routes.empty() || (routes.size() == 1 && routes.front() == held->peer)) return false;
             (void)capacity(k, strength, cancel.deadline);
             std::vector<std::shared_ptr<Authority>> tried;
             std::exception_ptr failure;
@@ -4745,30 +4800,45 @@ struct WorkerClient::Impl
                 catch (pool::TransientTransport const&) { cancel.check(); failure = std::current_exception(); disconnected = true; }
             }
         };
-        try
+        auto submit_selected = [&]
         {
             try { try { submit(false); } catch (pool::StaleOwnerSession const&) { submit(true); } }
             catch (pool::TransientTransport const&) { if (!change_broker(true)) throw; }
+        };
+        try
+        {
+            submit_selected();
             auto next_hint = Clock::now();
             while (!lease)
             {
                 // The publication was priced on an immediately available lane.
                 if (options.publication) { declined = true; throw WorkerPublicationChanged(); }
                 if (options.immediate_fresh && !failed_gpu) { declined = true; throw WorkerTaskDeclined(); }
-                if (private_grant)
+                if (take_private())
                 {
                     // No worker owns this queued broker request. Withdraw it
                     // before passing the same plot identities to a private lane.
-                    *private_grant = config.acquire_private_generation(k, strength, unsigned(work_units),
-                        task.generation_output, cancel, false);
-                    if (*private_grant)
-                    {
-                        try { cleanup_control().cancel(session, task.task_id, task.attempt); }
-                        catch (pool::TransientTransport const&) {} // Unstarted grants expire at the broker.
-                        return {};
-                    }
+                    try { cleanup_control().cancel(session, task.task_id, task.attempt); }
+                    catch (pool::TransientTransport const&) {} // Unstarted grants expire at the broker.
+                    return {};
                 }
                 if (failed_gpu) throw WorkerGenerationFailed(failed_gpu->what());
+                if (config.owner_brokers && Clock::now() >= next_hint)
+                {
+                    // Retain every granted lease on its original authority. A
+                    // queued request can still move when that pool is removed.
+                    auto const routes = broker_routes();
+                    if (std::find(routes.begin(), routes.end(), held->peer) == routes.end())
+                    {
+                        try { cleanup_control().cancel(session, task.task_id, task.attempt); }
+                        catch (pool::TransientTransport const&) {}
+                        submitted = false; session = {}; held.reset();
+                        if (!select_broker()) return {};
+                        control = held->peer->broker.with_deadline(cancel.deadline);
+                        submit_selected();
+                        continue;
+                    }
+                }
                 if (Clock::now() >= next_hint && change_broker(false))
                 {
                     next_hint = Clock::now() + std::chrono::seconds(1);
@@ -4781,13 +4851,7 @@ struct WorkerClient::Impl
                     {
                         if (operation == Operation::Fresh) { declined = true; throw WorkerTaskDeclined(); }
                         if (options.packed_route) { declined = true; throw PackedRouteChanged(); }
-                        if (independent) throw pool::UnsupportedResources("no pooled GPU is available for independent contributions");
-                        if (private_grant && work_units > 1 && config.private_generation_capacity)
-                        {
-                            auto const local = config.private_generation_capacity(k, strength);
-                            if (local.slots && local.batch < work_units)
-                                throw pool::UnsupportedResources("only a smaller batch fits the remaining local devices");
-                        }
+                        check_private_shape();
                     }
                     if (work_units > 1 && (current.slots || !current.control_ns))
                     {
@@ -5313,6 +5377,12 @@ bool WorkerClient::local_available() const
     if (impl_->config.local_only) return impl_->config.local_service || impl_->config.local_service_provider;
     return bool(impl_->local_service());
 }
+bool WorkerClient::local_available(uint8_t k, uint8_t strength) const
+{
+    if (impl_->config.acquire_private_generation && impl_->config.private_generation_capacity)
+        return impl_->config.private_generation_capacity(k, strength).slots != 0;
+    return local_available();
+}
 bool WorkerClient::generate(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& id,
     WorkerPackedSink const& sink, WorkerCancellation cancel, WorkerTaskIdentity identity, Clock::time_point other_work_until)
 { return generate_packed(k, strength, {&id, 1}, sink, cancel, std::move(identity), other_work_until); }
@@ -5611,12 +5681,9 @@ WorkerGenerationCapacity WorkerClient::Impl::capacity(uint8_t k, uint8_t strengt
     std::shared_ptr<pool::GenerationRoster> roster;
     std::set<std::string> observed_pools;
     bool full_admission = true;
-    if (peers.size() > 1)
-    {
-        roster = std::make_shared<pool::GenerationRoster>();
-        result.availability.codec_available = result.availability.concurrent_codec = false;
-    }
-    size_t const first = next_capacity_peer % peers.size();
+    if (peers.size() > 1) roster = std::make_shared<pool::GenerationRoster>();
+    result.availability.codec_available = result.availability.concurrent_codec = peers.size() == 1;
+    size_t const first = peers.empty() ? 0 : next_capacity_peer % peers.size();
     for (size_t index = 0; index < peers.size(); ++index)
     {
         auto now = Clock::now();
@@ -5693,7 +5760,7 @@ WorkerGenerationCapacity WorkerClient::Impl::capacity(uint8_t k, uint8_t strengt
                     roster->recovering_gpus.push_back(gpu);
         }
         else roster->complete = false;
-        // A helper may register with several brokers in its pool. Deduct the
+        // A worker may register with several brokers in its pool. Deduct the
         // largest possible overlap at this width. Older aggregate reports
         // still establish a floor when the individual offers are unknown.
         auto combine = [&](uint32_t existing, uint32_t reported, uint64_t overlap)

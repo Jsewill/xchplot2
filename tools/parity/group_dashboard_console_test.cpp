@@ -96,7 +96,7 @@ void foreground(bool private_console)
     group_grow::DashboardFrame frame;
     frame.title = "Private console";
     frame.sharing = group_grow::DashboardFrame::Sharing::enrolled;
-    frame.add(group_grow::DashboardFrame::workers, "Online helper");
+    frame.add(group_grow::DashboardFrame::workers, "Online worker");
     frame.add(group_grow::DashboardFrame::workers, "Local CPU");
     frame.add(group_grow::DashboardFrame::workers, "Local GPU");
     ConsoleOutput console;
@@ -122,8 +122,8 @@ void foreground(bool private_console)
             check(console.take().find(expected) != std::string::npos, expected);
         };
         press(L"?", "Dashboard help");
-        press(L"a", "xchplot2 compute setup helper.invite");
-        press(L"3", "Online helper");
+        press(L"a", "xchplot2 compute join");
+        press(L"3", "Online worker");
         key(input, VK_DOWN, 0, 2, ENHANCED_KEY);
         press(L"", "> Local GPU");
         press(L"/absent\r", "No matching rows");

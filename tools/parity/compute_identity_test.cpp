@@ -25,13 +25,13 @@ int main()
         auto root = directory.path / std::filesystem::path(u8"enrollment-\u03bb-\u5b58"); std::filesystem::create_directory(root);
         {
             auto issuer = create_pool(root / "pairing-issuer", "creator");
-            auto path = root / "paired-helper";
-            auto request = prepare_pairing(path, issuer.pool_id, "new helper", "worker");
-            auto resumed = prepare_pairing(path / "", issuer.pool_id, "new helper", "worker");
+            auto path = root / "paired-worker";
+            auto request = prepare_pairing(path, issuer.pool_id, "new worker", "worker");
+            auto resumed = prepare_pairing(path / "", issuer.pool_id, "new worker", "worker");
             require(resumed.code == request.code && resumed.ticket == request.ticket &&
                 resumed.private_key == request.private_key && request.code.size() == 19 && !load_pool(path),
                 "interrupted pairing lost the original request or installed credentials before approval");
-            auto denied = prepare_pairing(root / "declined", issuer.pool_id, "other helper", "worker");
+            auto denied = prepare_pairing(root / "declined", issuer.pool_id, "other worker", "worker");
             auto ca = public_pool_authority(issuer);
             auto denial = decide_pairing(issuer, denied.request, false);
             rejects([&] { (void)decide_pairing(issuer, denied.request, true, denied.code); });
@@ -59,21 +59,21 @@ int main()
             rejects([&] { (void)finish_pairing(wrong_key, path, JoinMode::Reuse, {}, ca, decision, policy); });
             auto member = finish_pairing(request, path, JoinMode::Reuse, {}, ca, decision, policy);
             validate_tls_credentials(member.tls);
-            require(member.name == "new helper" && !member.can_invite && !std::filesystem::exists(request.pending),
-                "paired helper did not install its own credentials and clear the pending key");
+            require(member.name == "new worker" && !member.can_invite && !std::filesystem::exists(request.pending),
+                "paired worker did not install its own credentials and clear the pending key");
             rejects([&] { (void)decide_pairing(member, request.request, true, request.code); });
             revoke_pool_member(issuer, member.node_id);
             rejects([&] { (void)decide_pairing(issuer, request.request, true, request.code); });
         }
         {
             auto issuer = create_pool(root / "open-issuer", "broker");
-            auto path = root / "open-helper";
+            auto path = root / "open-worker";
             auto ca = public_pool_authority(issuer);
-            auto open = prepare_pairing(path, issuer.pool_id, "helper", "worker", PairingPolicy::Open);
+            auto open = prepare_pairing(path, issuer.pool_id, "worker", "worker", PairingPolicy::Open);
             auto signed_open = decide_pairing(issuer, open.request, true, {}, PairingPolicy::Open);
             ComputeDefaults stricter; stricter.join_policy = PairingPolicy::Approve;
             rejects([&] { (void)finish_pairing(open, path, JoinMode::Reuse, stricter, ca, signed_open, pool_policy(issuer.tls.membership_directory)); });
-            auto guarded = prepare_pairing(path, issuer.pool_id, "helper", "worker", PairingPolicy::Approve);
+            auto guarded = prepare_pairing(path, issuer.pool_id, "worker", "worker", PairingPolicy::Approve);
             require(guarded.ticket != open.ticket && guarded.request.policy == PairingPolicy::Approve, "changed enrollment reused a weaker request");
             rejects([&] { (void)finish_pairing(open, path, JoinMode::Reuse, {}, ca, signed_open, pool_policy(issuer.tls.membership_directory)); });
             auto altered = guarded.request; altered.policy = PairingPolicy::Open;
@@ -131,6 +131,9 @@ int main()
 #endif
         rejects([&] { invite_pool(authority, invitation, "replacement"); });
         auto worker = join_pool(invitation, root / "worker");
+        require(authority.defaults.plotting_source && !worker.defaults.plotting_source &&
+            authority.defaults.worker_lifetime == WorkerLifetime::Stopped,
+            "creating a pool or joining as a worker selected the wrong plotting role");
         require(load_worker_intent(worker) == WorkerIntent::Active && !std::filesystem::exists(worker.directory / "worker-control"),
             "default worker intent was not read-only or accepting");
         save_worker_intent(worker, WorkerIntent::Paused);
@@ -171,8 +174,9 @@ int main()
         for (auto const& interface : defaults.interfaces) original << std::quoted(interface) << '\n';
         { std::ofstream output(worker.directory / "profile"); output << original.str(); }
         auto legacy = *load_pool(worker.directory);
-        require(legacy.defaults.max_brokers == 128 && legacy.defaults.broker_port == 18444 && legacy.defaults.worker_port == 0,
-            "original profile changed its listener behavior or broker limit");
+        require(legacy.defaults.max_brokers == 128 && legacy.defaults.broker_port == 18444 && legacy.defaults.worker_port == 0 &&
+            legacy.defaults.plotting_source && legacy.defaults.worker_lifetime == WorkerLifetime::Legacy,
+            "original profile changed its listener, broker limit or plotting role");
         std::string v2 = original.str(); v2.replace(0, 18, "xchplot2-compute-2");
         auto const interfaces = v2.find('\n', v2.find('\n') + 1);
         auto const resources = v2.find('\n', interfaces + 1);
@@ -196,10 +200,31 @@ int main()
         auto other = create_pool(root / "other-pool", "other");
         auto second_invitation = root / "other-worker.invite"; invite_pool(other, second_invitation, worker.name);
         auto secondary = join_pool(second_invitation, worker.directory, JoinMode::AddPool);
+        std::vector<PoolEnrollmentIssue> issues;
+        require(additional_plotting_pools(worker.directory, issues).empty() &&
+            additional_enrollments(worker.directory, issues).front().node_id == secondary.node_id && issues.empty(),
+            "a second worker enrollment became a plotting source");
         auto preferred = legacy.defaults; preferred.worker_pool = secondary.pool_id;
+        preferred.worker_lifetime = WorkerLifetime::Background;
+        preferred.worker_arguments = {"--harvester-root", "farm with spaces and \"quotes\""};
         configure_pool(legacy, preferred);
         require(saved_worker_pool(*load_pool(worker.directory)).node_id == secondary.node_id &&
             load_pool(worker.directory)->node_id == worker.node_id, "saved worker selection replaced the primary identity");
+        auto const fingerprint = certificate_identity(secondary.tls.cert_file);
+        set_plotting_source(worker, secondary, true);
+        set_plotting_source(worker, secondary, true);
+        require(additional_plotting_pools(worker.directory, issues).front().pool_id == secondary.pool_id,
+            "a saved worker enrollment could not be used for plotting");
+        set_plotting_source(worker, worker, false);
+        set_plotting_source(worker, secondary, false);
+        set_plotting_source(worker, secondary, false);
+        // Apply a resource edit that started before the source and worker selections changed.
+        auto concurrent = legacy.defaults; concurrent.slots = 3; configure_pool(legacy, concurrent);
+        auto current = *load_pool(worker.directory);
+        require(!current.defaults.plotting_source && current.defaults.worker_lifetime == preferred.worker_lifetime &&
+            current.defaults.worker_arguments == preferred.worker_arguments && saved_worker_pool(current).node_id == secondary.node_id &&
+            additional_plotting_pools(worker.directory, issues).empty() && certificate_identity(secondary.tls.cert_file) == fingerprint &&
+            load_worker_intent(current) == WorkerIntent::Paused, "editing plotting sources changed worker settings or credentials");
         preferred.worker_pool = "../other-pool"; rejects([&] { configure_pool(legacy, preferred); });
 #ifdef _WIN32
         auto key_path = std::filesystem::path(reinterpret_cast<char8_t const*>(worker.tls.key_file.c_str()));

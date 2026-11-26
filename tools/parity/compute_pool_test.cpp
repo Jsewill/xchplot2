@@ -1297,9 +1297,9 @@ void independent_members(BrokerOptions options, TlsOptions const& owner_tls, Tls
     request.sequence++; request.task_id = "waiting-singleton"; request.work_units = 1;
     auto triple_tail = request; triple_tail.sequence++; triple_tail.task_id = "next-independent-triple";
     triple_tail.work_units = 3; triple_tail.independent_members = true;
-    require(!owner.acquire(session, request) && !owner.acquire(session, triple_tail), "a known slow helper claimed the initial tail");
+    require(!owner.acquire(session, request) && !owner.acquire(session, triple_tail), "a known slow worker claimed the initial tail");
     std::this_thread::sleep_until(joint_started + std::chrono::milliseconds(730));
-    require(!owner.acquire(session, request), "a joint pair overrun dispatched the last singleton to the slow helper");
+    require(!owner.acquire(session, request), "a joint pair overrun dispatched the last singleton to the slow worker");
     worker.finish(*pair_tail);
     auto last_single = owner.acquire(session, request);
     require(last_single && last_single->worker_identity == wired, "the waiting singleton failed to follow the joint pair");
@@ -2197,14 +2197,14 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
     };
     auto const busy = admission(session, second);
     require(busy.registered == 1 && busy.eligible == 1 && !busy.available_slots && !busy.other_owner_tasks &&
-        busy.waiting[size_t(WaitReason::SlotReserved)] == 1, "an occupied helper appeared ready for a second grant");
+        busy.waiting[size_t(WaitReason::SlotReserved)] == 1, "an occupied worker appeared ready for a second grant");
     auto observer = owner.open_owner("other-observer", true);
     require(admission(observer, second).other_owner_tasks == 1, "another owner's reservation was invisible");
     owner.close_owner(observer);
     auto incompatible = second; incompatible.compatibility = "unrelated-format";
     auto const mismatch = admission(session, incompatible);
     require(mismatch.registered == 1 && !mismatch.eligible && mismatch.waiting[size_t(WaitReason::Incompatible)] == 1,
-        "a registered incompatible helper disappeared from the admission summary");
+        "a registered incompatible worker disappeared from the admission summary");
     page = owner.status({StatusSection::Jobs}); bool found_reserved = false;
     for (auto const& job : page.job_records) found_reserved |= job.state == JobState::Queued && job.waiting == WaitReason::SlotReserved;
     require(found_reserved, "status did not identify the reserved slot");
@@ -2214,7 +2214,7 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
     worker.worker_admission(offered.instance, WorkerAdmission::Paused);
     auto const paused = admission(session, second);
     require(paused.registered == 1 && !paused.eligible && paused.waiting[size_t(WaitReason::WorkerPaused)] == 1,
-        "a paused helper looked unregistered or available");
+        "a paused worker looked unregistered or available");
     bool awaiting_admission = false;
     require(!worker.begin(*lease, lease->owner_identity, &awaiting_admission) && awaiting_admission,
         "paused broker lost the live grant or admitted it prematurely");
@@ -2241,9 +2241,9 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
         "status leaked private task or authorization material");
     worker.finish(*lease);
     owner.cancel(session, second.task_id, second.attempt);
-    require(admission(session, second).available_slots == 1, "a released helper still appeared occupied");
+    require(admission(session, second).available_slots == 1, "a released worker still appeared occupied");
     require(worker.retire_worker(offered.instance) && owner.status().worker_records.empty(), "idle authority did not retire after reservations finished");
-    require(!admission(session, second).registered, "a withdrawn helper remained visible as registered");
+    require(!admission(session, second).registered, "a withdrawn worker remained visible as registered");
     for (unsigned index = 0; index < 40; ++index) owner.open_owner("paged-owner-" + std::to_string(index));
     uint64_t cursor = 0, seen = 0;
     do { auto owners = owner.status({StatusSection::Owners, cursor, 7}); require(owners.owner_records.size() <= 7, "unbounded owner status page");

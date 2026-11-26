@@ -46,6 +46,8 @@ std::string format_cpu_list(std::vector<int> const& cpus);
 // its cpus (verified: `online` = "0", `node0/cpulist` = "0-31"). An empty cpu
 // list is rarer than "single-node" and the two must not be conflated.
 std::vector<NumaNode> host_numa_nodes();
+// Restrict each node to CPUs available to the calling process.
+std::vector<NumaNode> available_numa_nodes();
 
 // Confine the CALLING thread to `cpus` — and, because Linux copies the affinity
 // mask into children at clone(), everything that thread goes on to spawn. Same

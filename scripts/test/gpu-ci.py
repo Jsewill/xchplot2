@@ -69,14 +69,12 @@ def qualification_result(logs, summary):
         save()
 
 
-def test_environment(source, backend, max_host_ram_gib=None, strict_memory=True):
+def test_environment(source, backend, strict_memory=True):
     # Keep driver/toolchain paths, but remove plotting overrides and bypasses.
     env = {k: v for k, v in source.items()
            if not k.startswith(("POS2GPU_", "XCHPLOT2_"))}
     if "POS2GPU_VRAM_MARGIN_MB" in source:
         env["POS2GPU_VRAM_MARGIN_MB"] = source["POS2GPU_VRAM_MARGIN_MB"]
-    if max_host_ram_gib is not None:
-        env["XCHPLOT2_MAX_HOST_RAM"] = f"{max_host_ram_gib}G"
     env.update(ACPP_VISIBILITY_MASK=MASKS[backend], POS2GPU_ASSERT_VRAM="1" if strict_memory else "0",
                POS2GPU_STREAMING_STATS="1")
     return env
@@ -229,7 +227,8 @@ def main():
                    host_ram_policy=dict(max_host_ram_gib=args.max_host_ram_gib, spill_cases="min"),
                    memory_measurement="watchdog samples device-wide free-memory deltas; other processes can contribute")
     with qualification_result(logs, summary):
-        env = test_environment(os.environ, args.backend, args.max_host_ram_gib, strict_memory)
+        env = test_environment(os.environ, args.backend, strict_memory)
+        ram_flags = ["--max-host-ram", f"{args.max_host_ram_gib}G"] if args.max_host_ram_gib is not None else []
         scratch = args.scratch.resolve()
         if not scratch.is_dir():
             raise ValueError("--scratch must be an existing directory on real disk")
@@ -338,7 +337,9 @@ def main():
                                 command += ["--temp-dir", manifest, "--no-auto-spill"]
                                 run(f"{label}-unusable-spill", [*command, "--max-host-ram", "min"], plot_env, cwd=work,
                                     expect_error="no spill file can be created")
-                                command += ["--max-host-ram", env.get("XCHPLOT2_MAX_HOST_RAM", "2G")]
+                                command += ram_flags or ["--max-host-ram", "2G"]
+                            else:
+                                command += ram_flags
                             run(label, command, plot_env, cwd=work)
                             summary["stage"] = f"{label}-parity"
                             trace = (logs / f"{label}.log").read_text()
@@ -364,7 +365,7 @@ def main():
                 if args.suite == "physical":
                     # No software cap: exercise automatic selection on the real card.
                     run("physical-auto", [binary, "bench", "--devices", "0", "-k", "28", "-n", "3",
-                                          "--warmup", "0", "--keep", "--out", work, "--config", "/dev/null"])
+                                          "--warmup", "0", "--keep", "--out", work, "--config", "/dev/null", *ram_flags])
                     summary["stage"] = "physical-auto-plots"
                     plots = sorted(work.glob("bench-*.gplot"))
                     if len(plots) != 3:

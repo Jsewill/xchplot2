@@ -685,7 +685,8 @@ std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::spa
     {
         auto const& primary = saved.front();
         bool preferred = member.pool_id == (primary.defaults.worker_pool.empty() ? primary.pool_id : primary.defaults.worker_pool);
-        choices[member.pool_id] = {member.pool_id, "Saved pool", member.defaults.broker, "enrolled", true, false, preferred};
+        choices[member.pool_id] = {member.pool_id, "Saved pool", member.defaults.broker, "enrolled", true, false, preferred,
+            member.defaults.plotting_source};
     }
     for (auto const& [id, pool] : advertised)
     {
@@ -711,6 +712,7 @@ std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::spa
     for (auto& [id, row] : choices)
     {
         if (row.worker_default) row.policy += " (worker default)";
+        if (row.plotting_source) row.policy += " (plotting source)";
         result.push_back(std::move(row));
     }
     return result;

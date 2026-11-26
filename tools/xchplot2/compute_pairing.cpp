@@ -1,5 +1,6 @@
 #include "compute_pairing.hpp"
 #include "compute_output.hpp"
+#include "host/Cancel.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputeSession.hpp"
 #include "host/GroupDashboard.hpp"
@@ -45,9 +46,8 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
         auto matches = [&](auto const& member) { return member.pool_id.starts_with(selector); };
         require(std::count_if(saved.begin(), saved.end(), matches) <= 1, "ambiguous --pool ID; supply a longer prefix");
         auto member = std::find_if(saved.begin(), saved.end(), matches);
-        if (member != saved.end() &&
-            ((member->pool_id == selector && (defaults.broker.empty() || worker)) ||
-             (!defaults.broker.empty() && defaults.broker == member->defaults.broker)))
+        if (member != saved.end() && (member->pool_id == selector ||
+            (!defaults.broker.empty() && defaults.broker == member->defaults.broker)))
             return {member->pool_id, member->name, {}};
     }
     if (!defaults.broker.empty())
@@ -61,25 +61,26 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
     pool::AdvertisedPools advertised; pool::PoolChoice selected;
     if (tui)
     {
-        selected = pick_compute_pool(browser.get(), saved, defaults.join_policy, selector);
+        selected = pick_compute_pool(browser.get(), saved, defaults.join_policy, selector, false, !worker);
         if (browser) advertised = browser->pools();
     }
     else
     {
         if (browser && browser->status() == "LAN discovery active") std::this_thread::sleep_for(std::chrono::seconds(2));
+        require(!cancel_requested(), "pool selection cancelled");
         if (browser) advertised = browser->pools();
         auto rows = matching_pools(advertised, saved, defaults.join_policy, selector);
-        if (selector.empty()) std::erase_if(rows, [&](auto const& row) { return !advertised.contains(row.id); });
         require(!rows.empty(), (browser ? browser->status() : "LAN discovery is off") +
             ". No matching pool. Use compute discover to list pools, --pool ID for a saved pool or --broker HOST:PORT for a direct route.");
         if (!selector.empty() && rows.size() > 1)
             throw std::runtime_error("ambiguous --pool ID; use compute discover --verbose and supply a longer prefix");
         std::erase_if(rows, [](auto const& row) { return !row.selectable(); });
-        require(!rows.empty(), "the matching pools require a private invitation; use compute worker --join FILE or compute join FILE");
+        require(!rows.empty(), worker ? "the matching pools require a private invitation; use compute join FILE" :
+            "the matching pools require a private invitation; use compute plotting add-pool --invitation FILE");
         unsigned number = 1;
         if (rows.size() > 1)
         {
-            std::cerr << "Choose a compute pool\n";
+            std::cerr << (worker ? "Choose a pool to lend this machine to\n" : "Choose a pool for plotting on this machine\n");
             for (size_t i = 0; i < rows.size(); ++i)
                 std::cerr << "  " << i + 1 << ". " << group_grow::DashboardTerminal::label(rows[i].name) << "  " << rows[i].id.substr(0, 12)
                           << "  " << rows[i].endpoint << "  " << rows[i].policy << '\n';
@@ -114,24 +115,36 @@ std::vector<pool::PoolIdentity> saved_compute_pools(std::filesystem::path const&
     auto primary = pool::load_pool(directory);
     if (!primary) return {};
     std::vector<pool::PoolEnrollmentIssue> issues;
-    auto result = pool::additional_plotting_pools(directory, issues);
+    auto result = pool::additional_enrollments(directory, issues);
     for (auto const& issue : issues) std::cerr << "Skipped saved compute pool " << issue.pool_id << ": " << issue.reason << '\n';
     result.insert(result.begin(), std::move(*primary)); return result;
 }
+pool::PoolIdentity selected_worker_pool(pool::PoolIdentity const& primary, std::string const& selector)
+{
+    if (selector.empty()) return pool::saved_worker_pool(primary);
+    auto saved = saved_compute_pools(primary.directory);
+    std::erase_if(saved, [&](auto const& member) { return !member.pool_id.starts_with(selector); });
+    require(saved.size() == 1, saved.empty() ? "no saved enrollment matches --pool" : "ambiguous --pool ID; supply a longer prefix");
+    return std::move(saved.front());
+}
 pool::PoolChoice pick_compute_pool(pool::ComputeDiscovery* browser, std::span<pool::PoolIdentity const> saved,
-    pool::PairingPolicy minimum, std::string const& selector, bool list_only, bool include_saved)
+    pool::PairingPolicy minimum, std::string const& selector, bool list_only, bool plotting)
 {
     using Terminal = group_grow::DashboardTerminal;
-    Terminal terminal(false, list_only ? Terminal::PoolPicker::List : Terminal::PoolPicker::Join);
+    auto const mode = list_only ? (plotting ? Terminal::PoolPicker::Remove : Terminal::PoolPicker::List) :
+        (plotting ? Terminal::PoolPicker::Plot : Terminal::PoolPicker::Lend);
+    Terminal terminal(false, mode);
     require(terminal.interactive(), "--tui needs an interactive terminal; list pools with compute discover and select with --pool ID");
     group_grow::DashboardFrame frame;
     while (terminal.browsing_pools())
     {
-        auto status = browser ? browser->status() : "LAN discovery is off. Use --broker HOST:PORT for a direct route.";
+        require(!cancel_requested(), "pool selection cancelled");
+        auto status = browser ? browser->status() : list_only && plotting ? "Saved plotting sources." :
+            "LAN discovery is off. Use --broker HOST:PORT for a direct route.";
         if (status == "LAN discovery active") status = "Looking for LAN pools. Check the broker's discovery setting or use --broker HOST:PORT.";
         auto advertised = browser ? browser->pools() : pool::AdvertisedPools{};
         auto choices = matching_pools(advertised, saved, minimum, selector);
-        if (!include_saved) std::erase_if(choices, [&](auto const& row) { return !advertised.contains(row.id); });
+        if (list_only && plotting) std::erase_if(choices, [](auto const& row) { return !row.plotting_source; });
         bool changed = terminal.pool_choices(std::move(choices), std::move(status));
         if (terminal.keys() || changed) terminal.draw(frame);
         if (terminal.browsing_pools()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -142,7 +155,8 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     std::string const& name, std::string const& purpose, std::string const& selector, bool tui)
 {
     auto saved = saved_compute_pools(directory);
-    constexpr auto invite_only = "this machine requires a private invitation; use compute worker --join FILE or compute join FILE";
+    std::string const invitation = purpose == "worker" ? "compute join FILE" : "compute plotting add-pool --invitation FILE";
+    auto const invite_only = "this machine requires a private invitation; use " + invitation;
     require(tui || !saved.empty() || defaults.join_policy != pool::PairingPolicy::Invite, invite_only);
     auto target = choose(defaults, selector, saved, tui, purpose == "worker");
     if (target.routes.empty())
@@ -152,6 +166,7 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     pool::Endpoint selected;
     for (auto const& route : target.routes)
     {
+        require(!cancel_requested(), "pool enrollment cancelled");
         try { channel = pool::Channel::connect_pairing(route, target.id, deadline); selected = route; break; }
         catch (std::exception const& e) { error = e.what(); }
     }
@@ -180,7 +195,7 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
         require(minimum <= pool::PairingPolicy::Invite, "unknown broker enrollment policy");
     }
     offered.finish(); channel.close();
-    require(minimum != pool::PairingPolicy::Invite, "this broker requires a private invitation; use compute worker --join FILE or compute join FILE");
+    require(minimum != pool::PairingPolicy::Invite, "this broker requires a private invitation; use " + invitation);
     auto policy = std::max(defaults.join_policy, minimum);
     auto applicant = pool::prepare_pairing(directory, id, name, purpose, policy);
     policy = applicant.request.policy;
@@ -188,7 +203,7 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     auto strengthen = [&](pool::PairingPolicy required)
     {
         require(required > policy && required <= pool::PairingPolicy::Invite, "invalid change to broker enrollment policy");
-        require(required != pool::PairingPolicy::Invite, "this broker requires a private invitation; use compute worker --join FILE or compute join FILE");
+        require(required != pool::PairingPolicy::Invite, "this broker requires a private invitation; use " + invitation);
         applicant = pool::prepare_pairing(directory, id, name, purpose, required); policy = applicant.request.policy;
         announced = false;
     };
@@ -205,6 +220,7 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     };
     while (Clock::now() < deadline)
     {
+        require(!cancel_requested(), "pool enrollment cancelled");
         auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (uint64_t(now) >= applicant.request.expires) break;
         try
@@ -224,7 +240,7 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
                 auto decision = response.bytes(pool::pairing_decision_limit), policy = response.bytes(pool::policy_limit); response.finish();
                 try
                 {
-                    auto member = pool::finish_pairing(applicant, directory, purpose == "worker" && selector.empty() && !tui ? pool::JoinMode::Reuse : pool::JoinMode::AddPool,
+                    auto member = pool::finish_pairing(applicant, directory, pool::JoinMode::AddPool,
                         defaults, channel.pairing_authority(), decision, policy);
                     acknowledge(); return member;
                 }
@@ -303,7 +319,7 @@ int run_compute_approval(int argc, char** argv) try
         if (json) { std::cout << "],\"diagnostic\":"; write_json_string(std::cout, authority.diagnostic()); std::cout << "}\n"; }
         else
         {
-            if (pending.empty()) std::cout << "No pending machines. On the helper run xchplot2 compute worker.\n";
+            if (pending.empty()) std::cout << "No pending machines. On the worker run xchplot2 compute join.\n";
             else std::cout << "Use xchplot2 compute approve REQUEST (or approve CODE for code policy), or xchplot2 compute deny REQUEST.\n";
             if (!authority.diagnostic().empty()) std::cerr << authority.diagnostic() << '\n';
         }

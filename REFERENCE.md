@@ -108,7 +108,7 @@ Press `1` through `5` or Tab to switch between Overview, Resources, Workers,
 Decisions and Farm. Use the arrow keys to select a row and Enter to see its
 details. Press `/` to filter the current view by name or detail, then Enter
 to apply the filter. An empty filter shows all rows. Press `a` for the
-commands to add a helper during a fill and `?` for keyboard help. In a
+commands to add a worker during a fill and `?` for keyboard help. In a
 foreground fill, `q` returns to ordinary progress and Ctrl-C requests a
 cooperative stop. In an attached view either key closes the observer.
 Output paths and JSON still go to stdout. Redirected stderr and terminals
@@ -249,19 +249,21 @@ selectors as batch plotting: `cpu`, `cpu0`, `gpu`, `gpu0`, `all`, and comma
 combinations such as `gpu0:tiny,cpu0`. Repeated selectors are deduplicated.
 Multiple selected devices and explicit CPU NUMA selectors share one local
 `--workers` and `--max-host-ram` budget. With shared compute enabled,
-enrolled helpers can join or leave during the fill. A queued packed or
-encoded member can use a free selected device while helpers are busy. The
+enrolled workers can join or leave during the fill. A queued packed or
+encoded member can use a free selected device while workers are busy. The
 local devices serve this job privately. Use `--compute off` to run them
 without contacting the pool.
 
 By default, the selected devices share three quarters of the RAM remaining
 after any automatic broker/session reservation. Lower saved offer limits
 and explicit CPU, RAM, VRAM and slot caps also apply. Receiving, construction
-and optional remote encoding use the remaining budget. Local devices share
-their partition across active jobs, retained buffers and GPU recovery. If a
-background worker already holds this machine's enrollment, use its offered
-resources or stop that worker before selecting private devices for the job.
-Repeat the device selection when resuming.
+and optional remote encoding use the remaining budget. Local generation
+accounts for active tasks, retained buffers and GPU recovery. If you run
+`compute join` on the plotting machine during a pooled fill, the fill finishes
+its active local tasks and releases the devices to the worker. When that
+worker serves a selected pool, it can also take work from the fill.
+After `compute leave`, the fill can resume direct local generation.
+Repeat an explicit device selection when resuming a saved job.
 
 Single local CPU/GPU selection and `--backend auto` retain automatic shared
 compute when enrolled; automatic local GPU selection can fall back to CPU.
@@ -791,6 +793,8 @@ has gaps, automatic selection can use repeated comparable whole fills with
 the same worker allocation. The Decisions view shows the reason for an
 admission and the resources it holds. Use `--construction incremental`,
 `staged`, `merged` or `external` to select a specific method.
+A fresh `--construction external` job needs `--temp-dir PATH` or permission
+to use destination scratch. Both `plan` and `fill --plan-only` check that choice.
 `--batch-members N` bounds construction batches independently of the
 final file membership. `--member-storage compact|raw` selects retained
 fragments; compact is the default.
@@ -823,7 +827,9 @@ destinations, `on` permits any destination, and the media filters require known,
 uniformly matching drives. Explicit scratch directories remain available
 regardless of that policy. Saved jobs and previews retain their scratch
 restrictions. `--temp-capacity-bytes SIZE` caps scratch per filesystem.
-External construction needs permitted scratch.
+When you request external construction for a new job, `plan` and `fill` check
+that the scratch directories exist and that any destination used for scratch
+matches the selected media policy.
 
 With I/O overlap enabled, external construction can use several independent
 HDDs for one plot. The planner leaves drives available for other simultaneous
@@ -1261,7 +1267,7 @@ limits. The plotter caps construction at half the local CPU/RAM ceiling, leaves
 additional farming headroom, and reduces allocations when live memory is tight.
 `--workers` and `-M` can lower those limits. The default producer is CPU; an
 explicit GPU selection retains physical-device checks and leaves VRAM headroom.
-Enrolled helpers are discovered through the existing shared-compute setup.
+Enrolled workers are discovered through the existing shared-compute setup.
 
 During execution, an independently capped health probe checks the synced full
 node, connected farmer/harvester and started solver. Unavailable or stale health
@@ -1591,7 +1597,7 @@ farm's full-proof service, independently of the migration check policy.
 Each phase's CPU envelope includes its concurrent controller or monitor and
 capped worker, within the inherited CPU set.
 GPU session envelopes cover the full inherited CPU set in every phase:
-retained runtime helpers are not constrained by the host worker limit.
+retained GPU runtime threads are not constrained by the host worker limit.
 They also require an explicit `standing_gpu_bytes` resident-memory bound in
 every phase for retained contexts, runtime caches and tables. Supply a complete
 declared or measured bound; it is additional to the allocation grant, and the
@@ -1630,7 +1636,7 @@ CPU gates. Its reviewed envelope reserves both workloads in full, so a local
 offer may exceed `--workers` when physical capacity and complete phase bounds
 permit it. Ordinary plotting retains its shared owner/worker gate.
 Local GPU worker reservations also cover the complete inherited CPU affinity
-for runtime helpers, as well as offered task CPUs and GPU allocation/residency.
+for GPU runtime threads, as well as offered task CPUs and GPU allocation/residency.
 
 `fill --replot` permits the whole-file reclamation needed for the active
 replacement's output, scratch and farming resource budget. It selects a bounded
@@ -1829,7 +1835,7 @@ allowance. Telemetry does not stop or
 reconfigure the farmer, harvester, remote solver or their services.
 Migration chooses RAM and CPU allocations from current availability on fresh
 execution, resume and safe construction boundaries, within the reviewed
-envelope. An explicit `--max-ram`, `--workers` or offered compute limit remains a
+envelope. An explicit `--max-host-ram`, `--workers` or offered compute limit remains a
 cap. Resource pressure waits for recovery or cancellation; it has no fixed
 overall retry deadline. Retained checkpoints keep their full memory and storage
 requirements until recovery can safely proceed.
@@ -2151,7 +2157,7 @@ keep their position in the group.
 If the broker grants a measured packed batch to a different worker, the
 owner can decline before sending the member IDs. It submits the first
 member and checks the price of the remaining batch at its exact size.
-With two funded receivers, a helper can deliver the first member while
+With two funded receivers, a worker can deliver the first member while
 the faster worker delivers the rest. With one receiver, the first delivery
 finishes before the remaining batch starts. Both paths preserve member
 order and the original deadline. With `POS2GPU_PHASE_TIMING=1`, the
@@ -2170,12 +2176,12 @@ one, the owner sizes the batch for the earlier delivery. If the other
 workers would each take longer to deliver one member, the owner checks
 that the grant matches the worker and backend it used to size that batch.
 A first trial at a new batch size can still split into smaller requests.
-An idle helper can take a member when that shortens the fast worker’s
-batch and the helper can deliver during work left on other outputs. The
+An idle worker can take a member when that shortens the fast worker’s
+batch and the worker can deliver during work left on other outputs. The
 estimate includes shared network bandwidth, receive memory, output space
 and any scratch disks those outputs need. An unfinished group contributes
 only its next admissible batch. At the end of a job, a fast worker can keep
-an entire group if its batch should arrive before the helper’s first member.
+an entire group if its batch should arrive before the worker’s first member.
 When all slots are busy, the owner can size queued work for the next known
 delivery. A new worker’s first transfer can proceed while measured workers
 continue using larger batches.
@@ -2226,53 +2232,49 @@ the most generation requests the owner had outstanding at once, including
 requests waiting for a worker. The `phases` object gives the logical bytes
 read and written in each construction phase.
 
-Run this once on the plotting machine to create a pool and start its broker.
+On the plotting machine, create the pool and start its broker once.
 
 ```bash
-xchplot2 compute setup --name storage-a
+xchplot2 compute create --name storage-a
 ```
 
-On a helper, run the foreground worker for the current session.
+An ordinary `fill` uses this machine's CPU and GPUs directly. One fill can
+also use workers from several pools at the same time. To lend another machine
+to this pool, run `xchplot2 compute join` there. Open **Workers** on the plotting
+machine to see registrations and validated deliveries.
 
-```bash
-xchplot2 compute worker
-```
-
-For a persistent background worker, use `xchplot2 compute setup --role worker`.
-A new helper proceeds automatically when it finds one eligible pool. When it
-finds several, it prompts in a terminal and asks scripts to supply a pool ID.
-
-| On the helper | Result |
+| What you want to do | Command |
 |---|---|
-| `xchplot2 compute worker --list-pools` | List nearby pools and saved memberships, including the worker default. Add `--json` for full IDs and broker endpoints. |
-| `xchplot2 compute worker --tui` | Browse a live list. Use the arrow keys and Enter to offer compute to the selected pool, or press `q` to cancel. |
-| `xchplot2 compute worker --pool ID` | Offer compute to this pool for the current session. A unique prefix of at least four hexadecimal characters works. |
-| `xchplot2 compute setup --role worker --tui` | Choose and save the pool for subsequent worker starts. Use `--pool ID` for the same choice in a script. |
-| `xchplot2 compute discover --tui` | Browse LAN advertisements and print the selected full pool ID to stdout. This leaves enrollment and services untouched. |
+| See nearby pools and saved memberships | `xchplot2 compute discover` (add `--json` for scripts) |
+| Pick a pool interactively and lend to it | `xchplot2 compute join --tui` |
+| Lend for this terminal session | `xchplot2 compute join --pool ID` |
+| Keep lending in the background and at login | `xchplot2 compute join --pool ID --background` |
+| Finish accepted work and stop lending | `xchplot2 compute leave` |
+| Use a pool's workers in plotting jobs | `xchplot2 compute plotting add-pool ID` |
+| Stop assigning new plotting work to a pool | `xchplot2 compute plotting remove-pool ID` |
 
-Each row shows the enrollment requirement or an existing membership. A private
-pool accepts a first-time helper with `compute worker --join FILE`. Use
-`--interface NAME` to select a discovery interface or `--broker HOST:PORT`
-for a direct connection. A saved membership can be selected even when its broker
-is offline. The worker reconnects when a broker for that pool becomes reachable.
+On first use, a worker with one eligible pool selects it automatically.
+When several are available, it prompts in a terminal and asks scripts to
+supply a pool ID. Use the full ID or a unique prefix of at least four
+hexadecimal characters. `compute discover --tui` prints the selected pool ID.
+`compute plotting add-pool --tui` applies that choice to plotting jobs.
 
-A worker offers to one pool per session and shares its machine limits across
-that pool's brokers. Changing its background pool restarts the existing service
-and preserves its other memberships. To finish accepted work before switching,
-run `compute drain` and wait for `drained` in `compute status`.
-`compute status --json` reports the
-saved `worker_pool_id`. To inspect or pause a foreground worker using a different
-pool, pass its `--pool ID` to `compute status` or `compute pause`.
-On the plotting machine, press `a` (Add helper), then `b` (Browse pools).
-Select a pool to see the command to run on the helper.
+A worker can lend to one pool at a time. It shares its resource limits across
+that pool's brokers. Switching pools lets accepted work finish first.
+`compute leave` disables automatic reconnection and retains the enrollment for
+a later join. In `compute discover`, **worker default** marks the pool a
+subsequent `compute join` selects. Use `compute status` to see the saved
+worker mode and live registrations.
+From the plotting dashboard, press `a`, then `b`, to browse pools and see
+the worker command.
 
 Both ends default to `open`. Any machine that can reach an enrollment-enabled
 broker can join automatically when both ends allow it. Choose the broker's
-minimum with `compute setup --broker-policy MODE` or change it live with
+minimum with `compute create --broker-policy MODE` or change it live with
 `compute configure --broker-policy MODE`. The plotting dashboard on the
-broker has the same setting under `a` (Add helper), then `p` (Change).
-On the joining machine use `--join-policy MODE` with `compute worker`,
-`compute setup --role worker` or `compute join`. The stricter setting applies.
+broker has the same setting under `a` (Add worker), then `p` (Change).
+On the joining machine use `--join-policy MODE` with `compute join` or
+`compute plotting add-pool`. The stricter setting applies.
 
 | Minimum, from least to most restrictive | What happens on the first join |
 |---|---|
@@ -2284,13 +2286,16 @@ On the joining machine use `--join-policy MODE` with `compute worker`,
 `compute approve` lists pending requests. Decline one with `compute deny REQUEST`.
 Requests expire after five minutes. Restarting with the same requirements
 resumes a pending request, including any stricter requirement it already
-negotiated. The helper saves its own key and signed membership
+negotiated. The worker saves its own key and signed membership
 and reconnects automatically. Changing enrollment policy affects new admissions.
 Use `compute revoke` to remove an existing member.
 
 Profiles from versions without explicit enrollment settings inherit `open`
 when used with this version. Set `--broker-policy code` to retain the previous
 approval workflow. A peer running the older pairing protocol still requires its code.
+Existing enrollments retain their prior plotting access. Scripts that used
+`compute join` only to add a source of workers should use
+`compute plotting add-pool` for that step.
 
 Pairing uses the broker's existing TCP port. An enrolled broker enables pairing
 by default when advertising. Use `compute broker --pairing off` to require a
@@ -2306,11 +2311,11 @@ For manual approval on the signing machine, use `compute approve --broker HOST:P
 On the plotting host, open the dashboard's Workers view or run
 `xchplot2 compute status -v`. Registration confirms contact with the
 broker. Eligibility also depends on the request's k, strength, device
-requirements and the helper's available resources. A first validated
+requirements and the worker's available resources. A first validated
 delivery confirms that the plotting host received usable work. The owner
 reconsiders unassigned work as the roster changes and measures each new
 worker instance on its own. A short remaining queue, a busy receiver or
-an occupied shared link can leave an eligible helper idle. A broker from
+an occupied shared link can leave an eligible worker idle. A broker from
 an earlier build can still supply aggregate capacity during an upgrade.
 
 A participating owner can reuse recent timings for the same worker instance,
@@ -2320,67 +2325,65 @@ the sample count and age when the estimate uses earlier deliveries.
 
 Private invitation files also support unattended enrollment. On the creator,
 run `xchplot2 compute invite worker-b.invite --name worker-b`. Transfer that
-file privately to the helper and run `xchplot2 compute worker --join worker-b.invite`
-or `xchplot2 compute setup worker-b.invite`. Issue a separate file for each
-machine and delete transferred copies after joining. Reusing the same invitation
-and settings preserves the running helper and its active tasks. Every enrolled
-member can share with multiple plotting hosts.
-`setup` reuses existing enrollment and broker selection, accepts the same resource
-settings as `configure`, and installs and starts a worker on a helper.
-A new plotting-host setup installs and starts a background broker.
-New setups use TCP 18444 for the broker and TCP 18445 for the worker.
-Use `--role plotter` or `--role worker` to choose the role explicitly.
-If service installation fails, use the startup command in the diagnostic with
-the saved enrollment and settings. To run the steps individually, use `init`,
-`join` and the foreground `worker` command.
+file privately to the worker and run `xchplot2 compute join worker-b.invite`.
+Add `--background` to persist the worker. Issue a separate file for each
+machine and delete transferred copies after enrollment.
 
-After enrollment, `plot`, `fill`, and `grow` use shared compute automatically.
-New plotting-host setups share one persistent broker between jobs. To select
-an existing dedicated broker, use `setup --broker HOST:PORT`. For an embedded
-broker per job, use `setup --broker auto`. While a plotting job runs, its local
-executor offers bounded capacity. Nearby workers discover the broker and join.
-Several brokers can use one worker at once. The worker enforces one combined
-CPU, RAM, GPU and task-slot budget across their requests. One executor per
-enrolled machine identity prevents concurrent local jobs from advertising
-the same capacity twice.
+`compute create` starts one persistent broker for the plotting host. To run
+an embedded broker with each job, use `compute create --no-start` on a new
+host. A managed broker can also be started explicitly with `compute broker`.
 
-A plotting machine can use workers from several independent pools. Run these
-commands on the plotting machine, selecting the additional pool's ID from
-discovery. Enrollment follows the policies chosen by the broker and this machine.
+A plotting machine can use several independent pools at once. Run these
+commands on the plotting machine.
 
 ```bash
 xchplot2 compute discover
-xchplot2 compute join --pool POOL_ID
+xchplot2 compute plotting add-pool POOL_ID
 xchplot2 compute status
 ```
 
-A running `plot`, `fill` or `grow` job picks up the enrollment and discovers
-its brokers. For a routed network, use `compute join --broker HOST:PORT`.
-A creator-issued file also works with `compute join second-pool.invite`
-and an optional direct broker address. Each pool uses its
-own certificates and revocation policy. The original enrollment continues
-to identify the plotting machine and its seeded plots. `compute status`
-lists added pools and identifies the pool for each authenticated broker.
-An explicit `--compute-broker HOST:PORT` on a plotting command selects
-one broker in the primary enrollment for that job.
+A running pooled `plot`, `fill` or `grow` picks up the new source. On a
+routed network, supply `compute plotting add-pool --broker HOST:PORT`.
+Use `--invitation FILE` for private enrollment. To withdraw a source, use
+`compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
+original worker. The credentials and plotter identity are retained. An explicit
+`--compute-broker HOST:PORT` on a plotting job pins that job to one broker
+in the primary enrollment.
 
 The plotting machine assigns unstarted work using the workers and free
 slots each broker reports, the owner's outstanding requests and measured
-delivery times. A helper registered with two brokers in the same pool
+delivery times. A worker registered with two brokers in the same pool
 contributes its available slots once. A member already in progress keeps
 its lease and returns to the same plotting machine for assembly.
 Jobs using a reviewed resource profile also check each proposed worker
 against the hardware reservations recorded in that profile.
 
-Run `compute worker` to keep offering capacity independently of a plotting
-job; it stays in the foreground until stopped. Save defaults for future jobs:
+By default, the plotter measures available memory and budgets for local
+generation, assembly and receiving remote work. Leave the resource flags
+unset for automatic operation. To cap the whole job, use `--max-host-ram`.
+For finer control, `fill --max-host-ram 48G --offer-ram 12G` permits up
+to 12 GiB of that 48 GiB for local member generation. Remote workers
+supply their own RAM.
+
+On a worker, `--offer-ram` limits the RAM it lends. The same resource
+options include `--offer-cpus`, `--offer-vram`, `--offer-slots` and
+`--offer-backend`. To save machine-wide ceilings for future jobs, run the following.
 
 ```bash
-xchplot2 compute configure --cpus 4 --host-bytes 8G --gpu-bytes 4G
+xchplot2 compute configure --offer-cpus 4 --offer-ram 8G --offer-vram 4G
 xchplot2 compute status
 ```
 
-On a helper that also farms, run `xchplot2 compute worker --harvester local`.
+Replace the former worker options `--host-bytes` and `--gpu-bytes` with
+`--offer-ram` and `--offer-vram`. Plotting commands that used
+`--compute-offer-*` now use `--offer-*`.
+
+`compute configure --broker HOST:PORT` changes the saved worker pool's route.
+Use `--pool ID` with `--broker` to edit another enrollment. Resource limits
+apply machine-wide. Live job status identifies the pool for the saved worker
+intent alongside the observed worker counts.
+
+On a worker that also farms, run `xchplot2 compute join --harvester local`.
 `--chia-root DIR` selects its local Chia configuration. The worker holds new
 tasks while its recent lookup p95 reaches half the farming deadline. The
 default deadline is eight seconds and `--farming-deadline-ms N` sets another.
@@ -2407,9 +2410,9 @@ caps. The worker rechecks available VRAM between assignments and while idle.
 When another application takes or releases GPU memory, the same worker can
 change tiers, withdraw plot sizes or offer them again. Each tier includes the
 backend's safety allowance and its own host RAM requirement. The broker uses
-observed delivery times to estimate how quickly a busy helper can finish.
+observed delivery times to estimate how quickly a busy worker can finish.
 On Windows, a HIP worker also checks its OS-assigned memory budget and the
-dedicated memory in use on its selected GPU. Set `--gpu-bytes` to a known
+dedicated memory in use on its selected GPU. Set `--offer-vram` to a known
 safe limit when Windows cannot identify the physical GPU or report these
 counters. The Workers view shows **Waiting for GPU memory** when a selected
 local GPU could resume after other applications release memory.
@@ -2427,14 +2430,13 @@ memory. This also covers buffers the operating system reports as shared.
 When the worker keeps a buffer for reuse, it reports the remaining RAM and
 the revised per-job memory requirement together. Each broker can use the
 new figures to admit its next queued job as the previous lease finishes.
-A plotting job partitions its host budget between the embedded service, local work,
-construction and optional remote encoding, honoring saved offered limits.
+A pooled job budgets for local generation, construction, coordination and optional remote encoding within its host limit.
 A worker registers with up to 128 brokers by default. Save another limit with
 `compute configure --max-brokers N`, or override it with
-`compute worker --max-brokers N` (1..4096). Each registration reserves
+`compute join --max-brokers N` (1..4096). Each registration reserves
 transport RAM. With discovery enabled, workers lower their saved registration
 ceiling as needed to leave room for generation. An explicit
-`compute worker --max-brokers N` requests that transport capacity at startup
+`compute join --max-brokers N` requests that transport capacity at startup
 and reports an error if the offered RAM cannot hold it.
 Status reports deferred brokers when the limit is
 reached. Idle registrations rotate to admit waiting brokers; granted or active
@@ -2495,8 +2497,10 @@ drained workers to accept new tasks.
 
 ### Background workers and brokers
 
-Save resource and network defaults with `compute configure`, then install a
-service for this enrolled machine:
+Use `compute join --background` to start lending now and at future logins,
+and `compute leave` to finish accepted work and disable the worker. Use
+`compute create` to start a persistent broker. The service commands give
+direct access to their user-service definitions and controls.
 
 ```bash
 xchplot2 compute service print
@@ -2511,7 +2515,8 @@ The default role is `worker`; add `--role broker` for a dedicated broker.
 starts the service and arranges subsequent startup. `start`, `stop`, `restart`
 and `remove` act only on the service generated for this identity. Use
 `compute drain` on workers and wait for `drained` before stopping if accepted
-tasks should finish first. Restart after changing saved defaults or replacing
+tasks should finish first. This also applies to workers still running an
+older executable during an upgrade. Restart after changing saved defaults or replacing
 the executable. After restarting a drained worker, run `compute resume` to
 accept new tasks; restarting alone does not clear its saved drain setting.
 
@@ -2529,9 +2534,9 @@ that the worker has rejoined the pool.
 
 ### Networks and dedicated brokers
 
-Run `xchplot2 compute discover` on a helper or plotting host to see nearby
-brokers before enrolling. It shows the advertised machine name, pool ID and
-address. Use `--interface NAME` to select a network, `-v` for full pool IDs or
+Run `xchplot2 compute discover` on a worker or plotting host to see nearby
+pools and saved memberships before enrolling. It shows each advertised
+machine name, pool ID and address. Use `--interface NAME` to select a network, `-v` for full pool IDs or
 `--json` for scripts. Seeing an announcement does not enroll the machine.
 
 LAN discovery uses mDNS/DNS-SD on active multicast interfaces. It excludes
@@ -2561,15 +2566,17 @@ xchplot2 compute configure --broker 192.168.1.10:18444
 xchplot2 compute configure --broker auto
 ```
 
-`compute worker --broker HOST:PORT` can repeat direct addresses and also
+`compute join --broker HOST:PORT` can repeat direct addresses and also
 browse discovered brokers. When IPv4 and IPv6 both reach the same broker,
 the worker counts it once and keeps its working plot-data address. A newly
 discovered broker can use the remaining capacity. With `--discovery off`,
 a standalone worker needs a direct broker. Broker and worker `--listen` / `--advertise`
 options override saved listener settings. Save predictable ports with
 `compute configure --broker-port 18444 --worker-port 18445`, then restart
-the affected services. The worker port also applies to a plotting job's local
-executor. Changing a local dedicated broker port updates its matching saved
+the affected services. A newly enrolled foreground worker chooses an available
+port. A newly enrolled background worker defaults to TCP 18445 so a firewall
+rule can remain in place across logins. Ordinary local generation needs no
+worker listener. Changing a local dedicated broker port updates its matching saved
 loopback route. Update explicit routes on remote machines to use the new port.
 Older compute profiles default to TCP 18444 for the broker and an available
 port for the worker. Set `--worker-port 0` to select an available worker port.
@@ -2587,8 +2594,8 @@ plot data. For example, with `10.10.10.2` on the plotting host and
 # Plotting host
 xchplot2 compute broker --listen 10.10.10.2:18444 --discovery off
 # GPU worker
-xchplot2 compute worker --broker 10.10.10.2:18444 --listen 10.10.10.1:18445 \
-  --advertise 10.10.10.1:18445 --discovery off --backend gpu
+xchplot2 compute join --broker 10.10.10.2:18444 --listen 10.10.10.1:18445 \
+  --advertise 10.10.10.1:18445 --discovery off --offer-backend gpu
 ```
 
 Use `--compute-broker 10.10.10.2:18444` on the plotting job. An existing
@@ -2596,6 +2603,9 @@ broker can also stay on its management address. In that case use its address
 for both broker options and keep the worker listener and advertisement on
 the dedicated link. The plotting host must be able to reach the advertised
 worker port.
+
+A worker using explicit `--ca`, `--cert` and `--key` files runs in the
+foreground. Enroll the machine with `compute join` to use `--background`.
 
 Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
 enabled. On each machine, `compute firewall` prints commands for its saved
@@ -2605,7 +2615,7 @@ LAN subnet you permit.
 ```bash
 # Broker host with its LAN interface in the FedoraServer zone
 xchplot2 compute firewall --firewall firewalld --zone FedoraServer --role broker --from 192.168.1.0/24
-# Helper host using UFW on enp3s0
+# Worker host using UFW on enp3s0
 xchplot2 compute firewall --firewall ufw --interface enp3s0 --role worker --from 192.168.1.0/24
 ```
 
@@ -2632,7 +2642,8 @@ Old ordinary manifests continue to use their original engine; use
 ### Overrides and interruption
 
 `--compute off` disables automatic sharing for a plotting command.
-`--compute-local off` uses pool workers without offering local capacity.
+`--compute-local off` delegates member generation to pool workers. The
+plotting machine still receives the results and assembles the files.
 Omit explicit private NUMA or multi-device selectors for remote-only work.
 `--compute-broker HOST:PORT` overrides the saved broker for one job.
 Advanced direct connections can still supply `--compute-owner-id`,
@@ -2662,14 +2673,14 @@ If the connection breaks during execution, the owner can retry on another
 eligible worker as soon as it reports the lost transfer. The broker keeps
 the original worker's resources reserved until it finishes or its lease
 expires. Only the current attempt can deliver the result.
-If a helper reports zero T1 matches before sending any plot data, the owner
+If a worker reports zero T1 matches before sending any plot data, the owner
 can retry the same member or batch once on another available executor. If
 that retry has no available executor, the error names the failing worker
 and instance. The original task deadline still applies.
 
 `--compute-frame-bytes SIZE` bounds each transport frame. Local offer overrides
-are `--compute-offer-cpus`, `--compute-offer-ram`, `--compute-offer-vram`,
-`--compute-offer-slots`, and `--compute-offer-backend`. `compute worker --help`
+are `--offer-cpus`, `--offer-ram`, `--offer-vram`,
+`--offer-slots`, and `--offer-backend`. `compute join --help`
 lists standalone task, thread, window and transport limits.
 
 For pooled construction, `--compute-output auto|packed|encoded` selects the
@@ -2700,7 +2711,7 @@ granted worker and endpoint before sending the member IDs. New arrivals can
 still receive single-member probes.
 When several destinations have enough RAM to receive independently, the
 owner can reserve a measured batch on a fast worker while another destination
-tries a new helper. The other destinations can submit work as soon as the
+tries a new worker. The other destinations can submit work as soon as the
 broker grants the batch. If the worker leaves or the receive budget shrinks,
 the owner can send the original members individually.
 The broker reports a common batch width and the number of slots that can
@@ -2819,7 +2830,7 @@ are unsupported.
 
 Use long option names without `--`. `[defaults]` applies to every command;
 a section such as `[plot]`, `[fill]` or `[bench]` overrides those defaults.
-Compute service sections use `[compute.broker]` and `[compute.worker]`. Explicit
+Compute service sections use `[compute.broker]` and `[compute.join]`. Explicit
 command-line flags override the same options from the file. Put options
 that only apply to one command in that command's section:
 
@@ -3181,8 +3192,9 @@ xchplot2 plot ... --no-auto-spill
 
 `--no-auto-spill` disables this automatic fallback. An explicit `--max-host-ram`
 budget still applies and can route tables to disk. Use `--auto-spill` to re-enable
-the fallback after an earlier flag or configuration setting. If you set
-`XCHPLOT2_NO_AUTO_SPILL=1`, unset it to re-enable the fallback.
+the fallback after an earlier flag or configuration setting. Replace an exported
+`XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
+or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
 
 The plotter makes these adjustments in order until the budget fits.
 
@@ -3379,9 +3391,7 @@ common commands and options; use this reference for the complete command guide.
 | `XCHPLOT2_BUILD_CUDA=ON\|OFF` | Override the build-time CUB / nvcc-TU switch. Default is vendor-aware (NVIDIA → ON; AMD / Intel → OFF; no GPU → `nvcc`-presence). Force `OFF` on dual-toolchain hosts (CUDA + ROCm) where you want the SYCL-only build. |
 | `XCHPLOT2_STREAMING=1`        | Force the low-VRAM streaming pipeline even when the pool would fit.     |
 | `XCHPLOT2_STREAMING_TIER=plain\|compact\|minimal\|tiny\|pinned` | Force a streaming tier even when the pool fits. A non-auto `--tier` takes precedence. See [memory requirements](#memory-requirements). |
-| `XCHPLOT2_MAX_HOST_RAM=8G\|8192M\|<bytes>\|min` | Cap the streaming path's pinned and anonymous host memory. The plotter spills eligible tables largest first, then reduces the D2H drain slot count until the model fits. `min` spills every eligible table and uses one drain slot unless its count was set explicitly. Equivalent to `--max-host-ram`. See [Host RAM and disk-offload](#host-ram-and-disk-offload). |
 | `XCHPLOT2_TEMP_DIR=/path`     | Where spilled tables live. Falls back to `$TMPDIR`, then the system temp directory. The plotter checks this directory when it routes tables to disk. Equivalent CLI flag: `--temp-dir`. |
-| `XCHPLOT2_NO_AUTO_SPILL=1`    | Disable the automatic host-RAM fallback. An explicit host RAM budget can still route tables to disk. Equivalent to `--no-auto-spill`. |
 | `XCHPLOT2_ALLOW_RAM_TEMP_DIR=1` | Allow a RAM-backed spill directory with a warning. The spilled bytes consume RAM outside the stated host budget. No override is needed for a disk-backed directory. |
 | `XCHPLOT2_HOST_RESERVE_MB=N`  | Host RAM left for the rest of the box when admitting a streaming tier. Default 512. |
 | `XCHPLOT2_DRAIN_SLOTS=N`      | Pin the D2H drain slot count (1-3) and skip the budget's automatic reduction. Fewer slots means less pinned host memory and less producer/consumer overlap. |

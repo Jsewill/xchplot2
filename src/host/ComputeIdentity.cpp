@@ -41,6 +41,17 @@ PairingPolicy parse_pairing_policy(std::string_view text)
         if (text == pairing_policy_name(policy)) return policy;
     throw std::invalid_argument("pairing policy must be open, approve, code or invite");
 }
+char const* worker_lifetime_name(WorkerLifetime lifetime)
+{
+    switch (lifetime)
+    {
+    case WorkerLifetime::Legacy: return "legacy";
+    case WorkerLifetime::Foreground: return "foreground";
+    case WorkerLifetime::Background: return "background";
+    case WorkerLifetime::Stopped: return "stopped";
+    }
+    throw std::invalid_argument("invalid saved worker lifetime");
+}
 namespace
 {
 namespace fs = std::filesystem;
@@ -252,8 +263,11 @@ void validate_defaults(ComputeDefaults const& value)
     require(value.worker_pool.empty() || (value.worker_pool.size() == 64 &&
         value.worker_pool.find_first_not_of("0123456789abcdef") == value.worker_pool.npos), "invalid saved worker pool ID");
     require(value.broker_policy <= PairingPolicy::Invite && value.join_policy <= PairingPolicy::Invite, "invalid saved enrollment policy");
+    require(value.worker_lifetime <= WorkerLifetime::Stopped && value.worker_arguments.size() <= 128 &&
+        std::all_of(value.worker_arguments.begin(), value.worker_arguments.end(), [](auto const& argument)
+        { return argument.size() <= 4096 && argument.find('\0') == argument.npos; }), "invalid saved worker launch arguments");
     if (!value.broker.empty()) (void)parse_endpoint(value.broker);
-    require(value.cpus <= 1024 && value.max_brokers && value.max_brokers <= 4096 &&
+    require(value.cpus <= 1024 && value.slots <= 1024 && value.max_brokers && value.max_brokers <= 4096 &&
         value.broker_port && (!value.worker_port || value.worker_port != value.broker_port) &&
         (value.backend == "auto" || value.backend == "cpu" || value.backend == "gpu"),
         "invalid saved compute resources");
@@ -271,14 +285,19 @@ std::string profile(std::string const& name, std::string const& node, ComputeDef
 {
     validate_name(name); validate_node(node); validate_defaults(defaults);
     std::ostringstream output;
-    output << "xchplot2-compute-5\n" << std::quoted(name) << ' ' << node << '\n'
+    output << "xchplot2-compute-7\n" << std::quoted(name) << ' ' << node << '\n'
         << std::quoted(defaults.broker) << ' ' << defaults.cpus << ' ' << defaults.host_bytes << ' '
         << defaults.gpu_bytes << ' ' << defaults.backend << ' ' << defaults.discovery << ' ' << defaults.max_brokers
         << ' ' << defaults.broker_port << ' ' << defaults.worker_port
         << ' ' << pairing_policy_name(defaults.broker_policy) << ' ' << pairing_policy_name(defaults.join_policy)
-        << ' ' << std::quoted(defaults.worker_pool) << '\n';
+        << ' ' << std::quoted(defaults.worker_pool) << ' ' << defaults.slots
+        << ' ' << defaults.plotting_source << ' ' << worker_lifetime_name(defaults.worker_lifetime)
+        << ' ' << defaults.worker_arguments.size() << '\n';
+    for (auto const& argument : defaults.worker_arguments) output << std::quoted(argument) << '\n';
     for (auto const& item : defaults.interfaces) output << std::quoted(item) << '\n';
-    return output.str();
+    auto encoded = std::move(output).str();
+    require(encoded.size() <= private_file_limit, "saved worker arguments exceed the compute profile size limit");
+    return encoded;
 }
 void validate_identity(X509* ca, Identity const& identity, std::string const& node, bool allow_expired = false)
 {
@@ -433,18 +452,25 @@ void save_credentials(fs::path const& directory, Identity const& identity, Polic
 struct PoolLock
 {
     File file;
+    bool held = false;
 #ifdef _WIN32
-    explicit PoolLock(fs::path const& directory) : file{pos2gpu::create_private_file_handle(directory / "membership.lock", GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS)}
+    explicit PoolLock(fs::path const& directory, char const* name = "membership.lock", bool wait = true) :
+        file{pos2gpu::create_private_file_handle(directory / name, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)}
     {
         OVERLAPPED position{};
-        require(::LockFileEx(file.fd, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &position), "cannot lock private pool membership");
+        held = ::LockFileEx(file.fd, LOCKFILE_EXCLUSIVE_LOCK | (wait ? 0 : LOCKFILE_FAIL_IMMEDIATELY), 0, 1, 0, &position);
+        require(held || (!wait && ::GetLastError() == ERROR_LOCK_VIOLATION), "cannot lock private pool state");
     }
 #else
-    explicit PoolLock(fs::path const& directory) : file{::open((directory / "membership.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)}
+    explicit PoolLock(fs::path const& directory, char const* name = "membership.lock", bool wait = true) :
+        file{::open((directory / name).c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)}
     {
         struct stat status{};
-        require(file.fd >= 0 && !::fstat(file.fd, &status) && S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && !(status.st_mode & 0077) &&
-            !::flock(file.fd, LOCK_EX), "cannot lock private pool membership");
+        require(file.fd >= 0 && !::fstat(file.fd, &status) && S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && !(status.st_mode & 0077),
+            "cannot open private pool lock");
+        int result; do { result = ::flock(file.fd, LOCK_EX | (wait ? 0 : LOCK_NB)); } while (result && errno == EINTR);
+        held = !result;
+        require(held || (!wait && (errno == EAGAIN || errno == EWOULDBLOCK)), "cannot lock private pool state");
     }
 #endif
 };
@@ -596,17 +622,38 @@ static PoolIdentity read_profile(fs::path const& directory)
     auto& defaults = result.defaults;
     require(bool(input >> version >> std::quoted(result.name) >> result.node_id >> std::quoted(defaults.broker)
         >> defaults.cpus >> defaults.host_bytes >> defaults.gpu_bytes >> defaults.backend >> defaults.discovery) &&
-        (version == "xchplot2-compute-1" || version == "xchplot2-compute-2" || version == "xchplot2-compute-3" ||
-         version == "xchplot2-compute-4" || version == "xchplot2-compute-5"), "invalid saved pool profile");
-    if (version != "xchplot2-compute-1") require(bool(input >> defaults.max_brokers), "invalid saved compute broker limit");
-    if (version != "xchplot2-compute-1" && version != "xchplot2-compute-2")
+        version.size() == std::string_view("xchplot2-compute-1").size() && version.starts_with("xchplot2-compute-") &&
+        version.back() >= '1' && version.back() <= '7', "invalid saved pool profile");
+    auto const format = version.back();
+    if (format >= '2') require(bool(input >> defaults.max_brokers), "invalid saved compute broker limit");
+    if (format >= '3')
         require(bool(input >> defaults.broker_port >> defaults.worker_port), "invalid saved compute listener ports");
-    if (version == "xchplot2-compute-4" || version == "xchplot2-compute-5")
+    if (format >= '4')
     {
         std::string broker, join; require(bool(input >> broker >> join), "missing saved enrollment policy");
         defaults.broker_policy = parse_pairing_policy(broker); defaults.join_policy = parse_pairing_policy(join);
     }
-    if (version == "xchplot2-compute-5") require(bool(input >> std::quoted(defaults.worker_pool)), "missing saved worker pool");
+    if (format >= '5')
+        require(bool(input >> std::quoted(defaults.worker_pool)), "missing saved worker pool");
+    if (format >= '6') require(bool(input >> defaults.slots), "missing saved worker slot limit");
+    if (format >= '7')
+    {
+        std::string lifetime; unsigned count;
+        require(bool(input >> defaults.plotting_source >> lifetime >> count) && count <= 128, "invalid saved compute roles");
+        for (auto value : {WorkerLifetime::Legacy, WorkerLifetime::Foreground, WorkerLifetime::Background, WorkerLifetime::Stopped})
+            if (lifetime == worker_lifetime_name(value)) defaults.worker_lifetime = value;
+        require(lifetime == worker_lifetime_name(defaults.worker_lifetime), "invalid saved worker lifetime");
+        for (unsigned i = 0; i < count; ++i)
+        {
+            std::string argument; require(bool(input >> std::quoted(argument)), "missing saved worker launch argument");
+            defaults.worker_arguments.push_back(std::move(argument));
+        }
+    }
+    else
+    {
+        defaults.plotting_source = true; // Earlier plotting jobs used every enrollment.
+        defaults.worker_lifetime = WorkerLifetime::Legacy;
+    }
     input >> std::ws;
     while (input.peek() != std::char_traits<char>::eof())
     {
@@ -638,7 +685,7 @@ PoolIdentity saved_worker_pool(PoolIdentity const& primary)
     auto const& id = primary.defaults.worker_pool;
     if (id.empty() || id == primary.pool_id) return primary;
     auto member = load_pool(primary.directory / ("pool-" + id));
-    require(member && member->pool_id == id, "saved worker pool is unavailable; select a pool with compute setup --role worker --tui");
+    require(member && member->pool_id == id, "saved worker pool is unavailable; select a pool with compute join --tui");
     return std::move(*member);
 }
 PoolIdentity create_pool(fs::path const& directory, std::string const& name)
@@ -646,7 +693,8 @@ PoolIdentity create_pool(fs::path const& directory, std::string const& name)
     validate_name(name); auto ca = issue("xchplot2 compute pool");
     auto node = random_token().substr(0, 32); auto identity = issue(node, &ca);
     Policy policy; register_member(policy, node, name, identity.cert.get()); sign_policy(policy, ca);
-    return publish(directory, name, node, pem(ca.cert.get()), identity, pem(ca.key.get()), policy);
+    ComputeDefaults defaults; defaults.plotting_source = true;
+    return publish(directory, name, node, pem(ca.cert.get()), identity, pem(ca.key.get()), policy, defaults);
 }
 void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::string const& name)
 {
@@ -685,13 +733,15 @@ static PoolIdentity install_member(fs::path const& directory, JoinMode mode, Com
     }
     return publish(destination, name, node, ca_text, identity, {}, policy, initial);
 }
-PoolIdentity join_pool(fs::path const& invitation, fs::path const& directory, JoinMode mode, ComputeDefaults const& initial)
+PoolIdentity join_pool(fs::path const& invitation, fs::path const& directory, JoinMode mode, ComputeDefaults const& initial,
+    std::string_view pool_selector)
 {
     auto encoded = read_private(invitation); Reader input(bytes(encoded));
     auto version = input.string(64);
     require(version == "xchplot2-compute-invitation-1" || version == "xchplot2-compute-invitation-2", "unsupported pool invitation");
     auto name = input.string(64), node = input.string(32); validate_name(name); validate_node(node);
     auto ca_text = input.string(65536); auto ca = read_certificate(ca_text);
+    require(pool_selector.empty() || fingerprint(ca.get()).starts_with(pool_selector), "invitation belongs to a different pool from --pool");
     Identity identity; identity.cert = read_certificate(input.string(65536)); identity.key = read_key(input.string(65536));
     Policy policy; if (version == "xchplot2-compute-invitation-2") policy = decode_policy(input.bytes(policy_limit), ca.get());
     input.finish(); return install_member(directory, mode, initial, name, node, ca_text, identity, policy);
@@ -924,7 +974,7 @@ PoolIdentity finish_pairing(PairingApplicant const& applicant, fs::path const& d
     auto member = install_member(directory, mode, defaults, req.name, node, ca_pem, identity, policy);
     remove_file(applicant.pending); return member;
 }
-std::vector<PoolIdentity> additional_plotting_pools(fs::path const& directory, std::vector<PoolEnrollmentIssue>& issues)
+std::vector<PoolIdentity> additional_enrollments(fs::path const& directory, std::vector<PoolEnrollmentIssue>& issues)
 {
     std::vector<PoolIdentity> result;
     for (auto const& entry : fs::directory_iterator(directory))
@@ -941,6 +991,12 @@ std::vector<PoolIdentity> additional_plotting_pools(fs::path const& directory, s
         catch (std::exception const& error) { issues.push_back({name.substr(5), error.what()}); }
     }
     std::sort(result.begin(), result.end(), [](auto const& a, auto const& b) { return a.pool_id < b.pool_id; });
+    return result;
+}
+std::vector<PoolIdentity> additional_plotting_pools(fs::path const& directory, std::vector<PoolEnrollmentIssue>& issues)
+{
+    auto result = additional_enrollments(directory, issues);
+    std::erase_if(result, [](auto const& member) { return !member.defaults.plotting_source; });
     return result;
 }
 void validate_compute_defaults(ComputeDefaults const& defaults) { validate_defaults(defaults); }
@@ -972,12 +1028,33 @@ void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
 {
     PoolLock lock(pool.directory);
     auto current = read_profile(pool.directory).defaults;
-    auto merged = defaults;
-    // An unrelated resource edit may have started before a live policy change.
-    if (defaults.broker_policy == pool.defaults.broker_policy) merged.broker_policy = current.broker_policy;
-    if (defaults.join_policy == pool.defaults.join_policy) merged.join_policy = current.join_policy;
-    if (defaults.worker_pool == pool.defaults.worker_pool) merged.worker_pool = current.worker_pool;
-    write_profile(pool, merged);
+    // Apply the caller's changes to the latest profile. A source toggle,
+    // resource edit or worker shutdown may have occurred since its snapshot.
+    auto update = [&](auto field) { if (defaults.*field != pool.defaults.*field) current.*field = defaults.*field; };
+    update(&ComputeDefaults::broker); update(&ComputeDefaults::interfaces); update(&ComputeDefaults::discovery);
+    update(&ComputeDefaults::cpus); update(&ComputeDefaults::slots); update(&ComputeDefaults::backend);
+    update(&ComputeDefaults::host_bytes); update(&ComputeDefaults::gpu_bytes); update(&ComputeDefaults::max_brokers);
+    update(&ComputeDefaults::broker_port); update(&ComputeDefaults::worker_port);
+    update(&ComputeDefaults::broker_policy); update(&ComputeDefaults::join_policy); update(&ComputeDefaults::plotting_source);
+    if (defaults.worker_pool != pool.defaults.worker_pool || defaults.worker_lifetime != pool.defaults.worker_lifetime ||
+        defaults.worker_arguments != pool.defaults.worker_arguments)
+    {
+        current.worker_pool = defaults.worker_pool; current.worker_lifetime = defaults.worker_lifetime;
+        current.worker_arguments = defaults.worker_arguments;
+    }
+    write_profile(pool, current);
+}
+void set_plotting_source(PoolIdentity const& primary, PoolIdentity const& member, bool enabled)
+{
+    auto const path = member.pool_id == primary.pool_id ? primary.directory : primary.directory / ("pool-" + member.pool_id);
+    PoolLock lock(path);
+    auto current = read_profile(path);
+    require(current.node_id == member.node_id, "plotting source belongs to another enrollment");
+    if (current.defaults.plotting_source == enabled) return;
+    current.defaults.plotting_source = enabled;
+    write_profile(current, current.defaults);
+    // Running plots watch the primary directory for changes to their pool list.
+    if (path != primary.directory) fs::last_write_time(primary.directory, fs::file_time_type::clock::now());
 }
 PairingPolicy saved_broker_policy(PoolIdentity const& pool)
 { return read_profile(pool.directory).defaults.broker_policy; }
@@ -999,6 +1076,38 @@ WorkerIntent load_worker_intent(PoolIdentity const& pool)
     if (intent == "active") return WorkerIntent::Active;
     if (intent == "paused") return WorkerIntent::Paused;
     require(intent == "draining", "invalid saved worker intent"); return WorkerIntent::Draining;
+}
+std::shared_ptr<void> lock_worker_command(PoolIdentity const& primary)
+{ return std::make_shared<PoolLock>(primary.directory, "worker-command.lock"); }
+std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait)
+{
+    auto lock = std::make_shared<PoolLock>(primary.directory, "worker-running.lock", wait);
+    return lock->held ? lock : nullptr;
+}
+void request_worker_handoff(PoolIdentity const& primary)
+{ fs::last_write_time(primary.directory / "worker-running.lock", fs::file_time_type::clock::now()); }
+std::optional<fs::file_time_type> worker_handoff_stamp(PoolIdentity const& primary)
+{
+    std::error_code error;
+    auto const observed = fs::last_write_time(primary.directory / "worker-running.lock", error);
+    return error ? std::nullopt : std::optional(observed);
+}
+bool worker_selection_current(PoolIdentity const& primary)
+{
+    auto current = read_profile(primary.directory);
+    return current.node_id == primary.node_id && current.defaults.worker_pool == primary.defaults.worker_pool &&
+        current.defaults.worker_lifetime == primary.defaults.worker_lifetime;
+}
+void finish_foreground_worker(PoolIdentity const& primary)
+{
+    PoolLock lock(primary.directory);
+    auto current = read_profile(primary.directory);
+    if (current.node_id == primary.node_id && current.defaults.worker_lifetime == WorkerLifetime::Foreground &&
+        current.defaults.worker_pool == primary.defaults.worker_pool)
+    {
+        current.defaults.worker_lifetime = WorkerLifetime::Stopped;
+        write_profile(current, current.defaults);
+    }
 }
 void save_worker_intent(PoolIdentity const& pool, WorkerIntent intent)
 {

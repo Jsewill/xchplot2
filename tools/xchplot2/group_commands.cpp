@@ -167,8 +167,8 @@ void command_help_all(std::string_view command)
         "  --calibration-memory-bytes SIZE  reader worker memory limit, default 512M\n";
 #endif
     std::cout <<
-        "  --compute auto|off        use saved pool membership, default auto\n"
-        "  --compute-local on|off    share local capacity while plotting, default on\n"
+        "  --compute auto|off        use configured plotting pools, default auto\n"
+        "  --compute-local on|off    use this machine for local generation, default on\n"
         "  --compute-directory DIR  saved pool membership directory\n"
         "  --compute-broker HOST:PORT --compute-owner-id ID\n"
         "  --compute-ca FILE --compute-cert FILE --compute-key FILE\n"
@@ -176,12 +176,15 @@ void command_help_all(std::string_view command)
         "  --compute-output auto|packed|encoded --compute-writers auto|N\n"
         "  --compute-timeout-ms N --compute-socket-timeout-ms N --compute-frame-bytes N\n"
         "  --compute-listen HOST:PORT --compute-advertise HOST:PORT\n"
-        "  --compute-offer-ram N --compute-offer-cpus N --compute-offer-vram N\n"
-        "  --compute-offer-slots N --compute-offer-backend cpu|gpu|auto\n"
+        "  --offer-ram SIZE          optional local generation RAM cap within --max-host-ram (default automatic)\n"
+        "  --offer-vram SIZE         optional local generation GPU memory cap\n"
+        "  --offer-cpus N            optional local generation thread limit\n"
+        "  --offer-slots N           maximum concurrent local generation tasks, 0 selects the default\n"
+        "  --offer-backend auto|cpu|gpu  choose the local compute backend\n"
         "  --json                    machine-readable plan/metrics on stdout\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions, construction details and metrics\n"
-        "  --tui                     show the live dashboard and helper onboarding\n"
+        "  --tui                     show the live dashboard and worker onboarding\n"
         "  --progress / --no-progress  force aggregate progress on or off\n";
     std::cout << "Construction recovery requires compatible checkpoint format, algorithm and\n"
         "native representation. Legacy checkpoints need their original build.\n";
@@ -316,7 +319,7 @@ void command_help(std::string_view command, bool all)
         "  --json                    machine-readable output\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions and construction details\n"
-        "  --tui                     show the live dashboard and helper onboarding\n"
+        "  --tui                     show the live dashboard and worker onboarding\n"
         "  --progress / --no-progress  force aggregate progress on or off\n"
         "\nk28 is the farming size; smaller sizes are for testing.\n"
         "Estimates cover this job and use assumed service costs.\n"
