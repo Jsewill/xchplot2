@@ -1262,6 +1262,45 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     choice = model.choose(shape, now, 85);
     require(choice.device == 0 && choice.grant.cpu_threads == 3, "a peer blocked by RAM reduced the only useful CPU grant");
 
+    {
+        WorkerConfig config; config.capacity = {1, 1, uint64_t(256) << 20, 0}; config.max_batch_members = 1;
+        std::atomic<unsigned> cpus{0};
+        config.available_resources = [&](uint32_t)
+        { return pool::Resources{cpus.load(), 1, config.capacity.host_bytes, 0}; };
+        PrivateLocalSchedule schedule(1, config.capacity.host_bytes);
+        auto& lane = schedule.devices.emplace_back();
+        lane.service = std::make_shared<WorkerService>(config); schedule.publish_devices();
+        std::atomic<bool> stop{false};
+        auto acquire = [&] { return schedule.acquire(shape, {&stop, Clock::now() + std::chrono::seconds(3)}, true); };
+        require(!schedule.acquire(shape, {}, false), "an unavailable CPU received a private grant");
+        auto oversized = shape; ++oversized.members;
+        bool unsupported = false;
+        try { (void)schedule.acquire(oversized, {nullptr, Clock::now() + std::chrono::seconds(1)}, true); }
+        catch (pool::UnsupportedResources const&) { unsupported = true; }
+        require(unsupported, "an unsupported batch waited for CPU headroom");
+        bool expired = false;
+        try { (void)schedule.acquire(shape, {nullptr, Clock::now() + std::chrono::milliseconds(100)}, true); }
+        catch (WorkerTaskTimeout const&) { expired = true; }
+        require(expired, "private CPU wait ignored the task deadline");
+        auto pending = std::async(std::launch::async, acquire);
+        require(pending.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+            "temporary CPU pressure ended private acquisition");
+        cpus.store(1);
+        auto grant = pending.get();
+        require(grant && grant->resources.cpu_threads == 1, "private acquisition missed the returning CPU");
+        grant.reset(); cpus.store(0);
+        auto cancelled = std::async(std::launch::async, acquire);
+        require(cancelled.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+            "unavailable CPU did not enter a cancellable wait");
+        stop.store(true);
+        require(cancelled.wait_for(std::chrono::seconds(1)) == std::future_status::ready,
+            "private acquisition ignored cancellation during CPU pressure");
+        bool stopped = false;
+        try { (void)cancelled.get(); }
+        catch (std::runtime_error const& e) { stopped = std::string_view(e.what()) == "worker task cancelled"; }
+        require(stopped, "private CPU wait returned a grant or failed for another reason");
+    }
+
     Arguments args; args.local_compute = true; args.quiet = true; args.window = uint64_t(1) << 20;
     args.pool_frame_bytes = 4096; args.pool_inflight = 2; args.pool_offer_cpus = 1;
     args.pool_offer_ram = uint64_t(240) << 20; args.pool_timeout_ms = 10000;

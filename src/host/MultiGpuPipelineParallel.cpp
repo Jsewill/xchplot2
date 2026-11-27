@@ -1,5 +1,6 @@
 // MultiGpuPipelineParallel.cpp — Phase 2.1c/d orchestrator. See header.
 
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/MultiGpuPipelineParallel.hpp"
 
@@ -184,6 +185,21 @@ void free_boundary(BoundaryBuffers& b)
     b.h_keys_merged = nullptr;
 }
 
+// Live free memory already reflects resident peer buffers. An explicit cap
+// bounds the whole worker and must account for those buffers independently.
+uint64_t stage_free_bytes(uint64_t live_free, uint64_t resident_peer_bytes)
+{
+    auto const limit = plot_runtime_options().max_vram;
+    return limit ? std::min<uint64_t>(live_free, limit - std::min<uint64_t>(limit, resident_peer_bytes)) : live_free;
+}
+
+void check_peer_buffer_budget(uint64_t boundary_bytes, uint64_t tier_peak)
+{
+    if (!vram_fits(stage_free_bytes(query_device_memory().free_bytes, 0),
+                   boundary_bytes + tier_peak, vram_safety_margin()))
+        throw InsufficientVramError("pipeline peer buffers plus tier and VRAM buffer do not fit; use --pipeline-peer-copy off or reduce depth");
+}
+
 } // namespace
 
 PipelineParallelSplitResult run_pipeline_parallel_split(
@@ -192,12 +208,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
     std::vector<PipelineStageTier> const& tiers)
 {
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (cfg.k < 18 || cfg.k > 28 || (cfg.k & 1) != 0) {
-        throw std::runtime_error("k must be even in [18, 28]");
-    }
-    if (cfg.strength < 2) {
-        throw std::runtime_error("strength must be >= 2");
-    }
+    validate_plot_parameters(cfg.k, cfg.strength);
     if (device_ids.size() != 2) {
         throw std::runtime_error(
             "run_pipeline_parallel_split: exactly 2 device ids required (got " +
@@ -251,6 +262,13 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
         bind_current_device(alloc_dev);
         sycl::queue& q = sycl_backend::queue();
         buf.alloc_queue = &q;
+        if (peer_copy) {
+            auto const peak = [&](PipelineStageTier tier) {
+                return tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k) : streaming_minimal_peak_bytes(cfg.k);
+            };
+            auto const required = device_first == device_second ? std::max(peak(tier_first), peak(tier_second)) : peak(tier_second);
+            check_peer_buffer_budget(cap * (sizeof(uint64_t) + sizeof(uint32_t)), required);
+        }
 
         // pinned_dst, h_meta and h_keys_merged stay host-pinned regardless:
         // the host consumes the fragments, T1 merge and Tiny T3 key scan.
@@ -452,12 +470,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
                 "entries is not supported (would require per-slot caps)");
         }
         if (c.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-        if (c.k < 18 || c.k > 28 || (c.k & 1) != 0) {
-            throw std::runtime_error("k must be even in [18, 28]");
-        }
-        if (c.strength < 2) {
-            throw std::runtime_error("strength must be >= 2");
-        }
+        validate_plot_parameters(c.k, c.strength);
     }
 
     int const num_section_bits = (k0 < 28) ? 2 : (k0 - 26);
@@ -519,14 +532,12 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
         std::vector<BoundaryBuffers>& buffers;
         ~BoundaryGuard() { for (auto& b : buffers) free_boundary(b); }
     } boundary_guard{bufs};
+    uint64_t const peer_bytes = peer_copy ? uint64_t(depth) * cap * (sizeof(uint64_t) + sizeof(uint32_t)) : 0;
     if (peer_copy) {
-        auto const mem = query_device_memory();
-        auto const peak = tiers.empty() || tiers.back() == PipelineStageTier::Tiny
-            ? streaming_tiny_peak_bytes(k0) : streaming_minimal_peak_bytes(k0);
-        uint64_t const boundary_bytes = uint64_t(depth) * cap *
-            (sizeof(std::uint64_t) + sizeof(std::uint32_t));
-        if (!vram_fits(mem.free_bytes, boundary_bytes + peak, vram_safety_margin()))
-            throw InsufficientVramError("pipeline peer buffers plus tier and VRAM buffer do not fit; use --pipeline-peer-copy off or reduce depth");
+        auto const tiny = streaming_tiny_peak_bytes(k0), minimal = streaming_minimal_peak_bytes(k0);
+        auto const peak = tiers.empty() ? std::min(tiny, minimal) :
+            tiers.back() == PipelineStageTier::Tiny ? tiny : minimal;
+        check_peer_buffer_budget(peer_bytes, peak);
     }
     // pinned_dst, h_meta and h_keys_merged are always host-pinned: Tiny
     // scans the sorted T2 keys on the CPU. With peer_copy, T2 metadata and
@@ -621,20 +632,21 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
             auto& st = stats[static_cast<std::size_t>(s)];
             try {
                 bind_current_device(roles[s].device_id);
-                auto const mem = query_device_memory();
+                auto const free = stage_free_bytes(query_device_memory().free_bytes,
+                    roles[s].device_id == roles[alloc_stage].device_id ? peer_bytes : 0);
                 auto const buffer = vram_safety_margin();
                 auto const minimal = streaming_minimal_peak_bytes(k0);
                 if (tiers.empty()) {
-                    roles[s].tier = vram_fits(mem.free_bytes, minimal, buffer)
+                    roles[s].tier = vram_fits(free, minimal, buffer)
                         ? PipelineStageTier::Minimal : PipelineStageTier::Tiny;
                 }
                 auto const peak = roles[s].tier == PipelineStageTier::Minimal
                     ? minimal : streaming_tiny_peak_bytes(k0);
-                if (!vram_fits(mem.free_bytes, peak, buffer))
+                if (!vram_fits(free, peak, buffer))
                     throw InsufficientVramError("pipeline stage tier plus VRAM buffer exceeds free memory");
                 roles[s].t3_sort_full_cap = s == N - 1 &&
                     roles[s].tier == PipelineStageTier::Minimal &&
-                    vram_fits(mem.free_bytes, streaming_peak_bytes(k0), buffer);
+                    vram_fits(free, streaming_peak_bytes(k0), buffer);
 
                 // Per-thread host-pinned pool: amortises per-plot allocs
                 // (h_t1_mi, h_t2_mi, h_t3, h_keys_merged, h_merged_vals)

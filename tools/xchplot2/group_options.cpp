@@ -1,3 +1,4 @@
+#include "host/PlotParameters.hpp"
 #include "runtime_options.hpp"
 #include "group_commands.hpp"
 #include "device_options.hpp"
@@ -1046,8 +1047,9 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(result.fixtures.empty() || result.backend != "gpu", "fixtures cannot use a GPU producer");
     require(result.window > 0, "--window-bytes must be greater than zero bytes");
     require(result.max_ram >= 16 * mib, "--max-host-ram must be at least 16 MiB (16777216 bytes)");
-    require(!result.k || *result.k <= 255, "invalid k");
-    require(!result.strength || *result.strength <= 255, "invalid strength");
+    require(!result.k || pos2gpu::supported_plot_k(*result.k), "k must be even in [18, 28]");
+    require(!result.strength || pos2gpu::supported_plot_strength(result.k.value_or(28), *result.strength),
+        "strength must be in [2, min(17, k - 3)]");
     require(!result.collection || *result.collection <= 255, "invalid collection number");
     load_harvester_profile(result);
     resolve_group_devices(result);

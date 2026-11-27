@@ -4,7 +4,6 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
-import fcntl
 import filecmp
 import hashlib
 import json
@@ -14,23 +13,69 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
-from release import extract_archive
+from release import archive_runtime, extract_archive
 
 MIB = 1 << 20
 TIERS = ("tiny", "pinned", "minimal", "compact", "plain")
-MASKS = {"cuda": "cuda", "hip": "hip", "level_zero": "ze"}
+MASKS = {"cuda": "cuda", "hip": "hip", "level_zero": "ze", "opencl": "ocl"}
 
 
-def plot_vectors(k):
+
+@contextmanager
+def gpu_lock():
+    if os.name != "nt":
+        import fcntl
+        descriptor = os.open("/tmp/xchplot2-gpu-ci.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+        return
+
+    # The global named mutex also covers runners in separate Windows login sessions.
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    mutex = kernel.CreateMutexW(None, False, r"Global\xchplot2-gpu-ci")
+    if not mutex:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        while True:
+            status = kernel.WaitForSingleObject(mutex, 1000)
+            if status in (0, 0x80):  # acquired, including after a previous owner exited
+                break
+            if status != 0x102:  # timeout
+                raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(mutex)
+    finally:
+        kernel.CloseHandle(mutex)
+
+
+def executable(path):
+    return path.with_suffix(".exe") if os.name == "nt" else path
+
+
+def plot_vectors(k, *, release_archive=False):
     # Official single-member groups plus raw members at index/collection boundaries.
-    return [dict(name="baseline", k=k, strength=2, plot_index=0, collection=0,
-                 raw=False, group_id="ab" * 32, memo="00" * 112),
-            dict(name="index-collection-max", k=18, strength=3, plot_index=65535, collection=255,
-                 raw=True, group_id="ff" * 32, memo=bytes(range(255)).hex()),
-            dict(name="strength4", k=18, strength=4, plot_index=1, collection=1,
-                 raw=True, group_id=bytes(range(32)).hex(), memo="00" * 112)]
+    baseline = dict(name="baseline", k=k, strength=2, plot_index=0, collection=0,
+                    raw=False, group_id="ab" * 32, memo="00" * 112)
+    vectors = [baseline, dict(name="index-collection-max", k=18, strength=3, plot_index=65535,
+                              collection=255, raw=True, group_id="ff" * 32, memo=bytes(range(255)).hex()),
+               dict(name="strength4", k=18, strength=4, plot_index=1, collection=1,
+                    raw=True, group_id=bytes(range(32)).hex(), memo="00" * 112)]
+    if release_archive and k == 28:
+        vectors.append(dict(baseline, name="k22", k=22))
+    return vectors
 
 
 def gpu_process_snapshot(logs, label, backend):
@@ -98,7 +143,7 @@ def parse_inventory(text, backend):
     return info
 
 
-def tier_caps(info, physical_mib=0):
+def tier_caps(info, physical_mib=0, *, archive_correctness=False):
     if physical_mib:
         if info["memory_kind"] != "dedicated":
             raise ValueError("Physical VRAM lanes require dedicated device memory")
@@ -109,6 +154,8 @@ def tier_caps(info, physical_mib=0):
             raise ValueError("Actual GPU capacity does not match the physical CI lane")
     caps = {tier: (info[tier] + MIB - 1) // MIB + info["margin_bytes"] // MIB
             for tier in TIERS if tier in info}
+    if archive_correctness:
+        caps = {tier: cap for tier, cap in caps.items() if cap * MIB <= info["total_bytes"]}
     fits = {tier: cap for tier, cap in caps.items() if cap * MIB <= info["free_bytes"]}
     if not fits or (not physical_mib and fits != caps):
         raise ValueError("Insufficient physical free VRAM for the requested k=28 tiers")
@@ -124,7 +171,7 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
         return dict(status="skipped", reason="host RAM budget below 2 GiB")
     run("group-pool-k18", [probe, args.backend, "--group-pool-k18"])
     match = re.search(r"^pool_bytes=(\d+) free_bytes=(\d+) host_available_bytes=(\d+)$",
-                      (logs / "group-pool-k18.log").read_text(), re.MULTILINE)
+                      (logs / "group-pool-k18.log").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
     if not match:
         raise ValueError("Missing grouped pool memory inventory")
     pool, free, host = map(int, match.groups())
@@ -147,7 +194,7 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
         command = [binary, "batch", manifest, "--devices", "cpu" if case == "cpu" else "gpu0",
                    "--compute", "off", "--batch-members", "2", "--construction", "incremental",
                    "--member-storage", "compact", "--workers", "2", "--max-host-ram", "2G",
-                   "--destination-temp", "off", "--no-auto-spill", "--no-progress", "--config", "/dev/null"]
+                   "--destination-temp", "off", "--no-auto-spill", "--no-progress", "--config", os.devnull]
         if case != "cpu":
             command += ["--tier", "pool", "--generation-overlap", case, "--max-vram", f"{cap}M", "--phase-timing", "on"]
         run(label, command, env, cwd=work)
@@ -155,7 +202,7 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
             continue
         if not filecmp.cmp(reference, plot, shallow=False):
             raise RuntimeError(f"{label}: grouped bytes differ from the CPU reference")
-        trace = (logs / f"{label}.log").read_text()
+        trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
         events = re.findall(r"^\[grow-gpu-timing\] event=([\w-]+) member=(\d+) .*? status=(\w+)",
                             trace, re.MULTILINE)
         if case == "off" and any(event == "host-output-allocation" for event, _, _ in events):
@@ -176,23 +223,42 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
 def archive_binary(archive, build, work):
     package, digest = extract_archive(archive, work)
     candidate = build / "candidate.sha256"
-    if candidate.exists() and candidate.read_text().split() != [digest, archive.name]:
-        raise ValueError("Archive does not match the retained qualification tools' candidate checksum")
+    if not candidate.is_file():
+        candidate = build / "dist" / (archive.name + ".sha256")
+    if not candidate.is_file() or candidate.read_text().split() != [digest, archive.name]:
+        raise ValueError("Archive does not match the qualification build's candidate checksum")
     buildinfo = (package / "BUILDINFO.txt").read_bytes()
     if not buildinfo or (build / "BUILDINFO.txt").read_bytes() != buildinfo:
         raise ValueError("Archive BUILDINFO.txt does not match the inventory/parity build")
-    binary = package / "bin/xchplot2"
+    binary = executable(package / "bin/xchplot2")
     if not binary.is_file():
-        raise ValueError("Archive has no Linux bin/xchplot2 executable")
+        raise ValueError(f"Archive has no {binary.name} executable for this platform")
     metadata = dict(name=archive.name, sha256=digest, buildinfo=buildinfo.decode("utf-8"),
                     started_at=datetime.now(timezone.utc).isoformat(), platform=platform.platform())
     return binary, metadata
 
 
-def archive_environment(source, binary):
-    runtime = str(binary.parent.parent / "lib")
-    return dict(source, LD_LIBRARY_PATH=runtime + (os.pathsep + source["LD_LIBRARY_PATH"]
-                                                  if source.get("LD_LIBRARY_PATH") else ""))
+def run_ctest(run, build, logs, scratch, backend, host_env, runtime):
+    options = ["--output-on-failure", "--no-tests=error", "--parallel", "1", "--timeout", "900",
+               "--output-junit", logs / "ctest.xml"]
+    if backend != "cuda":
+        options += ["-LE", "^cuda-required$"]
+    if not runtime:
+        run("ctest", ["ctest", "--test-dir", build, *options], host_env)
+        return
+    # CTest may link to a different OpenSSL than the archive. Start it with
+    # the host loader path and apply the archive path when it launches tests.
+    with tempfile.TemporaryDirectory(prefix=".gpu-ctest-", dir=scratch) as directory:
+        # Paths can contain dollars that a CMake preset would expand as macros.
+        build_dir = build.as_posix().replace("$", "${dollar}")
+        test_env = {key: value.replace("$", "${dollar}") for key, value in runtime.items()}
+        preset = {
+            "version": 3,
+            "configurePresets": [dict(name="archive", binaryDir=build_dir)],
+            "testPresets": [dict(name="archive", configurePreset="archive", environment=test_env)],
+        }
+        (Path(directory) / "CMakePresets.json").write_text(json.dumps(preset), encoding="utf-8")
+        run("ctest", ["ctest", "--preset", "archive", *options], host_env, cwd=directory)
 
 
 def main():
@@ -200,7 +266,7 @@ def main():
     parser.add_argument("build", type=Path)
     artifact = parser.add_mutually_exclusive_group()
     artifact.add_argument("--binary", type=Path, help="Test an extracted release executable")
-    artifact.add_argument("--archive", type=Path, help="Qualify an archive using its matching packaged build")
+    artifact.add_argument("--archive", type=Path, help="Qualify a native .zip or .tar.gz with its matching release build")
     parser.add_argument("--backend", choices=MASKS, required=True)
     parser.add_argument("--suite", choices=("quick", "correctness", "vram", "physical"), default="quick")
     parser.add_argument("--physical-vram-mib", type=int, default=0)
@@ -224,13 +290,16 @@ def main():
                    host_ram_policy=dict(max_host_ram_gib=args.max_host_ram_gib, spill_cases="min"),
                    memory_measurement="watchdog samples device-wide free-memory deltas; other processes can contribute")
     with qualification_result(logs, summary):
-        env = test_environment(os.environ, args.backend)
+        host_env = test_environment(os.environ, args.backend)
         ram_flags = ["--max-host-ram", f"{args.max_host_ram_gib}G"] if args.max_host_ram_gib is not None else []
         scratch = args.scratch.resolve()
         if not scratch.is_dir():
             raise ValueError("--scratch must be an existing directory on real disk")
-        env["TMPDIR"] = str(scratch)
-        binary = args.binary.resolve() if args.binary else build / "tools/xchplot2/xchplot2"
+        host_env["TMPDIR"] = str(scratch)
+        if os.name == "nt":
+            host_env["TEMP"] = host_env["TMP"] = str(scratch)
+        binary = args.binary.resolve() if args.binary else executable(build / "tools/xchplot2/xchplot2")
+        probe = executable(build / "tools/sanity/gpu_ci_info")
 
         def run(label, command, run_env=None, cwd=None, expect_error=None):
             summary["stage"] = label
@@ -239,36 +308,34 @@ def main():
             with (logs / f"{label}.log").open("w") as log:
                 result = subprocess.run([str(v) for v in command], env=run_env or env, cwd=cwd,
                                         stdout=log, stderr=subprocess.STDOUT, check=expect_error is None)
-            if expect_error and (not result.returncode or expect_error not in (logs / f"{label}.log").read_text()):
+            if expect_error and (not result.returncode or expect_error not in (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")):
                 raise RuntimeError(f"{label}: expected rejection containing '{expect_error}'")
 
         def verify(label, plot):
-            run(label, [binary, "verify", plot, "--full", "--trials", "100", "--config", "/dev/null"])
+            run(label, [binary, "verify", plot, "--full", "--trials", "100", "--config", os.devnull])
             summary["stage"] = f"{label}-proof-count"
             counts = re.findall(r"^\[verify\] ([0-9]+) full proofs validated$",
-                                (logs / f"{label}.log").read_text(), re.MULTILINE)
+                                (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
             if len(counts) != 1 or int(counts[0]) == 0:
                 raise RuntimeError(f"{label}: missing or zero validated full proofs")
             return int(counts[0])
 
-        # ponytail: one GPU suite per host; use per-device locks for a larger fleet.
         summary["stage"] = "gpu-lock"
-        lock = os.open("/tmp/xchplot2-gpu-ci.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(lock, "w"), (tempfile.TemporaryDirectory(prefix=".gpu-archive-", dir=scratch)
-                                   if args.archive else nullcontext()) as archive_directory:
+        print("Waiting for exclusive GPU test access", flush=True)
+        with gpu_lock(), (tempfile.TemporaryDirectory(prefix=".gpu-archive-", dir=scratch)
+                          if args.archive else nullcontext()) as archive_directory:
             if args.archive:
                 summary["stage"] = "archive"
                 summary["archive"] = dict(name=args.archive.name, path=str(args.archive.resolve()))
                 binary, archive_metadata = archive_binary(args.archive.resolve(), build, Path(archive_directory))
-                env = archive_environment(env, binary)
                 summary["archive"] = archive_metadata
-            print("Waiting for exclusive GPU test access", flush=True)
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            runtime = archive_runtime(host_env, binary) if args.archive or args.binary else {}
+            env = {**host_env, **runtime}
             gpu_process_snapshot(logs, "start", args.backend)
             summary["stage"] = "inventory"
             summary["log"] = "inventory.log"
             with (logs / "inventory.log").open("w") as log:
-                result = subprocess.run([str(build / "tools/sanity/gpu_ci_info"), args.backend],
+                result = subprocess.run([str(probe), args.backend],
                                         env=env, text=True, stdout=subprocess.PIPE, stderr=log, check=False)
             (logs / "inventory.txt").write_text(result.stdout)
             result.check_returncode()
@@ -280,20 +347,25 @@ def main():
                 summary["memory_measurement"] = "shared host-memory counters cannot measure dedicated GPU allocation peaks"
                 if strict_memory:
                     raise ValueError("Strict VRAM suites require dedicated device memory; use quick or correctness for shared-memory GPUs")
-            caps = tier_caps(info, args.physical_vram_mib) if args.suite != "quick" else {}
+            archive_correctness = args.archive is not None and args.suite == "correctness"
+            caps = tier_caps(info, args.physical_vram_mib, archive_correctness=archive_correctness) if args.suite != "quick" else {}
             tiers = list(caps) if caps else [tier for tier in TIERS if tier in info]
+            if archive_correctness:
+                summary["tiers_exceeding_device_capacity"] = [tier for tier in TIERS if tier in info and tier not in caps]
             k = 18 if args.suite == "quick" else 28
             summary.update(k=k, tiers=tiers)
-            summary["vectors"] = [dict(vector, status="pending") for vector in plot_vectors(k)]
+            vectors = plot_vectors(k, release_archive=args.archive is not None)
+            summary["vectors"] = [dict(vector, status="pending") for vector in vectors]
             (logs / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-            run("devices", [binary, "devices", "--config", "/dev/null"])
-            run("ctest", ["ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
-                          "--parallel", "1", "--timeout", "900", "--output-junit", logs / "ctest.xml"])
+            run("devices", [binary, "devices", "--config", os.devnull])
+            run_ctest(run, build, logs, scratch, args.backend, host_env, runtime)
             if caps and strict_memory:
                 specs = [f"{tier}:{cap - info['margin_bytes'] // MIB}" for tier, cap in caps.items()]
-                run("vram-boundaries", [Path(__file__).with_name("vram-tiers.sh"), binary, "0",
-                                        "--margin-mib", str(info["margin_bytes"] // MIB),
-                                        "--logs", logs / "boundaries", *ram_flags, *specs])
+                command = [sys.executable, Path(__file__).with_name("vram-tiers.py"), binary, "0",
+                           "--margin-mib", str(info["margin_bytes"] // MIB), "--logs", logs / "boundaries", *ram_flags]
+                if runtime:
+                    command.append("--archive-runtime")
+                run("vram-boundaries", [*command, *specs], host_env)
 
             with tempfile.TemporaryDirectory(prefix=".gpu-ci-", dir=scratch) as directory:
                 work = Path(directory)
@@ -306,7 +378,7 @@ def main():
                     run(f"{prefix}cpu-reference",
                         [binary, "test", vector["k"], vector["group_id"], vector["strength"],
                          vector["plot_index"], vector["collection"], "-m", vector["memo"],
-                         "-o", work, "-N", reference.name, "--config", "/dev/null"]
+                         "-o", work, "-N", reference.name, "--config", os.devnull]
                         + (["--raw"] if vector["raw"] else []))
                     summary["stage"] = f"{prefix}cpu-reference-hash"
                     with reference.open("rb") as source:
@@ -325,7 +397,7 @@ def main():
                                 f"{vector['collection']} {'raw-v2' if vector['raw'] else 'gplot-v2'} "
                                 f"{vector['group_id']} {vector['memo']} . {plot.name}\n")
                             command = [binary, "batch", manifest, "--devices", "0", "--tier", tier,
-                                       "--verbose", "--no-progress", "--config", "/dev/null",
+                                       "--verbose", "--no-progress", "--config", os.devnull,
                                        "--check-vram", "on" if strict_memory else "off"]
                             if args.suite in ("correctness", "vram"):
                                 command += ["--max-vram", f"{caps[tier]}M"]
@@ -341,7 +413,7 @@ def main():
                                 command += ram_flags
                             run(label, command, env, cwd=work)
                             summary["stage"] = f"{label}-parity"
-                            trace = (logs / f"{label}.log").read_text()
+                            trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
                             if f"streaming tier: {tier} (" not in trace:
                                 raise RuntimeError(f"{label}: requested GPU tier did not run")
                             if spill and "-> disk" not in trace and "-> mmap" not in trace:
@@ -360,11 +432,11 @@ def main():
                 summary.pop("vector")
                 if args.suite == "correctness":
                     summary["group_handoff"] = grouped_handoff(
-                        binary, build / "tools/sanity/gpu_ci_info", args, info, env, work, logs, run, verify)
+                        binary, probe, args, info, env, work, logs, run, verify)
                 if args.suite == "physical":
                     # No software cap: exercise automatic selection on the real card.
                     run("physical-auto", [binary, "bench", "--devices", "0", "-k", "28", "-n", "3",
-                                          "--warmup", "0", "--keep", "--out", work, "--config", "/dev/null",
+                                          "--warmup", "0", "--keep", "--out", work, "--config", os.devnull,
                                           "--check-vram", "on", *ram_flags])
                     summary["stage"] = "physical-auto-plots"
                     plots = sorted(work.glob("bench-*.gplot"))

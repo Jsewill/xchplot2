@@ -282,6 +282,40 @@ inline std::string hex_string(Json const& value, size_t bytes)
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     require(inventory_detail::hex(text, bytes), "native farm adapter returned an invalid public identifier"); return text;
 }
+// Current Chia exposes separate V1 and V2 fields in both get_plots and the
+// farmer's completed receiver view. Older readers use the packed size/ID pair.
+inline void normalize_native_plots(Json& plots, size_t limit)
+{
+    require(plots.kind == Json::array && plots.items.size() <= limit, "native plot registry exceeds its bound");
+    for (auto& row : plots.items)
+    {
+        auto const* group_id = profile_detail::field(row, "group_plot_id");
+        auto const* strength = profile_detail::field(row, "strength");
+        if (!group_id && !strength) continue;
+        auto const& size = inventory_detail::required_field(row, "size");
+        auto const& id = inventory_detail::required_field(row, "plot_id");
+        auto const& compression = inventory_detail::required_field(row, "compression_level");
+        auto const& collection = inventory_detail::required_field(row, "meta_group");
+        auto const& members = inventory_detail::required_field(row, "group_size");
+        require(group_id && strength, "native plot registry lacks explicit V1/V2 identity fields");
+        if (strength->kind == Json::null)
+        {
+            require(group_id->kind == Json::null && collection.kind == Json::null && members.kind == Json::null &&
+                profile_detail::integer(size) < 0x80 && profile_detail::integer(compression) <= 255,
+                "native V1 registry fields disagree");
+            (void)hex_string(id, 32);
+            continue;
+        }
+        auto const level = profile_detail::integer(*strength), count = profile_detail::integer(members);
+        require(id.kind == Json::null && size.kind == Json::null && compression.kind == Json::null &&
+            level < 0x80 && count && count <= 65535 && profile_detail::integer(collection) <= 255,
+            "native V2 registry fields disagree");
+        (void)hex_string(*group_id, 32);
+        row.fields.at("plot_id") = std::move(row.fields.at("group_plot_id"));
+        auto& packed = row.fields.at("size"); packed.kind = Json::number; packed.scalar = std::to_string(0x80 | level);
+        row.fields.erase("compression_level");
+    }
+}
 // Canonical bounded public RPC projection, including loaded population and
 // failure lists. Retain only its digest between the phase's capture/final fence.
 inline std::string registry_identity(Json const& document)
@@ -717,7 +751,15 @@ public:
         }
         auto parsed = profile_detail::JsonReader(result.output, options_.limits.memory_bytes / 8, options_.limits.memory_bytes / 4096).read();
         auto const* success = profile_detail::field(parsed, "success");
-        require_service_available(success && profile_detail::boolean(*success), "native " + std::string(service) + " RPC did not report success"); return parsed;
+        require_service_available(success && profile_detail::boolean(*success), "native " + std::string(service) + " RPC did not report success");
+        if (operation == AdapterOperation::harvester_plots) normalize_native_plots(parsed.fields.at("plots"), options_.limits.max_files);
+        if (operation == AdapterOperation::farmer_harvesters)
+        {
+            auto& harvesters = parsed.fields.at("harvesters");
+            require(harvesters.kind == Json::array, "native farmer registry lacks its harvester list");
+            for (auto& receiver : harvesters.items) normalize_native_plots(receiver.fields.at("plots"), options_.limits.max_files);
+        }
+        return parsed;
     }
     std::string source() const
     {
@@ -827,8 +869,8 @@ inline uint64_t reviewed_target(Session& session, HarvesterAdapterOptions const&
 inline void require_publication(ReplacementExpectation const& expected, ReplacementPublication const& publication)
 {
     require(publication.path == expected.path && publication.identity == expected.identity &&
-        inventory_detail::hex(publication.review_digest, 32) && expected.path.extension() == ".plot2",
-        "replacement requires the private journal's immutable first .plot2 publication receipt");
+        inventory_detail::hex(publication.review_digest, 32) && (expected.path.extension() == ".gplot" || expected.path.extension() == ".plot2"),
+        "replacement requires the private journal's immutable publication receipt");
 }
 inline long double service_time(Json const& object, char const* field, bool positive = false)
 {
@@ -2495,6 +2537,10 @@ public:
                 "replacement file/header/public keys differ from the reviewed exact output");
             auto const at = loaded_.find(file_io::path_text(expected.path));
             auto const farmer_at = farmer_loaded_.find(file_io::path_text(expected.path));
+            if (at == loaded_.end() && expected.path.extension() == ".plot2")
+                throw std::runtime_error("the harvester does not load this receipt-bound legacy .plot2: " +
+                    file_io::path_text(expected.path) + ". Preserve the original and its journal. Copy the group as a .gplot to a separate "
+                    "configured plot directory, verify the copy and its harvester/farmer registration, then review remaining sources for a different destination");
             require_service_available(at != loaded_.end(), "exact replacement is not loaded by the configured harvester");
             require_service_available(farmer_at != farmer_loaded_.end(), "exact replacement has not reached the connected farmer's completed plot synchronization");
             for (auto const* record : {at->second.plot, farmer_at->second})
@@ -2538,7 +2584,7 @@ inline ReplacementReadiness observe_replacement_readiness(HarvesterAdapterOption
     result.captured_at = inventory_detail::timestamp(); result.method = "authenticated-configured-native-rpc";
     try
     {
-        inventory_detail::require(publication.has_value(), "replacement requires the private journal's immutable first .plot2 publication receipt");
+        inventory_detail::require(publication.has_value(), "replacement requires the private journal's immutable publication receipt");
         adapter_detail::require_publication(expected, *publication);
         NetworkProjection reviewed; reviewed.available = true; reviewed.network = expected.network; reviewed.genesis_challenge = expected.genesis_challenge;
         reviewed.reader_identity = expected.reader_identity; reviewed.reader_version = expected.reader_version;

@@ -1,4 +1,5 @@
 // Same-file group growth and bounded rollover. Ordinary upstream group bytes.
+#include "host/PlotParameters.hpp"
 #include "host/GroupEngine.hpp"
 #include "host/GroupStaging.hpp"
 #include "host/GroupStorage.hpp"
@@ -132,9 +133,7 @@ void same_identity(Identity const& left, Identity const& right)
 void validate(Identity const& identity)
 {
     auto const k = identity.params.get_k();
-    require(k >= 18 && k <= 28 && !(k & 1), "even k in 18..28 required");
-    require(identity.params.get_strength() >= 2 && identity.params.get_strength() <= k - 3,
-            "strength must be in 2..k-3");
+    pos2gpu::validate_plot_parameters(k, identity.params.get_strength());
     require(identity.memo.size() <= 255, "memo exceeds upstream byte limit");
 }
 
@@ -975,8 +974,7 @@ public:
             auto const& lane = devices[i];
             auto demand = lane.offer.demand;
             if (standing > host_bytes || demand.host_bytes > host_bytes - standing) continue;
-            // Another process can release VRAM while acquire() waits for this shape.
-            if (lane.offer.gpu_headroom_limited) best.possible = true;
+            if (lane.offer.waiting_for_headroom()) best.possible = true;
             if (!demand.slots || !demand.cpu_threads) continue;
             best.possible = true;
             if (demand.host_bytes > lane.offer.capacity.host_bytes || demand.host_bytes > limit) continue;
@@ -1457,7 +1455,7 @@ struct Backend
                     if (automatic)
                     {
                         auto const offer = service->local_generation_offer(k, strength, 1);
-                        if (!offer.demand.slots && !offer.gpu_headroom_limited && offer.gpu_recovery.empty()) continue;
+                        if (!offer.demand.slots && !offer.waiting_for_headroom() && offer.gpu_recovery.empty()) continue;
                         if (offer.demand.host_bytes > room - bytes || (!offer.demand.host_bytes && minimum_task > room - bytes)) continue;
                         if (offer.demand.host_bytes && (!minimum_task || offer.demand.host_bytes < minimum_task))
                             minimum_task = offer.demand.host_bytes;
@@ -1508,7 +1506,7 @@ struct Backend
             offered.listen = args.pool_listen.empty() ? group_grow::pool::Endpoint{"::", 0} : group_grow::pool::parse_endpoint(args.pool_listen);
             if (!args.pool_advertise.empty()) offered.advertise = group_grow::pool::parse_endpoint(args.pool_advertise);
             offered.capacity = {uint32_t(args.pool_offer_cpus), uint32_t(args.pool_offer_slots), args.pool_offer_ram, args.pool_offer_vram};
-            offered.backend = args.pool_offer_backend; offered.tier = args.tier; offered.device = int(args.device);
+            offered.backend = args.pool_offer_backend; offered.tier = args.tier; offered.device = args.gpu_device_id();
             offered.task_timeout_ms = unsigned(args.pool_timeout_ms);
             offered.cpu_scheduler = args.protected_resources ? nullptr : cpu_scheduler;
             offered.max_task_bytes = sum(args.window, args.pool_frame_bytes);
@@ -1855,11 +1853,13 @@ struct Backend
         // A failed attempt can leave the production thread-local GPU context
         // alive even after its pool is released. Keep its host reserve on the
         // CPU fallback path as well.
-        fallback_retained = group_grow::GpuProducer::runtime_host_allowance_bytes();
         try
         {
             group_grow::GpuProducerOptions options;
-            options.device_id = int(args.device);
+            options.device_id = args.gpu_device_id();
+            if (options.device_id < 0) options.device_id = pos2gpu::default_gpu_device();
+            require(options.device_id >= 0, "no GPU available for automatic plotting");
+            fallback_retained = group_grow::GpuProducer::runtime_host_allowance_bytes();
             options.tier = args.tier;
             options.max_vram_bytes = args.protected_gpu_bytes;
             if (args.protected_resources) options.host_threads = unsigned(args.workers);
@@ -3369,10 +3369,9 @@ struct Output
     uint16_t members = 0, pending_members = 0;
     bool pending = false, empty_capacity_probe = false;
     uint64_t auxiliary = 0, auxiliary_allocated = 0, retired = 0, retired_allocated = 0, reservation = 0;
-    // Completed migration publications have a nonce-qualified .plot2 name.
-    // Cache it during the existing audit; path construction remains pure.
+    // Keep the observed nonce and spelling, including historical receipts.
     std::array<uint8_t, 32> publication_job{};
-    bool published_plot2 = false;
+    bool migration_output = false, legacy_plot2 = false;
     uint64_t charge() const { return sum(std::max({bytes, allocated, reservation}), auxiliary); }
 };
 using group_grow::migration_publication_job;
@@ -3388,7 +3387,8 @@ Output snapshot(fs::path const& path, uint64_t ordinal)
     if (auto token = migration_publication_job(path))
     {
         auto const value = hex(*token); require(value.size() == result.publication_job.size(), "invalid migration output nonce");
-        std::copy(value.begin(), value.end(), result.publication_job.begin()); result.published_plot2 = true;
+        std::copy(value.begin(), value.end(), result.publication_job.begin()); result.migration_output = true;
+        result.legacy_plot2 = path.extension() == ".plot2";
     }
     return result;
 }
@@ -3965,9 +3965,10 @@ struct Construction
         bool staging = false, external = false;
     };
     static Inspection inspect(std::string const& path, group_grow::Config const& config,
-        group_grow::ConstructionInspectionLimits const& limits, std::optional<group_grow::Identity> const& initial = {})
+        group_grow::ConstructionInspectionLimits limits, std::optional<group_grow::Identity> const& initial = {})
     {
         using namespace group_grow;
+        limits.assess_recovery = false;
         if (ExternalEngine::pending(path))
         {
             auto binding = limits; binding.memory_bytes /= 2;
@@ -6752,7 +6753,7 @@ void print_metrics(Arguments const& args, Metrics const& metrics, Backend const&
     std::cout << "}\n";
 }
 
-fs::path group_path(fs::path const& directory, uint64_t ordinal, std::string const& publication_job = {})
+fs::path group_path(fs::path const& directory, uint64_t ordinal, std::string const& publication_job = {}, bool legacy_plot2 = false)
 {
     std::ostringstream name;
     name << "grow-group-" << std::setfill('0') << std::setw(20) << ordinal;
@@ -6760,12 +6761,23 @@ fs::path group_path(fs::path const& directory, uint64_t ordinal, std::string con
     else
     {
         require(group_grow::replot_digest(publication_job), "invalid migration publication job ID");
-        name << '-' << publication_job << ".plot2";
+        name << '-' << publication_job << (legacy_plot2 ? ".plot2" : ".gplot");
     }
     return directory / name.str();
 }
 fs::path group_output_path(fs::path const& directory, Output const& output)
-{ return group_path(directory, output.ordinal, output.published_plot2 ? group_tools::hex(output.publication_job) : ""); }
+{ return group_path(directory, output.ordinal, output.migration_output ? group_tools::hex(output.publication_job) : "", output.legacy_plot2); }
+fs::path migration_group_path(fs::path const& directory, uint64_t ordinal, std::string const& job, bool gplot_publications = false)
+{
+    auto current = group_path(directory, ordinal, job); if (gplot_publications) return current;
+    auto legacy = current; legacy.replace_extension(".plot2");
+    file_io::Stat info{};
+    if (file_io::inspect_link(legacy, &info))
+    { require(errno == ENOENT, "cannot inspect the historical migration publication"); return current; }
+    require(file_io::inspect_link(current, &info) && errno == ENOENT,
+        "both migration publication names exist or cannot be inspected; preserve both and check the saved job");
+    return legacy;
+}
 fs::path migration_stage_path(fs::path const& directory, std::string const& job, uint64_t batch, std::optional<bool> legacy = {})
 {
     bool const old = legacy ? *legacy : group_grow::FarmingMetadataDirectory(directory).legacy;
@@ -6809,12 +6821,13 @@ std::optional<uint64_t> rollover_entry(fs::path const& directory, fs::path const
         publication_job = name.substr(prefix.size() + 21, 64);
         require(group_grow::replot_digest(publication_job), "invalid migration publication nonce");
     }
-    std::string const suffix = publication_job.empty() ? ".gplot" : '-' + publication_job + ".plot2";
+    bool const legacy = !publication_job.empty() && name.compare(prefix.size() + 21 + 64, 6, ".plot2") == 0;
+    std::string const suffix = publication_job.empty() ? ".gplot" : '-' + publication_job + (legacy ? ".plot2" : ".gplot");
     size_t const length = prefix.size() + 20 + suffix.size();
     require(name.size() >= length && name.substr(prefix.size() + 20, suffix.size()) == suffix,
         "ambiguous rollover output name");
     uint64_t const ordinal = number(name.substr(prefix.size(), 20).c_str());
-    auto const target = group_path(file_io::native_path(directory), ordinal, publication_job);
+    auto const target = group_path(file_io::native_path(directory), ordinal, publication_job, legacy);
     require(target.filename() == name.substr(0, length), "noncanonical rollover output name");
     if (name.size() == length || name == file_io::path_text(target.filename()) + ".partial")
     {
@@ -8275,7 +8288,7 @@ struct FarmingRun
             {
                 check_cancel(args);
                 auto& output = lane.outputs[ordinal];
-                require(!output.published_plot2 || (state.fixed_extent && !state.capacity_fill &&
+                require(!output.migration_output || (state.fixed_extent && !state.capacity_fill &&
                     group_tools::hex(output.publication_job) == state.job_id), "migration publication nonce or fixed assignment differs from the saved job");
                 auto const target = group_output_path(directories[i], output);
                 auto const path = file_io::path_text(target);
@@ -8306,7 +8319,7 @@ struct FarmingRun
                 }
                 auto const& saved = inspected.saved.identity;
                 if (keys) same_identity(identity(*keys, i, ordinal), identity_from(saved));
-                require(!output.published_plot2 || (!saved.pending && !inspected.staging &&
+                require(!output.migration_output || (!saved.pending && !inspected.staging &&
                     saved.header.group_size == state.directories[i].layout.file_members(ordinal)),
                     "published migration group must remain complete at its fixed membership");
                 uint16_t const maximum = state.version >= 8 ? file_maximum(i, ordinal) :
@@ -8361,7 +8374,7 @@ struct FarmingRun
         {
             auto k = state.config.k;
             for (auto const& d : state.directories) for (auto const& cohort : d.cohorts) k = std::max(k, cohort.config.k);
-            workspace = group_grow::Engine::memory_bytes(k, cfg, 0);
+            workspace = args.plan_only ? group_grow::Engine::inspection_memory_bytes(k) : group_grow::Engine::memory_bytes(k, cfg, 0);
             for (; count > 1; --count)
             {
                 auto const fixed = sum(sum(metadata, product(previous, sizeof(group_grow::Stats))),
@@ -8526,7 +8539,7 @@ std::optional<group_grow::ExternalEngine::PublishedTarget> retired_farming_publi
         {
             if (!runtime_paths.empty()) require(group_grow::farming_directory_identity(path) == directory.directory_identity,
                 "published migration alias runtime root differs from its saved native identity");
-            auto const ordinal = batch - first; auto const published = group_path(path, ordinal, state.job_id);
+            auto const ordinal = batch - first; auto const published = migration_group_path(path, ordinal, state.job_id);
             if (!requested.empty() && requested != published) return {};
             std::optional<Keys> saved_keys;
             if (!supplied_keys && !supplied_identity)
@@ -11105,7 +11118,7 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
     limit("--group-members", args.group_members, 0);
     if (args.backend != "auto") command.insert(command.end(), {"--backend", args.backend});
     if (!args.devices.empty()) command.insert(command.end(), {"--devices", args.devices});
-    else if (args.backend != "cpu") command.insert(command.end(), {"--device", std::to_string(args.device)});
+    else if (args.backend != "cpu" && args.device_set) command.insert(command.end(), {"--device", std::to_string(args.device)});
     if (args.tier != "auto") command.insert(command.end(), {"--tier", args.tier});
     if (args.collection) command.insert(command.end(), {"-g", std::to_string(*args.collection)});
     if (args.construction != "auto") command.insert(command.end(), {"--construction", args.construction});
@@ -11304,7 +11317,8 @@ group_grow::farm::FarmInventory prepare_replot_setup(Arguments const& args)
         if (profile.native.backend == "gpu" && profile.native.compute_owner_identity.empty())
         {
             auto const devices = pos2gpu::list_gpu_devices();
-            auto const selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) { return device.id == args.device; });
+            auto const id = args.device_set ? int(args.device) : pos2gpu::default_gpu_device();
+            auto const selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) { return device.id == size_t(id); });
             if (selected != devices.end() && !selected->physical_identity.empty() && selected->vram_bytes)
             {
                 auto const identity = "host:" + inventory.host + '/' + selected->physical_identity;
@@ -12147,6 +12161,7 @@ ReplotInputs make_replot_review(Arguments const& args)
         result.resources = apply_resource_settings(std::move(result.resources), args.farming_resource_settings);
     auto& review = result.review; auto& state = review.farm;
     review.verification = requested_replot_verification(args);
+    review.gplot_publications = true;
     review.directory_confirmation = args.replot_confirmation != "file";
     state.config = farming_configuration(args); state.fixed_extent = true; state.capacity_fill = false;
     state.capacity = args.capacity; state.headroom = args.headroom; state.max_groups = args.max_groups; state.max_total_members = args.max_total_members;
@@ -13117,7 +13132,7 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
             auto const& directory = state.directories.at(size_t(batch.lane)); uint64_t old_bytes = 0;
             for (uint64_t source = 0; source < batch.sources; ++source)
                 old_bytes = sum(old_bytes, inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source + source)))).identity.allocated_bytes);
-            std::cout << "{\"path\":" << json_string(file_io::path_text(group_path(file_io::native_path(directory.directory), batch.ordinal, state.job_id)))
+            std::cout << "{\"path\":" << json_string(file_io::path_text(migration_group_path(file_io::native_path(directory.directory), batch.ordinal, state.job_id, review.gplot_publications)))
                 << ",\"first_source\":" << batch.first_source << ",\"source_count\":" << batch.sources << ",\"old_allocated_bytes\":" << old_bytes
                 << ",\"new_k\":" << unsigned(state.config.k) << ",\"new_members\":" << directory.layout.file_members(batch.ordinal)
                 << ",\"final_bound_bytes\":" << batch.final_bound_bytes << ",\"workspace_bound_bytes\":" << batch.workspace_bound_bytes
@@ -15224,7 +15239,7 @@ pos2gpu::ReaderCalibrationResult read_calibration_observations(std::string const
         "calibration worker scope or opened source differs");
     pos2gpu::ReaderCalibrationResult result;
     auto const k = integer(required(object, "k")), strength = integer(required(object, "strength")), members = integer(required(object, "members"));
-    require(k >= 18 && k <= 28 && !(k & 1) && strength >= 2 && strength <= k - 3 && members && members <= UINT16_MAX,
+    require(pos2gpu::supported_plot_parameters(k, strength) && members && members <= UINT16_MAX,
         "invalid calibration worker plot parameters");
     result.k = uint8_t(k); result.strength = uint8_t(strength); result.members = uint16_t(members);
     result.chunks = integer(required(object, "chunks")); result.index_bytes = integer(required(object, "index_bytes"));
@@ -15999,7 +16014,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             d.needs_resume = audit.needs_regeneration();
             d.needs_finish = audit.is_staging() && !audit.can_append() && !d.needs_resume;
             d.metrics.recovered = audit.staged_recovery || d.needs_resume;
-            d.complete = !publication::pending(d.path) && !d.saved.pending && !audit.is_staging() && d.metrics.members == d.maximum &&
+            bool const published = !publication::pending(d.path) && !d.saved.pending && !audit.is_staging();
+            // A later grow can extend a published named job's promised prefix.
+            // Pending construction still belongs to its original member limit.
+            if (args.resume && !named.empty() && published && d.metrics.members > d.maximum)
+                d.maximum = uint16_t(d.metrics.members);
+            d.complete = published && d.metrics.members == d.maximum &&
                 (!farm || !farm->state.capacity_fill || farm->lanes[i].ordinal < farm->state.directories[i].sealed_files);
             audit_peak = std::max(audit_peak, sum(fixed, audit.memory_bytes(
                 std::max(uint16_t(1), uint16_t(d.saved.target_members - d.saved.old_members)), args.member_storage == "compact")));
@@ -19868,7 +19888,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
     auto const& review = inputs.review; std::vector<fs::path> destinations;
     for (auto const& directory : review.farm.directories) destinations.push_back(file_io::native_path(directory.directory));
     auto output_path = [&](uint64_t batch)
-    { auto const& plan = review.batches.at(size_t(batch)); return group_path(destinations.at(size_t(plan.lane)), plan.ordinal, review.farm.job_id); };
+    { auto const& plan = review.batches.at(size_t(batch)); return migration_group_path(destinations.at(size_t(plan.lane)), plan.ordinal, review.farm.job_id, review.gplot_publications); };
     auto stamp_json = [&](std::ostream& out, stream_state::Stamp const& stamp)
     { out << "{\"device\":" << stamp.device << ",\"inode\":" << stamp.inode << ",\"bytes\":" << stamp.bytes
         << ",\"mtime\":" << stamp.mtime << ",\"mtime_ns\":" << stamp.mtime_ns << ",\"ctime\":" << stamp.ctime << ",\"ctime_ns\":" << stamp.ctime_ns << '}'; };
@@ -20854,7 +20874,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
     }
     FarmingRun identities; identities.state = journal.farm; std::string previous; uint64_t retired = 0;
     auto output_path = [&](uint64_t batch)
-    { auto const& plan = review.batches.at(size_t(batch)); return group_path(file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory), plan.ordinal, review.farm.job_id); };
+    { auto const& plan = review.batches.at(size_t(batch)); return migration_group_path(file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory), plan.ordinal, review.farm.job_id, review.gplot_publications); };
     auto audit_output = [&](uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp, bool renamed, bool published,
         file_io::DurableIdentity const& owner)
     {
@@ -21075,7 +21095,7 @@ void admit_replot_retained_construction(Arguments const& args, ReplotInputs cons
         auto alias = retired_farming_publication(journal.farm, original, &keys, requested, nullptr, legacy); if (!alias) return alias;
         auto const path = file_io::native_path(alias->path); auto const& output = *found;
         auto const& plan = review.batches.at(size_t(index));
-        require(output.batch == index && path == group_path(file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory), plan.ordinal, review.farm.job_id) &&
+        require(output.batch == index && path == migration_group_path(file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory), plan.ordinal, review.farm.job_id, review.gplot_publications) &&
             stream_state::stamp(path) == output.stamp, "retained scratch alias has no audited completed replacement"); return alias;
     }, review.farm.job_id, legacy};
     preserve_retired(pool, stage, inspection_grant, false, project);
@@ -21112,7 +21132,7 @@ group_grow::farm::PublishedPlotAllowance replot_audited_publications(ReplotInput
                 auto const& output = *found;
                 if (audit.deferred_roots.contains(directory.directory_identity) && replot_destination_available(inputs.review, lane))
                     throw group_grow::farm::FarmServiceUnavailable("returning migration destination requires its native audit");
-                return output.batch == batch && path == group_path(path.parent_path(), ordinal, inputs.review.farm.job_id) &&
+                return output.batch == batch && path == migration_group_path(path.parent_path(), ordinal, inputs.review.farm.job_id, inputs.review.gplot_publications) &&
                     output.group_id == plot_id && ((audit.allow_missing_roots && !replot_destination_available(inputs.review, lane)) ||
                         stream_state::stamp(path) == output.stamp);
             }
@@ -21209,7 +21229,7 @@ void replot_revalidate_target(Arguments const& args, ReplotInputs const& inputs,
         if (inputs.review.directory_confirmation && plan.ordinal) continue;
         if (audit.allow_missing_roots && !replot_destination_available(inputs.review, size_t(plan.lane))) continue;
         require_service_available(!audit.deferred_roots.contains(directory.directory_identity), "returning migration destination requires its native audit");
-        auto const path = group_path(file_io::native_path(directory.directory), plan.ordinal, inputs.review.farm.job_id);
+        auto const path = migration_group_path(file_io::native_path(directory.directory), plan.ordinal, inputs.review.farm.job_id, inputs.review.gplot_publications);
         inventory_detail::RootHandle pin(path.parent_path()); auto const native = inventory_detail::stat(pin.handle);
         InventoryRoot root{directory.directory, directory.directory_identity, storage_device(path.parent_path()), uint64_t(native.st_dev), uint64_t(native.st_ino)};
         auto const file = observe_inventory_file(root, file_io::path_text(path.filename()), replot_inventory_limits(args));
@@ -21878,8 +21898,29 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         gate.farming_health([&] { return farming_health->reason(); });
         farming_deadline_ns = uint64_t(review.farm.config.deadline_seconds * 1000000000);
     }
+    auto require_historical_destinations = [&]
+    {
+        if (review.gplot_publications || !journal.present || journal.state.batch == review.batches.size()) return;
+        uint64_t first = 0;
+        for (size_t lane = 0; lane < destinations.size(); ++lane)
+        {
+            auto const end = sum(first, review.farm.directories[lane].layout.files);
+            if (!journal.replicas[lane].available && end > first)
+            {
+                bool const has_publication = first < journal.state.batch ||
+                    (!journal.state.completed_lanes.empty() && journal.state.completed_lanes[lane].files) ||
+                    (journal.state.batch >= first && journal.state.batch < end && journal.state.verified_stage) ||
+                    std::any_of(journal.state.queued.begin(), journal.state.queued.end(), [&](auto const& output)
+                        { return output.batch >= first && output.batch < end && output.verified_stage.has_value(); });
+                require(!has_publication, "reconnect the historical migration destination before further source retirement; "
+                    "its publication name and reader registration must be checked: " + file_io::path_text(destinations[lane]));
+            }
+            first = end;
+        }
+    };
+    require_historical_destinations();
     auto final_path = [&](uint64_t batch)
-    { auto const& plan = review.batches.at(size_t(batch)); return group_path(destinations.at(size_t(plan.lane)), plan.ordinal, review.farm.job_id); };
+    { auto const& plan = review.batches.at(size_t(batch)); return migration_group_path(destinations.at(size_t(plan.lane)), plan.ordinal, review.farm.job_id, review.gplot_publications); };
     auto stage_path = [&](uint64_t batch)
     { auto const& plan = review.batches.at(size_t(batch)); return migration_stage_path(destinations.at(size_t(plan.lane)), review.farm.job_id, batch, legacy_metadata); };
     auto destination_receipt_path = [&](uint64_t batch)
@@ -22537,14 +22578,15 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         for (auto const& filesystem : unknown) if (auto at = present.find(filesystem); at != present.end())
         { auto const room = pool.available_for_output(UINT64_MAX, at->second); if (room) pool.reserve_metadata(at->second, room, 0); }
     };
-    auto expected = [&](uint64_t batch, stream_state::Stamp const& authorized)
+    auto expected = [&](uint64_t batch, stream_state::Stamp const& authorized, file_io::DurableIdentity const* receipt_identity = nullptr)
     {
         auto const& plan = review.batches.at(size_t(batch)); auto const& directory = review.farm.directories.at(size_t(plan.lane));
         auto const path = final_path(batch); inventory_detail::RootHandle pin(path.parent_path()); auto const native = inventory_detail::stat(pin.handle);
         InventoryRoot root{directory.directory, directory.directory_identity, storage_device(path.parent_path()), uint64_t(native.st_dev), uint64_t(native.st_ino)};
         auto const plot = observe_inventory_file(root, file_io::path_text(path.filename()), replot_inventory_limits(args));
         auto const queued = std::find_if(journal.state.queued.begin(), journal.state.queued.end(), [&](auto const& output) { return output.batch == batch; });
-        auto const& owner = batch < receipts.size() ? receipt_owner(batch) : queued != journal.state.queued.end() ? queued->published_identity : journal.state.published_identity;
+        auto const& owner = receipt_identity ? *receipt_identity : batch < receipts.size() ? receipt_owner(batch) :
+            queued != journal.state.queued.end() ? queued->published_identity : journal.state.published_identity;
         require(replot_output_matches(authorized, owner, plot.identity.stamp, plot.identity.durable),
             "replacement changed between its private receipt and live readiness observation");
         auto const& identity = identity_for(batch);
@@ -22831,6 +22873,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require_target_service_scope(replot_resources(inputs), target_service_hosts(options), target_snapshot->other_harvesters());
     };
     checkpoint_gate = [&] { admit(false, false, service_members()); };
+    bool legacy_receipts = false;
     auto preflight = [&](bool complete = false)
     {
         check(); audit_receipts();
@@ -22867,6 +22910,44 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             }
             require(outstanding <= review.reclaim_before_bytes, "saved migration exceeds its global early-deletion limit for sources awaiting ready replacements");
         }
+        std::unique_ptr<TargetReadinessSnapshot> legacy_reader;
+        auto historical = [&](uint64_t batch, fs::path const& path)
+        {
+            std::optional<ReplotReceipt> receipt;
+            stream_state::Stamp published; file_io::DurableIdentity owner;
+            auto pending = [&](auto const& output)
+            {
+                if (output.published) { published = *output.published; owner = output.published_identity; return false; }
+                require(output.verified_stage && !fs::exists(stage_path(batch)), "historical migration output lacks its exclusive verified stage");
+                audit_file(batch, path, *output.verified_stage, true, output.verified_stage_identity);
+                auto current = path; current.replace_extension(".gplot");
+                require(!file_io::rename_file(path, current, false), "cannot promote the verified legacy group without overwriting a file");
+                stream_state::sync_path(current.parent_path(), true);
+                audit_file(batch, current, *output.verified_stage, true, output.verified_stage_identity);
+                return true;
+            };
+            if (batch < receipts.size()) { published = receipts[size_t(batch)].replacement; owner = receipt_owner(batch); }
+            else if (replot_lane_completed(journal.state, batch))
+            { receipt = read_completion(batch).first; published = receipt->replacement; owner = receipt->replacement_identity; }
+            else if (batch == journal.state.batch) { if (pending(journal.state)) return; }
+            else
+            {
+                auto const at = std::find_if(journal.state.queued.begin(), journal.state.queued.end(), [&](auto const& output) { return output.batch == batch; });
+                require(at != journal.state.queued.end(), "historical migration publication lacks its journal owner");
+                if (pending(*at)) return;
+            }
+            if (journal.state.batch == review.batches.size()) return;
+            legacy_receipts = true;
+            if (!legacy_reader)
+            {
+                target_snapshot.reset();
+                legacy_reader = std::make_unique<TargetReadinessSnapshot>(target_options, inventory.network, keys.k, keys.strength,
+                    service, &inventory, published_allowance, &registry_index);
+            }
+            auto expectation = expected(batch, published, &owner);
+            auto observed = legacy_reader->check(expectation, {path, expectation.identity, inputs.digest, batch});
+            require(observed.ready, "source retirement is fenced by the historical migration publication: " + observed.reason);
+        };
         uint64_t prefix = 0;
         if (complete) for (size_t lane = 0; lane < destinations.size(); ++lane)
         {
@@ -22880,9 +22961,11 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                             (journal.state.published || journal.state.verified_stage)) || replot_lane_completed(journal.state, batch) || std::any_of(journal.state.queued.begin(), journal.state.queued.end(),
                                 [&](auto const& output) { return output.batch == batch && output.verified_stage.has_value(); })),
                         "unplanned or unpublished grouped output appeared during migration");
+                    if (entry.path().extension() == ".plot2") historical(batch, entry.path());
                 }
             prefix = sum(prefix, review.farm.directories[lane].layout.files);
         }
+        if (legacy_reader) legacy_reader->finish();
         for (auto const& replica : journal.replicas) if (replica.available) for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"})
         {
             auto const path = replica.metadata->path / name; file_io::Stat info{};
@@ -22917,9 +23000,15 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         auto const& root = inventory.roots.at(plot.root); auto const claim = replot_claim_path(review.farm.job_id, source_index);
         auto progress_for = [&] { return output_for().retirements.at(source); };
         if (progress_for().state == ReplotRetirement::retired) return;
-        auto authorize = [&]
+        auto retirement_preflight = [&]
         {
             supervised_preflight();
+            require_historical_destinations();
+            if (legacy_receipts) preflight(true);
+        };
+        auto authorize = [&]
+        {
+            retirement_preflight();
             if (progress_for().predelete) early_check();
             control_boundary(size_t(plan.lane), true);
             target_check(progress_for().predelete);
@@ -22938,7 +23027,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 "mapped replacement is unavailable for source retirement");
             audit_file(batch, final_path(batch), *output.ready, false, output.ready_identity);
         };
-        supervised_preflight();
+        retirement_preflight();
         if (progress_for().state == ReplotRetirement::active)
         {
             recheck_replot_source(args, root, plot);
@@ -24723,6 +24812,16 @@ int run_farming(Arguments args)
                 use_selected_compute = !use_selected_compute;
                 if (!args.quiet) std::cerr << (use_selected_compute ? "[fill] trying the selected compute pools: " :
                     "[fill] continuing with local compute: ") << error.what() << '\n';
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                if (!use_selected_compute)
+                {
+                    // The pool may have been selected after the original local plan.
+                    args.cancelled = cancelled; args.seed_owner = watched->seed_owner;
+                    if (args.local_compute && !args.workers_set) args.workers = 0;
+                    pos2gpu::restore_group_compute_request(args);
+                    pos2gpu::configure_group_compute(args, false);
+                }
+#endif
             }
             else
             {
@@ -25237,7 +25336,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
     args.on_output = [&](fs::path const& path, uint16_t members, uint64_t bytes, bool existing)
     {
         auto const& entry = *outputs.at(path);
-        if (members != entry.group_members)
+        if (members != entry.group_members && !(existing && members > entry.group_members))
         {
             ++result.plots_failed;
             std::cerr << path << ": capacity stopped at " << members << " of " << entry.group_members << " requested members\n";

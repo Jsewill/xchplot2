@@ -38,6 +38,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       host: ${{ steps.filter.outputs.host }}
       python: ${{ steps.filter.outputs.python }}
+      gpu-harness: ${{ steps.filter.outputs.gpu-harness }}
       group: ${{ steps.filter.outputs.group }}
       container: ${{ steps.filter.outputs.container }}
       compose: ${{ steps.filter.outputs.compose }}
@@ -69,7 +70,7 @@ jobs:
               - 'src/host/{ComputeNetwork,ComputePool,ComputeSession,ComputeWorker}.hpp'
               - 'src/host/{GroupCalibrationProcess,GroupComputeSettings,GroupFarmComputeResources,GroupFarmFile,GroupFarmMetadata,GroupFarmResources}.hpp'
               - 'src/host/{GroupFarming,GroupFile,GroupHarvesterProfile,GroupNativeIdentity,GroupOptions,GroupPacked,GroupPlotter,GroupPublication}.hpp'
-              - 'src/host/{HostGuard,HostPinnedPool,HostRamPolicy,Json,MultiGpuPipelineParallel,MultiGpuShardBufferPool,NumaTopology,PlotFileWriterParallel,PlotRuntimeOptions,PoolSizing,Random,Spill*,TempFile,Utf8,Vram*}.hpp'
+              - 'src/host/{HostGuard,HostPinnedPool,HostRamPolicy,Json,MultiGpuPipelineParallel,MultiGpuShardBufferPool,NumaTopology,PlotFileWriterParallel,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,Spill*,TempFile,Utf8,Vram*}.hpp'
               - 'src/host/{BatchManifest,Cancel,ConfigFile,HostPinnedPool,HostRamPolicy,MultiGpuPipelineParallel,NumaTopology,TempFile}.cpp'
               - 'src/gpu/{DeviceIds,OpenClMemory,SpillTileReader,SyclDeviceList,TwoPhaseScratch}.hpp'
               - 'keygen-rs/include/**'
@@ -84,15 +85,19 @@ jobs:
               - 'scripts/build-container.sh'
               - 'scripts/install-deps.sh'
               - 'scripts/test/vram-tiers.sh'
+              - 'scripts/test/{release,vram-tiers}.py'
               - 'scripts/test/{build-selection,gpu-ci,gpu-ci-test,group-benchmark-test,compute-network,compute-network-test}.py'
               - 'contrib/pos2-pr118/group-benchmark.py'
+            gpu-harness:
+              - '.github/workflows/ci.yml'
+              - 'scripts/test/{gpu-ci,gpu-ci-test,release,vram-tiers}.py'
             group:
               - '.github/workflows/ci.yml'
               - 'cmake/{GroupPlotter,GroupTests,ComputePool,ComputeWorker,RegisterTests}.cmake'
               - 'contrib/pos2-pr118/{CMakeLists.txt,*.cpp,plot-index-base.patch}'
               - 'contrib/pos2-{plotter-output-move,solver-*,worker-thread-limit}.patch'
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
-              - 'src/host/{Group*,Compute*,BatchPlotter,BenchStats,CpuPlotMemory,CpuTables,GpuBufferPool,GpuCleanup,GpuPipeline,GpuPlotter,Json,MultiGpuPipelineParallel,NumaTopology,PlotRuntimeOptions,PoolSizing,Random,Utf8,VramBudget,WindowsFile,WorkerGpuProcess}.hpp'
+              - 'src/host/{Group*,Compute*,BatchPlotter,BenchStats,CpuPlotMemory,CpuTables,GpuBufferPool,GpuCleanup,GpuPipeline,GpuPlotter,Json,MultiGpuPipelineParallel,NumaTopology,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,Utf8,VramBudget,WindowsFile,WorkerGpuProcess}.hpp'
               - 'src/host/{Compute*,GroupPlotter,NumaTopology}.cpp'
               - 'src/gpu/{AsyncErrorLog,DeviceIds,SyclDeviceList}.hpp'
               - 'tools/xchplot2/{compute_broker,compute_worker,group_options,group_commands,group_reference}.cpp'
@@ -195,6 +200,16 @@ jobs:
         run: python3 scripts/test/group-benchmark-test.py
       - name: Check compute network harness
         run: python3 scripts/test/compute-network-test.py
+
+  windows-gpu-harness:
+    name: Windows GPU qualification harness
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.gpu-harness == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: python scripts/test/gpu-ci-test.py
 
   group-tests:
     name: C++ construction and compute tests

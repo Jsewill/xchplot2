@@ -1,3 +1,4 @@
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupGpu.hpp"
 #include "host/GpuCleanup.hpp"
@@ -210,14 +211,14 @@ struct GpuProducer::Impl
         : k(k_), strength(strength_), options(std::move(options_)), capacity(0)
     {
         profile = options.profile || pos2gpu::plot_runtime_options().phase_timing;
-        if (k < 18 || k > 28 || (k & 1) || strength < 2 || strength > k - 3)
-            throw std::invalid_argument("GPU producer requires even k in [18, 28] and strength in [2, k-3]");
+        pos2gpu::validate_plot_parameters(k, strength);
         if (options.tier != "auto" && options.tier != "pool" && options.tier != "plain" &&
             options.tier != "compact" && options.tier != "minimal" &&
             options.tier != "tiny" && options.tier != "pinned")
             throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
         if (pos2gpu::host_guard_on())
             throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");
+        if (options.device_id == -1) options.device_id = pos2gpu::default_gpu_device();
         if (options.device_id < 0 || options.device_id >= pos2gpu::gpu_device_count())
             throw std::invalid_argument("GPU device index is outside the available GPU inventory");
         pos2gpu::bind_current_device(options.device_id);
@@ -501,14 +502,16 @@ GpuProducer::~GpuProducer() = default;
 std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int strength,
     GpuProducerOptions const& options, bool current)
 {
-    if (k < 18 || k > 28 || (k & 1) || strength < 2 || strength > k - 3)
-        throw std::invalid_argument("GPU producer requires even k in [18, 28] and strength in [2, k-3]");
+    pos2gpu::validate_plot_parameters(k, strength);
     if (options.tier != "auto" && options.tier != "pool" && options.tier != "plain" &&
         options.tier != "compact" && options.tier != "minimal" && options.tier != "tiny" && options.tier != "pinned")
         throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
     if (pos2gpu::host_guard_on())
         throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");
-    pos2gpu::bind_current_device(options.device_id);
+    int const device = options.device_id == -1 ? pos2gpu::default_gpu_device() : options.device_id;
+    if (device < 0 || device >= pos2gpu::gpu_device_count())
+        throw std::invalid_argument("GPU device index is outside the available GPU inventory");
+    pos2gpu::bind_current_device(device);
     auto const adapter_host_bytes = runtime_host_bytes + sizeof(Impl);
     uint64_t room = UINT64_MAX;
     if (current)
@@ -518,7 +521,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     }
     auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
     auto const margin = pos2gpu::vram_safety_margin();
-    auto const identity = pos2gpu::gpu_physical_identity(options.device_id);
+    auto const identity = pos2gpu::gpu_physical_identity(device);
     std::vector<GpuProducerPreflight> result;
     auto append = [&](char const* tier, uint64_t device, uint64_t host)
     {

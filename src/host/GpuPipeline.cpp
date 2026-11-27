@@ -9,6 +9,7 @@
 //                                 real implementation; the one-shot form
 //                                 just wraps it in a temporary pool.
 
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/GpuBufferPool.hpp"
@@ -381,12 +382,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // covered by the pool sizing — see SyclBackend.hpp.
     sycl_backend::set_twophase_budget(q, cfg.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (cfg.k < 18 || cfg.k > 28 || (cfg.k & 1) != 0) {
-        throw std::runtime_error("k must be even in [18, 28]");
-    }
-    if (cfg.strength < 2) {
-        throw std::runtime_error("strength must be >= 2");
-    }
+    validate_plot_parameters(cfg.k, cfg.strength);
     if (pool.k != cfg.k || pool.strength != cfg.strength
         || pool.testnet != cfg.testnet)
     {
@@ -877,12 +873,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // model — see SyclBackend.hpp.
     sycl_backend::set_twophase_budget(q, scratch.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (cfg.k < 18 || cfg.k > 28 || (cfg.k & 1) != 0) {
-        throw std::runtime_error("k must be even in [18, 28]");
-    }
-    if (cfg.strength < 2) {
-        throw std::runtime_error("strength must be >= 2");
-    }
+    validate_plot_parameters(cfg.k, cfg.strength);
 
     int const num_section_bits = (cfg.k < 28) ? 2 : (cfg.k - 26);
     uint64_t const total_xs = 1ULL << cfg.k;

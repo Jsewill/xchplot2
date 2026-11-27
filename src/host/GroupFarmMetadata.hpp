@@ -196,7 +196,8 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
 inline std::optional<std::string> migration_publication_job(std::filesystem::path const& path)
 {
     auto const name = file_io::path_text(path.filename()); constexpr std::string_view prefix = "grow-group-";
-    if (!name.starts_with(prefix) || name.size() != prefix.size() + 20 + 1 + 64 + 6 || !name.ends_with(".plot2") ||
+    if (!name.starts_with(prefix) || name.size() != prefix.size() + 20 + 1 + 64 + 6 ||
+        (!name.ends_with(".gplot") && !name.ends_with(".plot2")) ||
         name[prefix.size() + 20] != '-' || name.substr(prefix.size(), 20).find_first_not_of("0123456789") != std::string::npos) return {};
     auto job = name.substr(prefix.size() + 21, 64); return replot_digest(job) ? std::optional(std::move(job)) : std::nullopt;
 }

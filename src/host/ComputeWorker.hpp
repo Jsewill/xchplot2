@@ -235,7 +235,7 @@ struct WorkerConfig
     pool::TlsOptions tls;
     pool::Resources capacity;
     std::string backend = "cpu", tier = "auto";
-    int device = 0;
+    int device = -1; // Automatic GPU selection unless an ordinal was supplied.
     bool gpu_capacity_measured = false, idle_only = false;
     // Optional CPU/NUMA selection. CPU generation restores the caller's mask
     // after scoped pinning; GPU runtime/codec threads keep their own policy.
@@ -296,6 +296,7 @@ struct WorkerLocalOffer
     unsigned max_batch_members = 0;
     std::string gpu_recovery;
     bool gpu_headroom_limited = false;
+    bool waiting_for_headroom() const { return gpu_headroom_limited || (!capacity.cpu_threads && demand.host_bytes); }
 };
 class WorkerAdmissionRejected : public std::runtime_error
 {

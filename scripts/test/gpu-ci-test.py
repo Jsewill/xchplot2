@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from unittest.mock import patch
 import zipfile
 
 ci = runpy.run_path(str(Path(__file__).with_name("gpu-ci.py")))
@@ -22,11 +23,13 @@ assert vectors[0]["group_id"] == "ab" * 32 and vectors[0]["memo"] == "00" * 112
 assert vectors[1]["group_id"] == "ff" * 32 and bytes.fromhex(vectors[1]["memo"]) == bytes(range(255))
 assert bytes.fromhex(vectors[2]["group_id"]) == bytes(range(32))
 assert ci["plot_vectors"](18)[0]["k"] == 18
+assert ci["plot_vectors"](18, release_archive=True) == ci["plot_vectors"](18)
+assert ci["plot_vectors"](28, release_archive=True) == [*vectors, dict(vectors[0], name="k22", k=22)]
 
 
-def rejects(function, *args):
+def rejects(function, *args, **kwargs):
     try:
-        function(*args)
+        function(*args, **kwargs)
     except (ValueError, KeyError):
         return
     raise AssertionError(f"Accepted invalid CI input: {args}")
@@ -52,6 +55,8 @@ assert select(info, 8192) == select(info)
 rejects(select, dict(info, memory_kind="shared"), 8192)
 small = dict(info, total_bytes=2048 * MIB, free_bytes=1600 * MIB)
 assert set(select(small, 2048)) == {"tiny", "pinned"}
+assert set(select(small, archive_correctness=True)) == {"tiny", "pinned"}
+rejects(select, dict(small, free_bytes=1228 * MIB), archive_correctness=True)
 rejects(select, small)  # A nightly lane cannot quietly omit larger tiers.
 rejects(select, info, 2048)  # A large card cannot stand in for a small one.
 rejects(select, info, 24576)
@@ -65,6 +70,7 @@ env = ci["test_environment"]({"PATH": "/bin", "LD_LIBRARY_PATH": "/toolchain",
     "XCHPLOT2_MAX_HOST_RAM": "1G", "XCHPLOT2_SYCL_CPU_BENCH": "1", "ACPP_VISIBILITY_MASK": "omp"}, "level_zero")
 assert env["PATH"] == "/bin" and env["LD_LIBRARY_PATH"] == "/toolchain"
 assert env["ACPP_VISIBILITY_MASK"] == "ze"
+assert ci["test_environment"]({}, "opencl")["ACPP_VISIBILITY_MASK"] == "ocl"
 assert not any(key.startswith(("XCHPLOT2_", "POS2GPU_")) for key in env)
 for budget in ("0", "-1", str(2**34)):
     result = subprocess.run([sys.executable, str(Path(__file__).with_name("gpu-ci.py")), ".",
@@ -82,30 +88,37 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     buildinfo = "Source: public-fixture\nC++: fixture compiler\n"
     (build / "BUILDINFO.txt").write_text(buildinfo)
     archive = root / "fixture.zip"
+    entry = ci["executable"](Path("fixture/bin/xchplot2"))
     with zipfile.ZipFile(archive, "w") as package:
         package.writestr("fixture/BUILDINFO.txt", buildinfo)
-        package.writestr("fixture/bin/xchplot2", "public fixture executable")
+        package.writestr(entry.as_posix(), "public fixture executable")
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     checksum = Path(str(archive) + ".sha256")
     checksum.write_text(f"{digest}  {archive.name}\n")
+    (build / "dist").mkdir()
+    rejects(ci["archive_binary"], archive, build, root / "unbound-build")
+    (build / "dist" / checksum.name).write_bytes(checksum.read_bytes())
     work = root / "extracted"
     work.mkdir()
     binary, metadata = ci["archive_binary"](archive, build, work)
-    assert binary == work / "fixture/bin/xchplot2" and binary.is_file()
+    assert binary == work / entry and binary.is_file()
     assert metadata["name"] == archive.name and metadata["sha256"] == digest
     assert metadata["buildinfo"] == buildinfo
     assert metadata["started_at"] and metadata["platform"]
-    archive_env = ci["archive_environment"](env, binary)
-    assert archive_env["LD_LIBRARY_PATH"] == str(work / "fixture/lib") + os.pathsep + "/toolchain"
-    assert env["LD_LIBRARY_PATH"] == "/toolchain"
-    assert ci["archive_environment"]({}, binary)["LD_LIBRARY_PATH"] == str(work / "fixture/lib")
+    runtime = ci["archive_runtime"](env, binary)
+    key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+    directory = binary.parent if os.name == "nt" else work / "fixture/lib"
+    assert runtime == {key: str(directory) + os.pathsep + env[key]}
+    assert ci["archive_runtime"]({}, binary) == {key: str(directory)}
     linux_archive = root / "fixture.tar.gz"
     with tarfile.open(linux_archive, "w:gz") as package:
         package.add(work / "fixture", arcname="fixture")
     linux_digest = hashlib.sha256(linux_archive.read_bytes()).hexdigest()
-    Path(str(linux_archive) + ".sha256").write_text(f"{linux_digest}  {linux_archive.name}\n")
+    linux_checksum = Path(str(linux_archive) + ".sha256")
+    linux_checksum.write_text(f"{linux_digest}  {linux_archive.name}\n")
+    (build / "dist" / linux_checksum.name).write_bytes(linux_checksum.read_bytes())
     linux_binary, linux_metadata = ci["archive_binary"](linux_archive, build, root / "linux")
-    assert linux_binary == root / "linux/fixture/bin/xchplot2"
+    assert linux_binary == root / "linux" / entry
     assert linux_metadata["sha256"] == linux_digest
     (build / "candidate.sha256").write_bytes(checksum.read_bytes())
     rejects(ci["archive_binary"], linux_archive, build, root / "different-candidate")
@@ -132,6 +145,48 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
                             capture_output=True, text=True)
     assert result.returncode == 2 and "not allowed with argument" in result.stderr
 
+# Use a real CTest preset and child process, including paths with spaces and
+# literal CMake preset macros. The second registered test must be filtered.
+with tempfile.TemporaryDirectory(prefix="xchplot2 runtime ") as directory:
+    root = Path(directory)
+    build = root / "build ${sourceDir}"
+    build.mkdir()
+    host_env = ci["test_environment"](os.environ, "opencl")
+    binary = ci["executable"](root / "package $env{PATH}/bin/xchplot2")
+    runtime = ci["archive_runtime"](host_env, binary)
+    key, value = next(iter(runtime.items()))
+    child = root / "check environment.py"
+    child.write_text("import os, sys\n"
+                     f"assert os.environ[{key!r}] == {value!r}\n"
+                     "assert os.environ['ACPP_VISIBILITY_MASK'] == 'ocl' and len(sys.argv) == 1\n", encoding="utf-8")
+    test = f"[==[{Path(sys.executable).as_posix()}]==] [==[{child.as_posix()}]==]"
+    (build / "CTestTestfile.cmake").write_text(f'add_test(portable {test})\nadd_test(cuda {test} cuda)\n'
+                                               'set_tests_properties(cuda PROPERTIES LABELS cuda-required)\n', encoding="utf-8")
+
+    def run_ctest(label, command, env, cwd):
+        assert label == "ctest" and env == host_env
+        subprocess.run(command, env=env, cwd=cwd, check=True)
+
+    ci["run_ctest"](run_ctest, build, root, root, "opencl", host_env, runtime)
+    assert (root / "ctest.xml").is_file() and not (build / "CMakePresets.json").exists()
+
+    boundary = Path(__file__).with_name("vram-tiers.py")
+    for options in ([], ["--archive-runtime"]):
+        def run_boundary(command, *, stdout, stderr, env):
+            assert command[:2] == [binary, "bench"] and command[command.index("--config") + 1] == os.devnull
+            assert env.get(key) == (value if options else os.environ.get(key)) and os.environ.get(key) != value
+            reject = command[command.index("--max-vram") + 1] == "137M"
+            stdout.write(b"including the VRAM buffer\n" if reject else b"[batch:gpu0] vram: peak 100 MiB\n")
+            return subprocess.CompletedProcess(command, int(reject))
+        with patch.object(sys, "argv", [str(boundary), str(binary), "0", "--logs", str(root), *options, "tiny:10"]), \
+             patch.object(subprocess, "run", run_boundary):
+            runpy.run_path(str(boundary), run_name="__main__")
+    assert (root / "tiny-rejection.log").is_file()
+
+if os.name == "nt":
+    print("Windows qualification lock, archive, runtime paths and VRAM boundary checks passed")
+    sys.exit(0)  # The failure-injection executables below use POSIX shebangs.
+
 # Exercise real qualification failure paths without GPU execution.
 with tempfile.TemporaryDirectory(prefix="xchplot2-result-check-") as directory:
     root = Path(directory)
@@ -156,10 +211,16 @@ import json, os, sys
 from pathlib import Path
 kind = sys.argv[1]
 failure = os.environ["CI_FAIL"]
+runtime = str(Path(os.environ["CI_CALLS"]).parent / "lib")
+assert os.environ["LD_LIBRARY_PATH"].split(os.pathsep)[0] == runtime
 with open(os.environ["CI_CALLS"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 if failure == kind:
     sys.exit(17)
+if kind == "bench" and failure == "boundary-runtime":
+    reject = sys.argv[sys.argv.index("-n") + 1] == "1"
+    print("including the VRAM buffer" if reject else "[batch:gpu0] vram: peak 100 MiB")
+    sys.exit(int(reject))
 if kind == "test":
     params = [*sys.argv[2:7], sys.argv[sys.argv.index("-m") + 1]]
     assert "--testnet" not in sys.argv and "-T" not in sys.argv
@@ -204,7 +265,17 @@ if kind == "verify":
         print(f"[verify] {count} full proofs validated")
 ''')
     ctest = commands / "ctest"
-    ctest.write_text('#!/bin/sh\n[ "$CI_FAIL" != ctest ]\n')
+    ctest.write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+runtime = str(Path(os.environ["CI_CALLS"]).parent / "lib")
+assert runtime not in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+if os.environ["ACPP_VISIBILITY_MASK"] == "ocl":
+    assert sys.argv[sys.argv.index("-LE") + 1] == "^cuda-required$"
+else:
+    assert "-LE" not in sys.argv
+sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
+''')
     smi = commands / "nvidia-smi"
     smi.write_text('#!/bin/sh\nprintf "<process_info><pid>123</pid><used_memory>3062 MiB</used_memory></process_info>\\n"\n')
     for executable in (inventory, binary, ctest, smi):
@@ -222,6 +293,7 @@ if kind == "verify":
     cases = (("inventory", "inventory", "CalledProcessError", 7),
              ("invalid", "inventory-validation", "ValueError", None),
              ("capacity", "capacity-validation", "ValueError", None),
+             ("boundary-runtime", "tiny", "CalledProcessError", 19),
              ("shared-vram", "capacity-validation", "ValueError", None),
              ("shared-physical", "capacity-validation", "ValueError", None),
              ("devices", "devices", "CalledProcessError", 17),
@@ -235,6 +307,7 @@ if kind == "verify":
              ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
              ("spill-rejection", "index-collection-max-tiny-unusable-spill", "RuntimeError", None),
              ("none", "complete", None, None),
+             ("opencl", "complete", None, None),
              ("shared-quick", "complete", None, None),
              ("correctness", "complete", None, None),
              ("group-always-tiled", "group-auto", "RuntimeError", None),
@@ -245,19 +318,20 @@ if kind == "verify":
              ("shared-correctness", "complete", None, None))
     for failure, stage, error_type, exit_code in cases:
         logs = root / failure
-        fixture = text.replace("backend=cuda", "backend=hip" if failure == "invalid" else "backend=cuda")
+        backend = "opencl" if failure == "opencl" else "cuda"
+        fixture = text.replace("backend=cuda", "backend=hip" if failure == "invalid" else f"backend={backend}")
         if failure == "capacity":
             fixture = fixture.replace(f"free_bytes={7900 * MIB}", f"free_bytes={500 * MIB}")
         if failure.startswith("shared-"):
             fixture = fixture.replace("memory_kind=dedicated", "memory_kind=shared")
         suite = ("physical" if failure == "shared-physical" else
-                 "vram" if failure in ("capacity", "shared-vram") else
+                 "vram" if failure in ("capacity", "shared-vram", "boundary-runtime") else
                  "correctness" if failure in ("correctness", "shared-correctness", "shared-low-host")
                  or failure.startswith("group-") else "quick")
         physical_args = ["--physical-vram-mib", "8192"] if suite == "physical" else []
         host_args = ["--max-host-ram-gib", "1"] if failure == "group-low-budget" else []
         result = subprocess.run([sys.executable, str(Path(__file__).with_name("gpu-ci.py")), str(build),
-                                 "--backend", "cuda", "--suite", suite,
+                                 "--backend", backend, "--suite", suite,
                                  "--binary", str(binary), "--logs", str(logs), "--scratch", str(root), *physical_args, *host_args],
             env=dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"],
                      CI_FAIL=failure, CI_INVENTORY=fixture, CI_CALLS=str(root / f"{failure}-calls.jsonl")),
@@ -271,7 +345,10 @@ if kind == "verify":
             assert "cannot measure dedicated GPU allocation peaks" in summary["memory_measurement"]
         assert summary["started_at"] and summary["finished_at"]
         assert (result.returncode != 0) == bool(error_type)
-        assert "3062 MiB" in (logs / "nvidia-smi-start.log").read_text()
+        if backend == "cuda":
+            assert "3062 MiB" in (logs / "nvidia-smi-start.log").read_text()
+        else:
+            assert not (logs / "nvidia-smi-start.log").exists()
         if error_type:
             assert summary["failure"]["type"] == error_type and summary["failure"]["message"]
             assert "3062 MiB" in (logs / "nvidia-smi-failure.log").read_text()

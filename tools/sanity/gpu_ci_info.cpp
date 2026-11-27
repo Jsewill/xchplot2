@@ -19,7 +19,7 @@ int main(int argc, char** argv)
     try {
         bool const group_pool = argc == 3 && std::string(argv[2]) == "--group-pool-k18";
         if (argc != 2 && !group_pool)
-            throw std::runtime_error("usage: gpu_ci_info cuda|hip|level_zero [--group-pool-k18]");
+            throw std::runtime_error("usage: gpu_ci_info cuda|hip|level_zero|opencl [--group-pool-k18]");
 #ifdef XCHPLOT2_GPU_CI_SYCL
         auto const devices = pos2gpu::list_gpu_devices();
 #else
@@ -45,6 +45,9 @@ int main(int argc, char** argv)
         if (backend != argv[1])
             throw std::runtime_error("Expected " + std::string(argv[1]) + ", found " + backend);
 #ifdef XCHPLOT2_GPU_CI_SYCL
+        if (devices.front().requires_explicit_index)
+            throw std::runtime_error("GPU qualification requires automatic dispatch. Integrated Intel Level Zero is "
+                                     "available for explicit device diagnostics only. Select another supported GPU backend.");
         if (backend == "hip") {
             // A standalone worker must read free VRAM before it owns a plotting queue.
             size_t available = 0, total = 0;

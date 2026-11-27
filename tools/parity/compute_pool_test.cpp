@@ -1,4 +1,5 @@
 #include "host/ComputePool.hpp"
+#include "host/PlotParameters.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -989,6 +990,29 @@ void batched_profiles(BrokerOptions options, TlsOptions const& owner_tls, TlsOpt
     RunningBroker running(options); auto endpoint = running.server.endpoint();
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     auto batch = offer("batch-profile", 49502); batch.capacity = {2, 2, 4096, 0};
+    auto generic = batch; generic.instance = "without-generation-profiles"; worker.register_worker(generic);
+    auto bounds = owner.open_owner("generation-parameters");
+    for (auto const& [k, strength] : {std::pair{18, 0}, {18, 1}, {18, 16}, {28, 18}})
+    {
+        auto request = task("impossible"); request.k = uint8_t(k); request.strength = uint8_t(strength);
+        auto invalid = profile(Kind::GenerateCpu); invalid.k = request.k; invalid.strength = request.strength;
+        auto advertised = batch; advertised.generation_profiles = {invalid};
+        permanent_rejects([&] { worker.register_worker(advertised); }, "compute broker: invalid generation resource profile");
+        permanent_rejects([&] { (void)owner.acquire(bounds, request); }, "compute broker: invalid compute task");
+        require(!owner.generation_hint(bounds, request), "unprofiled CPU reported capacity for impossible generation");
+    }
+    uint64_t sequence = 0;
+    for (auto const& [k, strength] : {std::pair{18, 15}, {28, 17}})
+    {
+        auto request = task("permitted-" + std::to_string(k), ++sequence); request.k = uint8_t(k); request.strength = uint8_t(strength);
+        auto lease = owner.acquire(bounds, request);
+        require(lease && worker.begin(*lease, lease->owner_identity), "unprofiled CPU rejected the highest supported strength");
+        worker.finish(*lease);
+    }
+    auto codec = pack_task("legacy-codec", ++sequence); codec.strength = 0;
+    auto encoded = owner.acquire(bounds, codec);
+    require(encoded && worker.begin(*encoded, encoded->owner_identity), "codec request required a generation strength");
+    worker.finish(*encoded); owner.close_owner(bounds); worker.unregister_worker(generic.instance);
     auto model = profile(Kind::GenerateCpu); model.member_host_bytes = 512; model.max_batch_members = 4;
     batch.generation_profiles = {model};
     auto invalid = batch; invalid.generation_profiles.push_back(model);
@@ -1932,7 +1956,7 @@ void persistent_control(BrokerOptions options, TlsOptions const& owner_tls, TlsO
     BrokerClient small_worker(endpoint, small_frames);
     auto profiled = offer("persistent", 49504);
     for (uint8_t k = 18; k <= 28; k += 2)
-        for (uint8_t strength = 0; strength <= 32; ++strength)
+        for (uint8_t strength = 2; pos2gpu::supported_plot_strength(k, strength); ++strength)
         { auto value = profile(Kind::GenerateCpu); value.k = k; value.strength = strength; profiled.generation_profiles.push_back(value); }
     profiled.capacity_revision = 2;
     small_worker.register_worker(profiled);
@@ -2012,7 +2036,7 @@ void compact_heartbeat(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     auto advertised = offer("heartbeat-original", 49506);
     for (uint8_t k = 18; k <= 28; k += 2)
-        for (uint8_t strength = 0; strength <= 32; ++strength)
+        for (uint8_t strength = 2; pos2gpu::supported_plot_strength(k, strength); ++strength)
         { auto value = profile(Kind::GenerateCpu); value.k = k; value.strength = strength; advertised.generation_profiles.push_back(value); }
     require(!worker.heartbeat(advertised.instance, 1), "unknown heartbeat registered a worker implicitly");
     worker.register_worker(advertised); auto before = worker.metrics();

@@ -40,9 +40,14 @@ void bind_replot_gpu(pos2gpu::GroupOptions& options, std::vector<pos2gpu::GpuDev
             !options.device_set || options.device == device.id : candidate(device.id) != options.replot_gpu_devices.end());
     };
     auto selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) { return device.auto_dispatchable && allowed(device); });
-    if (selected == devices.end()) selected = std::find_if(devices.begin(), devices.end(), allowed);
+    if (selected == devices.end()) selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) {
+        return allowed(device) && (!device.requires_explicit_index || options.device_set || !options.replot_gpu_devices.empty());
+    });
     if (selected == devices.end())
     {
+        resource_detail::require(std::none_of(devices.begin(), devices.end(), [&](auto const& device)
+            { return allowed(device) && device.requires_explicit_index; }),
+            "reviewed GPU requires an explicit device index for plotting");
         resource_detail::require(std::none_of(devices.begin(), devices.end(), [&](auto const& device)
             { return !device.physical_identity.empty() && matches(device.physical_identity); }),
             "the reviewed physical GPU is outside the selected devices");

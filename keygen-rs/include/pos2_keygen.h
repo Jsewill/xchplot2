@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -64,6 +65,10 @@ int pos2_keygen_derive_group(
     const uint8_t* pool_key_ptr, int pool_kind,
     uint8_t strength, uint8_t out_group_id[32],
     uint8_t* out_memo_buf, size_t* inout_memo_len);
+
+// Verify the saved pool, farmer and master keys against the recorded group.
+bool pos2_keygen_matches_memo(const uint8_t* memo, size_t memo_len,
+    uint8_t strength, const uint8_t group_id[32]);
 
 // Decode a Chia bech32m address ("xch1..." mainnet or "txch1..." testnet)
 // into a 32-byte puzzle hash. `address` must be a NUL-terminated C string.

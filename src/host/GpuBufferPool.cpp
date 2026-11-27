@@ -6,6 +6,7 @@
 // works regardless of which runtime is doing the allocations (SYCL +
 // CUDA host code share the same primary CUDA context).
 
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/GpuCleanup.hpp"
@@ -220,8 +221,8 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
 GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_device_bytes)
     : k(k_), strength(strength_), testnet(testnet_)
 {
+    validate_plot_parameters(k, strength);
     if (testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (k < 18 || k > 28 || (k & 1)) throw std::invalid_argument("k must be even in [18, 28]");
     sycl::queue& q = sycl_backend::queue();
     auto const sizes = sizing(k, testnet);
 

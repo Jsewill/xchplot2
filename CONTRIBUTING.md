@@ -280,8 +280,8 @@ runners.
 
 | Suite | When | Checks |
 | --- | --- | --- |
-| `quick` | Branch pushes; manual | All CTest tests, then k=18 CPU byte parity and 100 full-proof challenges for every tier and disk-spill variant |
-| `correctness` | Manual; shared GPU | All CTest tests, then k=28 CPU byte parity and full proofs for every tier and spill variant, with the production VRAM caps |
+| `quick` | Branch pushes and manual runs | CTest cases for the selected backend, then k=18 CPU byte parity and 100 full-proof challenges for every tier and disk-spill variant |
+| `correctness` | Manual runs on a shared GPU | CTest cases for the selected backend, then k=28 CPU byte parity and full proofs for every tier and spill variant, with the production VRAM caps |
 | `vram` | Daily, 04:17 UTC; manual | Quick CTest tests, three k=28 plots at each tier's budget, rejection 1 MiB below it, then k=28 CPU byte parity and full proofs for every tier and spill variant |
 | `physical` | Sunday, 07:47 UTC; manual | Actual 2/4/6/8 GiB capacity, every k=28 tier that fits, plus three uncapped auto-tier plots with full-proof verification |
 
@@ -293,7 +293,9 @@ require an isolated GPU; the summary records which policy ran. A correctness
 pass does not qualify memory usage.
 
 Integrated GPUs with shared host memory can run `quick` and `correctness`
-when their capacity permits. Their counters include CPU and cache activity,
+on backends supported by automatic dispatch when their capacity permits.
+The suite declines integrated Intel Level Zero before kernel execution.
+Shared-memory counters include CPU and cache activity,
 so `vram` and `physical` reject them. A runtime allocation cap does not qualify
 as a physical dedicated VRAM capacity.
 
@@ -306,6 +308,13 @@ reference hashes, and proof counts. Production k=28 checks and original log
 names remain intact. The baseline writes an official single-member `.gplot`; the boundary
 vectors write temporary raw-v2 members. PoS2 1.0 removes testnet-specific
 proof parameters.
+
+Archive runs of `correctness`, `vram`, and `physical` also compare k=22 group
+files to the CPU reference and validate full proofs on each selected path.
+Archive `correctness` records tiers exceeding the device's total capacity
+and requires enough free memory to test every tier it can support.
+CUDA lanes run native CUDA and portable parity tests. HIP, Level Zero, and
+OpenCL lanes run the portable tests and select their backend explicitly.
 
 By default, the default branch schedules both `main` and `cuda-only`, because
 [GitHub schedules run only on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
@@ -621,33 +630,47 @@ on OpenMP against the CPU reference, covering CUDA-enabled builds without
 an NVIDIA driver.
 Add `--sycl-probe build/release-linux/tools/sanity/hellosycl` to test kernel execution
 (use `build/release-windows/tools/sanity/hellosycl.exe` on Windows).
-For GPU qualification on Linux, run the existing GPU suite against the
-exact archive and its matching release build:
+For GPU qualification, use the exact archive and its matching build or
+retained qualification tools on the target operating system.
 
 ```bash
 python3 scripts/test/gpu-ci.py build/release-linux --backend cuda --suite quick \
     --archive build/release-linux/dist/ARCHIVE.tar.gz --logs /tmp/release-cuda
 ```
 
-The adjacent `ARCHIVE.tar.gz.sha256` must match, and the archive's
-`BUILDINFO.txt` must equal the build's file before any inventory or test
-executable runs. Keep the original release build's inventory and parity tools;
-a separately compiled build with a different source revision or toolchain
-cannot qualify the archive. Full binary-release jobs retain a separate
-`qualification-PLATFORM-ARCH` Actions artifact. Extract its tarball to a
+On Windows ARM64, run the OpenCL check with a supported adapter and CTest on `PATH`.
+
+```powershell
+python scripts/test/gpu-ci.py build/release-windows --backend opencl --suite correctness `
+    --archive D:/releases/ARCHIVE.zip --scratch D:/plot-test --logs D:/qualification
+```
+
+The archive must match its adjacent `.sha256` and the original build's
+`dist/ARCHIVE.sha256` or retained `candidate.sha256`. Its `BUILDINFO.txt`
+must also match before the inventory or tests run. Use the inventory and
+parity tools from the build that produced the archive. Full binary-release
+jobs retain a separate `qualification-PLATFORM-ARCH` Actions artifact. Extract its tarball to a
 directory on disk and pass that directory as the build argument. It contains
 the same build's test executables, CTest inventory, GPU probe, and candidate
 checksum. Use the public archive and checksum from that same workflow run.
 The packaged runtime libraries take precedence
 over installed toolchain libraries for these checks.
-Use `correctness` for k=28 archive byte comparisons and proofs on a shared GPU,
+Use `correctness` for k=22 and k=28 archive byte comparisons and proofs on a shared GPU,
 and record memory qualification separately. Run the `vram` and `physical` suites
-on isolated supported GPUs as described above
-for k=28, every fitting tier, and spill variants. Perform the required k=22
-byte comparisons and full proofs with the same extracted archive as well.
+on isolated supported GPUs as described above for memory limits and spill variants.
 The `--binary` option remains
 available for an already extracted executable, but does not record archive
 identity or enforce the matching `BUILDINFO.txt` check.
+
+The single-GPU suites exercise both pipeline roles on one adapter. On a host
+with two supported GPUs, identify their distinct physical IDs with
+`xchplot2 devices -v`. Run the matching `sycl_pipeline_parallel_parity`
+executable with `--batch --k 22 --dev-first 0 --dev-second 1`, substituting
+the visible indices. On a peer-capable pair, exercise device-memory handoff by running the same
+single-member manifest through the extracted CLI with `xchplot2 batch MANIFEST --devices 0,1
+--pipeline-plot --pipeline-peer-copy on` and compare the resulting plot
+against the CPU run in a separate output directory. Use `verify --full`
+on the GPU result.
 
 Keep `summary.json` and relevant inventory, parity, boundary, and proof logs
 in local qualification records or CI artifacts. Archive runs record the archive

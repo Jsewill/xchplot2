@@ -43,7 +43,7 @@ def replot_rpc_fixture(args):
     if mutation and not (root / "source-mutated").exists():
         source = Path(mutation["source"])
         claims = list(source.parent.glob(".xchplot2-retire-*/source-*"))
-        published = list(source.parent.glob("*.plot2"))
+        published = list(source.parent.glob("*.gplot"))
         trigger = ((mutation["when"] == "published" and endpoint == "get_plots" and published) or
                    (mutation["when"] == "claimed" and endpoint == "get_harvesters_summary" and claims))
         if mutation["change"] == "replacement":
@@ -145,7 +145,9 @@ def replot_rpc_fixture(args):
                               "plot_public_key": fixture.get("legacy_plot_public_keys", {}).get(str(path), FARMER)})
             if fixture.get("unloaded") or fixture.get("source_only"):
                 continue
-            replacements = sorted(directory.glob("*.plot2"))
+            replacements = sorted(directory.glob("*.gplot"))
+            if fixture.get("historical_discovery"):
+                replacements.extend(sorted(directory.glob("*.plot2")))
             for path in replacements[:1] if fixture.get("first_replacement_only") else replacements:
                 group, _, strength, members, meta, memo = header(path)
                 pooled = len(memo) == 224
@@ -182,6 +184,19 @@ def replot_rpc_fixture(args):
                                        "syncing": {} if fixture.get("farmer_syncing") else None,
                                        "last_sync_time": 0 if fixture.get("farmer_zero_sync") else 1.25,
                                        "plots": len(plots) if endpoint == "get_harvesters_summary" else plots}]}
+        for plot in plots:
+            if "size" not in plot:
+                continue
+            if fixture.get("packed_plots"):
+                plot.update(compression_level=0, plot_index=0, meta_group=plot.pop("collection", 0),
+                            group_size=plot.get("group_size", 1))
+            elif plot["size"] < 0x80:
+                plot.update(compression_level=0, group_plot_id=None, strength=None, meta_group=None, group_size=None)
+            else:
+                plot.update(group_plot_id=plot["plot_id"], strength=plot["size"] & 0x7f,
+                            meta_group=plot.pop("collection"), plot_id=None, size=None, compression_level=None)
+                if fixture.get("conflicting_group_id"):
+                    plot["plot_id"] = "a5" * 32
     else:
         raise AssertionError(endpoint)
     print(json.dumps({"success": True, **result}))
@@ -1306,7 +1321,7 @@ def check_farm_returning_drives(run, command, verify, root):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=30)
-        status = json.loads(run("status", second, "--inspect", "--json").stdout)
+        status = json.loads(run("status", second, "--inspect", "--max-host-ram", "64M", "--json").stdout)
         assert status["inspection_complete"] and [item["completed_members"] for item in status["destinations"]] == [8, 8]
         assert private_record(first, "grow-farm.plan").read_bytes() == private_record(second, "grow-farm.plan").read_bytes()
         for path in [*first.glob("*.gplot"), *second.glob("*.gplot")]:
@@ -1535,8 +1550,21 @@ def check(binary, root, reference=None, suite="all"):
     assert "per-plot spread:" in detailed.stderr and "progress:" not in detailed.stderr
     assert "progress:" in quiet.stderr and "steady-state:" in quiet.stderr and "warmup:" not in quiet.stderr
     assert all("test-only" in result.stderr and "test-size rate" in result.stderr for result in (measured, detailed, quiet))
+    if hasattr(os, "sched_getaffinity"):
+        inherited = os.sched_getaffinity(0)
+        try:
+            os.sched_setaffinity(0, {min(inherited)})
+            cpu_rows = [line for line in run("devices", "-v").stdout.splitlines() if "[cpu" in line]
+            assert len(cpu_rows) == 1 and re.search(r"\b1 threads?\b", cpu_rows[0]), cpu_rows
+            for count in ("auto", "max"):
+                restricted = bench.copy()
+                restricted[restricted.index("--cpu-workers") + 1] = count
+                report = json.loads(run(*restricted).stdout)
+                assert report["queue_plots"] == 1 and len(report["passes"][0]["workers"]) == 1, report
+        finally:
+            os.sched_setaffinity(0, inherited)
     assert not list(bench_dir.iterdir())
-    print("PASS command help, inventory and benchmark verbosity, independent progress and JSON fields", flush=True)
+    print("PASS command help, CPU affinity, inventory and benchmark verbosity, independent progress and JSON fields", flush=True)
 
     preview = root / "preview"
     preview_peer = root / "preview peer"
@@ -1868,6 +1896,13 @@ def check(binary, root, reference=None, suite="all"):
     run(*plot, "--group-members", 0, code=1)
     for path in paths:
         verify(path)
+    run("grow", paths[1], "--max-members", 4, *construction)
+    grown = digest(paths[1]), paths[1].stat().st_ctime_ns
+    for recovery in ((*plot, "--resume"), ("batch", job, "--resume", *construction, "--quiet")):
+        paths[0].unlink()
+        run(*recovery)
+        assert header(paths[1])[3] == 4 and (digest(paths[1]), paths[1].stat().st_ctime_ns) == grown
+        assert digest(paths[0]) == before[paths[0]] and job.read_bytes() == saved
     fresh = run(*plot)
     assert not set(fresh.stdout.splitlines()) & set(map(str, paths)), "new jobs reused plot identities"
     print("PASS file counts, membership, private manifests, fresh identities, resume and full proofs", flush=True)
@@ -2105,6 +2140,7 @@ def check(binary, root, reference=None, suite="all"):
     assert not (root / "missing.gplot").exists()
 
     # Reject a corrupt saved identity before changing any peer output.
+    before = {path: digest(path) for path in paths}
     corrupted = root / "mismatch.tsv"
     rows[0][5] = "cc" * 32
     corrupted.write_text("\n".join(" ".join(json.dumps(word, ensure_ascii=False) if index in (6, 7, 8) else word
@@ -2761,7 +2797,12 @@ def check_replot(binary, root, reference=None):
                 time.sleep(0.05)
             else:
                 raise AssertionError(("slow farming observations did not pause construction", text))
-            assert process.wait(timeout=180) == 0, health_log.read_text(encoding="utf-8")
+            try:
+                status = process.wait(timeout=180)
+            except subprocess.TimeoutExpired as error:
+                raise AssertionError("protected migration did not finish after the slow observation:\n" +
+                                     health_log.read_text(encoding="utf-8")) from error
+            assert status == 0, health_log.read_text(encoding="utf-8")
         finally:
             if process.poll() is None:
                 process.kill()
@@ -2770,7 +2811,7 @@ def check_replot(binary, root, reference=None):
     assert "migration resource admission resumed" in health and SEED not in health, health
     assert private_record(automatic, "grow-replot.review").read_bytes() == prepared_automatic
     assert not (automatic / "legacy.plot").exists() and digest(source) == source_hash
-    automatic_output, = automatic.glob("*.plot2")
+    automatic_output, = automatic.glob("*.gplot")
     run("verify", automatic_output, "--full", "--trials", 100)
     flags()
     print("PASS automatic migration limits, live farming pause/recovery, private resume and full proofs", flush=True)
@@ -2829,7 +2870,7 @@ def check_replot(binary, root, reference=None):
                 assert waiting.poll() is None, waiting_log.read_text(encoding="utf-8")
                 assert time.monotonic() < until, "direct replot did not retain its published replacement while waiting"
                 time.sleep(0.1)
-            publications = list(direct.glob("*.plot2"))
+            publications = list(direct.glob("*.gplot"))
             assert 1 <= len(publications) <= 2 and digest(direct / "legacy.plot") == source_hash
             published_hash = digest(publications[0])
             assert not list(direct.rglob("*.building")), "farming confirmation retained construction scratch"
@@ -2841,7 +2882,7 @@ def check_replot(binary, root, reference=None):
                 waiting.terminate()
                 waiting.wait(timeout=30)
     assert not (direct / "legacy.plot").exists() and private_record(direct, "grow-farm.plan").is_file()
-    direct_paths = list(direct.glob("*.plot2"))
+    direct_paths = list(direct.glob("*.gplot"))
     assert len(direct_paths) == 2 and digest(prepared) == prepared_hash
     for path in direct_paths:
         run("verify", path, "--full", "--trials", 100)
@@ -2934,7 +2975,7 @@ def check_replot(binary, root, reference=None):
             state = await_queue(process, lambda value: len(value["queued_outputs"]) == 2 and
                                 all(item["published"] for item in value["queued_outputs"]))
             assert state["controller_authority"]["available"] and state["pending_output_limit"] == 3
-            healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.plot2")}
+            healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.gplot")}
             assert len(healthy_hashes) == 2 and digest(parked / "legacy.plot") == source_hash
             run("pause", "--from-plan", queue_review)
             await_queue(process, lambda value: value["effective_control"] == "paused")
@@ -2981,14 +3022,14 @@ def check_replot(binary, root, reference=None):
             assert completed["completed_farmable_replacements"] == 5
             assert completed["unconfirmed_outputs"] <= completed["pending_output_limit"]
             assert not queue_dirs[0].exists() and digest(parked / "legacy.plot") == source_hash
-            healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.plot2")}
+            healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.gplot")}
             assert len(healthy_hashes) == 5
             queue_flags(farmer_unloaded=True)
             parked.rename(queue_dirs[0])
             bounded = await_queue(process, lambda value: value["unconfirmed_outputs"] == value["pending_output_limit"] and
                                   value["active_published"] and all(item["published"] for item in value["queued_outputs"]))
             assert bounded["outstanding_predelete_bytes"] == 0 and digest(queue_source) == source_hash
-            assert sum(len(list(path.glob("*.plot2"))) for path in queue_dirs) == 8
+            assert sum(len(list(path.glob("*.gplot"))) for path in queue_dirs) == 8
             run("drain", "--from-plan", queue_review)
             await_queue(process, lambda value: value["effective_control"] == "draining")
             assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
@@ -3007,8 +3048,8 @@ def check_replot(binary, root, reference=None):
     assert not queue_source.exists() and all(private_record(path, "grow-farm.plan").exists() for path in queue_dirs)
     assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
     for path in queue_dirs:
-        assert len(list(path.glob("*.plot2"))) == 5
-        for output in path.glob("*.plot2"):
+        assert len(list(path.glob("*.gplot"))) == 5
+        for output in path.glob("*.gplot"):
             run("verify", output, "--full", "--trials", 100)
     print("PASS bounded migration queue, publication crash recovery, missing/returning drives, controls and full proofs", flush=True)
     # Complete the same synthetic envelope through guided stable-ID settings.
@@ -3260,7 +3301,12 @@ def check_replot(binary, root, reference=None):
     assert review["verification_policy"]["mode"] == "strict" and review["batches"][0]["full_proof_required"]
     legacy_review = directory / "legacy strict migration.plan"
     legacy_rows = farming_plan_rows(review_file.read_bytes()[:-65])
-    assert legacy_rows[0] == b"ordinary-group-replot-review-v3\n"
+    assert legacy_rows[0] == b"ordinary-group-replot-review-v5\n" and legacy_rows.pop() == b"0\n"
+    # Exercise the current reader against an original review that allowed the
+    # historical publication name, including its interruption before receipt.
+    legacy_rows[0] = b"ordinary-group-replot-review-v3\n"
+    historical_body = b"".join(legacy_rows)
+    review_file.write_bytes(historical_body + hashlib.sha256(historical_body).hexdigest().encode() + b"\n")
     if durable_root:
         legacy_rows[0] = b"ordinary-group-replot-review-v2\n"
     else:
@@ -3273,7 +3319,7 @@ def check_replot(binary, root, reference=None):
     assert legacy_metadata["verification_policy"]["mode"] == "strict"
     assert legacy_metadata["batches"][0]["full_proof_required"] and snapshot(farm) == before
     final = Path(review["batches"][0]["path"])
-    assert final.suffix == ".plot2" and review["job_id"] in final.name
+    assert final.suffix == ".gplot" and review["job_id"] in final.name
     assert SEED not in review_file.read_text(encoding="utf-8")
     # Compatible old records may contain trailing whitespace. A successor must
     # retain the exact original checksummed body, rather than canonicalizing it.
@@ -3387,11 +3433,13 @@ def check_replot(binary, root, reference=None):
                                 encoding="utf-8")
         batched = run("batch", ordinary_job, "--resume", "--devices", "cpu", "--compute", "off", code=2)
         assert "migration-managed directory" in batched.stderr
-        orphan = directory / final.name
-        ordinary_job.write_text(ordinary_job.read_text(encoding="utf-8").replace(json.dumps(str(farm), ensure_ascii=False),
-                                json.dumps(str(directory), ensure_ascii=False)).replace("ordinary.gplot", orphan.name), encoding="utf-8")
-        batched = run("batch", ordinary_job, "--devices", "cpu", "--compute", "off", code=2)
-        assert "migration groups are immutable" in batched.stderr and not orphan.exists()
+        guarded_job = ordinary_job.read_text(encoding="utf-8").replace(json.dumps(str(farm), ensure_ascii=False),
+                                                                     json.dumps(str(directory), ensure_ascii=False))
+        for suffix in (".gplot", ".plot2"):
+            orphan = (directory / final.name).with_suffix(suffix)
+            ordinary_job.write_text(guarded_job.replace("ordinary.gplot", orphan.name), encoding="utf-8")
+            batched = run("batch", ordinary_job, "--devices", "cpu", "--compute", "off", code=2)
+            assert "migration groups are immutable" in batched.stderr and not orphan.exists()
     rollover_reference = reference.with_name("pos2_pr118_grow") if reference else None
     if rollover_reference and rollover_reference.is_file():
         rolled = subprocess.run([str(rollover_reference), str(farm), "--resume", "-k", "18", *keys,
@@ -3516,7 +3564,20 @@ def check_replot(binary, root, reference=None):
     # Native publication precedes the durable published stamp. Preserve that
     # supported rename recovery, then advance the journal before testing stale
     # successor refusal; readiness has not yet been acknowledged.
+    # A pre-receipt rename from an older executable is still authorized by
+    # the verified stage. Refuse conflicting names, then recover the same inode.
+    legacy_final = final.with_suffix(".plot2")
+    final.rename(legacy_final)
+    old_inode = legacy_final.stat().st_ino
+    final.write_bytes(b"occupied")
+    conflict = run(*execute, code=2)
+    assert "both migration publication names" in conflict.stderr
+    assert final.read_bytes() == b"occupied" and digest(legacy_final) == replacement_hash and digest(source) == source_hash
+    final.unlink()
+    flags(historical_discovery=True)
     run(*execute, point="replot-journal-one-published", code=86)
+    flags()
+    assert not legacy_final.exists() and final.stat().st_ino == old_inode
     before_status = migration_snapshot()
     published_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
     assert published_status["active_published"] and not published_status["active_ready_history"]
@@ -3541,17 +3602,25 @@ def check_replot(binary, root, reference=None):
 
     # A real sealed replacement must remain intact during both retryable
     # outages and permanent mismatches. Saved reviews cannot bypass live checks.
-    for failure in ("unloaded", "wrong_key", "inactive", "stale", "farmer_disconnected", "farmer_unloaded",
+    for failure in ("unloaded", "wrong_key", "conflicting_group_id", "inactive", "stale", "farmer_disconnected", "farmer_unloaded",
                     "farmer_syncing", "farmer_mismatch", "solver_stopped", "solver_disconnected", "pool_external"):
         flags(**{failure: True})
-        if failure in ("wrong_key", "inactive", "pool_external"):
+        if failure in ("wrong_key", "conflicting_group_id", "inactive", "pool_external"):
             run(*execute, code=2)
         else:
             wait_for_service(*execute)
         assert digest(source) == source_hash and digest(final) == replacement_hash
         assert not private_record(farm, "grow-farm.plan").exists()
-    flags()
+    flags(packed_plots=True)
     run(*execute, point="replot-replacement-ready", code=86)
+    offline = farm.with_name("historical publication offline")
+    farm.rename(offline)
+    try:
+        fenced = run(*execute, code=2)
+        assert "reconnect the historical migration destination" in fenced.stderr
+        assert digest(offline / source.name) == source_hash and digest(offline / final.name) == replacement_hash
+    finally:
+        offline.rename(farm)
     run(*execute, point="replot-retirement-intent", code=86)
     assert digest(source) == source_hash
     flags(farmer_disconnected=True)
@@ -3621,7 +3690,7 @@ def check_replot(binary, root, reference=None):
     assert found and int(found[1]) > 0
     assert header(final)[3] == 1
     run("fill", farm, "--resume", "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet")
-    assert digest(final) == replacement_hash and list(farm.glob("*.plot2")) == [final]
+    assert digest(final) == replacement_hash and list(farm.glob("*.gplot")) == [final]
     if reference:
         group, k, strength, count, meta, memo = header(final)
         fragments = directory / "reference fragments"
@@ -3733,7 +3802,7 @@ def check_replot(binary, root, reference=None):
     assert chain_second["parent_policy_digest"] == chain_first["successor_digest"]
     assert chain_second["origin_review_digest"] == chain_first["origin_review_digest"] and chain_second["completed_replacements"] == 1
     successor_text = chain_second_file.read_text(encoding="utf-8")
-    assert sum(successor_text.count("ordinary-group-replot-review-v" + version) for version in ("1", "2", "3", "4")) == 1
+    assert successor_text.count("ordinary-group-replot-review-v") == 1
     embedded_origin = shlex.split(farming_plan_rows(chain_second_file.read_bytes()[:-65])[1].decode("utf-8"))[0].encode("utf-8")
     assert embedded_origin == chain_review_file.read_bytes()[:-65]
     assert hashlib.sha256(embedded_origin).hexdigest() == chain_second["origin_review_digest"]
@@ -3971,7 +4040,7 @@ def check_replot(binary, root, reference=None):
             assert (target / "source-mutated").read_text(encoding="utf-8") == change
             failure = (refused.stdout + refused.stderr).lower()
             if change == "replacement":
-                assert list(guarded_farm.glob("*.saved")) and not list(guarded_farm.glob("*.plot2")), failure
+                assert list(guarded_farm.glob("*.saved")) and not list(guarded_farm.glob("*.gplot")), failure
             else:
                 assert "reader" in failure or "scope" in failure, failure
             claims = list(guarded_farm.glob(".xchplot2-retire-*/source-*"))
@@ -4421,7 +4490,7 @@ def check_replot(binary, root, reference=None):
     assert not automatic_setup["resource_preparation"]["missing"], automatic_setup["resource_preparation"]
     run("fill", *automatic_options, *keys, point="replot-job-prepared", code=86)
     run("fill", automatic_compute, "--devices", cpu_node)
-    automatic_output, = automatic_compute.glob("*.plot2")
+    automatic_output, = automatic_compute.glob("*.gplot")
     assert not (automatic_compute / "legacy.plot").exists()
     run("verify", automatic_output, "--full", "--trials", 100)
     print("PASS automatic enrolled-compute setup, default limits, saved selections and full proofs", flush=True)

@@ -6427,7 +6427,8 @@ void replot_publication_names(fs::path const& root, Members input)
     auto const before = contents(ordinary); auto const job = std::string(64, 'a');
     auto const published = group_path(directory, 0, job); fs::rename(ordinary, published);
     auto const saved = snapshot(published, 0);
-    require(saved.published_plot2 && group_tools::hex(saved.publication_job) == job && group_output_path(directory, saved) == published &&
+    require(saved.migration_output && !saved.legacy_plot2 && published.extension() == ".gplot" &&
+        group_tools::hex(saved.publication_job) == job && group_output_path(directory, saved) == published &&
         rollover_entry(directory, published, 512 * mib) == 0 && contents(published) == before,
         "migration publication changed bytes or lost its canonical name");
     Arguments args; args.max_ram = 512 * mib; args.workers = 1; args.max_groups = 4; args.max_total_members = 8; args.headroom = 0;
@@ -6451,6 +6452,12 @@ void replot_publication_names(fs::path const& root, Members input)
     fs::copy_file(published, ordinary); rejected = false;
     try { check_outputs(directory, std::span(&saved, 1), args.max_ram); } catch (std::runtime_error const&) { rejected = true; }
     require(rejected, "ordinary and published aliases for one ordinal were accepted");
+    auto const legacy = group_path(directory, 0, job, true); fs::rename(published, legacy);
+    auto const previous = snapshot(legacy, 0);
+    require(previous.migration_output && previous.legacy_plot2 && legacy.extension() == ".plot2" &&
+        group_output_path(directory, previous) == legacy && migration_group_path(directory, 0, job) == legacy &&
+        migration_group_path(directory, 0, job, true) == published && rollover_entry(directory, legacy, args.max_ram) == 0,
+        "legacy migration output lost its exact publication spelling");
 }
 
 void farming_parallel_audits(fs::path const& root, Members input)

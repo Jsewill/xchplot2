@@ -11,6 +11,7 @@
 #include "host/VramBudget.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/HostPinnedPool.hpp"
+#include "host/PlotParameters.hpp"
 #include "host/HostRamPolicy.hpp"  // plan_host_ram_spill — the spill budget policy
 #include "host/MultiGpuPlotPipeline.hpp"        // --shard-plot path (Phase 2.2+)
 #include "host/MultiGpuPipelineParallel.hpp"   // --pipeline-plot path (Phase 2.1d)
@@ -1378,7 +1379,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
         // Pin before allocating tables or creating lanes so first-touch memory
         // and workers stay on the selected node. Restore the caller's mask on exit.
         ScopedThreadAffinity affinity_restore;
-        auto const nodes = host_numa_nodes();
+        auto const nodes = available_numa_nodes();
         if (nodes.size() > 1) {
             int const want = cpu_numa_node(device_id);
             for (auto const& n : nodes) {
@@ -1815,7 +1816,11 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 }
                 return streaming_tiny_host_bytes(pool_k);
             };
-            size_t const host_required = host_need(tier);
+            auto const configured_host_need = [&](Tier which) {
+                return host_bytes_with_drain_slots(host_need(which), cap_entries,
+                                                   GpuBufferPool::kNumPinnedBuffers, num_pinned_slots);
+            };
+            uint64_t const host_required = configured_host_need(tier);
 
             // A forced tier that costs MORE host RAM than the auto-pick is
             // worth saying out loud: --tier tiny is the obvious reach for "use
@@ -1826,7 +1831,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                     (vram_fits(mem.free_bytes, compact_peak, margin)) ? Tier::Compact :
                     (vram_fits(mem.free_bytes, minimal_peak, margin)) ? Tier::Minimal :
                                                                 Tier::Tiny;
-                size_t const auto_host = host_need(auto_tier);
+                size_t const auto_host = configured_host_need(auto_tier);
                 if (tier != auto_tier && host_required > auto_host) {
                     std::fprintf(stderr,
                         "%s --tier %s needs ~%.2f GiB of HOST RAM; %s also fits "
@@ -1999,7 +2004,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 // both, or a user who measures 7.26 GiB against a modelled
                 // "5.33 GiB" concludes the tool lied to them.
                 HostRamSpillInputs pin;
-                pin.host_required  = host_required;
+                pin.host_required  = host_need(tier);
                 pin.cap_entries    = cap_entries;
                 pin.budget         = B;
                 pin.tier_tiny      = tier_tiny;
@@ -2130,9 +2135,8 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                           "existing, writable directory on real disk with room "
                           "to spare to enable it.";
                 } else if (auto_unreachable) {
-                    why = " Automatic disk-offload cannot close this gap: with "
-                          "every routable table spilled and the D2H drain cut to "
-                          "one slot, tier " + std::string(tier_name(tier)) +
+                    why = " Automatic disk-offload cannot close this gap. With every routable "
+                          "table spilled at the minimum allowed D2H drain depth, tier " + std::string(tier_name(tier)) +
                           " still needs ~" +
                           std::to_string(to_gib(auto_floor_bytes)).substr(0, 5) +
                           " GiB.";
@@ -2154,9 +2158,9 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                     " GiB total. This is host memory, not VRAM — and a LOWER "
                     "--tier costs MORE of it, not less: plain needs the least "
                     "(~" +
-                    std::to_string(to_gib(streaming_plain_host_bytes(pool_k))).substr(0, 5) +
+                    std::to_string(to_gib(configured_host_need(Tier::Plain))).substr(0, 5) +
                     " GiB), tiny the most (~" +
-                    std::to_string(to_gib(streaming_tiny_host_bytes(pool_k))).substr(0, 5) +
+                    std::to_string(to_gib(configured_host_need(Tier::Tiny))).substr(0, 5) +
                     " GiB). The requirement is fixed for PoS2's k=28." + why +
                     " Otherwise close what else is holding RAM, or plot on a "
                     "host with more. (--reserve-ram tunes the "
@@ -3308,10 +3312,8 @@ int cpu_target_for_gpu_rate(double s_gpu_seconds)
 //   0                   : none.
 //   N > 0               : exactly N per node, still RAM-trimmed.
 //
-// Never throws: batch_worker_count() calls this from outside the CLI's try block
-// (cli.cpp), so a throw here would terminate instead of printing.
 int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::size_t gpu_count,
-                         std::vector<NumaNode> const& nodes,
+                         std::vector<NumaNode> const& nodes, std::vector<int>& node_limits,
                          std::string* note)
 {
     int const asked = opts.cpu_workers;
@@ -3321,8 +3323,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
     bool const is_max  = (asked == kCpuWorkersMax);
     if (asked < 0 && !is_auto && !is_max) return 0;  // unknown sentinel: be safe
 
-    unsigned const hc = std::thread::hardware_concurrency();
-    int const host_cores = static_cast<int>(hc ? hc : 8);
+    int const host_cores = int(std::max(1u, available_cpu_threads()));
     // A node only reports an empty cpu list when the kernel has no NUMA sysfs at
     // all (host_numa_nodes then synthesises one node meaning "the machine"). A
     // single-node CONFIG_NUMA host — the common case — DOES list its cpus, so
@@ -3336,17 +3337,15 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
     // only one entitled to change its mind about the answer.
     bool const gpu_peer = gpu_count > 0;
     int knee = 0;
-    for (auto const& n : nodes) knee += cpu_worker_auto_count(node_cores(n), gpu_peer);
-
-    // Pre-RAM target: auto → the summed per-node knee; max → the HOST core count
-    // (each worker already fans out to every core, so more than that is pure
-    // oversubscription — at k=22 RAM alone would permit ~500, and that cap is
-    // about the machine, so it is not multiplied by the node count); N → N on
-    // each node. RAM trims all of them further.
-    long const target = is_auto ? static_cast<long>(knee)
-                      : is_max  ? static_cast<long>(host_cores)
-                                : static_cast<long>(asked) *
-                                      static_cast<long>(nodes.size());
+    uint64_t total = 0;
+    for (auto const& node : nodes) {
+        auto const cores = node_cores(node);
+        auto const automatic = cpu_worker_auto_count(cores, gpu_peer);
+        knee += automatic;
+        node_limits.push_back(is_auto ? automatic : is_max ? cores : asked);
+        total += unsigned(node_limits.back());
+    }
+    int const target = int(std::min<uint64_t>(total, INT_MAX));
 
     auto gib = [](std::uint64_t b) {
         char buf[32];
@@ -3362,7 +3361,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
         // The probe failed (no /proc/meminfo? a kernel older than 3.14?). Do not
         // silently drop the CPU over a failure to READ memory — grant the knee
         // (auto/max) or the exact N, and say so.
-        int const n = (is_auto || is_max) ? knee : static_cast<int>(target);
+        int const n = (is_auto || is_max) ? knee : target;
         if (note) {
             *note = "could not read host memory — running " + std::to_string(n) +
                     " CPU worker(s) ungated (each needs ~" +
@@ -3374,8 +3373,8 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
 
     auto const ceiling = cpu_budget_ceiling(opts, k, strength, gpu_count);
     auto const budget = cpu_budget_bytes(available, ceiling, k, gpu_count);
-    long const ram_fits = static_cast<long>(std::min<uint64_t>(budget / per_worker, LONG_MAX));
-    int const fits = static_cast<int>(std::max(0L, std::min(target, ram_fits)));
+    int const ram_fits = int(std::min<uint64_t>(budget / per_worker, INT_MAX));
+    int const fits = std::min(target, ram_fits);
 
     if (note) {
         auto reserves = [&](std::string& s) {
@@ -3459,17 +3458,9 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
 
 std::uint64_t cpu_worker_peak_bytes(int k, int strength)
 {
-    if (k < 18 || k > 28 || k % 2 || strength < 2 || strength > std::min(17, k - 3)) return 0;
-    // On a multi-node host a worker may be rebound to any selected node.
-    // A single-node worker keeps the enclosing process's affinity.
-    const auto affinity = current_thread_cpus();
-    unsigned threads = unsigned(affinity.size());
-    if (threads) {
-        const auto nodes = host_numa_nodes();
-        if (nodes.size() > 1)
-            for (const auto& node : nodes) threads = std::max(threads, unsigned(node.cpus.size()));
-    }
-    return cpu::worker_peak(unsigned(k), threads, unsigned(strength));
+    validate_plot_parameters(k, strength);
+    // Workers may narrow the inherited affinity to a selected NUMA node.
+    return cpu::worker_peak(unsigned(k), std::max(1u, available_cpu_threads()), unsigned(strength));
 }
 
 std::vector<std::string> worker_labels(std::vector<int> const& device_ids)
@@ -3502,6 +3493,7 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        std::string*        gate_note,
                                        std::vector<std::string>* rejected)
 {
+    validate_plot_parameters(k, strength);
     std::vector<int> device_ids;
     if (opts.use_all_devices) {
         // "gpu"/"all" means every card fit for AUTOMATIC dispatch -- the tiny
@@ -3605,7 +3597,7 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // CPU yields an empty list, and everything below is then a no-op.
     std::vector<NumaNode> cpu_nodes;
     if (opts.cpu_selected()) {
-        auto const topo = host_numa_nodes();  // never empty; see NumaTopology.hpp
+        auto const topo = available_numa_nodes();
         if (opts.use_all_cpu_nodes || opts.cpu_node_ids.empty()) {
             cpu_nodes = topo;
         } else {
@@ -3621,8 +3613,7 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                     // asked is the kind of thing nobody notices until the
                     // throughput number is unexplainable.
                     *gate_note = "no NUMA node " + std::to_string(want) +
-                                 " on this host (it has " +
-                                 std::to_string(topo.size()) + ") — ignoring cpu" +
+                                 " available to this process — ignoring cpu" +
                                  std::to_string(want);
                 }
             }
@@ -3633,16 +3624,21 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // no idea several of them share a socket, because what they share (cores,
     // memory bandwidth) is not something it arbitrates. Resolved per node
     // (auto/max/exact) and RAM-trimmed host-wide.
+    std::vector<int> node_limits;
     int const cpu_count =
-        cpu_workers_that_fit(opts, k, strength, gpu_count, cpu_nodes, gate_note);
+        cpu_workers_that_fit(opts, k, strength, gpu_count, cpu_nodes, node_limits, gate_note);
 
     // Round-robin across the selected nodes rather than filling one at a time:
     // the RAM trim is host-wide, so when it cuts the total the survivors should
     // still be spread over the sockets instead of piling onto node 0 — which is
     // the arrangement the pinning exists to avoid.
-    for (int i = 0; i < cpu_count && !cpu_nodes.empty(); ++i) {
-        device_ids.push_back(
-            cpu_device_id(cpu_nodes[static_cast<std::size_t>(i) % cpu_nodes.size()].node_id));
+    int placed = 0;
+    for (int round = 0; placed < cpu_count; ++round) {
+        for (size_t i = 0; i < cpu_nodes.size() && placed < cpu_count; ++i) {
+            if (round >= node_limits[i]) continue;
+            device_ids.push_back(cpu_device_id(cpu_nodes[i].node_id));
+            ++placed;
+        }
     }
     return device_ids;
 }

@@ -85,6 +85,46 @@ fn compute_plot_group_id_v2(strength: u8, plot_pk: &PublicKey, pool_key: &[u8]) 
     group.finalize().into()
 }
 
+fn group_id_for_master(
+    master: &SecretKey,
+    farmer_pk: &PublicKey,
+    pool_key: &[u8],
+    strength: u8,
+) -> [u8; 32] {
+    let local_pk = master_sk_to_local_sk(master).public_key();
+    let plot_pk = generate_plot_public_key(&local_pk, farmer_pk);
+    compute_plot_group_id_v2(strength, &plot_pk, pool_key)
+}
+
+/// Check that a saved farming memo contains the keys for its recorded group.
+///
+/// # Safety
+/// The memo and ID must point to `memo_len` and 32 readable bytes respectively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pos2_keygen_matches_memo(
+    memo: *const u8,
+    memo_len: usize,
+    strength: u8,
+    group_id: *const u8,
+) -> bool {
+    if memo.is_null() || group_id.is_null() || !matches!(memo_len, 112 | 128) {
+        return false;
+    }
+    let memo = unsafe { std::slice::from_raw_parts(memo, memo_len) };
+    let (pool, keys) = memo.split_at(memo_len - 80);
+    if pool.len() == 48 && PublicKey::from_bytes(pool.try_into().unwrap()).is_err() {
+        return false;
+    }
+    let Ok(farmer) = PublicKey::from_bytes(keys[..48].try_into().unwrap()) else {
+        return false;
+    };
+    let Ok(master) = SecretKey::from_bytes(keys[48..].try_into().unwrap()) else {
+        return false;
+    };
+    group_id_for_master(&master, &farmer, pool, strength)
+        == unsafe { *(group_id as *const [u8; 32]) }
+}
+
 /// Derives a v2 plot's plot_id and memo from caller-supplied keys.
 ///
 /// Inputs:
@@ -205,12 +245,7 @@ pub unsafe extern "C" fn pos2_keygen_derive_group(
     };
 
     let master_sk = SecretKey::from_seed(seed);
-    let local_sk = master_sk_to_local_sk(&master_sk);
-    let local_pk = local_sk.public_key();
-
-    let plot_pk = generate_plot_public_key(&local_pk, &farmer_pk);
-
-    let group_id = compute_plot_group_id_v2(strength, &plot_pk, pool_key_slice);
+    let group_id = group_id_for_master(&master_sk, &farmer_pk, pool_key_slice, strength);
 
     let master_sk_bytes = master_sk.to_bytes();
     let memo_len = pool_key_slice.len() + 48 /* farmer_pk */ + master_sk_bytes.len();
@@ -623,6 +658,14 @@ mod tests {
                 },
                 POS2_OK
             );
+            assert!(unsafe {
+                pos2_keygen_matches_memo(group_memo.as_ptr(), group_len, 2, group_id.as_ptr())
+            });
+            let mut damaged = group_memo;
+            damaged[group_len - 1] ^= 1;
+            assert!(!unsafe {
+                pos2_keygen_matches_memo(damaged.as_ptr(), group_len, 2, group_id.as_ptr())
+            });
             let master = SecretKey::from_seed(&seed);
             let plot_pk =
                 generate_plot_public_key(&master_sk_to_local_sk(&master).public_key(), &farmer);

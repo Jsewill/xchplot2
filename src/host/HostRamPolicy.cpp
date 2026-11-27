@@ -74,6 +74,13 @@ constexpr Passes kT3Passes         {1, 1};
 
 }  // namespace
 
+uint64_t host_bytes_with_drain_slots(uint64_t baseline_bytes, uint64_t cap_entries,
+                                   int baseline_slots, int pinned_slots)
+{
+    auto const credit = slots_freed(baseline_slots, pinned_slots) * cap_entries * sizeof(uint64_t);
+    return baseline_bytes - std::min<uint64_t>(baseline_bytes, credit);
+}
+
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
 {
     HostRamSpillPlan out;
@@ -82,7 +89,8 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     uint64_t const table4 = uint64_t(4) * in.cap_entries;  // a 4-B/entry table
     uint64_t const B      = in.budget;                     // 0 == "min"
 
-    uint64_t est            = in.host_required;
+    uint64_t est = host_bytes_with_drain_slots(in.host_required, in.cap_entries,
+                                              in.baseline_slots, in.pinned_slots);
     uint64_t routable_total = 0;
 
     // Route LARGEST-FIRST (every 8-B table before the 4-B one) and stop as
@@ -140,18 +148,14 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
             --out.pinned_slots;
             est -= std::min<uint64_t>(table8, est);
         }
-    } else {
-        est -= std::min<uint64_t>(
-            slots_freed(in.baseline_slots, out.pinned_slots) * table8, est);
     }
     out.drain_freed =
         slots_freed(in.baseline_slots, out.pinned_slots) * table8;
 
-    // The reachable floor spills every routable table AND keeps a single
-    // drain slot — that is the most this policy can do. Independent of the
-    // budget, so it is meaningful even when the budget is unreachable.
+    // The floor spills every routable table and honors a forced drain count.
+    int const minimum_slots = in.forced_slots ? in.pinned_slots : 1;
     uint64_t const reachable =
-        routable_total + slots_freed(in.baseline_slots, 1) * table8;
+        routable_total + slots_freed(in.baseline_slots, minimum_slots) * table8;
     out.floor_bytes =
         in.host_required - std::min(reachable, in.host_required);
 

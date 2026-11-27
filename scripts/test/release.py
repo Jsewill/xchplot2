@@ -14,6 +14,12 @@ import tempfile
 import zipfile
 
 
+def archive_runtime(source, binary):
+    variable = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+    runtime = str(binary.parent if os.name == "nt" else binary.parent.parent / "lib")
+    return {variable: runtime + (os.pathsep + source[variable] if source.get(variable) else "")}
+
+
 def extract_archive(archive_path, work):
     digest = hashlib.sha256()
     with archive_path.open("rb") as archive:

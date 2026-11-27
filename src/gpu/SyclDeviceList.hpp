@@ -33,12 +33,21 @@ struct GpuDeviceInfo {
     std::string   activity_luid; // Windows PDH adapter and optional physical node prefix.
     bool          memory_probe_available = true; // Plot admission requires a matching driver counter.
     std::string   plotting_error; // Driver prerequisites missing for this device.
+    bool          requires_explicit_index = false; // Unqualified for automatic production plotting.
 };
+
+constexpr bool gpu_requires_explicit_index(bool level_zero, uint32_t vendor, bool shared_memory)
+{
+    return level_zero && vendor == 0x8086 && shared_memory;
+}
 
 // Enumerate every visible SYCL GPU device. Order matches what
 // `--devices N` uses for index lookup, so the printed `[N]` is a
 // drop-in for that flag.
 std::vector<GpuDeviceInfo> list_gpu_devices();
+
+// The unrestricted selector is shared by direct plotting and compute offers.
+int default_gpu_device();
 
 // Uses the same visible SYCL device mapping as --devices, without creating a
 // plotting queue. PCI functions also keep partitioned devices in one shared

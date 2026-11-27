@@ -326,10 +326,10 @@ void target_prefix_snapshot(HarvesterAdapterOptions const& options, NetworkProje
     TargetServiceExpectation service{prototype.farmer_public_key, prototype.pool_public_key, prototype.pool_contract_puzzle_hash};
     auto expectation = [&](unsigned index)
     {
-        auto value = prototype; value.path = prototype.path.parent_path() / ("prefix-" + std::to_string(index) + ".plot2");
+        auto value = prototype; value.path = prototype.path.parent_path() / ("prefix-" + std::to_string(index) + ".gplot");
         value.identity = observe_inventory_file(root, file_io::path_text(value.path.filename()), options.limits).identity; return value;
     };
-    for (unsigned i = 0; i < files; ++i) write(prototype.path.parent_path() / ("prefix-" + std::to_string(i) + ".plot2"), bytes);
+    for (unsigned i = 0; i < files; ++i) write(prototype.path.parent_path() / ("prefix-" + std::to_string(i) + ".gplot"), bytes);
     auto registry = [&](bool wrong = false, bool duplicate = false, bool wrong_meta = false, char const* field = "collection")
     {
         std::ofstream out(options.root / "plots.json"); out << "{\"success\":true,\"plots\":[";
@@ -583,7 +583,7 @@ void adapters(fs::path const& directory)
     require(projection.available && projection.network == "simulator0" && projection.genesis_challenge == std::string(64, 'a') && projection.plot_size == 28,
         "actual typed RPC projection was not observed");
     require(observe_target_network(options, projection, 28, 2).ready, "active target-only network gate incorrectly required a replacement publication");
-    ReplacementExpectation expected; expected.path = directory / "published.plot2"; expected.network = "simulator0"; expected.genesis_challenge = std::string(64, 'a');
+    ReplacementExpectation expected; expected.path = directory / "published.gplot"; expected.network = "simulator0"; expected.genesis_challenge = std::string(64, 'a');
     expected.reader_version = projection.reader_version; expected.reader_identity = projection.reader_identity;
     expected.network_version = projection.version;
     expected.farmer_version = projection.farmer_version; expected.solver_version = projection.solver_version;
@@ -596,7 +596,7 @@ void adapters(fs::path const& directory)
     std::fill(bytes.begin() + sizeof(header) + 32, bytes.begin() + sizeof(header) + 80, uint8_t(0x66));
     std::fill(bytes.begin() + sizeof(header) + 80, bytes.begin() + sizeof(header) + 112, uint8_t(0x99)); write(expected.path, bytes);
     std::array<fs::path, 1> roots{directory}; auto observed = scan_farm_inventory(roots);
-    auto found = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.plot2"; });
+    auto found = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.gplot"; });
     require(found != observed.plots.end(), "replacement fixture not inventoried"); expected.identity = found->identity;
     auto loaded = [&](std::string const& key)
     {
@@ -708,7 +708,7 @@ void adapters(fs::path const& directory)
     require(reader_configuration.size() == 1 && reader_configuration[0].value == "2" && reader_configuration[0].basis == "observed" &&
         reader_configuration[0].scope.find("Not an OS CPU cap") != std::string::npos,
         "configured reader threads became a bounded physical CPU grant");
-    auto enriched = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.plot2"; });
+    auto enriched = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.gplot"; });
     require(enriched != observed.plots.end() && enriched->reader == "chia" && enriched->reader_version == "fixture-native-1", "installed reader inventory provenance was lost");
     require(!observe_replacement_readiness(options, expected).ready, "public metadata substituted for private first-publication evidence");
     ReplacementPublication publication{expected.path, expected.identity, std::string(64, 'b'), 0};
@@ -727,7 +727,7 @@ void adapters(fs::path const& directory)
         auto hidden = expected.path; hidden += ".hidden"; fs::rename(expected.path, hidden);
         rejects([&] { snapshot.finish(); }, "local replacement deletion escaped unchanged cached RPC metadata");
         fs::rename(hidden, expected.path);
-        expected.identity = observe_inventory_file(observed.roots[0], "published.plot2").identity; publication.identity = expected.identity; loaded(loaded_key);
+        expected.identity = observe_inventory_file(observed.roots[0], "published.gplot").identity; publication.identity = expected.identity; loaded(loaded_key);
     }
     {
         auto short_options = options; short_options.limits.timeout_ms = 1000;
@@ -752,13 +752,20 @@ void adapters(fs::path const& directory)
     require(!observe_replacement_readiness(options, expected, publication).ready, "farmer without multi-member metadata attested an entire group");
     fs::remove(root / "farmer-override");
     auto const multiple = expected; auto single_bytes = bytes; auto single_header = header; single_header.group_size = 1;
-    std::memcpy(single_bytes.data(), &single_header, sizeof(single_header)); expected.path = directory / "single-member.plot2"; expected.members = 1;
-    write(expected.path, single_bytes); expected.identity = observe_inventory_file(observed.roots[0], "single-member.plot2").identity;
+    std::memcpy(single_bytes.data(), &single_header, sizeof(single_header)); expected.path = directory / "single-member.gplot"; expected.members = 1;
+    write(expected.path, single_bytes); expected.identity = observe_inventory_file(observed.roots[0], "single-member.gplot").identity;
     loaded(loaded_key); farmer_override(false, false);
     require(observe_replacement_readiness(options, expected, ReplacementPublication{expected.path, expected.identity, std::string(64, 'b'), 0}).ready,
         "single-member farmer compatibility incorrectly required new group metadata");
     fs::remove(root / "farmer-override"); expected = multiple; loaded(loaded_key);
     target_prefix_snapshot(options, projection, observed.roots[0], expected, bytes, loaded_key); loaded(loaded_key);
+    {
+        auto legacy = expected; legacy.path.replace_extension(".plot2"); write(legacy.path, bytes);
+        legacy.identity = observe_inventory_file(observed.roots[0], file_io::path_text(legacy.path.filename())).identity;
+        auto missing = observe_replacement_readiness(options, legacy, ReplacementPublication{legacy.path, legacy.identity, std::string(64, 'b'), 0});
+        require(!missing.ready && !missing.retryable && missing.reason.find("receipt-bound legacy .plot2") != std::string::npos,
+            "unregistered historical publication waited indefinitely");
+    }
     loaded(std::string(96, '7')); auto mismatch = observe_replacement_readiness(options, expected, publication);
     require(!mismatch.ready && !mismatch.retryable, "wrong loaded public key route was accepted or classified as a temporary outage"); loaded(loaded_key);
     { std::ofstream inactive(root / "inactive"); inactive << '1'; }

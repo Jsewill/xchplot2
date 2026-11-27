@@ -8,6 +8,7 @@
 #include "gpu/TwoPhaseScratch.hpp"
 #include "host/Cancel.hpp"
 #include "host/VramBudget.hpp"
+#include "host/PoolSizing.hpp"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -23,6 +24,7 @@ uint64_t free_vram = 8ULL << 30;
 std::atomic<int> calls{0};
 bool deny_host_reserve = false;
 bool device_boundary = false;
+bool consumer_tiny = false, consumer_full_sort = false;
 
 void failed_native_frees()
 {
@@ -120,6 +122,10 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const&, uint64_t*
     assert(!sycl::is_device_allocation(scratch.h_keys_merged));
     assert(sycl::is_device_allocation(scratch.h_t2_meta) == device_boundary);
     assert(sycl::is_device_allocation(scratch.h_t2_xbits) == device_boundary);
+    if (scratch.start_at_t3_match && device == 1) {
+        consumer_tiny = scratch.tiny_mode;
+        consumer_full_sort = scratch.t3_sort_full_cap;
+    }
     dst[0] = 42;
     GpuPipelineResult r;
     r.external_fragments_ptr = dst; r.external_fragments_count = 1;
@@ -178,6 +184,32 @@ int main(int argc, char** argv)
             auto batch = run_pipeline_parallel_batch(configs, {0, 1}, 2, {first, second});
             for (auto const& result : batch) assert(result.fragments_storage == std::vector<uint64_t>{42});
         }
+    }
+    if (peer_copy) {
+        GpuPipelineConfig cfg;
+        cfg.k = 22;
+        auto const boundary = match_phase_capacity(cfg.k, 2) * (sizeof(uint64_t) + sizeof(uint32_t));
+        auto& limit = plot_runtime_options().max_vram;
+        for (auto tier : {PipelineStageTier::Tiny, PipelineStageTier::Minimal}) {
+            auto const peak = tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k) : streaming_minimal_peak_bytes(cfg.k);
+            for (int depth : {1, 2}) {
+                limit = free_vram = uint64_t(depth) * boundary + peak + vram_safety_margin();
+                run_pipeline_parallel_batch({cfg, cfg}, {0, 1}, depth);
+                assert(consumer_tiny == (tier == PipelineStageTier::Tiny) && !consumer_full_sort);
+                --limit;
+                bool refused = false;
+                try { run_pipeline_parallel_batch({cfg, cfg}, {0, 1}, depth, {PipelineStageTier::Tiny, tier}); }
+                catch (InsufficientVramError const&) { refused = true; }
+                assert(refused);
+                if (depth == 1) {
+                    refused = false;
+                    try { run_pipeline_parallel_split(cfg, {0, 1}, {PipelineStageTier::Tiny, tier}); }
+                    catch (InsufficientVramError const&) { refused = true; }
+                    assert(refused);
+                }
+            }
+        }
+        limit = 0; free_vram = 8ULL << 30;
     }
     assert(sycl::allocations.empty());
     std::cout << "Pipeline: failures, cancellation, memory rejection, pool recovery and boundary storage passed\n";

@@ -1,6 +1,7 @@
 // Distributed contribution runs followed by direct sequential ordinary-v2
 // packing. The packet codec is shared with same-file merge construction.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupEngine.hpp"
 #include "host/GroupStorage.hpp"
@@ -447,8 +448,8 @@ private:
     static Segment get_segment(std::istream& in, bool durable);
     static bool valid_identity(Header const& header, size_t memo_bytes)
     {
-        return header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION && header.k >= 18 && header.k <= 28 &&
-            !(header.k & 1) && header.strength >= 2 && header.strength <= header.k - 3 && memo_bytes <= 255 && header.memo_length == memo_bytes;
+        return header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION &&
+            pos2gpu::supported_plot_parameters(header.k, header.strength) && memo_bytes <= 255 && header.memo_length == memo_bytes;
     }
     static void validate_checkpoint_shape(Phase phase, uint16_t members, uint64_t next_id, uint64_t output_bytes,
         uint64_t packed_chunks, uint64_t index_bytes, FileIdentity index, size_t runs, Header const& header, size_t memo_bytes, bool bootstrap)
@@ -1373,7 +1374,7 @@ inline void ExternalEngine::load()
         require(bind_identity(checkpoint, false, owner, checkpoint_native_identity_) == info.file, "external checkpoint native owner changed");
     }
     identity_.header = get<Header>(in);
-    require(identity_.header.magic == PlotGroupFile::MAGIC && identity_.header.k >= 18 && identity_.header.k <= 28 && !(identity_.header.k & 1), "invalid external checkpoint header");
+    require(identity_.header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(identity_.header.k, identity_.header.strength), "invalid external checkpoint header");
     auto memo = get_string(in, 255);
     identity_.memo.assign(memo.begin(), memo.end());
     require(valid_identity(identity_.header, identity_.memo.size()), "invalid external group identity");
@@ -4147,7 +4148,7 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
         prospective = prospective || file_io::has_durable_identity(native);
     }
     auto const header = get<Header>(in);
-    require(header.magic == PlotGroupFile::MAGIC && header.k >= 18 && header.k <= 28 && !(header.k & 1), "invalid external checkpoint header");
+    require(header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(header.k, header.strength), "invalid external checkpoint header");
     auto const memo = get_string(in, 255);
     require(valid_identity(header, memo.size()), "invalid external group identity");
     ExternalConfig external; external.segment_bytes = get<uint64_t>(in); external.fan_in = get<unsigned>(in);

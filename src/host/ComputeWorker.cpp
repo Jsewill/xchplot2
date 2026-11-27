@@ -1,3 +1,4 @@
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/ComputeWorker.hpp"
 #include "host/ComputeIdentity.hpp"
@@ -272,7 +273,7 @@ pool::BrokerClient cleanup_control(pool::BrokerClient const& broker, pool::TlsOp
 }
 PlotProofParams parameters(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& id = {})
 {
-    require(k >= 18 && k <= 28 && !(k & 1), "worker requires even k in [18, 28]");
+    require(pos2gpu::supported_plot_parameters(k, strength), "unsupported worker plot parameters");
     return PlotProofParams::create_raw(PlotId(id), k, strength);
 }
 uint64_t fragment_count_bound(uint8_t k, uint8_t strength)
@@ -763,7 +764,7 @@ int run_worker_gpu_child(char const* handle, char const* bytes)
     tuning.phase_timing = r.phase_timing; tuning.gpu_trace = r.gpu_trace;
     try
     {
-        require(r.k >= 18 && r.k <= 28 && !(r.k % 2) && r.strength >= 2 && r.strength <= r.k - 3 &&
+        require(pos2gpu::supported_plot_parameters(r.k, r.strength) &&
                 r.threads && r.threads <= 1024 && r.gpu_bytes && r.host_bytes && r.probe <= worker_gpu::budget_only &&
                 !r.tier[sizeof(r.tier)-1] && !r.physical[sizeof(r.physical)-1] &&
                 !r.backend[sizeof(r.backend)-1] && !r.name[sizeof(r.name)-1] &&
@@ -894,6 +895,19 @@ std::shared_ptr<WorkerIdentityReservation> WorkerService::reserve_identity(std::
 #endif
     return result;
 }
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+static void select_worker_gpu(WorkerConfig& config)
+{
+    if (config.backend == "cpu" || config.device >= 0) return;
+    try { config.device = pos2gpu::default_gpu_device(); }
+    catch (std::exception const&) { if (config.backend == "gpu") throw; }
+    if (config.device < 0) {
+        require(config.backend != "gpu", "no GPU available for automatic plotting. Inspect xchplot2 devices");
+        config.capacity.gpu_bytes = 0;
+    }
+}
+#endif
+
 void default_worker_resources(WorkerConfig& config)
 {
     if (!config.capacity.cpu_threads)
@@ -907,7 +921,8 @@ void default_worker_resources(WorkerConfig& config)
         require(config.capacity.host_bytes, "cannot determine worker RAM; set --offer-ram");
     }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-    if (config.backend != "cpu" && !config.capacity.gpu_bytes)
+    select_worker_gpu(config);
+    if (config.backend != "cpu" && config.device >= 0 && !config.capacity.gpu_bytes)
     {
         if (auto reading = pos2gpu::worker_gpu_headroom(config.device))
         {
@@ -1101,6 +1116,9 @@ struct WorkerService::Impl
             admission = intent == pool::WorkerIntent::Paused ? pool::WorkerAdmission::Paused :
                 intent == pool::WorkerIntent::Draining ? pool::WorkerAdmission::Drained : pool::WorkerAdmission::Accepting;
         }
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        select_worker_gpu(config);
+#endif
         if (config.admit_start) config.admit_start(config);
         check_worker_backend(config);
         scheduler = config.cpu_scheduler ? config.cpu_scheduler : std::make_shared<CodecScheduler>(config.capacity.cpu_threads);
@@ -1388,6 +1406,11 @@ struct WorkerService::Impl
     void begin_assigned(std::optional<Acceptance>& accepted, pool::BrokerClient const& broker, pool::Lease const& lease,
         std::string const& owner, WorkerCancellation cancel) try
     {
+        if (lease.task.kind != pool::Kind::Pack && !pos2gpu::supported_plot_parameters(lease.task.k, lease.task.strength))
+        {
+            report_refusal(lease, owner, cancel.deadline);
+            throw std::runtime_error("unsupported worker plot parameters");
+        }
         accepted.emplace(*this);
         for (;;)
         {
@@ -1766,8 +1789,7 @@ struct WorkerService::Impl
         std::vector<pool::GenerationProfile> result;
         auto const retained = standing - service_baseline;
         for (uint8_t k = 18; k <= 28; k += 2)
-            for (uint8_t strength = STRENGTH_MIN;
-                 strength <= std::min<unsigned>(STRENGTH_MAX, k - PlotProofParams::num_section_bits_for_k(k) - 1); ++strength)
+            for (uint8_t strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
             {
                 uint64_t const raw = multiply(fragment_count_bound(k, strength), sizeof(uint64_t));
                 pool::GenerationProfile cpu; cpu.kind = pool::Kind::GenerateCpu; cpu.k = k; cpu.strength = strength;
@@ -3158,7 +3180,7 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
 #endif
     std::lock_guard lock(impl_->advertisement_mutex);
     result.capacity = impl_->current_capacity(&result.standing_host_bytes);
-    if (!members || members > impl_->config.max_batch_members || !result.capacity.cpu_threads) return result;
+    if (!members || members > impl_->config.max_batch_members || !pos2gpu::supported_plot_parameters(k, strength)) return result;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (auto state = impl_->gpu_recovery.load(); state && !state->gpu_bytes)
     { result.gpu_recovery = state->cause; return result; }
@@ -3169,10 +3191,13 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
         return result;
     }
 #endif
-    const unsigned threads = std::min(impl_->config.generation_threads, result.capacity.cpu_threads);
-    result.demand = {threads, 1,
-        impl_->generation_host_bytes(k, strength, members, bool(impl_->offered_gpu_bytes()), result.standing_host_bytes - impl_->service_baseline, threads),
-        impl_->offered_gpu_bytes()};
+    const unsigned threads = std::min(impl_->config.generation_threads, std::max(1u, result.capacity.cpu_threads));
+    auto const gpu_bytes = impl_->offered_gpu_bytes();
+    result.demand.host_bytes = impl_->generation_host_bytes(k, strength, members, bool(gpu_bytes),
+        result.standing_host_bytes - impl_->service_baseline, threads);
+    // As with a GPU waiting for VRAM, retain the minimum RAM cost without offering a slot.
+    if (!result.capacity.cpu_threads) return result;
+    result.demand.cpu_threads = threads; result.demand.slots = 1; result.demand.gpu_bytes = gpu_bytes;
     result.member_host_bytes = add(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), boundary_bytes(k));
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (impl_->gpu_recovery.load()) result.member_host_bytes = add(result.member_host_bytes, worker_gpu::header_bytes);
@@ -4097,7 +4122,7 @@ private:
     static bool valid(WorkerTaskObservation const& value, pool::Endpoint const& route)
     {
         return (value.kind == pool::Kind::GenerateCpu || value.kind == pool::Kind::GenerateGpu) &&
-            value.k >= 18 && value.k <= 28 && !(value.k & 1) && value.strength <= 32 && value.work_units &&
+            pos2gpu::supported_plot_parameters(value.k, value.strength) && value.work_units &&
             value.generation_output <= GenerationOutput::Fresh &&
             (!value.independent_members || value.generation_output == GenerationOutput::Contributions) &&
             !value.worker_identity.empty() && value.worker_identity.size() <= 64 &&

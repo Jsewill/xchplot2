@@ -24,8 +24,7 @@ std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts
     }
 
     if (entry.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    const auto cpus = current_thread_cpus();
-    const unsigned threads = cpus.empty() ? std::max(1u, std::thread::hardware_concurrency()) : unsigned(cpus.size());
+    const unsigned threads = std::max(1u, available_cpu_threads());
     const cpu::Layout layout(entry.k, threads);
     if (opts.verbose)
         std::fprintf(stderr, "[batch:cpu] generating k=%d with %u CPU lanes\n", int(entry.k), layout.lanes);

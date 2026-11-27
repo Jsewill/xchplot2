@@ -17,6 +17,7 @@ inline std::atomic<bool> entered{false}, release{false};
 inline constexpr uint64_t failed_host_free = 1ull << 20, failed_device_free = 36ull << 20;
 inline constexpr uint64_t async_host_free = 2ull << 20, async_device_free = 4ull << 20;
 inline std::atomic<bool> lose_preflight{false};
+inline int automatic_gpu = 0;
 inline std::filesystem::path directory()
 {
     auto const* path = std::getenv("XCHPLOT2_TEST_GPU_STATE");
@@ -39,6 +40,7 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
     return {{0,"test GPU","level_zero",false,false,64ull<<20,4,true,"pci:0000:01:00.0"},
             {1,"test GPU","level_zero",false,false,64ull<<20,4,true,"pci:0000:02:00.0"}};
 }
+int default_gpu_device() { return worker_gpu_test::automatic_gpu; }
 int gpu_device_count() { return 2; }
 DeviceMemInfo query_device_memory() { return {64ull<<20,64ull<<20}; }
 std::optional<size_t> worker_gpu_headroom(int, size_t resident, bool permit_runtime_only) {
@@ -421,6 +423,21 @@ inline void recovery(bool network)
 namespace worker_gpu_test {
 inline void shared_capacity()
 {
+    WorkerConfig automatic;
+    automatic.backend = "auto";
+    automatic.capacity = {2, 1, 1ull << 30, 1ull << 20};
+    automatic_gpu = 1;
+    default_worker_resources(automatic);
+    require(automatic.device == 1 && automatic.capacity.gpu_bytes, "implicit worker used ordinal zero instead of the automatic GPU");
+    automatic.device = -1; automatic_gpu = -1;
+    default_worker_resources(automatic);
+    require(automatic.device == -1 && !automatic.capacity.gpu_bytes, "worker offered an excluded GPU");
+    automatic.backend = "gpu";
+    rejects([&] { default_worker_resources(automatic); });
+    automatic.device = 0; automatic.capacity.gpu_bytes = 1ull << 20;
+    default_worker_resources(automatic);
+    require(automatic.device == 0 && automatic.capacity.gpu_bytes, "worker lost an explicit diagnostic GPU index");
+    automatic_gpu = 0;
     shared_load = true;
     pool_test::Directory directory;
     auto path = pool_test::utf8_path(directory.path);

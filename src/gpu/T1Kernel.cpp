@@ -17,6 +17,7 @@
 //             { meta = (x_l << k) | x_r, match_info = pair.r[0] mask k }
 
 #include "host/PoolSizing.hpp"
+#include "host/PlotParameters.hpp"
 
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesHashGpu.cuh"
@@ -30,6 +31,7 @@ namespace pos2gpu {
 
 T1MatchParams make_t1_params(int k, int strength)
 {
+    validate_plot_parameters(k, strength);
     T1MatchParams p{};
     p.k                     = k;
     p.strength              = strength;
@@ -92,8 +94,7 @@ void launch_t1_match_prepare(
     sycl::queue& q)
 {
     if (!plot_id_bytes || !temp_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
 
     T1Derived const d = derive_t1(params);
 
@@ -134,8 +135,7 @@ void launch_t1_match_range(
 {
     (void)total;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_sorted_xs || !d_out_meta || !d_out_mi || !d_out_count)
         throw std::invalid_argument("invalid argument to launch wrapper");

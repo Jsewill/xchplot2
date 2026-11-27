@@ -17,9 +17,13 @@ on:
       - contrib/pos2-*.patch
       - contrib/cccl-arch-list.patch
       - scripts/test/gpu-ci.py
+      - scripts/test/release.py
+      - scripts/test/vram-tiers.py
       - '!tools/xchplot2/*.rc'
       - '!tools/xchplot2/*.manifest'
       - '!tools/xchplot2/compute_service_windows.cpp'
+      - '!tools/xchplot2/windows_pool_input.hpp'
+      - '!tools/parity/group_dashboard_console_test.cpp'
   workflow_dispatch:
     inputs:
       suite:

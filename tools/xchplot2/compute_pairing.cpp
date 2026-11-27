@@ -12,8 +12,11 @@
 #include <map>
 #include <thread>
 #ifdef _WIN32
+#include "windows_pool_input.hpp"
 #include <io.h>
 #else
+#include <cerrno>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -32,6 +35,27 @@ bool terminal_input()
     return ::isatty(STDIN_FILENO) && ::isatty(STDERR_FILENO);
 #endif
 }
+#ifndef _WIN32
+std::string pool_number_input()
+{
+    std::string line;
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    while (!cancel_requested())
+    {
+        int const ready = ::poll(&input, 1, 100);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        require(ready > 0, "cannot read pool selection");
+        char c;
+        auto const count = ::read(STDIN_FILENO, &c, 1);
+        if (count < 0 && errno == EINTR) continue;
+        require(count >= 0, "cannot read pool selection");
+        if (!count || c == '\n') break;
+        line.push_back(c);
+    }
+    require(!cancel_requested(), "pool selection cancelled");
+    return line;
+}
+#endif
 struct Candidate { std::string id, name; std::vector<pool::Endpoint> routes; };
 std::vector<pool::PoolChoice> matching_pools(pool::AdvertisedPools const& advertised, std::span<pool::PoolIdentity const> saved,
     pool::PairingPolicy minimum, std::string const& selector)
@@ -87,7 +111,7 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
                           << "  " << rows[i].endpoint << "  " << rows[i].policy << '\n';
             require(terminal_input(), "several pools are available; repeat with --pool ID from the list");
             std::cerr << "Pool number (Enter to cancel): " << std::flush;
-            std::string line; std::getline(std::cin, line); auto parsed = std::from_chars(line.data(), line.data() + line.size(), number);
+            auto const line = pool_number_input(); auto parsed = std::from_chars(line.data(), line.data() + line.size(), number);
             require(parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && number && number <= rows.size(), "pool selection cancelled");
         }
         selected = std::move(rows[number - 1]);

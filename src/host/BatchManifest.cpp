@@ -1,3 +1,4 @@
+#include "host/PlotParameters.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/GroupFarmMetadata.hpp"
@@ -31,11 +32,7 @@ namespace pos2gpu {
 
 void validate_batch_entry(BatchEntry const& e)
 {
-    if (e.k < 18 || e.k > 28 || (e.k & 1))
-        throw std::invalid_argument("k must be even in [18, 28]");
-    int const sections = e.k < 28 ? 2 : e.k - 26;
-    if (e.strength < 2 || e.strength > e.k - sections - 1)
-        throw std::invalid_argument("strength must be in [2, k - section_bits - 1]");
+    validate_plot_parameters(e.k, e.strength);
     if (e.plot_index < 0 || e.plot_index > 65535)
         throw std::invalid_argument("plot index must be in [0, 65535]");
     if (!e.raw && e.plot_index != 0)
@@ -66,6 +63,8 @@ void validate_batch_entry(BatchEntry const& e)
 
 namespace {
 
+constexpr char plot_job_header[] = "# xchplot2 PoS2 1.0 job manifest; contains private plot keys";
+
 bool parse_hex(std::string const& s, std::vector<uint8_t>& out)
 {
     if (s.size() % 2) return false;
@@ -95,8 +94,9 @@ bool parse_hex_array32(std::string const& s, std::array<uint8_t, 32>& out)
 
 } // namespace
 
-std::vector<BatchEntry> parse_manifest(std::string const& path)
+std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job)
 {
+    if (saved_plot_job) *saved_plot_job = false;
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open manifest: " + path);
 
@@ -106,6 +106,8 @@ std::vector<BatchEntry> parse_manifest(std::string const& path)
     while (std::getline(in, line)) {
         ++line_no;
         auto const first = line.find_first_not_of(" \t\r\n");
+        if (saved_plot_job && line_no == 1 && (line == plot_job_header || line == std::string(plot_job_header) + '\r'))
+            *saved_plot_job = true;
         if (first == std::string::npos || line[first] == '#') continue;
         std::istringstream is(line);
         BatchEntry e;
@@ -161,7 +163,7 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         return text;
     };
     std::ostringstream data;
-    data << "# xchplot2 PoS2 1.0 job manifest; contains private plot keys\n";
+    data << plot_job_header << '\n';
     for (auto const& e : entries) {
         validate_batch_entry(e);
         if (e.out_dir.find_first_of("\r\n") != std::string::npos ||

@@ -26,8 +26,19 @@ foreach(_target IN LISTS _xchplot2_targets)
         endif()
     endif()
 endforeach()
+# These tests allocate through the CUDA runtime, including in a combined SYCL build.
+if(BUILD_TESTING AND TARGET aes_parity)
+    set_tests_properties(aes_parity aes_bs_parity xs_parity t1_parity t2_parity t3_parity
+        PROPERTIES LABELS cuda-required)
+endif()
 if(BUILD_TESTING AND TARGET group_dashboard_console_test)
     set_tests_properties(group_dashboard_console_test PROPERTIES TIMEOUT 30)
+endif()
+if(BUILD_TESTING AND TARGET pos2_pr118_grow_merge_test)
+    # Recovery repeatedly flushes checkpoints. A full run on disk can exceed
+    # the 15-minute default used by the release and GPU qualification suites.
+    set_tests_properties(pos2_pr118_grow_merge_test PROPERTIES TIMEOUT 3600)
+    set_tests_properties(pos2_pr118_grow_external_test PROPERTIES TIMEOUT 1800)
 endif()
 if(BUILD_TESTING AND TARGET sycl_pipeline_parallel_parity)
     add_test(NAME pipeline_strategy_picker_test COMMAND $<TARGET_FILE:sycl_pipeline_parallel_parity> --picker-only)

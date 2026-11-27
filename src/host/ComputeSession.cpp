@@ -253,7 +253,7 @@ group_grow::WorkerConfig make_group_compute_offer(GroupOptions const& args, std:
     config.listen = args.pool_listen.empty() ? pool::Endpoint{"::", 0} : pool::parse_endpoint(args.pool_listen);
     if (!args.pool_advertise.empty()) config.advertise = pool::parse_endpoint(args.pool_advertise);
     config.capacity = {uint32_t(args.pool_offer_cpus), uint32_t(args.pool_offer_slots), args.pool_offer_ram, args.pool_offer_vram};
-    config.backend = args.pool_offer_backend; config.tier = args.tier; config.device = int(args.device);
+    config.backend = args.pool_offer_backend; config.tier = args.tier; config.device = args.gpu_device_id();
     config.cpu_affinity = args.producer_cpu_affinity;
     config.require_cpu_affinity = args.protected_resources && !config.cpu_affinity.empty();
     if (!config.cpu_affinity.empty())
@@ -322,9 +322,10 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
             !limited_backend && !limited_slots &&
             args.pool_listen.empty() && args.pool_advertise.empty(), "--compute-local off conflicts with local devices or compute offer options");
     bool const reviewed = reviewed_compute(args);
-    bool const requested_limits = args.pool_offer_ram || args.pool_offer_cpus || args.pool_offer_vram ||
+    bool requested_limits = args.pool_offer_ram || args.pool_offer_cpus || args.pool_offer_vram ||
         limited_backend || limited_slots;
     bool const automatic_slots = !args.pool_offer_slots || !args.compute_settings.contains("--offer-slots");
+    pool::ComputeDefaults defaults;
     auto const cpus = std::clamp(group_grow::profile_detail::logical_cpus(), 1u, 1024u);
     auto const workers = args.workers ? std::min<uint64_t>(args.workers, cpus) : cpus;
     auto select_devices = [&]
@@ -359,7 +360,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         require(args.automatic_local_compute, "--compute-local off conflicts with selected local devices");
         require(args.pool_listen.empty() && args.pool_advertise.empty(),
             "selected local devices run for this job; remove local listener and advertise overrides");
-        require((!args.pool_offer_backend_set && !args.automatic_compute) || args.pool_offer_backend == "auto" ||
+        require((!args.pool_offer_backend_set && !args.automatic_compute && defaults.backend == "auto") || args.pool_offer_backend == "auto" ||
             std::all_of(args.local_devices.begin(), args.local_devices.end(), [&](auto const& device)
             { return is_cpu_device(device.device) == (args.pool_offer_backend == "cpu"); }),
             "--offer-backend conflicts with the selected local devices");
@@ -373,6 +374,21 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         auto const generation = host / 4 * 3;
         args.pool_offer_ram = args.pool_offer_ram ? std::min(args.pool_offer_ram, generation) : generation;
         if (automatic_slots) args.pool_offer_slots = args.generation_devices().size();
+    };
+    auto cap_offer = [&]
+    {
+        args.pool_offer_ram_limit = pool::capped_offer(args.pool_offer_ram_limit, defaults.host_bytes);
+        if (args.pool_offer_ram_limit) args.pool_offer_ram = std::min(args.pool_offer_ram, args.pool_offer_ram_limit);
+        args.pool_offer_cpu_limit = pool::capped_offer(args.pool_offer_cpu_limit, defaults.cpus);
+        if (args.pool_offer_cpu_limit) args.pool_offer_cpus = std::min(args.pool_offer_cpus, args.pool_offer_cpu_limit);
+        if (defaults.slots)
+        {
+            if (args.local_compute || !automatic_slots)
+                args.pool_offer_slots = std::min<uint64_t>(args.pool_offer_slots, defaults.slots);
+            else args.pool_offer_slots = defaults.slots;
+        }
+        args.pool_offer_vram_limit = pool::capped_offer(args.pool_offer_vram_limit, defaults.gpu_bytes);
+        args.pool_offer_vram = pool::capped_offer(args.pool_offer_vram, args.pool_offer_vram_limit);
     };
     auto fit_private_task = [&]
     {
@@ -411,7 +427,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         bool const automatic = !args.command.empty() && args.fixtures.empty() && args.devices.empty() && !args.device_set;
         if (!args.local_compute && (automatic || requested_limits) && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
         {
-            if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend;
+            if (!args.pool_offer_backend_set && defaults.backend == "auto") args.pool_offer_backend = args.backend;
             select_devices();
             if (requested_limits)
                 require(args.local_compute || !args.pool_broker.empty(), "no local device matches the requested plotting backend");
@@ -426,11 +442,11 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         if (args.local_compute)
         {
             if (args.pool_broker.empty()) require(!args.pool_codec_ram, "remote encoding requires a compute broker");
-            private_resources(); fit_private_task();
+            private_resources(); cap_offer(); fit_private_task();
             if (args.local_compute && args.pool_broker.empty()) args.pool_codec_auto = false;
         }
     };
-    if (args.compute_mode == "off" || !use_saved_pool)
+    if (args.compute_mode == "off")
     {
         require(args.pool_broker.empty() && args.pool_ca.empty() && args.pool_cert.empty() && args.pool_key.empty() &&
             args.pool_listen.empty() && args.pool_advertise.empty(), "--compute off cannot be combined with connection options");
@@ -453,9 +469,21 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         standalone();
         return;
     }
-    if (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args))
+    if (args.automatic_local_compute)
     {
-        // Keep the enrolled key namespace even when only local generation fits.
+        defaults = identity->defaults;
+        if (defaults.backend != "auto")
+        {
+            require(!limited_backend || args.pool_offer_backend == defaults.backend,
+                "--offer-backend conflicts with the configured worker backend");
+            args.pool_offer_backend = defaults.backend;
+        }
+        requested_limits = requested_limits || defaults.cpus || defaults.host_bytes || defaults.gpu_bytes ||
+            defaults.slots || defaults.backend != "auto";
+    }
+    if (!use_saved_pool || (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args)))
+    {
+        // Keep the enrolled key namespace and generation ceilings when the pool is unavailable.
         if (!args.seed_owner) args.seed_owner = identity->node_id;
         standalone();
         return;
@@ -471,13 +499,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         "automatic compute needs more than 160 MiB of host RAM; increase --max-host-ram or use --compute off");
     args.max_ram -= ComputeSession::memory_bytes;
     if (!args.automatic_local_compute) return;
-    if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend_set ? args.backend : "auto";
-    if (identity->defaults.backend != "auto")
-    {
-        require(!limited_backend || args.pool_offer_backend == identity->defaults.backend,
-            "--offer-backend conflicts with the configured worker backend");
-        args.pool_offer_backend = identity->defaults.backend;
-    }
+    if (!args.pool_offer_backend_set && defaults.backend == "auto") args.pool_offer_backend = args.backend_set ? args.backend : "auto";
     // Reviewed migrations and explicit listeners admit a whole worker.
     if (!args.local_compute && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
     {
@@ -495,21 +517,8 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
             args.pool_listen = pool::endpoint_text({"::", identity->defaults.worker_port});
         if (!args.pool_offer_ram) args.pool_offer_ram = std::max(args.max_ram / 2, std::min(uint64_t(256) << 20, args.max_ram / 4 * 3));
     }
-    args.pool_offer_ram_limit = pool::capped_offer(args.pool_offer_ram_limit, identity->defaults.host_bytes);
-    if (args.pool_offer_ram_limit) args.pool_offer_ram = std::min(args.pool_offer_ram, args.pool_offer_ram_limit);
     if (!args.pool_offer_cpus) args.pool_offer_cpus = std::max<uint64_t>(1, workers - 1);
-    args.pool_offer_cpu_limit = pool::capped_offer(args.pool_offer_cpu_limit, identity->defaults.cpus);
-    if (args.pool_offer_cpu_limit) args.pool_offer_cpus = std::min(args.pool_offer_cpus, args.pool_offer_cpu_limit);
-    if (identity->defaults.slots)
-    {
-        if (args.local_compute || !automatic_slots)
-            args.pool_offer_slots = std::min<uint64_t>(args.pool_offer_slots, identity->defaults.slots);
-        else args.pool_offer_slots = identity->defaults.slots;
-    }
-    if (!args.pool_offer_vram) args.pool_offer_vram = identity->defaults.gpu_bytes;
-    args.pool_offer_vram_limit = pool::capped_offer(args.pool_offer_vram_limit, identity->defaults.gpu_bytes);
-    if (args.pool_offer_vram_limit) args.pool_offer_vram = std::min(args.pool_offer_vram, args.pool_offer_vram_limit);
-    fit_private_task();
+    cap_offer(); fit_private_task();
 }
 
 ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline)

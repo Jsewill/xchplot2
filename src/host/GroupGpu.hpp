@@ -77,7 +77,7 @@ private:
 
 struct GpuProducerOptions
 {
-    int device_id = 0;
+    int device_id = -1; // Automatic GPU unless an ordinal was selected.
     // Explicit resource offer. Zero preserves ordinary free-VRAM admission.
     uint64_t max_vram_bytes = 0;
     // Application host compute allowance. Runtime/driver threads are outside

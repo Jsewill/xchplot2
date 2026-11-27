@@ -90,6 +90,27 @@ def main(cancel_signal):
 
                 if windows or cancel_signal == signal.SIGINT:
                     job, = pool_pk.glob("xchplot2-job-*.tsv")
+                    original = job.read_text(encoding="utf-8")
+                    memo = shlex.split(next(line for line in original.splitlines() if line and not line.startswith("#")))[6]
+                    damaged = memo[:-1] + format(int(memo[-1], 16) ^ 1, "x")
+                    job.write_text(original.replace(memo, damaged, 1), encoding="utf-8")
+                    def outputs():
+                        return {path: (path.stat().st_ino, path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
+                                for path in pool_pk.glob("*.gplot")}
+                    before = outputs()
+                    common = ["--config", os.devnull, "--devices", "cpu", "--cpu-workers", "2", "--quiet", "--no-progress"]
+                    for command in ([binary, "plot", "-k", "18", "-n", "2", "-f", farmer, "-p", farmer, "-o", str(pool_pk)],
+                                    [binary, "batch", str(job)]):
+                        assert run(command + ["--resume", *common], check=False).returncode == 2
+                        assert outputs() == before
+                    # A user-authored manifest can describe synthetic identities.
+                    # Its output still cannot replace an intact unrelated plot.
+                    handmade = out / "synthetic.tsv"
+                    handmade.write_text("\n".join(line for line in job.read_text(encoding="utf-8").splitlines()
+                                                  if line and not line.startswith("#")) + "\n", encoding="utf-8")
+                    assert run([binary, "batch", str(handmade), "--resume", *common], check=False).returncode == 3
+                    assert outputs() == before
+                    job.write_text(original, encoding="utf-8")
                     row = next(line for line in job.read_text(encoding="utf-8").splitlines()
                                if line and not line.startswith("#")).rsplit(' "', 2)[0]
                     work = out / "batch limits"
@@ -123,16 +144,20 @@ def main(cancel_signal):
 
                 if windows:
                     bench = out / "benchmark é"
-                    run([binary, "bench", "--config", os.devnull, "-k", "18", "-n", "1",
-                         "--warmup", "0", "--cpu", "--cpu-workers", "1", "--keep",
-                         "--compute-only", "-o", str(bench)])
+                    result = run([binary, "bench", "--config", os.devnull, "-k", "18", "-n", "1",
+                                  "--warmup", "0", "--cpu", "--cpu-workers", "1", "--keep",
+                                  "--compute-only", "--json", "-o", str(bench)])
+                    passes = [row["label"] for row in json.loads(result.stdout)["passes"]]
+                    assert passes in (["end-to-end", "compute+cache"], ["end-to-end", "ramdisk"]), passes
                     log.flush()
                     output = (out / "check.log").read_text(encoding="utf-8")
                     kept = [line.removeprefix("[bench] kept ") for line in output.splitlines()
                             if line.startswith("[bench] kept ")]
-                    assert len(kept) == 2 and all(Path(p).is_file() for p in kept), kept
-                    assert "no usable tmpfs" in output and "compute+cache" in output
-                    print("Windows benchmark: cache fallback and Unicode kept paths passed")
+                    assert len(kept) == (2 if passes[1] == "compute+cache" else 1), kept
+                    assert {Path(p) for p in kept} == set(bench.glob("*.gplot"))
+                    if passes[1] == "compute+cache":
+                        assert "disk overhead unavailable" in output
+                    print(f"Windows benchmark {passes[1]} and retained Unicode paths passed")
     finally:
         if allocated_console:
             kernel.FreeConsole()

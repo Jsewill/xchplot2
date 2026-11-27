@@ -562,6 +562,33 @@ def check(binary, root, service_manager=False):
             plot, = target.glob("*.gplot")
             local_plots.append(pool.digest(plot))
         assert local_plots[0] == local_plots[1] and not directories["unenrolled"].exists()
+        directories["capped-fallback"] = root / "capped-fallback"
+        run("capped-fallback", "create", "--no-start", "--discovery", "off", "--offer-cpus", "1", "--offer-ram", "16M")
+        run("capped-fallback", "configure", "--broker", f"127.0.0.1:{pool.port()}")
+        for budget, selector in (("512M", ("--devices", "cpu0")), ("160M", ("--backend", "cpu"))):
+            target = root / ("bounded-private-" + budget)
+            target.mkdir()
+            args = fill_command(target, "capped-fallback", 1, remote_only=False, selection=selector)
+            rejected = pool.run([*args, "--workers", "4", "-M", budget, "--construction", "staged",
+                                 "--compute-timeout-ms", 1000, "--compute-socket-timeout-ms", 250,
+                                 "--compute-frame-bytes", "4K", "--compute-inflight", 1, "--verbose", "--no-json"], code=2)
+            if budget == "512M":
+                grants = re.findall(r"Local producers:.*?, (\d+) shared buffer bytes, (\d+) shared CPU threads", rejected.stderr)
+                assert "continuing with local compute" in rejected.stderr and set(grants) == {(str(16 << 20), "1")}, rejected.stderr
+            else:
+                assert "local generation cannot fit a member within --offer-ram and --max-host-ram" in rejected.stderr, rejected.stderr
+            assert not list(target.glob("*.gplot"))
+        run("capped-fallback", "configure", "--offer-ram", "256M")
+        allowed = root / "bounded-private"
+        allowed.mkdir()
+        args = fill_command(allowed, "capped-fallback", 1, remote_only=False, selection=("--devices", "cpu0"))
+        completed = pool.run([*args, "--workers", "4", "-M", "512M", "--compute-frame-bytes", "4K",
+                              "--compute-socket-timeout-ms", 250, "--compute-timeout-ms", 3000, "--construction", "staged"])
+        report, = [r for line in completed.stdout.splitlines() if line.startswith("{") and "pool_offered_ram_bytes" in (r := json.loads(line))]
+        assert report["pool_offered_ram_bytes"] == 256 << 20 and report["pool_local_direct_tasks"], report
+        plot, = allowed.glob("*.gplot")
+        proof = pool.run([binary, "verify", plot, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         blocked = root / "disabled-compute"
         blocked.mkdir()
         rejected = pool.run([*fill_command(blocked, "unenrolled", remote_only=False, selection=("--backend", "cpu")),
@@ -606,6 +633,23 @@ def check(binary, root, service_manager=False):
         target.mkdir()
         run("fill-owner", "plotting", "remove-pool", first_pool)
         run("fill-owner", "plotting", "remove-pool", second_pool)
+        if sys.platform == "linux":
+            master, terminal = open_terminal()
+            picker = subprocess.Popen(command("fill-owner", "plotting", "add-pool", "--discovery", "off"),
+                                      stdin=terminal, stderr=terminal, stdout=subprocess.PIPE, preexec_fn=foreground)
+            try:
+                screen(master, b"Pool number")
+                os.write(master, b"\x03")
+                assert picker.wait(timeout=5) == 1
+                saved = status("fill-owner")
+                assert not saved["plotting_source"] and not saved["additional_pools"][0]["plotting_source"], saved
+            finally:
+                if picker.poll() is None:
+                    picker.kill()
+                    picker.wait()
+                picker.stdout.close()
+                os.close(master)
+                os.close(terminal)
         continuing = root / "unusable-first-pool"
         continuing.mkdir()
         local_fill = pool.Process([*fill_command(continuing, "fill-owner", 8, remote_only=False, selection=("--backend", "cpu")),
@@ -647,6 +691,22 @@ def check(binary, root, service_manager=False):
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         run("fill-owner", "configure", "--pool", second_pool, "--broker", second_address)
+        run("fill-owner", "plotting", "remove-pool", second_pool)
+        returning = root / "first-pool-lost"
+        returning.mkdir()
+        switched = pool.Process([*fill_command(returning, "fill-owner", 16, remote_only=False, selection=("--backend", "cpu")),
+                                 "-k", "20", "--workers", "1", "-M", "1G", "--capacity-bytes", "128M", "--construction", "staged",
+                                 "--batch-members", "1", "--compute-inflight", "1", "--compute-timeout-ms", "3000",
+                                 "--phase-timing", "on", "--no-json"], root / "first-pool-lost.log")
+        services.append(switched)
+        until(lambda: "phase=append " in switched.log.read_text())
+        run("fill-owner", "plotting", "add-pool", second_pool)
+        until(lambda: "using newly selected compute pools" in switched.log.read_text())
+        run("fresh", "pause", "--worker", f"127.0.0.1:{second_worker}")
+        output = switched.finish(code=2)
+        assert "continuing with local compute" in output and "local generation cannot fit a member within --offer-ram" in output, output[-4000:]
+        run("fresh", "resume", "--worker", f"127.0.0.1:{second_worker}")
+        run("fill-owner", "configure", "--offer-ram", combined["defaults"]["host_bytes"])
         print("PASS first pool attached to a live local fill, zero-source budget, producer switch and full proofs", flush=True)
         # The selected pool is already present at startup. Its receiver cannot fit,
         # but native construction can, with this enrolled owner's original seed scope.

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <thread>
 
 // sched_setaffinity / cpu_set_t are Linux-specific, and so is the sysfs the
@@ -18,6 +19,8 @@
 // affinity call is walled off — not the header, and not the callers.
 #ifndef _WIN32
 #include <sched.h>
+#else
+#include "host/GroupHarvesterProfile.hpp"
 #endif
 
 namespace pos2gpu {
@@ -149,7 +152,7 @@ std::vector<NumaNode> available_numa_nodes()
     return nodes;
 }
 
-bool pin_thread_to_cpus(std::vector<int> const& cpus)
+static bool set_thread_cpus(std::vector<int> const& cpus)
 {
     if (cpus.empty()) return false;
 
@@ -162,17 +165,18 @@ bool pin_thread_to_cpus(std::vector<int> const& cpus)
     (void)cpus;
     return false;
 #else
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (int c : cpus) {
-        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
-    }
-    if (CPU_COUNT(&set) == 0) return false;
-
-    // 0 = the calling thread. NOT the process: like nice, Linux scopes affinity
-    // per-thread and copies it at clone(), which is exactly what carries this
-    // down into the CPU generator's lanes.
-    return ::sched_setaffinity(0, sizeof(set), &set) == 0;
+    int const last = *std::max_element(cpus.begin(), cpus.end());
+    if (last < 0) return false;
+    size_t const count = size_t(last) + 1;
+    auto* mask = CPU_ALLOC(count);
+    if (!mask) return false;
+    auto const bytes = CPU_ALLOC_SIZE(count);
+    CPU_ZERO_S(bytes, mask);
+    for (int c : cpus) if (c >= 0) CPU_SET_S(c, bytes, mask);
+    // Linux copies this thread's mask to the native generator's child lanes.
+    bool const pinned = ::sched_setaffinity(0, bytes, mask) == 0;
+    CPU_FREE(mask);
+    return pinned;
 #endif
 }
 
@@ -182,12 +186,39 @@ std::vector<int> current_thread_cpus()
 #ifndef _WIN32
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (::sched_getaffinity(0, sizeof(set), &set) != 0) return out;
+    if (::sched_getaffinity(0, sizeof(set), &set) != 0) {
+        // A kernel mask larger than cpu_set_t returns EINVAL. procfs exposes
+        // the same per-thread mask without a fixed processor limit.
+        std::ifstream status("/proc/thread-self/status");
+        std::string line;
+        while (std::getline(status, line)) {
+            constexpr std::string_view field = "Cpus_allowed_list:";
+            if (line.starts_with(field)) return parse_cpu_list(line.substr(field.size()));
+        }
+        return out;
+    }
     for (int c = 0; c < CPU_SETSIZE; ++c) {
         if (CPU_ISSET(c, &set)) out.push_back(c);
     }
 #endif
     return out;
+}
+
+bool pin_thread_to_cpus(std::vector<int> const& cpus)
+{
+    auto allowed = current_thread_cpus();
+    std::erase_if(allowed, [&](int cpu) { return std::find(cpus.begin(), cpus.end(), cpu) == cpus.end(); });
+    return set_thread_cpus(allowed);
+}
+
+unsigned available_cpu_threads()
+{
+#ifdef _WIN32
+    return group_grow::profile_detail::logical_cpus();
+#else
+    auto const cpus = current_thread_cpus();
+    return cpus.empty() ? std::thread::hardware_concurrency() : unsigned(cpus.size());
+#endif
 }
 
 ScopedThreadAffinity::ScopedThreadAffinity()
@@ -201,7 +232,7 @@ ScopedThreadAffinity::ScopedThreadAffinity()
 
 ScopedThreadAffinity::~ScopedThreadAffinity()
 {
-    if (valid_) pin_thread_to_cpus(saved_);
+    if (valid_) set_thread_cpus(saved_);
 }
 
 }  // namespace pos2gpu

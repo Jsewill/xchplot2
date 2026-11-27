@@ -1,5 +1,6 @@
 // Public, portable harvester inputs. Construction identities stay in private job state.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupFarming.hpp"
 #include "host/HostMemory.hpp"
 #include "host/Json.hpp"
@@ -63,7 +64,7 @@ struct ReaderCalibrationScope
 };
 inline void validate_reader_calibration_scope(ReaderCalibrationScope const& scope)
 {
-    if (scope.k < 18 || scope.k > 28 || (scope.k & 1) || scope.strength < 2 || scope.strength > scope.k - 3 ||
+    if (!pos2gpu::supported_plot_parameters(scope.k, scope.strength) ||
         (scope.reader != FarmingReader::stateless && scope.reader != FarmingReader::cached) ||
         scope.method != reader_calibration_method || !std::isfinite(scope.margin) || scope.margin < 1 ||
         bool(scope.sampled_min_members) != bool(scope.sampled_max_members) || scope.sampled_min_members > scope.sampled_max_members)

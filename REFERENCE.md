@@ -24,7 +24,7 @@ xchplot2 plot -k 28 -n 10 \
 | `-n`, `--num N` | Number of independent output files; default 1 |
 | `--group-members N` | Members per file, 1..65535; default 1 |
 | `--compute auto\|off` | Use saved compute pool membership when present; default `auto` |
-| `-s`, `--strength S` | Proof strength; default 2 |
+| `-s`, `--strength S` | Proof strength from 2 through `min(17, k - 3)` (default 2) |
 | `-f`, `--farmer-pk HEX` | Farmer public key, 96 hex characters |
 | `-p`, `--pool-pk HEX` | Pool public key, 96 hex characters |
 | `--pool-ph HEX` | Pool puzzle hash, 64 hex characters |
@@ -189,8 +189,11 @@ The single-member batch engine writes to an exclusively created
 atomically renames it on completion. Concurrent writers use separate temporary
 files. A writer can report a conflict if another process is publishing or
 growing the same path. Resume checks the header identity, memo, chunk index,
-and file bounds. If `grow` has extended the original plot, `plot --resume`
-and `batch --resume` preserve the completed group and all its members.
+and file bounds. For a saved `plot` job it also derives each group ID from
+the private memo. If a memo has changed, restore the original job manifest
+before resuming. An intact plot with a different identity or memo is protected.
+If `grow` has extended a completed group, `plot --resume` and `batch --resume`
+preserve its members and can still reconstruct missing files in the same job.
 Grouped construction keeps its resumable output at `<name>.gplot.partial`
 until the whole group is complete, then renames it without replacing an
 occupied final path. `grow` also removes the final name while extending a file.
@@ -682,9 +685,12 @@ report; `--inspect` also scans outputs and checks construction metadata.
 `plan --status DIR` and `fill --status DIR` remain supported. Reports include
 completed files and members, pending construction, remaining allowance,
 unavailable destinations and a next action. Available filesystem space is
-separate because directories can share it. A concurrent write can make deep
-inspection incomplete; retry after that write. Saved writer state is not a live
-health check. Current local owner checks combine the held immutable ownership
+separate because directories can share it. Deep inspection needs enough
+`--max-host-ram` for saved farm metadata, group indexes and checkpoint maps.
+It can report a stopped construction with less RAM than a fill needs to resume
+it. Each output inspection has a 30-second deadline. If a concurrent write
+interrupts inspection, retry after the write finishes. Saved writer state is
+not a live health check. Current local owner checks combine the held immutable ownership
 record, exact process generation and a bound heartbeat. Remote or ambiguous
 ownership remains unknown; a PID or recent timestamp alone does not establish
 liveness. A stopped owner and a stale record left by a killed owner are reported
@@ -1749,10 +1755,22 @@ reviewed replacement schedule.
 
 Every replacement must match its expected identity, memo and parameters and
 pass bounded header, payload bounds and canonical chunk index checks before
-publication as an immutable `.plot2` file. These structural checks are the
-default for new reviews. They do not walk quality chains, solve full proofs or
-validate every compressed payload. Old source plots are never proof-solved by
-this workflow.
+publication as an immutable, job-qualified `.gplot` file. New reviews default
+to these structural checks. Optional full-proof verification samples the
+replacement plots only.
+
+New migration reviews use format v5 and require a version that can read it.
+Earlier releases published replacements with a `.plot2` suffix. On resume,
+`fill` promotes a verified group to `.gplot` if the publication was interrupted
+before its first journaled publication stamp. A recorded publication or receipt
+binds the original file and name. Reconnect an older job's unavailable
+destination if it holds a verified or published group. Before further source
+retirement, both the harvester and its connected farmer must report that
+historical file. If the reader only discovers `.gplot`, preserve the original
+and the saved job. Copy the group under a `.gplot` name in a separate configured plot directory, run
+`xchplot2 verify COPY.gplot --full`, and confirm its group ID in the harvester
+and farmer. Use a fresh review and a different destination for remaining
+source plots. Preserve any private retirement claims for the original job.
 
 Set `--replot-verification sampled` during review to add bounded full-proof
 checks for selected groups. It defaults to the first group only. Use
@@ -2953,7 +2971,8 @@ do not establish support in a released farmer or network activation.
 compute pool or grouped construction, plotting uses one GPU by default. CPU plotting is opt-in and uses xchplot2's native C++ member generator.
 A CPU worker generates and sorts the member in RAM, then hands the fragments to
 the plot writer. The RAM estimate accounts for k, strength and the number of CPU
-threads. When all match targets for a key fit in one bucket, threads share a read-only
+threads. Supported plot sizes are even k values from 18 through 28. Strength ranges
+from 2 through the smaller of 17 and k − 3. When all match targets for a key fit in one bucket, threads share a read-only
 index and can skip the temporary query table.
 The SYCL and CUDA-only builds use the same generator. When CPU and GPU workers
 share a batch, the scheduler starts with estimates for the selected k and
@@ -2965,10 +2984,10 @@ Combine selectors with commas:
 | Selector | Workers |
 |---|---|
 | `0` or `gpu0` | One GPU |
-| `gpu` | Every visible GPU |
-| `cpu` | Every CPU NUMA node |
+| `gpu` | Every GPU eligible for automatic plotting |
+| `cpu` | Every CPU NUMA node available to the process |
 | `cpu1` | One CPU NUMA node |
-| `all` or `gpu,cpu` | Every GPU and CPU NUMA node |
+| `all` or `gpu,cpu` | Every eligible GPU and available CPU NUMA node |
 
 ```bash
 xchplot2 plot ... --devices gpu
@@ -2987,7 +3006,8 @@ and their tiers. Storage, CPU compression, and PCIe bandwidth are shared.
 `--cpu-workers auto|max|N|off` sets the count **per selected NUMA node**.
 Selecting a nonzero count also opts in to CPU plotting. `auto` starts from
 four workers per node when CPU-only, or one per node beside a GPU, then
-reduces the count to fit available RAM. `max` is bounded by RAM and core count;
+reduces the count to fit available RAM and CPUs. `max` allows one worker
+per available logical CPU on each selected node, subject to RAM.
 `0` or `off` disables CPU workers even with `--devices all`.
 
 Each CPU worker needs its own working set. Before each new plot, it checks
@@ -2996,7 +3016,9 @@ retires after five minutes if memory stays unavailable.
 Use `--reserve-ram SIZE` to keep RAM available for other work.
 
 CPU workers run at nice +10 by default and are pinned to their selected NUMA
-node. The native generator sizes its thread team from the available CPUs and
+node on Linux. Device enumeration, worker placement and thread counts honor
+the inherited Linux affinity mask, including `taskset` and cpuset limits.
+The native generator sizes its thread team from the available CPUs and
 its input size. Each worker reserves its own table memory before generation.
 The writer uses the existing shared compression pool.
 
@@ -3081,7 +3103,9 @@ peak, backend sort scratch and VRAM margin. Use `--strategy work-queue` for
 stage controls apply to `plot` and `batch`. Remove `--prefer-peer-copy`
 from older commands. Sharded plots use peer transport by default. A
 two-GPU pipeline uses pinned host memory by default and accepts
-`--pipeline-peer-copy on` for a device-memory handoff.
+`--pipeline-peer-copy on` for a device-memory handoff. The receiving GPU's
+`--max-vram` limit includes every handoff buffer at the selected depth.
+The stage uses the remaining VRAM for its tier and final sort.
 
 ## Benchmarking
 
@@ -3098,7 +3122,7 @@ xchplot2 bench -k 18 -n 3 -o /tmp
 # Measure one GPU at k=28 after two warmup plots
 xchplot2 bench -k 28 -n 10 --warmup 2 --devices 0 -o /scratch
 
-# Also run a tmpfs pass to isolate compute from disk I/O
+# Also benchmark on a RAM filesystem when one has enough free space
 xchplot2 bench -k 28 -o /scratch --compute-only
 ```
 
@@ -3123,13 +3147,15 @@ Each worker's warmup is excluded separately. `-v` adds the steady-state
 window and detailed per-worker measurements to the report. Increase `-n` if a short run
 cannot measure a slower worker.
 
-Every pass includes FSE compression and real file writes. The second
-`--compute-only` pass uses tmpfs if there is enough room; otherwise it warns
-and reports a `compute+cache` pass in the output directory. Inspect that label
-before interpreting the difference as disk overhead.
+Every pass includes FSE compression and file writes. The second
+`--compute-only` pass checks `XDG_RUNTIME_DIR` and `/dev/shm` on Linux, or the
+Windows temporary directory. It uses a verified RAM filesystem with enough space.
+Otherwise it reports a `compute+cache` pass in the output directory.
+The disk-overhead estimate requires a disk first pass, a RAM second pass,
+and measurements from the same workers using the same pipelines.
 
-Bench removes its generated files by default. `--keep` retains disk output;
-temporary tmpfs output is always removed to release the RAM. Results and
+Bench removes its generated files by default. `--keep` retains plots in the
+output directory. Bench always removes its temporary RAM directory. Results and
 time-to-fill estimates are printed to stderr. See [BENCHMARKS.md](BENCHMARKS.md)
 for the project's recorded measurements and comparison methodology.
 
@@ -3140,9 +3166,9 @@ per-pass throughput, measurement windows, worker labels, actual recorded
 pipelines, and per-worker counts and interval spread. An empty pipeline means
 that the worker did not record one; the requested tier is not an assertion
 about the pipeline actually used. `workers_unmeasured` retains the human
-report's lower-bound warning. The second pass is labeled `tmpfs` or
-`compute+cache` as appropriate. Human output and progress remain on stderr;
-without `--json`, stdout stays unchanged. Valid UTF-8 is preserved; invalid
+report's lower-bound warning. The second pass is labeled `tmpfs` on Linux,
+`ramdisk` on Windows, or `compute+cache` when it used the output directory.
+Human output and progress go to stderr. The JSON preserves valid UTF-8. Invalid
 filesystem bytes are represented individually as `\u00XX` escapes. Compare
 runs under similar device
 load: concurrent GPU use can change results, and this report does not diagnose
@@ -3291,10 +3317,10 @@ Notes:
 xchplot2 test <k> <group-id-hex> [strength] [plot-index] [collection] [verbose]
 ```
 
-This accepts a 64-character hex group ID and derives its member ID. It uses CPU phases by default;
-`-G` / `--gpu-all` selects all available GPU phases, while `--gpu-t1`,
-`--gpu-t2`, and `--gpu-t3` select individual phases. `-P` / `--profile`
-prints phase timings. Use `-m` / `--memo HEX`, `-o` / `--out DIR`,
+This accepts a 64-character hex group ID and derives its member ID. It uses
+the reference CPU plotter by default. `-G` / `--gpu-all` selects the full GPU
+pipeline. Add `-P` / `--profile` to a GPU run to print phase timings. Use
+`-m` / `--memo HEX`, `-o` / `--out DIR`,
 `-N` / `--out-name NAME` for output parameters. `--raw` writes a temporary
 raw member and allows indices 0..65535; group output requires index 0.
 Use `-v`/`--verbose` for diagnostics; the positional verbose argument remains
@@ -3376,9 +3402,10 @@ common commands and options; use this reference for the complete command guide.
   closed, the box genuinely needs more RAM for that card. See [Host RAM
   and disk-offload](#host-ram-and-disk-offload).
 
-- **Integrated Intel Level Zero plotting**: this path can produce invalid
-  plots and is not supported for production. Use `--devices cpu` on these
-  systems.
+- **Integrated Intel Level Zero plotting** can produce invalid plots.
+  Automatic plotting and compute offers skip this backend on integrated Intel
+  GPUs. Select `--devices cpu` for production on these systems. The numerical
+  GPU index remains available for diagnostics.
 
 - **Intel Arc B580 sort hangs**: on Fedora 44 with AdaptiveCpp 25.10 and
   Intel compute-runtime 26.22, disable direct submission. Apply the workaround to the plotting process:
@@ -3451,7 +3478,7 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 | `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
 | `--check-vram on\|off` | Compare sampled driver use with the modeled budget for independent workers. Enabled by default for work-queue `bench`. | `POS2GPU_ASSERT_VRAM` |
 | `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
-| `--drain-slots N` | Use one to three pinned output slots in single-member streaming. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
+| `--drain-slots N` | Use one to three pinned output slots in single-member streaming. The RAM budget accounts for this ring before selecting tables to spill. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
 | `--spill-io-threads N` | Use one to 32 threads per single-member spill job. Default two. | `XCHPLOT2_SPILL_IO_THREADS` |
 | `--allow-ram-temp on\|off` | Permit single-member spill to RAM-backed storage. It consumes host RAM outside the spill budget. | `XCHPLOT2_ALLOW_RAM_TEMP_DIR` |
 | `--adaptive-cpu on\|off` | Adjust automatic batch CPU concurrency alongside GPUs using measured rates. | `XCHPLOT2_CPU_ADAPTIVE` |

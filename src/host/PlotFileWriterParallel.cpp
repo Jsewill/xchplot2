@@ -10,6 +10,7 @@
 // to the rest of pos2-gpu, we sidestep the issue without patching
 // pos2-chip.
 
+#include "host/PlotParameters.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/CpuTables.hpp"
 #include "host/BoundedProofSampling.hpp"
@@ -234,8 +235,7 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
         !read(&version, 1) || version != PlotFile::FORMAT_VERSION ||
         !read(id.data(), id.size()) || !read(&k, 1) || !read(&strength, 1) ||
         !read(&index, sizeof(index)) || !read(&group, 1) || !read(&memo_size, 1)) return false;
-    if (k < 18 || k > 28 || (k & 1) || strength < 2 ||
-        strength > k - (k < 28 ? 2 : k - 26) - 1) return false;
+    if (!supported_plot_parameters(k, strength)) return false;
     std::vector<uint8_t> memo(memo_size);
     if (memo_size && !read(memo.data(), memo.size())) return false;
     if (expected && (!expected->raw || id != expected->group_id || k != expected->k ||
@@ -572,6 +572,8 @@ size_t write_plot_file_parallel(
             require(header.magic != PlotGroupFile::MAGIC || header.version != PlotGroupFile::FORMAT_VERSION || header.group_size <= 1,
                 "Cannot replace a multi-member group with a single plot: " + filename);
         }
+        require(valid_plot_structure(filename, &entry) || !valid_plot_structure(filename, nullptr),
+            "Cannot replace a completed plot with a different identity or memo: " + filename);
         require(!io::inspect_link(filename, &current, use) && io::same_file(held, current),
             "Plot destination changed before publication: " + filename);
     }

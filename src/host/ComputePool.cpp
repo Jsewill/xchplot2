@@ -1,6 +1,7 @@
 #include "host/ComputePool.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/GroupHarvesterProfile.hpp"
+#include "host/PlotParameters.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1065,7 +1066,9 @@ struct BrokerServer::Impl
         auto reject = [&](WaitReason value) -> std::optional<Candidate> { if (reason) *reason = value; return {}; };
         if (task.compatibility != (task.kind == Kind::Pack ? offer.codec_compatibility : offer.compatibility))
             return reject(WaitReason::Incompatible);
-        if (task.k < offer.min_k || task.k > offer.max_k) return reject(WaitReason::UnsupportedParameters);
+        if (task.k < offer.min_k || task.k > offer.max_k ||
+            (task.kind != Kind::Pack && !pos2gpu::supported_plot_parameters(task.k, task.strength)))
+            return reject(WaitReason::UnsupportedParameters);
         auto candidate = [&](Kind kind) -> std::optional<Candidate>
         {
             if (!(offer.capabilities & capability(kind))) return reject(WaitReason::UnsupportedKind);
@@ -1540,7 +1543,7 @@ struct BrokerServer::Impl
             auto const& value = *it;
             require((value.kind == Kind::GenerateCpu || value.kind == Kind::GenerateGpu) &&
                 (offer.capabilities & capability(value.kind)) && value.k >= offer.min_k && value.k <= offer.max_k &&
-                !(value.k & 1) && value.strength <= 32 && value.cpu_threads == (threads ? threads : offer.generation_threads) &&
+                pos2gpu::supported_plot_parameters(value.k, value.strength) && value.cpu_threads == (threads ? threads : offer.generation_threads) &&
                 value.resources.cpu_threads == value.cpu_threads && value.resources.slots == 1 && value.resources.host_bytes &&
                 (value.kind == Kind::GenerateGpu || (!value.resources.gpu_bytes && !value.independent_unavailable)) &&
                 value.max_batch_members && value.max_batch_members <= max_generation_batch_members,
@@ -1768,7 +1771,8 @@ struct BrokerServer::Impl
             auto const other_work_until = ahead ? now + std::chrono::milliseconds(ahead) : Clock::time_point{};
             auto& source = owner(identity, session);
             require(identifier(task.task_id, 256) && identifier(task.compatibility, 256) && task.attempt && task.sequence && task.work_units &&
-                task.k >= 18 && task.k <= 28 && !(task.k & 1) && task.strength <= 32 && task.resources.slots &&
+                pos2gpu::supported_plot_k(task.k) && (task.kind == Kind::Pack ? task.strength <= 32 :
+                    pos2gpu::supported_plot_strength(task.k, task.strength)) && task.resources.slots &&
                 task.resources.host_bytes && (task.kind == Kind::GenerateCpu || task.kind == Kind::GenerateGpu ||
                     task.kind == Kind::GenerateAny || task.kind == Kind::Pack) &&
                 (task.kind != Kind::Pack || task.resources.cpu_threads == 1) &&

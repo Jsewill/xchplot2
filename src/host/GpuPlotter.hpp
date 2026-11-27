@@ -1,7 +1,4 @@
-// GpuPlotter.hpp — host-side orchestration. Wraps the GPU kernels (where
-// implemented) and falls back to pos2-chip's CPU plotter for phases that
-// haven't been ported yet. Per-phase strategy flag lets the user mix CPU
-// and GPU during bring-up.
+// Produce a diagnostic plot with the reference CPU or the full GPU pipeline.
 
 #pragma once
 
@@ -11,11 +8,6 @@
 #include <vector>
 
 namespace pos2gpu {
-
-enum class PhaseStrategy : uint8_t {
-    Cpu, // use pos2-chip's reference implementation
-    Gpu, // use GPU kernels in this repo
-};
 
 struct GpuPlotOptions {
     int k = 28;
@@ -37,9 +29,7 @@ struct GpuPlotOptions {
     // output_dir). Otherwise the group identity and parameters form the name.
     std::string out_name;
 
-    PhaseStrategy t1 = PhaseStrategy::Cpu;
-    PhaseStrategy t2 = PhaseStrategy::Cpu;
-    PhaseStrategy t3 = PhaseStrategy::Cpu;
+    bool gpu = false;
 };
 
 // Run the full pipeline and write a .gplot (or temporary raw-v2 member). Returns the absolute

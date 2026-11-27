@@ -74,7 +74,7 @@ struct Resources
 struct GenerationProfile
 {
     Kind kind = Kind::GenerateGpu;
-    uint8_t k = 18, strength = 0;
+    uint8_t k = 18, strength = 2;
     uint32_t cpu_threads = 1;
     // Single member's dynamic peak, excluding retained service allocations
     // already removed from offer.capacity. Smaller thread grants retain this
@@ -134,7 +134,7 @@ struct Task
     // observed delivery cost and checks each codec worker's input bound.
     uint64_t work_units = 1;
     Kind kind = Kind::GenerateCpu;
-    uint8_t k = 18, strength = 0;
+    uint8_t k = 18, strength = 2;
     Resources resources;
     // Pack's exact serialized input chunk count and requested receive bound.
     // Generation tasks leave both zero. Retries preserve these fields.

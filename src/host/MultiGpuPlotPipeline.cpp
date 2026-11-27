@@ -38,6 +38,7 @@
 // destination would need to follow the weight too.
 // ---------------------------------------------------------------------
 
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/MultiGpuPlotPipeline.hpp"
 
@@ -293,8 +294,7 @@ MultiGpuPlotPipeline::MultiGpuPlotPipeline(
     : entry_(entry), opts_(opts), shards_(std::move(shards))
 {
     if (entry_.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (entry_.k < 18 || entry_.k > 28 || (entry_.k & 1))
-        throw std::invalid_argument("k must be even in [18, 28]");
+    validate_plot_parameters(entry_.k, entry_.strength);
     if (shards_.empty()) {
         throw std::runtime_error(
             "MultiGpuPlotPipeline: no shards — caller must provide at "

@@ -90,6 +90,8 @@ jobs:
               - 'tools/**'
               - '!tools/xchplot2/*.{rc,manifest}'
               - '!tools/xchplot2/compute_service_windows.cpp'
+              - '!tools/xchplot2/windows_pool_input.hpp'
+              - '!tools/parity/group_dashboard_console_test.cpp'
               - '!tools/xchplot2/compute_service.cpp'
               - 'contrib/pos2-*.patch'
               - 'contrib/cccl-arch-list.patch'
@@ -106,6 +108,8 @@ jobs:
               - 'scripts/build-release.ps1'
               - 'tools/xchplot2/*.{rc,manifest}'
               - 'tools/xchplot2/compute_service_windows.cpp'
+              - 'tools/xchplot2/windows_pool_input.hpp'
+              - 'tools/parity/group_dashboard_console_test.cpp'
               - 'contrib/adaptivecpp-windows-*.patch'
               - 'contrib/cccl-windows-ptx.patch'
 
@@ -382,14 +386,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           RELEASE_TAG="${RELEASE_TAG%-cuda-only}"
-          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
-            if [[ "$draft" != true ]]; then
-              echo "Release $RELEASE_TAG is already published" >&2
-              exit 1
-            fi
-            gh release upload "$RELEASE_TAG" dist/*
-          else
-            gh release create "$RELEASE_TAG" dist/* \
-              --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+          if ! release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft); then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+            release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft)
           fi
+          if [[ $(jq -r .isDraft <<< "$release") != true ]]; then
+            echo "Release $RELEASE_TAG is already published" >&2
+            exit 1
+          fi
+          id=$(jq -r .databaseId <<< "$release")
+          assets=$(gh api --paginate "repos/{owner}/{repo}/releases/$id/assets" | jq -s 'add // []')
+          pending=()
+          starters=()
+          for path in dist/*; do
+            name=${path##*/}
+            asset=$(jq -c --arg name "$name" '.[] | select(.name == $name)' <<< "$assets")
+            if [[ -n "$asset" ]]; then
+              asset_id=$(jq -r .id <<< "$asset")
+              if jq -e '.state == "starter" and .size == 0' <<< "$asset" >/dev/null; then
+                starters+=("$asset_id")
+              elif jq -e '.state == "uploaded"' <<< "$asset" >/dev/null; then
+                digest=$(jq -r '.digest // ""' <<< "$asset")
+                if [[ -z "$digest" ]]; then
+                  remote=$(gh api -H 'Accept: application/octet-stream' "repos/{owner}/{repo}/releases/assets/$asset_id" | sha256sum)
+                  digest="sha256:${remote%% *}"
+                fi
+                local_sum=$(sha256sum < "$path")
+                if [[ "$digest" == "sha256:${local_sum%% *}" ]]; then continue; fi
+                echo "Existing draft asset $name differs from this build" >&2
+                exit 1
+              else
+                echo "Draft asset $name has an unexpected upload state" >&2
+                exit 1
+              fi
+            fi
+            pending+=("$path")
+          done
+          for asset_id in "${starters[@]}"; do
+            gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$asset_id"
+          done
+          if (( ${#pending[@]} )); then gh release upload "$RELEASE_TAG" "${pending[@]}"; fi

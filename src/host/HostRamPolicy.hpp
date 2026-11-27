@@ -102,7 +102,7 @@ struct HostRamSpillPlan {
     uint64_t traffic_read    = 0;
 
     // Lowest peak this policy can reach for these inputs: every routable
-    // table spilled AND the drain cut to one slot. Independent of `budget`,
+    // table spilled and the forced drain count (one slot when automatic). Independent of `budget`,
     // so it is the number to quote when a budget is unreachable.
     uint64_t floor_bytes = 0;
 
@@ -113,6 +113,8 @@ struct HostRamSpillPlan {
 };
 
 // Pure: same inputs, same plan, no environment, no allocation, no I/O.
+uint64_t host_bytes_with_drain_slots(uint64_t baseline_bytes, uint64_t cap_entries,
+                                   int baseline_slots, int pinned_slots);
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in);
 
 } // namespace pos2gpu

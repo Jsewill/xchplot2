@@ -1,6 +1,7 @@
 // Optional same-file compressed contributions followed by one canonical pack.
 // This trades explicit extra disk workspace for avoiding repeated group rewrites.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupEngine.hpp"
 
 namespace group_grow
@@ -313,10 +314,10 @@ class StagingEngine
     }
     void validate_header(Header const& header) const
     {
-        require(header.magic == PlotGroupFile::MAGIC && header.k >= 18 && header.k <= 28 && !(header.k & 1) &&
-            header.strength >= 2 && header.strength <= 63, "invalid staging group identity");
+        require(header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(header.k, header.strength), "invalid staging group identity");
         if (inspection_limits_) inspection_limits_->check(inspection_memory_bytes(header.k));
-        require(memory_bytes(header.k, config_) <= config_.memory_limit_bytes,
+        if (!inspection_limits_ || inspection_limits_->assess_recovery)
+            require(memory_bytes(header.k, config_) <= config_.memory_limit_bytes,
                 "staging codec/index/windows exceed memory budget");
     }
     uint64_t canonical_bound(uint64_t symbols, uint16_t members) const
@@ -654,7 +655,7 @@ inline ConstructionInspection StagingEngine::inspect(std::string const& path, Co
         construction_build_text(engine.record_.build), !compatible_record(engine.record_), checkpoint_compatibility());
     result.committed_members = engine.committed_member_count(); result.can_append = engine.can_append();
     result.inspection_memory_bytes = inspection_memory_bytes(result.identity.header.k);
-    result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config);
+    if (limits.assess_recovery) result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config);
     result.authority_digest = construction_digest(result, authority, "staged");
     require(construction_stamp(engine.fd_, path) == result.target, "staging target changed during inspection"); return result;
 }

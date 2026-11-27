@@ -263,6 +263,18 @@ void test_forced_slots()
     auto const r = pos2gpu::plan_host_ram_spill(in);
     check_eq(r.pinned_slots, 2, "forced: count left alone at min");
     check_eq(r.drain_freed, kTable8, "forced: credited the one slot below baseline");
+    check_eq(r.floor_bytes, r.resident, "forced: minimum includes the requested ring");
+
+    in.budget = kTinyNeed - kTable8;
+    auto const fits = pos2gpu::plan_host_ram_spill(in);
+    check(fits.meets_budget, "forced: configured ring fits the budget");
+    check_eq(fits.resident, in.budget, "forced: one slot accounts for the whole reduction");
+    check_eq(fits.spilled_bytes, 0, "forced: fitting the budget does not route a table");
+    check_eq(fits.traffic_read + fits.traffic_written, 0, "forced: no spill I/O");
+
+    --in.budget;
+    auto const spills = pos2gpu::plan_host_ram_spill(in);
+    check_eq(spills.spilled_bytes, kTable8, "forced: route only one extra table below the configured peak");
 
     // Forced at the baseline: no credit at all.
     pos2gpu::HostRamSpillInputs in3 = tiny_at(0);

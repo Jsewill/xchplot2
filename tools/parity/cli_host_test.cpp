@@ -139,6 +139,8 @@ VerifyResult verify_plot_file(std::string const&, size_t trials, bool full)
 }
 extern "C" {
 int pos2_keygen_decode_address(char const*, uint8_t*) { return POS2_BAD_ADDRESS; }
+bool pos2_keygen_matches_memo(uint8_t const* memo, size_t size, uint8_t, uint8_t const* id)
+{ return (size == 112 || size == 128) && std::equal(memo + size - 32, memo + size, id); }
 int pos2_keygen_derive_group(uint8_t const* seed, size_t, uint8_t const* farmer, uint8_t const* pool,
     int kind, uint8_t, uint8_t* id, uint8_t* memo, size_t* size)
 {
@@ -239,6 +241,14 @@ int main(int argc, char** argv)
     assert(cli({"test", "18", std::string(64, 'a'), "2", "0", "0", "1", "--no-verbose", "--config", config.string()}) == 0);
     assert(!last_test_options.verbose);
     assert(cli({"test", "18", std::string(64, 'a'), "-q", "--config", config.string()}) != 0);
+    put(config, "[test]\nraw = true\ngpu-all = true\nprofile = true\n");
+    assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string()}) == 0);
+    assert(last_test_options.raw && last_test_options.profile && last_test_options.gpu);
+    assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string(), "--no-gpu-all"}) != 0);
+    assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string(),
+                "--no-raw", "--no-profile", "--no-gpu-all"}) == 0);
+    assert(!last_test_options.raw && !last_test_options.profile && !last_test_options.gpu);
+    assert(cli({"test", "18", std::string(64, 'a'), "--gpu-t1", "--config", config.string()}) != 0);
     put(config, "[verify]\ntrials=1\nfull=true\n");
     assert(cli({"verify", "unused.gplot", "--config", config.string()}) == 0);
     assert(verified_trials == 1 && verified_full);
@@ -255,6 +265,19 @@ int main(int argc, char** argv)
         assert(cli({"batch", manifest.string(), "--config", config.string(), "--pipeline-depth", value}) == 1);
         assert(cli({"test", value, std::string(64, 'a'), "--config", config.string()}) == 1);
     }
+    static_assert(pos2gpu::gpu_requires_explicit_index(true, 0x8086, true));
+    static_assert(!pos2gpu::gpu_requires_explicit_index(true, 0x8086, false));
+    static_assert(!pos2gpu::gpu_requires_explicit_index(false, 0x8086, true));
+    auto const keys_before_invalid = keygen_calls;
+    for (auto const& [k, strength] : {std::pair{"18", "1"}, {"18", "16"}, {"28", "18"}}) {
+        assert(cli({"bench", "--config", config.string(), "--devices", "cpu", "--k", k, "--strength", strength}) == 1);
+        assert(cli({"plot", "--config", config.string(), "--k", k, "--strength", strength}) == 1);
+        assert(cli({"test", k, std::string(64, 'a'), strength, "--config", config.string()}) == 1);
+        pos2gpu::BatchEntry invalid; invalid.k = std::stoi(k); invalid.strength = std::stoi(strength);
+        try { pos2gpu::validate_batch_entry(invalid); assert(false); }
+        catch (std::invalid_argument const& error) { assert(std::string_view(error.what()).find("strength") != std::string_view::npos); }
+    }
+    assert(keygen_calls == keys_before_invalid);
     assert(cli({"verify", "unused.gplot", "--config", config.string(), "-n", " +002"}) == 0);
     assert(verified_trials == 2);
     put(config, "");

@@ -20,6 +20,12 @@ int main() try
         require(selected.device == 2 && selected.tier == "compact", "migration lost its reviewed GPU or selected tier");
         rejects([&] { bind_replot_gpu(selected, devices, [&](auto const& physical) { return physical == devices[1].physical_identity; }); },
             "migration ran on an unselected physical GPU");
+        devices[2].auto_dispatchable = false; devices[2].requires_explicit_index = true;
+        pos2gpu::GroupOptions automatic;
+        auto const reviewed = [&](auto const& physical) { return physical == devices[2].physical_identity; };
+        rejects([&] { bind_replot_gpu(automatic, devices, reviewed); }, "automatic migration selected a GPU requiring an explicit index");
+        bind_replot_gpu(selected, devices, reviewed);
+        require(selected.device == 2, "an explicitly selected and reviewed GPU lost its binding");
         bool waiting = false;
         try { bind_replot_gpu(selected, devices, [](auto const&) { return false; }); }
         catch (ReplotResourcesUnavailable const&) { waiting = true; }
@@ -187,6 +193,14 @@ int main() try
             auto const text = replot_review_text(structural);
             require(text.starts_with("ordinary-group-replot-review-v3\n") && replot_review_text(parse_replot_review(text, 64 * mib)) == text,
                 "explicit structural policy lost its canonical review representation");
+            structural.gplot_publications = true;
+            for (bool directory : {false, true})
+            {
+                structural.directory_confirmation = directory;
+                auto const current = replot_review_text(structural); auto parsed = parse_replot_review(current, 64 * mib);
+                require(current.starts_with("ordinary-group-replot-review-v5\n") && parsed.gplot_publications &&
+                    parsed.directory_confirmation == directory && replot_review_text(parsed) == current, "current review lost its publication naming or confirmation policy");
+            }
             auto const legacy_text = replot_review_text(review);
             ReplotRevalidation successor{legacy_text, review.inventory_json, review.resources_json, {}, std::string(64, 'a')};
             successor.verification = ReplotVerification{ReplotVerificationMode::sampled, 1, 3};

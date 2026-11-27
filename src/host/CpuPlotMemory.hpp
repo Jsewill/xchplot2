@@ -2,6 +2,7 @@
 // and execution on both GPU branches and by standalone compute workers.
 #pragma once
 
+#include "host/PlotParameters.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -12,7 +13,7 @@ namespace pos2gpu::cpu {
 
 inline uint32_t member_bound(unsigned k)
 {
-    if (k < 18 || k > 28 || k % 2) throw std::invalid_argument("unsupported CPU plot k");
+    if (!supported_plot_k(k)) throw std::invalid_argument("unsupported CPU plot k");
     const uint32_t n = uint32_t{1} << k;
     // Same table cardinality envelope as the plot format's reference producer.
     return n + (uint32_t{4} << (k - (8 - (28 - k) / 2)));
@@ -50,7 +51,7 @@ struct Layout {
 
     uint64_t peak_bytes(unsigned strength = 2) const
     {
-        if (strength < 2 || strength > std::min(17u, k - 3)) throw std::invalid_argument("unsupported CPU match strength");
+        if (!supported_plot_strength(k, strength)) throw std::invalid_argument("unsupported CPU match strength");
         // Xs/T1/T2 carry 8/12/16 bytes. T3 emits an 8-byte fragment.
         // All supported sizes have four sections. T1 has four match keys,
         // and T2/T3 use the requested strength.

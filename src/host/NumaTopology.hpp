@@ -75,6 +75,8 @@ bool pin_thread_to_cpus(std::vector<int> const& cpus);
 // if it cannot be read (or on a platform with no affinity call), which callers
 // must read as "unknown", never as "none".
 std::vector<int> current_thread_cpus();
+// Logical CPUs available for native work, including Windows process CPU sets.
+unsigned available_cpu_threads();
 
 // Puts the calling thread's affinity mask back the way it was, on scope exit.
 //

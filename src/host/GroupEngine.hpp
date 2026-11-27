@@ -1,6 +1,7 @@
 // Same-file construction of ordinary upstream v2 groups. The temporary redo
 // workspace is part of the destination file and is removed before publication.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupCodec.hpp"
 #include "host/GroupCheckpointPolicy.hpp"
@@ -140,6 +141,9 @@ struct ConstructionInspectionLimits
     uint64_t memory_bytes = 0;
     std::chrono::steady_clock::time_point deadline{};
     std::function<bool()> cancelled;
+    // Recovery reviews also validate the proposed writer's resources. Status
+    // and inventory only need the memory actually used to inspect saved data.
+    bool assess_recovery = true;
     void check(uint64_t retained_bytes = 0) const
     {
         require(retained_bytes <= memory_bytes, "construction inspection exceeds its memory grant");
@@ -751,7 +755,8 @@ inline Engine::Engine(std::string path, Config config, ReadOnly, ConstructionIns
     limits.check(65536);
     require(config_.window_bytes && config_.window_bytes <= SIZE_MAX && config_.codec_bytes && config_.checkpoint_bytes &&
         config_.workers && config_.capacity_bytes <= uint64_t(INT64_MAX), "invalid growth budget");
-    require(config_.codec_bytes >= ChunkCodec::estimate_base(), "codec budget cannot hold one worker");
+    if (limits.assess_recovery)
+        require(config_.codec_bytes >= ChunkCodec::estimate_base(), "codec budget cannot hold one worker");
     fd_ = publication::open(path_.c_str(), file_io::read_only | file_io::close_on_exec | file_io::no_follow);
     require(fd_ >= 0, "cannot inspect growth target: " + path_);
     try
@@ -764,8 +769,9 @@ inline Engine::Engine(std::string path, Config config, ReadOnly, ConstructionIns
         record_alignment_ = std::max({uint64_t(record_bytes), uint64_t(info.st_blksize),
             uint64_t(allocation.f_bsize), uint64_t(allocation.f_frsize), uint64_t(page)});
         discover(true, initial, &authority);
-        require(!record_ || record_->largest_chunk <= config_.window_bytes,
-            "saved growth chunks exceed the current window grant; restore a compatible window before recovery");
+        if (limits.assess_recovery)
+            require(!record_ || record_->largest_chunk <= config_.window_bytes,
+                "saved growth chunks exceed the current window grant; restore a compatible window before recovery");
         require(before.bytes <= config_.capacity_bytes && identity_.bytes <= config_.capacity_bytes,
             "saved growth workspace exceeds capacity");
         require(construction_stamp(fd_, path_) == before, "growth target changed during inspection");
@@ -783,9 +789,10 @@ inline ConstructionInspection Engine::inspect(std::string const& path, Config co
         engine.record_->format == 1, checkpoint_compatibility());
     result.can_append = !engine.identity_.pending;
     result.inspection_memory_bytes = inspection_memory_bytes(result.identity.header.k);
-    result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config,
-        uint16_t(result.identity.target_members - result.identity.old_members), 0,
-        uint16_t(result.identity.target_members - result.identity.old_members));
+    if (limits.assess_recovery)
+        result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config,
+            uint16_t(result.identity.target_members - result.identity.old_members), 0,
+            uint16_t(result.identity.target_members - result.identity.old_members));
     result.authority_digest = construction_digest(result, authority, "ordinary");
     require(construction_stamp(engine.fd_, path) == result.target, "growth target changed during inspection"); return result;
 }
@@ -1047,11 +1054,11 @@ inline void Engine::discover(bool allow_resume, std::optional<Identity> const& i
     static_assert(sizeof(Record) + sizeof(ConstructionCompatibility) <= record_bytes - 32);
     auto valid_header = [&](Header const& header)
     {
-        require(header.magic == PlotGroupFile::MAGIC && header.k >= 18 && header.k <= 28 &&
-            !(header.k & 1) && header.strength >= 2 && header.strength <= 63,
+        require(header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(header.k, header.strength),
             "invalid ordinary upstream group identity");
         if (inspection_limits_) inspection_limits_->check(inspection_memory_bytes(header.k));
-        require(memory_bytes(header.k, config_, 0) <= config_.memory_limit_bytes,
+        if (!inspection_limits_ || inspection_limits_->assess_recovery)
+            require(memory_bytes(header.k, config_, 0) <= config_.memory_limit_bytes,
                 "group index/windows/codec exceed the memory budget");
     };
     if (bytes >= grow_add(record_alignment_, record_bytes))
@@ -1097,7 +1104,8 @@ inline void Engine::discover(bool allow_resume, std::optional<Identity> const& i
         // Discovery has no incoming payload yet. Charge every pending task
         // descriptor and recovery buffer; exact storage admission follows in
         // prepare_members before allocating boundaries or replaying mutations.
-        require(memory_bytes(saved.target.k, config_, pending_members, 0, pending_members) <=
+        if (!inspection_limits_ || inspection_limits_->assess_recovery)
+            require(memory_bytes(saved.target.k, config_, pending_members, 0, pending_members) <=
                 config_.memory_limit_bytes, "saved batch metadata exceeds memory budget");
         require(saved.original.version == PlotGroupFile::FORMAT_VERSION &&
             saved.target.version == PlotGroupFile::FORMAT_VERSION &&

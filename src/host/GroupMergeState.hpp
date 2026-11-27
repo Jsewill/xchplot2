@@ -2,6 +2,7 @@
 // checkpoint publishes output and consumed input positions together. Freed
 // blocks are not reused until that checkpoint has reached stable storage.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupStorage.hpp"
 
 namespace group_grow
@@ -430,7 +431,9 @@ MergeState::load(uint64_t slots, uint64_t slot_bytes, std::array<uint8_t, 32>* a
 {
     if (slot_bytes < sizeof(Record) + 32 || slot_bytes % alignment_ || slots % alignment_ ||
         slots > size() || slot_bytes > (size() - slots) / 2) return {};
-    require(slot_bytes <= config.memory_limit_bytes / 4 && slot_bytes <= SIZE_MAX,
+    uint64_t const grant = inspection_limits_ && !inspection_limits_->assess_recovery ?
+        inspection_limits_->memory_bytes : config.memory_limit_bytes;
+    require(slot_bytes <= grant / 4 && slot_bytes <= SIZE_MAX,
             "merge checkpoints exceed memory budget");
     if (inspection_limits_) inspection_limits_->check(grow_add(multiply(slot_bytes, 4), 65536));
     std::optional<std::pair<Record, std::vector<uint32_t>>> result;
@@ -491,15 +494,15 @@ inline bool MergeState::pending(std::string const& path)
 inline void MergeState::load_ordinary(Header header)
 {
     require(header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION &&
-        header.k >= 18 && header.k <= 28 && !(header.k & 1) && header.group_size &&
-        header.strength >= 2 && header.strength <= header.k - 3, "invalid ordinary merge source");
+        pos2gpu::supported_plot_parameters(header.k, header.strength) && header.group_size, "invalid ordinary merge source");
     identity.header = header; identity.memo.resize(header.memo_length); read(sizeof(Header), identity.memo);
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(header.k);
     if (inspection_limits_) inspection_limits_->check(Engine::inspection_memory_bytes(header.k));
     require(header.chunk_index_offset >= sizeof(Header) + header.memo_length && header.chunk_index_offset < size(),
             "invalid ordinary merge source index");
     uint64_t const available = std::min(size() - header.chunk_index_offset, multiply(chunks, 8));
-    require(multiply(chunks, 24) <= config.memory_limit_bytes, "ordinary merge index exceeds memory budget");
+    if (!inspection_limits_ || inspection_limits_->assess_recovery)
+        require(multiply(chunks, 24) <= config.memory_limit_bytes, "ordinary merge index exceeds memory budget");
     std::vector<uint64_t> words(size_t((available + 7) / 8), 0), sizes(size_t(chunks), 0);
     read(header.chunk_index_offset, {reinterpret_cast<uint8_t*>(words.data()), size_t(available)});
     BitReader bits(words, available * 8);
@@ -639,8 +642,7 @@ inline void MergeState::discover(bool resume, std::optional<Identity> initial,
         identity.header.version = PlotGroupFile::FORMAT_VERSION;
         identity.header.chunk_index_offset = sizeof(Header) + identity.memo.size(); identity.bytes = 0;
     }
-    require(identity.header.magic == PlotGroupFile::MAGIC && identity.header.k >= 18 && identity.header.k <= 28 &&
-        !(identity.header.k & 1) && identity.header.strength >= 2 && identity.header.strength <= identity.header.k - 3,
+    require(identity.header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(identity.header.k, identity.header.strength),
         "invalid merge identity");
 }
 
@@ -924,8 +926,7 @@ inline void MergeState::validate() const
         state.members >= state.original.group_size && state.target.group_size == state.members &&
         state.original.magic == PlotGroupFile::MAGIC && state.target.magic == PlotGroupFile::MAGIC &&
         state.original.version == PlotGroupFile::FORMAT_VERSION && state.target.version == PlotGroupFile::FORMAT_VERSION &&
-        state.original.k >= 18 && state.original.k <= 28 && !(state.original.k & 1) &&
-        state.original.strength >= 2 && state.original.strength <= state.original.k - 3 &&
+        pos2gpu::supported_plot_parameters(state.original.k, state.original.strength) &&
         state.original.group_id == state.target.group_id && state.original.k == state.target.k &&
         state.original.strength == state.target.strength && state.original.meta_group == state.target.meta_group &&
         state.original.memo_length == state.target.memo_length &&

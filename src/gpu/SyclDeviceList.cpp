@@ -248,6 +248,12 @@ std::string gpu_physical_identity(int device_id)
     return physical_identity(devices[size_t(device_id)]);
 }
 
+static bool requires_explicit_index(sycl::device const& device)
+{
+    return gpu_requires_explicit_index(device.get_backend() == sycl::backend::level_zero,
+        device.get_info<sycl::info::device::vendor_id>(), device.get_info<sycl::info::device::host_unified_memory>());
+}
+
 std::vector<int> sycl_backend::auto_dispatchable_indices()
 {
     auto const devices = usable_gpu_devices();
@@ -255,7 +261,8 @@ std::vector<int> sycl_backend::auto_dispatchable_indices()
     std::map<std::string, size_t> physical;
     for (size_t i = 0; i < devices.size(); ++i) {
         size_t free = 0, total = 0;
-        if (opencl_plotting_error(devices[i]) || !device_memory_probe(int(i), free, total)) continue;
+        if (requires_explicit_index(devices[i]) || opencl_plotting_error(devices[i]) ||
+            !device_memory_probe(int(i), free, total)) continue;
         auto const identity = physical_identity(devices[i]);
         if (!identity.empty()) {
             auto [it, inserted] = physical.emplace(identity, eligible.size());
@@ -273,6 +280,11 @@ std::vector<int> sycl_backend::auto_dispatchable_indices()
     return preferred.empty() ? eligible : preferred;
 }
 
+int default_gpu_device()
+{
+    return sycl_backend::default_dispatch_index();
+}
+
 std::vector<GpuDeviceInfo> list_gpu_devices()
 {
     std::vector<GpuDeviceInfo> out;
@@ -288,6 +300,7 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
         info.host_unified_memory = d.get_info<sycl::info::device::host_unified_memory>();
         info.cu_count        = static_cast<unsigned>(
                                    d.get_info<sycl::info::device::max_compute_units>());
+        info.requires_explicit_index = requires_explicit_index(d);
         info.auto_dispatchable = std::find(automatic.begin(), automatic.end(), int(i)) != automatic.end();
         size_t free = 0, total = 0;
         info.memory_probe_available = info.auto_dispatchable || device_memory_probe(int(i), free, total);

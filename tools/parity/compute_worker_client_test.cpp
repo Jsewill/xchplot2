@@ -5,6 +5,7 @@
 #include "host/GroupStorage.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
+#include "gpu/DeviceIds.hpp"
 #include "compute_pool_fixture.hpp"
 #include <deque>
 #include <iostream>
@@ -88,6 +89,8 @@ void planning_feedback()
     auto train = [&](Planning& planning, WorkerTaskObservation const& value, pool::Endpoint const& endpoint)
     { for (unsigned i = 0; i < 3; ++i) observe(planning, value, endpoint); };
     auto& planning = new_planner();
+    auto impossible = fast; impossible.strength = 16; train(planning, impossible, route);
+    require(hint(planning, 18, 16).batch == 1, "impossible generation trained the worker delivery estimate");
     auto missing = fast; missing.transfer_ns = 0; train(planning, missing, route);
     require(hint(planning).batch == 1 && hint(planning).concurrency == 2,
         "missing delivery phase evidence trained a generation policy");
@@ -1862,11 +1865,17 @@ void adaptive_resources()
     require(low.capacity.host_bytes < high.capacity.host_bytes && low.capacity.cpu_threads == 1 &&
         high.hardware.partition.host_bytes == config.capacity.host_bytes && low.hardware.partition == high.hardware.partition,
         "worker confused live capacity with its stable complete service ceiling");
+    auto const one_cpu = service.local_generation_offer(18, 2, 1);
+    require(!service.local_generation_offer(18, 16, 1).demand.slots &&
+        !service.local_generation_offer(28, 18, 1).demand.slots, "local worker offered impossible generation");
     cpus.store(0);
     auto const stopped = service.status(); auto const local = service.local_generation_offer(18, 2, 1);
     require(!stopped.capacity.cpu_threads && stopped.admission == pool::WorkerAdmission::Paused &&
-        !local.capacity.cpu_threads && !local.demand.cpu_threads && !local.max_batch_members,
+        !local.capacity.cpu_threads && !local.demand.cpu_threads && !local.demand.slots && !local.max_batch_members,
         "worker advertised a generation lane while every CPU permit was unavailable");
+    require(one_cpu.demand.host_bytes && local.demand.host_bytes == one_cpu.demand.host_bytes &&
+        !service.local_generation_offer(18, 2, config.max_batch_members + 1).demand.host_bytes,
+        "private scheduling lost the supported one-CPU task cost while waiting for CPU headroom");
     std::array<uint8_t, 32> id{};
     rejects([&] { service.generate_local(18, 2, id, [](auto const&, auto) {}, {}); });
     require(!service.status().accepted_tasks, "worker accepted a task while every CPU permit was unavailable");
@@ -1886,6 +1895,27 @@ void session_memory_ownership()
     auto defaults = identity.defaults; defaults.discovery = false; defaults.interfaces = {"lo"}; defaults.max_brokers = 16;
     defaults.cpus = 2; defaults.host_bytes = uint64_t(1) << 30;
     pool::configure_pool(identity, defaults);
+    {
+        auto limits = defaults;
+        limits.cpus = limits.slots = 1; limits.host_bytes = uint64_t(80) << 20;
+        limits.gpu_bytes = uint64_t(16) << 20; limits.backend = "cpu";
+        pool::configure_pool(identity, limits);
+        for (auto const& [ram_mib, use_pool] : {std::pair{512u, true}, {512u, false}, {160u, true}})
+        {
+            pos2gpu::GroupOptions local; local.pool_directory = pool_test::utf8_path(identity.directory);
+            local.command = "fill"; local.directory_farm = true; local.max_ram = uint64_t(ram_mib) << 20; local.workers = 4;
+            local.local_devices.push_back({pos2gpu::cpu_device_id(0), "auto", {}});
+            local.pool_offer_slots = 4; local.compute_settings["--offer-slots"] = "4";
+            pos2gpu::prepare_group_compute(local, use_pool);
+            require(local.local_compute && local.automatic_compute == (use_pool && ram_mib == 512) &&
+                local.pool_offer_ram == limits.host_bytes && local.pool_offer_cpus == limits.cpus &&
+                local.pool_offer_slots == limits.slots && local.pool_offer_vram == limits.gpu_bytes &&
+                local.pool_offer_backend == limits.backend, "selected pool ceilings changed during private fallback");
+            if (!local.automatic_compute)
+                require(local.seed_owner == identity.node_id, "private fallback changed the enrolled seed scope");
+        }
+        pool::configure_pool(identity, defaults);
+    }
     {
         pos2gpu::GroupOptions remote; remote.pool_directory = pool_test::utf8_path(identity.directory);
         remote.max_ram = uint64_t(512) << 20; remote.workers = 2; remote.backend = "cpu"; remote.backend_set = true;
