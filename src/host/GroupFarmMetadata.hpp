@@ -12,17 +12,17 @@ namespace farm_metadata_detail
 {
 namespace fs = std::filesystem;
 using farm::inventory_detail::require;
-inline bool present(fs::path const& path)
+inline bool present(fs::path const& path, file_io::FileUse use = file_io::FileUse::group)
 {
     file_io::Stat info{};
-    if (!file_io::inspect_link(path, &info)) return true;
+    if (!file_io::inspect_link(path, &info, use)) return true;
     require(errno == ENOENT, "cannot inspect farming metadata: " + file_io::path_text(path)); return false;
 }
-inline bool records(fs::path const& directory)
+inline bool records(fs::path const& directory, file_io::FileUse use = file_io::FileUse::group)
 {
     bool found = false;
     for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next", "grow-replot.plan", "grow-replot.plan.next", "grow-replot.review"})
-        found = present(directory / name) || found;
+        found = present(directory / name, use) || found;
     return found;
 }
 inline void private_directory(farm::inventory_detail::RootHandle const& parent,
@@ -161,16 +161,90 @@ inline std::filesystem::path farming_metadata_path(std::filesystem::path const& 
     if (legacy) return (*legacy ? directory : directory / ".xchplot2") / name;
     return FarmingMetadataDirectory(directory).path / name;
 }
-inline bool farming_metadata_namespace(std::filesystem::path const& directory)
+inline bool replot_digest(std::string_view value)
+{ return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == value.npos; }
+inline std::string writer_filename(std::filesystem::path const& path)
 {
-    auto reserved = [](std::filesystem::path const& path)
+    auto name = file_io::path_text(path.filename());
+#ifdef _WIN32
+    // Ordinary Win32 paths also resolve case variants and trailing dots/spaces.
+    while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
+    for (auto& c : name) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+#endif
+    return name;
+}
+inline bool farming_metadata_namespace(std::filesystem::path const& directory, bool standalone_writer = false)
+{
+    auto reserved = [&](std::filesystem::path const& path)
     {
         for (auto const& component : path)
+        {
             if (farm_metadata_detail::reserved_component(component)) return true;
+            if (standalone_writer)
+            {
+                auto const name = writer_filename(component);
+                if (name == ".xchplot2") return true;
+                for (std::string_view prefix : {".xchplot2-replot-", ".xchplot2-retire-"})
+                    if (name.starts_with(prefix) && replot_digest(std::string_view(name).substr(prefix.size()))) return true;
+            }
+        }
         return false;
     };
     auto const path = std::filesystem::absolute(directory).lexically_normal();
     return reserved(path) || reserved(std::filesystem::weakly_canonical(path));
+}
+inline std::optional<std::string> migration_publication_job(std::filesystem::path const& path)
+{
+    auto const name = file_io::path_text(path.filename()); constexpr std::string_view prefix = "grow-group-";
+    if (!name.starts_with(prefix) || name.size() != prefix.size() + 20 + 1 + 64 + 6 || !name.ends_with(".plot2") ||
+        name[prefix.size() + 20] != '-' || name.substr(prefix.size(), 20).find_first_not_of("0123456789") != std::string::npos) return {};
+    auto job = name.substr(prefix.size() + 21, 64); return replot_digest(job) ? std::optional(std::move(job)) : std::nullopt;
+}
+inline bool require_unmanaged_group_directory(std::filesystem::path const& directory, bool farm_name = false)
+{
+    using namespace farm_metadata_detail;
+    require(!farming_metadata_namespace(directory, true),
+        "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 recovery namespace; use fill with its saved job");
+    auto const root = std::filesystem::weakly_canonical(directory);
+    // Ordinary writers also run on volumes without grouped recovery support.
+    // Apply its stricter filesystem and identity checks when bookkeeping exists.
+    auto const use = file_io::FileUse::ordinary;
+    if (!present(root / ".xchplot2", use) && !records(root, use)) return false;
+    FarmingMetadataDirectory metadata(root);
+    for (auto const* name : {"grow-replot.plan", "grow-replot.plan.next", "grow-replot.review"})
+        require(!present(metadata.path / name), "standalone group writers cannot change a migration-managed directory; use fill with its saved job");
+    require(!farm_name || !metadata.recorded, "this output belongs to a saved farming job; use fill with its saved job");
+    return metadata.recorded;
+}
+inline bool require_unmanaged_group_output(std::filesystem::path const& path)
+{
+    auto const name = writer_filename(path);
+    farm_metadata_detail::require(!name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),
+        "group construction files belong to their original output; resume its owning job");
+    farm_metadata_detail::require(!migration_publication_job(file_io::native_path(name)),
+        "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
+    return require_unmanaged_group_directory(std::filesystem::absolute(path).parent_path(),
+        name.starts_with("grow-group-") || name.starts_with("grow-farm.") || name.starts_with("grow-replot."));
+}
+inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesystem::path const& path)
+{
+    using namespace farm_metadata_detail;
+    // A saved ordinary farm already reserves its own names. Independent
+    // outputs can coexist with its exclusive coordinator. In a fresh directory
+    // keep a coordinator from claiming the namespace during the named write.
+    if (require_unmanaged_group_output(path)) return {};
+    auto const root = std::filesystem::weakly_canonical(std::filesystem::absolute(path).parent_path());
+    auto const use = file_io::FileUse::ordinary;
+    int const fd = file_io::open_file(root, file_io::read_only | file_io::directory | file_io::no_follow | file_io::close_on_exec, 0600, use);
+    require(fd >= 0, "destination directory must exist");
+    farm::inventory_detail::Handle pin(fd);
+    require(!file_io::lock_file(fd, file_io::lock_shared | file_io::lock_nonblocking, use),
+        "destination directory is in use by a farming coordinator");
+    file_io::Stat held{}, current{};
+    require(!file_io::inspect_fd(fd, &held, use) && !file_io::inspect_link(root, &current, use) && file_io::same_file(held, current),
+        "destination directory changed while acquiring its lock");
+    require_unmanaged_group_output(path);
+    return pin;
 }
 inline void require_farming_review_path(std::filesystem::path const& directory, std::filesystem::path const& output)
 {
@@ -194,8 +268,7 @@ inline void require_farming_review_path(std::filesystem::path const& directory, 
 inline std::filesystem::path farming_replot_directory(std::filesystem::path const& directory,
     std::string const& job, std::optional<bool> legacy = {})
 {
-    farm_metadata_detail::require(job.size() == 64 && job.find_first_not_of("0123456789abcdef") == job.npos,
-        "invalid farming metadata job nonce");
+    farm_metadata_detail::require(replot_digest(job), "invalid farming metadata job nonce");
     bool const old = legacy.value_or(false);
     if (legacy) return old ? directory / (".xchplot2-replot-" + job) : directory / ".xchplot2" / ("replot-" + job);
     FarmingMetadataDirectory metadata(directory);

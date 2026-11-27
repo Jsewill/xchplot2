@@ -107,6 +107,10 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     linux_binary, linux_metadata = ci["archive_binary"](linux_archive, build, root / "linux")
     assert linux_binary == root / "linux/fixture/bin/xchplot2"
     assert linux_metadata["sha256"] == linux_digest
+    (build / "candidate.sha256").write_bytes(checksum.read_bytes())
+    rejects(ci["archive_binary"], linux_archive, build, root / "different-candidate")
+    _, matched = ci["archive_binary"](archive, build, root / "same-candidate")
+    assert matched["sha256"] == digest
     checksum.write_text(f"{'0' * 64}  {archive.name}\n")
     rejects(ci["archive_binary"], archive, build, root / "bad-checksum")
     assert not (root / "bad-checksum").exists()

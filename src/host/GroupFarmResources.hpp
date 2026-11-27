@@ -2405,18 +2405,59 @@ inline std::optional<uint64_t> private_working_set(HANDLE process = ::GetCurrent
     if (!query || query(process, process_vm_counters, &vm, sizeof(vm), &returned) < 0 || returned != sizeof(vm)) return {};
     return resident(vm.private_working_set, vm.working_set, vm.private_commit);
 }
-inline bool process_affinity_within(DWORD_PTR allowed)
+inline std::string windows_scope_name(std::vector<KAFFINITY> const& masks)
 {
-    DWORD_PTR actual = 0, system = 0;
-    return ::GetActiveProcessorGroupCount() == 1 &&
-        ::GetProcessAffinityMask(::GetCurrentProcess(), &actual, &system) && actual && !(actual & ~allowed);
+    std::string name;
+    for (size_t group = 0; group < masks.size(); ++group) if (masks[group])
+        name += std::to_string(group) + ':' + std::to_string(masks[group]) + ',';
+    return name;
 }
-inline std::optional<std::string> proof_affinity(SupervisedProcess const& process, DWORD_PTR allowed)
+inline std::optional<std::string> proof_affinity(SupervisedProcess const& process, profile_detail::WindowsCpuScope const& allowed)
 {
-    DWORD_PTR actual = 0, system = 0;
-    if (!process.handle || !process.generation || ::GetActiveProcessorGroupCount() != 1 ||
-        !::GetProcessAffinityMask(process.handle, &actual, &system) || !actual || (actual & ~allowed)) return {};
-    return std::to_string(actual);
+    if (!process.handle || !process.generation) return {};
+    auto const actual = profile_detail::windows_cpu_scope(process.handle);
+    if (!actual || !allowed.contains_process(*actual)) return {};
+    return windows_scope_name(actual->hard);
+}
+inline bool windows_group_counters(KAFFINITY mask, std::span<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION const> records,
+    CpuObservation& value)
+{
+    if (std::bit_width(mask) > records.size()) return false;
+    for (; mask; mask &= mask - 1)
+    {
+        auto const& record = records[std::countr_zero(mask)];
+        if (record.IdleTime.QuadPart < 0 || record.KernelTime.QuadPart < record.IdleTime.QuadPart ||
+            record.UserTime.QuadPart < 0) return false;
+        value.total = add(value.total, add(uint64_t(record.KernelTime.QuadPart), uint64_t(record.UserTime.QuadPart)));
+        value.idle = add(value.idle, uint64_t(record.IdleTime.QuadPart));
+    }
+    return true;
+}
+inline bool windows_cpu_counters(profile_detail::WindowsCpuScope const& scope, CpuObservation& value)
+{
+    using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    using QueryGroup = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PVOID, ULONG, PULONG);
+    auto const module = ::GetModuleHandleW(L"ntdll.dll");
+    static auto const query = reinterpret_cast<Query>(::GetProcAddress(module, "NtQuerySystemInformation"));
+    static auto const query_group = reinterpret_cast<QueryGroup>(::GetProcAddress(module, "NtQuerySystemInformationEx"));
+    for (USHORT group = 0; group < scope.usable.size(); ++group)
+    {
+        auto const mask = scope.usable[group]; if (!mask) continue;
+        DWORD const count = ::GetActiveProcessorCount(group);
+        std::array<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, sizeof(KAFFINITY) * CHAR_BIT> records{};
+        if (count > records.size()) return false;
+        ULONG returned = 0;
+        // The legacy query addresses the caller's group only. Never use
+        // those records for the same bit positions in another group.
+        if (scope.usable.size() == 1 && query)
+        {
+            if (query(SystemProcessorPerformanceInformation, records.data(), ULONG(sizeof(records)), &returned) < 0) return false;
+        }
+        else if (!query_group || query_group(SystemProcessorPerformanceInformation, &group, sizeof(group),
+            records.data(), ULONG(sizeof(records)), &returned) < 0) return false;
+        if (returned != count * sizeof(records.front()) || !windows_group_counters(mask, {records.data(), count}, value)) return false;
+    }
+    return value.processors != 0;
 }
 #elif defined(__linux__)
 inline std::optional<uint64_t> process_cpu_ns()
@@ -2491,11 +2532,13 @@ class LocalPressureSampler
     uint64_t recovery_generation_ = 0;
     std::optional<uint64_t> own_anon_;
     std::optional<uint64_t> child_anon_;
+    uint64_t cpu_processors_ = 0;
 public:
     explicit LocalPressureSampler(std::string host, uint64_t epoch = 1) : host_(std::move(host)), epoch_(epoch)
     { resource_detail::text(host_, true); resource_detail::require(epoch_, "local telemetry epoch must be positive"); }
     std::optional<uint64_t> own_anon_bytes() const { return own_anon_; }
     std::optional<uint64_t> child_anon_bytes() const { return child_anon_; }
+    uint64_t cpu_processors() const { return cpu_processors_; }
     Telemetry sample(Profile const& profile, Clock::time_point now = Clock::now(), uint64_t active_cpu_lanes = 0,
         SupervisedProcess const* proof = nullptr, bool observe_parent_memory = false)
     {
@@ -2526,42 +2569,21 @@ public:
             if (!child_before || !child_after) throw ProcessObservationUnavailable();
             child_anon_ = std::min(*child_before, *child_after);
         }
-        DWORD_PTR allowed = 0, system = 0;
-        DWORD const count = ::GetActiveProcessorCount(0);
-        if (::GetActiveProcessorGroupCount() == 1 && count && count <= sizeof(DWORD_PTR) * CHAR_BIT &&
-            ::GetProcessAffinityMask(::GetCurrentProcess(), &allowed, &system) && allowed)
+        auto const allowed = profile_detail::windows_cpu_scope();
+        if (allowed && allowed->processors())
         {
-            // GetSystemTimes aggregates CPUs outside a restricted affinity.
-            // Query the documented per-processor records dynamically and use
-            // only the known single group's selected processors. Unsupported
-            // layouts/counters remain unknown and cannot satisfy admission.
-            using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-            auto const module = ::GetModuleHandleW(L"ntdll.dll");
-            auto const query = module ? reinterpret_cast<Query>(::GetProcAddress(module, "NtQuerySystemInformation")) : nullptr;
-            std::array<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, sizeof(DWORD_PTR) * CHAR_BIT> records{};
-            ULONG returned = 0;
-            CpuObservation value; value.at = now; value.processors = uint64_t(std::popcount(allowed));
+            CpuObservation value; value.at = now; value.processors = allowed->processors();
             value.units_per_second = 10000000;
-            auto const child_scope_before = proof ? proof_affinity(*proof, allowed) : std::optional<std::string>{};
+            cpu_scope = windows_scope_name(allowed->usable);
+            auto const child_scope_before = proof ? proof_affinity(*proof, *allowed) : std::optional<std::string>{};
             value.before_wall = Clock::now(); value.own_before_ns = process_cpu_ns();
             auto const child_cpu_before = proof ? process_cpu_ns(proof->handle) : std::optional<uint64_t>{};
-            bool valid = process_affinity_within(allowed) && query &&
-                query(SystemProcessorPerformanceInformation, records.data(), ULONG(sizeof(records)), &returned) >= 0 &&
-                returned == count * sizeof(records.front());
-            for (DWORD id = 0; id < count && valid; ++id) if (allowed & (DWORD_PTR(1) << id))
-            {
-                auto const& record = records[id];
-                if (record.IdleTime.QuadPart < 0 || record.KernelTime.QuadPart < record.IdleTime.QuadPart || record.UserTime.QuadPart < 0)
-                { valid = false; break; }
-                value.total = add(value.total, add(uint64_t(record.KernelTime.QuadPart), uint64_t(record.UserTime.QuadPart)));
-                value.idle = add(value.idle, uint64_t(record.IdleTime.QuadPart));
-                cpu_scope += std::to_string(id) + ',';
-            }
+            bool const valid = windows_cpu_counters(*allowed, value);
             auto const child_cpu_after = proof ? process_cpu_ns(proof->handle) : std::optional<uint64_t>{};
             value.own_after_ns = process_cpu_ns(); value.after_wall = Clock::now();
             if (proof)
             {
-                auto const child_scope_after = proof_affinity(*proof, allowed);
+                auto const child_scope_after = proof_affinity(*proof, *allowed);
                 if (!child_scope_before || child_scope_before != child_scope_after || !child_cpu_before || !child_cpu_after)
                     throw ProcessObservationUnavailable();
                 if (value.own_before_ns) *value.own_before_ns = add(*value.own_before_ns, *child_cpu_before);
@@ -2569,12 +2591,14 @@ public:
                 value.own_counter_padding_ns = 200;
                 cpu_scope += "/proof:" + std::to_string(proof->generation) + ':' + *child_scope_before;
             }
-            own_scope = process_affinity_within(allowed);
-            value.own_scope_known = valid && own_scope && value.own_before_ns && value.own_after_ns &&
+            auto const after = profile_detail::windows_cpu_scope();
+            own_scope = after && allowed->contains_process(*allowed) && allowed->contains_process(*after);
+            value.own_scope_known = own_scope && value.own_before_ns && value.own_after_ns &&
                 *value.own_after_ns >= *value.own_before_ns;
             value.scope = cpu_scope.substr(0, cpu_scope.find("/proof:"));
-            if (valid) cpu = value;
+            if (valid && after && allowed->usable == after->usable) cpu = value;
         }
+        else if (proof) throw ProcessObservationUnavailable();
 #elif defined(__linux__)
         // Bracket the available-memory observation. Credit only private
         // anonymous pages observed at both sides, never file RSS/page cache.
@@ -2643,10 +2667,17 @@ public:
         if (cpu_scope_ && *cpu_scope_ != cpu_scope) epoch_ = add(epoch_, 1);
         cpu_scope_ = cpu_scope; result.epoch = epoch_;
         raw_cpu_history_.observe(cpu, profile.gate.max_age_ms);
+        cpu_processors_ = cpu ? cpu->processors : 0;
         if (cpu) cpu->scope = cpu_scope;
         cpu_history_.observe(cpu, profile.gate.max_age_ms);
         auto const collected = Clock::now();
         auto pressure = cpu_history_.reading(collected, profile.gate.max_age_ms, cpu_scope, active_cpu_lanes, own_scope);
+#ifdef _WIN32
+        // A thread may override a process default CPU set. When its hard
+        // affinity extends outside the observed CPUs, grant no process credit.
+        if (!pressure && cpu && !own_scope)
+            pressure = raw_cpu_history_.reading(collected, profile.gate.max_age_ms, cpu_scope.substr(0, cpu_scope.find("/proof:")), 0, false);
+#endif
         // A new child's CPU history needs a fresh interval. Until then retain
         // the complete observed system pressure, giving no own-work discount.
         if (!pressure && proof && cpu && cpu->own_scope_known)

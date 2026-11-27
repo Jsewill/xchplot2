@@ -46,11 +46,21 @@ def replot_rpc_fixture(args):
         published = list(source.parent.glob("*.plot2"))
         trigger = ((mutation["when"] == "published" and endpoint == "get_plots" and published) or
                    (mutation["when"] == "claimed" and endpoint == "get_harvesters_summary" and claims))
+        if mutation["change"] == "replacement":
+            # Omit the mapped object from a late registry reply after the
+            # controller has durably authorized this specific retirement.
+            journal = private_record(source.parent, "grow-replot.plan")
+            state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
+            trigger = (published and endpoint == "get_plots" and journal.is_file() and
+                       farming_plan_rows(journal.read_bytes())[3].strip() == state)
         if trigger:
             old_root = Path(mutation["root"])
             old_fixture = old_root / "fixture.json"
             old = json.loads(old_fixture.read_text(encoding="utf-8"))
-            if mutation["change"] == "config":
+            if mutation["change"] == "replacement":
+                replacement, = published
+                replacement.rename(replacement.with_suffix(".saved"))
+            elif mutation["change"] == "config":
                 config = old_root / "config" / "config.yaml"
                 text = config.read_text(encoding="utf-8")
                 assert "num_threads: 1" in text
@@ -1426,7 +1436,10 @@ def check(binary, root, reference=None, suite="all"):
 
     devices = run("devices").stdout
     assert "Host CPU plotter" in devices and "backend=" not in devices
-    assert "backend=" in run("devices", "-v").stdout
+    cpu_devices = [line for line in run("devices", "-v").stdout.splitlines() if "Host CPU plotter" in line]
+    assert cpu_devices and all("backend=native" in line for line in cpu_devices)
+    run("bench", "-k", 18, "-n", 1, "--devices", "cpu", "--pipeline-plot", "--check-vram", "on",
+        "-o", root, code=2)
     quiet_devices = run("devices", "-q").stdout
     assert "Host CPU plotter" in quiet_devices and "Visible devices" not in quiet_devices
     run("devices", "-q", "-v", code=1)
@@ -1879,6 +1892,25 @@ def check(binary, root, reference=None, suite="all"):
     assert not unused_pool.exists() and digest(ordinary_one) == digest(grouped_one)
     invalid = run("batch", ordinary_job, "--compute", "invalid", code=2)
     assert "--compute requires auto or off" in invalid.stderr
+    ordinary = ["--devices", "cpu", "--cpu-workers", 1, "--compute", "off", "--quiet"]
+    run("grow", ordinary_one, "--max-members", 2, *construction, point="publication-hidden", code=86)
+    pending = snapshot(single)
+    refused = run("batch", ordinary_job, "--resume", *ordinary, code=3)
+    assert "Group construction is pending" in refused.stderr and snapshot(single) == pending
+    private_job = root / "direct partial.tsv"
+    private_job.write_text(ordinary_job.read_text(encoding="utf-8").replace(ordinary_one.name, ordinary_one.name + ".partial"),
+                           encoding="utf-8")
+    refused = run("batch", private_job, *ordinary, code=2)
+    assert "resume its owning job" in refused.stderr and snapshot(single) == pending
+    run("grow", ordinary_one, "--max-members", 2, *construction)
+    grown = snapshot(single)
+    assert header(ordinary_one)[3] == 2
+    resumed = run("plot", "-k", 18, *keys, "-S", SEED, "-o", single, "--resume", *ordinary)
+    assert resumed.stdout.strip() == str(ordinary_one) and snapshot(single) == grown
+    run("batch", ordinary_job, "--resume", *ordinary)
+    refused = run("batch", ordinary_job, *ordinary, code=3)
+    assert "Cannot replace a multi-member group" in refused.stderr and snapshot(single) == grown
+    verify(ordinary_one)
     if reference:
         group, k, strength, count, meta, memo = header(paths[0])
         fragments = root / "reference fragments"
@@ -1971,6 +2003,23 @@ def check(binary, root, reference=None, suite="all"):
     run("fill", fixed, "--resume", *fixed_options, "--quiet")
     recovered, = fixed.glob("*.gplot")
     assert header(recovered)[3] == 3
+    owned = snapshot(fixed)
+    refused = run("grow", recovered, "--max-members", 4, *construction, code=2)
+    assert "saved farming job" in refused.stderr
+    group, k, strength, _, meta, memo = header(recovered)
+    intruding = root / "farm-owned output.tsv"
+    for fmt, extra in (("gplot-v2", ""), ("raw-v2", ""), ("gplot-v2-grouped", " 4")):
+        intruding.write_text(f'{k} {strength} 0 {meta} {fmt} {group} "{memo}" '
+                             f'{json.dumps(str(fixed), ensure_ascii=False)} "{recovered.name}"{extra}\n', encoding="utf-8")
+        refused = run("batch", intruding, "--resume", "--compute", "off", "--devices", "cpu", code=2)
+        assert "saved farming job" in refused.stderr
+    assert snapshot(fixed) == owned
+    independent = Path(run("plot", "-k", 18, *keys, "-o", fixed, *ordinary).stdout.strip())
+    run("grow", independent, "--max-members", 2, *construction)
+    assert header(independent)[3] == 2
+    run("status", fixed, "--json")
+    run("fill", fixed, "--resume", *fixed_options, "--quiet")
+    assert digest(recovered) == owned[recovered.name][-1]
     verify(recovered)
     print("PASS fixed farming cohort resumes its resident final batch", flush=True)
 
@@ -3332,6 +3381,17 @@ def check_replot(binary, root, reference=None):
                         ' "ordinary.gplot" 1\n', encoding="utf-8")
     batched = run("batch", manifest, "--devices", "cpu", "--compute", "off", "-M", ram, code=2)
     assert "migration-managed directory" in batched.stdout + batched.stderr
+    for fmt in ("gplot-v2", "raw-v2"):
+        ordinary_job = directory / f"guarded {fmt}.tsv"
+        ordinary_job.write_text(manifest.read_text(encoding="utf-8").replace("gplot-v2-grouped", fmt).replace('.gplot" 1', '.gplot"'),
+                                encoding="utf-8")
+        batched = run("batch", ordinary_job, "--resume", "--devices", "cpu", "--compute", "off", code=2)
+        assert "migration-managed directory" in batched.stderr
+        orphan = directory / final.name
+        ordinary_job.write_text(ordinary_job.read_text(encoding="utf-8").replace(json.dumps(str(farm), ensure_ascii=False),
+                                json.dumps(str(directory), ensure_ascii=False)).replace("ordinary.gplot", orphan.name), encoding="utf-8")
+        batched = run("batch", ordinary_job, "--devices", "cpu", "--compute", "off", code=2)
+        assert "migration groups are immutable" in batched.stderr and not orphan.exists()
     rollover_reference = reference.with_name("pos2_pr118_grow") if reference else None
     if rollover_reference and rollover_reference.is_file():
         rolled = subprocess.run([str(rollover_reference), str(farm), "--resume", "-k", "18", *keys,
@@ -3874,8 +3934,8 @@ def check_replot(binary, root, reference=None):
     # replacement, or after it claims the old object. A restart-only preflight
     # cannot detect the first event and target-only leases cannot detect either.
     for when in ("published", "claimed"):
-        for change in (("config", "version", "population") if when == "published" else
-                       ("config", "version", "population", "target_population")):
+        for change in (("config", "version", "population", "replacement") if when == "published" else
+                       ("config", "version", "population", "target_population", "replacement")):
             guarded_farm = directory / f"source guard {when} {change}"
             guarded_farm.mkdir()
             guarded_source = guarded_farm / "legacy.plot"
@@ -3899,8 +3959,9 @@ def check_replot(binary, root, reference=None):
             guarded_inventory = directory / f"source guard {when} {change}.inventory"
             run("plan", "--inventory", guarded_farm, "--harvester", guarded_file, "--save-plan", guarded_inventory, "--json")
             guarded_review = directory / f"source guard {when} {change}.plan"
+            policy = ["--replot-confirmation", "directory", "--reclaim-before-bytes", 0] if change == "replacement" else []
             planned = json.loads(run("plan", guarded_farm, "--replot", guarded_inventory, "--harvester", guarded_file,
-                                     *options, "--save-plan", guarded_review, "--json").stdout)
+                                     *options, *policy, "--save-plan", guarded_review, "--json").stdout)
             assert planned["feasible"]
             target = Path(guarded_routes[1]["root"])
             settings = json.loads((target / "fixture.json").read_text(encoding="utf-8"))
@@ -3909,14 +3970,24 @@ def check_replot(binary, root, reference=None):
             refused = run("fill", guarded_review, "--harvester", guarded_file, *options, *keys, code=2)
             assert (target / "source-mutated").read_text(encoding="utf-8") == change
             failure = (refused.stdout + refused.stderr).lower()
-            assert "reader" in failure or "scope" in failure, failure
+            if change == "replacement":
+                assert list(guarded_farm.glob("*.saved")) and not list(guarded_farm.glob("*.plot2")), failure
+            else:
+                assert "reader" in failure or "scope" in failure, failure
             claims = list(guarded_farm.glob(".xchplot2-retire-*/source-*"))
             if when == "published":
                 assert guarded_source.exists() and digest(guarded_source) == guarded_hash and not claims
             else:
                 assert not guarded_source.exists() and len(claims) == 1 and digest(claims[0]) == guarded_hash
+                if change == "replacement":
+                    claim, = claims
+                    private_job = directory / "claimed source intrusion.tsv"
+                    private_job.write_text(f'18 2 0 0 raw-v2 {"12" * 32} "" {json.dumps(str(claim.parent), ensure_ascii=False)} "{claim.name}"\n',
+                                           encoding="utf-8")
+                    refusal = run("batch", private_job, "--devices", "cpu", "--compute", "off", code=2)
+                    assert "migration-managed directory" in refusal.stderr and digest(claim) == guarded_hash
             assert not private_record(guarded_farm, "grow-farm.plan").exists()
-    print("PASS in-process source configuration/version/population fences before claim and unlink", flush=True)
+    print("PASS source reader checks and mapped replacement preservation before claim and unlink", flush=True)
 
     # A native plots-remove operation rewrites YAML as well as unloading the
     # source directory. Preserve the replacement directory and every other

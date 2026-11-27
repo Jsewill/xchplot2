@@ -13,6 +13,7 @@
 
 #include "host/BenchStats.hpp"
 #include "host/GpuPlotter.hpp"
+#include "host/VramBudget.hpp"
 #include "host/MultiGpuPipelineParallel.hpp"
 
 #include <cstdint>
@@ -157,11 +158,8 @@ struct BatchResult {
 //                       with distributed radix sort). "section_l" is
 //                       the alternative (input-section partition with
 //                       gather-sort-scatter). Ignored when N=1.
-// Phase 2.4 batch-strategy picker. Auto = pick at runtime based on
-// device VRAM and k. WorkQueue = N independent plotters round-robin
-// (default for equal-VRAM PCIe-only rigs where each card fits the
-// pool). PipelinePlot = N-stage split (--pipeline-plot semantics).
-// ShardPlot = single-plot multi-GPU (--shard-plot semantics).
+// Auto runs independent workers on the devices that fit. Cooperative
+// strategies require an explicit request.
 enum class BatchStrategy {
     Auto,
     WorkQueue,
@@ -233,13 +231,9 @@ struct BatchOptions {
     // `streaming_tier` for those devices.
     std::string all_gpus_tier;
 
-    // Host-RAM disk-offload budget (--max-host-ram).
-    // When `has_max_host_ram` is set, the streaming pipeline's large cold
-    // pinned tables are spilled to a TempFile-backed disk home, chosen
-    // largest-first until the modelled resident host peak fits under
-    // `max_host_ram` bytes. 0 = "min" (spill everything routable, lowest
-    // floor). Unset (has_max_host_ram == false) = current behaviour, no
-    // spill unless available RAM requires it. TempFile uses --temp-dir.
+    // Aggregate modeled working memory for the work queue (--max-host-ram).
+    // Limits native CPU concurrency, GPU drain buffers and streaming GPU
+    // tables. Zero requests the minimum footprint, including GPU disk spill.
     bool     has_max_host_ram = false;
     uint64_t max_host_ram     = 0;   // bytes; 0 = min when has_max_host_ram
 
@@ -327,30 +321,6 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
 BatchResult run_batch(std::vector<BatchEntry> const& entries,
                       BatchOptions const& opts);
 
-// Phase 2.4 auto-strategy picker. Heuristic:
-//   N == 1                              → WorkQueue
-//   smallest device VRAM < tiny peak    → PipelinePlot (work-queue won't fit)
-//   else                                → WorkQueue
-// shard_plot is never auto-selected (niche; remains explicit opt-in).
-//
-// `reason_out`, if non-null, gets a short human-readable string for
-// `[strategy] auto-picked X because Y` verbose printout.
-//
-// `vram_for_device` is the injectable VRAM lookup (test seam). The
-// default-form overload uses sycl_backend's usable_gpu_devices.
-struct StrategyPickInputs {
-    std::vector<int> device_ids;
-    int              k;
-};
-BatchStrategy select_strategy(
-    StrategyPickInputs const&                inputs,
-    std::function<std::uint64_t(int)> const& vram_for_device,
-    std::string*                             reason_out = nullptr);
-
-BatchStrategy select_strategy(
-    StrategyPickInputs const& inputs,
-    std::string*              reason_out = nullptr);
-
 // Names for a worker list, one per entry, in the same order.
 //
 // device_label() on its own stopped being unique the moment --cpu-workers let
@@ -384,24 +354,35 @@ std::uint64_t cpu_worker_peak_bytes(int k, int strength);
 std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 k,
                                        int                 strength,
-                                       std::string*        gate_note = nullptr);
+                                       std::string*        gate_note = nullptr,
+                                       std::vector<std::string>* rejected = nullptr);
 
-// Filter a resolved device list down to the devices that can actually run a
-// kernel, so one unusable GPU doesn't abort a run the others could finish.
-// Each id is probed on its own thread (the SYCL queue is thread_local); ids
-// that throw are omitted and, if `dropped` is non-null, appended to it as
-// "<label>: <reason>". Negative ids — CPU nodes and the default-GPU sentinel —
-// pass through unprobed. Probing costs a queue construction and its first-use
-// JIT per device, so callers should only do it when a fallback exists.
-std::vector<int> usable_batch_devices(std::vector<int> const&   device_ids,
+// Check each GPU on a separate thread because its SYCL queue is thread-local.
+// The lookup returns current usable bytes and the required backend-specific
+// tier peak. CPU workers pass through, and each rejected GPU gets a reason.
+std::vector<int> usable_batch_devices(BatchOptions const& opts, std::vector<int> const& device_ids,
+                                      std::function<std::pair<size_t, size_t>(int, StreamingTier)> const& budget,
                                       std::vector<std::string>* dropped = nullptr);
 
-// Resolve the effective strategy the same way run_batch does
-// (explicit opts.strategy > legacy shard/pipeline bools > heuristic).
-BatchStrategy resolve_batch_strategy(BatchOptions const& opts,
-                                     std::vector<int> const& device_ids,
-                                     int k,
-                                     std::string* reason_out = nullptr);
+inline BatchStrategy resolve_batch_strategy(BatchOptions const& opts, std::string* reason_out = nullptr)
+{
+    if (opts.strategy != BatchStrategy::Auto) {
+        if (reason_out) *reason_out = "explicit --strategy override";
+        return opts.strategy;
+    }
+    if (opts.shard_plot) {
+        if (reason_out) *reason_out = "legacy --shard-plot opt-in";
+        return BatchStrategy::ShardPlot;
+    }
+    if (opts.pipeline_plot) {
+        if (reason_out) *reason_out = "legacy --pipeline-plot opt-in";
+        return BatchStrategy::PipelinePlot;
+    }
+    // Pipeline stages currently have the same full Tiny admission floor as a
+    // standalone worker. Splitting a plot cannot admit a smaller device.
+    if (reason_out) *reason_out = "independent workers use the tiers that fit each device";
+    return BatchStrategy::WorkQueue;
+}
 
 // Number of concurrently-plotting workers run_batch will spawn for
 // these options (shard-plot and pipeline-plot act as one team = 1).

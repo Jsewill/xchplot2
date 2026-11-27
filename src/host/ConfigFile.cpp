@@ -77,7 +77,7 @@ ConfigFile ConfigFile::load(std::string const& path)
 {
     ConfigFile cfg;
     std::ifstream in(path);
-    if (!in) return cfg;  // missing file → empty config (intentional)
+    if (!in) throw std::runtime_error("cannot open configuration file");
 
     std::string section = "";  // top-of-file keys live in section ""
     std::string line;
@@ -154,6 +154,7 @@ ConfigFile ConfigFile::load(std::string const& path)
         }
         cfg.data_[section][std::move(key)] = std::move(value);
     }
+    if (in.bad() || !in.eof()) throw std::runtime_error("cannot read configuration file");
     return cfg;
 }
 

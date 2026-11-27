@@ -10,6 +10,7 @@
 
 #include "host/GpuPlotter.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/GroupFarmMetadata.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 
@@ -70,7 +71,6 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
                  + (opts.raw ? ".plot2" : ".gplot");
     }
 
-    std::filesystem::create_directories(output_dir);
     auto full_path = std::filesystem::path(output_dir) / filename;
 
     // Memo: caller-supplied bytes if present (real farmable plots), else
@@ -96,6 +96,8 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
     entry.out_dir = output_dir;
     entry.out_name = filename;
     validate_batch_entry(entry);
+    group_grow::require_unmanaged_group_output(full_path);
+    std::filesystem::create_directories(output_dir);
 
     bool const all_gpu = (opts.t1 == PhaseStrategy::Gpu)
                       && (opts.t2 == PhaseStrategy::Gpu)

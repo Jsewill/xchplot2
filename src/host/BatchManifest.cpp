@@ -143,12 +143,15 @@ std::vector<BatchEntry> parse_manifest(std::string const& path)
         }
         out.push_back(std::move(e));
     }
+    if (in.bad() || !in.eof()) throw std::runtime_error("cannot read manifest: " + path);
+    if (out.empty()) throw std::invalid_argument("manifest contains no plot entries: " + path);
     return out;
 }
 
 void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries)
 {
     if (entries.empty()) throw std::invalid_argument("cannot save an empty plot job");
+    auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(path));
     auto hex = [](std::span<uint8_t const> bytes) {
         std::string text;
         for (auto b : bytes) {

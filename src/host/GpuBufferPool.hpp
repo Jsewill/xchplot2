@@ -47,11 +47,13 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace pos2gpu {
 
@@ -222,6 +224,14 @@ bool device_memory_probe(int device_ordinal,
                          size_t& total_bytes,
                          bool    physical_space = false);
 
+// Match OpenCL adapters to a native counter using their driver-supplied identity.
+bool intel_pci_memory(std::string const& pci, size_t cap, bool unified, bool physical,
+                      size_t& free, size_t& total);
+#ifdef XCHPLOT2_DXCORE_MEMORY
+bool windows_opencl_memory(std::array<uint8_t, 8> const& luid, unsigned mask, size_t cap,
+                           bool unified, bool physical, size_t resident, size_t& free, size_t& total);
+#endif
+
 // Current allocatable worker headroom, including its own confirmed resident
 // device buffers when they can be reused or released. A valid zero means full.
 // An explicit operator partition may use the runtime's own reading if the
@@ -289,6 +299,8 @@ size_t vram_safety_margin();
 //   full Xs and intermediate streams, smaller per-tile sort scratch. Serves
 //   ~2 GiB cards and up, and is the FLOOR of the auto-pick ladder.
 // Dominant terms scale with 2^k, so other k extrapolate linearly.
+enum class StreamingTier;
+size_t streaming_tier_peak_bytes(int k, StreamingTier tier);
 size_t streaming_peak_bytes(int k);
 size_t streaming_plain_peak_bytes(int k);
 size_t streaming_minimal_peak_bytes(int k);

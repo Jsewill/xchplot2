@@ -491,6 +491,7 @@ void register_member(Policy& policy, std::string const& node, std::string const&
 }
 Policy authority_policy(PoolIdentity const& pool, Identity const& authority)
 {
+    require(!fs::exists(pool.directory / "invitation.pending"), "finish the pending compute invite export before changing pool membership");
     require(!fs::exists(pool.directory / "renewal.pending"), "finish the pending compute renew-sign export before changing pool membership");
     auto result = saved_policy(pool.directory, authority.cert.get());
     if (!result.generation)
@@ -697,16 +698,100 @@ PoolIdentity create_pool(fs::path const& directory, std::string const& name)
     ComputeDefaults defaults; defaults.plotting_source = true;
     return publish(directory, name, node, pem(ca.cert.get()), identity, pem(ca.key.get()), policy, defaults);
 }
+namespace
+{
+struct Invitation
+{
+    std::string name, node, ca_text;
+    Identity identity;
+    Policy policy;
+};
+Invitation decode_invitation(std::span<uint8_t const> encoded, std::string_view selector)
+{
+    Reader input(encoded); auto version = input.string(64);
+    require(version == "xchplot2-compute-invitation-1" || version == "xchplot2-compute-invitation-2", "unsupported pool invitation");
+    Invitation result;
+    result.name = input.string(64); result.node = input.string(32); validate_name(result.name); validate_node(result.node);
+    result.ca_text = input.string(65536); auto ca = read_certificate(result.ca_text);
+    require(selector.empty() || fingerprint(ca.get()).starts_with(selector), "invitation belongs to a different pool from --pool");
+    result.identity.cert = read_certificate(input.string(65536)); result.identity.key = read_key(input.string(65536));
+    if (version == "xchplot2-compute-invitation-2") result.policy = decode_policy(input.bytes(policy_limit), ca.get());
+    input.finish(); return result;
+}
+}
 void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::string const& name)
 {
     validate_name(name); PoolLock lock(pool.directory); auto ca = authority_identity(pool);
-    require(!fs::exists(invitation), "invitation destination already exists");
-    auto node = random_token().substr(0, 32); auto identity = issue(node, &ca);
-    auto policy = authority_policy(pool, ca); register_member(policy, node, name, identity.cert.get()); sign_policy(policy, ca);
-    Writer output; output.string("xchplot2-compute-invitation-2"); output.string(name); output.string(node);
-    output.string(pem(ca.cert.get())); output.string(pem(identity.cert.get())); output.string(pem(identity.key.get()));
-    output.bytes(policy.encoded); auto local = saved_identity(pool.directory); save_credentials(pool.directory, local, policy);
-    export_private(invitation, output.data());
+    auto const journal = pool.directory / "invitation.pending";
+    require(fs::weakly_canonical(invitation) != fs::weakly_canonical(journal), "invitation destination overlaps the issuance journal");
+    auto saved = read_private(journal, true);
+    bool const fresh = saved.empty();
+    Policy policy;
+    if (fresh)
+    {
+        policy = authority_policy(pool, ca);
+        if (fs::exists(invitation))
+        {
+            require(fs::is_regular_file(fs::symlink_status(invitation)), "invitation destination already exists");
+            auto issued = decode_invitation(bytes(read_private(invitation)), pool.pool_id);
+            validate_identity(ca.cert.get(), issued.identity, issued.node);
+            auto const cert = fingerprint(issued.identity.cert.get());
+            require(issued.name == name && issued.policy.generation && issued.policy.generation <= policy.generation &&
+                (issued.policy.generation != policy.generation || issued.policy.encoded == policy.encoded) &&
+                active_member(issued.policy, issued.node, cert) && active_member(policy, issued.node, cert) &&
+                std::any_of(policy.members.begin(), policy.members.end(), [&](auto const& member) {
+                    return member.node_id == issued.node && member.name == name;
+                }), "invitation destination does not match this active member");
+            return;
+        }
+        auto node = random_token().substr(0, 32); auto identity = issue(node, &ca);
+        register_member(policy, node, name, identity.cert.get()); sign_policy(policy, ca);
+        Writer output; output.string("xchplot2-compute-invitation-2"); output.string(name); output.string(node);
+        output.string(pem(ca.cert.get())); output.string(pem(identity.cert.get())); output.string(pem(identity.key.get()));
+        output.bytes(policy.encoded);
+        saved.assign(reinterpret_cast<char const*>(output.data().data()), output.data().size());
+        export_private(journal, bytes(saved));
+    }
+    else
+    {
+        auto pending = decode_invitation(bytes(saved), pool.pool_id);
+        require(pending.name == name, "finish the pending compute invite with its original member name");
+        validate_identity(ca.cert.get(), pending.identity, pending.node);
+        require(active_member(pending.policy, pending.node, fingerprint(pending.identity.cert.get())),
+            "pending invitation has no active membership");
+        policy = std::move(pending.policy);
+    }
+
+    auto const current = saved_policy(pool.directory, ca.cert.get());
+    require((current.generation < UINT64_MAX && policy.generation == current.generation + 1) ||
+        policy.encoded == current.encoded, "pending invitation conflicts with current policy");
+    bool const existing = fs::exists(invitation);
+    if (existing && !fresh)
+        require(read_private(invitation) == saved, "invitation destination contains different data");
+    else try { export_private(invitation, bytes(saved)); }
+    catch (...)
+    {
+        // An unpublished new invitation has no membership to recover. Keep the
+        // response after an uncertain publication so a retry reuses the same key.
+        if (fresh && !fs::exists(invitation)) remove_file(journal, false);
+        throw;
+    }
+    if (policy.encoded != current.encoded)
+    {
+        try { save_credentials(pool.directory, saved_identity(pool.directory), policy); }
+        catch (...)
+        {
+            // A denied credential replacement must not leave a newly issued
+            // export. Its private journal can finish the same issuance on retry.
+            if (!existing && saved_policy(pool.directory, ca.cert.get()).encoded == current.encoded &&
+                read_private(invitation, true) == saved) remove_file(invitation, false);
+            throw;
+        }
+    }
+    remove_file(journal, false);
+#ifndef _WIN32
+    sync_directory(pool.directory);
+#endif
 }
 static PoolIdentity install_member(fs::path const& directory, JoinMode mode, ComputeDefaults const& initial,
     std::string const& name, std::string const& node, std::string const& ca_text, Identity const& identity, Policy const& policy)
@@ -737,15 +822,8 @@ static PoolIdentity install_member(fs::path const& directory, JoinMode mode, Com
 PoolIdentity join_pool(fs::path const& invitation, fs::path const& directory, JoinMode mode, ComputeDefaults const& initial,
     std::string_view pool_selector)
 {
-    auto encoded = read_private(invitation); Reader input(bytes(encoded));
-    auto version = input.string(64);
-    require(version == "xchplot2-compute-invitation-1" || version == "xchplot2-compute-invitation-2", "unsupported pool invitation");
-    auto name = input.string(64), node = input.string(32); validate_name(name); validate_node(node);
-    auto ca_text = input.string(65536); auto ca = read_certificate(ca_text);
-    require(pool_selector.empty() || fingerprint(ca.get()).starts_with(pool_selector), "invitation belongs to a different pool from --pool");
-    Identity identity; identity.cert = read_certificate(input.string(65536)); identity.key = read_key(input.string(65536));
-    Policy policy; if (version == "xchplot2-compute-invitation-2") policy = decode_policy(input.bytes(policy_limit), ca.get());
-    input.finish(); return install_member(directory, mode, initial, name, node, ca_text, identity, policy);
+    auto saved = decode_invitation(bytes(read_private(invitation)), pool_selector);
+    return install_member(directory, mode, initial, saved.name, saved.node, saved.ca_text, saved.identity, saved.policy);
 }
 
 namespace

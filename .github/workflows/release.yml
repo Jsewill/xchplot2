@@ -94,7 +94,7 @@ jobs:
               - 'contrib/pos2-*.patch'
               - 'contrib/cccl-arch-list.patch'
               - 'ci/release/adaptivecpp-*.patch'
-              - 'ci/release/{adaptivecpp-third-party.txt,llvm-third-party.txt,licenses.hbs,check-cuda-ptx.py,rust-toolchain}'
+              - 'ci/release/{adaptivecpp-third-party.txt,llvm-third-party.txt,licenses.hbs,check-cuda-ptx.py,qualification-tools.py,rust-toolchain}'
               - 'scripts/test/{recovery,release,group-cli,compute-cli,group-pool-test}.py'
             linux:
               - 'ci/release/{Containerfile,README.txt}'
@@ -151,6 +151,19 @@ jobs:
           path: |
             build/release-linux/dist/*.tar.gz
             build/release-linux/dist/*.sha256
+          if-no-files-found: error
+      - name: Retain matching qualification tools
+        id: qualification
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src xchplot2-release \
+            python3 ci/release/qualification-tools.py build/release-linux linux-qualification.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.qualification.outcome == 'success' }}
+        with:
+          name: qualification-linux-${{ matrix.arch }}
+          path: linux-qualification.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   windows-sycl:
@@ -335,6 +348,17 @@ jobs:
             build/release-windows/dist/*.zip
             build/release-windows/dist/*.sha256
           if-no-files-found: error
+      - name: Retain matching qualification tools
+        id: qualification
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.full_build == 'true') }}
+        run: python ci/release/qualification-tools.py build/release-windows windows-qualification.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.qualification.outcome == 'success' }}
+        with:
+          name: qualification-windows-${{ matrix.arch }}
+          path: windows-qualification.tar.gz
+          compression-level: 0
+          if-no-files-found: error
 
   draft:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
@@ -350,7 +374,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: '*-sycl*'
+          pattern: '{linux,windows}-*-sycl'
           merge-multiple: true
           path: dist
       - name: Attach archives to the shared draft release

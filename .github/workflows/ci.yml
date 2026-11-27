@@ -71,7 +71,7 @@ jobs:
               - 'src/host/{GroupFarming,GroupFile,GroupHarvesterProfile,GroupNativeIdentity,GroupOptions,GroupPacked,GroupPlotter,GroupPublication}.hpp'
               - 'src/host/{HostGuard,HostPinnedPool,HostRamPolicy,Json,MultiGpuPipelineParallel,MultiGpuShardBufferPool,NumaTopology,PlotFileWriterParallel,PlotRuntimeOptions,PoolSizing,Random,Spill*,TempFile,Utf8,Vram*}.hpp'
               - 'src/host/{BatchManifest,Cancel,ConfigFile,HostPinnedPool,HostRamPolicy,MultiGpuPipelineParallel,NumaTopology,TempFile}.cpp'
-              - 'src/gpu/{DeviceIds,SpillTileReader,SyclDeviceList,TwoPhaseScratch}.hpp'
+              - 'src/gpu/{DeviceIds,OpenClMemory,SpillTileReader,SyclDeviceList,TwoPhaseScratch}.hpp'
               - 'keygen-rs/include/**'
               - 'tools/xchplot2/{cli,group_commands,group_options}.cpp'
               - 'tools/xchplot2/{device_options,group_commands,runtime_options}.hpp'
@@ -82,6 +82,7 @@ jobs:
               - '{CMakeLists.txt,build.rs}'
               - 'cmake/{TargetSelection,CudaArchitectures,AdaptiveCppDependencies}.cmake'
               - 'scripts/build-container.sh'
+              - 'scripts/install-deps.sh'
               - 'scripts/test/vram-tiers.sh'
               - 'scripts/test/{build-selection,gpu-ci,gpu-ci-test,group-benchmark-test,compute-network,compute-network-test}.py'
               - 'contrib/pos2-pr118/group-benchmark.py'
@@ -165,6 +166,9 @@ jobs:
         mode: [plain, thread, address]
     steps:
       - uses: actions/checkout@v7
+      - name: Install headers for the OpenCL driver fixture
+        if: matrix.mode == 'plain'
+        run: sudo apt-get update && sudo apt-get install -y opencl-c-headers
       - name: Run host tests
         run: |
           if [ "${{ matrix.mode }}" = "plain" ]; then

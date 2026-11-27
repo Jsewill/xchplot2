@@ -9,12 +9,17 @@
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/GpuCleanup.hpp"
+#include "host/HostMemory.hpp"
 
 #ifndef _WIN32
 #include <dlfcn.h>   // runtime lookup of hipMemGetInfo on AMD — see device_memory_probe
 #else
 #include <windows.h>  // GlobalMemoryStatusEx — see host_memory_probe
 #endif
+#if __has_include(<level_zero/zes_api.h>)
+#include <level_zero/zes_api.h>
+#endif
+#include "gpu/SyclDeviceList.hpp"
 #include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"
 #include "host/PoolSizing.hpp"
@@ -436,13 +441,9 @@ auto runtime_symbol(void* handle, char const* name)
 // ordering constraint. A loader too old to export it leaves the probe
 // unavailable, so admission fails closed.
 //
-// The ABI below is declared locally, NOT included, so the build never depends
-// on level_zero headers being installed — same reason hip_query_device_memory
-// dlopens libamdhip64 instead of linking it. The layout was checked against
-// /usr/include/level_zero/zes_api.h; it is validated again at runtime by the
-// caller, which rejects a reading that does not agree with global_mem_size. A
-// struct-layout mistake therefore degrades to "no probe" rather than to a
-// garbage free-VRAM figure that would send a tier past what the card has.
+// Memory-module calls use the Sysman ABI below. Matching the selected
+// adapter also requires the SDK's core and Sysman PCI declarations. Builds
+// without them leave this probe unavailable instead of guessing an ordinal.
 namespace {
 
 using ZeResult          = int;                      // ZE_RESULT_SUCCESS == 0
@@ -497,7 +498,10 @@ ZesApi const& zes_api()
     static ZesApi const api = [] {
         ZesApi a;
 #ifdef _WIN32
-        a.handle = ::GetModuleHandleW(L"ze_loader.dll");
+        // Driver, adapter and module handles below are process-lifetime caches.
+        HMODULE loader{};
+        ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"ze_loader.dll", &loader);
+        a.handle = loader;
 #else
         // Try the already-loaded image first: the SYCL runtime has L0 open
         // before we get here, so this succeeds even where the bare soname is
@@ -571,6 +575,36 @@ std::vector<ZesDeviceHandle> const& zes_devices()
     return devs;
 }
 
+// Sysman enumerates independently of AdaptiveCpp and its visibility mask.
+int sysman_rank_for_pci(std::string const& pci)
+{
+#if __has_include(<level_zero/zes_api.h>)
+    if (pci.empty()) return -1;
+    static const auto by_pci = [] {
+        std::map<std::string, int> ranks;
+        auto const& api = zes_api();
+        if (!api.ready) return ranks;
+        auto const query = reinterpret_cast<decltype(&zesDevicePciGetProperties)>(
+            runtime_symbol(api.handle, "zesDevicePciGetProperties"));
+        if (!query) return ranks;
+        auto const& devs = zes_devices();
+        for (size_t i = 0; i < devs.size(); ++i) {
+            zes_pci_properties_t p{};
+            p.stype = ZES_STRUCTURE_TYPE_PCI_PROPERTIES;
+            if (query(reinterpret_cast<zes_device_handle_t>(devs[i]), &p) != ZE_RESULT_SUCCESS) continue;
+            auto address = gpu_pci_identity({p.address.domain, p.address.bus, p.address.device, p.address.function});
+            auto [it, inserted] = ranks.emplace(address, int(i));
+            if (!inserted) it->second = -1;
+        }
+        return ranks;
+    }();
+    if (auto it = by_pci.find(pci); it != by_pci.end()) return it->second;
+#else
+    (void)pci;
+#endif
+    return -1;
+}
+
 // Memory-module handles for one sysman device. Cached per rank, same reason.
 std::vector<ZesMemHandle> const& zes_memory_modules(int rank)
 {
@@ -602,7 +636,7 @@ std::vector<ZesMemHandle> const& zes_memory_modules(int rank)
 }
 
 // Sums every memory module on the device — a multi-tile part reports one per
-// tile. Returns false unless at least one module answered.
+// tile. A partial reading cannot establish the device's free capacity.
 bool ze_query_device_memory(int rank, size_t& free_bytes, size_t& total_bytes,
                             bool host_unified_memory)
 {
@@ -621,7 +655,6 @@ bool ze_query_device_memory(int rank, size_t& free_bytes, size_t& total_bytes,
                        && !logged_modules.exchange(true, std::memory_order_relaxed);
 
     std::uint64_t f = 0, t = 0;
-    bool any = false;
     for (auto h : mods) {
         ZesMemState st{};
         st.stype = kZesStructureTypeMemState;
@@ -633,12 +666,11 @@ bool ze_query_device_memory(int rank, size_t& free_bytes, size_t& total_bytes,
                 (unsigned long long)(st.free >> 20),
                 (unsigned long long)(st.size >> 20));
         }
-        if (rc != 0) continue;
+        if (rc != 0 || !st.size || st.free > st.size ||
+            st.size > std::numeric_limits<uint64_t>::max() - t) return false;
         f += st.free;
         t += st.size;
-        any = true;
     }
-    if (!any) return false;
     free_bytes  = size_t(f);
     total_bytes = size_t(t);
     return true;
@@ -725,44 +757,13 @@ bool hip_query_device_memory(int device_ordinal,
 // sized against host memory — asking a GPU runtime how much memory the CPU has
 // is a category error.
 //
-// MemAvailable, not MemFree: it is the kernel's own estimate of what a fresh
-// allocation can obtain without swapping, and it counts reclaimable page cache.
-// MemFree on a box that has been plotting reads near zero (the cache is holding
-// the plots just written), which would pin every CPU worker to the smallest
-// tier for no reason. This box: MemFree 13 GiB, MemAvailable 77 GiB.
 namespace {
-
 bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
 {
-#if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (!::GlobalMemoryStatusEx(&st)) return false;
-    free_bytes  = static_cast<size_t>(st.ullAvailPhys);
-    total_bytes = static_cast<size_t>(st.ullTotalPhys);
-
-    return true;
-#else
-    std::FILE* fp = std::fopen("/proc/meminfo", "re");
-    if (!fp) return false;
-    unsigned long long avail_kb = 0;
-    unsigned long long total_kb = 0;
-    char line[256];
-    while (std::fgets(line, sizeof(line), fp)) {
-        unsigned long long v = 0;
-        if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1)     avail_kb = v;
-        else if (std::sscanf(line, "MemTotal: %llu kB", &v) == 1)    total_kb = v;
-    }
-    std::fclose(fp);
-    if (total_kb == 0) return false;
-    // MemAvailable landed in Linux 3.14. Older kernels report only MemFree,
-    // which understates badly — fall back to MemTotal and let the pool's own
-    // allocation failures be the backstop, rather than silently choosing Tiny.
-    free_bytes  = static_cast<size_t>(avail_kb ? avail_kb : total_kb) << 10;
-    total_bytes = static_cast<size_t>(total_kb) << 10;
-
-    return true;
-#endif
+    auto const memory = group_grow::profile_detail::memory_bound();
+    free_bytes = memory.available;
+    total_bytes = memory.capacity;
+    return total_bytes != 0;
 }
 
 }  // namespace
@@ -790,7 +791,7 @@ bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
 // vendor in it. SYCL index 1 here is the Arc, and HIP device 1 does not exist.
 namespace {
 
-enum class ProbeRuntime { None, Cuda, Hip, LevelZero };
+enum class ProbeRuntime { None, Cuda, Hip, LevelZero, OpenCl };
 
 struct ProbeTarget {
     ProbeRuntime  runtime = ProbeRuntime::None;
@@ -798,6 +799,7 @@ struct ProbeTarget {
     std::uint64_t global_mem = 0;  // the device's own global_mem_size, for
                                    // sanity-checking whatever the runtime says
     bool          host_unified_memory = false;
+    std::optional<sycl::device> opencl;
 };
 
 ProbeTarget probe_target_for(int device_ordinal)
@@ -822,12 +824,8 @@ ProbeTarget probe_target_for(int device_ordinal)
             idx   = static_cast<std::size_t>(device_ordinal);
             found = idx < devs.size();
         } else {
-            // kDefaultGpuId — whatever the default selector picks. Match it
-            // back to an index so the per-runtime ordinal below is right.
-            sycl::device const d{sycl::gpu_selector_v};
-            for (std::size_t i = 0; i < devs.size(); ++i) {
-                if (devs[i] == d) { idx = i; found = true; break; }
-            }
+            int const chosen = sycl_backend::default_dispatch_index();
+            if (chosen >= 0) { idx = size_t(chosen); found = idx < devs.size(); }
         }
         if (found) {
             auto const backend = devs[idx].get_backend();
@@ -835,6 +833,7 @@ ProbeTarget probe_target_for(int device_ordinal)
                 (backend == sycl::backend::cuda)       ? ProbeRuntime::Cuda
               : (backend == sycl::backend::hip)        ? ProbeRuntime::Hip
               : (backend == sycl::backend::level_zero) ? ProbeRuntime::LevelZero
+              : (backend == sycl::backend::ocl)        ? ProbeRuntime::OpenCl
                                                        : ProbeRuntime::None;
             t.global_mem =
                 devs[idx].get_info<sycl::info::device::global_mem_size>();
@@ -842,9 +841,10 @@ ProbeTarget probe_target_for(int device_ordinal)
                 t.host_unified_memory = devs[idx].get_info<sycl::info::device::host_unified_memory>();
             if (rt != ProbeRuntime::None) {
                 int rank = 0;
-                if (rt == ProbeRuntime::LevelZero) {
-                    for (std::size_t i = 0; i < idx; ++i)
-                        if (devs[i].get_backend() == backend) ++rank;
+                if (rt == ProbeRuntime::OpenCl) {
+                    t.opencl = devs[idx];
+                } else if (rt == ProbeRuntime::LevelZero) {
+                    rank = sysman_rank_for_pci(gpu_physical_identity(int(idx)));
                 } else {
                     // CUDA and HIP interop expose the native ordinal even when
                     // AdaptiveCpp visibility filters omit other devices.
@@ -869,6 +869,32 @@ ProbeTarget probe_target_for(int device_ordinal)
 }
 
 } // namespace
+
+static bool sysman_memory_reading(int rank, size_t cap, bool unified, bool physical_space,
+                                  size_t& free_bytes, size_t& total_bytes)
+{
+    if (physical_space && unified) return false;
+    std::optional<std::uint64_t> shared_host_total;
+    if (unified) {
+        // Sysman describes the physical adapter. Its counters can legitimately
+        // exceed a process's cgroup limit on an integrated GPU.
+        shared_host_total = group_grow::profile_detail::memory_bound(false).capacity;
+    }
+    if (rank < 0) return false;
+    size_t free = 0, total = 0;
+    VramReading reading;
+    if (!ze_query_device_memory(rank, free, total, unified) ||
+        !validate_sysman_reading(free, total, cap, reading, shared_host_total)) return false;
+    free_bytes  = size_t(physical_space ? reading.free_physical : reading.free);
+    total_bytes = size_t(physical_space ? reading.total_physical : reading.total);
+    return true;
+}
+
+bool intel_pci_memory(std::string const& pci, size_t cap, bool unified, bool physical,
+                      size_t& free, size_t& total)
+{
+    return sysman_memory_reading(sysman_rank_for_pci(pci), cap, unified, physical, free, total);
+}
 
 bool device_memory_probe(int device_ordinal,
                          size_t& free_bytes,
@@ -909,69 +935,27 @@ bool device_memory_probe(int device_ordinal,
         return true;
     }
 
-    if (target.runtime == ProbeRuntime::LevelZero) {
-        // Integrated Sysman readings include host allocations and cache
-        // reclamation. They cannot establish a dedicated GPU memory peak.
-        if (physical_space && target.host_unified_memory) return false;
-        std::optional<std::uint64_t> shared_host_total;
-        if (target.host_unified_memory) {
-            size_t host_free = 0, host_total = 0;
-            if (!host_memory_probe(host_free, host_total)) return false;
-            shared_host_total = host_total;
-        }
-        size_t f = 0, t = 0;
-        bool const got = ze_query_device_memory(target.ordinal, f, t, target.host_unified_memory);
-        static std::atomic<bool> logged_l0{false};
-        if (zes_debug() && !logged_l0.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr,
-                "[vram-probe] level_zero rank=%d -> %s free=%.0f MiB "
-                "sysman_total=%.0f MiB global_mem_size=%.0f MiB\n",
-                target.ordinal, got ? "ok" : "DECLINED",
-                f / 1048576.0, t / 1048576.0,
-                target.global_mem / 1048576.0);
-        }
-        if (got) {
-            // Validation lives in VramProbe.hpp, header-only and device-free,
-            // so vram_probe_test can reach every branch on any machine — this
-            // code path exists only on Intel hardware and consumes a
-            // hand-declared ABI, which is the worst combination for getting it
-            // right by inspection. It already went wrong once: the first
-            // version bounded free by global_mem_size and rejected every
-            // reading on the B580, where sysman correctly reports free against
-            // PHYSICAL memory (12216 MiB) rather than allocatable (11605).
-            VramReading reading;
-            if (validate_sysman_reading(f, t, target.global_mem, reading, shared_host_total)) {
-                free_bytes  = size_t(physical_space ? reading.free_physical
-                                                    : reading.free);
-                total_bytes = size_t(physical_space ? reading.total_physical
-                                                    : reading.total);
-                return true;
-            }
-            ZDBG("REJECTED: free=%llu MiB / sysman_total=%llu MiB are not "
-                 "consistent with the device's %llu MiB allocation cap "
-                 "and its memory domain — refusing to act on it",
-                 (unsigned long long)(f >> 20),
-                 (unsigned long long)(t >> 20),
-                 (unsigned long long)(target.global_mem >> 20));
-        }
-    }
-    (void)target;
-    (void)device_ordinal;
-    (void)free_bytes;
-    (void)total_bytes;
-    // No runtime owns this device (Level Zero / OpenCL), or the owning one
-    // declined. Budget admission must fail rather than assume the total is free.
+    if (target.opencl)
+        return sycl_backend::opencl_memory_probe(*target.opencl, free_bytes, total_bytes, physical_space);
+    if (target.runtime == ProbeRuntime::LevelZero)
+        return sysman_memory_reading(target.ordinal, target.global_mem, target.host_unified_memory,
+                                     physical_space, free_bytes, total_bytes);
     return false;
 }
 
 std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident, [[maybe_unused]] bool permit_runtime_only)
 {
     size_t free = 0, total = 0;
-    if (!device_memory_probe(device_ordinal, free, total)) return {};
-    free = std::min(free, total);
-    free += std::min(resident, total - free);
-#ifdef _WIN32
     auto const target = probe_target_for(device_ordinal);
+    if (target.opencl) {
+        if (sycl_backend::opencl_plotting_error(*target.opencl)) return {};
+        if (!sycl_backend::opencl_memory_probe(*target.opencl, free, total, false, resident)) return {};
+    } else {
+        if (!device_memory_probe(device_ordinal, free, total)) return {};
+        free = std::min(free, total);
+        free += std::min(resident, total - free);
+    }
+#ifdef _WIN32
     if (target.runtime == ProbeRuntime::Hip) {
 #ifdef XCHPLOT2_WINDOWS_HIP_BUDGET
         auto const reading = windows_hip_worker_budget(retained_hip_runtime(), target.ordinal, free, total, resident);
@@ -1011,7 +995,7 @@ DeviceMemInfo query_device_memory()
         size_t t = 0;
         int const ord = sycl_backend::current_device_id();
         if (!device_memory_probe(ord, f, t))
-            throw std::runtime_error("Cannot query free device memory; refusing an unverified VRAM budget");
+            throw InsufficientVramError("Cannot query free device memory; refusing an unverified VRAM budget");
         info.free_bytes = std::min(f, t);
         info.total_bytes = t;
     }
@@ -1077,34 +1061,34 @@ inline size_t streaming_sort_scratch_adjustment(int k)
 
 } // namespace
 
+size_t streaming_tier_peak_bytes(int k, StreamingTier tier)
+{
+    return streaming_base_peak_bytes(k, tier) + streaming_sort_scratch_adjustment(k);
+}
+
 size_t streaming_peak_bytes(int k)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Compact)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Compact);
 }
 
 size_t streaming_plain_peak_bytes(int k)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Plain)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Plain);
 }
 
 size_t streaming_minimal_peak_bytes(int k)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Minimal)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Minimal);
 }
 
 size_t streaming_tiny_peak_bytes(int k)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Tiny)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Tiny);
 }
 
 size_t streaming_pinned_peak_bytes(int k)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Pinned)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Pinned);
 }
 
 namespace {

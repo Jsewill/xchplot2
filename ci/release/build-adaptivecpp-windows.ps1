@@ -125,11 +125,14 @@ python ci/release/check-cuda-ptx.py $acpp "$prefix/bin/clang++.exe" `
 mt.exe -manifest tools/xchplot2/windows.manifest "-outputresource:$prefix/bin/llvm-spirv.exe;#1"
 New-Item -ItemType Directory -Force "$prefix/bin/hipSYCL/ext/llvm-spirv/bin" | Out-Null
 Copy-Item "$prefix/bin/llvm-spirv.exe" "$prefix/bin/hipSYCL/ext/llvm-spirv/bin"
+# Applications using this toolchain query each native adapter through its SDK headers.
+Copy-Item "$root/level-zero-install/include/level_zero" "$prefix/include/AdaptiveCpp" -Recurse -Force
 Copy-Item "$root/level-zero-build/bin/ze_loader.dll" "$prefix/bin"
 Copy-Item "$ze/LICENSE" "$prefix/level-zero-license.txt"
 Copy-Item "$spirv/LICENSE.TXT" "$prefix/llvm-spirv-license.txt"
 Copy-Item "$root/build/tools/SPIRVTranslator/SPIRV-Headers/LICENSE" "$prefix/spirv-headers-license.txt"
 if ($arm64) {
+    Copy-Item "$root/opencl-headers/CL" "$prefix/include/AdaptiveCpp" -Recurse -Force
     Copy-Item "$root/opencl-build/OpenCL.dll" "$prefix/bin"
     Copy-Item "$root/opencl-loader/LICENSE" "$prefix/opencl-loader-license.txt"
     Copy-Item "$root/opencl-headers/LICENSE" "$prefix/opencl-headers-license.txt"

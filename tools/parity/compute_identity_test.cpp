@@ -127,6 +127,9 @@ int main()
             ::CloseHandle(held);
             require(load_pool(authority.directory)->policy_generation == generation && !std::filesystem::exists(root / "blocked.invite"),
                 "denied credential replacement changed enrollment");
+            invite_pool(authority, root / "blocked.invite", "blocked");
+            require(load_pool(authority.directory)->policy_generation == generation + 1,
+                "retrying a denied credential replacement changed more than one membership");
         }
 #endif
         rejects([&] { invite_pool(authority, invitation, "replacement"); });

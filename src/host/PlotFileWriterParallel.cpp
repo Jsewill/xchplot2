@@ -14,6 +14,7 @@
 #include "host/CpuTables.hpp"
 #include "host/BoundedProofSampling.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/GroupFarmMetadata.hpp"
 
 #include "gpu/AsyncErrorLog.hpp"   // async_error_count / first_async_error
 #include "gpu/DeviceIds.hpp"       // kCpuDeviceId
@@ -258,47 +259,7 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
     return end == size;
 }
 
-bool valid_group_structure(std::string const& filename, BatchEntry const* expected)
-{
-    std::error_code ec;
-    uint64_t const size = std::filesystem::file_size(filename, ec);
-    if (ec || size < sizeof(PlotGroupFile::Header)) return false;
-    try {
-        std::ifstream in(filename, std::ios::binary);
-        in.exceptions(std::ios::failbit | std::ios::badbit);
-        PlotGroupFile::Header header{};
-        in.read(reinterpret_cast<char*>(&header), sizeof(header));
-        if (header.magic != PlotGroupFile::MAGIC ||
-            header.version != PlotGroupFile::FORMAT_VERSION || header.group_size == 0)
-            return false;
-        PlotProofParams::validate_input_args(header.k, header.strength);
-        std::vector<uint8_t> memo(header.memo_length);
-        in.read(reinterpret_cast<char*>(memo.data()), memo.size());
-        if (expected && (expected->raw || header.group_size != 1 ||
-            header.group_id != PlotGroupId(expected->group_id) ||
-            header.k != expected->k || header.strength != expected->strength ||
-            header.meta_group != expected->collection || memo != expected->memo)) return false;
-        uint64_t const begin = sizeof(header) + memo.size();
-        uint64_t const chunks = PlotGroupFile::getChunkCountForK(header.k);
-        if (header.chunk_index_offset < begin || header.chunk_index_offset >= size ||
-            size - header.chunk_index_offset > chunks * 16) return false;
-        uint64_t const index_size = size - header.chunk_index_offset;
-        std::vector<uint64_t> packed((index_size + 7) / 8);
-        in.seekg(header.chunk_index_offset);
-        in.read(reinterpret_cast<char*>(packed.data()), index_size);
-        BitReader reader(packed, index_size * 8);
-        std::vector<uint64_t> sizes(chunks);
-        gsz_decode(sizes, header.group_size, reader);
-        uint64_t end = begin;
-        for (auto bytes : sizes) {
-            if (bytes == 0 || bytes > header.chunk_index_offset - end) return false;
-            end += bytes;
-        }
-        return end == header.chunk_index_offset;
-    } catch (std::exception const&) {
-        return false;
-    }
-}
+bool valid_group_structure(std::string const& filename, BatchEntry const* expected);
 
 bool valid_plot_structure(std::string const& filename, BatchEntry const* expected)
 {
@@ -401,6 +362,7 @@ size_t write_plot_file_parallel(
     unsigned thread_count)
 {
     validate_batch_entry(entry);
+    auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(filename));
     uint8_t const k = static_cast<uint8_t>(entry.k);
     auto const& memo = entry.memo;
     if (t3_fragments.empty() || (t3_fragments.back() >> (2 * k)))
@@ -586,23 +548,43 @@ size_t write_plot_file_parallel(
     if (std::fclose(std::exchange(guard.out, nullptr)) != 0)
         throw std::runtime_error("Failed to close " + partial);
 
-    // Preserve the existing replace policy: concurrent successful writers may
-    // replace the destination, but each publishes its own complete file.
-    std::error_code ec;
-#ifdef _WIN32
-    // Concurrent Windows replacements can fail with ERROR_ACCESS_DENIED.
-    // ponytail: one publication lock; use per-path locks if it limits throughput.
+    // Serialize ordinary replacements in this process. Grow and other
+    // processes use the native file lock, including across final -> .partial.
+    namespace io = group_grow::file_io;
+    using group_grow::farm_metadata_detail::require;
+    auto const use = io::FileUse::ordinary;
+    group_grow::require_unmanaged_group_output(io::native_path(filename));
     static std::mutex publish_mutex;
-    std::lock_guard<std::mutex> publish_lock(publish_mutex);
-    if (!::MoveFileExW(std::filesystem::path(partial).c_str(),
-                      std::filesystem::path(filename).c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        ec = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
-#else
-    std::filesystem::rename(partial, filename, ec);
-#endif
-    if (ec) throw std::runtime_error("Failed to publish " + filename + ": " + ec.message());
+    std::unique_lock publish_lock(publish_mutex);
+    io::Stat current{};
+    bool const exists = !io::inspect_link(filename, &current, use);
+    require(exists || errno == ENOENT, "Cannot inspect plot destination: " + filename);
+    group_grow::farm::inventory_detail::Handle target;
+    if (exists) {
+        require(io::is_regular(current.st_mode), "Plot destination is not a regular file: " + filename);
+        target = group_grow::farm::inventory_detail::Handle(io::open_file(filename, io::read_only | io::close_on_exec | io::no_follow, 0600, use));
+        require(!io::lock_file(target.fd, io::lock_exclusive | io::lock_nonblocking, use), "Plot destination is already in use: " + filename);
+        PlotGroupFile::Header header{};
+        io::Stat held{};
+        require(!io::inspect_fd(target.fd, &held, use), "Cannot inspect open plot destination: " + filename);
+        if (held.st_size >= static_cast<int64_t>(sizeof(header))) {
+            require(io::read_at(target.fd, &header, sizeof(header), 0) == sizeof(header), "Cannot inspect plot header: " + filename);
+            require(header.magic != PlotGroupFile::MAGIC || header.version != PlotGroupFile::FORMAT_VERSION || header.group_size <= 1,
+                "Cannot replace a multi-member group with a single plot: " + filename);
+        }
+        require(!io::inspect_link(filename, &current, use) && io::same_file(held, current),
+            "Plot destination changed before publication: " + filename);
+    }
+    io::Stat pending{};
+    if (!io::inspect_link(filename + ".partial", &pending, use))
+        require(!io::is_regular(pending.st_mode), "Group construction is pending; resume its owning job: " + filename);
+    else require(errno == ENOENT, "Cannot inspect pending group construction: " + filename);
+    // An output that appeared after an absent-target check must be inspected
+    // before it can be replaced. Leave the competing publication intact.
+    if (io::rename_file(partial, filename, exists))
+        throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
     guard.committed = true;
+    publish_lock.unlock();
     fsync_parent_dir_best_effort(filename);
     return bytes_written;
 }
@@ -719,7 +701,7 @@ struct CanonicalGroupIndex
     uint64_t chunks = 0, index_bytes = 0, largest_chunk_bytes = 0;
 };
 CanonicalGroupIndex read_canonical_group_index(std::string const& filename, uint64_t memory_bytes,
-    std::function<void()> const& check_cancelled)
+    std::function<void()> const& check_cancelled, BatchEntry const* entry = nullptr)
 {
     auto require = [](bool condition, char const* message)
     { if (!condition) throw std::runtime_error(message); };
@@ -735,6 +717,14 @@ CanonicalGroupIndex read_canonical_group_index(std::string const& filename, uint
         "verification requires a complete ordinary v2 group");
     PlotProofParams::validate_input_args(header.k, header.strength);
     require(header.k >= 18 && header.k <= 28 && !(header.k & 1), "unsupported verification plot k");
+    if (entry) {
+        // A grown group still contains member zero of the original job.
+        std::vector<uint8_t> memo(header.memo_length);
+        input.read(reinterpret_cast<char*>(memo.data()), memo.size());
+        require(!entry->raw && header.group_id == PlotGroupId(entry->group_id) && header.k == entry->k &&
+            header.strength == entry->strength && header.meta_group == entry->collection && memo == entry->memo,
+            "group identity differs from the manifest");
+    }
     uint64_t const begin = sizeof(header) + header.memo_length;
     auto const size = std::filesystem::file_size(std::filesystem::path(reinterpret_cast<char8_t const*>(filename.c_str())));
 
@@ -771,6 +761,11 @@ CanonicalGroupIndex read_canonical_group_index(std::string const& filename, uint
     for (auto& bytes : offsets) { auto const next = offset + bytes; bytes = offset; offset = next; }
     if (check_cancelled) check_cancelled();
     return index;
+}
+bool valid_group_structure(std::string const& filename, BatchEntry const* expected)
+{
+    try { (void)read_canonical_group_index(filename, UINT64_MAX, {}, expected); return true; }
+    catch (std::exception const&) { return false; }
 }
 } // namespace
 

@@ -2,6 +2,7 @@
 """Check process cancellation and durable recovery with real CPU plots."""
 import ctypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import queue
@@ -86,6 +87,39 @@ def main(cancel_signal):
                 for path in result.stdout.splitlines():
                     run([binary, "verify", path, "--full", "--trials", "100", "--config", os.devnull])
                 print(f"{label} keygen: pool public key memos and parallel CPU plotting passed")
+
+                if windows or cancel_signal == signal.SIGINT:
+                    job, = pool_pk.glob("xchplot2-job-*.tsv")
+                    row = next(line for line in job.read_text(encoding="utf-8").splitlines()
+                               if line and not line.startswith("#")).rsplit(' "', 2)[0]
+                    work = out / "batch limits"
+                    work.mkdir()
+                    manifest = work / "limits.tsv"
+                    names = [f"member-{i}.gplot" for i in range(7)]
+                    manifest.write_text("".join(
+                        f"{row} {json.dumps(str(work), ensure_ascii=False)} {json.dumps(name)}\n"
+                        for name in names), encoding="utf-8")
+                    command = [binary, "batch", str(manifest), "--config", os.devnull,
+                               "--devices", "cpu", "--cpu-workers", "2", "--quiet", "--no-progress"]
+                    assert run(command + ["--max-host-ram", "1"], check=False).returncode != 0
+                    diagnostic = run(command + ["--sycl-cpu-test", "on", "--max-host-ram", "1G"], check=False)
+                    log.flush()
+                    assert diagnostic.returncode == 2 and "Use the native CPU plotter" in (
+                        out / "check.log").read_text(encoding="utf-8")
+                    assert not list(work.glob("*.gplot"))
+                    # Whichever worker claims the first row must see a publication failure.
+                    for name in names[:2]:
+                        (work / name).mkdir()
+                    failed = run(command + ["--no-continue-on-error"], check=False)
+                    assert failed.returncode == 3 and not failed.stdout.strip(), failed
+                    assert not any((work / name).exists() for name in names[2:])
+                    continued = run(command + ["--continue-on-error", "--max-host-ram", "256M"], check=False)
+                    assert continued.returncode == 3
+                    assert {p.name for p in work.glob("*.gplot") if p.is_file()} == set(names[2:])
+                    run([binary, "verify", str(work / names[-1]), "--full", "--trials", "100",
+                         "--config", os.devnull])
+                    assert not list(work.glob("*.partial.*"))
+                    print(f"{label} CPU batch: RAM cap and stop/continue after publication failure passed")
 
                 if windows:
                     bench = out / "benchmark é"

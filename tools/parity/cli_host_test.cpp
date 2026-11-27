@@ -36,6 +36,7 @@ int batch_calls = 0;
 pos2gpu::GroupOptions last_group_options;
 int group_calls = 0;
 std::vector<std::filesystem::path> checked_group_directories;
+std::vector<std::filesystem::path> checked_group_paths;
 std::vector<std::string> last_compute;
 #endif
 std::vector<pos2gpu::BatchEntry> last_entries;
@@ -107,6 +108,8 @@ int run_group(GroupOptions const& options)
 { ++group_calls; last_group_options = options; return 0; }
 void check_group_output_directory(std::filesystem::path const& directory)
 { checked_group_directories.push_back(directory); }
+void check_group_output_path(std::filesystem::path const& path)
+{ checked_group_paths.push_back(path); }
 BatchResult run_group_batch(std::vector<BatchEntry> const& entries, BatchOptions const& opts, GroupOptions group)
 { ++group_calls; last_group_options = group; return run_batch(entries, opts); }
 int run_compute_broker(int argc, char** argv)
@@ -186,6 +189,14 @@ int main(int argc, char** argv)
         return std::pair{code, output.str()};
     };
     put(manifest, line("18 2 0 0 gplot-v2"));
+    assert(cli({"batch", manifest.string(), "--config", (dir / "absent.toml").string()}) == 1);
+    assert(cli({"batch", manifest.string(), "--config", dir.string()}) == 1);
+    assert(cli({"batch", manifest.string(), "--config", ""}) == 1);
+    put(config, "");
+    assert(cli({"batch", dir.string(), "--config", config.string()}) == 2);
+    auto empty_manifest = dir / "empty.tsv";
+    put(empty_manifest, "# unfinished job\n");
+    assert(cli({"batch", empty_manifest.string(), "--resume", "--config", config.string()}) == 2);
     put(config, "");
     assert(cli({"--help", "--config", config.string()}) == 0);
     assert(cli({"-h", "--config", config.string()}) == 0);
@@ -496,10 +507,12 @@ int main(int argc, char** argv)
     seeded.insert(seeded.end(), {"--seed", std::string(64, 'c'), "--manifest", (dir / "seeded.tsv").string()});
 #ifdef XCHPLOT2_GROUP_COMMANDS
     checked_group_directories.clear();
+    checked_group_paths.clear();
 #endif
     assert(capture(seeded).first == 0);
 #ifdef XCHPLOT2_GROUP_COMMANDS
-    assert((checked_group_directories == std::vector{plots, dir}));
+    assert((checked_group_directories == std::vector{plots}));
+    assert((checked_group_paths == std::vector{dir / "seeded.tsv"}));
 #endif
     auto const seeded_entries = last_entries;
     seeded.push_back("--resume");

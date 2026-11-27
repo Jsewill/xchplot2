@@ -355,6 +355,8 @@ private:
 };
 int run_worker_gpu_child(char const* handle, char const* bytes);
 void default_worker_resources(WorkerConfig&);
+// Check finalized limits before changing a saved worker or starting a service.
+void validate_worker_config(WorkerConfig const&);
 // Complete startup service/transport and selected GPU runtime host allowance,
 // inside capacity.host_bytes rather than additional to that total partition.
 // An explicitly shared scheduler must also cover the complete offered CPUs.

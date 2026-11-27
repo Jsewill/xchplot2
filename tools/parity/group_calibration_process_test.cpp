@@ -345,10 +345,10 @@ void monitor_fixture(process::Limits const& limits)
         check(held.generation && (!generation || held.generation == generation), "one worker changed observation generation");
         generation = held.generation; ++observations;
 #ifdef _WIN32
-        DWORD_PTR allowed = 0, system = 0;
-        check(::GetProcessAffinityMask(::GetCurrentProcess(), &allowed, &system), "cannot inspect fixture affinity");
-        auto const scope = resource_detail::proof_affinity(held, allowed);
-        check(scope && std::popcount(DWORD_PTR(std::stoull(*scope))) == 1, "proof ran before its suspended-process CPU cap");
+        auto const allowed = group_grow::profile_detail::windows_cpu_scope();
+        auto const actual = group_grow::profile_detail::windows_cpu_scope(held.handle);
+        check(allowed && actual && actual->processors() == 1 && resource_detail::proof_affinity(held, *allowed),
+            "proof ran before its suspended-process CPU cap");
 #else
         cpu_set_t allowed; CPU_ZERO(&allowed);
         check(!::sched_getaffinity(0, sizeof(allowed), &allowed), "cannot inspect fixture affinity");

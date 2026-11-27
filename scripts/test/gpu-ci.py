@@ -175,6 +175,9 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
 
 def archive_binary(archive, build, work):
     package, digest = extract_archive(archive, work)
+    candidate = build / "candidate.sha256"
+    if candidate.exists() and candidate.read_text().split() != [digest, archive.name]:
+        raise ValueError("Archive does not match the retained qualification tools' candidate checksum")
     buildinfo = (package / "BUILDINFO.txt").read_bytes()
     if not buildinfo or (build / "BUILDINFO.txt").read_bytes() != buildinfo:
         raise ValueError("Archive BUILDINFO.txt does not match the inventory/parity build")

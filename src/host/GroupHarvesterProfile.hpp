@@ -1,10 +1,14 @@
 // Public, portable harvester inputs. Construction identities stay in private job state.
 #pragma once
 #include "host/GroupFarming.hpp"
+#include "host/HostMemory.hpp"
 #include "host/Json.hpp"
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <chrono>
+#include <climits>
+#include <cstring>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -17,11 +21,13 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -657,106 +663,208 @@ inline ChiaConfig read_chia_config(std::istream& input, uint64_t max_memory_byte
     result.status = "observed harvester.num_threads; running service may require restart after config changes";
     return result;
 }
+#ifdef _WIN32
+struct WindowsCpuScope
+{
+    // Per-group process affinity, and the subset available to new work.
+    // CPU sets are soft assignments. Only a hard mask can bound the CPU
+    // time of every thread in a process for an own-work discount.
+    std::vector<KAFFINITY> hard, usable;
+    unsigned processors() const
+    {
+        unsigned count = 0;
+        for (auto mask : usable) count += std::popcount(mask);
+        return count;
+    }
+    bool contains_process(WindowsCpuScope const& process) const
+    {
+        if (usable.size() != process.hard.size()) return false;
+        for (size_t i = 0; i < usable.size(); ++i) if (process.hard[i] & ~usable[i]) return false;
+        return true;
+    }
+};
+struct WindowsCpuSet
+{
+    ULONG id;
+    WORD group;
+    KAFFINITY bit;
+};
+struct WindowsThreadCpus
+{
+    GROUP_AFFINITY affinity{};
+    std::vector<ULONG> selected;
+};
+using WindowsCpuSetIds = BOOL (WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+inline bool windows_selected_cpus(HANDLE target, WindowsCpuSetIds query, std::vector<ULONG>& ids)
+{
+    ULONG length = 0;
+    if (!query(target, nullptr, 0, &length) && ::GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+    if (length)
+    {
+        ids.resize(length);
+        if (!query(target, ids.data(), length, &length) || length > ids.size()) return false;
+        ids.resize(length);
+        std::sort(ids.begin(), ids.end());
+    }
+    return true;
+}
+inline bool windows_thread_cpus(HANDLE process, WindowsCpuSetIds selected, std::vector<WindowsThreadCpus>& threads)
+{
+    struct Close { HANDLE handle; ~Close() { if (handle && handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle); } };
+    DWORD const pid = ::GetProcessId(process);
+    Close snapshot{::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)};
+    THREADENTRY32 entry{}; entry.dwSize = sizeof(entry);
+    if (!pid || snapshot.handle == INVALID_HANDLE_VALUE || !::Thread32First(snapshot.handle, &entry)) return false;
+    do
+    {
+        if (entry.th32OwnerProcessID != pid) continue;
+        Close thread{::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID)};
+        if (!thread.handle)
+        {
+            if (::GetLastError() == ERROR_INVALID_PARAMETER) continue; // Exited since the snapshot.
+            return false;
+        }
+        auto const owner = ::GetProcessIdOfThread(thread.handle);
+        if (!owner) return false;
+        if (owner != pid) continue; // Thread id was reused.
+        WindowsThreadCpus current;
+        if (!::GetThreadGroupAffinity(thread.handle, &current.affinity) ||
+            (selected && !windows_selected_cpus(thread.handle, selected, current.selected)))
+        {
+            DWORD status;
+            if (::GetExitCodeThread(thread.handle, &status) && status != STILL_ACTIVE) continue;
+            return false;
+        }
+        threads.push_back(std::move(current));
+    } while (::Thread32Next(snapshot.handle, &entry));
+    return ::GetLastError() == ERROR_NO_MORE_FILES && !threads.empty();
+}
+inline std::optional<WindowsCpuScope> windows_process_cpus(std::vector<WORD> const& groups,
+    KAFFINITY affinity, KAFFINITY system, std::vector<KAFFINITY> const& active, std::vector<KAFFINITY> const& available,
+    std::vector<WindowsCpuSet> const& cpu_sets, std::vector<ULONG> const& defaults, std::vector<WindowsThreadCpus> const& threads)
+{
+    if (groups.empty() || active.size() != available.size() ||
+        (groups.size() == 1 && (!affinity || (affinity & ~system))) || (groups.size() > 1 && threads.empty())) return {};
+    WindowsCpuScope scope; scope.hard.resize(active.size()); scope.usable.resize(active.size());
+    for (WORD group : groups)
+    {
+        if (group >= active.size() || scope.hard[group] || !active[group] ||
+            (groups.size() == 1 && (affinity & ~active[group]))) return {};
+        // A thread's primary-group mask cannot bound its process CPU time
+        // on Windows 11 or Server 2022. Keep all possible groups for credit.
+        scope.hard[group] = groups.size() == 1 ? affinity : active[group];
+    }
+    auto select = [&](std::vector<ULONG> const& ids)
+    {
+        if (ids.empty()) return available;
+        std::vector<KAFFINITY> masks(active.size());
+        for (auto const& cpu : cpu_sets) if (std::binary_search(ids.begin(), ids.end(), cpu.id)) masks[cpu.group] |= cpu.bit;
+        return masks;
+    };
+    auto const process_sets = select(defaults);
+    if (groups.size() == 1)
+    {
+        auto const group = groups.front(); scope.usable[group] = scope.hard[group] & process_sets[group];
+        return scope;
+    }
+    bool spanning = affinity && affinity == system;
+    for (auto const& thread : threads)
+    {
+        auto const group = thread.affinity.Group; auto const mask = thread.affinity.Mask;
+        if (group >= active.size() || !scope.hard[group] || !mask || (mask & ~active[group])) return {};
+        // Default spanning threads share a primary group and its full mask.
+        // Explicit multigroup affinity can instead return *zero* process masks.
+        spanning &= group == threads.front().affinity.Group && mask == active[group];
+    }
+    for (auto const& thread : threads)
+    {
+        auto const selected = thread.selected.empty() ? std::vector<KAFFINITY>{} : select(thread.selected);
+        auto const& allowed = thread.selected.empty() ? process_sets : selected;
+        if (spanning)
+            for (auto group : groups) scope.usable[group] |= scope.hard[group] & allowed[group];
+        else
+            scope.usable[thread.affinity.Group] |= thread.affinity.Mask & allowed[thread.affinity.Group];
+    }
+    return scope;
+}
+inline std::optional<WindowsCpuScope> windows_cpu_scope(HANDLE process = ::GetCurrentProcess())
+{
+    WORD const count = ::GetActiveProcessorGroupCount();
+    if (!count) return {};
+    USHORT n = count;
+    std::vector<USHORT> groups(count);
+    DWORD_PTR affinity = 0, system = 0;
+    if (!::GetProcessGroupAffinity(process, &n, groups.data()) || !n || n > count ||
+        !::GetProcessAffinityMask(process, &affinity, &system)) return {};
+    groups.resize(n);
+    using CpuSets = BOOL (WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+    auto const kernel = ::GetModuleHandleW(L"kernel32.dll");
+    static auto const defaults = reinterpret_cast<WindowsCpuSetIds>(::GetProcAddress(kernel, "GetProcessDefaultCpuSets"));
+    static auto const selected = reinterpret_cast<WindowsCpuSetIds>(::GetProcAddress(kernel, "GetThreadSelectedCpuSets"));
+    static auto const cpu_sets = reinterpret_cast<CpuSets>(::GetProcAddress(kernel, "GetSystemCpuSetInformation"));
+    std::vector<KAFFINITY> active(count), available(count);
+    std::vector<WindowsCpuSet> ids;
+    std::vector<ULONG> process_sets;
+    if (defaults && selected && cpu_sets)
+    {
+        if (!windows_selected_cpus(process, defaults, process_sets)) return {};
+        ULONG length = 0;
+        if (cpu_sets(nullptr, 0, &length, process, 0) || ::GetLastError() != ERROR_INSUFFICIENT_BUFFER || !length) return {};
+        std::vector<BYTE> buffer(length);
+        if (!cpu_sets(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), length, &length, process, 0) ||
+            length > buffer.size()) return {};
+        for (size_t offset = 0; offset < length;)
+        {
+            SYSTEM_CPU_SET_INFORMATION record{};
+            if (length - offset < sizeof(record.Size) + sizeof(record.Type)) return {};
+            std::memcpy(&record, buffer.data() + offset, std::min(sizeof(record), length - offset));
+            if (record.Size < sizeof(record.Size) + sizeof(record.Type) || record.Size > length - offset) return {};
+            offset += record.Size;
+            if (record.Type != CpuSetInformation) continue;
+            auto const& cpu = record.CpuSet;
+            if (record.Size < sizeof(record) || cpu.Group >= count || cpu.LogicalProcessorIndex >= sizeof(KAFFINITY) * CHAR_BIT) return {};
+            auto const bit = KAFFINITY(1) << cpu.LogicalProcessorIndex;
+            active[cpu.Group] |= bit;
+            if (!cpu.Parked && (!cpu.Allocated || cpu.AllocatedToTargetProcess))
+            {
+                available[cpu.Group] |= bit;
+                ids.push_back({cpu.Id, cpu.Group, bit});
+            }
+        }
+    }
+    else
+    {
+        if (defaults || selected || cpu_sets) return {};
+        // Before Windows CPU sets, the group record supplies the actual
+        // active masks, including groups outside the calling thread's mask.
+        DWORD length = 0;
+        if (::GetLogicalProcessorInformationEx(RelationGroup, nullptr, &length) ||
+            ::GetLastError() != ERROR_INSUFFICIENT_BUFFER || !length) return {};
+        std::vector<BYTE> buffer(length);
+        auto const record = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+        if (!::GetLogicalProcessorInformationEx(RelationGroup, record, &length) || length > buffer.size() ||
+            length < offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Group.GroupInfo) + count * sizeof(PROCESSOR_GROUP_INFO) ||
+            record->Size != length || record->Relationship != RelationGroup || record->Group.ActiveGroupCount != count) return {};
+        for (WORD group = 0; group < count; ++group) available[group] = active[group] = record->Group.GroupInfo[group].ActiveProcessorMask;
+    }
+    for (WORD group : groups)
+        if (group >= count || DWORD(std::popcount(active[group])) != ::GetActiveProcessorCount(group)) return {};
+    std::vector<WindowsThreadCpus> threads;
+    if (n > 1 && !windows_thread_cpus(process, selected, threads)) return {};
+    return windows_process_cpus(groups, affinity, system, active, available, ids, process_sets, threads);
+}
+#endif
 inline unsigned logical_cpus()
 {
 #ifdef _WIN32
-    DWORD_PTR process = 0, system = 0;
-    if (::GetProcessAffinityMask(::GetCurrentProcess(), &process, &system)) return unsigned(std::popcount(process));
+    auto scope = windows_cpu_scope();
+    return scope ? scope->processors() : 0;
 #elif defined(__linux__)
     cpu_set_t cpus; CPU_ZERO(&cpus);
     if (!::sched_getaffinity(0, sizeof(cpus), &cpus)) return unsigned(CPU_COUNT(&cpus));
 #endif
     return std::thread::hardware_concurrency();
 }
-struct HostMemoryBound { uint64_t capacity = 0, available = 0; };
-#ifdef __linux__
-inline std::optional<uint64_t> memory_counter(std::filesystem::path const& path)
-{
-    std::ifstream input(path); std::string text;
-    if (!(input >> text) || text == "max") return {};
-    uint64_t value = 0; auto const parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return {};
-    return value;
-}
-inline void tighten_memory_bound(HostMemoryBound& bound, std::filesystem::path directory,
-    std::filesystem::path const& mount, bool unified = true)
-{
-    for (;;)
-    {
-        auto const limit = memory_counter(directory / (unified ? "memory.max" : "memory.limit_in_bytes"));
-        if (limit)
-        {
-            bound.capacity = std::min(bound.capacity, *limit);
-            auto const before = memory_counter(directory / (unified ? "memory.current" : "memory.usage_in_bytes"));
-            auto const after = memory_counter(directory / (unified ? "memory.current" : "memory.usage_in_bytes"));
-            auto const used = before && after ? std::max(*before, *after) : *limit;
-            bound.available = std::min(bound.available, *limit - std::min(*limit, used));
-        }
-        if (directory == mount || directory == directory.parent_path()) break;
-        directory = directory.parent_path();
-    }
-}
-inline std::string cgroup_mount_path(std::string value)
-{
-    for (size_t at = 0; at + 3 < value.size(); ++at) if (value[at] == '\\')
-    {
-        auto const code = value.substr(at, 4);
-        char decoded = code == "\\040" ? ' ' : code == "\\011" ? '\t' : code == "\\012" ? '\n' : code == "\\134" ? '\\' : '\0';
-        if (decoded) value.replace(at, 4, 1, decoded);
-    }
-    return value;
-}
-#endif
-inline HostMemoryBound memory_bound()
-{
-    HostMemoryBound result;
-#ifdef _WIN32
-    MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
-    if (::GlobalMemoryStatusEx(&memory)) result = {memory.ullTotalPhys, memory.ullAvailPhys};
-#elif defined(__linux__)
-    std::ifstream in("/proc/meminfo"); std::string key, unit; uint64_t value;
-    while (in >> key >> value >> unit)
-    {
-        if (value <= UINT64_MAX / 1024)
-        {
-            if (key == "MemTotal:") result.capacity = value * 1024;
-            if (key == "MemAvailable:") result.available = value * 1024;
-        }
-        if (result.capacity && result.available) break;
-    }
-    std::string unified, legacy, line;
-    std::ifstream memberships("/proc/self/cgroup");
-    while (std::getline(memberships, line))
-    {
-        auto const first = line.find(':'), second = first == line.npos ? line.npos : line.find(':', first + 1);
-        if (second == line.npos) continue;
-        auto const controllers = ',' + line.substr(first + 1, second - first - 1) + ',';
-        if (first == 1 && line[0] == '0' && second == first + 1) unified = line.substr(second + 1);
-        if (controllers.find(",memory,") != controllers.npos) legacy = line.substr(second + 1);
-    }
-    std::ifstream mounts("/proc/self/mountinfo");
-    while (std::getline(mounts, line))
-    {
-        auto const separator = line.find(" - "); if (separator == line.npos) continue;
-        std::istringstream fields(line.substr(0, separator)), system(line.substr(separator + 3));
-        std::string id, parent, device, root, mount, type, source, options;
-        if (!(fields >> id >> parent >> device >> root >> mount) || !(system >> type >> source >> options)) continue;
-        bool const current = type == "cgroup2";
-        if (!current && !(type == "cgroup" && (',' + options + ',').find(",memory,") != std::string::npos)) continue;
-        auto const& membership = current ? unified : legacy; if (membership.empty()) continue;
-        auto const mount_path = std::filesystem::path(cgroup_mount_path(mount)).lexically_normal();
-        auto const root_path = std::filesystem::path(cgroup_mount_path(root)).lexically_normal();
-        auto const member_path = std::filesystem::path(membership).lexically_normal();
-        auto relative = member_path.lexically_relative(root_path);
-        if (member_path == "/") relative = "."; // cgroup-namespace root
-        if (relative.empty() || *relative.begin() == "..") continue;
-        tighten_memory_bound(result, (mount_path / relative).lexically_normal(), mount_path, current);
-    }
-#endif
-    return result;
-}
-inline uint64_t available_memory() { return memory_bound().available; }
-inline uint64_t physical_memory() { return memory_bound().capacity; }
 inline std::string host_name()
 {
 #ifdef _WIN32

@@ -3,6 +3,7 @@
 #include "host/GroupOptions.hpp"
 #include <chrono>
 #include <memory>
+#include <set>
 #include <thread>
 
 namespace group_grow { struct WorkerConfig; class WorkerService; class CodecScheduler; }
@@ -82,9 +83,9 @@ struct ComputeInspection
 // lease, service, saved-policy import or compute executor is created. The
 // caller shares one deadline with any other live diagnostics.
 ComputeInspection inspect_group_compute(GroupOptions const&, std::chrono::steady_clock::time_point deadline);
-// Called off the construction path. Configured broker names may need the
-// system resolver before the bounded TLS and status requests can proceed.
-bool selected_plotting_worker_available(GroupOptions const&);
+// Probe selected brokers off the construction path. A temporary owner requests
+// capacity hints for the pending member shapes without acquiring a lease.
+bool selected_plotting_worker_available(GroupOptions const&, std::set<std::pair<uint8_t, uint8_t>> shapes);
 class ComputeSession
 {
 public:

@@ -85,7 +85,30 @@ void lifecycle()
 {
     pool_test::Directory directory; auto root = directory.path / std::filesystem::path(u8"membership-\u03bb-\u5b58"); std::filesystem::create_directory(root);
     auto authority = create_pool(root / "authority", "authority");
-    invite_pool(authority, root / "first.invite", "first"); auto first = join_pool(root / "first.invite", root / "first");
+    auto const initial = read(authority.tls.cert_file);
+    rejects([&] { invite_pool(authority, root / "missing" / "first.invite", "first"); });
+    require(read(authority.tls.cert_file) == initial && !std::filesystem::exists(authority.directory / "invitation.pending"),
+        "failed invitation export consumed a membership or blocked further issuance");
+    auto const invitation = root / "first.invite";
+    rejects([&] { invite_pool(authority, authority.directory / "invitation.pending", "first"); });
+    invite_pool(authority, invitation, "first");
+    auto const response = read(invitation), issued = read(authority.tls.cert_file);
+    invite_pool(authority, invitation, "first");
+    rejects([&] { invite_pool(authority, invitation, "other"); });
+    require(read(invitation) == response && read(authority.tls.cert_file) == issued, "completed invitation retry replaced enrollment");
+    auto const pending = authority.directory / "invitation.pending";
+    // Exit before export, after export but before policy commit, and after commit.
+    for (unsigned stage = 0; stage < 3; ++stage)
+    {
+        write(pending, response);
+        if (stage != 2) write(authority.tls.cert_file, initial);
+        if (!stage) std::filesystem::remove(invitation);
+        rejects([&] { invite_pool(authority, root / "other.invite", "other"); });
+        invite_pool(authority, invitation, "first");
+        require(read(invitation) == response && read(authority.tls.cert_file) == issued && !std::filesystem::exists(pending),
+            "interrupted invitation did not recover the original response and membership");
+    }
+    auto first = join_pool(invitation, root / "first");
     invite_pool(authority, root / "second.invite", "second"); auto second = join_pool(root / "second.invite", root / "second");
     auto defaults = first.defaults; defaults.cpus = 2; defaults.broker = "127.0.0.1:12345"; configure_pool(first, defaults);
     auto before = certificate_identity(first.tls.cert_file);

@@ -11,6 +11,7 @@
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/CpuPlotMemory.hpp"
+#include "host/GroupFile.hpp"
 
 #include <algorithm>
 #include <array>
@@ -149,6 +150,17 @@ bool file_safety(bool raw)
     if (pos2gpu::plot_file_matches(path.string(), wrong)) return false;
     wrong.memo.clear();
     if (pos2gpu::plot_file_matches(path.string(), wrong)) return false;
+    // Grow keeps this native lock across a publication rename. A competing
+    // ordinary writer must preserve the file while another handle owns it.
+    namespace io = group_grow::file_io;
+    int const held = io::open_file(path, io::read_only | io::close_on_exec | io::no_follow, 0600, io::FileUse::ordinary);
+    if (held < 0) return false;
+    bool refused = false;
+    if (!io::lock_file(held, io::lock_exclusive | io::lock_nonblocking, io::FileUse::ordinary)) {
+        try { write(); }
+        catch (std::exception const& error) { refused = std::string(error.what()).find("already in use") != std::string::npos; }
+    }
+    if (io::close_file(held) || !refused || pos2gpu::read_plot_file_fragments(path.string()) != expected) return false;
     for (int attempt = 0; attempt < 16; ++attempt) {
         std::exception_ptr errors[2];
         std::thread writers[2];

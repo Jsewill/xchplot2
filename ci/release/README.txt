@@ -20,7 +20,8 @@ amdgpu kernel driver; libdrm2 and libdrm-amdgpu1 must be installed.
 Intel: an Intel GPU compute driver providing libze_intel_gpu.so.1.
 See the installation guide for driver requirements and known limitations.
 ARM64 includes CUDA for Linux SBSA and an OpenCL backend for devices with
-SPIR-V, Intel USM or fine-grained system SVM, and 64-bit atomics.
+SPIR-V, Intel USM or fine-grained system SVM, and 64-bit atomics. Plotting
+also needs a supported live free-memory counter for the selected adapter.
 Every backend needs a matching ARM64 GPU driver. GPU plotting on ARM64
 remains experimental.
 

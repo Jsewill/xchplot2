@@ -25,7 +25,7 @@ inline void set_plot_runtime_option(std::string const& key, std::string const& v
         std::uint64_t bytes;
         if (!parse_byte_size(value, bytes) || bytes > SIZE_MAX) throw std::invalid_argument(key + " requires a size such as 512M");
         if (key == "--max-vram") o.max_vram = bytes;
-        else if (key == "--vram-margin") o.vram_margin = bytes;
+        else if (key == "--vram-margin") { o.vram_margin = bytes; o.vram_margin_specified = true; }
         else o.reserve_ram = bytes;
     } else if (key == "--drain-slots" || key == "--spill-io-threads") {
         unsigned number;
@@ -56,7 +56,7 @@ inline constexpr char plot_runtime_help[] =
     "  --phase-timing on|off     report detailed phase timings\n"
     "  --gpu-trace on|off        trace GPU allocations and kernel diagnostics\n";
 inline constexpr char batch_tuning_help[] =
-    "  --check-vram on|off       check measured VRAM against the budget (on for bench)\n"
+    "  --check-vram on|off       check measured VRAM for independent workers (on for work-queue bench)\n"
     "  --host-guard on|off       check pinned allocations with guard regions\n"
     "  --reserve-ram SIZE        reserve host RAM for other work\n"
     "  --sycl-cpu-test on|off    exercise the SYCL kernels on a CPU for backend qualification\n"

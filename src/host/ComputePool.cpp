@@ -1527,7 +1527,7 @@ struct BrokerServer::Impl
     }
     void check_capacity(std::string const& identity, Resources capacity, Job const* releasing = nullptr) const
     {
-        require(capacity.cpu_threads && capacity.slots && capacity.host_bytes, "invalid refreshed worker capacity");
+        require(capacity.slots && capacity.host_bytes, "invalid refreshed worker capacity");
         for (auto const& [key, job] : jobs)
             if (&job != releasing && reserved(job) && job.lease->worker_identity == identity)
                 subtract(capacity, job.lease->task.resources);
@@ -1565,8 +1565,8 @@ struct BrokerServer::Impl
                 *update->generation_profiles == offer.generation_profiles), "capacity revision changed its value"); return;
         }
         auto const threads = update->generation_profiles && !update->generation_profiles->empty() ?
-            update->generation_profiles->front().cpu_threads : std::min(offer.generation_threads, update->capacity.cpu_threads);
-        require(threads && threads <= update->capacity.cpu_threads,
+            update->generation_profiles->front().cpu_threads : std::min(offer.generation_threads, std::max(1u, update->capacity.cpu_threads));
+        require(threads && threads <= std::max(1u, update->capacity.cpu_threads),
             "capacity is below the worker generation CPU policy");
         if (update->generation_profiles) check_profiles(offer, *update->generation_profiles, threads);
         else check_profiles(offer, offer.generation_profiles, threads);
@@ -1866,9 +1866,9 @@ struct BrokerServer::Impl
                 (!(offer.capabilities & capability(Kind::Pack)) || identifier(offer.codec_compatibility, 256)) &&
                 offer.producer_build.size() <= 128 && !offer.endpoint.host.empty() &&
                 offer.endpoint.port && offer.endpoint.host != "0.0.0.0" && offer.endpoint.host != "::" &&
-                offer.capacity.cpu_threads && offer.capacity.slots && offer.capacity.host_bytes && offer.capacity_revision &&
+                offer.capacity.slots && offer.capacity.host_bytes && offer.capacity_revision &&
                 offer.admission >= WorkerAdmission::Accepting && offer.admission <= WorkerAdmission::Drained &&
-                offer.generation_threads && offer.generation_threads <= offer.capacity.cpu_threads &&
+                offer.generation_threads && offer.generation_threads <= std::max(1u, offer.capacity.cpu_threads) &&
                 offer.min_k >= 18 && offer.max_k <= 28 && offer.min_k <= offer.max_k &&
                 !(offer.min_k & 1) && !(offer.max_k & 1) &&
                 offer.capabilities && !(offer.capabilities & ~(capability(Kind::GenerateCpu) | capability(Kind::GenerateGpu) |
@@ -1878,7 +1878,7 @@ struct BrokerServer::Impl
                 offer.codec_limits.max_task_bytes <= UINT32_MAX), "invalid worker codec limits");
             check_profiles(offer, offer.generation_profiles);
             if (!offer.hardware.host.empty())
-                require(offer.hardware.logical_cpus && offer.hardware.partition.cpu_threads >= offer.capacity.cpu_threads &&
+                require((offer.hardware.logical_cpus || !offer.capacity.cpu_threads) && offer.hardware.partition.cpu_threads >= offer.capacity.cpu_threads &&
                     offer.hardware.partition.slots >= offer.capacity.slots &&
                     offer.hardware.partition.host_bytes >= offer.capacity.host_bytes &&
                     offer.hardware.partition.gpu_bytes >= offer.capacity.gpu_bytes &&

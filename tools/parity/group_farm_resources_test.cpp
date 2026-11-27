@@ -471,6 +471,49 @@ int main()
               "local current-counter telemetry has no bounded source provenance");
         auto local_memory = std::find_if(pressure.resources.begin(), pressure.resources.end(), [](ResourceSample const& value) { return value.resource == "ram"; });
         check(local_memory != pressure.resources.end() && local_memory->available_known, "local memory pressure counter unavailable");
+#ifdef _WIN32
+        using namespace group_grow::profile_detail;
+        std::vector<WindowsCpuSet> sets{{11, 0, 1}, {12, 0, 2}, {21, 1, 1}, {22, 1, 2}};
+        WindowsThreadCpus first_thread, second_thread;
+        first_thread.affinity.Group = 0; first_thread.affinity.Mask = 3;
+        second_thread.affinity.Group = 1; second_thread.affinity.Mask = 3; second_thread.selected = {22};
+        auto split = windows_process_cpus({0, 1}, 0, 0, {3, 3}, {3, 3}, sets, {11, 21}, {first_thread, second_thread});
+        check(split && split->usable == std::vector<KAFFINITY>{1, 2} && !split->contains_process(*split),
+            "zero process masks lost explicit multigroup threads, their selected CPU sets, or the hard credit boundary");
+        second_thread.selected.clear(); second_thread.affinity.Mask = 2;
+        split = windows_process_cpus({0, 1}, 0, 0, {3, 3}, {3, 3}, sets, {}, {first_thread, second_thread});
+        check(split && split->usable == std::vector<KAFFINITY>{3, 2} &&
+            !windows_process_cpus({0, 1}, 0, 0, {3, 3}, {3, 3}, sets, {}, {}),
+            "ambiguous process masks invented access to an unobserved processor or group");
+        auto spanning = windows_process_cpus({0, 1}, 3, 3, {3, 3}, {3, 3}, sets, {}, {first_thread});
+        check(spanning && spanning->usable == std::vector<KAFFINITY>{3, 3},
+            "default spanning process was restricted to its threads' primary group");
+        first_thread.selected = {22};
+        spanning = windows_process_cpus({0, 1}, 3, 3, {3, 3}, {3, 3}, sets, {}, {first_thread});
+        check(spanning && spanning->usable == std::vector<KAFFINITY>{0, 2} && !spanning->contains_process(*spanning),
+            "default spanning thread lost its selected CPU set outside its primary group");
+        group_grow::profile_detail::WindowsCpuScope scoped{{3, 3}, {1, 2}};
+        check(scoped.processors() == 2 && !scoped.contains_process(scoped) &&
+            scoped.contains_process({{1, 2}, {1, 2}}) && !scoped.contains_process({{2, 1}, {1, 2}}),
+            "Windows CPU credit escaped hard group affinity or conflated group masks");
+        std::array<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, 2> records{};
+        resource_detail::CpuObservation observed;
+        records[0].KernelTime.QuadPart = 10; records[0].IdleTime.QuadPart = 6;
+        records[1].KernelTime.QuadPart = 20; records[1].UserTime.QuadPart = 5;
+        check(resource_detail::windows_group_counters(scoped.usable[0], records, observed), "first group counters unavailable");
+        records[1].KernelTime.QuadPart = 50; records[1].IdleTime.QuadPart = 30;
+        check(resource_detail::windows_group_counters(scoped.usable[1], records, observed) && observed.total == 65 && observed.idle == 36 &&
+            !resource_detail::windows_group_counters(4, records, observed), "counters included an inaccessible processor or group");
+        bool cpu_observed = false;
+        for (unsigned i = 0; i < 30 && !cpu_observed; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            auto next = local.sample(fixture());
+            cpu_observed = local.cpu_processors() == group_grow::profile_detail::logical_cpus() && local.cpu_processors() &&
+                std::any_of(next.resources.begin(), next.resources.end(), [](auto const& r) { return r.resource == "cpu" && r.cpu_busy_known; });
+        }
+        check(cpu_observed, "Windows CPU pressure and logical capacity did not cover the same process scope");
+#endif
 
         std::ostringstream encoded; write_profile_json(encoded, fixture());
         std::istringstream input("{\"farming_profile\":{},\"farm_resources\":" + encoded.str() + "}");

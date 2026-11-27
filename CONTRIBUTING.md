@@ -633,7 +633,12 @@ The adjacent `ARCHIVE.tar.gz.sha256` must match, and the archive's
 `BUILDINFO.txt` must equal the build's file before any inventory or test
 executable runs. Keep the original release build's inventory and parity tools;
 a separately compiled build with a different source revision or toolchain
-cannot qualify the archive. The packaged runtime libraries take precedence
+cannot qualify the archive. Full binary-release jobs retain a separate
+`qualification-PLATFORM-ARCH` Actions artifact. Extract its tarball to a
+directory on disk and pass that directory as the build argument. It contains
+the same build's test executables, CTest inventory, GPU probe, and candidate
+checksum. Use the public archive and checksum from that same workflow run.
+The packaged runtime libraries take precedence
 over installed toolchain libraries for these checks.
 Use `correctness` for k=28 archive byte comparisons and proofs on a shared GPU,
 and record memory qualification separately. Run the `vram` and `physical` suites

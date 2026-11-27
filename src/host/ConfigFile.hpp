@@ -38,11 +38,7 @@ namespace pos2gpu {
 
 class ConfigFile {
 public:
-    // Parse a config file from `path`. Throws on syntax error with a
-    // line-numbered message. Returns an empty ConfigFile (no sections,
-    // no keys) when the file doesn't exist — callers can probe
-    // ~/.config/xchplot2/config.toml unconditionally without a
-    // separate exists() check.
+    // Load the selected file. Syntax errors include the source line.
     static ConfigFile load(std::string const& path);
 
     // Returns the value for `[section] key = ...`. `std::nullopt` if
@@ -70,8 +66,7 @@ public:
     // Section names actually present in the file (in insertion order).
     std::vector<std::string> const& all_sections() const { return order_; }
 
-    // True when load() returned an empty config — useful for distinguishing
-    // "no config file" from "empty config file".
+    // True when the file contains no sections or keys.
     bool empty() const { return data_.empty(); }
 
 private:

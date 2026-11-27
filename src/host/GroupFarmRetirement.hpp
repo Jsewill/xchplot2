@@ -109,7 +109,8 @@ inline void rename_claim(InventorySourcePin const& pin, int directory, std::stri
 } // namespace retirement_detail
 #endif
 inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, InventoryPlot const& plot,
-    std::string const& job, uint64_t source, InventoryLimits const& limits, bool recovering = false)
+    std::string const& job, uint64_t source, InventoryLimits const& limits, bool recovering = false,
+    std::function<void()> const& check_replacement = {})
 {
 #if defined(__linux__) || defined(_WIN32)
     inventory_detail::require(plot.identity.links == 1 && !plot.alias_of, "linked or aliased sources cannot be retired independently");
@@ -124,6 +125,7 @@ inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, Inve
     if (!claimed)
     {
         pin.recheck_parent(plot.relative_path);
+        if (check_replacement) check_replacement();
 #ifdef _WIN32
         retirement_detail::rename_claim(pin, directory.fd, replot_claim_name(source));
 #else
@@ -141,7 +143,7 @@ inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, Inve
     return observe_inventory_file(root, relative, limits).identity;
 #endif
 #else
-    (void)root; (void)plot; (void)job; (void)source; (void)limits; (void)recovering;
+    (void)root; (void)plot; (void)job; (void)source; (void)limits; (void)recovering; (void)check_replacement;
     throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
 #endif
 }
@@ -155,7 +157,8 @@ inline bool replot_claim_missing(InventoryRoot const& root, InventoryPlot const&
 #endif
 }
 inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job,
-    uint64_t source, InventoryLimits const& limits, std::function<void()> const& before_unlink)
+    uint64_t source, InventoryLimits const& limits, std::function<void()> const& before_unlink,
+    std::function<void()> const& check_replacement = {})
 {
 #if defined(__linux__) || defined(_WIN32)
     auto const relative = replot_claim_path(job, source); InventorySourcePin pin(root, plot, limits, relative, true);
@@ -168,6 +171,7 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     pin.recheck_parent(relative);
     inventory_detail::require(pin.matches_claim(relative, limits), "retirement claim changed during live readiness checks");
     grow_failpoint("replot-before-unlink");
+    if (check_replacement) check_replacement();
 #ifdef _WIN32
     struct Disposition { DWORD flags; } disposition{1u | 2u};
     inventory_detail::require(::SetFileInformationByHandle(file_io::handle(pin.source_fd()), FILE_INFO_BY_HANDLE_CLASS(21),
@@ -181,7 +185,7 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     inventory_detail::require(!file_io::flush(directory.fd), "cannot sync retired source; retain the journal for recovery");
     grow_failpoint("replot-source-unlinked");
 #else
-    (void)root; (void)plot; (void)job; (void)source; (void)limits; (void)before_unlink;
+    (void)root; (void)plot; (void)job; (void)source; (void)limits; (void)before_unlink; (void)check_replacement;
     throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
 #endif
 }

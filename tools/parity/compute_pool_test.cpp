@@ -886,6 +886,17 @@ void adaptive_generation_capacity(BrokerOptions options, TlsOptions const& owner
     request = task("registered-pressure", 4); request.resources.cpu_threads = 0;
     auto registered = owner.acquire(session, request);
     require(registered && registered->task.resources.cpu_threads == 1, "new registered capacity revision retained stale generation fanout");
+    require(worker.begin(*registered, registered->owner_identity), "registered generation lease did not begin");
+    auto withdrawn = original; withdrawn.capacity.cpu_threads = 0; ++withdrawn.capacity_revision;
+    worker.finish(*registered, CapacityUpdate{withdrawn.capacity, withdrawn.capacity_revision, withdrawn.generation_profiles});
+    request = task("withdrawn-cpus", 5); request.resources.cpu_threads = 0;
+    require(!owner.generation_hint(session, request) && !owner.acquire(session, request),
+        "zero CPU capacity update allowed new work between worker heartbeats");
+    withdrawn.admission = WorkerAdmission::Paused; worker.register_worker(withdrawn);
+    auto const status = worker.status().worker_records.at(0);
+    require(!status.capacity.cpu_threads && status.admission == WorkerAdmission::Paused, "broker concealed zero CPU capacity");
+    original.capacity_revision = withdrawn.capacity_revision + 1; worker.register_worker(original);
+    require(bool(owner.acquire(session, request)), "zero CPU offer did not recover its pending job");
     owner.cancel(session, request.task_id, request.attempt);
 }
 

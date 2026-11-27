@@ -8,6 +8,8 @@
 // runs on the VPS via `--devices 0,1`.
 
 #include "gpu/SyclBackend.hpp"
+#include "host/GpuBufferPool.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/HostPinnedPool.hpp"
@@ -275,6 +277,63 @@ bool run_batch_3stage(int k, int dev0, int dev1, int dev2,
     return all_ok;
 }
 
+// Exercise the same worker filter as batch admission with synthetic device
+// readings. The backend sort allowance is part of the stage and worker floors.
+static bool check_strategy_picker()
+{
+    using namespace pos2gpu;
+    BatchOptions opts;
+    bool ok = resolve_batch_strategy(opts) == BatchStrategy::WorkQueue;
+    auto const tiny = streaming_base_peak_bytes(28, StreamingTier::Tiny);
+    constexpr size_t sort_scratch = 32ULL << 20;
+    auto check = [&](std::vector<int> const& ids, std::vector<size_t> const& free,
+                     std::vector<int> const& want) {
+        std::vector<std::string> dropped;
+        auto const got = usable_batch_devices(opts, ids, [&](int id, StreamingTier tier) {
+            return std::pair{free.at(size_t(id)), size_t(streaming_base_peak_bytes(28, tier)) + sort_scratch};
+        }, &dropped);
+        ok = ok && got == want && dropped.size() == ids.size() - want.size();
+    };
+    check({0}, {24ULL << 30}, {0});
+    check({0, 1}, {24ULL << 30, 8ULL << 30}, {0, 1});
+    check({0, 1}, {24ULL << 30, 1ULL << 30}, {0});
+    check({0, kCpuDeviceId}, {1ULL << 30}, {kCpuDeviceId});
+    size_t const floor = tiny + sort_scratch + vram_safety_margin();
+    check({0, 1, 2, 3}, {floor, floor - 1, floor, 0}, {0, 2});
+    opts.streaming_tier = "plain";
+    opts.per_device_tier[1] = "auto";
+    check({0, 1}, {floor, floor}, {1});
+    opts.pipeline_plot = true;
+    ok = ok && resolve_batch_strategy(opts) == BatchStrategy::PipelinePlot;
+    opts.strategy = BatchStrategy::ShardPlot;
+    ok = ok && resolve_batch_strategy(opts) == BatchStrategy::ShardPlot;
+    // Unsupported controls fail before probing either explicit device.
+    opts.device_ids = {0, 1};
+    auto& tuning = plot_runtime_options();
+    auto const saved = tuning;
+    auto rejects = [&](char const* option) {
+        try { (void)resolve_batch_devices(opts, 28, 2); }
+        catch (std::invalid_argument const& e) { return std::strstr(e.what(), option) != nullptr; }
+        return false;
+    };
+    tuning.max_vram = 1ULL << 30;
+    ok = rejects("--max-vram") && ok;
+    tuning = saved;
+    tuning.vram_margin_specified = true;
+    ok = rejects("--vram-margin") && ok;
+    tuning = saved;
+    tuning.check_vram = true;
+    ok = rejects("--check-vram on") && ok;
+    opts.strategy = BatchStrategy::PipelinePlot;
+    ok = rejects("--check-vram on") && ok;
+    tuning = saved;
+    opts.strategy = BatchStrategy::ShardPlot;
+    opts.has_max_host_ram = true;
+    ok = rejects("--max-host-ram") && ok;
+    std::printf("%s strategy picker and per-worker admission\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv)
 {
     int single_k = -1;
@@ -292,42 +351,7 @@ int main(int argc, char** argv)
         } else if (arg == "--3stage") {
             three_stage = true;
         } else if (arg == "--picker-only") {
-            // Run only the select_strategy unit tests — no GPU init.
-            auto check_strategy = [](std::vector<int> devs,
-                                     std::vector<std::uint64_t> vrams,
-                                     int k,
-                                     pos2gpu::BatchStrategy want,
-                                     char const* label) -> bool {
-                auto vram = [&](int id) -> std::uint64_t {
-                    for (std::size_t i = 0; i < devs.size(); ++i)
-                        if (devs[i] == id) return vrams[i];
-                    return 0;
-                };
-                std::string reason;
-                auto got = pos2gpu::select_strategy({devs, k}, vram, &reason);
-                bool ok = (got == want);
-                char const* gn = "?";
-                switch (got) {
-                    case pos2gpu::BatchStrategy::Auto:         gn = "auto"; break;
-                    case pos2gpu::BatchStrategy::WorkQueue:    gn = "work-queue"; break;
-                    case pos2gpu::BatchStrategy::PipelinePlot: gn = "pipeline-plot"; break;
-                    case pos2gpu::BatchStrategy::ShardPlot:    gn = "shard-plot"; break;
-                }
-                std::printf("%s strategy-picker %s: k=%d N=%zu -> %s (%s)\n",
-                            ok ? "PASS" : "FAIL", label, k, devs.size(),
-                            gn, reason.c_str());
-                return ok;
-            };
-            using S = pos2gpu::BatchStrategy;
-            bool ok = true;
-            ok = check_strategy({0}, {24ULL<<30}, 28, S::WorkQueue, "n1") && ok;
-            ok = check_strategy({0,1,2}, {24ULL<<30, 24ULL<<30, 24ULL<<30}, 28,
-                                S::WorkQueue, "uniform-big-3") && ok;
-            ok = check_strategy({0,1}, {24ULL<<30, 8ULL<<30}, 28,
-                                S::WorkQueue, "het-fits-2") && ok;
-            ok = check_strategy({0,1}, {24ULL<<30, 1ULL<<30}, 28,
-                                S::PipelinePlot, "sub-tiny-2") && ok;
-            return ok ? 0 : 1;
+            return check_strategy_picker() ? 0 : 1;
         } else if (arg == "--k" && i + 1 < argc) {
             std::from_chars(argv[i+1], argv[i+1] + std::strlen(argv[i+1]), single_k);
             ++i;
@@ -455,45 +479,7 @@ int main(int argc, char** argv)
         all_ok = check_select3({0,1,2}, {8ULL<<30, 16ULL<<30, 24ULL<<30},
                                {1,2,0}, true, "reverse-vram-3") && all_ok;
 
-        // Phase 2.4: select_strategy picker. Pure logic, no GPU needed.
-        auto check_strategy = [&](std::vector<int> devs,
-                                  std::vector<std::uint64_t> vrams,
-                                  int k,
-                                  pos2gpu::BatchStrategy want,
-                                  char const* label)
-        {
-            auto vram = [&](int id) -> std::uint64_t {
-                for (std::size_t i = 0; i < devs.size(); ++i)
-                    if (devs[i] == id) return vrams[i];
-                return 0;
-            };
-            std::string reason;
-            auto got = pos2gpu::select_strategy({devs, k}, vram, &reason);
-            bool const ok = (got == want);
-            char const* got_name = "?";
-            switch (got) {
-                case pos2gpu::BatchStrategy::Auto:         got_name = "auto"; break;
-                case pos2gpu::BatchStrategy::WorkQueue:    got_name = "work-queue"; break;
-                case pos2gpu::BatchStrategy::PipelinePlot: got_name = "pipeline-plot"; break;
-                case pos2gpu::BatchStrategy::ShardPlot:    got_name = "shard-plot"; break;
-            }
-            std::printf("%s strategy-picker %s: k=%d N=%zu -> %s (%s)\n",
-                        ok ? "PASS" : "FAIL", label, k, devs.size(),
-                        got_name, reason.c_str());
-            return ok;
-        };
-        using S = pos2gpu::BatchStrategy;
-        // N=1 → WorkQueue (only option)
-        all_ok = check_strategy({0}, {24ULL<<30}, 28, S::WorkQueue, "n1") && all_ok;
-        // 3× big cards → WorkQueue (all fit pool)
-        all_ok = check_strategy({0,1,2}, {24ULL<<30, 24ULL<<30, 24ULL<<30}, 28,
-                                S::WorkQueue, "uniform-big-3") && all_ok;
-        // Mixed but all fit tiny → WorkQueue (per-device tier picks handle it)
-        all_ok = check_strategy({0,1}, {24ULL<<30, 8ULL<<30}, 28,
-                                S::WorkQueue, "het-fits-2") && all_ok;
-        // Small card below tiny peak at k=28 → PipelinePlot
-        all_ok = check_strategy({0,1}, {24ULL<<30, 1ULL<<30}, 28,
-                                S::PipelinePlot, "sub-tiny-2") && all_ok;
+        all_ok = check_strategy_picker() && all_ok;
 
         // Phase 2.2c: 3-stage orchestrator. N=3 splits Xs+T1 / T2 /
         // T3+Frag using the new T1-sort boundary alongside the

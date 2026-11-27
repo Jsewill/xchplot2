@@ -565,8 +565,6 @@ inline char const* replot_retirement_name(ReplotRetirement state)
     }
     throw std::runtime_error("invalid replot retirement state");
 }
-inline bool replot_digest(std::string const& value)
-{ return value.size() == 64 && value.find_first_not_of("0123456789abcdef") == value.npos; }
 inline uint64_t replot_output_count(FarmingState const& state)
 {
     uint64_t count = 0;

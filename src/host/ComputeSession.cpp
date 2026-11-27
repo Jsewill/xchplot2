@@ -295,11 +295,16 @@ bool pinned_compute_broker(GroupOptions const& args)
     auto selected = args.compute_settings.find("--compute-broker");
     return selected != args.compute_settings.end() && selected->second != "auto";
 }
+static bool reviewed_compute(GroupOptions const& args)
+{
+    return args.replot || args.protected_resources || (!args.from_plan.empty() &&
+        group_grow::farm::inventory_detail::is_replot_review(args.from_plan));
+}
 bool optional_fill_pool(GroupOptions const& args)
 {
     auto const& request = args.compute_requested ? *args.compute_requested : static_cast<GroupComputeOptions const&>(args);
-    return (args.command == "fill" || args.command == "plan") && args.directory_farm && !args.replot && !args.protected_resources &&
-        args.from_plan.empty() && request.compute_mode == "auto" && request.automatic_local_compute &&
+    return (args.command == "fill" || args.command == "plan") && args.directory_farm && !reviewed_compute(args) &&
+        request.compute_mode == "auto" && request.automatic_local_compute &&
         request.pool_broker.empty() && request.pool_owner.empty() && request.pool_ca.empty() && request.pool_cert.empty() &&
         request.pool_key.empty() && request.pool_listen.empty() && request.pool_advertise.empty() && !request.pool_codec_ram;
 }
@@ -316,8 +321,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         require(!args.local_compute && !args.pool_offer_ram && !args.pool_offer_cpus && !args.pool_offer_vram &&
             !limited_backend && !limited_slots &&
             args.pool_listen.empty() && args.pool_advertise.empty(), "--compute-local off conflicts with local devices or compute offer options");
-    bool const reviewed = args.replot || args.protected_resources || (!args.from_plan.empty() &&
-        group_grow::farm::inventory_detail::is_replot_review(args.from_plan));
+    bool const reviewed = reviewed_compute(args);
     bool const requested_limits = args.pool_offer_ram || args.pool_offer_cpus || args.pool_offer_vram ||
         limited_backend || limited_slots;
     bool const automatic_slots = !args.pool_offer_slots || !args.compute_settings.contains("--offer-slots");
@@ -508,8 +512,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
     fit_private_task();
 }
 
-static ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline,
-    bool resolve_hostnames)
+ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline)
 {
     using Clock = std::chrono::steady_clock;
     ComputeInspection result;
@@ -689,7 +692,7 @@ static ComputeInspection inspect_group_compute(GroupOptions const& args, std::ch
             auto const address = pool::endpoint_text(endpoint);
             if (!endpoints.insert(broker.pool_id + ':' + address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
-            if (!resolve_hostnames && !pool::numeric_host(endpoint.host))
+            if (!pool::numeric_host(endpoint.host))
             {
                 issue(address, "hostname resolution is not deadline bounded; select a numeric broker route with its enrolled TLS server name"); continue;
             }
@@ -725,7 +728,7 @@ static ComputeInspection inspect_group_compute(GroupOptions const& args, std::ch
             auto const address = pool::endpoint_text(endpoint);
             if (!endpoints.insert(address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
-            if (!resolve_hostnames && !pool::numeric_host(endpoint.host))
+            if (!pool::numeric_host(endpoint.host))
             { issue(address, "discovered worker has no numeric route"); continue; }
             endpoint.server_name = args.pool_server_name.empty() && identity ? identity->server_name : args.pool_server_name;
             try
@@ -786,16 +789,69 @@ static ComputeInspection inspect_group_compute(GroupOptions const& args, std::ch
     return result;
 }
 
-ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline)
-{ return inspect_group_compute(args, deadline, false); }
-
-bool selected_plotting_worker_available(GroupOptions const& args)
+static std::vector<pool::OwnerBrokerRoute> plotting_brokers(AdditionalPlottingPools& additional,
+    pool::ComputeDiscovery const* discovery, pool::Endpoint const& primary_endpoint = {}, bool host_broker = false)
 {
-    auto const observed = inspect_group_compute(args, std::chrono::steady_clock::now() + std::chrono::seconds(2), true);
-    auto const cpu = pool::capability(pool::Kind::GenerateCpu), gpu = pool::capability(pool::Kind::GenerateGpu);
-    auto const wanted = args.backend == "cpu" ? cpu : args.backend == "gpu" ? gpu : cpu | gpu;
-    return std::any_of(observed.worker_resources.begin(), observed.worker_resources.end(), [&](auto const& worker)
-        { return worker.admission == "accepting" && (worker.capabilities & wanted); });
+    auto routes = additional.brokers();
+    auto const& primary = additional.primary();
+    if (!primary || !primary->defaults.plotting_source || primary->certificate_expired || primary->authority_expired) return routes;
+    bool includes_primary = host_broker;
+    if (host_broker) routes.insert(routes.begin(), {primary_endpoint, primary->tls, {}, primary->pool_id});
+    if (!primary->defaults.broker.empty())
+    {
+        auto endpoint = pool::parse_endpoint(primary->defaults.broker); endpoint.server_name = primary->server_name;
+        includes_primary |= endpoint == primary_endpoint;
+        routes.insert(routes.begin(), {std::move(endpoint), primary->tls, {}, primary->pool_id});
+    }
+    if (discovery && primary->defaults.discovery)
+    {
+        bool const local = primary_endpoint.host == "127.0.0.1" || primary_endpoint.host == "::1" || primary_endpoint.host == "localhost";
+        for (auto const& service : discovery->services())
+        {
+            if (service.role != "broker") continue;
+            if (includes_primary && service.endpoint.port == primary_endpoint.port && (service.endpoint.host == primary_endpoint.host ||
+                (local && service.instance.starts_with(primary->node_id + '-')))) continue;
+            routes.push_back({service.endpoint, primary->tls, service.instance, primary->pool_id});
+        }
+    }
+    return routes;
+}
+
+bool selected_plotting_worker_available(GroupOptions const& args, std::set<std::pair<uint8_t, uint8_t>> shapes)
+{
+    using Clock = std::chrono::steady_clock;
+    auto const deadline = Clock::now() + std::chrono::seconds(2);
+    AdditionalPlottingPools additional(std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
+    auto const& primary = additional.primary();
+    std::unique_ptr<pool::ComputeDiscovery> discovery;
+    if (primary && primary->defaults.plotting_source && primary->defaults.discovery &&
+        !primary->certificate_expired && !primary->authority_expired)
+        discovery = std::make_unique<pool::ComputeDiscovery>(discovery_options(*primary));
+    if (discovery || additional.browsing())
+    {
+        auto const until = Clock::now() + std::chrono::seconds(1);
+        while (Clock::now() < until && !(args.cancelled && args.cancelled()))
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    for (auto& route : plotting_brokers(additional, discovery.get()))
+    {
+        if (Clock::now() >= deadline || (args.cancelled && args.cancelled())) break;
+        group_grow::WorkerClientConfig config;
+        config.broker = std::move(route.endpoint); config.tls = std::move(route.tls);
+        config.tls.read_only_membership = true; config.tls.deadline = deadline;
+        config.tls.timeout_ms = 1000; config.tls.max_frame_bytes = 65536;
+        config.owner_id = pool::random_token(); config.ephemeral_owner = true;
+        config.generation_kind = args.backend == "gpu" ? pool::Kind::GenerateGpu :
+            args.backend == "cpu" ? pool::Kind::GenerateCpu : pool::Kind::GenerateAny;
+        config.max_task_bytes = args.window + args.pool_frame_bytes;
+        group_grow::WorkerClient client(std::move(config));
+        std::erase_if(shapes, [&](auto const& shape) {
+            auto const hint = client.generation_capacity(shape.first, shape.second);
+            return hint.availability.admission ? hint.availability.admission->available_slots != 0 : hint.slots != 0;
+        });
+        if (shapes.empty()) return true;
+    }
+    return false;
 }
 
 struct ComputeSession::Impl
@@ -874,29 +930,7 @@ struct ComputeSession::Impl
     {
         std::lock_guard lock(owner_routes_mutex);
         if (!additional) additional.emplace(identity.directory);
-        auto routes = additional->brokers();
-        auto const& primary = additional->primary();
-        if (!primary || !primary->defaults.plotting_source || primary->certificate_expired || primary->authority_expired) return routes;
-        bool includes_primary = bool(broker);
-        if (broker) routes.insert(routes.begin(), {primary_endpoint, primary->tls, {}, primary->pool_id});
-        if (!primary->defaults.broker.empty())
-        {
-            auto endpoint = pool::parse_endpoint(primary->defaults.broker); endpoint.server_name = primary->server_name;
-            includes_primary |= endpoint == primary_endpoint;
-            routes.insert(routes.begin(), {std::move(endpoint), primary->tls, {}, primary->pool_id});
-        }
-        if (discovery && primary->defaults.discovery)
-        {
-            bool const local = primary_endpoint.host == "127.0.0.1" || primary_endpoint.host == "::1" || primary_endpoint.host == "localhost";
-            for (auto const& service : discovery->services())
-            {
-                if (service.role != "broker") continue;
-                if (includes_primary && service.endpoint.port == primary_endpoint.port && (service.endpoint.host == primary_endpoint.host ||
-                    (local && service.instance.starts_with(identity.node_id + '-')))) continue;
-                routes.push_back({service.endpoint, primary->tls, service.instance, primary->pool_id});
-            }
-        }
-        return routes;
+        return plotting_brokers(*additional, discovery.get(), primary_endpoint, bool(broker));
     }
     ~Impl()
     {

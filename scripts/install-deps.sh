@@ -155,6 +155,39 @@ if [[ -n "$CUDA_ROOT_HINT" && "$GPU" != nvidia ]]; then
     exit 2
 fi
 
+find_cuda_toolkit() {
+    local cand
+    for cand in "$CUDA_ROOT_HINT" "${CUDAToolkit_ROOT:-}" "${CUDA_PATH:-}" "${CUDA_HOME:-}" \
+                /opt/cuda /usr/local/cuda /usr/local/cuda-*; do
+        if [[ -n "$cand" && -x "$cand/bin/nvcc" ]]; then
+            echo "$cand"
+            return
+        fi
+    done
+}
+
+cuda_repo_arch() {
+    case "$1" in
+        amd64|x86_64) echo x86_64 ;;
+        arm64|aarch64)
+            if [[ -e /etc/nv_tegra_release ]] || grep -aq 'nvidia,tegra' /proc/device-tree/compatible 2>/dev/null; then
+                echo "Install the CUDA toolkit for your JetPack release and pass --cuda-root DIR." >&2
+                return 1
+            fi
+            echo sbsa ;;
+        *) echo "No CUDA repository configured for architecture '$1'; pass --cuda-root DIR." >&2; return 1 ;;
+    esac
+}
+
+CUDA_ROOT=""
+if [[ "$GPU" == nvidia ]]; then
+    if [[ -n "$CUDA_ROOT_HINT" && ! -x "$CUDA_ROOT_HINT/bin/nvcc" ]]; then
+        echo "--cuda-root needs a toolkit containing bin/nvcc: $CUDA_ROOT_HINT" >&2
+        exit 1
+    fi
+    CUDA_ROOT=$(find_cuda_toolkit)
+fi
+
 # Automatic setup includes the detected Intel GPU too. An explicit --gpu
 # selects that vendor's dependencies; a dormant iGPU must not add another
 # development stack to an explicitly selected NVIDIA or AMD build.
@@ -360,7 +393,7 @@ install_arch() {
                 boost numactl curl openssl
                 openmp)
     case "$GPU" in
-        nvidia) pkgs+=(cuda) ;;
+        nvidia) if [[ -z "$CUDA_ROOT" ]]; then pkgs+=(cuda); fi ;;
         # HIP runtime includes the headers; the full SDK also pulls in
         # tens of GB of math libraries that the plotter does not use.
         # No CUDA pkg on the AMD path — CudaHalfShim.hpp guards the CUDA
@@ -388,27 +421,8 @@ install_apt() {
     sudo apt-get update
     case "$GPU" in
         nvidia)
-            # Detect a pre-existing /usr/local/cuda-X.Y install (RunPod /
-            # NGC / NVIDIA-supplied container images all ship CUDA at
-            # /usr/local/cuda-X.Y from the official `cuda-toolkit-X-Y`
-            # package or NVIDIA's runfile installer). Ubuntu's apt
-            # `nvidia-cuda-toolkit` is a separate (often older) packaging
-            # that drops nvcc at /usr/bin/nvcc; installing it on top of
-            # an already-present /usr/local/cuda-X.Y shadows the newer
-            # toolkit and triggers nvcc-vs-host-compiler incompatibilities
-            # (e.g. CUDA 12.0's cudafe++ choking on glibc's _Float32).
-            # Skip the apt install when a newer /usr/local/cuda-X.Y is
-            # already on the box; the existing install plus the
-            # /etc/profile.d/cuda.sh below covers our needs.
-            local existing_cuda=""
-            for d in /usr/local/cuda /usr/local/cuda-*; do
-                if [[ -x "$d/bin/nvcc" ]]; then
-                    existing_cuda="$d"
-                    break
-                fi
-            done
-            if [[ -n "$existing_cuda" ]]; then
-                echo "[install-deps] Found existing CUDA at $existing_cuda — skipping apt nvidia-cuda-toolkit"
+            if [[ -n "$CUDA_ROOT" ]]; then
+                echo "[install-deps] Using existing CUDA at $CUDA_ROOT"
             else
                 # Ubuntu's CUDA 12.0 package cannot compile against its
                 # current glibc. Debian's clean image lacks non-free. Use
@@ -423,10 +437,16 @@ install_apt() {
                     cuda_distro=wsl-ubuntu
                 fi
                 if [[ -n "$cuda_distro" ]]; then
+                    local arch
+                    arch=$(cuda_repo_arch "$(dpkg --print-architecture)")
+                    if [[ "$cuda_distro" == wsl-ubuntu && "$arch" != x86_64 ]]; then
+                        echo "NVIDIA's WSL toolkit repository requires x86_64; pass --cuda-root DIR." >&2
+                        return 1
+                    fi
                     sudo apt-get install -y --no-install-recommends curl ca-certificates
                     local keyring
                     keyring=$(mktemp -d -t xchplot2-cuda-keyring-XXXXXX)
-                    curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/$cuda_distro/x86_64/cuda-keyring_1.1-1_all.deb" \
+                    curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/$cuda_distro/$arch/cuda-keyring_1.1-1_all.deb" \
                         -o "$keyring/cuda-keyring.deb"
                     sudo dpkg -i "$keyring/cuda-keyring.deb"
                     rm -rf "$keyring"
@@ -468,14 +488,27 @@ install_dnf() {
     case "$GPU" in
         nvidia)
             # cuda-toolkit is supplied by NVIDIA, not Fedora/RHEL's repos.
-            if ! dnf -q list cuda-toolkit &>/dev/null; then
+            if [[ -n "$CUDA_ROOT" ]]; then
+                echo "[install-deps] Using existing CUDA at $CUDA_ROOT"
+            elif dnf -q list cuda-toolkit &>/dev/null; then
+                pkgs+=(cuda-toolkit)
+            else
+                local arch
+                arch=$(cuda_repo_arch "$(rpm --eval '%{_arch}')")
+                # NVIDIA's Fedora SBSA repositories carry libraries but no
+                # CUDA toolkit. An existing toolkit or configured package
+                # repository was checked above.
+                if [[ "$DISTRO" == fedora && "$arch" == sbsa ]]; then
+                    echo "No NVIDIA cuda-toolkit package for Fedora ARM64; supply an installed toolkit with --cuda-root DIR." >&2
+                    return 1
+                fi
                 local cuda_distro="rhel${VERSION_ID%%.*}"
                 [[ "$DISTRO" == fedora ]] && cuda_distro="fedora${VERSION_ID%%.*}"
                 sudo dnf install -y curl ca-certificates
-                curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/$cuda_distro/x86_64/cuda-$cuda_distro.repo" \
+                curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/$cuda_distro/$arch/cuda-$cuda_distro.repo" \
                     | sudo tee "/etc/yum.repos.d/cuda-$cuda_distro.repo" >/dev/null
+                pkgs+=(cuda-toolkit)
             fi
-            pkgs+=(cuda-toolkit)
             ;;
         # No cuda-toolkit on the AMD path — CudaHalfShim.hpp guards the
         # CUDA headers via __has_include, and pulling CUDA alongside HIP
@@ -540,20 +573,8 @@ fi
 # the `cargo install --path .` we print below would fail its nvcc preflight on a
 # box that just successfully installed the toolkit. Export it for the rest of
 # this script, and make it stick for future shells.
-CUDA_ROOT=""
 if [[ "$GPU" == "nvidia" ]]; then
-    if [[ -n "$CUDA_ROOT_HINT" && ! -x "$CUDA_ROOT_HINT/bin/nvcc" ]]; then
-        echo "--cuda-root needs a toolkit containing bin/nvcc: $CUDA_ROOT_HINT" >&2
-        exit 1
-    fi
-    for cand in "$CUDA_ROOT_HINT" "${CUDAToolkit_ROOT:-}" "${CUDA_PATH:-}" "${CUDA_HOME:-}" \
-                /opt/cuda /usr/local/cuda /usr/local/cuda-*; do
-        [[ -n "$cand" ]] || continue
-        if [[ -x "$cand/bin/nvcc" ]]; then
-            CUDA_ROOT="$cand"
-            break
-        fi
-    done
+    CUDA_ROOT=$(find_cuda_toolkit)
     if [[ -n "$CUDA_ROOT" ]]; then
         export CUDA_PATH="$CUDA_ROOT"
         export PATH="$CUDA_ROOT/bin:$PATH"

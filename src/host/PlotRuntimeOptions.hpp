@@ -12,7 +12,9 @@ namespace pos2gpu
 struct PlotRuntimeOptions
 {
     std::string temp_directory;
-    std::uint64_t max_vram = 0, vram_margin = 128ULL << 20;
+    static constexpr std::uint64_t default_vram_margin = 128ULL << 20;
+    std::uint64_t max_vram = 0, vram_margin = default_vram_margin;
+    bool vram_margin_specified = false;
     std::uint64_t reserve_ram = 0;
     unsigned drain_slots = 0, spill_io_threads = 2;
     bool phase_timing = false, gpu_trace = false, allow_ram_temp = false;

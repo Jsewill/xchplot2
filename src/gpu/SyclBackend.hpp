@@ -80,8 +80,7 @@ inline auto queue_error_handler()
 // Per-thread target device id. A worker thread sets this once at startup
 // via set_current_device_id() so that its subsequent queue() call returns
 // a queue bound to the requested device. Sentinel values:
-//   kDefaultGpuId (-1)  : sycl::gpu_selector_v (single-device default,
-//                         pre-multi-GPU zero-config path)
+//   kDefaultGpuId (-1)  : the highest-CU GPU eligible for automatic dispatch
 //   kCpuDeviceId  (-2)  : AdaptiveCpp's OpenMP host device when exercising the
 //                         SYCL kernels with --sycl-cpu-test on. Normal
 //                         CPU workers call the native C++ generator.
@@ -123,6 +122,9 @@ inline std::vector<sycl::device> usable_gpu_devices()
     return devs;
 }
 
+bool opencl_memory_probe(sycl::device const& device, size_t& free, size_t& total, bool physical, size_t resident = 0);
+char const* opencl_plotting_error(sycl::device const& device);
+
 // Minimum max_compute_units for a GPU to be eligible for AUTOMATIC dispatch
 // (--devices gpu/all and the zero-config default). An integrated GPU -- an AMD
 // APU's 1-CU Raphael iGPU, say -- sits far below any discrete card (an Arc A310
@@ -142,22 +144,9 @@ inline bool is_auto_dispatchable(sycl::device const& d)
     return static_cast<int>(cus) >= min_auto_dispatch_cus();
 }
 
-// Indices into usable_gpu_devices() eligible for automatic dispatch -- the tiny
-// integrated GPUs filtered out. Falls back to EVERY device if the filter would
-// leave nothing, so a box whose only GPU is an iGPU can still plot on it.
-// Callers that expand "gpu"/"all" or pick the default GPU use this; the explicit
-// --devices <index> path indexes usable_gpu_devices() directly, so its indices
-// stay stable and any device stays targetable.
-inline std::vector<int> auto_dispatchable_indices()
-{
-    auto const devs = usable_gpu_devices();
-    std::vector<int> out;
-    for (int i = 0; i < static_cast<int>(devs.size()); ++i)
-        if (is_auto_dispatchable(devs[i])) out.push_back(i);
-    if (out.empty())
-        for (int i = 0; i < static_cast<int>(devs.size()); ++i) out.push_back(i);
-    return out;
-}
+// Visible indices eligible for automatic plotting. Each needs a measured
+// memory budget. Backends for the same known adapter share one worker.
+std::vector<int> auto_dispatchable_indices();
 
 // The single GPU an implicit (zero-config) run should use: the BIGGEST
 // auto-dispatchable one by compute units, ties going to the lowest index.
@@ -175,7 +164,7 @@ inline int default_dispatch_index()
 {
     auto const devs = usable_gpu_devices();
     auto const idx  = auto_dispatchable_indices();
-    if (idx.empty()) return 0;
+    if (idx.empty()) return kDefaultGpuId;
     int      best    = idx.front();
     unsigned best_cu = 0;
     for (int i : idx) {
@@ -191,10 +180,8 @@ inline int default_dispatch_index()
 // lets us defer construction until the thread has had a chance to set
 // its device id.
 //
-// gpu_selector_v ensures the CUDA-backed GPU (or whichever AdaptiveCpp
-// was configured for) is picked over the OpenMP host device. cpu_selector_v
-// bypasses GPU enumeration entirely and lands on AdaptiveCpp's OMP backend
-// (CPU build path, ACPP_TARGETS=omp).
+// The implicit GPU uses the same index as the memory probe. A CPU selector
+// bypasses GPU enumeration and binds the AdaptiveCpp host device.
 //
 // Runs a one-shot dispatch sanity check on first construction (see
 // validate_kernel_dispatch below). If AdaptiveCpp's HIP / CUDA backend
@@ -270,28 +257,19 @@ inline sycl::queue& queue()
                     " run with ACPP_VISIBILITY_MASK=omp.");
             }
             q = std::make_unique<sycl::queue>(*host_dev, queue_error_handler());
-        } else if (id < 0) {
-            // Default GPU: prefer an auto-dispatchable card so a zero-config run
-            // skips a tiny iGPU, but never reject outright -- an iGPU-only box
-            // must still land somewhere. Higher score wins; among peers, more
-            // compute units. (SYCL's gpu_selector_v gives no such guarantee.)
-            auto const default_gpu_scorer = [](sycl::device const& d) -> int {
-                if (!d.is_gpu()) return -1;
-                int const cus = static_cast<int>(
-                    d.get_info<sycl::info::device::max_compute_units>());
-                return (is_auto_dispatchable(d) ? 1000000 : 1) + cus;
-            };
-            q = std::make_unique<sycl::queue>(default_gpu_scorer,
-                                              queue_error_handler());
         } else {
             auto devices = usable_gpu_devices();
-            if (id >= static_cast<int>(devices.size())) {
+            int const chosen = id < 0 ? default_dispatch_index() : id;
+            if (chosen < 0)
+                throw std::runtime_error("no GPU with plotting support and a measured memory budget; see xchplot2 devices -v");
+            if (chosen >= static_cast<int>(devices.size())) {
                 throw std::runtime_error(
-                    "sycl_backend::queue: device id " + std::to_string(id) +
+                    "sycl_backend::queue: device id " + std::to_string(chosen) +
                     " out of range (found " + std::to_string(devices.size()) +
                     " usable GPU device(s))");
             }
-            q = std::make_unique<sycl::queue>(devices[id], queue_error_handler());
+            if (auto reason = opencl_plotting_error(devices[chosen])) throw std::runtime_error(reason);
+            q = std::make_unique<sycl::queue>(devices[chosen], queue_error_handler());
         }
         validate_kernel_dispatch(*q);
     }

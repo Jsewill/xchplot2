@@ -23,7 +23,8 @@ The ARM64 ZIP requires Windows 11 ARM64 with crypto extensions. It includes
 CUDA 13.4.2 (Turing and newer), Level Zero, and OpenCL, with native ARM64
 runtime libraries. Each backend needs a compatible ARM64 graphics driver.
 OpenCL requires SPIR-V, Intel USM or fine-grained system SVM, and 64-bit
-atomics. There is no native Windows ARM64 HIP runtime in AMD's SDK.
+atomics and a supported live free-memory counter for the selected adapter.
+There is no native Windows ARM64 HIP runtime in AMD's SDK.
 
 Windows support is experimental, including GPU plotting. Grouped construction
 rejects sparse, compressed, encrypted and network-backed storage. The x86_64

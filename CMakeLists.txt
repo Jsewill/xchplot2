@@ -916,8 +916,11 @@ if(WIN32)
     include(CheckCXXSourceCompiles)
     check_cxx_source_compiles("#include <dxcore_interface.h>
         int main() { return int(DXCoreAdapterState::AdapterMemoryUsageBytes); }" XCHPLOT2_DXCORE_MEMORY)
-    if(XCHPLOT2_WINDOWS_HIP_INCLUDE AND XCHPLOT2_DXCORE_MEMORY)
+    if(XCHPLOT2_DXCORE_MEMORY)
         target_sources(pos2_gpu PRIVATE src/host/WindowsHipBudget.cpp)
+        target_compile_definitions(pos2_gpu PRIVATE XCHPLOT2_DXCORE_MEMORY=1)
+    endif()
+    if(XCHPLOT2_WINDOWS_HIP_INCLUDE AND XCHPLOT2_DXCORE_MEMORY)
         # The versioned HIP properties type is used in this host-only source, away from CUDA headers.
         set_source_files_properties(src/host/WindowsHipBudget.cpp PROPERTIES
             INCLUDE_DIRECTORIES "${XCHPLOT2_WINDOWS_HIP_INCLUDE}" COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__=1")

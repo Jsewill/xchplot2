@@ -1862,10 +1862,19 @@ void adaptive_resources()
     require(low.capacity.host_bytes < high.capacity.host_bytes && low.capacity.cpu_threads == 1 &&
         high.hardware.partition.host_bytes == config.capacity.host_bytes && low.hardware.partition == high.hardware.partition,
         "worker confused live capacity with its stable complete service ceiling");
+    cpus.store(0);
+    auto const stopped = service.status(); auto const local = service.local_generation_offer(18, 2, 1);
+    require(!stopped.capacity.cpu_threads && stopped.admission == pool::WorkerAdmission::Paused &&
+        !local.capacity.cpu_threads && !local.demand.cpu_threads && !local.max_batch_members,
+        "worker advertised a generation lane while every CPU permit was unavailable");
+    std::array<uint8_t, 32> id{};
+    rejects([&] { service.generate_local(18, 2, id, [](auto const&, auto) {}, {}); });
+    require(!service.status().accepted_tasks, "worker accepted a task while every CPU permit was unavailable");
     ram.store(uint64_t(2) << 30); cpus.store(4); auto const recovered = service.status();
-    require(recovered.capacity == high.capacity, "worker resource offer did not recover without restarting its identity");
+    require(recovered.capacity == high.capacity && recovered.admission == pool::WorkerAdmission::Accepting,
+        "worker resource offer did not recover without restarting its identity");
     WorkerConfig automatic; default_worker_resources(automatic);
-    require(automatic.capacity.cpu_threads == std::max(1u, profile_detail::logical_cpus()) &&
+    require(automatic.capacity.cpu_threads == profile_detail::logical_cpus() &&
         automatic.capacity.host_bytes == profile_detail::physical_memory(),
         "automatic worker retained a fixed half-host or fixed RAM default");
 }

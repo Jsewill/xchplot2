@@ -183,49 +183,58 @@ struct WorkerOptions
     }
 };
 
-int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
-    pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr)
+void prepare_worker(WorkerOptions& options, pool::ComputeDefaults const* machine = nullptr,
+    pool::PoolIdentity const* identity = nullptr, std::string const& route = {})
 {
     options.validate();
     auto& config = options.config;
-    bool const discover = identity && primary->defaults.discovery;
-    std::shared_ptr<pool::ComputeDiscovery> discovery;
-    std::unique_ptr<pool::ComputeDiscovery> advertisement;
-    pool::DiscoveryOptions announcement;
-    if (identity)
+    if (machine)
     {
-        config.tls.ca_file = identity->tls.ca_file; config.tls.cert_file = identity->tls.cert_file; config.tls.key_file = identity->tls.key_file;
-        config.tls.membership_directory = identity->tls.membership_directory;
-        config.server_name = identity->server_name;
-        auto local = primary->defaults;
+        auto local = *machine;
 #ifdef XCHPLOT2_GROUP_COMMANDS
         local = worker_defaults(local, options.offers);
 #endif
         config.backend = local.backend; config.idle_only = local.idle_only;
         config.max_brokers = options.brokers_set ? std::min<size_t>(config.max_brokers, local.max_brokers) : local.max_brokers;
         config.capacity = {local.cpus, local.slots ? local.slots : 1, local.host_bytes, local.gpu_bytes};
-        if (!identity->defaults.broker.empty())
-            config.brokers.insert(config.brokers.begin(), pool::parse_endpoint(identity->defaults.broker));
-        for (auto& broker : config.brokers) broker.server_name = identity->server_name;
+        if (!route.empty()) config.brokers.insert(config.brokers.begin(), pool::parse_endpoint(route));
         if (config.listen.host.empty()) config.listen = {"::", local.worker_port};
-        auto const& interfaces = local.interfaces;
-        config.tls.listen_lan = interfaces.empty();
-        config.tls.listen_interfaces = interfaces;
+        config.tls.listen_lan = local.interfaces.empty();
+        config.tls.listen_interfaces = local.interfaces;
         config.tls.listen_interfaces.push_back("lo");
-        announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
-        announcement.name = identity->name; announcement.server_name = identity->server_name; announcement.interfaces = interfaces;
-        if (discover)
-        {
-            discovery = std::make_shared<pool::ComputeDiscovery>(announcement);
-            config.discover_brokers = [discovery] { return discovery->brokers(); };
-            if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
-        }
-        if (options.brokers_set) group_grow::default_worker_resources(config);
-        else group_grow::fit_worker_broker_budget(config);
+        if (local.discovery) config.discover_brokers = [] { return std::vector<pool::Endpoint>{}; };
     }
-    if ((!identity && (config.brokers.empty() || !config.listen.port)) || config.tls.ca_file.empty() ||
-        config.tls.cert_file.empty() || config.tls.key_file.empty())
+    if (identity)
+    {
+        config.tls.ca_file = identity->tls.ca_file; config.tls.cert_file = identity->tls.cert_file; config.tls.key_file = identity->tls.key_file;
+        config.tls.membership_directory = identity->tls.membership_directory; config.server_name = identity->server_name;
+        for (auto& broker : config.brokers) broker.server_name = identity->server_name;
+    }
+    if (!machine && (config.brokers.empty() || !config.listen.port || config.tls.ca_file.empty() ||
+        config.tls.cert_file.empty() || config.tls.key_file.empty()))
         throw std::runtime_error("worker needs saved pool membership, or explicit broker/listen endpoints and CA/cert/key");
+    if (options.brokers_set) group_grow::default_worker_resources(config);
+    else group_grow::fit_worker_broker_budget(config);
+    group_grow::validate_worker_config(config);
+}
+
+int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
+    pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr)
+{
+    auto& config = options.config;
+    bool const discover = bool(config.discover_brokers);
+    std::shared_ptr<pool::ComputeDiscovery> discovery;
+    std::unique_ptr<pool::ComputeDiscovery> advertisement;
+    pool::DiscoveryOptions announcement;
+    if (discover)
+    {
+        announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
+        announcement.name = identity->name; announcement.server_name = identity->server_name;
+        announcement.interfaces = primary->defaults.interfaces;
+        discovery = std::make_shared<pool::ComputeDiscovery>(announcement);
+        config.discover_brokers = [discovery] { return discovery->brokers(); };
+        if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
+    }
     if (identity && !discover && config.brokers.empty() && !output.quiet)
         std::cerr << "LAN discovery is off. Configure a direct broker route to register this worker.\n";
 #ifndef XCHPLOT2_GROUP_COMMANDS
@@ -405,7 +414,9 @@ int service_worker(JoinOptions const& options)
     require(bool(primary), "worker enrollment changed");
     if (primary->defaults.worker_lifetime != Lifetime::Legacy && primary->defaults.worker_lifetime != Lifetime::Background) return 0;
     auto member = pool::saved_worker_pool(*primary);
-    return offer_worker(worker_options(primary->defaults.worker_arguments), options.output, &*primary, &member);
+    auto launch = worker_options(primary->defaults.worker_arguments);
+    prepare_worker(launch, &primary->defaults, &member, member.defaults.broker);
+    return offer_worker(std::move(launch), options.output, &*primary, &member);
 }
 int join_pool(JoinOptions options, bool restore_service_options = false)
 {
@@ -421,6 +432,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
             if (key == "--discovery") require(value == "off" || value == "false", "automatic discovery requires saved enrollment");
             else direct.parse(key, value);
         for (auto const& broker : options.brokers) direct.parse("--broker", broker);
+        prepare_worker(direct);
         return offer_worker(std::move(direct), options.output);
     }
     require(!options.tui || (options.invitation.empty() && options.brokers.empty()),
@@ -441,11 +453,22 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     enrollment.broker = route;
     if (!primary && options.background) enrollment.worker_port = 18445;
     enrollment = pos2gpu::configured_compute_defaults(enrollment, options.settings);
-    (void)worker_defaults(enrollment, direct.offers); // Reject invalid offers before creating an enrollment.
+    bool const saved = primary && options.invitation.empty() && !options.tui && options.selector.empty() &&
+        (route.empty() || route == pool::saved_worker_pool(*primary).defaults.broker);
+    if (!saved)
+    {
+        // Pairing and invitation import can install a new membership. Check
+        // the prospective worker before either operation publishes it.
+        auto arguments = primary && (primary->defaults.worker_lifetime != Lifetime::Stopped || restore_service_options) ?
+            primary->defaults.worker_arguments : std::vector<std::string>{};
+        update_arguments(arguments, changes, true);
+        auto prospective = worker_options(arguments);
+        prepare_worker(prospective, &enrollment, nullptr, route);
+    }
     pool::PoolIdentity member;
     if (!options.invitation.empty())
         member = pool::join_pool(options.invitation, options.directory, pool::JoinMode::AddPool, enrollment, options.selector);
-    else if (primary && !options.tui && options.selector.empty() && (route.empty() || route == pool::saved_worker_pool(*primary).defaults.broker))
+    else if (saved)
         member = pool::saved_worker_pool(*primary);
     else
         member = pos2gpu::pair_compute_machine(options.directory, enrollment,
@@ -470,10 +493,10 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     if (previous == Lifetime::Stopped && !restore_service_options) local.worker_arguments.clear();
     update_arguments(local.worker_arguments, changes, broker_changed || !same_pool);
     auto launch = worker_options(local.worker_arguments);
-    (void)worker_defaults(local, launch.offers); // Validate against the machine ceiling before stopping a worker.
     bool const new_route = broker_changed && route != member.defaults.broker;
     if (broker_changed && primary->pool_id == member.pool_id) local.broker = route;
     pool::validate_compute_defaults(local);
+    prepare_worker(launch, &local, &member, broker_changed ? route : member.defaults.broker);
 
     bool const changed = local != primary->defaults || new_route;
     if (!changed && !running && !options.background)
@@ -601,7 +624,7 @@ int main(int argc, char** argv) try
         require(i + 1 < argc, "missing value for " + key);
         options.parse(key, argv[++i]);
     }
-    output.validate(); return offer_worker(std::move(options), output);
+    output.validate(); prepare_worker(options); return offer_worker(std::move(options), output);
 }
 catch (std::exception const& error) { std::cerr << "compute worker: " << error.what() << '\n'; return 1; }
 #endif

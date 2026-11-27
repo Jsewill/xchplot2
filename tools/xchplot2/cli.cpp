@@ -276,16 +276,11 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      Lower VRAM tiers use more host RAM.\n"
         << "                                      Pinned is manual; Tiny is the automatic floor.\n"
         << "                                      auto selects a tier from measured VRAM.\n"
-        << "    -M, --max-host-ram SIZE         : cap the streaming path's pinned + anonymous\n"
-        << "                                      host footprint by spilling its large\n"
-        << "                                      cold tables (h_t1_meta, h_t3, ...) to\n"
-        << "                                      a temp-dir file, largest-first, until\n"
-        << "                                      the modelled resident host peak fits.\n"
-        << "                                      'min' = spill everything routable\n"
-        << "                                      (lowest floor). Unset = spill only\n"
-        << "                                      if the tier does not fit host RAM\n"
-        << "                                      (see --no-auto-spill).\n"
-        << "                                      SIZE accepts 8G, 8192M, bytes or 'min'.\n"
+        << "    -M, --max-host-ram SIZE         : cap modeled host RAM across batch workers.\n"
+        << "                                      Limits CPU concurrency and GPU drain buffers.\n"
+        << "                                      Streaming GPU tiers can spill cold tables\n"
+        << "                                      to --temp-dir. Accepts 8G, 8192M, bytes\n"
+        << "                                      or 'min' for the lowest working footprint.\n"
         << "    -t, --temp-dir PATH             : store spilled tables on this filesystem.\n"
         << "    --no-auto-spill               : refuse to plot when the tier does not\n"
         << "                                      fit host RAM, instead of spilling to\n"
@@ -1110,8 +1105,9 @@ BenchMeasurement run_bench_pass(
     // watchdog's check is fatal here by default: if a tier's real peak exceeds
     // what its model promised, the run fails instead of quietly publishing a
     // throughput number for a configuration that will OOM on a smaller card.
-    if (!pos2gpu::plot_runtime_options().check_vram.has_value()) pos2gpu::plot_runtime_options().check_vram = true;
-
+    if (!pos2gpu::plot_runtime_options().check_vram.has_value() &&
+        pos2gpu::resolve_batch_strategy(opts) == pos2gpu::BatchStrategy::WorkQueue)
+        pos2gpu::plot_runtime_options().check_vram = true;
 
     try {
         auto const res = pos2gpu::run_batch(entries, run_opts);
@@ -1324,7 +1320,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::string a = argv[i];
             if (values) --values;
             else if (!literal) {
-                if (a == "--config" && i + 1 < argc) {
+                if (a == "--config") {
+                    if (i + 1 >= argc || !*argv[i + 1]) {
+                        std::cerr << "Error: --config requires a file path\n"; return 1;
+                    }
                     config_path = argv[++i];
                     continue;
                 }
@@ -1592,12 +1591,13 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::string const tag = "[" + std::to_string(d.id) + "]";
             // A tiny iGPU is still targetable by explicit index, but auto
             // dispatch (--devices gpu/all, zero-config) skips it — say so.
-            char const* auto_note = d.auto_dispatchable
-                ? "" : "  (auto-dispatch skips this — explicit --devices only)";
+            char const* auto_note = !d.memory_probe_available ? "  (no matching free-memory counter for plotting)" :
+                d.auto_dispatchable ? "" : "  (auto-dispatch skips this — explicit --devices only)";
             std::printf("  %-7s%-32s %5zu MiB VRAM", tag.c_str(), d.name.c_str(), vram_mb);
             if (verbose) std::printf("  backend=%s CUs=%u sort:%s physical=%s", d.backend.c_str(), d.cu_count, sort_hint,
                 d.physical_identity.empty() ? "unknown" : d.physical_identity.c_str());
-            std::printf("%s\n", auto_note);
+            if (d.plotting_error.empty()) std::printf("%s\n", auto_note);
+            else std::printf("  (%s)\n", d.plotting_error.c_str());
         }
         // One row per CPU node, because those are the ids --devices accepts.
         // hardware_concurrency() returns 0 when it can't figure the count out
@@ -1621,7 +1621,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             } else {
                 std::printf("  %-7s%-32s %zu threads", tag.c_str(), name.c_str(), node_threads);
             }
-            if (verbose) std::printf("  backend=omp sort:SYCL");
+            if (verbose) std::printf("  backend=native");
             std::printf("\n");
         }
         if (devices.empty() && !quiet) {
@@ -1780,7 +1780,13 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         opts.progress = resolve_progress(progress_tri, opts.quiet);
 
-        std::size_t const worker_count = pos2gpu::batch_worker_count(opts, k, strength);
+        std::size_t worker_count;
+        try {
+            worker_count = pos2gpu::batch_worker_count(opts, k, strength);
+        } catch (std::exception const& e) {
+            std::cerr << "[bench] FAILED: " << e.what() << '\n';
+            return 2;
+        }
         // Per worker, not a global total: each worker has its own cold-start
         // plot to exclude. The queue size is still sized off the worker count.
         std::size_t const warmup_per_worker = static_cast<std::size_t>(warmup);
@@ -2806,7 +2812,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #ifdef XCHPLOT2_GROUP_COMMANDS
             pos2gpu::check_group_output_directory(out_dir);
             if (!manifest_path.empty())
-                pos2gpu::check_group_output_directory(std::filesystem::absolute(manifest_path).lexically_normal().parent_path());
+                pos2gpu::check_group_output_path(std::filesystem::absolute(manifest_path).lexically_normal());
 #endif
             std::filesystem::create_directories(out_dir);
             std::filesystem::path job_path = manifest_path;

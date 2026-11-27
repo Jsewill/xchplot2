@@ -141,6 +141,70 @@ with tempfile.TemporaryDirectory() as tmp:
                                     env=container_env, capture_output=True)
             assert result.returncode == 2, options
 
+        # Run the native installer with isolated OS/toolkit paths. Package,
+        # privilege and download commands only record their arguments.
+        native = work / "native"
+        native.mkdir()
+        commands = native / "commands"
+        for name, body in {
+            "sudo": 'echo "sudo $*" >> "$MOCK_COMMANDS"; cat >/dev/null',
+            "curl": 'echo "curl $*" >> "$MOCK_COMMANDS"',
+            "dpkg": 'test "$1" = --print-architecture && echo "$MOCK_ARCH"',
+            "rpm": 'echo "$MOCK_ARCH"',
+            "dnf": 'exit 1', "apt-cache": 'exit 1', "cargo": 'exit 0',
+        }.items():
+            tool = native / name
+            tool.write_text("#!/bin/sh\n" + body + "\n")
+            tool.chmod(0o755)
+        installer = native / "install-deps.sh"
+        source = (ROOT / "scripts/install-deps.sh").read_text()
+        for absolute in ("/etc/os-release", "/proc/sys/kernel/osrelease", "/etc/nv_tegra_release",
+                         "/proc/device-tree/compatible", "/usr/local/cuda", "/opt/cuda"):
+            source = source.replace(absolute, str(native / absolute.removeprefix("/")))
+        installer.write_text(source)
+        release = native / "etc/os-release"
+        release.parent.mkdir()
+        kernel = native / "proc/sys/kernel/osrelease"
+        kernel.parent.mkdir(parents=True)
+        kernel.write_text("Linux")
+        toolkit = native / "user toolkit"
+        (toolkit / "bin").mkdir(parents=True)
+        (toolkit / "bin/nvcc").write_text("#!/bin/sh\necho 'release 12.9'\n")
+        (toolkit / "bin/nvcc").chmod(0o755)
+        def native_install(distro, version, arch, *args):
+            release.write_text(f"ID={distro}\nVERSION_ID={version}\n")
+            commands.write_text("")
+            process_env = dict(env, PATH=str(native) + os.pathsep + env["PATH"], MOCK_COMMANDS=str(commands),
+                               MOCK_ARCH=arch)
+            for var in ("CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"):
+                process_env.pop(var, None)
+            result = subprocess.run(["bash", installer, "--gpu", "nvidia", "--no-acpp", *args],
+                                    env=process_env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            return result, commands.read_text()
+        for distro, version, arch, repo in (("ubuntu", "24.04", "amd64", "ubuntu2404/x86_64"),
+                ("ubuntu", "24.04", "arm64", "ubuntu2404/sbsa"), ("debian", "13", "arm64", "debian13/sbsa"),
+                ("fedora", "44", "x86_64", "fedora44/x86_64"), ("rhel", "9", "aarch64", "rhel9/sbsa"),
+                ("rhel", "9", "x86_64", "rhel9/x86_64")):
+            result, log = native_install(distro, version, arch)
+            assert result.returncode == 0 and f"repos/{repo}/cuda-" in log, (log, result.stderr)
+            assert "cuda-toolkit" in log
+            result, log = native_install(distro, version, arch, "--cuda-root", str(toolkit))
+            assert result.returncode == 0 and "cuda-toolkit" not in log and "repos/" not in log, log
+            assert str(toolkit / "bin/nvcc") in result.stdout
+        result, log = native_install("debian", "13", "arm64", "--cuda-root", str(native / "missing"))
+        assert result.returncode != 0 and "bin/nvcc" in result.stderr and not log
+        result, log = native_install("fedora", "44", "s390x")
+        assert result.returncode != 0 and "--cuda-root" in result.stderr and "repos/" not in log
+        result, log = native_install("fedora", "44", "aarch64")
+        assert result.returncode != 0 and "--cuda-root" in result.stderr and "repos/" not in log
+        result, log = native_install("fedora", "44", "aarch64", "--cuda-root", str(toolkit))
+        assert result.returncode == 0 and "cuda-toolkit" not in log and "repos/" not in log
+        kernel.write_text("microsoft-standard-WSL2")
+        result, log = native_install("ubuntu", "24.04", "amd64")
+        assert result.returncode == 0 and "repos/wsl-ubuntu/x86_64/" in log
+        result, log = native_install("ubuntu", "24.04", "arm64")
+        assert result.returncode != 0 and "--cuda-root" in result.stderr and "repos/" not in log
+
         # Capture the real Cargo build script's CMake configure arguments
         # before it tries to compile dependencies.
         if shutil.which("rustc"):

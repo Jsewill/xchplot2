@@ -4,6 +4,7 @@
 #include "host/BatchPlotter.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
+#include "host/GroupFarmMetadata.hpp"
 #include "host/CpuPlotter.hpp"
 #include "host/CpuPlotMemory.hpp"
 #include "host/GpuBufferPool.hpp"
@@ -16,6 +17,7 @@
 #include "host/MultiGpuShardBufferPool.hpp"  // batch-amortised buffer reuse
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/TempFile.hpp"  // resolve_dir / dir_is_ram_backed — spill temp-dir guard
+#include "gpu/SyclDeviceList.hpp"
 #include "gpu/DeviceIds.hpp"  // kCpuDeviceId for the --cpu device-list mixin
 #include "host/NumaTopology.hpp"  // CPU-node enumeration + per-worker pinning
 #include "gpu/SyclBackend.hpp"  // sycl_backend::queue, set_current_device_id
@@ -32,6 +34,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -166,11 +169,11 @@ std::uint64_t self_rss_bytes()
 #endif
 }
 
-std::uint64_t host_free_bytes_now()
+std::optional<std::uint64_t> host_free_bytes_now()
 {
     std::size_t free_b = 0;
     std::size_t total_b = 0;
-    if (!device_memory_probe(kCpuDeviceId, free_b, total_b)) return 0;
+    if (!device_memory_probe(kCpuDeviceId, free_b, total_b)) return {};
     return static_cast<std::uint64_t>(free_b);
 }
 
@@ -218,11 +221,12 @@ class CpuMemoryGate {
 public:
     enum class Verdict { Admitted, Denied };
 
-    CpuMemoryGate(std::uint64_t per_worker, std::uint64_t budget_at_start)
+    CpuMemoryGate(std::uint64_t per_worker, std::uint64_t budget_at_start, std::uint64_t ceiling)
         : per_worker_(per_worker)
         , budget_at_start_(budget_at_start)
+        , ceiling_(ceiling)
         // Both halves probed at the same instant, or their sum means nothing.
-        , baseline_sum_(static_cast<std::int64_t>(host_free_bytes_now()) +
+        , baseline_sum_(static_cast<std::int64_t>(host_free_bytes_now().value_or(0)) +
                         static_cast<std::int64_t>(self_rss_bytes()))
     {}
 
@@ -336,17 +340,18 @@ private:
 
     std::int64_t budget_now_locked() const
     {
-        std::uint64_t const free_now = host_free_bytes_now();
+        auto const free_now = host_free_bytes_now();
         std::uint64_t const rss_now  = self_rss_bytes();
-        if (free_now == 0 || rss_now == 0) {
+        if (!free_now || rss_now == 0) {
             // No probe (not Linux, or /proc unreadable). Fall back to the answer
             // the start-of-batch gate already gave — never to "unlimited".
             return static_cast<std::int64_t>(budget_at_start_);
         }
-        std::int64_t const sum_now = static_cast<std::int64_t>(free_now) +
+        if (!*free_now) return 0;
+        std::int64_t const sum_now = static_cast<std::int64_t>(*free_now) +
                                      static_cast<std::int64_t>(rss_now);
         std::int64_t const external = baseline_sum_ - sum_now;  // >0: box got busier
-        return static_cast<std::int64_t>(budget_at_start_) - external;
+        return std::min(static_cast<std::int64_t>(ceiling_), static_cast<std::int64_t>(budget_at_start_) - external);
     }
 
     // How long the box may stay too small for a single plot, with nobody of ours
@@ -358,6 +363,7 @@ private:
 
     std::uint64_t const        per_worker_;
     std::uint64_t const        budget_at_start_;
+    std::uint64_t const        ceiling_;
     std::int64_t const         baseline_sum_;
     std::chrono::seconds const grace_ = grace_seconds();
     std::uint64_t              committed_ = 0;  // bytes promised to admitted workers
@@ -581,6 +587,7 @@ struct BatchProgress {
     // workers and no GPU is now a legal batch, and nicing all of them equally
     // yields to nobody while permanently out-ranking them under the writer pool.
     bool gpu_peer_present = false;
+    std::optional<uint64_t> gpu_host_share;
 
     // Admission control for the CPU workers, re-asked at every plot boundary.
     // Null when the batch has no CPU worker. See CpuMemoryGate.
@@ -1236,8 +1243,8 @@ public:
         // whose job is catching a tier that uses more than it declared.
         if (!device_memory_probe(ordinal_, f, t, /*physical_space=*/true)) {
             if (pos2gpu::plot_runtime_options().check_vram.value_or(false))
-                throw std::runtime_error("Memory assertion requires a measurable device memory counter; "
-                                         "shared host-memory readings cannot qualify GPU VRAM usage");
+                throw InsufficientVramError("Memory assertion requires a measurable device memory counter; "
+                                            "shared host-memory readings cannot qualify GPU VRAM usage");
             return;
         }
         baseline_free_ = f;
@@ -1289,6 +1296,21 @@ private:
     bool                started_       = false;
     std::thread         th_;
 };
+
+// Per-device and all-GPU choices override the command-wide tier. "auto" at
+// any level restores automatic admission for that device.
+std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, int id)
+{
+    auto const it = opts.per_device_tier.find(id);
+    auto const& name = it != opts.per_device_tier.end() ? it->second :
+                       !opts.all_gpus_tier.empty() ? opts.all_gpus_tier : opts.streaming_tier;
+    if (name == "plain")   return StreamingTier::Plain;
+    if (name == "compact") return StreamingTier::Compact;
+    if (name == "minimal") return StreamingTier::Minimal;
+    if (name == "tiny")    return StreamingTier::Tiny;
+    if (name == "pinned")  return StreamingTier::Pinned;
+    return {};
+}
 
 } // namespace
 
@@ -1536,6 +1558,8 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 ++res.plots_failed;
                 live_fail(live, worker_id);
                 if (!opts.continue_on_error) {
+                    if (shared_idx) shared_idx->store(entries.size(), std::memory_order_relaxed);
+                    live.rate_changed.notify_all();
                     res.total_wall_seconds = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - t_start).count();
                     return res;
@@ -1637,32 +1661,36 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
     // streaming code at all.
     HostPinnedPool stream_pool;
 
-    // Resolve the effective tier for THIS worker. Precedence (highest
-    // wins):
-    //   1. --devices `<id>:<tier>` override for this device_id
-    //   2. --devices `gpu:<tier>` / `all:<tier>` shorthand
-    //   3. global --tier
-    //   4. (empty) → auto-pick from free VRAM
-    // The `auto` value is a sentinel that explicitly opts back into
-    // auto-pick — used to override a higher-level default for one GPU.
-    std::string effective_tier;
-    if (auto it = opts.per_device_tier.find(device_id);
-        it != opts.per_device_tier.end())
-    {
-        effective_tier = (it->second == "auto") ? std::string() : it->second;
-    } else if (!opts.all_gpus_tier.empty()) {
-        effective_tier = opts.all_gpus_tier;
-    } else if (!opts.streaming_tier.empty()) {
-        effective_tier = opts.streaming_tier;
-    }
-
-    bool const tier_forced = !effective_tier.empty();
+    size_t host_free = 0, host_total = 0;
+    bool const have_host = device_memory_probe(kCpuDeviceId, host_free, host_total);
+    auto const host_reserve = host_memory_reserve();
+    auto const usable_host = std::min<uint64_t>(host_free - std::min(host_free, host_reserve),
+                                                live.gpu_host_share.value_or(UINT64_MAX));
+    auto const budget_limit = have_host ? std::min<uint64_t>(opts.max_host_ram, usable_host) : opts.max_host_ram;
+    auto const cap_entries = match_phase_capacity(pool_k, pool_k < 28 ? 2 : pool_k - 26);
+    bool pool_host_limited = false;
+    auto const requested_tier = requested_streaming_tier(opts, device_id);
     try {
-        if (tier_forced) {
+        if (requested_tier) {
             throw InsufficientVramError("--tier override forced streaming");
+        }
+        // The persistent pool retains the same fragment drain ring as Plain.
+        // Choose its depth before allocating any device or pinned buffers.
+        HostRamSpillInputs pool_host;
+        pool_host.host_required = streaming_plain_host_bytes(pool_k);
+        pool_host.cap_entries = cap_entries;
+        pool_host.pinned_slots = num_pinned_slots;
+        pool_host.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
+        pool_host.forced_slots = forced_drain_slots != 0;
+        pool_host.budget = opts.has_max_host_ram ? budget_limit : (have_host ? usable_host : UINT64_MAX);
+        auto const ring = plan_host_ram_spill(pool_host);
+        if (!ring.meets_budget || (have_host && ring.resident > usable_host)) {
+            pool_host_limited = true;
+            throw InsufficientVramError("persistent pool exceeds the host RAM budget");
         }
         pool_ptr = std::make_unique<GpuBufferPool>(
             pool_k, pool_strength, pool_testnet);
+        num_pinned_slots = ring.pinned_slots;
 
         // The pool's full device footprint — the same sum its own VRAM gate
         // checks. Note this is NOT what is resident right now: d_pair_a
@@ -1683,11 +1711,13 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
         // from a tier name, not folded into one.
         res.pipeline = "pool";
     } catch (InsufficientVramError const& e) {
-        if (tier_forced) {
+        if (requested_tier) {
             if (opts.verbose)
                 std::fprintf(stderr, "%s --tier override — using "
                                      "streaming pipeline per plot\n",
                                      log_prefix.c_str());
+        } else if (pool_host_limited) {
+            if (opts.verbose) std::fprintf(stderr, "%s persistent pool exceeds available host RAM; checking streaming tiers\n", log_prefix.c_str());
         } else if (e.from_allocation) {
             // The gate said yes and the driver said no. Worth its own line:
             // the free-VRAM figure the gate trusted was wrong, which on a
@@ -1720,24 +1750,10 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             size_t const margin       = vram_safety_margin();
             auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
 
-            // Use effective_tier resolved at the top of run_batch_slice
-            // (per-device override > gpu:tier shorthand > global --tier
-            // > env), falling back to auto-pick by free VRAM when no
-            // override is in effect.
-            std::string const& tier_pref = effective_tier;
-
             using Tier = StreamingTier;
             Tier tier;
-            if (tier_pref == "plain") {
-                tier = Tier::Plain;
-            } else if (tier_pref == "compact") {
-                tier = Tier::Compact;
-            } else if (tier_pref == "minimal") {
-                tier = Tier::Minimal;
-            } else if (tier_pref == "tiny") {
-                tier = Tier::Tiny;
-            } else if (tier_pref == "pinned") {
-                tier = Tier::Pinned;
+            if (requested_tier) {
+                tier = *requested_tier;
             } else {
                 // Auto: pick the largest tier that fits with margin, flooring
                 // at Tiny. Pinned has a similar footprint and stays a manual
@@ -1762,7 +1778,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 tier == Tier::Tiny    ? tiny_peak    :
                                         pinned_peak;
 
-            bool const auto_picked = tier_pref.empty();
+            bool const auto_picked = !requested_tier;
             if (!vram_fits(mem.free_bytes, required, margin)) {
                 auto const needed = vram_peak_with_margin(required, margin);
                 InsufficientVramError e(
@@ -1800,12 +1816,6 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 return streaming_tiny_host_bytes(pool_k);
             };
             size_t const host_required = host_need(tier);
-            size_t const host_reserve  = host_memory_reserve();
-
-            size_t host_free = 0, host_total = 0;
-            bool const have_host =
-                device_memory_probe(kCpuDeviceId, host_free, host_total);
-            size_t const usable_host = host_free - std::min(host_free, host_reserve);
 
             // A forced tier that costs MORE host RAM than the auto-pick is
             // worth saying out loud: --tier tiny is the obvious reach for "use
@@ -1848,7 +1858,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             // for anyone who would rather be told no than plot slowly.
             bool        spill_auto  = false;
             bool        do_spill    = opts.has_max_host_ram;
-            uint64_t    budget      = opts.max_host_ram;   // 0 == "min"
+            uint64_t    budget      = budget_limit;   // 0 == "min"
             bool        auto_blocked_ram_dir = false;
             bool        auto_blocked_bad_dir = false;
             std::string auto_dir_problem;
@@ -1943,9 +1953,6 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 // cap entries, from the public estimators: each is
                 // cap·bpe + fixed, so the difference over the bpe delta
                 // (52-24) is cap exactly.
-                uint64_t const cap_entries =
-                    (streaming_compact_host_bytes(pool_k)
-                       - streaming_plain_host_bytes(pool_k)) / 28;
                 uint64_t const B = budget;   // 0 == "min"
 
                 // Routable tables for this tier, LARGEST-FIRST (all 8-B
@@ -2014,7 +2021,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 uint64_t const drain_freed   = sp.drain_freed;
                 uint64_t const floor_bytes   = sp.floor_bytes;
 
-                if (!sp.meets_budget) {
+                if (!sp.meets_budget || (have_host && est > usable_host)) {
                     // AUTO cannot reach the host's own free RAM even with
                     // everything routed. Do not throw here — the user never
                     // asked for a spill, so the honest error is the host-RAM
@@ -2717,9 +2724,14 @@ BatchResult run_batch_sharded(std::vector<BatchEntry> const& entries,
                 + std::to_string(gpu_devs.size())
                 + " usable GPU device(s))");
         }
-        auto q = std::make_unique<sycl::queue>(
-            gpu_devs[static_cast<std::size_t>(dev_id)],
-            sycl_backend::async_error_handler);
+        auto const& device = gpu_devs[static_cast<std::size_t>(dev_id)];
+        if (auto reason = sycl_backend::opencl_plotting_error(device)) throw std::runtime_error(reason);
+        if (device.get_backend() == sycl::backend::ocl) {
+            size_t free = 0, total = 0;
+            if (!device_memory_probe(dev_id, free, total))
+                throw std::runtime_error("OpenCL plotting requires a matching free-memory counter");
+        }
+        auto q = std::make_unique<sycl::queue>(device, sycl_backend::async_error_handler);
         sycl_backend::validate_kernel_dispatch(*q);
         shard_queues.push_back(q.get());
         shard_queue_storage.push_back(std::move(q));
@@ -3150,85 +3162,6 @@ BatchResult run_batch_pipeline_plot(std::vector<BatchEntry> const& entries,
 
 } // namespace
 
-// Phase 2.4 auto-strategy picker. Decides at runtime which multi-GPU
-// strategy fits the rig + k. Pure function — testable via the
-// injected `vram_for_device` lookup. Heuristic:
-//   - N <= 1                                 → WorkQueue (only option)
-//   - smallest dev's VRAM < tiny streaming   → PipelinePlot (work-queue
-//                                              can't fit on smallest card;
-//                                              pipeline gives it the
-//                                              lightest stage)
-//   - else                                   → WorkQueue (proven
-//                                              throughput winner on
-//                                              equal-VRAM PCIe rigs;
-//                                              pool path on 24 GB cards
-//                                              wins by ~40× over
-//                                              pipeline-plot at k=28)
-// shard-plot is never auto-selected — it's a niche opt-in with worse
-// PCIe-only throughput than work-queue (see README).
-BatchStrategy select_strategy(
-    StrategyPickInputs const&                inputs,
-    std::function<std::uint64_t(int)> const& vram_for_device,
-    std::string*                             reason_out)
-{
-    std::size_t const N = inputs.device_ids.size();
-    if (N <= 1) {
-        if (reason_out) *reason_out =
-            "N=" + std::to_string(N) +
-            " device(s); work-queue is the only multi-GPU strategy";
-        return BatchStrategy::WorkQueue;
-    }
-
-    std::uint64_t       min_vram   = UINT64_MAX;
-    int                 min_dev    = -1;
-    for (int id : inputs.device_ids) {
-        if (id < 0) continue;  // CPU worker — skip in VRAM heuristic
-        std::uint64_t const v = vram_for_device(id);
-        if (v < min_vram) { min_vram = v; min_dev = id; }
-    }
-
-    // If we couldn't sample any GPU (all-CPU device list): WorkQueue.
-    if (min_dev < 0) {
-        if (reason_out) *reason_out =
-            "no GPU in device list; work-queue handles CPU";
-        return BatchStrategy::WorkQueue;
-    }
-
-    std::uint64_t const tiny_peak = streaming_tiny_peak_bytes(inputs.k);
-    if (min_vram < tiny_peak) {
-        if (reason_out) {
-            *reason_out =
-                "smallest GPU (dev " + std::to_string(min_dev) + ", " +
-                std::to_string(min_vram / (1ULL << 30)) + " GB) below tiny "
-                "streaming peak (" +
-                std::to_string(tiny_peak / (1ULL << 30)) +
-                " GB) at k=" + std::to_string(inputs.k) +
-                "; pipeline-plot puts the small card on the lightest stage";
-        }
-        return BatchStrategy::PipelinePlot;
-    }
-
-    if (reason_out) {
-        *reason_out =
-            "all " + std::to_string(N) + " GPU(s) fit at k=" +
-            std::to_string(inputs.k) + " (smallest = " +
-            std::to_string(min_vram / (1ULL << 30)) +
-            " GB ≥ tiny peak); work-queue is the throughput winner";
-    }
-    return BatchStrategy::WorkQueue;
-}
-
-BatchStrategy select_strategy(StrategyPickInputs const& inputs,
-                              std::string*              reason_out)
-{
-    auto vram = [](int id) -> std::uint64_t {
-        auto const& devs = sycl_backend::usable_gpu_devices();
-        if (id < 0 || static_cast<std::size_t>(id) >= devs.size()) return 0;
-        return devs[id].get_info<sycl::info::device::global_mem_size>();
-    };
-    return select_strategy(inputs, vram, reason_out);
-}
-
 // ---------------------------------------------------------------------------
 // The --cpu-workers RAM gate.
 //
@@ -3262,26 +3195,6 @@ std::uint64_t gpu_worker_host_peak_bytes(int k)
     return static_cast<std::uint64_t>(kBytesPerEntry * entries + kFixedBytes + entries / 2);
 }
 
-// Free host RAM, probed ONCE per process.
-//
-// Cached deliberately. run_batch and the bench's own batch_worker_count() both
-// resolve the device list, and they must agree on how many workers exist — the
-// bench sizes its plot queue off that count. A live probe would not agree with
-// itself: the CPU workers' own 12 GiB apiece is subtracted from MemAvailable
-// the moment they start, so asking again mid-run answers a different question
-// than the one the gate is for ("how many can I start?", not "how much is left
-// now?").
-std::uint64_t host_free_bytes_once()
-{
-    static std::uint64_t const cached = []() -> std::uint64_t {
-        std::size_t free_b = 0;
-        std::size_t total_b = 0;
-        if (!device_memory_probe(kCpuDeviceId, free_b, total_b)) return 0;
-        return static_cast<std::uint64_t>(free_b);
-    }();
-    return cached;
-}
-
 // Slack between "the kernel says this much is available" and "starting another
 // 12 GiB allocation right now is a good idea". MemAvailable already excludes
 // what the kernel wants to keep and already counts reclaimable page cache, so
@@ -3302,6 +3215,20 @@ std::uint64_t host_reserve_bytes()
     return pos2gpu::plot_runtime_options().reserve_ram;
 }
 
+// Plain has the smallest resident host floor of the GPU tiers. A pinned
+// drain depth can raise that floor for every worker sharing the same host.
+uint64_t minimum_gpu_host_bytes(int k)
+{
+    auto const slots = plot_runtime_options().drain_slots;
+    HostRamSpillInputs inputs;
+    inputs.host_required = streaming_plain_host_bytes(k);
+    inputs.cap_entries = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    inputs.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
+    inputs.pinned_slots = slots ? slots : inputs.baseline_slots;
+    inputs.forced_slots = slots != 0;
+    return plan_host_ram_spill(inputs).resident;
+}
+
 // How many bytes the CPU workers may collectively hold, at batch start.
 //
 // One expression, two users: the start-of-batch gate divides it by the per-worker
@@ -3309,12 +3236,23 @@ std::uint64_t host_reserve_bytes()
 // pressure against. If they disagreed about what "budget" means, the live gate
 // would spend the batch either denying workers the static gate had already
 // approved, or approving ones it had not.
-std::uint64_t cpu_budget_bytes(int k, std::size_t gpu_count)
+std::uint64_t cpu_budget_ceiling(BatchOptions const& opts, int k, int strength, std::size_t gpus)
 {
-    std::uint64_t const free_now = host_free_bytes_once();
-    auto const usable = free_now - std::min(free_now, host_reserve_bytes());
-    auto const reserved_for_workers = kHostSlackBytes + gpu_count * gpu_worker_host_peak_bytes(k);
-    return usable > reserved_for_workers ? usable - reserved_for_workers : 0;
+    if (!opts.has_max_host_ram) return INT64_MAX;
+    // "min" requests the lowest footprint. Native generation needs one in-memory member.
+    if (!opts.max_host_ram) return gpus ? 0 : cpu_worker_peak_bytes(k, strength);
+    auto const gpu_reserve = gpus * minimum_gpu_host_bytes(k);
+    return opts.max_host_ram - std::min<uint64_t>(opts.max_host_ram, gpu_reserve);
+}
+
+std::uint64_t cpu_budget_bytes(std::optional<uint64_t> available, uint64_t ceiling, int k, std::size_t gpus)
+{
+    if (!available) return ceiling;
+    uint64_t const held = gpus ? host_memory_reserve() : host_reserve_bytes();
+    auto usable = *available - std::min(*available, held);
+    auto const reserve = std::min(kHostSlackBytes, usable / 8) +
+                         gpus * std::max(gpu_worker_host_peak_bytes(k), minimum_gpu_host_bytes(k));
+    return std::min(ceiling, usable - std::min(usable, reserve));
 }
 
 
@@ -3372,10 +3310,11 @@ int cpu_target_for_gpu_rate(double s_gpu_seconds)
 //
 // Never throws: batch_worker_count() calls this from outside the CLI's try block
 // (cli.cpp), so a throw here would terminate instead of printing.
-int cpu_workers_that_fit(int asked, int k, int strength, std::size_t gpu_count,
+int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::size_t gpu_count,
                          std::vector<NumaNode> const& nodes,
                          std::string* note)
 {
+    int const asked = opts.cpu_workers;
     if (asked == 0 || nodes.empty()) return 0;  // --cpu-workers 0, or no CPU selected
 
     bool const is_auto = (asked == kCpuWorkersAuto);
@@ -3417,8 +3356,9 @@ int cpu_workers_that_fit(int asked, int k, int strength, std::size_t gpu_count,
     };
 
     std::uint64_t const per_worker = cpu_worker_peak_bytes(k, strength);
-    std::uint64_t const free_now   = host_free_bytes_once();
-    if (free_now == 0 || per_worker == 0) {
+    auto const available = host_free_bytes_now();
+    auto const free_now = available.value_or(0);
+    if (!available && !opts.has_max_host_ram) {
         // The probe failed (no /proc/meminfo? a kernel older than 3.14?). Do not
         // silently drop the CPU over a failure to READ memory — grant the knee
         // (auto/max) or the exact N, and say so.
@@ -3432,17 +3372,19 @@ int cpu_workers_that_fit(int asked, int k, int strength, std::size_t gpu_count,
         return n;
     }
 
-    std::uint64_t const budget = cpu_budget_bytes(k, gpu_count);
-    long const ram_fits = static_cast<long>(budget / per_worker);
+    auto const ceiling = cpu_budget_ceiling(opts, k, strength, gpu_count);
+    auto const budget = cpu_budget_bytes(available, ceiling, k, gpu_count);
+    long const ram_fits = static_cast<long>(std::min<uint64_t>(budget / per_worker, LONG_MAX));
     int const fits = static_cast<int>(std::max(0L, std::min(target, ram_fits)));
 
     if (note) {
         auto reserves = [&](std::string& s) {
+            if (opts.has_max_host_ram) s += ", --max-host-ram " + (opts.max_host_ram ? std::to_string(opts.max_host_ram) + " bytes" : "min");
             if (gpu_count > 0) {
                 s += ", " + std::to_string(gpu_count) + " GPU worker" +
                      (gpu_count == 1 ? " reserves " : "s reserve ") +
                      gib(static_cast<std::uint64_t>(gpu_count) *
-                         gpu_worker_host_peak_bytes(k)) + " GiB";
+                         std::max(gpu_worker_host_peak_bytes(k), minimum_gpu_host_bytes(k))) + " GiB";
             }
             if (std::uint64_t const held = host_reserve_bytes(); held > 0) {
                 s += ", " + gib(held) + " GiB kept back (--reserve-ram)";
@@ -3557,7 +3499,8 @@ std::vector<std::string> worker_labels(std::vector<int> const& device_ids)
 std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 k,
                                        int                 strength,
-                                       std::string*        gate_note)
+                                       std::string*        gate_note,
+                                       std::vector<std::string>* rejected)
 {
     std::vector<int> device_ids;
     if (opts.use_all_devices) {
@@ -3583,12 +3526,79 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // a GPU onto a run that named CPU and only CPU.
     bool const gpu_implicit = device_ids.empty() && !opts.use_all_devices
                               && !opts.devices_specified;
-    bool default_gpu_available = false;
-    std::size_t gpu_count = device_ids.size();
     if (gpu_implicit) {
-        default_gpu_available = (gpu_device_count() > 0);
-        if (default_gpu_available) ++gpu_count;  // it costs host RAM once real
+        auto const id = sycl_backend::default_dispatch_index();
+        if (id >= 0) device_ids.push_back(id);
     }
+    auto const strategy = resolve_batch_strategy(opts);
+    if (strategy == BatchStrategy::ShardPlot && device_ids.size() > 1) {
+        auto const& tuning = plot_runtime_options();
+        if (opts.has_max_host_ram || tuning.max_vram || tuning.vram_margin_specified ||
+            tuning.vram_margin != tuning.default_vram_margin || tuning.check_vram.value_or(false))
+            throw std::invalid_argument("shard mode has no per-device memory model for --max-host-ram, "
+                "--max-vram, --vram-margin or --check-vram on; use --strategy work-queue for these controls");
+    }
+    if (strategy == BatchStrategy::PipelinePlot && plot_runtime_options().check_vram.value_or(false))
+        throw std::invalid_argument("pipeline mode does not support --check-vram on; use --strategy work-queue "
+            "for measured peak checks or --check-vram off for pipeline plotting");
+
+    std::set<int> gpu_ids;
+    std::set<std::string> physical_gpus;
+    for (int id : device_ids) {
+        if (is_cpu_device(id)) continue;
+        if (!gpu_ids.insert(id).second)
+            throw std::invalid_argument("duplicate GPU id would share an unreserved VRAM budget");
+        if (device_ids.size() > 1) {
+            auto const physical = gpu_physical_identity(id);
+            if (!physical.empty() && !physical_gpus.insert(physical).second)
+                throw std::invalid_argument("selected GPU ids share the same physical adapter: " + physical);
+        }
+    }
+
+    // Validate the selection before committing to it, but only when something
+    // else could carry the run — with a single worker there is nothing to fall
+    // back to, and the original failure is a better message than "dropped".
+    if (strategy == BatchStrategy::WorkQueue && !device_ids.empty() &&
+        (device_ids.size() > 1 || opts.cpu_selected())) {
+        auto budget = [k](int id, StreamingTier tier) {
+            sycl_backend::set_current_device_id(id);
+            auto const mem = query_device_memory(); // creates the queue and checks dispatch
+            if (plot_runtime_options().check_vram.value_or(false)) {
+                size_t free = 0, total = 0;
+                if (!device_memory_probe(id, free, total, true))
+                    throw std::runtime_error("no dedicated-memory measurement for --check-vram on");
+            }
+            return std::pair{mem.free_bytes, streaming_tier_peak_bytes(k, tier)};
+        };
+        std::vector<std::string> dropped;
+        device_ids = usable_batch_devices(opts, device_ids, budget, &dropped);
+        if (rejected) *rejected = dropped;
+        if (device_ids.empty() && !opts.cpu_selected() && !dropped.empty()) {
+            std::string msg = "no selected device passed plotting admission:";
+            for (auto const& d : dropped) msg += "\n  - " + d;
+            throw std::runtime_error(msg);
+        }
+    }
+    if (!device_ids.empty() && strategy == BatchStrategy::WorkQueue) {
+        auto const available = host_free_bytes_now();
+        uint64_t budget = available ? *available - std::min<uint64_t>(*available, host_memory_reserve()) : UINT64_MAX;
+        if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
+        auto count = std::min<uint64_t>(device_ids.size(), budget / minimum_gpu_host_bytes(k));
+        if (opts.has_max_host_ram && !opts.max_host_ram) count = std::min<uint64_t>(count, 1);
+        // For GPU-only jobs retain one device to give its precise allocation
+        // diagnostic. A mixed request can complete on a native CPU alone.
+        if (!opts.cpu_selected()) count = std::max<uint64_t>(count, 1);
+        if (count < device_ids.size()) {
+            if (rejected) {
+                auto const reason = ": host RAM budget admits " + std::to_string(count) + " of " +
+                                    std::to_string(device_ids.size()) + " selected GPU workers";
+                for (size_t i = size_t(count); i < device_ids.size(); ++i)
+                    rejected->push_back(device_label(device_ids[i]) + reason);
+            }
+            device_ids.resize(size_t(count));
+        }
+    }
+    auto const gpu_count = device_ids.size();
 
     // Which CPU nodes are in. `cpu` / `all` take every node the host has, as
     // `gpu` takes every card; `cpu0` names one, as `gpu0` does. An unselected
@@ -3624,31 +3634,8 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // memory bandwidth) is not something it arbitrates. Resolved per node
     // (auto/max/exact) and RAM-trimmed host-wide.
     int const cpu_count =
-        cpu_workers_that_fit(opts.cpu_workers, k, strength, gpu_count, cpu_nodes, gate_note);
+        cpu_workers_that_fit(opts, k, strength, gpu_count, cpu_nodes, gate_note);
 
-    // Materialise the default GPU whenever CPU plotting is in play and one
-    // exists — EVEN IF the count trimmed to zero. That way a run that wanted CPU
-    // workers but couldn't fit them still lands on the GPU (with the gate note
-    // explaining why), instead of being dropped to CPU-only or spuriously
-    // refused. No CPU leaves the list empty, so the zero-config GPU fast path is
-    // byte-for-byte unchanged.
-    if (gpu_implicit && default_gpu_available) {
-        // The default GPU is the first AUTO-DISPATCHABLE one, not blindly index
-        // 0 -- index 0 may be a tiny iGPU that would otherwise get the plots.
-        //
-        // This used to fire ONLY when CPU workers joined an implicit selection;
-        // plain zero-config left the list empty and rode kDefaultGpuId, where
-        // AdaptiveCpp's own gpu_selector_v chose with NO compute-unit filter at
-        // all. So the filter that exists to keep plots off a 1-CU iGPU did not
-        // cover the single most common invocation -- `xchplot2 plot` with no
-        // flags. Materialising the id here applies it uniformly, and gives the
-        // run a concrete `[batch:gpuN]` prefix instead of an ambiguous
-        // `[batch]` that hides which device was picked.
-        //
-        // Downstream is unaffected: one id still takes the single-worker fast
-        // path at `device_ids.size() <= 1`.
-        device_ids.push_back(sycl_backend::default_dispatch_index());
-    }
     // Round-robin across the selected nodes rather than filling one at a time:
     // the RAM trim is host-wide, so when it cuts the total the survivors should
     // still be spread over the sockets instead of piling onto node 0 — which is
@@ -3678,7 +3665,8 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
 // Only explicit ids are probed. kDefaultGpuId means "whatever the default
 // selector picks", and there is nothing to fall back TO if it fails, so its
 // failure should stay fatal and keep its original message.
-std::vector<int> usable_batch_devices(std::vector<int> const&    device_ids,
+std::vector<int> usable_batch_devices(BatchOptions const& opts, std::vector<int> const& device_ids,
+                                      std::function<std::pair<size_t, size_t>(int, StreamingTier)> const& budget,
                                       std::vector<std::string>* dropped)
 {
     std::vector<int> keep;
@@ -3688,8 +3676,11 @@ std::vector<int> usable_batch_devices(std::vector<int> const&    device_ids,
         std::string err;
         std::thread probe([&] {
             try {
-                sycl_backend::set_current_device_id(id);
-                (void)sycl_backend::queue();
+                auto const tier = requested_streaming_tier(opts, id).value_or(StreamingTier::Tiny);
+                auto const [free, peak] = budget(id, tier);
+                if (!vram_fits(free, peak, vram_safety_margin()))
+                    err = "tier needs " + std::to_string(vram_peak_with_margin(peak, vram_safety_margin())) +
+                          " bytes including margin, only " + std::to_string(free) + " bytes available";
             } catch (std::exception const& e) {
                 err = e.what();
             } catch (...) {
@@ -3708,31 +3699,10 @@ std::vector<int> usable_batch_devices(std::vector<int> const&    device_ids,
     return keep;
 }
 
-BatchStrategy resolve_batch_strategy(BatchOptions const& opts,
-                                     std::vector<int> const& device_ids,
-                                     int k,
-                                     std::string* reason_out)
-{
-    if (opts.strategy != BatchStrategy::Auto) {
-        if (reason_out) *reason_out = "explicit --strategy override";
-        return opts.strategy;
-    }
-    if (opts.shard_plot) {
-        if (reason_out) *reason_out = "legacy --shard-plot opt-in";
-        return BatchStrategy::ShardPlot;
-    }
-    if (opts.pipeline_plot) {
-        if (reason_out) *reason_out = "legacy --pipeline-plot opt-in";
-        return BatchStrategy::PipelinePlot;
-    }
-    StrategyPickInputs inputs{device_ids, k};
-    return select_strategy(inputs, reason_out);
-}
-
 std::size_t batch_worker_count(BatchOptions const& opts, int k, int strength)
 {
     auto const device_ids = resolve_batch_devices(opts, k, strength);
-    auto const strategy   = resolve_batch_strategy(opts, device_ids, k);
+    auto const strategy   = resolve_batch_strategy(opts);
     if (strategy == BatchStrategy::ShardPlot && device_ids.size() > 1) {
         return 1;  // devices form one team; one plot in flight
     }
@@ -3745,6 +3715,9 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
                       BatchOptions const& opts)
 {
     if (entries.empty()) return BatchResult{};
+    if (opts.has_max_host_ram && opts.cpu_selected() && plot_runtime_options().sycl_cpu_test)
+        throw std::invalid_argument("--sycl-cpu-test allocates SYCL device buffers in host RAM. "
+            "Use the native CPU plotter to enforce --max-host-ram.");
     if (opts.tui) {
         group_grow::DashboardTerminal terminal(false);
         auto run_opts=opts; run_opts.tui=false; run_opts.progress=true;
@@ -3781,8 +3754,9 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         validate_batch_entry(entry);
         if (entry.grouped)
             throw std::invalid_argument("grouped manifests require the group construction runner");
-        auto const output = std::filesystem::weakly_canonical(
-            std::filesystem::path(entry.out_dir) / entry.out_name);
+        auto const path = std::filesystem::path(entry.out_dir) / entry.out_name;
+        group_grow::require_unmanaged_group_output(path);
+        auto const output = std::filesystem::weakly_canonical(path);
         if (!outputs.insert(output).second)
             throw std::invalid_argument("duplicate batch output: " + output.string());
     }
@@ -3845,28 +3819,13 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     //                      --cpu --devices all → all GPUs + CPU; etc.).
     //                      The count is capped at what host RAM holds.
     std::string gate_note;
+    std::vector<std::string> rejected;
     std::vector<int> device_ids =
-        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note);
-    std::set<int> gpu_ids;
-    for (int id : device_ids)
-        if (!is_cpu_device(id) && !gpu_ids.insert(id).second)
-            throw std::invalid_argument("duplicate GPU id would share an unreserved VRAM budget");
-
-    // Validate the selection before committing to it, but only when something
-    // else could carry the run — with a single worker there is nothing to fall
-    // back to, and the original failure is a better message than "dropped".
-    if (device_ids.size() > 1) {
-        std::vector<std::string> dropped;
-        device_ids = usable_batch_devices(device_ids, &dropped);
-        for (auto const& d : dropped) {
-            std::fprintf(stderr, "[batch] device dropped — %s\n", d.c_str());
-        }
-        if (device_ids.empty() && !dropped.empty()) {
-            std::string msg = "every selected device failed its dispatch check:";
-            for (auto const& d : dropped) msg += "\n  - " + d;
-            throw std::runtime_error(msg);
-        }
-    }
+        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected);
+    for (auto const& reason : rejected)
+        std::fprintf(stderr, "[batch] device dropped — %s\n", reason.c_str());
+    std::string resolved_reason;
+    BatchStrategy const resolved_strategy = resolve_batch_strategy(opts, &resolved_reason);
     if (!gate_note.empty() && !opts.quiet) {
         // Once per distinct message. bench drives two passes (warmup + measured)
         // through run_batch back to back, and the CPU auto/gate line is identical
@@ -3898,28 +3857,15 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
                       [](int id) { return is_cpu_device(id); }));
     if (opts.cpu_selected() && cpu_workers_placed == 0 && device_ids.empty()) {
         throw std::runtime_error(
-            "run_batch: no CPU worker fits in host RAM and no GPU was selected"
+            "run_batch: no CPU worker fits in host RAM and no GPU was admitted"
             " — nothing to plot on. " + gate_note);
     }
 
-    if (opts.use_all_devices &&
-        std::none_of(device_ids.begin(), device_ids.end(),
-                     [](int id) { return !is_cpu_device(id); })) {
-        std::fprintf(stderr,
-            "[batch] --devices all: runtime enumerated 0 GPUs — "
-            "falling back to the default SYCL selector\n");
-    }
+    if (opts.use_all_devices && device_ids.empty())
+        throw std::runtime_error("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
 
     auto const t_start = std::chrono::steady_clock::now();
 
-    // Phase 2.4: resolve the multi-GPU strategy. The user can set
-    // opts.strategy explicitly, OR keep the legacy bool fields
-    // (shard_plot / pipeline_plot) which are honoured when
-    // strategy == Auto. When strategy == Auto and neither legacy bool
-    // is set, the picker runs the heuristic.
-    std::string resolved_reason;
-    BatchStrategy const resolved_strategy =
-        resolve_batch_strategy(opts, device_ids, pool_k, &resolved_reason);
     if (opts.verbose) {
         char const* name = "work-queue";
         switch (resolved_strategy) {
@@ -3976,9 +3922,9 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     auto make_cpu_gate = [&](std::size_t gpu_count)
         -> std::unique_ptr<CpuMemoryGate> {
         if (cpu_workers_placed == 0) return nullptr;
-        return std::make_unique<CpuMemoryGate>(
-            cpu_worker_peak_bytes(pool_k, pool_strength),
-            cpu_budget_bytes(pool_k, gpu_count));
+        auto const ceiling = std::min<uint64_t>(INT64_MAX, cpu_budget_ceiling(opts, pool_k, pool_strength, gpu_count));
+        return std::make_unique<CpuMemoryGate>(cpu_worker_peak_bytes(pool_k, pool_strength),
+            cpu_budget_bytes(host_free_bytes_now(), ceiling, pool_k, gpu_count), ceiling);
     };
 
     if (device_ids.size() <= 1) {
@@ -4037,7 +3983,23 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
                                      : kGpuPlotSecondsPrior * scale;
     }
 
-    live.cpu_gate = make_cpu_gate(N - cpu_workers_placed);  // the rest are GPUs
+    auto const gpu_count = N - cpu_workers_placed;
+    live.cpu_gate = make_cpu_gate(gpu_count);
+    // CPU workers share their admission gate. Give the GPUs disjoint shares of
+    // the remaining explicit job budget before any thread allocates a ring.
+    auto gpu_opts = opts;
+    auto const cpu_bytes = cpu_workers_placed * cpu_worker_peak_bytes(pool_k, pool_strength);
+    if (gpu_count) {
+        if (auto available = host_free_bytes_now()) {
+            auto usable = *available - std::min<uint64_t>(*available, host_memory_reserve());
+            live.gpu_host_share = (usable - std::min(usable, cpu_bytes)) / gpu_count;
+        }
+    }
+    if (gpu_count && opts.has_max_host_ram && opts.max_host_ram) {
+        gpu_opts.max_host_ram = (opts.max_host_ram - std::min(opts.max_host_ram, cpu_bytes)) / gpu_count;
+        if (!gpu_opts.max_host_ram)
+            throw std::runtime_error("--max-host-ram is too small for the selected workers");
+    }
 
     // Adaptive CPU throttle: only when opted in, and only on a mixed GPU+CPU team
     // — it reads GPU rate to gate CPU workers, so it needs both present. The spawn
@@ -4059,14 +4021,25 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
 
     std::vector<BatchResult>         per_worker(N);
     std::vector<std::exception_ptr>  per_worker_exc(N);
+    std::vector<std::exception_ptr>  admission_refusals(N);
     std::vector<std::thread>         workers;
     workers.reserve(N);
     for (size_t i = 0; i < N; ++i) {
         workers.emplace_back([&, i]() {
             try {
                 per_worker[i] = run_batch_slice(
-                    entries, opts, device_ids[i],
+                    entries, is_cpu_device(device_ids[i]) ? opts : gpu_opts, device_ids[i],
                     static_cast<int>(i), live, &next_idx, &t_start);
+            } catch (InsufficientVramError const& e) {
+                // Free VRAM can fall between preflight and allocation. A GPU
+                // that has not started pulling entries owns no work to retry.
+                if (!is_cpu_device(device_ids[i]) && live.workers[i].work_start.load() == 0) {
+                    admission_refusals[i] = std::current_exception();
+                    std::fprintf(stderr, "[batch] device dropped — %s: %s\n", labels[i].c_str(), e.what());
+                } else {
+                    per_worker_exc[i] = std::current_exception();
+                    request_cancel();
+                }
             } catch (...) {
                 per_worker_exc[i] = std::current_exception();
                 // Tell peer workers to drain after their current plot
@@ -4089,10 +4062,14 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     for (auto& ep : per_worker_exc) {
         if (ep) std::rethrow_exception(ep);
     }
+    if (std::all_of(admission_refusals.begin(), admission_refusals.end(),
+                    [](auto const& ep) { return bool(ep); }))
+        std::rethrow_exception(admission_refusals.front());
 
     BatchResult agg;
     agg.workers.reserve(N);
     for (size_t i = 0; i < N; ++i) {
+        if (admission_refusals[i]) continue;
         BatchResult const& r = per_worker[i];
         agg.plots_written += r.plots_written;
         agg.plots_skipped += r.plots_skipped;

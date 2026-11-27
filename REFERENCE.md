@@ -187,11 +187,17 @@ a later plot fails. Exit status is 0 for completion, 1 for argument errors,
 The single-member batch engine writes to an exclusively created
 `<name>.gplot.partial.XXXXXX` file, flushes its original file descriptor, and
 atomically renames it on completion. Concurrent writers use separate temporary
-files; the last completed rename wins. Resume checks the header identity,
-memo, chunk index, and file bounds before skipping a plot.
+files. A writer can report a conflict if another process is publishing or
+growing the same path. Resume checks the header identity, memo, chunk index,
+and file bounds. If `grow` has extended the original plot, `plot --resume`
+and `batch --resume` preserve the completed group and all its members.
 Grouped construction keeps its resumable output at `<name>.gplot.partial`
 until the whole group is complete, then renames it without replacing an
 occupied final path. `grow` also removes the final name while extending a file.
+Resume interrupted growth with `grow` on the original final path. Use the
+saved `fill` job to change its reserved outputs. Independent plot filenames
+can share an ordinary fill destination. A migration reserves its destination
+for the saved job.
 A first `Ctrl-C` asks active work to stop safely; a second aborts immediately.
 GPU batch workers finish their current plot. A CPU worker can stop during
 member generation and regenerate that member on resume. Grouped construction
@@ -1577,8 +1583,8 @@ the reviewed bounds stop progress.
 Unknown costs or capacities block admission. Declared reservations must cover
 the entire workload; changing a flag to `bounded` does not measure that bound.
 Partial-proof calibration does not supply a full-proof solver reserve. GPU
-names and ordinals are not physical identities: supported CUDA/HIP selections
-report their PCI identity with `devices --verbose`. A shared GPU needs a
+names and ordinals cannot identify an adapter. `devices --verbose` reports the
+PCI identity when CUDA, HIP, Level Zero, or OpenCL exposes it. A shared GPU needs a
 complete conditional service envelope; it has no guaranteed preemption or
 isolation from another application's queues. Imported remote resource profiles
 can support forecasts but do not grant control over remote services.
@@ -2377,9 +2383,10 @@ On a worker, `compute join --offer-ram 8G` caps that launch. A background join
 remembers its launch options across service restarts. A later join can change
 the offer within the machine-wide ceilings set by `compute configure`.
 
-Use `compute join --lend-when idle` to admit new work after five seconds of
-observed low activity (CPU and, for GPU workers, GPU use at or below 10%).
-A missing activity reading keeps admission paused. Accepted tasks finish.
+Use `compute join --lend-when idle` to admit new work after five seconds
+with CPU activity at or below 10%. A worker lending a GPU also measures that
+adapter against the same threshold. A missing activity reading for an offered
+resource keeps admission paused. Accepted tasks finish.
 The default `available` policy uses current resource headroom. A machine set
 to `idle` with `compute configure` keeps that restriction on subsequent joins.
 `compute status --verbose` shows the selected launch policy with the saved
@@ -3053,18 +3060,22 @@ xchplot2 plot ... --devices 0,1 --shard-plot
 xchplot2 plot ... --devices 0,1 --shard-plot --host-bounce
 ```
 
-Sharding is experimental and GPU-only. Compare it with the independent work
-queue using [`bench`](#benchmarking) on your hardware.
+Sharding is experimental and GPU-only. Its replicated tables and distributed
+sort scratch have no per-shard peak model. Use the work queue for
+`--max-host-ram`, a nonzero `--max-vram`, an explicit `--vram-margin`, or
+`--check-vram on`. Sharding runs without a modeled VRAM reserve or peak check.
 
 `--strategy auto|work-queue|pipeline|shard` explicitly selects the strategy.
-Auto normally chooses the work queue; with multiple devices it chooses a
-pipeline if the smallest GPU's total capacity is below Tiny's base peak.
-This is a strategy heuristic; actual memory admission can still refuse it.
+Auto runs independent workers. A multi-device work queue reports and skips
+GPUs that cannot dispatch kernels or fit the selected tier and margin in
+measured free memory. With automatic tiers each GPU must fit at least Tiny.
+The remaining GPUs and selected CPU workers can continue.
 The pipeline requires two or three GPUs and assigns different stages to
 them. `--pipeline-plot` opts in directly, and
 `--pipeline-stage-tiers tiny:minimal` sets one tier per stage (two or three
-colon-separated `tiny` or `minimal` values). Pipeline plotting rejects
-`--max-host-ram`; select `--strategy work-queue` when a host-memory cap is needed.
+colon-separated `tiny` or `minimal` values). Each stage needs its full tier
+peak, backend sort scratch and VRAM margin. Use `--strategy work-queue` for
+`--max-host-ram` or `--check-vram on`.
 `--pipeline-depth N` controls the preallocated boundary-buffer count
 (default 2); increasing it uses more pinned host RAM. These strategy and
 stage controls apply to `plot` and `batch`. Remove `--prefer-peer-copy`
@@ -3144,6 +3155,14 @@ Minimal, and Tiny. Pinned is a separate manual tier, not a smaller automatic fal
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
+OpenCL plotting requires a live free-memory counter from the selected
+adapter. Supported sources are the AMD OpenCL free-memory extension, Intel
+Sysman for a matching PCI function, and on Windows the DXCore budget and
+usage counters for a matching adapter LUID. Automatic selection skips
+unmeasured devices and ambiguous OpenCL matches. `xchplot2 devices -v` also
+reports missing OpenCL kernel requirements (SPIR-V, Intel USM or fine-grained
+system SVM, and 64-bit atomics). Shared-memory counters support admission only.
+
 On Windows with the HIP backend, direct single-GPU plotting and its memory
 watchdog use the driver's reading for the plotting process. When sharing the
 Radeon with another application, `--max-vram SIZE` can bound a direct
@@ -3207,14 +3226,22 @@ xchplot2 plot -k 28 -n 10 -f <farmer-pk> -c <pool-address>
 # Put the spill somewhere specific (a fast NVMe, not the array).
 xchplot2 plot ... --temp-dir /mnt/nvme/xchplot2-spill
 
-# Cap the pinned+anonymous host peak yourself. Accepts 8G / 8192M /
-# raw bytes, or `min` for "spill everything this tier can".
+# Cap the batch's modeled host memory across its workers.
 xchplot2 plot ... --max-host-ram 8G
 xchplot2 plot ... --max-host-ram min
 
 # Prefer a clear refusal over a slower plot.
 xchplot2 plot ... --no-auto-spill
 ```
+
+A numeric `--max-host-ram` applies to the whole work queue. Native CPU workers
+share that budget with GPU workers. The persistent GPU pool can use fewer
+drain buffers, and streaming GPU tiers can also spill tables. A CPU-only
+job with `--max-host-ram min` runs one member at a time. Linux admission
+uses the memory available inside the process’s cgroup.
+The diagnostic `--sycl-cpu-test on` runs a device implementation on host
+memory and requires an uncapped test run. Use the native CPU backend for a
+RAM-limited CPU job.
 
 `--no-auto-spill` disables this automatic fallback. An explicit `--max-host-ram`
 budget still applies and can route tables to disk. Use `--auto-spill` to re-enable
@@ -3422,7 +3449,7 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 | `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
 | `--phase-timing on\|off` | Print stage times. Group jobs also report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
 | `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
-| `--check-vram on\|off` | Compare sampled driver use with the modeled budget in single-member plotting. Enabled by default for `bench`. | `POS2GPU_ASSERT_VRAM` |
+| `--check-vram on\|off` | Compare sampled driver use with the modeled budget for independent workers. Enabled by default for work-queue `bench`. | `POS2GPU_ASSERT_VRAM` |
 | `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
 | `--drain-slots N` | Use one to three pinned output slots in single-member streaming. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
 | `--spill-io-threads N` | Use one to 32 threads per single-member spill job. Default two. | `XCHPLOT2_SPILL_IO_THREADS` |

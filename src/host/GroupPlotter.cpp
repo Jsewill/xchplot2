@@ -3375,24 +3375,7 @@ struct Output
     bool published_plot2 = false;
     uint64_t charge() const { return sum(std::max({bytes, allocated, reservation}), auxiliary); }
 };
-std::optional<std::string> migration_publication_job(fs::path const& path)
-{
-    auto const name = file_io::path_text(path.filename()); constexpr std::string_view prefix = "grow-group-";
-    if (!name.starts_with(prefix) || name.size() != prefix.size() + 20 + 1 + 64 + 6 || !name.ends_with(".plot2") ||
-        name[prefix.size() + 20] != '-' || name.substr(prefix.size(), 20).find_first_not_of("0123456789") != std::string::npos) return {};
-    auto job = name.substr(prefix.size() + 21, 64); return group_grow::replot_digest(job) ? std::optional(std::move(job)) : std::nullopt;
-}
-void require_unmanaged_group_directory(fs::path const& directory)
-{
-    require(!group_grow::farming_metadata_namespace(directory),
-        "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 recovery namespace; use fill with its saved job");
-    for (auto const* name : {"grow-replot.plan", "grow-replot.plan.next"})
-    {
-        file_io::Stat info{};
-        require(file_io::inspect_link(group_grow::farming_metadata_path(directory, name), &info) && errno == ENOENT,
-            "standalone group writers cannot change a migration-managed directory; use fill with its saved job");
-    }
-}
+using group_grow::migration_publication_job;
 Output snapshot(fs::path const& path, uint64_t ordinal)
 {
     file_io::Stat info{};
@@ -6916,8 +6899,8 @@ struct DirectoryLock
 int rollover(Arguments const& args, Keys const& keys)
 {
     require(fs::is_directory(file_io::native_path(args.target)), "rollover destination directory must exist");
-    require_unmanaged_group_directory(args.target);
     DirectoryLock lock(args.target);
+    group_grow::require_unmanaged_group_directory(args.target, true);
     std::vector<Output> outputs;
     for (auto const& entry : fs::directory_iterator(file_io::native_path(args.target)))
     {
@@ -15562,10 +15545,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 publication_directories); }, farm->state.job_id,
             farm->metadata_directories.empty() ? std::optional<bool>{} : farm->metadata_directories.front()->legacy};
     }
+    std::map<fs::path, group_grow::farm::inventory_detail::Handle> named_locks;
     if (!farm) for (auto const& path : paths)
     {
-        require(!migration_publication_job(path), "named group writers cannot change an immutable migration publication");
-        require_unmanaged_group_directory(path.parent_path());
+        auto [at, first] = named_locks.try_emplace(fs::weakly_canonical(path.parent_path()));
+        if (first) at->second = group_grow::lock_unmanaged_group_output(path);
+        else group_grow::require_unmanaged_group_output(path);
     }
     require((keys && named.empty()) || (!farm && named.size() == paths.size()), "missing destination identities");
     auto const path_bindings = farm ? farm->construction_bindings(0) : std::vector<group_grow::ConstructionPathBinding>{};
@@ -22925,12 +22910,13 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         for (auto const& output : journal.state.queued) if (!output.ready) charge(output.batch, output.retirements);
         return debt;
     };
-    auto retire_output_source = [&](uint64_t batch, size_t source, bool predelete, auto progress_for, auto save_progress, auto early_check, auto target_check)
+    auto retire_output_source = [&](uint64_t batch, size_t source, bool predelete, auto output_for, auto save_progress, auto early_check, auto target_check)
     {
         auto const& plan = review.batches.at(size_t(batch));
         auto const source_index = review.sources.at(size_t(plan.first_source) + source); auto const& plot = inventory.plots.at(size_t(source_index));
         auto const& root = inventory.roots.at(plot.root); auto const claim = replot_claim_path(review.farm.job_id, source_index);
-        auto progress = progress_for(); if (progress.state == ReplotRetirement::retired) return;
+        auto progress_for = [&] { return output_for().retirements.at(source); };
+        if (progress_for().state == ReplotRetirement::retired) return;
         auto authorize = [&]
         {
             supervised_preflight();
@@ -22941,34 +22927,43 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             refresh_controls();
             if (controls.effective(size_t(plan.lane)) == "paused") throw ReplotWorkParked{};
             control_boundary(size_t(plan.lane), true); check();
-    };
-    supervised_preflight();
-    if (progress.state == ReplotRetirement::active)
-    {
-        recheck_replot_source(args, root, plot);
-        save_progress(ReplotCandidateProgress{ReplotRetirement::claim_intent, predelete});
-        authorize_retirement_configuration(source_index);
-        grow_failpoint("replot-retirement-intent");
-    }
-    if (progress_for().state == ReplotRetirement::claim_intent)
-    {
-        file_io::Stat held{};
-        bool const claimed = !file_io::inspect_link(file_io::native_path(root.path) / file_io::native_path(claim), &held);
-        recheck_replot_source(args, root, plot, claimed ? claim : "");
-        authorize();
-        (void)claim_replot_source(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args));
-        save_progress(ReplotCandidateProgress{ReplotRetirement::claimed, progress_for().predelete});
-        grow_failpoint("replot-retirement-claimed");
-    }
-    if (!replot_claim_missing(root, plot, review.farm.job_id, source_index))
-    {
-        // Reconcile the exact native object even if a namespace
-        // operation rolled back before the saved claimed revision.
-        (void)claim_replot_source(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args), true);
-        unlink_replot_claim(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args), authorize);
-    }
-    save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress_for().predelete});
-    record_retired(source_index);
+        };
+        auto check_replacement = [&]
+        {
+            if (progress_for().predelete) return;
+            // Registry retries and control checks may outlive the readiness
+            // observation. Fence this source's own ready object at the syscall.
+            auto const& output = output_for();
+            require(output.ready && journal.replicas.at(size_t(plan.lane)).available,
+                "mapped replacement is unavailable for source retirement");
+            audit_file(batch, final_path(batch), *output.ready, false, output.ready_identity);
+        };
+        supervised_preflight();
+        if (progress_for().state == ReplotRetirement::active)
+        {
+            recheck_replot_source(args, root, plot);
+            save_progress(ReplotCandidateProgress{ReplotRetirement::claim_intent, predelete});
+            authorize_retirement_configuration(source_index);
+            grow_failpoint("replot-retirement-intent");
+        }
+        bool const intent = progress_for().state == ReplotRetirement::claim_intent;
+        if (intent || !replot_claim_missing(root, plot, review.farm.job_id, source_index))
+        {
+            file_io::Stat held{};
+            bool const claimed = !file_io::inspect_link(file_io::native_path(root.path) / file_io::native_path(claim), &held);
+            if (intent) recheck_replot_source(args, root, plot, claimed ? claim : "");
+            // A durable claimed revision can survive a rolled-back rename.
+            if (intent || !claimed) authorize();
+            (void)claim_replot_source(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args), !intent, check_replacement);
+            if (intent)
+            {
+                save_progress(ReplotCandidateProgress{ReplotRetirement::claimed, progress_for().predelete});
+                grow_failpoint("replot-retirement-claimed");
+            }
+            unlink_replot_claim(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args), authorize, check_replacement);
+        }
+        save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress_for().predelete});
+        record_retired(source_index);
     };
     auto construct_output = [&](uint64_t index, std::vector<fs::path> const& scratch_paths, auto save_verified)
     {
@@ -23341,7 +23336,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     snapshot.finish();
                 }
                 for (size_t source = 0; source < queued().retirements.size(); ++source)
-                    retire_output_source(batch, source, false, [&] { return queued().retirements[source]; },
+                    retire_output_source(batch, source, false, queued,
                         [&](auto progress) { persist([&](auto& state) { auto& output = *std::find_if(state.queued.begin(), state.queued.end(), [&](auto const& value) { return value.batch == batch; }); output.retirements[source] = progress; }); },
                         [] {}, [&](bool) { queue_target(batch, false); });
                 auto const output = queued(); save_completion(batch, *output.ready, output.ready_identity, output.full_proof_validated, true);
@@ -23413,7 +23408,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                             target_route(source_options(plot)) ? published_allowance : PublishedPlotAllowance{}, false, &registry_index);
                         (void)snapshot.check(inventory.roots.at(plot.root), plot); snapshot.finish();
                     });
-                retire_output_source(batch, source, true, [&] { return queued().retirements[source]; },
+                retire_output_source(batch, source, true, queued,
                     [&](auto progress) { persist([&](auto& state) { auto& output = *std::find_if(state.queued.begin(), state.queued.end(),
                         [&](auto const& value) { return value.batch == batch; }); output.retirements[source] = progress; }); }, early_admit, [&](bool predelete) { fresh_target(predelete); });
             }
@@ -23543,7 +23538,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             std::function<void()> early_admission;
             auto retire = [&](size_t source, bool predelete)
             {
-                retire_output_source(index, source, predelete, [&] { return journal.state.retirements[source]; },
+                retire_output_source(index, source, predelete, [&]() -> ReplotJournal const& { return journal.state; },
                     [&](auto progress) { persist([&](auto& state) { state.retirements[source] = progress; }); }, [&] { early_admission(); }, [&](bool early)
                     { service_retry("waiting-farming-confirmation", [&] { fresh_target(early); }); });
             };
@@ -24128,6 +24123,8 @@ int run_farming(Arguments args)
     std::optional<fs::file_time_type> checked_pool_selection;
     auto check_pool_workers = std::chrono::steady_clock::time_point::max();
     std::future<bool> selected_workers;
+    std::set<std::pair<uint8_t, uint8_t>> probed_shapes;
+    std::optional<std::pair<uint8_t, uint8_t>> initial_offer_shape;
     if (!args.plan_only && args.automatic_compute && pos2gpu::optional_fill_pool(args))
     {
         // Plan and recover with the job's local allowance. The construction attempt
@@ -24143,6 +24140,7 @@ int run_farming(Arguments args)
             try_other_compute = true;
             if (use_selected_compute)
             {
+                initial_offer_shape.emplace(uint8_t(args.k.value_or(18)), uint8_t(args.strength.value_or(2)));
                 std::error_code error;
                 auto const stamp = fs::last_write_time(file_io::native_path(args.pool_directory), error);
                 if (!error) checked_pool_selection = stamp;
@@ -24544,48 +24542,82 @@ int run_farming(Arguments args)
         auto attach_compute = std::make_shared<std::atomic<bool>>(false);
         std::function<bool()> first_pool_selected;
 #ifdef XCHPLOT2_GROUP_COMMANDS
-        if (!use_selected_compute && args.command == "fill" && args.compute_mode == "auto" && !args.automatic_compute && args.pool_broker.empty() &&
-            !args.replot && !args.protected_resources &&
+        if (pos2gpu::optional_fill_pool(args) && !args.automatic_compute && args.pool_broker.empty() &&
             sum(args.max_ram, args.compute_reserved_ram) > pos2gpu::ComputeSession::memory_bytes + (32ULL << 20))
         {
-            auto directory = args.pool_directory.empty() ? group_grow::pool::pool_directory() : file_io::native_path(args.pool_directory);
-            // Enrollment publishes profiles atomically and touches the primary directory for a changed selection.
-            first_pool_selected = [directory, &checked_pool_selection, &check_pool_workers, &selected_workers, &args, cancelled] {
-                using Clock = std::chrono::steady_clock;
-                std::error_code error;
-                auto current = fs::last_write_time(directory, error);
-                if (selected_workers.valid())
-                {
-                    if (selected_workers.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
-                    bool const same_selection = !error && checked_pool_selection == current;
-                    try { if (selected_workers.get() && same_selection) return true; }
-                    catch (std::exception const& issue)
-                    { if (same_selection && args.verbose) std::osyncstream(std::cerr) << "[fill] compute worker inspection failed: " << issue.what() << '\n'; }
-                    if (same_selection)
-                    {
-                        check_pool_workers = Clock::now() + std::chrono::seconds(5);
-                        return false;
-                    }
-                }
-                if (error) { checked_pool_selection.reset(); return false; }
-                if (checked_pool_selection == current && Clock::now() < check_pool_workers) return false;
-                checked_pool_selection = current; check_pool_workers = Clock::time_point::max();
+            std::set<std::pair<uint8_t, uint8_t>> shapes;
+            for (size_t lane = 0; lane < farm->lanes.size(); ++lane)
+            {
+                if (!present[lane] || !farm->maximum(args, lane)) continue;
+                auto const& member = watched->directories[lane];
+                auto const ordinal = farm->lanes[lane].ordinal;
+                auto add_shape = [&](auto const& config) { shapes.emplace(config.k, config.strength); };
+                add_shape(group_grow::farming_cohort(*watched, member, ordinal).config);
+                for (auto const& cohort : member.cohorts)
+                    if (cohort.first_file > ordinal) add_shape(cohort.config);
+                if (member.layout_first > ordinal && member.layout.files) add_shape(member.grant_config.value_or(watched->config));
+            }
+            // A saved plan can supply the actual shape after the initial local offer was sized.
+            if (initial_offer_shape)
+            {
                 try
                 {
-                    if (!pos2gpu::saved_compute_available(directory)) return false;
-                    auto selected = args; selected.cancelled = cancelled;
-                    pos2gpu::restore_group_compute_request(selected);
-                    pos2gpu::configure_group_compute(selected);
-                    if (!selected.automatic_compute) return false;
-                    if (selected.local_compute || selected.pool_offer_ram) return true;
-                    // A capped local offer can make this a remote-only session. Keep producing
-                    // locally until an eligible worker is visible, without recycling construction.
-                    selected_workers = std::async(std::launch::async, pos2gpu::selected_plotting_worker_available, std::move(selected));
+                    for (auto const& shape : shapes) if (shape != *initial_offer_shape)
+                    {
+                        auto selected = args; selected.k = shape.first; selected.strength = shape.second;
+                        pos2gpu::restore_group_compute_request(selected);
+                        pos2gpu::configure_group_compute(selected);
+                        if (!selected.local_compute && !selected.pool_offer_ram) { use_selected_compute = false; break; }
+                    }
                 }
-                catch (std::exception const& issue)
-                { if (args.verbose) std::osyncstream(std::cerr) << "[fill] selected compute pool unavailable: " << issue.what() << '\n'; }
-                return false;
-            };
+                catch (std::exception const& e)
+                {
+                    use_selected_compute = false;
+                    if (args.verbose) std::cerr << "[fill] selected compute pool unavailable: " << e.what() << '\n';
+                }
+                if (use_selected_compute) probed_shapes = shapes;
+                else checked_pool_selection.reset();
+                initial_offer_shape.reset();
+            }
+            if (!use_selected_compute && !shapes.empty())
+            {
+                auto directory = args.pool_directory.empty() ? group_grow::pool::pool_directory() : file_io::native_path(args.pool_directory);
+                // Enrollment publishes profiles atomically and touches the primary directory for a changed selection.
+                first_pool_selected = [directory, shapes, &probed_shapes, &checked_pool_selection, &check_pool_workers, &selected_workers, &args, cancelled] {
+                    using Clock = std::chrono::steady_clock;
+                    std::error_code error;
+                    auto current = fs::last_write_time(directory, error);
+                    if (selected_workers.valid())
+                    {
+                        if (selected_workers.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+                        bool const same_selection = !error && checked_pool_selection == current && probed_shapes == shapes;
+                        try { if (selected_workers.get() && same_selection) return true; }
+                        catch (std::exception const& issue)
+                        { if (same_selection && args.verbose) std::osyncstream(std::cerr) << "[fill] compute worker inspection failed: " << issue.what() << '\n'; }
+                        if (same_selection)
+                        {
+                            check_pool_workers = Clock::now() + std::chrono::seconds(5);
+                            return false;
+                        }
+                    }
+                    if (error) { checked_pool_selection.reset(); return false; }
+                    if (checked_pool_selection == current && probed_shapes == shapes && Clock::now() < check_pool_workers) return false;
+                    checked_pool_selection = current; probed_shapes = shapes; check_pool_workers = Clock::time_point::max();
+                    try
+                    {
+                        if (!pos2gpu::saved_compute_available(directory)) return false;
+                        auto selected = args; selected.cancelled = cancelled;
+                        pos2gpu::restore_group_compute_request(selected);
+                        pos2gpu::configure_group_compute(selected);
+                        if (!selected.automatic_compute) return false;
+                        // Keep the active local producer until the selected brokers have room for the job.
+                        selected_workers = std::async(std::launch::async, pos2gpu::selected_plotting_worker_available, std::move(selected), shapes);
+                    }
+                    catch (std::exception const& issue)
+                    { if (args.verbose) std::osyncstream(std::cerr) << "[fill] selected compute pool unavailable: " << issue.what() << '\n'; }
+                    return false;
+                };
+            }
         }
 #endif
         auto next_check = std::make_shared<std::atomic<int64_t>>(0);
@@ -25101,10 +25133,9 @@ int run(Arguments const& supplied)
     if (args.directory_farm) return run_farming(args);
     std::optional<Keys> keys;
     if (!args.plan_only && (key_options || args.group_members || !args.destinations.empty())) keys.emplace(args);
-    require(!migration_publication_job(args.target), "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
     if (!args.destinations.empty()) return multiple_destinations(args, &*keys);
     if (args.group_members) return rollover(args, *keys);
-    require_unmanaged_group_directory(args.target.parent_path());
+    auto const writer_lock = group_grow::lock_unmanaged_group_output(args.target);
     require(fs::is_directory(file_io::native_path(args.target.parent_path())), "destination directory must exist");
     bool const exists = publication::exists(args.target);
     require(!exists || args.resume, "destination exists; use --resume to continue it");
@@ -25173,7 +25204,10 @@ int pos2gpu::run_group(GroupOptions const& options)
 
 #ifdef XCHPLOT2_GROUP_COMMANDS
 void pos2gpu::check_group_output_directory(std::filesystem::path const& directory)
-{ require_unmanaged_group_directory(directory); }
+{ group_grow::require_unmanaged_group_directory(directory); }
+
+void pos2gpu::check_group_output_path(std::filesystem::path const& path)
+{ group_grow::require_unmanaged_group_output(path); }
 
 pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& entries,
     BatchOptions const& options, GroupOptions args)
@@ -25191,8 +25225,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
         validate_batch_entry(entry);
         require(entry.grouped && !entry.raw, "grouped and single-member/raw jobs must use separate manifests");
         fs::path const path = fs::absolute(file_io::native_path(entry.out_dir) / file_io::native_path(entry.out_name)).lexically_normal();
-        require(!migration_publication_job(path), "batch cannot write a canonical immutable migration publication");
-        require_unmanaged_group_directory(path.parent_path());
+        group_grow::require_unmanaged_group_output(path);
         require(outputs.emplace(path, &entry).second, "duplicate grouped output path");
         if (named.empty()) args.target = path;
         else args.destinations.push_back(path);

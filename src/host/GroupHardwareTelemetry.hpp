@@ -79,6 +79,7 @@ class HardwareTelemetry
         using Device = void*;
         using QueryCount = int (*)(unsigned*);
         using GetDevice = int (*)(unsigned, Device*);
+        using PciDevice = int (*)(char const*, Device*);
         using GetUtil = int (*)(Device, Util*);
         using GetMemory = int (*)(Device, Memory*);
         using GetSensor = int (*)(Device, unsigned, unsigned*);
@@ -89,6 +90,7 @@ class HardwareTelemetry
         }
         QueryCount count = symbol<QueryCount>("nvmlDeviceGetCount_v2");
         GetDevice device = symbol<GetDevice>("nvmlDeviceGetHandleByIndex_v2");
+        PciDevice pci_device = symbol<PciDevice>("nvmlDeviceGetHandleByPciBusId_v2");
         GetUtil utilization = symbol<GetUtil>("nvmlDeviceGetUtilizationRates");
         GetMemory memory = symbol<GetMemory>("nvmlDeviceGetMemoryInfo");
         GetSensor clock = symbol<GetSensor>("nvmlDeviceGetClockInfo");
@@ -131,33 +133,23 @@ class HardwareTelemetry
 #endif
   public:
     // An unavailable sensor cannot establish an idle interval.
-    std::optional<unsigned> gpu_busy_percent()
+    std::optional<unsigned> gpu_busy_percent(std::string const& adapter)
     {
-        std::optional<unsigned> peak;
-        auto observe = [&](unsigned busy) { if (busy <= 100) peak = std::max(peak.value_or(0), busy); };
+        if (adapter.empty()) return {};
 #ifdef __linux__
-        unsigned count = 0;
-        if (nvml_.ready && nvml_.utilization && !nvml_.count(&count))
-            for (unsigned i = 0; i < count; ++i)
-            {
-                Nvml::Device device{}; Nvml::Util usage{};
-                if (nvml_.device(i, &device) || nvml_.utilization(device, &usage)) return {};
-                observe(usage.gpu);
-            }
-        std::error_code ec;
-        for (auto const& card : std::filesystem::directory_iterator("/sys/class/drm", ec))
-        {
-            auto name = card.path().filename().string();
-            if (!name.starts_with("card") || name.size() <= 4 || name.find_first_not_of("0123456789", 4) != name.npos) continue;
-            std::string vendor;
-            if (!(std::ifstream(card.path() / "device/vendor") >> vendor)) continue;
-            if (vendor == "0x10de" && count && peak) continue; // Already covered by NVML.
-            if (vendor != "0x10de" && vendor != "0x1002" && vendor != "0x8086") continue;
-            auto busy = number(card.path() / "device/gpu_busy_percent");
-            if (!busy || *busy > 100) return {};
-            observe(unsigned(*busy));
-        }
+        if (!adapter.starts_with("pci:")) return {};
+        auto const address = adapter.substr(4);
+        if (address.size() != 12 || address[4] != ':' || address[7] != ':' || address[10] != '.' ||
+            address.find_first_not_of("0123456789abcdefABCDEF:.") != address.npos) return {};
+        Nvml::Device device{};
+        Nvml::Util usage{};
+        if (nvml_.ready && nvml_.pci_device && nvml_.utilization &&
+            !nvml_.pci_device(address.c_str(), &device) && !nvml_.utilization(device, &usage) && usage.gpu <= 100)
+            return usage.gpu;
+        auto busy = number(std::filesystem::path("/sys/bus/pci/devices") / address / "gpu_busy_percent");
+        if (busy && *busy <= 100) return unsigned(*busy);
 #elif defined(_WIN32)
+        std::wstring const prefix(adapter.begin(), adapter.end());
         if (!gpu_counters_) gpu_counters_.emplace();
         auto& pdh = *gpu_counters_;
         if (!pdh.counter || pdh.collect(pdh.query) != ERROR_SUCCESS) return {};
@@ -167,6 +159,7 @@ class HardwareTelemetry
         if (pdh.values(pdh.counter, PDH_FMT_DOUBLE, &size, &count, buffer.data()) != ERROR_SUCCESS) return {};
         // Windows supplies one counter per process and engine. Work from two
         // processes on the same engine contributes to the same utilization.
+        std::optional<unsigned> peak;
         std::map<std::wstring_view, double> engines;
         for (DWORD i = 0; i < count; ++i)
         {
@@ -174,15 +167,18 @@ class HardwareTelemetry
             if (!buffer[i].szName) continue;
             std::wstring_view name(buffer[i].szName);
             auto luid = name.find(L"luid_");
-            if (luid == name.npos) continue;
+            if (luid == name.npos || name.size() - luid < prefix.size() ||
+                ::CompareStringOrdinal(name.data() + luid, int(prefix.size()), prefix.data(),
+                                       int(prefix.size()), TRUE) != CSTR_EQUAL) continue;
             if ((value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA) ||
                 !(value.doubleValue >= 0 && value.doubleValue <= 100)) return {};
             auto& engine = engines[name.substr(luid)];
             engine = std::min(100., engine + value.doubleValue);
-            observe(unsigned(std::ceil(engine)));
+            peak = std::max(peak.value_or(0), unsigned(std::ceil(engine)));
         }
-#endif
         return peak;
+#endif
+        return {};
     }
     void add(StorageDevice const& device)
     {

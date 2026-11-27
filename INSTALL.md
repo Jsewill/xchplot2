@@ -52,9 +52,10 @@ and known limitations.
 
 ARM64 includes CUDA (Linux SBSA), HIP, Level Zero, and OpenCL backends.
 OpenCL devices must support SPIR-V, Intel USM or fine-grained system SVM,
-and 64-bit atomics. A bundled backend does not supply a GPU driver: each
-device needs a driver for the host architecture. GPU plotting on ARM64
-remains experimental.
+and 64-bit atomics. Plotting also needs an identifiable adapter with a
+supported free-memory counter. Each device needs a driver for the host
+architecture. GPU plotting on ARM64 remains experimental. See
+[memory requirements](REFERENCE.md#memory-requirements).
 
 The experimental Windows x86-64 `sycl.zip` includes NVIDIA, AMD, and Intel
 backends together. Extract it and run `.\bin\xchplot2.exe devices`; keep the
@@ -72,8 +73,8 @@ limitations.
 The experimental Windows ARM64 ZIP requires Windows 11 ARM64. It includes
 CUDA 13.4.2 (Turing and newer), Level Zero, and OpenCL, with native ARM64
 runtime libraries and the same plotting features. Each backend requires a
-compatible ARM64 graphics driver. OpenCL has the SPIR-V, USM/SVM, and 64-bit
-atomic requirements described above. AMD's Windows HIP SDK does not supply
+compatible ARM64 graphics driver. OpenCL has the same SPIR-V, USM/SVM, 64-bit
+atomic and live free-memory requirements described above. AMD's Windows HIP SDK does not supply
 an ARM64 runtime, so this archive does not include HIP. GPU plotting remains
 experimental.
 
@@ -259,7 +260,12 @@ the system package manager itself.
 Use `./scripts/install-deps.sh --gpu nvidia` or `--gpu amd` to select that
 vendor's toolchain. Automatic setup also includes detected Intel hardware.
 Pass `--level-zero on` or `--level-zero off` to the installer to override
-its Intel selection. Its other build options include `--cuda-root DIR`,
+its Intel selection. On NVIDIA systems, `--cuda-root DIR` uses an existing
+toolkit containing `bin/nvcc` and skips CUDA package installation. On native
+Arm64, apt and dnf use NVIDIA's SBSA repository when installing CUDA on a
+supported distribution. Fedora ARM64 needs an existing toolkit or a configured
+repository that supplies `cuda-toolkit`. Jetson users can supply their JetPack toolkit.
+Other build options include
 `--acpp-prefix DIR` and `--acpp-ref REF`. Use `--rebuild-acpp` to apply a new
 selection to an existing installation. Cargo's automatic AdaptiveCpp build
 accepts `WITH_LEVEL_ZERO_BACKEND=ON` or `OFF`. For CMake use
