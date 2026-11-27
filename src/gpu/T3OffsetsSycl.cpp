@@ -5,6 +5,7 @@
 // fine at this size — if local-memory spills ever bite, switch to a USM
 // upload analogous to the CUDA cudaMemcpyToSymbolAsync path.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "gpu/MatchKernelCommon.cuh"
 #include "gpu/SyclBackend.hpp"
 #include "gpu/T3Offsets.cuh"
@@ -53,7 +54,7 @@ namespace {
 //     meta/xbits, runs the pairing AES + test + Feistel + output write.
 //     Fully convergent — every thread does exactly one pairing.
 //
-// Default-on (POS2GPU_T3_TWOPHASE=0 disables). Tiled one bucket at a
+// Tiled one bucket at a
 // time so the candidate scratch stays small (~1 GB at k=28) and the
 // path works regardless of card size. Output order still races on the
 // atomic, which is fine — T3 output is sorted by proof_fragment
@@ -92,10 +93,7 @@ namespace {
     size_t const blocks_x = static_cast<size_t>(
         (l_count_max + threads - 1) / threads);
 
-    bool const dbg = [] {
-        char const* v = std::getenv("POS2GPU_T3_TWOPHASE_DEBUG");
-        return v && v[0] == '1';
-    }();
+    bool const dbg = pos2gpu::plot_runtime_options().gpu_trace;
 
     // Per-bucket candidate scratch: {u32 l, u32 r} per pair. The test filter
     // passes one in num_match_keys candidates. Shared sizing keeps headroom
@@ -342,10 +340,7 @@ namespace {
     size_t const blocks_x = static_cast<size_t>(
         (l_count_max + threads - 1) / threads);
 
-    bool const dbg = [] {
-        char const* v = std::getenv("POS2GPU_T3_TWOPHASE_DEBUG");
-        return v && v[0] == '1';
-    }();
+    bool const dbg = pos2gpu::plot_runtime_options().gpu_trace;
 
     uint64_t const cand_cap = twophase_candidate_capacity(out_capacity, num_buckets_in_range, num_match_keys);
     auto* scratch_p = sycl_backend::acquire_twophase_scratch(q, cand_cap);
@@ -519,23 +514,6 @@ namespace {
     return overflowed == 0;
 }
 
-bool t3_twophase_enabled()
-{
-    // Default ON: ncu measured the single-kernel path at ~61% speed-of-
-    // light (latency-bound, ~12.5/32 lanes active from the divergent
-    // r-loop around the 32-round pairing AES + Feistel); the two-phase
-    // split fixes the divergence and chains per-bucket ops through
-    // events. POS2GPU_T3_TWOPHASE=0 falls back to the single-kernel
-    // path — as does a candidate-scratch overflow, or a scratch that will
-    // not fit the queue's VRAM grant. Never a silent drop of pairs; the
-    // fallback path is correct for any input.
-    static bool const enabled = [] {
-        char const* v = std::getenv("POS2GPU_T3_TWOPHASE");
-        return !(v && v[0] == '0');
-    }();
-    return enabled;
-}
-
 } // namespace
 
 void launch_t3_match_all_buckets(
@@ -575,7 +553,7 @@ void launch_t3_match_all_buckets(
     // wrong rows in Phase B). Fall through to the single-kernel path
     // beyond that — and on candidate-scratch overflow (skewed buckets),
     // rewind the output counter and redo the range single-kernel.
-    if (t3_twophase_enabled() && out_capacity <= UINT32_MAX) {
+    if (out_capacity <= UINT32_MAX) {
         uint64_t saved_count = 0;
         q.memcpy(&saved_count, d_out_count, sizeof(uint64_t)).wait();
         if (run_t3_match_twophase(
@@ -714,7 +692,7 @@ void launch_t3_match_section_pair(
 
     // Two-phase split, on by default (Minimal-tier path). u32 gate and
     // overflow fallback — see launch_t3_match_all_buckets.
-    if (t3_twophase_enabled() && out_capacity <= UINT32_MAX) {
+    if (out_capacity <= UINT32_MAX) {
         uint64_t saved_count = 0;
         q.memcpy(&saved_count, d_out_count, sizeof(uint64_t)).wait();
         if (run_t3_match_section_pair_twophase(

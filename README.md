@@ -132,7 +132,8 @@ plotting host to start its broker. The plotter generates members locally
 while workers generate other members of the same job.
 
 1. On a worker, run `xchplot2 compute join`. Add `--background` to keep
-   lending after closing the terminal and at future logins.
+   lending after closing the terminal and at future logins. Add `--lend-when idle`
+   to wait for low CPU and GPU activity before taking new tasks.
 2. One eligible pool is selected automatically on first use. If several are
    available, choose with `xchplot2 compute join --tui`, or run
    `xchplot2 compute discover` and pass `--pool ID`.
@@ -148,7 +149,9 @@ minimum with `--join-policy`. The stricter setting wins.
 
 A single `fill` can use the local machine and workers from several pools at
 once. On the plotting machine, run `xchplot2 compute plotting add-pool ID`
-for each pool. A running pooled fill picks up the change. Use
+for each pool. In the live dashboard, press `a`, then `b`, select a pool and
+press `s` to change its plotting subscription. A local fill can attach its
+first pool at a recoverable boundary when its memory budget permits. Use
 `compute plotting remove-pool ID` to stop assigning new work to that pool.
 
 For one group, one drive or a whole farm, the scheduler aims to finish the
@@ -218,7 +221,7 @@ estimates.
 | Guide | Contents |
 |---|---|
 | [Installation](INSTALL.md) | Dependencies, containers, Cargo/CMake, Windows and WSL2 |
-| [Command reference](REFERENCE.md) | All commands, configuration, devices, memory, environment variables, troubleshooting |
+| [Command reference](REFERENCE.md) | All commands, configuration, devices, memory, plotting controls and troubleshooting |
 | [Benchmark results](BENCHMARKS.md) | Dated measurements, methodology, and memory use |
 | [Contributing](CONTRIBUTING.md) | Architecture, local tests, CI, and contribution conventions |
 | [Compatibility and reference tools](contrib/pos2-pr118/README.md) | Upstream compatibility, independent checks, and the experimental reader extension |

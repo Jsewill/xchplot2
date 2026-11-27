@@ -1,3 +1,4 @@
+#include "runtime_options.hpp"
 #include "group_commands.hpp"
 #include "device_options.hpp"
 #include "host/GroupHarvesterProfile.hpp"
@@ -6,7 +7,6 @@
 #include "host/GroupFarmMetadata.hpp"
 #include "host/GroupPublication.hpp"
 #ifdef XCHPLOT2_GROUP_COMMANDS
-#include "host/ComputeSession.hpp"
 #include "host/NumaTopology.hpp"
 #include "gpu/DeviceIds.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -47,13 +47,18 @@ uint64_t product(uint64_t a, uint64_t b)
 { require(!b || a <= UINT64_MAX / b, "byte count overflow"); return a * b; }
 void resolve_group_devices(pos2gpu::GroupOptions& result)
 {
-    if (result.devices.empty()) return;
+    if (result.devices.empty())
+    {
+        require(result.automatic_local_compute || !result.device_set, "--compute-local off conflicts with selected local devices");
+        return;
+    }
     pos2gpu::BatchOptions selection;
     require(pos2gpu::parse_devices_arg(result.devices, selection), "invalid --devices selection");
     // Backend-wide selectors also describe remote-only work on a machine
     // with no matching local GPU, or with several NUMA nodes.
-    if (!result.automatic_local_compute && result.compute_mode != "off" && selection.device_ids.empty() && selection.cpu_node_ids.empty())
+    if (!result.automatic_local_compute && result.compute_mode != "off")
     {
+        require(selection.device_ids.empty() && selection.cpu_node_ids.empty(), "--compute-local off conflicts with selected local devices");
         result.backend = selection.use_all_devices ? (selection.cpu_selected() ? "auto" : "gpu") : "cpu";
         result.backend_set = true; return;
     }
@@ -221,7 +226,7 @@ void reference_help()
         "  -r, --resume              continue/recover an existing destination\n"
         "  --capacity-bytes N        logical destination cap; default filesystem capacity\n"
         "  --headroom-bytes N        filesystem bytes left free, default 67108864\n"
-        "  -M, --max-ram N           modeled app buffer budget in bytes, default available RAM\n"
+        "  -M, --max-host-ram N           modeled app buffer budget in bytes, default available RAM\n"
         "  --window-bytes N          fixed I/O window; default auto up to 16777216\n"
         "  -j, --workers N           shared plotting CPU budget, default available CPU count\n"
         "  --batch-members N         maximum additions per rewrite, default fits available RAM\n"
@@ -249,7 +254,7 @@ void reference_help()
         "  --pool-frame-bytes N      bounded transport window, default 1048576\n"
         "  --pool-codec-ram auto|N    optional final codec partition, default auto; 0 disables\n"
         "  --pool-listen HOST:PORT --pool-advertise HOST:PORT  offer local compute to all owners\n"
-        "  --offer-ram N             local worker partition within --max-ram, in bytes\n"
+        "  --offer-ram N             local worker partition within --max-host-ram, in bytes\n"
         "  --offer-cpus N            CPU threads this machine offers to the pool\n"
         "  --offer-vram N            GPU memory this machine offers, in bytes\n"
         "  --offer-slots N           concurrent local worker tasks, 0 selects the default\n"
@@ -267,7 +272,7 @@ void reference_help()
 }
 } // namespace
 
-void pos2gpu::configure_group_compute(GroupOptions& result)
+void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
 {
 #ifdef XCHPLOT2_GROUP_COMMANDS
     require(result.automatic_local_compute || (result.local_devices.empty() && result.producer_cpu_affinity.empty() &&
@@ -298,13 +303,13 @@ void pos2gpu::configure_group_compute(GroupOptions& result)
     result.compute_requested = static_cast<GroupComputeOptions const&>(result);
     result.compute_requested_backend = result.backend;
 #ifdef XCHPLOT2_GROUP_COMMANDS
-    if (result.save_profile.empty() || !result.local_devices.empty() || result.replot) prepare_group_compute(result);
+    if (result.save_profile.empty() || !result.local_devices.empty() || result.replot) prepare_group_compute(result, use_saved_pool);
     if (result.local_compute && !result.workers) result.workers = std::clamp(group_grow::profile_detail::logical_cpus(), 1u, 1024u);
 #endif
     if (!result.pool_offer_slots) result.pool_offer_slots = 1;
     bool const pool_options = !result.pool_owner.empty() || !result.pool_ca.empty() || !result.pool_cert.empty() ||
         !result.pool_key.empty() || !result.pool_listen.empty() || !result.pool_advertise.empty() ||
-        result.pool_offer_ram || result.pool_offer_cpus || result.pool_offer_vram || !result.pool_codec_auto;
+        result.pool_offer_ram || result.pool_offer_cpus || result.pool_offer_vram || result.pool_codec_ram;
     require(!pool_options || !result.pool_broker.empty() || result.local_compute, command.empty() ? "network compute options require --pool-broker" : "network compute options require --compute-broker");
     if (!result.pool_broker.empty() || result.local_compute)
     {
@@ -439,7 +444,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                     key == "--harvester" || key == "--farm-adapter" || key == "--chia-root" || key == "--chia-executable")) ||
                 (action && (key == "--destination" || key == "--policy-only" || key == "--no-policy-only" ||
                     key == "--from-plan" || key == "-F")) || key == "--manifest" ||
-                key == "--max-ram" || key == "-M" || key == "--json" || key == "--no-json" ||
+                key == "--max-host-ram" || key == "-M" || key == "--json" || key == "--no-json" ||
                 key == "--quiet" || key == "--no-quiet" || key == "-q" || key == "--verbose" || key == "--no-verbose" || key == "-v",
                 action ? "farm control accepts only one job selector, --destination, --policy-only and display or memory controls" :
                     "farm status accepts a job selector, display or memory controls, and explicit --live query inputs");
@@ -477,7 +482,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 (inventory && (key == "--resource-setting" || key == "--save-profile")) ||
                 (inventory && (key == "--farm-adapter" || key == "--farm-adapter-timeout-ms")) ||
                 (metadata_only && (key == "--from-plan" || key == "-F" || key == "--manifest")) ||
-                key == "--json" || (!calibration_worker && (key == "--max-ram" || key == "-M" || key == "--no-json" ||
+                key == "--json" || (!calibration_worker && (key == "--max-host-ram" || key == "-M" || key == "--no-json" ||
                 key == "--quiet" || key == "--no-quiet" || key == "-q" || key == "--verbose" || key == "--no-verbose" || key == "-v")),
                 "saved metadata, joint assessment and calibration modes accept only their explicit inputs and controls");
             auto const values = group_option_values(key);
@@ -488,6 +493,12 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     {
         std::string key = argv[i];
         if (literal) { destination(key); continue; }
+        if ((command == "fill" || command == "plan" || command == "grow" || command == "plot" || command == "batch" || command.empty()) &&
+            group_runtime_option(key))
+        {
+            require(i + 1 < argc, "missing value for " + key);
+            set_plot_runtime_option(key, argv[++i]); continue;
+        }
         if (key == "--") { literal = true; continue; }
         if (!command.empty() && key.starts_with("--compute-")) key.replace(2, 8, "pool-");
         if (key == "--help" && command.empty()) { reference_help(); std::exit(0); }
@@ -692,7 +703,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 require(result.capacity > 0, "--capacity-bytes must be positive");
             }
             else if (key == "--leave-free" || key == "--headroom-bytes") { result.headroom = number(value.c_str(), argv[i - 1]); result.headroom_set = true; }
-            else if (key == "--max-ram" || key == "-M")
+            else if (key == "--max-host-ram" || key == "-M")
             { result.max_ram = result.max_ram_limit = number(value.c_str(), argv[i - 1]); result.max_ram_set = true; }
             else if (key == "--window-bytes") { result.window = number(value.c_str(), argv[i - 1]); result.window_set = true; }
             else if (key == "--workers" || key == "-j")
@@ -732,7 +743,11 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 result.checkpoint_bytes = result.checkpoint_set ? number(value.c_str(), argv[i - 1]) :
                     pos2gpu::GroupOptions::default_checkpoint_bytes;
             }
-            else if (key == "--backend") { result.backend = value; result.backend_set = true; result.devices.clear(); }
+            else if (key == "--backend")
+            {
+                result.backend = value; result.backend_set = true;
+                if (!result.devices.empty()) { result.device_set = false; result.devices.clear(); }
+            }
             else if (key == "--device") { result.device = number(value.c_str(), argv[i - 1]); result.device_set = true; result.devices.clear(); }
             else if (key == "--devices" || key == "-d")
             {
@@ -837,8 +852,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             }
             result.target.clear();
         }
-        require(result.max_ram >= 16 * mib, command.empty() ? "--max-ram must be at least 16 MiB (16777216 bytes)" :
-            "--max-host-ram must be at least 16 MiB (16M)");
+        require(result.max_ram >= 16 * mib, "--max-host-ram must be at least 16 MiB (16777216 bytes)");
         require(!result.quiet || !result.verbose, "--quiet and --verbose are mutually exclusive");
         result.plan_only = result.replot_status;
         result.resume = result.directory_farm = true; return result;
@@ -851,8 +865,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     {
         require(command == "plan" && !result.replot && (!result.target.empty() || result.discover_farm || !result.farm_configs.empty()),
             "plan --inventory requires farm roots or --discover-farm");
-        require(result.max_ram >= 16 * mib, command.empty() ? "--max-ram must be at least 16 MiB (16777216 bytes)" :
-            "--max-host-ram must be at least 16 MiB (16M)");
+        require(result.max_ram >= 16 * mib, "--max-host-ram must be at least 16 MiB (16777216 bytes)");
         require(!result.quiet || !result.verbose, "--quiet and --verbose are mutually exclusive");
         result.directory_farm = true;
         return result;
@@ -884,8 +897,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         require(result.assess_jobs || result.calibrate || (result.from_plan.empty() != result.manifest.empty()),
             "--metadata-only requires one saved PLAN or --manifest FILE");
         require(!result.quiet || !result.verbose, "--quiet and --verbose are mutually exclusive");
-        require(result.max_ram >= 16 * mib, command.empty() ? "--max-ram must be at least 16 MiB (16777216 bytes)" :
-            "--max-host-ram must be at least 16 MiB (16M)");
+        require(result.max_ram >= 16 * mib, "--max-host-ram must be at least 16 MiB (16777216 bytes)");
         result.directory_farm = true;
         if (result.calibrate)
         {
@@ -1033,8 +1045,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             "fresh external construction requires --temp-dir PATH or --destination-temp on");
     require(result.fixtures.empty() || result.backend != "gpu", "fixtures cannot use a GPU producer");
     require(result.window > 0, "--window-bytes must be greater than zero bytes");
-    require(result.max_ram >= 16 * mib, command.empty() ? "--max-ram must be at least 16 MiB (16777216 bytes)" :
-        "--max-host-ram must be at least 16 MiB (16M)");
+    require(result.max_ram >= 16 * mib, "--max-host-ram must be at least 16 MiB (16777216 bytes)");
     require(!result.k || *result.k <= 255, "invalid k");
     require(!result.strength || *result.strength <= 255, "invalid strength");
     require(!result.collection || *result.collection <= 255, "invalid collection number");

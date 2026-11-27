@@ -2,6 +2,7 @@
 """Installed compute membership, live control and user-service integration."""
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -50,13 +51,13 @@ def check(binary, root, service_manager=False):
             time.sleep(0.1)
         raise AssertionError("compute state did not converge")
 
-    def launch(name, *args, env=None):
-        process = pool.Process(command(name, *args), root / f"{name}-{len(services)}.log", extra_env=env)
+    def launch(name, *args, env=None, config=os.devnull):
+        process = pool.Process(command(name, *args, config=config), root / f"{name}-{len(services)}.log", extra_env=env)
         services.append(process)
         return process
 
-    def start(name, *args, port):
-        process = launch(name, *args)
+    def start(name, *args, port, config=os.devnull):
+        process = launch(name, *args, config=config)
         pool.wait_listener(process, port)
         return process
 
@@ -155,6 +156,12 @@ def check(binary, root, service_manager=False):
                        "--from", "2001:db8::/64", "--role", "worker", "--discovery", "on").stdout
         assert "sudo ufw allow in on eth0 proto tcp from 2001:db8::/64 to any port 18445" in rendered
         assert "sudo ufw allow in on eth0 proto udp from 2001:db8::/64 to any port 5353" in rendered
+        windows = run("setup-plotter", "firewall", "--firewall", "windows", "--interface", "Jen's ‘LAN’",
+                      "--from", "10.1.10.20", "--role", "worker", "--discovery", "on").stdout
+        assert windows.count("New-NetFirewallRule") == 2 and "-LocalPort 18445" in windows and "-LocalPort 5353" in windows
+        assert windows.count("-RemoteAddress '10.1.10.20' -InterfaceAlias 'Jen''s ‘‘LAN’’'") == 2
+        assert not run("setup-plotter", "firewall", "--firewall", "windows", "--from", "10.1.10.20",
+                       "--interface", "Ether*", code=1).stdout
         for invalid in ("10.0.0.1/33", "2001:db8::/129", "peer.example", "10.0.0.1;echo bad", "fe80::1%eth0"):
             assert not run("setup-plotter", "firewall", "--firewall", "ufw", "--from", invalid, code=1).stdout
         assert not run("setup-plotter", "firewall", "--firewall", "firewalld", "--from", "10.0.0.1", code=1).stdout
@@ -210,6 +217,9 @@ def check(binary, root, service_manager=False):
         policies = ("open", "approve", "code", "invite")
         saved = status("authority")["defaults"]
         assert saved["broker_policy"] == saved["join_policy"] == "open"
+        directories["bad-offer"] = root / "bad-offer"
+        run("bad-offer", "join", "--broker", broker_address, "--offer-backend", "invalid", code=1)
+        assert not directories["bad-offer"].exists()
         directories["open-worker"] = root / "open-worker"
         open_worker_port = pool.port()
         open_worker = start("open-worker", "join", "--broker", broker_address, "--listen", f"127.0.0.1:{open_worker_port}",
@@ -225,7 +235,27 @@ def check(binary, root, service_manager=False):
         run("open-worker", "leave")
         stopped = status("open-worker")
         assert stopped["node_id"] == node and stopped["worker_lifetime"] == "stopped" and not stopped["plotting_source"]
-        occupied = run("open-worker", "join", "--listen", broker_address, code=1)
+        assert stopped["worker_lend_when"] is None, stopped
+        assert stopped["defaults"]["cpus"] == stopped["defaults"]["host_bytes"] == 0, stopped
+        run("open-worker", "configure", "--offer-cpus", 4, "--offer-ram", "1G")
+        lend_config = root / "lend.toml"
+        lend_config.write_text('[compute.join]\nlend-when = "idle"\n', encoding="utf-8")
+        for offer, default, args, effective in ((1, "idle", ("--lend-when", "available"), "idle"),
+                                                (3, "available", (), "idle"),
+                                                (3, "available", ("--lend-when", "available"), "available")):
+            address = f"127.0.0.1:{open_worker_port}"
+            run("open-worker", "configure", "--lend-when", default)
+            session = start("open-worker", "join", "--listen", address, "--offer-cpus", offer,
+                            "--offer-backend", "cpu", *args, port=open_worker_port, config=lend_config)
+            observed = status("open-worker", "--worker", address)
+            assert observed["defaults"]["cpus"] == 4 and observed["defaults"]["lend_when"] == default, observed
+            assert observed["worker_lend_when"] == effective, observed
+            assert observed["workers"][0]["hardware"]["partition"]["cpus"] == offer, observed
+            assert observed["workers"][0]["admission"] == ("paused" if effective == "idle" else "accepting"), observed
+            assert "Selected worker lending policy: " + effective in run("open-worker", "status", "--worker", address, "-v").stdout
+            run("open-worker", "leave")
+            session.finish()
+        occupied = run("open-worker", "join", "--offer-backend", "cpu", "--listen", broker_address, code=1)
         assert broker_address in occupied.stderr and "choose an available port" in occupied.stderr, occupied
         for broker_mode in policies:
             if broker_mode != "open":
@@ -461,7 +491,9 @@ def check(binary, root, service_manager=False):
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         assert combined["plotting_source"] and combined["additional_pools"][0]["plotting_source"]
-        run("fill-owner", "plotting", "remove-pool", first_pool)
+        pool_config = root / "pool-default.toml"
+        pool_config.write_text(f'[compute.plotting.remove-pool]\npool="{second_pool}"\n')
+        run("fill-owner", "plotting", "remove-pool", "--pool", first_pool, config=pool_config)
         detached = status("fill-owner")
         assert not detached["plotting_source"] and detached["additional_pools"][0]["plotting_source"], detached
         assert detached["node_id"] == combined["node_id"] and detached["worker_pool_id"] == combined["worker_pool_id"]
@@ -471,8 +503,8 @@ def check(binary, root, service_manager=False):
         target = root / "both-pools-active"
         target.mkdir()
         both = pool.Process([*fill_command(target, "fill-owner", 8), "--construction", "staged",
-                             "--compute-output", "packed", "--compute-inflight", 2, "--workers", 2],
-                            root / "both-pools-active.log", extra_env={"POS2GPU_PHASE_TIMING": "1"})
+                             "--compute-output", "packed", "--compute-inflight", 2, "--workers", 2, "--phase-timing", "on"],
+                            root / "both-pools-active.log")
         services.append(both)
         deliveries = both.finish()
         workers_used = set(re.findall(r"\[grow-pool-task\] worker=(\S+)\s", deliveries))
@@ -510,6 +542,110 @@ def check(binary, root, service_manager=False):
             plot, = target.glob("*.gplot")
             local_plots.append(pool.digest(plot))
         assert local_plots[0] == local_plots[1] and not directories["unenrolled"].exists()
+        blocked = root / "disabled-compute"
+        blocked.mkdir()
+        rejected = pool.run([*fill_command(blocked, "unenrolled", remote_only=False, selection=("--backend", "cpu")),
+                             "--compute", "off", "--compute-local", "off"], code=2)
+        assert "no member producer" in rejected.stderr and not list(blocked.iterdir())
+        for selector in (("--devices", "cpu0"), ("--devices", "gpu0"), ("--device", "0")):
+            rejected = pool.run([*fill_command(blocked, "fill-owner", selection=selector), "--plan-only"], code=2)
+            assert "conflicts with selected local devices" in rejected.stderr
+        run("fill-owner", "configure", "--offer-backend", "cpu")
+        pooled = fill_command(blocked, "fill-owner", remote_only=False, selection=("--backend", "gpu"))
+        pool.run([*pooled, "--offer-backend", "auto", "--plan-only", "-M", "512M"])
+        rejected = pool.run([*pooled, "--offer-backend", "gpu", "--plan-only", "-M", "512M"], code=2)
+        assert "conflicts with the configured worker backend" in rejected.stderr and not list(blocked.iterdir())
+        run("fill-owner", "configure", "--offer-backend", combined["defaults"]["backend"])
+        preview = root / "no-sources"
+        preview.mkdir()
+        def dry(profile, command="fill"):
+            args = fill_command(preview, profile, remote_only=False, selection=("--backend", "cpu"))
+            args[1] = command
+            return pool.run([*args, "--plan-only", "--max-host-ram", "160M"])
+        dry("unenrolled")
+        dry("open-worker")
+        for command_name in ("fill", "plan"):
+            limited_preview = json.loads(dry("fill-owner", command_name).stdout)
+            assert limited_preview["feasible"] and not limited_preview["completion_forecast"]["pool_capacity_unconfirmed"]
+        assert not list(preview.iterdir())
+        target = root / "first-pool-during-fill"
+        target.mkdir()
+        run("fill-owner", "plotting", "remove-pool", first_pool)
+        run("fill-owner", "plotting", "remove-pool", second_pool)
+        continuing = root / "unusable-first-pool"
+        continuing.mkdir()
+        local_fill = pool.Process([*fill_command(continuing, "fill-owner", 8, remote_only=False, selection=("--backend", "cpu")),
+                                   "-k", "20", "--workers", "1", "--max-host-ram", "200M", "--capacity-bytes", "128M",
+                                   "--construction", "staged", "--batch-members", "1", "--phase-timing", "on",
+                                   "--compute-inflight", "0", "--verbose", "--no-json"], root / "unusable-first-pool.log")
+        services.append(local_fill)
+        until(lambda: "phase=append " in local_fill.log.read_text())
+        run("fill-owner", "plotting", "add-pool", first_pool)
+        output = local_fill.finish(timeout=180)
+        assert "invalid network compute concurrency" in output and "recovering the saved job at a construction boundary" not in output
+        path, = continuing.glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        run("fill-owner", "plotting", "remove-pool", first_pool)
+        # Automatic broker fitting above reserved enough RAM for k18. Use the
+        # direct route so the secondary worker has generation room for k20.
+        second_process.stop()
+        second_process = start("fresh", *worker_options, "--discovery", "off", "--broker", second_address, port=second_worker)
+        # Only the named secondary broker can supply this job's first remote member.
+        run("fill-owner", "configure", "--offer-ram", "32M")
+        run("fill-owner", "configure", "--pool", second_pool, "--broker", f"localhost:{second_port}")
+        first = pool.Process([*fill_command(target, "fill-owner", 16, remote_only=False, selection=("--backend", "cpu")),
+                              "-k", "20", "--workers", "1", "--max-host-ram", "1G", "--capacity-bytes", "128M",
+                              "--construction", "staged", "--batch-members", "1", "--phase-timing", "on"],
+                             root / "first-pool.log")
+        services.append(first)
+        until(lambda: "phase=append " in first.log.read_text())
+        run("fill-owner", "plotting", "add-pool", second_pool)
+        output = first.finish(timeout=180)
+        assert fitted["identity"] in set(re.findall(r"\[grow-pool-task\] worker=(\S+)\s", output)), output[-6000:]
+        path, = target.glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        run("fill-owner", "configure", "--pool", second_pool, "--broker", second_address)
+        print("PASS first pool attached to a live local fill, zero-source budget, producer switch and full proofs", flush=True)
+        # The selected pool is already present at startup. Its receiver cannot fit,
+        # but native construction can, with this enrolled owner's original seed scope.
+        limited = ["-k", "20", "--workers", "1", "--max-host-ram", "194M", "--capacity-bytes", "128M",
+                   "--construction", "staged", "--batch-members", "1"]
+        cold, native, strict = (root / name for name in ("cold-selected", "cold-native", "cold-remote-only"))
+        for folder in (cold, native, strict):
+            folder.mkdir()
+        reference = fill_command(native, "unenrolled", 8, remote_only=False, selection=("--backend", "cpu"))
+        reference[reference.index("-S") + 1] = hashlib.sha256(
+            b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(pool.SEED) + combined["node_id"].encode()).hexdigest()
+        pool.run([*reference, *limited, "--compute", "off"])
+        pool.run([*fill_command(cold, "fill-owner", 8, remote_only=False, selection=("--backend", "cpu")), *limited])
+        path, = cold.glob("*.gplot")
+        expected, = native.glob("*.gplot")
+        assert pool.digest(path) == pool.digest(expected)
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        rejected = pool.run([*fill_command(strict, "fill-owner", 8), *limited], code=2)
+        assert "--max-host-ram" in rejected.stderr and not list(strict.glob("*.gplot"))
+        print("PASS low-RAM enrolled fill, native seed parity, full proofs and remote-only refusal", flush=True)
+        # A larger member fits the same worker while exceeding the owner's native allowance.
+        limited = ["-k", "22", "--workers", "1", "--max-host-ram", "256M", "--capacity-bytes", "128M",
+                   "--construction", "incremental", "--batch-members", "1"]
+        cold, native, strict = (root / name for name in ("cold-large", "cold-large-native", "cold-large-remote"))
+        for folder in (cold, native, strict):
+            folder.mkdir()
+        rejected = pool.run([*fill_command(native, "unenrolled", 1, remote_only=False, selection=("--backend", "cpu")),
+                             *limited, "--compute", "off"], code=2)
+        assert "--max-host-ram" in rejected.stderr and not list(native.glob("*.gplot"))
+        pool.run([*fill_command(strict, "fill-owner", 1), *limited])
+        delivered = pool.run([*fill_command(cold, "fill-owner", 1, remote_only=False, selection=("--backend", "cpu")), *limited])
+        path, = cold.glob("*.gplot")
+        expected, = strict.glob("*.gplot")
+        report, = [r for line in delivered.stdout.splitlines() if line.startswith("{") and "pool_wire_output_bytes" in (r := json.loads(line))]
+        assert report["pool_wire_output_bytes"] and pool.digest(path) == pool.digest(expected)
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        print("PASS low-RAM enrolled fill with remote generation, byte parity and full proofs", flush=True)
         second_process.stop()
         print("PASS LAN pool choice, relayed approval, decline and retry, reconnect and adding a second pool to a queued fill with full proofs", flush=True)
 
@@ -528,11 +664,21 @@ def check(binary, root, service_manager=False):
                     os.write(master, b"a")
                     screen(master, b"Broker enrollment: open")
                     os.write(master, b"b")
-                    screen(master, b"Choose a pool for the worker", second_pool[:12].encode())
-                    os.write(master, b"\r")
-                    screen(master, b"xchplot2 compute join --pool", second_pool.encode())
-                    os.write(master, b"\r")
-                    screen(master, b"Broker enrollment: open")
+                    screen(master, b"Choose a compute pool", second_pool[:12].encode())
+                    # The enrolled worker default is preselected regardless of beacon order.
+                    def choose_primary():
+                        os.write(master, b"\r")
+                        screen(master, b"xchplot2 compute join --pool", first_pool.encode(), b"Enter Back")
+                    choose_primary()
+                    os.write(master, b"s")
+                    screen(master, b"Stopped using pool")
+                    assert not status("authority")["plotting_source"]
+                    os.write(master, b"b")
+                    screen(master, b"Choose a compute pool", first_pool[:12].encode())
+                    choose_primary()
+                    os.write(master, b"s")
+                    screen(master, b"Now using pool")
+                    assert status("authority")["plotting_source"]
                     os.write(master, b"p")
                     screen(master, b"Choose the minimum")
                     os.write(master, b"a")
@@ -695,7 +841,9 @@ def check(binary, root, service_manager=False):
         initial_worker = status("setup-worker")
         assert initial_worker["defaults"]["worker_port"] == 18445
         previous_calls = len(calls.read_text().splitlines())
-        run("setup-worker", "join", "--background", invitation, "--offer-cpus", 1, env=environment)
+        offer_config = root / "offer.toml"
+        offer_config.write_text("[compute.join]\noffer-cpus=4\n", encoding="utf-8")
+        run("setup-worker", "join", "--background", invitation, "--offer-cpus", 1, env=environment, config=offer_config)
         repeated = [json.loads(line) for line in calls.read_text().splitlines()[previous_calls:]]
         assert not any("stop" in action or "restart" in action for action in repeated)
         previous_calls = len(calls.read_text().splitlines())
@@ -722,9 +870,9 @@ def check(binary, root, service_manager=False):
         run("setup-worker", "join", "--background", "--pool", second_pool, "--offer-cpus", 1, env=environment)
         switched = status("setup-worker")
         assert switched["worker_pool_id"] == second_pool and switched["node_id"] == initial_worker["node_id"]
-        assert switched["defaults"]["cpus"] == 1 and switched["defaults"]["host_bytes"] == 512 << 20
+        assert switched["defaults"]["cpus"] == switched["defaults"]["host_bytes"] == 0
         original_route = switched["defaults"]["broker"]
-        run("setup-worker", "configure", "--broker", "auto", "--offer-slots", 2)
+        run("setup-worker", "configure", "--broker", "auto", "--offer-slots", 2, "--offer-cpus", 1, "--offer-ram", "512M")
         assert status("setup-worker", "--pool", first_pool)["defaults"]["broker"] == original_route
         assert status("setup-worker", "--pool", second_pool)["defaults"]["broker"] == "auto"
         run("setup-worker", "configure", "--pool", second_pool[:12], "--broker", second_address)
@@ -758,7 +906,7 @@ def check(binary, root, service_manager=False):
         run("authority", "approve", code, "--broker", broker_address)
         setup.finish()
         saved = status("background")
-        assert saved["defaults"]["cpus"] == 1 and saved["defaults"]["host_bytes"] == 512 << 20
+        assert saved["defaults"]["cpus"] == saved["defaults"]["host_bytes"] == 0 and saved["worker_lifetime"] == "background"
         unit, = [path for path in units[0].parent.glob("*.service") if path != units[0]]
         assert ["--user", "--no-pager", "enable", "--now", unit.name] in [json.loads(line) for line in calls.read_text().splitlines()]
         run("background", "service", "remove", env=environment)

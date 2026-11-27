@@ -168,7 +168,7 @@ def check(args, root):
     def common(target, members=3, seed=SEED):
         return [args.grow, target, "--seed", seed, "--farmer-pk", FARMER, "--pool-ph", POOL,
                 "--k", 18, "--max-members", members, "--batch-members", 2,
-                "--capacity-bytes", 64 * MIB, "--max-ram", 1024 * MIB,
+                "--capacity-bytes", 64 * MIB, "--max-host-ram", 1024 * MIB,
                 "--window-bytes", 65536, "--checkpoint-bytes", MIB, "--workers", 2,
                 "--backend", "cpu"]
 
@@ -408,8 +408,7 @@ def check(args, root):
                        "--pool-socket-timeout-ms", 15000]
             if construction == "external":
                 command.extend(["--destination-temp", "on", "--temp-capacity-bytes", 256 * MIB])
-            heterogeneous = Process(command, root / (label + "-owner.log"),
-                                    extra_env={"POS2GPU_PHASE_TIMING": "1"})
+            heterogeneous = Process([*command, "--phase-timing", "on"], root / (label + "-owner.log"))
             services.append(heterogeneous)
             wait_stopped(slow)
             fast = worker("worker-b", label + "-fast", cpus=1, slots=1)

@@ -21,6 +21,7 @@
 // logic and pass against the current one.
 
 #include "host/SpillEngine.hpp"
+#include <utility>
 #include "host/TempFile.hpp"
 
 #include <algorithm>
@@ -92,18 +93,10 @@ struct EngineWithThreads
 
     explicit EngineWithThreads(int threads)
     {
-        std::string const n = std::to_string(threads);
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_SPILL_IO_THREADS", n.c_str());
-#else
-        ::setenv("XCHPLOT2_SPILL_IO_THREADS", n.c_str(), 1);
-#endif
-        eng = std::make_unique<pos2gpu::SpillEngine>(ops, /*quiet=*/true);
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_SPILL_IO_THREADS", "");
-#else
-        ::unsetenv("XCHPLOT2_SPILL_IO_THREADS");
-#endif
+        auto& count = pos2gpu::plot_runtime_options().spill_io_threads;
+        auto previous = std::exchange(count, unsigned(threads));
+        eng = std::make_unique<pos2gpu::SpillEngine>(ops, true);
+        count = previous;
     }
     pos2gpu::SpillEngine& operator*() { return *eng; }
 };

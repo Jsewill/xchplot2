@@ -1,5 +1,6 @@
 #pragma once
 #include "host/ComputeDiscovery.hpp"
+#include <stop_token>
 
 namespace pos2gpu
 {
@@ -16,6 +17,7 @@ group_grow::pool::PoolChoice pick_compute_pool(group_grow::pool::ComputeDiscover
     bool plotting = false);
 group_grow::pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory,
     group_grow::pool::ComputeDefaults const& defaults, std::string const& name,
-    std::string const& purpose, std::string const& pool_selector = {}, bool tui = false);
+    std::string const& purpose, std::string const& pool_selector = {}, bool tui = false,
+    std::stop_token stop = {}, std::function<void(std::string)> const& notice = {});
 int run_compute_approval(int argc, char** argv);
 }

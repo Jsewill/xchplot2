@@ -38,6 +38,7 @@
 // destination would need to follow the weight too.
 // ---------------------------------------------------------------------
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/MultiGpuPlotPipeline.hpp"
 
 #include "gpu/AesHashGpu.cuh"
@@ -370,7 +371,7 @@ void MultiGpuPlotPipeline::run()
 
 void MultiGpuPlotPipeline::run_through(Phase phase)
 {
-    // Phase-wall timing — POS2GPU_PHASE_TIMING=1 mirrors GpuPipeline's
+    // Phase-wall timing — --phase-timing on mirrors GpuPipeline's
     // single-GPU breakdown so users can compare sharded vs single
     // costs side by side. Each begin/end waits on every shard queue
     // so the sample brackets actual GPU work; when disabled, the
@@ -378,21 +379,15 @@ void MultiGpuPlotPipeline::run_through(Phase phase)
     // single-GPU labels where they map cleanly (Xs / T1 / T2 / T3 /
     // fragment) so a user grepping `[phase-timing]` can correlate.
     //
-    // POS2GPU_PHASE_TIMING_VERBOSE=1 also enables sub-phase tracing
+    // Enabling both --phase-timing and --gpu-trace adds sub-phase tracing
     // via time_sub() inside run_xs / run_t1 / run_t2 / run_t3 /
     // run_fragment. Each parent phase emits a second
     // `[phase-timing][shard][verbose]` line afterwards listing its
     // sub-steps (replicate D2H/H2D, match, distributed sort, etc.).
     // Adds wait_all() calls inside the phase, which serialises the
     // parallel-submission pattern; only enable when measuring.
-    bool const phase_timing = [] {
-        char const* v = std::getenv("POS2GPU_PHASE_TIMING");
-        return v && v[0] == '1';
-    }();
-    bool const subphase_verbose = phase_timing && [] {
-        char const* v = std::getenv("POS2GPU_PHASE_TIMING_VERBOSE");
-        return v && v[0] == '1';
-    }();
+    bool const phase_timing = pos2gpu::plot_runtime_options().phase_timing;
+    bool const subphase_verbose = phase_timing && pos2gpu::plot_runtime_options().gpu_trace;
     using phase_clock = std::chrono::steady_clock;
     std::vector<std::pair<char const*, double>> phase_records;
     std::vector<std::pair<char const*, double>> sub_records;

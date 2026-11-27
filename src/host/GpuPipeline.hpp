@@ -210,10 +210,6 @@ struct GpuDeviceFragmentOutput {
 // One-shot path: allocates a transient pool, runs the pipeline, then copies
 // the pinned T3 fragments into t3_fragments_storage so the result is
 // self-contained after the pool is destroyed.
-//
-// If XCHPLOT2_STREAMING=1 is set in the environment, this routes through
-// run_gpu_pipeline_streaming() instead — useful for exercising the low-VRAM
-// path from unchanged call sites.
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg);
 
 // Batch path: runs the pipeline writing D2H into pool.h_pinned_t3[pinned_index]
@@ -523,7 +519,7 @@ void      streaming_free_pinned_uint64(uint64_t* ptr);
 uint32_t* streaming_alloc_pinned_uint32(size_t count);
 void      streaming_free_pinned_uint32(uint32_t* ptr);
 
-// Verify the XCHPLOT2_HOST_GUARD redzones on every live pinned-host
+// Verify the --host-guard redzones on every live pinned-host
 // allocation, reporting any damage to stderr with the buffer name and the
 // overrun distance. No-op unless the guard is enabled. The pipeline calls
 // this at each phase boundary; consumers that hold pinned buffers across

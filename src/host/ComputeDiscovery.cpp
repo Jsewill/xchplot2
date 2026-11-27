@@ -685,7 +685,8 @@ std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::spa
     {
         auto const& primary = saved.front();
         bool preferred = member.pool_id == (primary.defaults.worker_pool.empty() ? primary.pool_id : primary.defaults.worker_pool);
-        choices[member.pool_id] = {member.pool_id, "Saved pool", member.defaults.broker, "enrolled", true, false, preferred,
+        auto const name = member.can_invite ? member.name : "Pool " + member.pool_id.substr(0, 12);
+        choices[member.pool_id] = {member.pool_id, name, member.defaults.broker, "enrolled", true, false, preferred,
             member.defaults.plotting_source};
     }
     for (auto const& [id, pool] : advertised)

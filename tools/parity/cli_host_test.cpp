@@ -1,3 +1,4 @@
+#include "host/PlotRuntimeOptions.hpp"
 // Exercise the real CLI/config/manifest code; plotting entry points are inert.
 #undef NDEBUG
 #include "gpu/SyclDeviceList.hpp"
@@ -96,7 +97,9 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
     return result;
 }
 #ifdef XCHPLOT2_GROUP_COMMANDS
-void prepare_group_compute(GroupOptions&) {}
+void prepare_group_compute(GroupOptions&, bool) {}
+void change_dashboard_plotting_pool(std::filesystem::path const&, std::string const&, bool,
+    std::stop_token, std::function<void(std::string)> const&) {}
 bool saved_compute_available(std::filesystem::path const&) { return false; }
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed, std::string_view owner)
 { auto result = seed; for (size_t i = 0; i < owner.size(); ++i) result[i % result.size()] ^= uint8_t(owner[i]); return result; }
@@ -267,25 +270,28 @@ int main(int argc, char** argv)
             assert(script.find("'--trials[Random challenges]:count:'") != std::string::npos);
             assert(script.find("'-n[Random challenges]:count:'") != std::string::npos);
         }
-        for (auto const* option : {"trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "create", "invite", "join", "leave", "plotting", "add-pool", "remove-pool", "background", "configure", "status", "offer-ram", "offer-vram", "max-frame-bytes", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
+        for (auto const* option : {"trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "create", "invite", "join", "leave", "plotting", "add-pool", "remove-pool", "background", "configure", "status", "offer-ram", "offer-vram", "max-frame-bytes", "phase-timing", "vram-margin", "max-vram", "lend-when", "windows", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
             assert(script.find(option) != std::string::npos);
     }
     put(config, "[batch]\ndevices=\"0\"\nquiet=0\nprogress=false\ncpu=false\nauto-spill=false\n");
     assert(cli({"batch", manifest.string(), "--config", config.string(), "--temp-dir", dir.string()}) == 0);
-    assert(std::string(std::getenv("XCHPLOT2_TEMP_DIR")) == dir.string());
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--offer-ram", "0G",
+                "--offer-cpus", "0", "--offer-backend", "auto", "--compute-local", "on",
+                "--temp-dir", dir.string(), "--phase-timing", "on", "--max-vram", "1.5G"}) == 0);
+    assert(pos2gpu::plot_runtime_options().phase_timing && pos2gpu::plot_runtime_options().max_vram == (1536ULL << 20));
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--drain-slots", "4"}) != 0);
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--vram-margin", "-1"}) != 0);
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--gpu-trace", "sometimes"}) != 0);
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--temp-dir", dir.string()}) == 0);
+    assert(pos2gpu::plot_runtime_options().temp_directory == dir.string());
     assert(last_options.device_ids == std::vector<int>{0} && !last_options.quiet);
     assert(last_options.cpu_workers == 0 && !last_options.auto_host_ram_spill);
     assert(cli({"batch", manifest.string(), "--config", config.string(), "-d", "2", "-M", "256M",
                 "-t", dir.string(), "--no-resume", "-r"}) == 0);
     assert(last_options.device_ids == std::vector<int>{2} && last_options.skip_existing);
     assert(last_options.has_max_host_ram && last_options.max_host_ram == 256ull * 1024 * 1024);
-    assert(std::string(std::getenv("XCHPLOT2_TEMP_DIR")) == dir.string());
+    assert(pos2gpu::plot_runtime_options().temp_directory == dir.string());
     put(config, "[bench]\nwarmup=0\nnum=1\nkeep=false\nverbose=false\n");
-#ifdef _WIN32
-    _putenv_s("POS2GPU_ASSERT_VRAM", "");
-#else
-    unsetenv("POS2GPU_ASSERT_VRAM");
-#endif
     int const before = batch_calls;
     assert(cli({"bench", "--config", config.string(), "--out", dir.string(),
                 "-d", "cpu", "-M", "256M", "-t", dir.string()}) == 0);
@@ -320,14 +326,9 @@ int main(int argc, char** argv)
     assert(bytes_code == 0 && bytes_report.find("byte-\\u00ff") != std::string::npos);
 #endif
 
-    assert(std::string(std::getenv("POS2GPU_ASSERT_VRAM")) == "1");
-#ifdef _WIN32
-    _putenv_s("POS2GPU_ASSERT_VRAM", "0");
-#else
-    setenv("POS2GPU_ASSERT_VRAM", "0", 1);
-#endif
-    assert(cli({"bench", "--config", config.string(), "--out", dir.string()}) == 0);
-    assert(std::string(std::getenv("POS2GPU_ASSERT_VRAM")) == "0");
+    assert(pos2gpu::plot_runtime_options().check_vram == true);
+    assert(cli({"bench", "--check-vram", "off", "--config", config.string(), "--out", dir.string()}) == 0);
+    assert(pos2gpu::plot_runtime_options().check_vram == false);
     for (auto const& fields : {"-1 2 0 0 gplot-v2", "19 2 0 0 gplot-v2", "30 2 0 0 gplot-v2",
                                "18 999 0 0 gplot-v2", "18 2 -1 0 raw-v2", "18 2 1 0 gplot-v2",
                                "18 2 65536 0 raw-v2", "18 2 0 256 gplot-v2", "18 2 0 0 nonsense",
@@ -894,6 +895,23 @@ int main(int argc, char** argv)
     put(config, "[compute.join]\nbackground=true\n");
     assert(cli({"compute", "join", "--config", config.string(), "--no-background"}) == 0);
     assert((last_compute == std::vector<std::string>{"join", "--background", "--no-background"}));
+    put(config, "[compute]\npool=aaaabbbb\n[compute.plotting.remove-pool]\npool=bbbbcccc\n");
+    assert(cli({"compute", "plotting", "remove-pool", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "remove-pool", "--pool", "bbbbcccc"}));
+    put(argfile, "--pool dddd0000");
+    assert(cli({"compute", "plotting", "remove-pool", "@" + argfile.string(), "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "remove-pool", "--pool", "dddd0000"}));
+    put(config, "[compute.join]\nbroker=127.0.0.1:18444\n");
+    assert(cli({"compute", "join", "--tui", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--tui"}));
+    put(config, "[compute.plotting.add-pool]\nno-tui=false\n");
+    assert(cli({"compute", "plotting", "add-pool", "--broker", "127.0.0.1:18444", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "add-pool", "--broker", "127.0.0.1:18444"}));
+    put(config, "[compute]\npool=aaaabbbb\n");
+    for (auto command : {"configure", "status"}) {
+        assert(cli({"compute", command, "--broker", "127.0.0.1:18444", "--config", config.string()}) == 0);
+        assert((last_compute == std::vector<std::string>{command, "--pool", "aaaabbbb", "--broker", "127.0.0.1:18444"}));
+    }
     put(config, "[compute.plotting.add-pool]\njoin-policy=\"approve\"\n");
     assert(cli({"compute", "plotting", "add-pool", "abcd", "--config", config.string(), "--join-policy", "open"}) == 0);
     assert((last_compute == std::vector<std::string>{"plotting", "add-pool", "abcd", "--join-policy", "approve", "--join-policy", "open"}));

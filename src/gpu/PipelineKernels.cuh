@@ -1,10 +1,5 @@
-// PipelineKernels.cuh — backend-dispatched wrappers for the simple
-// orchestration kernels in src/host/GpuPipeline.cu (init, gather,
-// permute, merge). All five are pure grid-stride compute — no AES, no
-// shared memory, no atomics — so the SYCL ports are mechanical.
-//
-// Selection at configure time via XCHPLOT2_BACKEND, same shape as
-// T1Offsets / T2Offsets / T3Offsets.
+// SYCL kernel entry points for initialization, gather, permutation, and
+// merge operations in the GPU plotting pipeline.
 
 #pragma once
 

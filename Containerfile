@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # Containerfile for xchplot2 — podman-first (works with docker too).
-# Supports NVIDIA (default), AMD ROCm, and Intel oneAPI via build args.
+# Supports NVIDIA (default), AMD ROCm, Intel and CPU builds.
 #
 # ── NVIDIA (default; CUB sort) ───────────────────────────────────────────────
 #   podman build -t xchplot2:cuda .
@@ -22,11 +22,11 @@
 #
 # ── AMD ROCm (hand-rolled SYCL radix; XCHPLOT2_BUILD_CUDA=OFF) ───────────────
 #   podman build -t xchplot2:rocm \
-#       --build-arg BASE_DEVEL=docker.io/rocm/dev-ubuntu-24.04:latest \
-#       --build-arg BASE_RUNTIME=docker.io/rocm/dev-ubuntu-24.04:latest \
+#       --build-arg BASE_DEVEL=docker.io/rocm/dev-ubuntu-24.04:6.2-complete \
+#       --build-arg BASE_RUNTIME=docker.io/rocm/dev-ubuntu-24.04:6.2-complete \
 #       --build-arg ACPP_TARGETS=hip:gfx1100 \
 #       --build-arg XCHPLOT2_BUILD_CUDA=OFF \
-#       --build-arg INSTALL_CUDA_HEADERS=1 \
+#       --build-arg INSTALL_CUDA_HEADERS=0 \
 #       .
 #   podman run --rm --device /dev/kfd --device /dev/dri --group-add video \
 #       -v $PWD/plots:/out xchplot2:rocm plot -k 28 -n 10 ... -o /out
@@ -42,7 +42,7 @@
 #       --build-arg INSTALL_CUDA_HEADERS=1 \
 #       .
 #
-# ── CPU-only (AdaptiveCpp OpenMP backend; slow plotting) ─────────────────────
+# ── CPU-only (native C++ plotting; OpenMP backend for kernel tests) ─────────────────────
 #   podman build -t xchplot2:cpu \
 #       --build-arg BASE_DEVEL=docker.io/ubuntu:24.04 \
 #       --build-arg BASE_RUNTIME=docker.io/ubuntu:24.04 \
@@ -50,9 +50,8 @@
 #       --build-arg XCHPLOT2_BUILD_CUDA=OFF \
 #       --build-arg INSTALL_CUDA_HEADERS=1 \
 #       .
-#   podman run --rm -v $PWD/plots:/out xchplot2:cpu plot -k 28 -n 1 ...
-#   No GPU needed at build or runtime. Plotting is 1-2 orders of magnitude
-#   slower than GPU — useful for headless CI / dev machines without a GPU.
+#   podman run --rm -v $PWD/plots:/out xchplot2:cpu plot --devices cpu -k 28 -n 1 ...
+#   No GPU needed at build or runtime.
 #
 # First build pulls + builds AdaptiveCpp from source — expect 10-30 min.
 # Subsequent rebuilds reuse the cached AdaptiveCpp layer.
@@ -94,7 +93,7 @@ ARG CUDA_ARCH
 ARG LLVM_ROOT
 ARG LLVM_CMAKE_DIR
 
-ENV DEBIAN_FRONTEND=noninteractive
+ARG DEBIAN_FRONTEND=noninteractive
 
 # Common toolchain. AdaptiveCpp 25.10 wants LLVM ≥ 16 + clang + libclang;
 # Ubuntu 24.04 ships llvm-18. Boost.Context, libnuma, libomp are AdaptiveCpp
@@ -160,7 +159,7 @@ RUN set -eux; \
         done; \
     fi
 
-# Rust toolchain (for keygen-rs and the `cargo install` entry point).
+# Rust toolchain for keygen-rs.
 # Finish the download before running it; a pipe hides curl failures.
 RUN curl --proto '=https' --tlsv1.2 -sSfL \
         --retry 5 --retry-delay 10 --retry-all-errors \
@@ -171,6 +170,7 @@ ENV PATH=/root/.cargo/bin:${PATH}
 
 # AdaptiveCpp from source, pinned. Installs to /opt/adaptivecpp.
 COPY ci/release/adaptivecpp-level-zero-events.patch ci/release/adaptivecpp-level-zero-event-lifetime.patch /tmp/
+ARG CMAKE_BUILD_PARALLEL_LEVEL=2
 RUN git clone --depth 1 --branch ${ACPP_REF} \
         https://github.com/AdaptiveCpp/AdaptiveCpp.git /tmp/acpp-src \
  && (git -C /tmp/acpp-src apply --reverse --check /tmp/adaptivecpp-level-zero-events.patch 2>/dev/null \
@@ -185,8 +185,12 @@ RUN git clone --depth 1 --branch ${ACPP_REF} \
         -DLLVM_DIR=${LLVM_CMAKE_DIR} \
         -DACPP_LLD_PATH=${LLVM_ROOT}/bin/ld.lld \
         -DWITH_LEVEL_ZERO_BACKEND=${WITH_LEVEL_ZERO_BACKEND} \
- && cmake --build /tmp/acpp-build --parallel \
+ && cmake --build /tmp/acpp-build \
  && cmake --install /tmp/acpp-build \
+ && if [ "${WITH_LEVEL_ZERO_BACKEND}" = "ON" ]; then \
+        cmake --build /tmp/acpp-build --target InstallLLVMSpirvTranslator \
+        && /opt/adaptivecpp/lib/hipSYCL/ext/llvm-spirv/bin/llvm-spirv --version; \
+    fi \
  && echo "=== AdaptiveCpp LLVM linkage ===" \
  && (ldd /opt/adaptivecpp/lib/libacpp-rt.so | grep -iE "llvm|libomp" || true) \
  && (ldd /opt/adaptivecpp/lib/libacpp-common.so | grep -iE "llvm|libomp" || true) \
@@ -198,26 +202,16 @@ ENV PATH=/opt/adaptivecpp/bin:${PATH}
 WORKDIR /xchplot2
 COPY . .
 
-# Build xchplot2. CUDA_ARCHITECTURES + ACPP_TARGETS + XCHPLOT2_BUILD_CUDA
-# get picked up by build.rs; the latter switches the CMake source set
-# between the CUB-using TUs (.cu files via nvcc) and the SYCL-only path.
-RUN CUDA_ARCHITECTURES=${CUDA_ARCH} \
-    ACPP_TARGETS=${ACPP_TARGETS} \
-    XCHPLOT2_BUILD_CUDA=${XCHPLOT2_BUILD_CUDA} \
-    cargo install --path . --root /usr/local --locked
-
-# Also build the parity tests via plain CMake so they're available
-# inside the container for first-port validation on new GPUs (especially
-# AMD/Intel). Reuses the static libs cargo install just built.
+# These targets share one CMake build, including the nested Rust keygen build.
 RUN cmake -S . -B build-tests -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
-        -DACPP_TARGETS=${ACPP_TARGETS} \
-        -DXCHPLOT2_BUILD_CUDA=${XCHPLOT2_BUILD_CUDA} \
- && cmake --build build-tests --parallel --target sycl_sort_parity \
-                                          sycl_bucket_offsets_parity \
-                                          sycl_g_x_parity \
-                                          plot_file_parity \
+        "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH}" \
+        "-DACPP_TARGETS=${ACPP_TARGETS}" \
+        "-DWITH_LEVEL_ZERO_BACKEND=${WITH_LEVEL_ZERO_BACKEND}" \
+        "-DXCHPLOT2_BUILD_CUDA=${XCHPLOT2_BUILD_CUDA}" \
+ && CARGO_BUILD_JOBS=${CMAKE_BUILD_PARALLEL_LEVEL} cmake --build build-tests \
+        --target xchplot2 sycl_sort_parity sycl_bucket_offsets_parity sycl_g_x_parity plot_file_parity \
+ && install -m 0755 build-tests/tools/xchplot2/xchplot2 /usr/local/bin/ \
  && install -m 0755 build-tests/tools/parity/sycl_sort_parity            /usr/local/bin/ \
  && install -m 0755 build-tests/tools/parity/sycl_bucket_offsets_parity  /usr/local/bin/ \
  && install -m 0755 build-tests/tools/parity/sycl_g_x_parity             /usr/local/bin/ \
@@ -229,15 +223,16 @@ FROM ${BASE_RUNTIME}
 
 ARG WITH_LEVEL_ZERO_BACKEND
 
-ENV DEBIAN_FRONTEND=noninteractive
+ARG DEBIAN_FRONTEND=noninteractive
 
 # AdaptiveCpp's runtime backend loaders dlopen libLLVM (for SSCP runtime
-# specialization), libnuma (OMP backend), libomp, and Boost.Context.
+# specialization), libnuma (OMP backend), libomp, Boost.Context and the
+# OpenCL loader when that plugin is present.
 # SSCP also shells out to LLVM's `opt` and `llc` binaries at runtime to
 # generate PTX from the SSCP bitcode — install the full llvm-18 package
 # (binaries + lib), not just libllvm18.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        llvm-18 lld-18 libnuma1 libomp5-18 libboost-context1.83.0 libssl3t64 \
+        llvm-18 lld-18 libnuma1 libomp5-18 libboost-context1.83.0 libssl3t64 ocl-icd-libopencl1 \
     && if [ "${WITH_LEVEL_ZERO_BACKEND}" = "ON" ]; then \
         apt-get install -y --no-install-recommends libze1; \
     fi \

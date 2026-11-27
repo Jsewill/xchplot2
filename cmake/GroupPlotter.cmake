@@ -36,7 +36,8 @@ function(pos2_grow_identity target upstream_dir)
     endforeach()
     list(APPEND local_sources "${repo_dir}/tools/xchplot2/group_options.cpp"
         "${repo_dir}/tools/xchplot2/group_commands.cpp" "${repo_dir}/tools/xchplot2/group_commands.hpp"
-        "${repo_dir}/tools/xchplot2/device_options.hpp"
+        "${repo_dir}/tools/xchplot2/device_options.hpp" "${repo_dir}/tools/xchplot2/runtime_options.hpp"
+        "${host_dir}/PlotRuntimeOptions.hpp"
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
         "${repo_dir}/cmake/ComputeWorker.cmake"

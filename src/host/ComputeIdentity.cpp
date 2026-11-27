@@ -285,14 +285,14 @@ std::string profile(std::string const& name, std::string const& node, ComputeDef
 {
     validate_name(name); validate_node(node); validate_defaults(defaults);
     std::ostringstream output;
-    output << "xchplot2-compute-7\n" << std::quoted(name) << ' ' << node << '\n'
+    output << "xchplot2-compute-8\n" << std::quoted(name) << ' ' << node << '\n'
         << std::quoted(defaults.broker) << ' ' << defaults.cpus << ' ' << defaults.host_bytes << ' '
         << defaults.gpu_bytes << ' ' << defaults.backend << ' ' << defaults.discovery << ' ' << defaults.max_brokers
         << ' ' << defaults.broker_port << ' ' << defaults.worker_port
         << ' ' << pairing_policy_name(defaults.broker_policy) << ' ' << pairing_policy_name(defaults.join_policy)
         << ' ' << std::quoted(defaults.worker_pool) << ' ' << defaults.slots
         << ' ' << defaults.plotting_source << ' ' << worker_lifetime_name(defaults.worker_lifetime)
-        << ' ' << defaults.worker_arguments.size() << '\n';
+        << ' ' << defaults.worker_arguments.size() << ' ' << defaults.idle_only << '\n';
     for (auto const& argument : defaults.worker_arguments) output << std::quoted(argument) << '\n';
     for (auto const& item : defaults.interfaces) output << std::quoted(item) << '\n';
     auto encoded = std::move(output).str();
@@ -623,7 +623,7 @@ static PoolIdentity read_profile(fs::path const& directory)
     require(bool(input >> version >> std::quoted(result.name) >> result.node_id >> std::quoted(defaults.broker)
         >> defaults.cpus >> defaults.host_bytes >> defaults.gpu_bytes >> defaults.backend >> defaults.discovery) &&
         version.size() == std::string_view("xchplot2-compute-1").size() && version.starts_with("xchplot2-compute-") &&
-        version.back() >= '1' && version.back() <= '7', "invalid saved pool profile");
+        version.back() >= '1' && version.back() <= '8', "invalid saved pool profile");
     auto const format = version.back();
     if (format >= '2') require(bool(input >> defaults.max_brokers), "invalid saved compute broker limit");
     if (format >= '3')
@@ -640,6 +640,7 @@ static PoolIdentity read_profile(fs::path const& directory)
     {
         std::string lifetime; unsigned count;
         require(bool(input >> defaults.plotting_source >> lifetime >> count) && count <= 128, "invalid saved compute roles");
+        if (format >= '8') require(bool(input >> defaults.idle_only), "invalid worker idle policy");
         for (auto value : {WorkerLifetime::Legacy, WorkerLifetime::Foreground, WorkerLifetime::Background, WorkerLifetime::Stopped})
             if (lifetime == worker_lifetime_name(value)) defaults.worker_lifetime = value;
         require(lifetime == worker_lifetime_name(defaults.worker_lifetime), "invalid saved worker lifetime");
@@ -1035,7 +1036,7 @@ void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
     update(&ComputeDefaults::cpus); update(&ComputeDefaults::slots); update(&ComputeDefaults::backend);
     update(&ComputeDefaults::host_bytes); update(&ComputeDefaults::gpu_bytes); update(&ComputeDefaults::max_brokers);
     update(&ComputeDefaults::broker_port); update(&ComputeDefaults::worker_port);
-    update(&ComputeDefaults::broker_policy); update(&ComputeDefaults::join_policy); update(&ComputeDefaults::plotting_source);
+    update(&ComputeDefaults::broker_policy); update(&ComputeDefaults::join_policy); update(&ComputeDefaults::plotting_source); update(&ComputeDefaults::idle_only);
     if (defaults.worker_pool != pool.defaults.worker_pool || defaults.worker_lifetime != pool.defaults.worker_lifetime ||
         defaults.worker_arguments != pool.defaults.worker_arguments)
     {

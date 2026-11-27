@@ -71,14 +71,9 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Standalone probes feed the same policy used by Cargo's platform probes.
 execute_process(
     COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits
-    OUTPUT_VARIABLE _xchplot2_cuda_cap
+    OUTPUT_VARIABLE X2_CUDA_CAPABILITIES
     OUTPUT_STRIP_TRAILING_WHITESPACE
-    RESULT_VARIABLE _xchplot2_nvsmi_rc
     ERROR_QUIET)
-set(_xchplot2_have_nvidia FALSE)
-if(_xchplot2_nvsmi_rc EQUAL 0 AND _xchplot2_cuda_cap)
-    set(_xchplot2_have_nvidia TRUE)
-endif()
 
 execute_process(
     COMMAND rocminfo
@@ -87,14 +82,15 @@ execute_process(
     ERROR_QUIET)
 set(_xchplot2_gfx "")
 if(_xchplot2_rocminfo_rc EQUAL 0)
-    string(REGEX MATCH "Name:[ \t]+gfx[0-9a-f]+" _xchplot2_gfx_match "${_xchplot2_rocm_out}")
-    string(REGEX REPLACE "Name:[ \t]+" "" _xchplot2_gfx "${_xchplot2_gfx_match}")
+    string(REGEX MATCHALL "(^|\n)[ \t]*Name:[ \t]+gfx[0-9a-f]+" _xchplot2_gfx "${_xchplot2_rocm_out}")
+    list(TRANSFORM _xchplot2_gfx REPLACE "^[\n \t]*Name:[ \t]+" "")
 endif()
 
 # PCI fallbacks count GPUs even when vendor utilities are unavailable.
 # Skip connector nodes, matching the Cargo probes.
 set(_xchplot2_have_intel FALSE)
 set(_xchplot2_have_amd FALSE)
+set(X2_HAVE_NVIDIA FALSE)
 if(_xchplot2_gfx)
     set(_xchplot2_have_amd TRUE)
 endif()
@@ -108,7 +104,7 @@ foreach(_xchplot2_card IN LISTS _xchplot2_drm_cards)
         file(READ "${_xchplot2_card}/device/vendor" _xchplot2_vid)
         string(STRIP "${_xchplot2_vid}" _xchplot2_vid)
         if(_xchplot2_vid STREQUAL "0x10de")
-            set(_xchplot2_have_nvidia TRUE)
+            set(X2_HAVE_NVIDIA TRUE)
         elseif(_xchplot2_vid STREQUAL "0x1002")
             set(_xchplot2_have_amd TRUE)
         elseif(_xchplot2_vid STREQUAL "0x8086")
@@ -130,16 +126,14 @@ if(_xchplot2_nvcc_probe)
         RESULT_VARIABLE _x2_nvcc_rc OUTPUT_VARIABLE _x2_nvcc_version ERROR_QUIET)
     if(_x2_nvcc_rc EQUAL 0)
         set(X2_HAVE_NVCC TRUE)
+        if(_x2_nvcc_version MATCHES "release ([0-9]+)")
+            set(X2_NVCC_MAJOR "${CMAKE_MATCH_1}")
+        endif()
     endif()
 endif()
-# Unusable NVIDIA hardware must not claim the CUDA path over AMD/Intel.
-if(_xchplot2_cuda_cap MATCHES "^([0-9]+)\\.([0-9]+)")
-    math(EXPR _x2_arch "${CMAKE_MATCH_1} * 10 + ${CMAKE_MATCH_2}")
-    if(_x2_arch LESS 50 OR (_x2_arch LESS 75 AND _x2_nvcc_version MATCHES "release 1[3-9]\\."))
-        set(_xchplot2_have_nvidia FALSE)
-    endif()
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}")
 endif()
-set(X2_HAVE_NVIDIA ${_xchplot2_have_nvidia})
 set(X2_HAVE_AMD ${_xchplot2_have_amd})
 set(X2_HAVE_INTEL ${_xchplot2_have_intel})
 set(X2_AMD_GFX "${_xchplot2_gfx}")
@@ -232,9 +226,8 @@ option(XCHPLOT2_INSTRUMENT_MATCH "Instrument T3 match_all_buckets with clock64 b
 #   1. NVIDIA: stay on "generic" (LLVM SSCP). Empirically a few percent
 #      faster than cuda:sm_XX on our kernels at k=28 — SSCP's runtime
 #      specialization beats the CUDA-AOT path for this workload.
-#   2. AMD:    rocminfo Name: gfxXXXX → hip:gfxXXXX. SSCP's HIP path is
-#      less mature, so AOT-compiling for the actual gfx target is the
-#      safer pick on AMD.
+#   2. AMD: AOT for a single detected ISA, except RDNA1. A mixed set
+#      of AMD architectures and RDNA1 use generic.
 #   3. Fallback: generic (works everywhere; JITs on first use).
 # Override with -DACPP_TARGETS=... on the cmake command line.
 #
@@ -306,7 +299,7 @@ option(XCHPLOT2_FETCH_ADAPTIVECPP "Fall back to FetchContent if AdaptiveCpp not 
 
 # HINTS /opt/adaptivecpp matches scripts/install-deps.sh's default install
 # prefix, and ENV ACPP_PREFIX honours users who installed to a custom
-# location with `ACPP_PREFIX=/elsewhere ./scripts/install-deps.sh`. Without
+# location with `./scripts/install-deps.sh --acpp-prefix /elsewhere`. Without
 # these, find_package wouldn't search /opt (not a standard CMake path), the
 # user would have to remember to `export CMAKE_PREFIX_PATH=/opt/adaptivecpp`
 # between running install-deps.sh and the build (the script can't set env
@@ -952,14 +945,8 @@ x2_add_sycl_to_target(TARGET pos2_gpu SOURCES ${POS2_GPU_SYCL_SRC})
 # slower on amdgcn (Xs gen alone was 200 ms / ~25% of wall on RX 6700
 # XT before this fix).
 #
-# An earlier attempt at -O3 was reverted because parity tests appeared
-# to fail with it — but that diagnosis was confounded by an unrelated
-# build-time bug (compose.yaml's silent ACPP_GFX default to gfx1100
-# made every "broken" rebuild produce kernels for the wrong amdgcn
-# ISA, which executed as no-ops regardless of opt level). With
-# ACPP_GFX now enforced via ${VAR:?} in compose.yaml, -O3 should be
-# testable cleanly. Drop to -O2 here if it actually does fail at -O3
-# under correct gfx targeting.
+# Earlier apparent optimization failures were traced to kernels built
+# for the wrong AMD ISA.
 target_compile_options(pos2_gpu PRIVATE
     $<$<CONFIG:Release>:-O3>
     $<$<CONFIG:RelWithDebInfo>:-O2>

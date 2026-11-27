@@ -3,26 +3,12 @@
 #include "PoolSizing.hpp"
 
 #include <cstdint>
-#include <charconv>
 #include <limits>
 #include <stdexcept>
-#include <string>
-#include <string_view>
 
 namespace pos2gpu {
 
 enum class StreamingTier { Plain, Compact, Minimal, Tiny, Pinned };
-
-inline std::size_t vram_mib_bytes(char const* value, char const* name)
-{
-    std::string_view const text(value);
-    std::size_t mib = 0;
-    auto const [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
-    if (error != std::errc{} || end != text.data() + text.size() || !mib ||
-        mib > (std::numeric_limits<std::size_t>::max() >> 20))
-        throw std::invalid_argument(std::string(name) + " must be a positive MiB count that fits in memory size");
-    return mib << 20;
-}
 
 // Device-allocation floors measured at k=28 with optional match scratch off.
 // Backend sort scratch and the configurable safety buffer are added separately.
@@ -53,6 +39,12 @@ inline bool vram_fits(std::uint64_t free, std::uint64_t peak,
                      std::uint64_t buffer)
 {
     return buffer <= free && peak <= free - buffer;
+}
+
+inline std::uint64_t vram_peak_with_margin(std::uint64_t peak, std::uint64_t margin)
+{
+    auto const maximum = std::numeric_limits<std::uint64_t>::max();
+    return margin > maximum - peak ? maximum : peak + margin;
 }
 
 inline std::uint64_t vram_scratch_budget(std::uint64_t free,

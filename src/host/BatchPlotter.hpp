@@ -139,10 +139,7 @@ struct BatchResult {
 //                       4 GB cards — scaffolding only as of this commit;
 //                       runs the minimal-tier path until tighter slicing
 //                       lands). Empty string = auto (pick the largest
-//                       tier that fits free VRAM). Equivalent to
-//                       XCHPLOT2_STREAMING_TIER env var but settable via
-//                       --tier on the CLI; the struct field takes
-//                       precedence over the env var.
+//                       tier that fits free VRAM). Set with --tier.
 //   shard_plot        — opt in to single-plot multi-GPU mode. Default
 //                       (false) keeps the existing work-queue dispatch:
 //                       N workers, one plot each, round-robin. With
@@ -242,7 +239,7 @@ struct BatchOptions {
     // largest-first until the modelled resident host peak fits under
     // `max_host_ram` bytes. 0 = "min" (spill everything routable, lowest
     // floor). Unset (has_max_host_ram == false) = current behaviour, no
-    // spill. --temp-dir feeds XCHPLOT2_TEMP_DIR (honoured by TempFile).
+    // spill unless available RAM requires it. TempFile uses --temp-dir.
     bool     has_max_host_ram = false;
     uint64_t max_host_ram     = 0;   // bytes; 0 = min when has_max_host_ram
 

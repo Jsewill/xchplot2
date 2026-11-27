@@ -656,7 +656,9 @@ class DashboardTerminal
     bool pool_browser_available_ = false, browsing_pools_ = false, standalone_picker_ = false;
     std::vector<pool::PoolChoice> pools_;
     std::string pool_cursor_, displayed_pool_, pool_status_, pool_notice_;
-    std::optional<pool::PoolChoice> chosen_pool_;
+    std::optional<pool::PoolChoice> chosen_pool_, pool_action_;
+    std::string pool_action_status_;
+    bool can_change_pool_ = false, changing_pool_ = false;
     static constexpr std::array views{"Overview", "Resources", "Workers", "Decisions", "Farm"};
 #ifdef _WIN32
     HANDLE output_ = INVALID_HANDLE_VALUE;
@@ -781,9 +783,9 @@ class DashboardTerminal
         std::lock_guard lock(mutex_);
         return input_;
     }
-    void enable_pool_browser()
+    void enable_pool_browser(bool can_change = false)
     {
-        std::lock_guard lock(mutex_); pool_browser_available_ = true;
+        std::lock_guard lock(mutex_); pool_browser_available_ = true; can_change_pool_ = can_change;
     }
     bool browsing_pools()
     {
@@ -810,6 +812,16 @@ class DashboardTerminal
     std::optional<pool::PoolChoice> chosen_pool()
     {
         std::lock_guard lock(mutex_); return chosen_pool_;
+    }
+    std::optional<pool::PoolChoice> take_pool_action()
+    {
+        std::lock_guard lock(mutex_); return std::exchange(pool_action_, std::nullopt);
+    }
+    void pool_action_status(std::string status, bool finished = false, bool changed = false)
+    {
+        std::lock_guard lock(mutex_); pool_action_status_ = std::move(status);
+        if (finished) changing_pool_ = false;
+        if (changed) chosen_pool_.reset();
     }
     void pairing_requests(std::vector<DashboardPairing> requests, std::string status, std::string policy = {})
     {
@@ -925,6 +937,11 @@ class DashboardTerminal
             if (help_ && adding_ && c == 'b' && pool_browser_available_ && review_pairing_.empty() && !choosing_policy_)
             {
                 browsing_pools_ = true; pool_notice_.clear(); displayed_pool_.clear(); chosen_pool_.reset(); break;
+            }
+            if (help_ && adding_ && chosen_pool_ && c == 's' && can_change_pool_ && !changing_pool_ &&
+                (chosen_pool_->selectable() || chosen_pool_->plotting_source))
+            {
+                changing_pool_ = true; pool_action_ = chosen_pool_; pool_action_status_ = "Updating plotting pools…"; break;
             }
             if (help_ && adding_ && chosen_pool_ && (c == '\r' || c == '\n' || c == 'a'))
             { chosen_pool_.reset(); break; }
@@ -1110,7 +1127,7 @@ class DashboardTerminal
             case PoolPicker::Lend: line("Lend this machine to a pool"); break;
             case PoolPicker::Plot: line("Use a pool for plotting"); break;
             case PoolPicker::Remove: line("Remove a pool from plotting"); break;
-            case PoolPicker::Dashboard: line("Choose a pool for the worker"); break;
+            case PoolPicker::Dashboard: line("Choose a compute pool"); break;
             }
             auto selected = std::find_if(pools_.begin(), pools_.end(), [&](auto const& p) { return p.id == pool_cursor_; });
             auto index = selected == pools_.end() ? size_t(0) : size_t(selected - pools_.begin());
@@ -1130,7 +1147,7 @@ class DashboardTerminal
                 line(selected->id);
             }
             if (!pool_notice_.empty()) line(pool_notice_);
-            line(standalone_picker_ ? "Up/Down Select  Enter Choose  q Cancel" : "Up/Down Select  Enter Show command  q Back");
+            line(standalone_picker_ ? "Up/Down Select  Enter Choose  q Cancel" : "Up/Down Select  Enter Pool actions  q Back");
             out << "\033[J"; std::cerr << out.str() << std::flush;
             return;
         }
@@ -1177,7 +1194,8 @@ class DashboardTerminal
             wrap("Tab or 1-5 changes view. Up and Down select a row. Enter opens or closes its details.");
             wrap("/ filters the current view by name or detail. Type a search and press Enter. Use / then Enter to "
                  "show all rows.");
-            wrap("Press a to add a worker or review a pairing request.");
+            wrap(can_change_pool_ && !attached ? "Press a to select plotting pools, add a worker or review pairing requests." :
+                "Press a for worker and pairing instructions.");
             wrap(attached ? "q or Ctrl-C closes this observer." : "q returns to progress. Ctrl-C stops plotting.");
         }
         else if (help_ && chosen_pool_ && !attached)
@@ -1186,12 +1204,19 @@ class DashboardTerminal
             wrap(chosen_pool_->can_join ? "Run on the worker" : "Run on an enrolled worker");
             wrap("xchplot2 compute join --pool " + chosen_pool_->id);
             if (!chosen_pool_->can_join) wrap("For a new worker, get a private invitation from this pool and run xchplot2 compute join FILE.");
-            wrap("To use its workers on this plotting host: xchplot2 compute plotting add-pool " + chosen_pool_->id);
+            if (can_change_pool_ && (chosen_pool_->selectable() || chosen_pool_->plotting_source))
+                wrap(chosen_pool_->plotting_source ? "s Stop using this pool for plotting" : "s Use this pool for plotting");
+            else if (!chosen_pool_->enrolled && !chosen_pool_->can_join)
+                wrap("For plotting, enroll with compute plotting add-pool --invitation FILE.");
+            else if (!chosen_pool_->plotting_source)
+                wrap("To use this pool for plotting, run xchplot2 compute plotting add-pool " + chosen_pool_->id);
+            if (!pool_action_status_.empty()) wrap(pool_action_status_);
             wrap("b Browse pools   Enter Back");
         }
         else if (help_)
         {
-            if (!attached && pool_browser_available_) wrap("b Browse pools for a worker");
+            if (!attached && !pool_action_status_.empty()) wrap(pool_action_status_);
+            if (!attached && pool_browser_available_) wrap("b Browse compute pools");
             if (!attached && !broker_policy_.empty()) wrap("Broker enrollment: " + broker_policy_ + "   p Change");
             if (!attached && choosing_policy_)
             {
@@ -1230,8 +1255,8 @@ class DashboardTerminal
             else if (frame.sharing == DashboardFrame::Sharing::local)
             {
                 wrap("This job uses local compute.");
-                wrap("For the next shared job, run xchplot2 compute create on the plotting host and use automatic "
-                     "compute.");
+                if (can_change_pool_ && !attached) wrap("Browse pools to select workers for plotting, or create a pool on this host with xchplot2 compute create.");
+                else wrap("For the next shared job, run xchplot2 compute create on the plotting host and use automatic compute.");
             }
             else
             {

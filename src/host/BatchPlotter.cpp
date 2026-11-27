@@ -1,5 +1,6 @@
 // BatchPlotter.cu — implementation of staggered multi-plot pipeline.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
@@ -245,7 +246,7 @@ public:
     //                        gives it back without telling us.
     //
     // Give up only after the box has been too small for a plot CONTINUOUSLY for
-    // the grace period (XCHPLOT2_CPU_WAIT_SECS, default 5 min) with nobody of ours
+    // the grace period (five minutes) with nobody of ours
     // holding anything — that is a box that has genuinely shrunk, not a compile
     // that will end.
     Verdict acquire(char const* who, bool quiet,
@@ -352,10 +353,6 @@ private:
     // holding memory, before we accept that it is not going to relent.
     static std::chrono::seconds grace_seconds()
     {
-        if (char const* v = std::getenv("XCHPLOT2_CPU_WAIT_SECS"); v && v[0]) {
-            long const s = std::atol(v);
-            if (s >= 0) return std::chrono::seconds(s);
-        }
         return std::chrono::seconds(300);
     }
 
@@ -393,39 +390,6 @@ private:
     CpuMemoryGate* gate_ = nullptr;
 };
 
-// Enabled by XCHPLOT2_CPU_ADAPTIVE=1: beside a GPU, spawn the RAM-capped knee of
-// CPU workers and let CpuRateGovernor throttle how many actually RUN by the GPU's
-// measured plot rate, instead of hardcoding 1. Opt-in while it proves out; the
-// default path is unchanged, so it cannot regress the shipped behaviour.
-inline bool cpu_adaptive_enabled()
-{
-    char const* v = std::getenv("XCHPLOT2_CPU_ADAPTIVE");
-    return v && v[0] == '1';
-}
-
-// Leave the remaining jobs to faster peers when their estimated completion
-// times justify it. The adaptive CPU governor separately controls concurrency.
-inline bool tail_guard_enabled()
-{
-    char const* v = std::getenv("XCHPLOT2_TAIL_GUARD");
-    return !(v && v[0] == '0');
-}
-
-// XCHPLOT2_DRAIN_SLOTS=N pins the rotating pinned D2H drain to N slots,
-// overriding both the default (kNumPinnedBuffers) and the budget policy's
-// demand-driven reduction. Returns 0 when unset or out of [1,
-// kNumPinnedBuffers]. It exists so the RAM-vs-overlap trade can be
-// A/B-measured, and so someone under a budget on a host that can afford the
-// slots can buy the overlap back. See the B1 note in run_batch_slice.
-inline int drain_slots_env()
-{
-    char const* v = std::getenv("XCHPLOT2_DRAIN_SLOTS");
-    if (!v || !v[0]) return 0;
-    int const parsed = std::atoi(v);
-    if (parsed < 1 || parsed > GpuBufferPool::kNumPinnedBuffers) return 0;
-    return parsed;
-}
-
 // Cold estimates are per member of this batch. T1 traverses four keys,
 // and T2/T3 each traverse 2^strength keys over 2^k rows.
 inline double plot_work_scale(int k, int strength)
@@ -435,10 +399,6 @@ inline double plot_work_scale(int k, int strength)
 
 inline double cpu_plot_seconds_prior(double scale)
 {
-    if (char const* v = std::getenv("XCHPLOT2_CPU_PLOT_SECONDS"); v && v[0]) {
-        const double seconds = std::atof(v);
-        if (seconds > 0.0 && std::isfinite(seconds)) return seconds;
-    }
     return 40.0 * scale;
 }
 inline constexpr double kGpuPlotSecondsPrior = 3.0;
@@ -627,7 +587,7 @@ struct BatchProgress {
     std::unique_ptr<CpuMemoryGate> cpu_gate;
 
     // Adaptive CPU-worker throttle, keyed on the GPU's measured rate. Null unless
-    // XCHPLOT2_CPU_ADAPTIVE=1 on a GPU+CPU batch. See CpuRateGovernor.
+    // --adaptive-cpu is enabled for a mixed CPU/GPU batch.
     std::unique_ptr<CpuRateGovernor> cpu_rate_gov;
 
     // Per-worker seconds/plot prior for the tail guard, used until each worker has
@@ -980,10 +940,6 @@ void emit_progress_line(std::string const& log_prefix,
 // absolute — see nice_current_thread. 0 disables the whole mechanism.
 int cpu_worker_nice_delta()
 {
-    if (char const* v = std::getenv("XCHPLOT2_CPU_NICE"); v && v[0]) {
-        int const n = std::atoi(v);
-        if (n >= 0 && n <= 39) return n;  // 39 = the full -20..19 span
-    }
     return 10;  // ~9x less CFS weight than its peers under contention
 }
 
@@ -1265,7 +1221,7 @@ namespace {
 // Caveat: this counter cannot attribute memory to a process. Other processes
 // allocating mid-run inflate the delta; freeing memory can hide our peak.
 // Short-lived allocations between polls can also be missed. The check is fatal only under
-// POS2GPU_ASSERT_VRAM=1 (which `bench` sets, being a controlled measurement)
+// --check-vram on (the default for bench)
 // and merely loud elsewhere.
 class VramWatchdog {
 public:
@@ -1279,7 +1235,7 @@ public:
         // on an Arc B580). Under-reporting is the unsafe direction for a check
         // whose job is catching a tier that uses more than it declared.
         if (!device_memory_probe(ordinal_, f, t, /*physical_space=*/true)) {
-            if (char const* v = std::getenv("POS2GPU_ASSERT_VRAM"); v && v[0] == '1')
+            if (pos2gpu::plot_runtime_options().check_vram.value_or(false))
                 throw std::runtime_error("Memory assertion requires a measurable device memory counter; "
                                          "shared host-memory readings cannot qualify GPU VRAM usage");
             return;
@@ -1392,39 +1348,16 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
 
     // CPU workers claim from the same queue as GPUs. Each has its own table
     // allocation and shares the compression pool with the other workers.
-    // The SYCL host override exercises the device kernels for parity testing.
-    bool const sycl_cpu_bench = [] {
-        char const* v = std::getenv("XCHPLOT2_SYCL_CPU_BENCH");
-        return v && v[0] == '1';
-    }();
-    if (is_cpu_device(device_id) && !sycl_cpu_bench) {
+    if (is_cpu_device(device_id) && !pos2gpu::plot_runtime_options().sycl_cpu_test) {
         BatchResult res;
         res.pipeline = "cpu";  // no tier to pick; see WorkerTimeline::pipeline
         if (entries.empty()) return res;
 
         // Pin before allocating tables or creating lanes so first-touch memory
         // and workers stay on the selected node. Restore the caller's mask on exit.
-        // XCHPLOT2_CPU_NO_PIN disables binding for locality comparisons.
-        char const* no_pin = std::getenv("XCHPLOT2_CPU_NO_PIN");
-        bool const  pin_disabled = no_pin && no_pin[0] == '1';
-
         ScopedThreadAffinity affinity_restore;
         auto const nodes = host_numa_nodes();
-        // Both branches require a multi-node host: on a single-node box there is
-        // no pin to make and none to skip, so NO_PIN must stay silent there
-        // rather than announce a no-op as though it had changed something.
-        //
-        // `quiet` gates only the message, never the dispatch — folding it into
-        // this condition would let `--quiet` fall through to the pin and make
-        // NO_PIN silently do nothing, which is the one way a diagnostic can lie.
-        if (nodes.size() > 1 && pin_disabled) {
-            if (!opts.quiet) {
-                std::fprintf(stderr,
-                    "%s XCHPLOT2_CPU_NO_PIN=1 — NUMA pin skipped; this worker "
-                    "may run on any node regardless of its label\n",
-                    log_prefix.c_str());
-            }
-        } else if (nodes.size() > 1) {
+        if (nodes.size() > 1) {
             int const want = cpu_numa_node(device_id);
             for (auto const& n : nodes) {
                 if (n.node_id != want) continue;
@@ -1494,7 +1427,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             };
 
             // Adaptive admission, ahead of the memory gate: park this worker until
-            // the GPU's measured rate justifies its ordinal (XCHPLOT2_CPU_ADAPTIVE).
+            // the GPU's measured rate justifies its ordinal (--adaptive-cpu).
             // A no-op when the governor is unset (the default) or the worker is
             // already within target. Parking here holds no memory, so it never
             // deadlocks the memory gate.
@@ -1504,7 +1437,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             }
 
             // Decide whether to take another member before reserving its RAM.
-            if (tail_guard_enabled() && shared_idx) {
+            if (shared_idx) {
                 std::string why;
                 if (tail_guard_should_retire(live, worker_id, *shared_idx, entries.size(), &why)) {
                     if (opts.verbose)
@@ -1685,7 +1618,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
     // Finalised by the budget policy below, which cuts slots only as far as
     // the budget actually demands — see the "last resort" note there.
     int num_pinned_slots = GpuBufferPool::kNumPinnedBuffers;
-    int const forced_drain_slots = drain_slots_env();      // 0 when unset
+    int const forced_drain_slots = pos2gpu::plot_runtime_options().drain_slots;      // 0 when unset
     if (forced_drain_slots) num_pinned_slots = forced_drain_slots;
     // Stage 4f: amortised streaming-path pinned-host scratch. Populated
     // in the streaming-fallback branch below; nullptr fields when the
@@ -1704,20 +1637,11 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
     // streaming code at all.
     HostPinnedPool stream_pool;
 
-    // Force-streaming override (matches the one-shot run_gpu_pipeline
-    // dispatch). Useful for testing the streaming path on a high-VRAM
-    // card and for users who want the smaller peak even when the pool
-    // would fit. Also triggered by an explicit `--tier <non-auto>` or
-    // `XCHPLOT2_STREAMING_TIER` selection — without this the tier
-    // selector below is unreachable on cards where the pool fits, so
-    // `--tier tiny` on a 24 GB card was silently ignored.
-    char const* tier_env_pre = std::getenv("XCHPLOT2_STREAMING_TIER");
-
     // Resolve the effective tier for THIS worker. Precedence (highest
     // wins):
     //   1. --devices `<id>:<tier>` override for this device_id
     //   2. --devices `gpu:<tier>` / `all:<tier>` shorthand
-    //   3. global --tier / XCHPLOT2_STREAMING_TIER
+    //   3. global --tier
     //   4. (empty) → auto-pick from free VRAM
     // The `auto` value is a sentinel that explicitly opts back into
     // auto-pick — used to override a higher-level default for one GPU.
@@ -1730,22 +1654,12 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
         effective_tier = opts.all_gpus_tier;
     } else if (!opts.streaming_tier.empty()) {
         effective_tier = opts.streaming_tier;
-    } else if (tier_env_pre && tier_env_pre[0] != '\0') {
-        effective_tier = tier_env_pre;
     }
 
     bool const tier_forced = !effective_tier.empty();
-    bool const force_streaming = [tier_forced] {
-        char const* v = std::getenv("XCHPLOT2_STREAMING");
-        if (v && v[0] == '1') return true;
-        return tier_forced;
-    }();
-
     try {
-        if (force_streaming) {
-            throw InsufficientVramError(
-                tier_forced ? "--tier override forced streaming"
-                            : "XCHPLOT2_STREAMING=1 forced");
+        if (tier_forced) {
+            throw InsufficientVramError("--tier override forced streaming");
         }
         pool_ptr = std::make_unique<GpuBufferPool>(
             pool_k, pool_strength, pool_testnet);
@@ -1772,11 +1686,6 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
         if (tier_forced) {
             if (opts.verbose)
                 std::fprintf(stderr, "%s --tier override — using "
-                                     "streaming pipeline per plot\n",
-                                     log_prefix.c_str());
-        } else if (force_streaming) {
-            if (!opts.quiet)
-                std::fprintf(stderr, "%s XCHPLOT2_STREAMING=1 — using "
                                      "streaming pipeline per plot\n",
                                      log_prefix.c_str());
         } else if (e.from_allocation) {
@@ -1855,13 +1764,14 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
 
             bool const auto_picked = tier_pref.empty();
             if (!vram_fits(mem.free_bytes, required, margin)) {
+                auto const needed = vram_peak_with_margin(required, margin);
                 InsufficientVramError e(
                     log_prefix + " tier " + tier_name(tier) + " needs " +
-                    std::to_string(to_gib(required + margin)) +
+                    std::to_string(to_gib(needed)) +
                     " GiB including the VRAM buffer; only " +
                     std::to_string(to_gib(mem.free_bytes)) +
                     " GiB free. Choose a smaller tier or k.");
-                e.required_bytes = required + margin;
+                e.required_bytes = needed;
                 e.free_bytes = mem.free_bytes;
                 e.total_bytes = mem.total_bytes;
                 throw e;
@@ -1895,6 +1805,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             size_t host_free = 0, host_total = 0;
             bool const have_host =
                 device_memory_probe(kCpuDeviceId, host_free, host_total);
+            size_t const usable_host = host_free - std::min(host_free, host_reserve);
 
             // A forced tier that costs MORE host RAM than the auto-pick is
             // worth saying out loud: --tier tiny is the obvious reach for "use
@@ -1946,10 +1857,8 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             bool        auto_unreachable = false;
 
             if (!do_spill && opts.auto_host_ram_spill && have_host
-                && host_free < host_required + host_reserve) {
-                budget     = (host_free > host_reserve)
-                                 ? uint64_t(host_free) - uint64_t(host_reserve)
-                                 : 0;   // nothing to spare -> "min"
+                && usable_host < host_required) {
+                budget     = usable_host;   // nothing to spare -> "min"
                 do_spill   = true;
                 spill_auto = true;
             }
@@ -1958,17 +1867,12 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             // the reason to the host-RAM guard when it cannot rescue the plot.
             auto check_spill_dir = [&](std::string const& spill_dir, uint64_t need) {
                 if (TempFile::dir_is_ram_backed(spill_dir)) {
-                    char const* ov =
-                        std::getenv("XCHPLOT2_ALLOW_RAM_TEMP_DIR");
-                    std::string const ovs = ov ? ov : "";
-                    bool const allow = (ovs == "1" || ovs == "true" ||
-                                        ovs == "yes" || ovs == "on");
-                    if (allow) {
+                    if (pos2gpu::plot_runtime_options().allow_ram_temp) {
                         std::fprintf(stderr,
                             "%s WARNING: host-RAM spill temp dir '%s' "
                             "is on a RAM-backed filesystem (tmpfs); "
                             "proceeding anyway because "
-                            "XCHPLOT2_ALLOW_RAM_TEMP_DIR is set.\n",
+                            "--allow-ram-temp is on.\n",
                             log_prefix.c_str(), spill_dir.c_str());
                     } else if (spill_auto) {
                         auto_blocked_ram_dir  = true;
@@ -1979,8 +1883,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                             "--max-host-ram is set but the spill temp dir '" +
                             spill_dir + "' is on a RAM-backed filesystem "
                             "(tmpfs); spilling there consumes RAM and "
-                            "defeats the budget. Point --temp-dir (or "
-                            "XCHPLOT2_TEMP_DIR) at real disk.");
+                            "defeats the budget. Set --temp-dir to a directory on disk.");
                     }
                 }
 
@@ -1996,7 +1899,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                             "--max-host-ram is set but no spill file can be "
                             "created in the temp dir '" + spill_dir +
                             "': " + problem +
-                            ". Point --temp-dir (or XCHPLOT2_TEMP_DIR) at an "
+                            ". Set --temp-dir to an "
                             "existing, writable directory on real disk.");
                     }
                 }
@@ -2026,7 +1929,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                             log_prefix + " the host-RAM spill for tier " +
                             tier_name(tier) + " at k=" +
                             std::to_string(pool_k) + detail +
-                            ". Point --temp-dir (or XCHPLOT2_TEMP_DIR) at a "
+                            ". Set --temp-dir to a directory on a "
                             "filesystem with more room, free space there, or "
                             "raise --max-host-ram so fewer tables spill.");
                     }
@@ -2035,8 +1938,6 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             };
 
             bool const tier_tiny = tier == Tier::Tiny || tier == Tier::Pinned;
-            char const* force_t1_meta = std::getenv("XCHPLOT2_SPILL_T1META");
-            stream_scratch.spill.h_t1_meta = tier_tiny && force_t1_meta && force_t1_meta[0] == '1';
             if (do_spill) {
 
                 // cap entries, from the public estimators: each is
@@ -2095,7 +1996,6 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 pin.cap_entries    = cap_entries;
                 pin.budget         = B;
                 pin.tier_tiny      = tier_tiny;
-                pin.force_t1_meta  = stream_scratch.spill.h_t1_meta;
                 pin.tier_streams   = tier_streams;
                 // Minimal joins Tiny in gathering T2 sort in tiles, which
                 // costs h_t2_xbits two extra passes over the temp dir that
@@ -2205,14 +2105,13 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             // The host-RAM guard. Reached only when no spill is in play —
             // either none was needed, or the rescue above was unavailable.
             if (!do_spill
-                && have_host && host_free < host_required + host_reserve) {
+                && have_host && usable_host < host_required) {
                 std::string why;
                 if (auto_blocked_ram_dir) {
                     why = " Automatic disk-offload could have run this, but the "
                           "temp dir '" + auto_ram_dir + "' is on a RAM-backed "
                           "filesystem (tmpfs), where spilling would consume the "
-                          "very RAM that is short; point --temp-dir (or "
-                          "XCHPLOT2_TEMP_DIR) at real disk to enable it.";
+                          "same RAM. Set --temp-dir to a directory on disk to enable offload.";
                 } else if (auto_blocked_bad_dir) {
                     // Covers two causes — the dir cannot hold a file at all,
                     // and it cannot hold ENOUGH — so the wording has to fit
@@ -2220,7 +2119,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                     why = " Automatic disk-offload could have run this, but the "
                           "temp dir '" + auto_ram_dir + "' cannot take the "
                           "spill: " + auto_dir_problem +
-                          ". Point --temp-dir (or XCHPLOT2_TEMP_DIR) at an "
+                          ". Set --temp-dir to an "
                           "existing, writable directory on real disk with room "
                           "to spare to enable it.";
                 } else if (auto_unreachable) {
@@ -2253,7 +2152,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                     std::to_string(to_gib(streaming_tiny_host_bytes(pool_k))).substr(0, 5) +
                     " GiB). The requirement is fixed for PoS2's k=28." + why +
                     " Otherwise close what else is holding RAM, or plot on a "
-                    "host with more. (XCHPLOT2_HOST_RESERVE_MB tunes the "
+                    "host with more. (--reserve-ram tunes the "
                     "reserve.)");
             }
 
@@ -2347,8 +2246,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
         stream_scratch.pool = &stream_pool;
         if (!stream_scratch.plain_mode) {
             // Host-RAM disk-offload: for a table the budget policy
-            // (stream_scratch.spill, set above) or the legacy
-            // XCHPLOT2_SPILL_T1META flag selected for spill, do NOT
+            // (stream_scratch.spill, set above) selected for spill, do not
             // pre-allocate its shared pinned buffer. Leaving it null
             // makes the streaming pipeline OWN the table and redirect it to
             // a TempFile via the shared SpillEngine instead of a full
@@ -2557,7 +2455,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             // never grabs a tail job a faster peer would clear sooner. A no-op for
             // the fastest worker (nobody strictly faster) and for single-worker
             // runs (no shared queue). See tail_guard_should_retire.
-            if (tail_guard_enabled() && shared_idx) {
+            if (shared_idx) {
                 std::string why;
                 if (tail_guard_should_retire(live, worker_id, *shared_idx, entries.size(), &why)) {
                     if (opts.verbose)
@@ -2749,8 +2647,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 log_prefix.c_str(), mem_label, to_mib(peak), to_mib(declared),
                 to_mib(peak - declared), to_mib(vram.baseline()),
                 to_mib(vram.baseline() - peak));
-            if (char const* v = std::getenv("POS2GPU_ASSERT_VRAM");
-                v && v[0] == '1')
+            if (pos2gpu::plot_runtime_options().check_vram.value_or(false))
             {
                 throw std::runtime_error(
                     "VRAM assertion failed: device-wide free-memory delta " +
@@ -3392,7 +3289,7 @@ std::uint64_t host_free_bytes_once()
 // on the box that is not us.
 constexpr std::uint64_t kHostSlackBytes = 1ULL << 30;  // 1 GiB
 
-// Host RAM the user wants left alone — XCHPLOT2_CPU_RESERVE_MB.
+// Host RAM the user wants left alone — --reserve-ram.
 //
 // The gate's job is to stop the CPU workers OOMing the box. But "the box has
 // 73 GiB free" and "you may take 73 GiB" are different claims: plenty of people
@@ -3402,11 +3299,7 @@ constexpr std::uint64_t kHostSlackBytes = 1ULL << 30;  // 1 GiB
 // for both the start-of-batch count and the live gate.
 std::uint64_t host_reserve_bytes()
 {
-    if (char const* v = std::getenv("XCHPLOT2_CPU_RESERVE_MB"); v && v[0]) {
-        long const mb = std::atol(v);
-        if (mb > 0) return static_cast<std::uint64_t>(mb) << 20;
-    }
-    return 0;
+    return pos2gpu::plot_runtime_options().reserve_ram;
 }
 
 // How many bytes the CPU workers may collectively hold, at batch start.
@@ -3419,10 +3312,9 @@ std::uint64_t host_reserve_bytes()
 std::uint64_t cpu_budget_bytes(int k, std::size_t gpu_count)
 {
     std::uint64_t const free_now = host_free_bytes_once();
-    std::uint64_t const reserve =
-        kHostSlackBytes + host_reserve_bytes() +
-        static_cast<std::uint64_t>(gpu_count) * gpu_worker_host_peak_bytes(k);
-    return free_now > reserve ? free_now - reserve : 0;
+    auto const usable = free_now - std::min(free_now, host_reserve_bytes());
+    auto const reserved_for_workers = kHostSlackBytes + gpu_count * gpu_worker_host_peak_bytes(k);
+    return usable > reserved_for_workers ? usable - reserved_for_workers : 0;
 }
 
 
@@ -3431,16 +3323,12 @@ std::uint64_t cpu_budget_bytes(int k, std::size_t gpu_count)
 // cores too. Explicit worker settings remain available for other systems.
 int cpu_worker_auto_count(int node_cores, bool gpu_peer)
 {
-    if (char const* v = std::getenv("XCHPLOT2_CPU_AUTO_WORKERS"); v && v[0]) {
-        int const n = std::atoi(v);
-        if (n >= 1 && n <= 64) return n;
-    }
     int const cores = node_cores > 0 ? node_cores : 8;
     int const knee  = std::min(4, std::max(1, cores / 2));
     // Beside a GPU the safe pick is 1 (see the table above) — UNLESS the adaptive
     // governor is on, in which case we spawn the knee and let CpuRateGovernor
     // throttle the ACTIVE count down from it by the GPU's measured rate.
-    if (gpu_peer) return cpu_adaptive_enabled() ? knee : 1;
+    if (gpu_peer) return pos2gpu::plot_runtime_options().adaptive_cpu ? knee : 1;
     return knee;
 }
 
@@ -3528,14 +3416,6 @@ int cpu_workers_that_fit(int asked, int k, int strength, std::size_t gpu_count,
         return std::string(buf);
     };
 
-    if (char const* v = std::getenv("XCHPLOT2_CPU_WORKERS_UNGATED");
-        v && v[0] == '1') {
-        // "I know my box better than /proc does." No RAM check; honour the
-        // resolved target as-is (auto → knee, max → core count, N → N).
-        int const n = static_cast<int>(target);
-        return n > 0 ? n : 0;
-    }
-
     std::uint64_t const per_worker = cpu_worker_peak_bytes(k, strength);
     std::uint64_t const free_now   = host_free_bytes_once();
     if (free_now == 0 || per_worker == 0) {
@@ -3565,7 +3445,7 @@ int cpu_workers_that_fit(int asked, int k, int strength, std::size_t gpu_count,
                          gpu_worker_host_peak_bytes(k)) + " GiB";
             }
             if (std::uint64_t const held = host_reserve_bytes(); held > 0) {
-                s += ", " + gib(held) + " GiB kept back (XCHPLOT2_CPU_RESERVE_MB)";
+                s += ", " + gib(held) + " GiB kept back (--reserve-ram)";
             }
         };
 
@@ -3585,7 +3465,7 @@ int cpu_workers_that_fit(int asked, int k, int strength, std::size_t gpu_count,
             // here rather than left to the release notes because the number
             // visibly disagrees with the knee documented on --cpu-workers, and
             // a user who reads both without this deserves to think it is a bug.
-            if (is_auto && gpu_peer && cpu_adaptive_enabled()) {
+            if (is_auto && gpu_peer && pos2gpu::plot_runtime_options().adaptive_cpu) {
                 *note += " — spawned beside a GPU for the adaptive governor to "
                          "throttle: only as many run as the GPU's measured plot "
                          "rate justifies (1 on a fast card, up to the knee on a "
@@ -3626,8 +3506,6 @@ int cpu_workers_that_fit(int asked, int k, int strength, std::size_t gpu_count,
                     std::to_string(k) + ", host has " + gib(free_now) +
                     " GiB available";
             reserves(*note);
-            *note += ". Set XCHPLOT2_CPU_WORKERS_UNGATED=1 to override (and risk "
-                     "the OOM killer taking the whole batch)";
         }
         // Every (asked, fits) pair now says something; nothing falls through
         // silently. See the auto note above for why that changed.
@@ -4094,16 +3972,10 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     // The live memory gate, shared by every CPU worker. Re-asks at each plot
     // boundary what the start-of-batch gate could only ask once — see
     // CpuMemoryGate. Only built when there is a CPU worker to gate, and skipped
-    // entirely when the user has taken the override: XCHPLOT2_CPU_WORKERS_UNGATED
-    // means "I know my box better than /proc does", and it would be a strange
-    // reading of that to keep second-guessing them every 50 seconds.
+    // whenever a CPU worker can take a member.
     auto make_cpu_gate = [&](std::size_t gpu_count)
         -> std::unique_ptr<CpuMemoryGate> {
         if (cpu_workers_placed == 0) return nullptr;
-        if (char const* v = std::getenv("XCHPLOT2_CPU_WORKERS_UNGATED");
-            v && v[0] == '1') {
-            return nullptr;
-        }
         return std::make_unique<CpuMemoryGate>(
             cpu_worker_peak_bytes(pool_k, pool_strength),
             cpu_budget_bytes(pool_k, gpu_count));
@@ -4171,7 +4043,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     // — it reads GPU rate to gate CPU workers, so it needs both present. The spawn
     // count stayed the knee (cpu_worker_auto_count under adaptive); the governor
     // decides how many of those workers actually run.
-    if (cpu_adaptive_enabled() && live.gpu_peer_present) {
+    if (pos2gpu::plot_runtime_options().adaptive_cpu && live.gpu_peer_present) {
         std::vector<std::size_t> gpu_slots;
         std::vector<int>         cpu_ordinal(N, -1);
         int cpu_seen = 0;

@@ -11,8 +11,8 @@
 #   scripts/test/install-container-deps/run.sh            # diff mode (CI default)
 #   scripts/test/install-container-deps/run.sh --update   # regenerate fixtures
 #
-# Honours $XCHPLOT2_CONTAINER_RUNTIME (podman|docker); auto-detects
-# otherwise, preferring podman.
+# Use --engine podman|docker to override detection and --distro arch|ubuntu|fedora
+# to run one fixture.
 
 set -euo pipefail
 
@@ -24,10 +24,20 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 FIXTURE_DIR="$ROOT/scripts/test/install-container-deps"
 
 UPDATE=0
-[[ "${1:-}" == --update ]] && UPDATE=1
-
-if [[ -n "${XCHPLOT2_CONTAINER_RUNTIME:-}" ]]; then
-    RUNTIME="$XCHPLOT2_CONTAINER_RUNTIME"
+RUNTIME=""
+FILTER=""
+while (( $# )); do
+    case "$1" in
+        --update) UPDATE=1; shift ;;
+        --engine) [[ ${2:-} == podman || ${2:-} == docker ]] || { echo "--engine requires podman or docker" >&2; exit 2; }
+                  RUNTIME=$2; shift 2 ;;
+        --distro) [[ ${2:-} =~ ^(arch|ubuntu|fedora)$ ]] || { echo "--distro requires arch, ubuntu or fedora" >&2; exit 2; }
+                  FILTER=$2; shift 2 ;;
+        *) echo "Unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+if [[ -n "$RUNTIME" ]]; then
+    command -v "$RUNTIME" >/dev/null || { echo "run.sh: $RUNTIME is missing from PATH" >&2; exit 1; }
 elif command -v podman >/dev/null; then
     RUNTIME=podman
 elif command -v docker >/dev/null; then
@@ -42,10 +52,6 @@ declare -A IMAGES=(
     [ubuntu]=docker.io/ubuntu:24.04
     [fedora]=docker.io/fedora:40
 )
-
-# `XCHPLOT2_DRY_DISTRO_FILTER=arch` runs only one distro — handy when
-# regenerating a single fixture without re-pulling all three images.
-FILTER="${XCHPLOT2_DRY_DISTRO_FILTER:-}"
 
 failed=0
 for distro in arch ubuntu fedora; do

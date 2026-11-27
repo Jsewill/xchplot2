@@ -8,6 +8,7 @@
 #include "gpu/DeviceIds.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
 #include "gpu/SyclDeviceList.hpp"
+#include "host/GroupGpu.hpp"
 #endif
 #include <algorithm>
 #include <condition_variable>
@@ -38,6 +39,7 @@ void prepare_automatic_offer(pool::PoolIdentity const& identity, group_grow::Wor
     std::function<std::vector<pool::Endpoint>()> discover)
 {
     config.server_name = identity.server_name; config.max_brokers = identity.defaults.max_brokers;
+    config.idle_only = config.idle_only || identity.defaults.idle_only;
     config.tls.listen_lan = identity.defaults.interfaces.empty(); config.tls.listen_interfaces = identity.defaults.interfaces;
     config.tls.listen_interfaces.push_back("lo");
     if (identity.defaults.discovery) config.discover_brokers = std::move(discover);
@@ -273,34 +275,58 @@ group_grow::WorkerConfig make_group_compute_offer(GroupOptions const& args, std:
     return config;
 }
 
+static bool has_plotting_source(pool::PoolIdentity const& primary)
+{
+    auto active = [](auto const& member) { return !member.certificate_expired && !member.authority_expired; };
+    if (primary.defaults.plotting_source && active(primary)) return true;
+    std::vector<pool::PoolEnrollmentIssue> issues;
+    auto const additional = pool::additional_plotting_pools(primary.directory, issues);
+    return std::any_of(additional.begin(), additional.end(), active);
+}
 bool saved_compute_available(std::filesystem::path const& directory)
-{ return bool(pool::load_pool(directory.empty() ? pool::pool_directory() : directory)); }
+{
+    auto const path = directory.empty() ? pool::pool_directory() : directory;
+    auto primary = pool::load_pool(path);
+    return primary && has_plotting_source(*primary);
+}
 bool pinned_compute_broker(GroupOptions const& args)
 {
     if (args.protected_resources) return true; // Reviewed service admissions bind the owner and broker.
     auto selected = args.compute_settings.find("--compute-broker");
     return selected != args.compute_settings.end() && selected->second != "auto";
 }
-void prepare_group_compute(GroupOptions& args)
+bool optional_fill_pool(GroupOptions const& args)
+{
+    auto const& request = args.compute_requested ? *args.compute_requested : static_cast<GroupComputeOptions const&>(args);
+    return (args.command == "fill" || args.command == "plan") && args.directory_farm && !args.replot && !args.protected_resources &&
+        args.from_plan.empty() && request.compute_mode == "auto" && request.automatic_local_compute &&
+        request.pool_broker.empty() && request.pool_owner.empty() && request.pool_ca.empty() && request.pool_cert.empty() &&
+        request.pool_key.empty() && request.pool_listen.empty() && request.pool_advertise.empty() && !request.pool_codec_ram;
+}
+void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
 {
     require(args.compute_mode == "auto" || args.compute_mode == "off", "--compute requires auto or off");
+    require(args.compute_mode != "off" || args.automatic_local_compute,
+        "no member producer is enabled: use --compute auto for pool workers or --compute-local on for local generation");
     if (args.automatic_compute) return;
     args.local_compute = !args.local_devices.empty();
+    bool const limited_backend = args.pool_offer_backend_set && args.pool_offer_backend != "auto";
+    bool const limited_slots = args.pool_offer_slots && args.compute_settings.contains("--offer-slots");
     if (!args.automatic_local_compute)
         require(!args.local_compute && !args.pool_offer_ram && !args.pool_offer_cpus && !args.pool_offer_vram &&
-            !args.pool_offer_backend_set && !args.compute_settings.contains("--offer-slots") &&
+            !limited_backend && !limited_slots &&
             args.pool_listen.empty() && args.pool_advertise.empty(), "--compute-local off conflicts with local devices or compute offer options");
     bool const reviewed = args.replot || args.protected_resources || (!args.from_plan.empty() &&
         group_grow::farm::inventory_detail::is_replot_review(args.from_plan));
     bool const requested_limits = args.pool_offer_ram || args.pool_offer_cpus || args.pool_offer_vram ||
-        args.pool_offer_backend_set || (args.pool_offer_slots && args.compute_settings.contains("--offer-slots"));
+        limited_backend || limited_slots;
     bool const automatic_slots = !args.pool_offer_slots || !args.compute_settings.contains("--offer-slots");
     auto const cpus = std::clamp(group_grow::profile_detail::logical_cpus(), 1u, 1024u);
     auto const workers = args.workers ? std::min<uint64_t>(args.workers, cpus) : cpus;
     auto select_devices = [&]
     {
         args.automatic_devices.clear();
-        require(!args.backend_set || args.backend == "auto" || args.pool_offer_backend == "auto" ||
+        require(!limited_backend || !args.backend_set || args.backend == "auto" ||
             args.pool_offer_backend == args.backend, "--offer-backend conflicts with the plotting backend");
         if (args.pool_offer_backend != "gpu" && (!args.backend_set || args.backend != "gpu"))
             for (auto& node : available_numa_nodes())
@@ -329,7 +355,7 @@ void prepare_group_compute(GroupOptions& args)
         require(args.automatic_local_compute, "--compute-local off conflicts with selected local devices");
         require(args.pool_listen.empty() && args.pool_advertise.empty(),
             "selected local devices run for this job; remove local listener and advertise overrides");
-        require(!args.pool_offer_backend_set || args.pool_offer_backend == "auto" ||
+        require((!args.pool_offer_backend_set && !args.automatic_compute) || args.pool_offer_backend == "auto" ||
             std::all_of(args.local_devices.begin(), args.local_devices.end(), [&](auto const& device)
             { return is_cpu_device(device.device) == (args.pool_offer_backend == "cpu"); }),
             "--offer-backend conflicts with the selected local devices");
@@ -343,39 +369,64 @@ void prepare_group_compute(GroupOptions& args)
         auto const generation = host / 4 * 3;
         args.pool_offer_ram = args.pool_offer_ram ? std::min(args.pool_offer_ram, generation) : generation;
         if (automatic_slots) args.pool_offer_slots = args.generation_devices().size();
-        if (args.pool_broker.empty())
-        {
-            require(!args.pool_codec_ram, "remote encoding requires a compute broker");
-            args.pool_codec_auto = false;
-        }
     };
     auto fit_private_task = [&]
     {
-        if (args.automatic_devices.empty() ||
-            !std::all_of(args.automatic_devices.begin(), args.automatic_devices.end(), [](auto const& device) { return is_cpu_device(device.device); }))
-            return;
+        if (args.automatic_devices.empty()) return;
+        bool const native = args.pool_broker.empty() && !requested_limits;
+        auto const cpu = [](auto const& device) { return is_cpu_device(device.device); };
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        // A GPU lane needs its runtime in the generation partition before it can accept a member.
+        if (args.pool_offer_ram <= group_grow::WorkerService::controller_bytes + group_grow::GpuProducer::runtime_host_allowance_bytes() &&
+            !std::all_of(args.automatic_devices.begin(), args.automatic_devices.end(), cpu))
+        {
+            // A single native producer can use the whole unpartitioned budget.
+            if (native && std::count_if(args.automatic_devices.begin(), args.automatic_devices.end(), cpu) <= 1)
+                args.automatic_devices.clear();
+            else std::erase_if(args.automatic_devices, [&](auto const& device) { return !cpu(device); });
+            if (automatic_slots) args.pool_offer_slots = std::min<uint64_t>(args.pool_offer_slots, args.automatic_devices.size());
+        }
+#endif
+        if (!std::all_of(args.automatic_devices.begin(), args.automatic_devices.end(), cpu)) return;
         // A saved job can supply k later. Keep a lane if it could fit a
         // supported member, then check the exact shape before generation.
         auto const k = uint8_t(args.k.value_or(18)), strength = uint8_t(args.strength.value_or(2));
         require(args.window <= UINT64_MAX - args.pool_frame_bytes, "local compute transport bound overflows");
         auto const bytes = group_grow::worker_cpu_task_bytes(k, strength, 1, args.window + args.pool_frame_bytes, 1);
-        if (args.pool_offer_ram >= group_grow::WorkerService::controller_bytes &&
+        if (!args.automatic_devices.empty() && args.pool_offer_ram >= group_grow::WorkerService::controller_bytes &&
             bytes <= args.pool_offer_ram - group_grow::WorkerService::controller_bytes) return;
-        require(!args.pool_broker.empty(), "local generation cannot fit a member within --offer-ram and --max-host-ram");
+        // An unpooled job with automatic resources can give its full RAM budget
+        // to the native producer when splitting it between NUMA lanes cannot fit.
+        require(!args.pool_broker.empty() || native,
+            "local generation cannot fit a member within --offer-ram and --max-host-ram");
         args.automatic_devices.clear(); args.local_compute = false;
         args.pool_offer_ram = args.pool_offer_cpus = args.pool_offer_vram = 0;
     };
     auto standalone = [&]
     {
-        if (!args.local_compute && requested_limits && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
+        bool const automatic = !args.command.empty() && args.fixtures.empty() && args.devices.empty() && !args.device_set;
+        if (!args.local_compute && (automatic || requested_limits) && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
         {
             if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend;
             select_devices();
-            require(args.local_compute || !args.pool_broker.empty(), "no local device matches the requested plotting backend");
+            if (requested_limits)
+                require(args.local_compute || !args.pool_broker.empty(), "no local device matches the requested plotting backend");
+            // One native producer needs no private scheduling or transport partition.
+            if (!requested_limits && args.automatic_devices.size() <= 1)
+            {
+                if (!args.automatic_devices.empty() && !is_cpu_device(args.automatic_devices.front().device))
+                    args.device = unsigned(args.automatic_devices.front().device);
+                args.local_compute = false; args.automatic_devices.clear();
+            }
         }
-        if (args.local_compute) { private_resources(); fit_private_task(); }
+        if (args.local_compute)
+        {
+            if (args.pool_broker.empty()) require(!args.pool_codec_ram, "remote encoding requires a compute broker");
+            private_resources(); fit_private_task();
+            if (args.local_compute && args.pool_broker.empty()) args.pool_codec_auto = false;
+        }
     };
-    if (args.compute_mode == "off")
+    if (args.compute_mode == "off" || !use_saved_pool)
     {
         require(args.pool_broker.empty() && args.pool_ca.empty() && args.pool_cert.empty() && args.pool_key.empty() &&
             args.pool_listen.empty() && args.pool_advertise.empty(), "--compute off cannot be combined with connection options");
@@ -391,10 +442,17 @@ void prepare_group_compute(GroupOptions& args)
     }
     auto identity = pool::load_pool(args.pool_directory.empty() ? pool::pool_directory() :
         std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
-    if (!identity)
+    if (!identity || (!reviewed && args.pool_broker.empty() && !has_plotting_source(*identity)))
     {
         require(args.pool_broker.empty(), "shared compute needs saved pool membership; use compute create or compute plotting add-pool");
-        require(args.automatic_local_compute, "--compute-local needs saved pool membership; use compute create or compute plotting add-pool");
+        require(args.automatic_local_compute, "--compute-local off requires a selected plotting pool; use compute create or compute plotting add-pool");
+        standalone();
+        return;
+    }
+    if (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args))
+    {
+        // Keep the enrolled key namespace even when only local generation fits.
+        if (!args.seed_owner) args.seed_owner = identity->node_id;
         standalone();
         return;
     }
@@ -409,7 +467,13 @@ void prepare_group_compute(GroupOptions& args)
         "automatic compute needs more than 160 MiB of host RAM; increase --max-host-ram or use --compute off");
     args.max_ram -= ComputeSession::memory_bytes;
     if (!args.automatic_local_compute) return;
-    if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend_set ? args.backend : identity->defaults.backend;
+    if (!args.pool_offer_backend_set) args.pool_offer_backend = args.backend_set ? args.backend : "auto";
+    if (identity->defaults.backend != "auto")
+    {
+        require(!limited_backend || args.pool_offer_backend == identity->defaults.backend,
+            "--offer-backend conflicts with the configured worker backend");
+        args.pool_offer_backend = identity->defaults.backend;
+    }
     // Reviewed migrations and explicit listeners admit a whole worker.
     if (!args.local_compute && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
     {
@@ -444,7 +508,8 @@ void prepare_group_compute(GroupOptions& args)
     fit_private_task();
 }
 
-ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline)
+static ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline,
+    bool resolve_hostnames)
 {
     using Clock = std::chrono::steady_clock;
     ComputeInspection result;
@@ -624,7 +689,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             auto const address = pool::endpoint_text(endpoint);
             if (!endpoints.insert(broker.pool_id + ':' + address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
-            if (!pool::numeric_host(endpoint.host))
+            if (!resolve_hostnames && !pool::numeric_host(endpoint.host))
             {
                 issue(address, "hostname resolution is not deadline bounded; select a numeric broker route with its enrolled TLS server name"); continue;
             }
@@ -660,7 +725,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             auto const address = pool::endpoint_text(endpoint);
             if (!endpoints.insert(address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
-            if (!pool::numeric_host(endpoint.host))
+            if (!resolve_hostnames && !pool::numeric_host(endpoint.host))
             { issue(address, "discovered worker has no numeric route"); continue; }
             endpoint.server_name = args.pool_server_name.empty() && identity ? identity->server_name : args.pool_server_name;
             try
@@ -719,6 +784,18 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         result.next_action = "inspect compute status and the selected local enrollment, then retry status --live";
     }
     return result;
+}
+
+ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline)
+{ return inspect_group_compute(args, deadline, false); }
+
+bool selected_plotting_worker_available(GroupOptions const& args)
+{
+    auto const observed = inspect_group_compute(args, std::chrono::steady_clock::now() + std::chrono::seconds(2), true);
+    auto const cpu = pool::capability(pool::Kind::GenerateCpu), gpu = pool::capability(pool::Kind::GenerateGpu);
+    auto const wanted = args.backend == "cpu" ? cpu : args.backend == "gpu" ? gpu : cpu | gpu;
+    return std::any_of(observed.worker_resources.begin(), observed.worker_resources.end(), [&](auto const& worker)
+        { return worker.admission == "accepting" && (worker.capabilities & wanted); });
 }
 
 struct ComputeSession::Impl

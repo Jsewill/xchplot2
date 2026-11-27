@@ -1,4 +1,5 @@
 #include "compute_pairing.hpp"
+#include "group_commands.hpp"
 #include "compute_output.hpp"
 #include "host/Cancel.hpp"
 #include "host/ComputeDiscovery.hpp"
@@ -152,7 +153,8 @@ pool::PoolChoice pick_compute_pool(pool::ComputeDiscovery* browser, std::span<po
     auto result = terminal.chosen_pool(); require(bool(result), "pool selection cancelled"); return std::move(*result);
 }
 pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, pool::ComputeDefaults const& defaults,
-    std::string const& name, std::string const& purpose, std::string const& selector, bool tui)
+    std::string const& name, std::string const& purpose, std::string const& selector, bool tui,
+    std::stop_token stop, std::function<void(std::string)> const& notice)
 {
     auto saved = saved_compute_pools(directory);
     std::string const invitation = purpose == "worker" ? "compute join FILE" : "compute plotting add-pool --invitation FILE";
@@ -162,12 +164,13 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     if (target.routes.empty())
         for (auto const& member : saved) if (member.pool_id == target.id) return member;
     auto deadline = Clock::now() + std::chrono::minutes(5);
+    auto attempt_deadline = [&] { return stop.stop_possible() ? std::min(deadline, Clock::now() + std::chrono::seconds(3)) : deadline; };
     pool::Channel channel; std::string error;
     pool::Endpoint selected;
     for (auto const& route : target.routes)
     {
-        require(!cancel_requested(), "pool enrollment cancelled");
-        try { channel = pool::Channel::connect_pairing(route, target.id, deadline); selected = route; break; }
+        require(!stop.stop_requested() && !cancel_requested(), "pool enrollment cancelled");
+        try { channel = pool::Channel::connect_pairing(route, target.id, attempt_deadline()); selected = route; break; }
         catch (std::exception const& e) { error = e.what(); }
     }
     require(bool(channel), "Cannot pair with " + target.name + ". " + error +
@@ -220,12 +223,12 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     };
     while (Clock::now() < deadline)
     {
-        require(!cancel_requested(), "pool enrollment cancelled");
+        require(!stop.stop_requested() && !cancel_requested(), "pool enrollment cancelled");
         auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (uint64_t(now) >= applicant.request.expires) break;
         try
         {
-            if (!channel) channel = pool::Channel::connect_pairing(selected, id, deadline);
+            if (!channel) channel = pool::Channel::connect_pairing(selected, id, attempt_deadline());
             pool::Writer query(pool::pairing_query_limit); query.string(applicant.ticket); query.bytes(applicant.request.encoded);
             channel.send(pool::Message::Pairing, query.data());
             auto frame = channel.receive(); pool::Reader response(frame.payload); auto state = pool::PairingReply(response.u8());
@@ -251,17 +254,25 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
             require(state == pool::PairingReply::Pending, "unknown pairing reply"); response.finish();
             if (!announced)
             {
-                std::cerr << "Pairing " << name << " with " << target.name << " (pool " << id.substr(0, 12) << ")\n"
+                std::ostringstream message;
+                message << "Pairing " << name << " with " << target.name << " (pool " << id.substr(0, 12) << ")\n"
                     << "Request " << applicant.request.reference << '\n';
                 if (policy == pool::PairingPolicy::Code)
-                    std::cerr << "Pairing code: " << applicant.code << "\nOn the broker enter this code in the plotting dashboard (a) or run\n"
+                    message << "Pairing code: " << applicant.code << "\nOn the broker enter this code in the plotting dashboard (a) or run\n"
                         << "  xchplot2 compute approve " << applicant.code << '\n';
                 else if (policy == pool::PairingPolicy::Approve)
-                    std::cerr << "On the broker approve this machine in the plotting dashboard (a) or run\n"
+                    message << "On the broker approve this machine in the plotting dashboard (a) or run\n"
                         << "  xchplot2 compute approve " << applicant.request.reference << '\n';
                 if (!signs_here && policy == pool::PairingPolicy::Open)
-                    std::cerr << "Waiting for the pool's signing broker to enroll this machine.\n";
-                std::cerr << "Request expires in " << applicant.request.expires - uint64_t(now) << " seconds.\n" << std::flush;
+                    message << "Waiting for the pool's signing broker to enroll this machine.\n";
+                message << "Request expires in " << applicant.request.expires - uint64_t(now) << " seconds.\n";
+                if (notice)
+                {
+                    auto text = message.str();
+                    std::replace(text.begin(), text.end(), '\n', ' ');
+                    notice(std::move(text));
+                }
+                else std::cerr << message.str() << std::flush;
                 announced = true;
             }
         }
@@ -269,6 +280,28 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
         channel.close(); std::this_thread::sleep_for(std::chrono::seconds(1));
     }
     throw std::runtime_error("pairing expired; run the command again to request enrollment" + (error.empty() ? "" : ". " + error));
+}
+void change_dashboard_plotting_pool(std::filesystem::path const& directory, std::string const& id, bool use,
+    std::stop_token stop, std::function<void(std::string)> const& notice)
+{
+    auto primary = pool::load_pool(directory);
+    if (!use)
+    {
+        require(bool(primary), "No saved pool to remove.");
+        auto member = selected_worker_pool(*primary, id);
+        pool::set_plotting_source(*primary, member, false);
+        return;
+    }
+    pool::ComputeDefaults defaults;
+    if (primary)
+    {
+        defaults.discovery = primary->defaults.discovery; defaults.interfaces = primary->defaults.interfaces;
+        defaults.join_policy = primary->defaults.join_policy;
+    }
+    defaults.plotting_source = true;
+    auto member = pair_compute_machine(directory, defaults, primary ? primary->name : compute_machine_name(),
+        "plotter", id, false, stop, notice);
+    pool::set_plotting_source(primary ? *primary : member, member, true);
 }
 int run_compute_approval(int argc, char** argv) try
 {

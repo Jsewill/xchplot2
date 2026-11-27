@@ -8,7 +8,7 @@
 // overlapped I/O offsets; the OS also removes it after process termination.
 //
 // Path resolution order (when caller passes empty `dir`):
-//   1. $XCHPLOT2_TEMP_DIR
+//   1. --temp-dir
 //   2. $TMPDIR
 //   3. /tmp on Linux; the system temporary directory on Windows
 //

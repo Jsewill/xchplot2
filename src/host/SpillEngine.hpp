@@ -33,10 +33,7 @@
 //   - The streaming-partition source-tile read (T1 sort) is driven via
 //     SpillTileReader (see gpu/SpillTileReader.hpp), also double-buffered.
 //   - A drain() barrier lands all outstanding writes before a re-read.
-// Gated per-table by the budget policy (BatchPlotter) / the legacy
-// XCHPLOT2_SPILL_T1META flag; default OFF is byte-identical to the
-// all-pinned path. XCHPLOT2_SPILL_NO_OVERLAP=1 forces synchronous I/O
-// (A/B measurement only).
+// Each table is selected by the host RAM budget policy in BatchPlotter.
 //
 // WHY THIS IS A HEADER AND NOT PART OF GpuPipeline.cpp
 // ----------------------------------------------------
@@ -56,6 +53,7 @@
 
 #pragma once
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "gpu/SpillTileReader.hpp"
 #include "host/SpillCoverage.hpp"
 #include "host/TempFile.hpp"
@@ -191,8 +189,8 @@ struct SpillEngine {
     uint64_t                pending_ticket[kNumWindows]  = {};
     int                     write_slot = 0;          // ping-pong cursor for writes (SHARED across tables)
     std::string             io_error;                // first worker error, re-raised on wait/drain
-    bool                    overlap = true;          // XCHPLOT2_SPILL_NO_OVERLAP=1 => synchronous (A/B measure only)
-    // XCHPLOT2_SPILL_VERIFY=1: round-trip every written chunk (pread it back
+    bool                    overlap = true;          // the fixture can exercise synchronous I/O
+    // The verification fixture round-trips every written chunk (pread it back
     // into the other window and memcmp) before moving on. Debug only — it
     // serialises the pipeline. This exists to split "the spill I/O itself
     // corrupts data" from "the spill only perturbs the timing of a bug that
@@ -200,7 +198,7 @@ struct SpillEngine {
     // distinguish. Throws on the first mismatch, naming file+offset.
     bool                    verify  = false;
     uint64_t                verified_chunks = 0;
-    // XCHPLOT2_SPILL_IO_DELAY_US=N: the worker sleeps N microseconds before
+    // Tests can delay a worker by a specified number of microseconds before
     // each job. Race amplification, debug only. Every ordering rule in here is
     // "the main thread must not touch a window / a file range until the I/O
     // thread has finished with it"; stretching each I/O turns any violation of
@@ -224,10 +222,10 @@ struct SpillEngine {
     std::atomic<uint64_t>   bytes_read{0};
     // StreamingPinnedScratch::quiet — the stall line below is per PLOT, so on
     // a long batch it is the noisiest thing the pipeline emits. Suppressed
-    // under -q; XCHPLOT2_SPILL_VERIFY's tally is not, because asking for the
+    // under -q; the verification tally is not, because asking for the
     // verify pass IS asking for its verdict.
     bool                    quiet   = false;
-    // Workers in the pool. XCHPLOT2_SPILL_IO_THREADS overrides; 1 restores the
+    // Workers in the pool. --spill-io-threads overrides; 1 restores the
     // single serial worker exactly (one part per job, FIFO), which is the A/B
     // arm for any measurement here.
     int                     num_io_threads = kDefaultIoThreads;
@@ -256,22 +254,13 @@ struct SpillEngine {
     // concurrency somewhere around two outstanding operations, so neither
     // more windows nor more threads buys a third. Anyone testing on a device
     // with a deeper sweet spot — a RAID, a datacentre drive — should try
-    // XCHPLOT2_SPILL_IO_THREADS higher and measure before assuming it helps.
+    // --spill-io-threads higher and measure before assuming it helps.
     static constexpr int    kDefaultIoThreads = 2;
 
     SpillEngine(SpillHostOps& ops_, bool quiet_)
         : ops(&ops_), quiet(quiet_)
     {
-        if (char const* v = std::getenv("XCHPLOT2_SPILL_NO_OVERLAP"); v && v[0] == '1')
-            overlap = false;
-        if (char const* v = std::getenv("XCHPLOT2_SPILL_VERIFY"); v && v[0] == '1')
-            verify = true;
-        if (char const* v = std::getenv("XCHPLOT2_SPILL_IO_DELAY_US"); v && v[0])
-            io_delay_us = static_cast<unsigned>(std::strtoul(v, nullptr, 10));
-        if (char const* v = std::getenv("XCHPLOT2_SPILL_IO_THREADS"); v && v[0]) {
-            int const n = std::atoi(v);
-            if (n >= 1 && n <= 32) num_io_threads = n;
-        }
+        num_io_threads = pos2gpu::plot_runtime_options().spill_io_threads;
         for (int i = 0; i < kNumWindows; ++i) {
             win[i] = static_cast<uint8_t*>(
                 ops->alloc_staging(kStageBytes, "h_spill_stage_window"));
@@ -488,7 +477,7 @@ struct SpillEngine {
 // the original single-table object so the call sites are unchanged.
 struct SpillBuffer {
     SpillEngine*      eng  = nullptr;
-    pos2gpu::TempFile file;                          // mkstemp+unlink; honors XCHPLOT2_TEMP_DIR
+    pos2gpu::TempFile file;                          // mkstemp+unlink; honors --temp-dir
     size_t            elem = 1;                       // element width in bytes
 
     // `max_entries` is the table's full capacity, not the count it will end
@@ -568,7 +557,7 @@ struct SpillBuffer {
         }
     }
 
-    // Debug (XCHPLOT2_SPILL_VERIFY=1): confirm the chunk just written to
+    // In verification tests, confirm the chunk just written to
     // `off_bytes` reads back byte-identical. win[slot] still holds the source
     // bytes, so pread the range into the other window and memcmp the two.
     // Serialising by construction — the point is a verdict, not throughput.

@@ -20,7 +20,7 @@ inline ResourcePreparation prepare_compute_resources(Profile& profile, pos2gpu::
     preparation.facts.push_back({"compute.status", observed.status, "observed", "authenticated-compute-inspection", observed.reason});
     if (!observed.configured)
     {
-        preparation.facts.push_back({"compute.setup", "xchplot2 compute setup", "unknown", "local-enrollment",
+        preparation.facts.push_back({"compute.setup", "xchplot2 compute create", "unknown", "local-enrollment",
             "To use shared compute, run compute create on the plotting machine and compute join on each worker."});
         return preparation;
     }

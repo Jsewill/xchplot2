@@ -1944,6 +1944,8 @@ void automatic_pool_growth(bool separate_pool = false)
         pos2gpu::GroupOptions args; args.pool_directory = pool_test::utf8_path(identity.directory);
         args.max_ram = uint64_t(2) << 30; args.workers = 2; args.backend = "cpu"; args.backend_set = true;
         args.pool_frame_bytes = args.window = 65536; args.pool_timeout_ms = 20000;
+        // This fixture starts an explicit broker/worker session, including for a lending-only enrollment.
+        args.pool_broker = defaults.broker.empty() ? "auto" : defaults.broker;
         pos2gpu::prepare_group_compute(args); return args;
     };
     auto offer = [](pos2gpu::GroupOptions const& args)

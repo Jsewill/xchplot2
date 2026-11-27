@@ -27,9 +27,11 @@ struct ResourcesUnavailable : std::runtime_error
 struct DeviceLost : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Request
 {
-    static constexpr uint64_t identity = 0x5843484750553031ULL;
+    static constexpr uint64_t identity = 0x5843484750553032ULL;
     uint64_t format = identity, mapping_bytes = 0, host_bytes = 0, gpu_bytes = 0, parent = 0;
     uint64_t count = 0, safe_gpu_bytes = 0, original_total = 0, measured_room = UINT64_MAX, next_upgrade = UINT64_MAX;
+    uint64_t max_vram = 0, vram_margin = 128ULL << 20;
+    uint32_t phase_timing = 0, gpu_trace = 0;
     uint32_t k = 18, strength = 2, threads = 1, probe = 0;
     // Read only after the child exits successfully. Bounds are canonical
     // fragments; the parent never publishes a partial child result.
@@ -137,7 +139,7 @@ public:
     }
     void run(std::function<void()> const& check_cancel)
     {
-        auto const exe = calibration_process::executable();
+        auto const exe = calibration_process::worker_executable();
         check_cancel();
 #ifdef _WIN32
         calibration_process::NativeHandle job;

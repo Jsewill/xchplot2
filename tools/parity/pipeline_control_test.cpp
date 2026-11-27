@@ -1,3 +1,4 @@
+#include "host/PlotRuntimeOptions.hpp"
 // Real coordinator, fake GPU execution. A timeout turns a deadlock into failure.
 #undef NDEBUG
 #include "host/MultiGpuPipelineParallel.hpp"
@@ -130,11 +131,7 @@ int main(int argc, char** argv)
 {
     using namespace pos2gpu;
     bool const peer_copy = argc == 2 && std::string_view(argv[1]) == "--peer-copy";
-#ifdef _WIN32
-    _putenv_s("POS2GPU_PIPELINE_PEER_COPY", peer_copy ? "1" : "0");
-#else
-    setenv("POS2GPU_PIPELINE_PEER_COPY", peer_copy ? "1" : "0", 1);
-#endif
+    pos2gpu::plot_runtime_options().pipeline_peer_copy = peer_copy;
     std::thread([] {
         std::this_thread::sleep_for(std::chrono::seconds{15});
         std::_Exit(1);

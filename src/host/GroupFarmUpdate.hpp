@@ -867,7 +867,7 @@ public:
                     {
                         require(requests.size() < farming_update_history, "farming update history needs complete-member compaction");
                         bytes = grow_add(bytes, saved.body.size());
-                        require(bytes < memory_ / 32, "farming update union exceeds --max-ram");
+                        require(bytes < memory_ / 32, "farming update union exceeds --max-host-ram");
                         auto const id = file.update.id;
                         requests.emplace(id, FarmingUpdateRecord{std::move(file), {}, saved.body, saved.digest});
                     }
@@ -881,7 +881,7 @@ public:
                     {
                         require(receipts.size() <= farming_update_history, "too many farming update receipts");
                         bytes = grow_add(bytes, saved.body.size());
-                        require(bytes < memory_ / 32, "farming update union exceeds --max-ram");
+                        require(bytes < memory_ / 32, "farming update union exceeds --max-host-ram");
                     }
                     else
                     {
@@ -1176,7 +1176,7 @@ public:
         (void)parse_farming_update(body);
         uint64_t union_bytes = grow_add(body.size(), farming_update_receipt_bytes);
         for (auto const& record : saved) union_bytes = grow_add(union_bytes, grow_add(record.body.size(), farming_update_receipt_bytes));
-        require(union_bytes < memory_ / 32, "farming update union exceeds --max-ram");
+        require(union_bytes < memory_ / 32, "farming update union exceeds --max-host-ram");
         for (auto const& replica : replicas_)
         {
             auto const required = grow_add(farming_update_aligned(body.size() + 65, alignment(*replica)),

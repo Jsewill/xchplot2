@@ -9,12 +9,13 @@
 //                                 real implementation; the one-shot form
 //                                 just wraps it in a temporary pool.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/VramBudget.hpp"
 #include "host/HostPinnedPool.hpp"
 #include "host/PoolSizing.hpp"
-#include "host/TempFile.hpp"   // P1 host-RAM disk-offload (XCHPLOT2_SPILL_T1META)
+#include "host/TempFile.hpp"   // P1 host-RAM disk-offload
 #include "host/SpillCoverage.hpp"  // spill read guard — see header
 #include "host/SpillEngine.hpp"   // SpillEngine / SpillBuffer — see header
 #include "host/GpuCleanup.hpp"
@@ -70,9 +71,9 @@ namespace {
 //
 // Wraps cudaMalloc / cudaFree so we can: (a) account for live/peak VRAM
 // used by the streaming pipeline, (b) honour a soft device-memory cap
-// set via POS2GPU_MAX_VRAM_MB (throws before the underlying cudaMalloc
+// set via --max-vram (throws before the underlying cudaMalloc
 // when an alloc would push live past the cap), and (c) emit a per-alloc
-// trace under POS2GPU_STREAMING_STATS=1 for manual audits.
+// trace under --gpu-trace on for manual audits.
 //
 // Pinned host allocations are NOT counted — the cap is specifically for
 // device VRAM, and the pinned D2H staging buffer is host-resident.
@@ -107,16 +108,6 @@ struct StreamingStats {
                 [owned = ptr] { sycl::free(pos2gpu::host_guard_disarm(owned, "~StreamingStats"), sycl_backend::queue()); });
     }
 };
-
-inline void s_init_from_env(StreamingStats& s)
-{
-    if (char const* v = std::getenv("POS2GPU_MAX_VRAM_MB"); v && v[0]) {
-        s.cap = vram_mib_bytes(v, "POS2GPU_MAX_VRAM_MB");
-    }
-    if (char const* v = std::getenv("POS2GPU_STREAMING_STATS"); v && v[0] == '1') {
-        s.verbose = true;
-    }
-}
 
 // Format a byte count as both raw bytes and decimal MB. The previous
 // `bytes >> 20` form (integer right-shift = truncating divide by 1 MiB)
@@ -188,7 +179,7 @@ inline void* s_malloc_host_raw(StreamingStats& s, size_t bytes,
                                char const* what, sycl::queue& q)
 {
     host_pinned_reserve_check(bytes, what);
-    // XCHPLOT2_HOST_GUARD: over-allocate and paint redzones either side, so
+    // --host-guard: over-allocate and paint redzones either side, so
     // a kernel writing past this buffer is caught here instead of silently
     // damaging whichever allocation follows it. Off by default and then
     // pad is 0, i.e. byte-for-byte the original request. See HostGuard.hpp.
@@ -496,18 +487,15 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     // ---- per-phase wall-time profiling ----
     // Enabled when either cfg.profile is set (xchplot2 -P / --profile) or
-    // POS2GPU_PHASE_TIMING=1 is in the env. Each phase's wall is measured
+    // --phase-timing on was requested. Each phase's wall is measured
     // around q.wait()s so launches actually drain to the device before the
     // next start sample — adds a sync point but gives an honest breakdown.
     // When disabled, begin/end/report are early-out and add ~zero cost.
-    bool const phase_timing = cfg.profile || [] {
-        char const* v = std::getenv("POS2GPU_PHASE_TIMING");
-        return v && v[0] == '1';
-    }();
+    bool const phase_timing = cfg.profile || pos2gpu::plot_runtime_options().phase_timing;
     using phase_clock = std::chrono::steady_clock;
     std::vector<std::pair<char const*, phase_clock::time_point>> phase_starts;
     std::vector<std::pair<char const*, double>>                  phase_records;
-    // XCHPLOT2_HOST_GUARD: track the current phase label whether or not
+    // --host-guard: track the current phase label whether or not
     // phase timing is on, so a redzone report names the phase that broke
     // the buffer and not just the buffer. See HostGuard.hpp.
     char const* guard_phase = "(pipeline start)";
@@ -559,7 +547,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                                        d_xs_split_keys_a);
     // Overlap d_pair_a's lazy malloc_device (~400-500 ms for 4.36 GB at
     // k=28) with Xs gen's GPU execution. In production
-    // (POS2GPU_PHASE_TIMING unset), launch_construct_xs_profiled returns
+    // (timing disabled), launch_construct_xs_profiled returns
     // immediately with the kernel in-flight on the queue; this CPU-side
     // alloc then runs in parallel and its wall is hidden behind Xs's
     // ~750 ms GPU work. In phase_timing mode xs-timing's internal
@@ -769,15 +757,6 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
 
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
 {
-    // Explicit override for callers that want the streaming path without
-    // having to rebuild anything. Handy for testing and for users who know
-    // their hardware won't fit the pool.
-    if (char const* env = std::getenv("XCHPLOT2_STREAMING");
-        env && env[0] == '1')
-    {
-        return run_gpu_pipeline_streaming(cfg);
-    }
-
     // Default: build a transient pool and run through it. Pays the full
     // per-call allocator overhead (~2.4 s for k=28) — batch callers should
     // construct a pool once and reuse it via the 3-arg overload.
@@ -842,32 +821,6 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
 
     sycl::queue& q = sycl_backend::queue();
     StreamingPinnedScratch scratch{};
-    // Honor XCHPLOT2_STREAMING_TIER in the no-arg path so test mode and
-    // standalone callers can exercise non-default tiers without going
-    // through BatchPlotter. Mirrors BatchPlotter's tier selection.
-    if (char const* tier_env = std::getenv("XCHPLOT2_STREAMING_TIER")) {
-        std::string t = tier_env;
-        if (t == "plain") {
-            scratch.plain_mode = true;
-        } else if (t == "compact") {
-            // compact = default (no flags set). Explicitly leave both off.
-        } else if (t == "minimal") {
-            scratch.t2_tile_count     = 8;
-            scratch.gather_tile_count = 4;
-        } else if (t == "tiny") {
-            scratch.t2_tile_count     = 8;
-            scratch.gather_tile_count = 4;
-            scratch.tiny_mode         = true;
-        } else if (t == "pinned") {
-            // Mirrors BatchPlotter: pinned = tiny's parks + the
-            // streaming-partition T1 flow.
-            scratch.t2_tile_count     = 8;
-            scratch.gather_tile_count = 4;
-            scratch.tiny_mode         = true;
-            scratch.pinned_mode       = true;
-        }
-        // Unrecognized values fall through to default (compact).
-    }
     return run_gpu_pipeline_streaming_impl(cfg, /*pinned_dst=*/nullptr,
                                                 /*pinned_capacity=*/0,
                                                 scratch);
@@ -943,7 +896,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     };
 
     StreamingStats stats;
-    s_init_from_env(stats);
+    stats.cap = pos2gpu::plot_runtime_options().max_vram;
+    stats.verbose = pos2gpu::plot_runtime_options().gpu_trace;
 
     // Apply the same admission and allocation limit to standalone and split
     // callers as batch plotting. Existing optional scratch is already resident.
@@ -968,19 +922,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // ---- per-phase wall-time profiling ----
     // Identical shape to the pool path (run_gpu_pipeline above); the
-    // [phase-timing] output format matches so POS2GPU_PHASE_TIMING=1 now
+    // [phase-timing] output format matches so --phase-timing on now
     // produces the same breakdown whether the pipeline runs pool or
     // falls back to streaming. On 12 GiB cards at k=28 (where pool
     // overflows and we always streams) this is the only way to see
     // which phase is eating the wall.
-    bool const phase_timing = cfg.profile || [] {
-        char const* v = std::getenv("POS2GPU_PHASE_TIMING");
-        return v && v[0] == '1';
-    }();
+    bool const phase_timing = cfg.profile || pos2gpu::plot_runtime_options().phase_timing;
     using phase_clock = std::chrono::steady_clock;
     std::vector<std::pair<char const*, phase_clock::time_point>> phase_starts;
     std::vector<std::pair<char const*, double>>                  phase_records;
-    // XCHPLOT2_HOST_GUARD: track the current phase label whether or not
+    // --host-guard: track the current phase label whether or not
     // phase timing is on, so a redzone report names the phase that broke
     // the buffer and not just the buffer. See HostGuard.hpp.
     char const* guard_phase = "(pipeline start)";
@@ -1280,7 +1231,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_xs_keys_a,      total_xs * sizeof(uint32_t),      "d_xs_keys_a");
         s_malloc(stats, d_xs_vals_a,      total_xs * sizeof(uint32_t),      "d_xs_vals_a");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             // Sentinel-fill keys_a / vals_a head/mid/tail with 0xCD.
             uint64_t const off_mid  = total_xs / 2;
             uint64_t const off_tail = (total_xs >= 16ULL) ? total_xs - 16ULL : 0ULL;
@@ -1339,7 +1290,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         launch_xs_gen(xs_keys, d_xs_keys_a, d_xs_vals_a, total_xs,
                       cfg.k, xs_xor_const, q);
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sn = (total_xs < 16ULL) ? total_xs : 16ULL;
             uint64_t const off_mid  = total_xs / 2;
             uint64_t const off_tail = (total_xs >= 16ULL) ? total_xs - 16ULL : 0ULL;
@@ -1381,7 +1332,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         s_malloc(stats, d_xs, total_xs * sizeof(XsCandidateGpu), "d_xs");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sn = (total_xs < 16ULL) ? total_xs : 16ULL;
             uint64_t const off_mid  = total_xs / 2;
             uint64_t const off_tail = (total_xs >= 16ULL) ? total_xs - 16ULL : 0ULL;
@@ -1601,7 +1552,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t1_mi,          cap * sizeof(uint32_t), "d_t1_mi");
         s_malloc(stats, d_t1_match_temp,  t1_temp_bytes,          "d_t1_match_temp");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sample_n = (total_xs < 16ULL) ? total_xs : 16ULL;
             XsCandidateGpu sample[16] = {};
             q.memcpy(sample, d_xs, sample_n * sizeof(XsCandidateGpu)).wait();
@@ -1625,7 +1576,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         q.memcpy(&t1_count, d_counter, sizeof(uint64_t)).wait();
         if (t1_count > cap) throw std::runtime_error("T1 overflow");
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             std::fprintf(stderr,
                 "[t1-debug] plain post-launch t1_count=%llu\n",
                 (unsigned long long)t1_count);
@@ -1669,16 +1620,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Host pinned full-cap accumulators for meta + mi.
         //
         // Host-RAM disk-offload: when the budget policy selected h_t1_meta
-        // for spill (scratch.spill.h_t1_meta, or the legacy
-        // XCHPLOT2_SPILL_T1META=1 flag) and we own the buffer in tiny
+        // for spill (scratch.spill.h_t1_meta) and we own the buffer in tiny
         // mode, redirect h_t1_meta (~2 GiB at k=28) to a TempFile on
         // disk, streamed through the shared 64 MiB SpillEngine instead of a
         // full pinned alloc. h_t1_meta stays null; the SpillBuffer services
         // every access. Default takes the exact original pinned path below.
         if (h_meta_owned && scratch.tiny_mode) {
-            bool const want_spill = scratch.spill.h_t1_meta ||
-                [] { char const* sv = std::getenv("XCHPLOT2_SPILL_T1META");
-                     return sv && sv[0] == '1'; }();
+            bool const want_spill = scratch.spill.h_t1_meta;
             if (want_spill) {
                 t1_meta_spill = std::make_unique<SpillBuffer>(
                     ensure_spill_engine(), sizeof(uint64_t), cap);
@@ -1719,7 +1667,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t1_meta_stage, t1_stage_cap * sizeof(uint64_t), "d_t1_meta_stage");
         s_malloc(stats, d_t1_mi_stage,   t1_stage_cap * sizeof(uint32_t), "d_t1_mi_stage");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sample_n = (total_xs < 16ULL) ? total_xs : 16ULL;
             XsCandidateGpu sample[16] = {};
             q.memcpy(sample, d_xs, sample_n * sizeof(XsCandidateGpu)).wait();
@@ -1815,52 +1763,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         int p_t1 = begin_phase("T1 match");
         uint64_t host_offset = 0;
-        // POS2GPU_T1_PASS_TRACE=1: one line per tiny sub-section pass with
+        // --gpu-trace on: one line per tiny sub-section pass with
         // both the INPUT slice (l_n / r_buck_n, computed on the host by
         // binary search over h_xs_pinned) and the OUTPUT pair count. A
         // corrupt tiny+spill plot loses exactly 1/16 of T1, i.e. one pass
         // of the sixteen; diffing this trace against a good run says which
         // pass, and — decisively — whether that pass was FED wrong (bad
         // slice bounds) or fed right and MATCHED wrong.
-        bool const t1_pass_trace = [] {
-            char const* v = std::getenv("POS2GPU_T1_PASS_TRACE");
-            return v && v[0] == '1';
-        }();
-        // POS2GPU_T1_DROP_R=<section_l>,<mk>: fault injection — skip the R
-        // half of that pass's tile H2D, which is exactly what an unwaited
-        // copy leaves behind.
-        //
-        // Its ONGOING job is to test the zero-yield guard below. That guard
-        // is always on and, in a healthy run, never fires — which is
-        // indistinguishable from a guard that has quietly stopped working
-        // (the same argument HostGuard.hpp makes about its canaries). No
-        // parity test can cover it, because the fault it catches is a race.
-        // `POS2GPU_T1_DROP_R=0,0` on a --tier tiny run must abort with the
-        // "matched ZERO pairs" error; if it ever completes instead, the
-        // guard is broken and the tier's worst failure mode is unpoliced.
-        //
-        // It ALSO reproduces the historical fault byte-for-byte, which is
-        // how that bug was proven rather than inferred (the race was ~1-in-8,
-        // so observing it said nothing about the cause). Doing that now needs
-        // the guard patched out by hand, deliberately: the switch that used to
-        // do it from the environment is gone. A plotter should not carry a
-        // knob whose only output is a farmable-looking, silently wrong plot —
-        // every other debug knob here either adds a check or forces a
-        // failure, and none can make bad output look good.
-        int drop_r_sec = -1, drop_r_mk = -1;
-        if (char const* v = std::getenv("POS2GPU_T1_DROP_R"); v && v[0]) {
-            std::sscanf(v, "%d,%d", &drop_r_sec, &drop_r_mk);
-        }
-        // Say so loudly and unconditionally — a plotter must never damage
-        // output on the strength of a stray environment variable without
-        // leaving a trace in the log that explains the failure.
-        if (drop_r_sec >= 0) {
-            std::fprintf(stderr,
-                "[t1-inject] *** POS2GPU_T1_DROP_R=%d,%d IS SET: deliberately "
-                "skipping that pass's R tile copy. The zero-yield guard will "
-                "abort this plot — that abort IS the expected result. ***\n",
-                drop_r_sec, drop_r_mk);
-        }
+        bool const t1_pass_trace = pos2gpu::plot_runtime_options().gpu_trace;
         for (uint32_t section_l = 0; section_l < t1_num_sections; ++section_l) {
             if (scratch.tiny_mode) {
                 // N = num_match_keys sub-passes per section_l. Each
@@ -1905,20 +1815,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     // (15/16)^2 of T2 and (15/16)^4 of T3, for a plot that is
                     // ~78% the right size and completely wrong. Waiting both
                     // events keeps the copies concurrent and costs nothing.
-                    bool const drop_r = (int(section_l) == drop_r_sec &&
-                                         int(mk)        == drop_r_mk);
                     sycl::event e_l, e_r;
                     if (section_l < section_r) {
                         e_l = q.memcpy(d_xs_tile,
                                        h_xs_pinned + l_off,
                                        l_n * sizeof(XsCandidateGpu));
-                        if (!drop_r)
-                            e_r = q.memcpy(d_xs_tile + l_n,
+                        e_r = q.memcpy(d_xs_tile + l_n,
                                            h_xs_pinned + r_buck_abs_off,
                                            r_buck_n * sizeof(XsCandidateGpu));
                     } else {
-                        if (!drop_r)
-                            e_r = q.memcpy(d_xs_tile,
+                        e_r = q.memcpy(d_xs_tile,
                                            h_xs_pinned + r_buck_abs_off,
                                            r_buck_n * sizeof(XsCandidateGpu));
                         e_l = q.memcpy(d_xs_tile + r_buck_n,
@@ -1926,7 +1832,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                        l_n * sizeof(XsCandidateGpu));
                     }
                     e_l.wait();
-                    if (!drop_r) e_r.wait();
+                    e_r.wait();
 
                     launch_t1_match_prepare(
                         cfg.plot_id.data(), t1p, d_xs_tile, total_for_pass,
@@ -1979,9 +1885,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     // bucket — the failure that silently drops 1/16 of T1 and
                     // produces a ~78%-sized plot that still passes every
                     // structural check. Refuse to write that plot.
-                    //
-                    // Unconditional: nothing in the environment can turn this
-                    // off. POS2GPU_T1_DROP_R above exists to make it fire.
                     if (pass_count == 0 && l_n > 0 && r_buck_n > 0) {
                         throw std::runtime_error(
                             "T1 match (tiny sub-section) section_l=" +
@@ -2052,7 +1955,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         t1_count = host_offset;
         if (t1_count > cap) throw std::runtime_error("T1 overflow");
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             std::fprintf(stderr,
                 "[t1-debug] sliced post-launch t1_count=%llu (sum across %u sections)\n",
                 (unsigned long long)t1_count, t1_num_sections);

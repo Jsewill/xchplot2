@@ -36,7 +36,7 @@ public:
 };
 inline constexpr size_t farming_profile_metadata_bytes = 65536;
 inline void check_farming_state_size(uint64_t bytes, uint64_t memory_limit)
-{ require(bytes < memory_limit / 16, "saved farming plan exceeds --max-ram"); }
+{ require(bytes < memory_limit / 16, "saved farming plan exceeds --max-host-ram"); }
 struct FarmingCohort
 {
     uint64_t first_file = 0;

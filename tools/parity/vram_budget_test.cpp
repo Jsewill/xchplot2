@@ -44,15 +44,10 @@ int main()
     }
     assert(!vram_fits(GiB - 390 * MiB, streaming_base_peak_bytes(28, StreamingTier::Tiny), buffer));
     assert(vram_fits(12 * GiB - 390 * MiB, 10468 * MiB, buffer));
+    assert(vram_peak_with_margin(GiB, buffer) == GiB + buffer);
+    assert(vram_peak_with_margin(GiB, UINT64_MAX) == UINT64_MAX);
     assert(!vram_fits(std::numeric_limits<std::uint64_t>::max(),
                       std::numeric_limits<std::uint64_t>::max(), 1));
-    assert(vram_mib_bytes("128", "buffer") == buffer);
-    for (auto value : {"", "0", "-1", "+1", " 1", "128junk", "18446744073709551615"}) {
-        bool threw = false;
-        try { vram_mib_bytes(value, "buffer"); }
-        catch (std::invalid_argument const&) { threw = true; }
-        assert(threw);
-    }
     for (int k : {-1, 0, 17, 19, 30, 32, 33}) {
         bool threw = false;
         try { streaming_base_peak_bytes(k, StreamingTier::Tiny); }

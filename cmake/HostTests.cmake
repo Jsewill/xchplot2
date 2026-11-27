@@ -44,7 +44,7 @@ set_target_properties(spill_coverage_test PROPERTIES
 # spill_coverage_test: HostGuard.hpp is header-only and device-free, and a
 # canary that silently never fires is indistinguishable from a clean run in
 # any end-to-end plot test. The deliberate-overrun cases here are what makes
-# a quiet soak under XCHPLOT2_HOST_GUARD mean anything.
+# a quiet soak with --host-guard on mean anything.
 add_executable(host_guard_test tools/parity/host_guard_test.cpp)
 target_include_directories(host_guard_test PRIVATE src)
 target_compile_features(host_guard_test PRIVATE cxx_std_20)

@@ -21,10 +21,6 @@ namespace pos2gpu::sycl_backend {
 
 void validate_kernel_dispatch(sycl::queue& q)
 {
-    if (char const* v = std::getenv("POS2GPU_SKIP_SELFTEST"); v && v[0] == '1') {
-        return;
-    }
-
     constexpr std::size_t   N        = 16;
     constexpr std::uint32_t kPattern = 0xDEADBEEFu;
 
@@ -81,9 +77,7 @@ void validate_kernel_dispatch(sycl::queue& q)
            "matches the AOT target — see cargo:warning lines from your "
            "last `cargo install`)\n"
            "  - try ACPP_TARGETS=generic           (forces SSCP JIT instead "
-           "of an AOT spoof)\n"
-           "Bypass the self-test with POS2GPU_SKIP_SELFTEST=1 if you've "
-           "already validated this device this session.";
+           "of a device-specific AOT build)\n";
     throw std::runtime_error(msg);
 }
 

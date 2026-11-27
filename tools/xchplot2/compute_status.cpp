@@ -429,6 +429,11 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         for (auto const& issue : additional->issues()) errors.push_back({issue.pool_id, "enrollment", issue.reason});
     }
+    bool const worker_selected = local.worker_lifetime != pool::WorkerLifetime::Stopped;
+    bool worker_idle = local.idle_only;
+    if (!local.idle_only)
+        for (size_t i = 0; i + 1 < local.worker_arguments.size(); i += 2)
+            if (local.worker_arguments[i] == "--lend-when") worker_idle = local.worker_arguments[i + 1] == "idle";
     if (json)
     {
         std::cout << "{\"configured\":true,\"node_id\":"; string(identity->node_id);
@@ -436,6 +441,9 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         std::cout << ",\"pool_id\":"; string(identity->pool_id);
         std::cout << ",\"worker_pool_id\":"; string(worker_pool_id);
         std::cout << ",\"worker_lifetime\":"; string(pool::worker_lifetime_name(local.worker_lifetime));
+        std::cout << ",\"worker_lend_when\":";
+        if (worker_selected) string(worker_idle ? "idle" : "available");
+        else std::cout << "null";
         std::cout << ",\"plotting_source\":" << (identity->defaults.plotting_source ? "true" : "false");
         std::cout << ",\"policy_generation\":" << identity->policy_generation
             << ",\"certificate_expired\":" << (identity->certificate_expired ? "true" : "false")
@@ -443,6 +451,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         string(identity->certificate_expires); std::cout << ",\"authority_expires\":"; string(identity->authority_expires);
         std::cout << ",\"can_invite\":" << (identity->can_invite ? "true" : "false") << ",\"defaults\":{\"broker\":";
         string(identity->defaults.broker.empty() ? "auto" : identity->defaults.broker);
+        std::cout << ",\"lend_when\":"; string(local.idle_only ? "idle" : "available");
         std::cout << ",\"broker_policy\":"; string(pool::pairing_policy_name(identity->defaults.broker_policy));
         std::cout << ",\"join_policy\":"; string(pool::pairing_policy_name(identity->defaults.join_policy));
         std::cout << ",\"backend\":"; string(local.backend);
@@ -486,8 +495,10 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 << "\nCertificate expires: " << identity->certificate_expires << (identity->certificate_expired ? " (renewal required)" : "")
                 << "\nPool authority expires: " << identity->authority_expires << (identity->authority_expired ? " (re-enrollment required)" : "") << '\n';
             auto automatic = [](uint64_t value) { return value ? std::to_string(value) : std::string("automatic"); };
-            std::cout << "LAN discovery: " << (limits.discovery ? "on" : "off")
-                << "\nOffered defaults: " << local.backend << ", CPU threads " << automatic(local.cpus)
+            std::cout << "LAN discovery: " << (limits.discovery ? "on" : "off");
+            if (worker_selected) std::cout << "\nSelected worker lending policy: " << (worker_idle ? "idle" : "available");
+            std::cout << "\nOffered defaults: " << local.backend << ", lend when " << (local.idle_only ? "idle" : "available")
+                << ", CPU threads " << automatic(local.cpus)
                 << ", RAM (bytes) " << automatic(local.host_bytes) << ", VRAM (bytes) " << automatic(local.gpu_bytes)
                 << ", task slots " << automatic(local.slots) << ", broker limit " << local.max_brokers
                 << "\nListener ports: broker " << identity->defaults.broker_port << ", worker "

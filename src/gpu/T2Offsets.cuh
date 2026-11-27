@@ -1,6 +1,4 @@
-// T2Offsets.cuh — backend-dispatched wrappers for T2's three kernels.
-// Parallel to T1Offsets.cuh; selected at configure time via XCHPLOT2_BACKEND
-// (T2OffsetsCuda.cu vs T2OffsetsSycl.cpp).
+// Bucket offsets and matching for T2, implemented in T2OffsetsSycl.cpp.
 //
 // T2's input stream is SoA (uint64 meta + uint32 match_info) rather than
 // T1's AoS XsCandidateGpu, so the bucket/fine-offset wrappers take the

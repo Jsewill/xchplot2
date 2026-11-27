@@ -122,7 +122,7 @@ def main():
     parser.add_argument("--tier", default="auto")
     parser.add_argument("--member-storage", choices=("compact", "raw"), default="compact")
     parser.add_argument("--generation-overlap", choices=("on", "off"), default="on")
-    parser.add_argument("--max-ram", type=int, default=512 * 1024 * 1024)
+    parser.add_argument("--max-host-ram", type=int, default=512 * 1024 * 1024)
     parser.add_argument("--window-bytes", type=int, default=1024 * 1024)
     parser.add_argument("--checkpoint-bytes", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--workers", type=int, default=4)
@@ -201,7 +201,7 @@ def main():
                 output = case / "group.gplot"
                 command = [args.grow, output, "--construction", mode, "--max-members", count,
                            "--batch-members", args.batch_members, "--capacity-bytes", capacity,
-                           "--max-ram", args.max_ram, "--window-bytes", args.window_bytes,
+                           "--max-host-ram", args.max_ram, "--window-bytes", args.window_bytes,
                            "--checkpoint-bytes", args.checkpoint_bytes, "--workers", args.workers,
                            "--member-storage", args.member_storage, "--generation-overlap", args.generation_overlap]
                 if args.backend == "fixture":

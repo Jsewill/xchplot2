@@ -94,12 +94,12 @@ check_bin() {
     printf '  %-13s mtime %s   size %s\n' "" \
         "$(date -r "$b" '+%Y-%m-%d %H:%M' 2>/dev/null)" \
         "$(stat -c %s "$b" 2>/dev/null)"
-    for s in "XCHPLOT2_HOST_RESERVE_MB:host-RAM gate" \
+    for s in "--reserve-ram:host-RAM gate" \
              "pinned host allocation of:pinned-alloc chokepoint" \
              "asynchronous backend error:device-fault attribution" \
              "plot compression failed after:writer attribution"; do
         pat="${s%%:*}"; label="${s#*:}"
-        if strings "$b" 2>/dev/null | grep -qF "$pat"; then
+        if strings "$b" 2>/dev/null | grep -qF -- "$pat"; then
             printf '  %-13s   PRESENT  %s\n' "" "$label"
         else
             printf '  %-13s   MISSING  %s\n' "" "$label"
@@ -210,7 +210,7 @@ echo "-- xchplot2 devices (indices here are what --devices takes) --"
 try timeout 120 "$BIN" devices
 echo
 for v in ZES_ENABLE_SYSMAN NEOReadDebugKeys ACPP_TARGETS ACPP_VISIBILITY_MASK \
-         ACPP_ADAPTIVITY_LEVEL ACPP_DEBUG_LEVEL XCHPLOT2_HOST_RESERVE_MB; do
+         ACPP_ADAPTIVITY_LEVEL ACPP_DEBUG_LEVEL; do
     echo "env $v=${!v-<unset>}"
 done
 

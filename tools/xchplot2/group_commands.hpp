@@ -42,6 +42,8 @@ int run_compute_broker(int argc, char** argv);
 int run_compute_worker(int argc, char** argv);
 int run_compute_pool_command(int argc, char** argv);
 int run_compute_firewall(int argc, char** argv);
+void change_dashboard_plotting_pool(std::filesystem::path const&, std::string const&, bool,
+    std::stop_token, std::function<void(std::string)> const&);
 int run_compute_membership(int argc, char** argv);
 int run_compute_discover(int argc, char** argv);
 int run_compute_approval(int argc, char** argv);

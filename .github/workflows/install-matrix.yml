@@ -9,6 +9,8 @@ on:
       - .github/workflows/install-matrix.yml
       - .dockerignore
       - Containerfile
+      - compose.yaml
+      - scripts/build-container.sh
       - CMakeLists.txt
       - Cargo.toml
       - Cargo.lock
@@ -95,11 +97,12 @@ jobs:
               - 'scripts/test/{recovery,group-cli,compute-cli,group-pool-test}.py'
               - 'tools/parity/{plot_file_parity,solver_filter_parity,sycl_twophase_budget_test}.cpp'
             container:
-              - '{Containerfile,.dockerignore}'
+              - '{Containerfile,.dockerignore,compose.yaml}'
+              - 'scripts/build-container.sh'
               - 'src/gpu/**'
               # The host side of POS2_GPU_SYCL_SRC uses the same backend compilers.
               - 'src/host/{GpuBufferPool,GpuPipeline,HostPinnedPool,TempFile}.{cpp,hpp}'
-              - 'src/host/{GpuCleanup,HostGuard,MultiGpuShardBufferPool,PoolSizing,Spill*,Vram*}.hpp'
+              - 'src/host/{GpuCleanup,HostGuard,MultiGpuShardBufferPool,PlotRuntimeOptions,PoolSizing,Spill*,Vram*}.hpp'
               - 'tools/parity/{plot_file_parity,sycl_sort_parity,sycl_bucket_offsets_parity,sycl_g_x_parity}.cpp'
       - name: Select clean installs
         id: matrix
@@ -221,54 +224,49 @@ jobs:
         target:
           # CUDA 13.x covers Turing and newer GPUs; Pascal requires 12.9.
           - name: nvidia-cuda13
+            service: cuda
             backend: cuda
-            extra_args: "--build-arg CUDA_ARCH=75"
+            flags: --gpu nvidia --cuda-arch 75
           - name: nvidia-cuda12-pascal
+            service: cuda
             backend: cuda
-            extra_args: >-
-              --build-arg BASE_DEVEL=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04
-              --build-arg BASE_RUNTIME=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04
-              --build-arg CUDA_ARCH=61
-          # CPU-only OpenMP runtime on the plain Ubuntu base.
+            flags: --gpu nvidia --cuda-arch 61
           - name: cpu-omp
+            service: cpu
             backend: omp
-            extra_args: >-
-              --build-arg BASE_DEVEL=docker.io/ubuntu:24.04
-              --build-arg BASE_RUNTIME=docker.io/ubuntu:24.04
-              --build-arg ACPP_TARGETS=omp
-              --build-arg XCHPLOT2_BUILD_CUDA=OFF
-              --build-arg INSTALL_CUDA_HEADERS=1
-          # Generic SYCL defers vendor codegen to runtime and avoids mixing
-          # the rolling ROCm bitcode with the installer's pinned LLVM.
+            flags: --gpu cpu
           - name: amd-rocm
+            service: rocm
             backend: hip
-            extra_args: >-
-              --build-arg BASE_DEVEL=docker.io/rocm/dev-ubuntu-24.04:latest
-              --build-arg BASE_RUNTIME=docker.io/rocm/dev-ubuntu-24.04:latest
-              --build-arg ACPP_TARGETS=generic
-              --build-arg XCHPLOT2_BUILD_CUDA=OFF
-              --build-arg INSTALL_CUDA_HEADERS=1
-          # Intel generic SYCL requires the Level Zero backend.
+            flags: --gpu amd --amd-target generic
           - name: intel-oneapi
+            service: intel
             backend: ze
-            extra_args: >-
-              --build-arg BASE_DEVEL=docker.io/intel/oneapi-basekit:latest
-              --build-arg BASE_RUNTIME=docker.io/intel/oneapi-runtime:latest
-              --build-arg ACPP_TARGETS=generic
-              --build-arg WITH_LEVEL_ZERO_BACKEND=ON
-              --build-arg XCHPLOT2_BUILD_CUDA=OFF
-              --build-arg INSTALL_CUDA_HEADERS=1
+            flags: --gpu intel
     steps:
       - uses: actions/checkout@v7
-      - name: podman build (${{ matrix.target.name }})
-        run: |
-          podman build -t xchplot2-ci:${{ matrix.target.name }} \
-            ${{ matrix.target.extra_args }} \
-            -f Containerfile .
+      - name: Build the Compose service
+        run: scripts/build-container.sh --engine docker ${{ matrix.target.flags }}
       - name: Required backend, installed CLI, and CPU plot/proof checks
         run: |
-          podman run --rm --entrypoint test xchplot2-ci:${{ matrix.target.name }} \
+          image=xchplot2:${{ matrix.target.service }}
+          docker run --rm --entrypoint test "$image" \
             -f /opt/adaptivecpp/lib/hipSYCL/librt-backend-${{ matrix.target.backend }}.so
-          podman run --rm xchplot2-ci:${{ matrix.target.name }} --help
-          podman run --rm -e ACPP_VISIBILITY_MASK=omp \
-            --entrypoint plot_file_parity xchplot2-ci:${{ matrix.target.name }}
+          if [[ '${{ matrix.target.backend }}' == ze ]]; then
+            docker run --rm --entrypoint /opt/adaptivecpp/lib/hipSYCL/ext/llvm-spirv/bin/llvm-spirv "$image" --version
+          fi
+          docker run --rm "$image" --help
+          docker run --rm -e ACPP_VISIBILITY_MASK=omp --entrypoint plot_file_parity "$image"
+      - name: CPU plotting and saved settings across Compose runs
+        if: matrix.target.service == 'cpu'
+        run: |
+          docker compose run --rm -T --entrypoint sh cpu -c \
+            'ldd /opt/adaptivecpp/lib/hipSYCL/librt-backend-*.so > /tmp/backend-libs && ! grep "not found" /tmp/backend-libs'
+          docker compose run --rm -T cpu devices
+          docker compose run --rm -T cpu bench --devices cpu --cpu-workers 1 --reserve-ram 32M \
+            -k 18 -n 1 --warmup 0 --keep --out /out
+          plots=(plots/bench-*.gplot)
+          test "${#plots[@]}" = 1 && test -f "${plots[0]}"
+          docker compose run --rm -T cpu verify "/out/${plots[0]##*/}" --full --trials 100
+          docker compose run --rm -T cpu compute create --no-start --discovery off --name compose-test
+          docker compose run --rm -T cpu compute configure --lend-when idle

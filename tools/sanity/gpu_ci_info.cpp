@@ -20,8 +20,6 @@ int main(int argc, char** argv)
         bool const group_pool = argc == 3 && std::string(argv[2]) == "--group-pool-k18";
         if (argc != 2 && !group_pool)
             throw std::runtime_error("usage: gpu_ci_info cuda|hip|level_zero [--group-pool-k18]");
-        if (std::getenv("POS2GPU_MAX_VRAM_MB"))
-            throw std::runtime_error("CI inventory requires uncapped physical VRAM");
 #ifdef XCHPLOT2_GPU_CI_SYCL
         auto const devices = pos2gpu::list_gpu_devices();
 #else

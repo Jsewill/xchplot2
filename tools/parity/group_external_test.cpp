@@ -285,7 +285,7 @@ extern "C" ssize_t __wrap_pwrite(int fd, void const* bytes, size_t count, off_t 
 
 void io_trace(bool enabled)
 {
-    require(!::setenv("POS2GPU_PHASE_TIMING", enabled ? "1" : "0", 1), "cannot select I/O trace test mode");
+    pos2gpu::plot_runtime_options().phase_timing = enabled;
     std::string pattern = (fs::temp_directory_path() / "grow io trace-XXXXXX").string();
     external_detail::Descriptor file(::mkstemp(pattern.data()));
     struct Cleanup { std::string path; ~Cleanup() { ::unlink(path.c_str()); } } cleanup{pattern};

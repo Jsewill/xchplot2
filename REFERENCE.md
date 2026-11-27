@@ -7,7 +7,7 @@
 [Devices](#devices-and-cpu-workers) ·
 [Benchmarking](#benchmarking) · [Memory](#memory-requirements) ·
 [Disk-offload](#host-ram-and-disk-offload) · [Other commands](#lower-level-subcommands) ·
-[Environment variables](#environment-variables)
+[Plotting controls](#plotting-controls)
 
 ## Plotting and recovery
 
@@ -2052,7 +2052,7 @@ for its sample count. If the quoted lane becomes busy, the grant or path
 changes, or the disk governor reports new farming pressure before the
 request starts, the owner returns to the ordinary choice. Explicit
 `--compute-output` settings keep their selected format. With
-`POS2GPU_PHASE_TIMING=1`, `terminal_publication` shows the ordinary
+`--phase-timing on`, `terminal_publication` shows the ordinary
 choice, the measured ranges and the selected format.
 
 For independent GPU contributions, the owner sizes the next request using
@@ -2160,7 +2160,7 @@ member and checks the price of the remaining batch at its exact size.
 With two funded receivers, a worker can deliver the first member while
 the faster worker delivers the rest. With one receiver, the first delivery
 finishes before the remaining batch starts. Both paths preserve member
-order and the original deadline. With `POS2GPU_PHASE_TIMING=1`, the
+order and the original deadline. With `--phase-timing on`, the
 `packed_route_decline` and `packed_route_reprice` events identify the
 group, first member and batch width.
 
@@ -2198,7 +2198,7 @@ It can keep a longer sequence when that sequence reaches the shortest time
 possible at the observed generation and write rates. Each grant rechecks
 the remaining members, workers, receiver memory and output drives. A
 change in those resources or new farming pressure releases the saved order.
-With `POS2GPU_PHASE_TIMING=1`, `terminal_grant` records the ordinary,
+With `--phase-timing on`, `terminal_grant` records the ordinary,
 proposed and issued writer and member range when the controller grants work.
 
 When a fresh fixed-size group fits one worker lease, it can arrive as
@@ -2265,8 +2265,9 @@ that pool's brokers. Switching pools lets accepted work finish first.
 a later join. In `compute discover`, **worker default** marks the pool a
 subsequent `compute join` selects. Use `compute status` to see the saved
 worker mode and live registrations.
-From the plotting dashboard, press `a`, then `b`, to browse pools and see
-the worker command.
+From the plotting dashboard, press `a`, then `b`. Select a pool and press
+Enter to see its worker command. Press `s` to add or remove the pool as a
+plotting source on this machine. New enrollments follow the policies of both ends.
 
 Both ends default to `open`. Any machine that can reach an enrollment-enabled
 broker can join automatically when both ends allow it. Choose the broker's
@@ -2342,8 +2343,15 @@ xchplot2 compute plotting add-pool POOL_ID
 xchplot2 compute status
 ```
 
-A running pooled `plot`, `fill` or `grow` picks up the new source. On a
-routed network, supply `compute plotting add-pool --broker HOST:PORT`.
+A running pooled `plot`, `fill` or `grow` picks up the new source.
+A local `fill` can attach its first selected pool at a recoverable construction
+boundary. The pool session needs a host RAM budget above 160 MiB, and the
+current group's assembly workspace must also fit. An automatic fill that can
+run locally can start or continue that way when the pool cannot supply usable
+work within those limits. A fill started with an enrolled pool keeps its
+original plot identity through a fallback. With no selected pools it keeps its
+full local construction budget. On a routed network, supply
+`compute plotting add-pool --broker HOST:PORT`.
 Use `--invitation FILE` for private enrollment. To withdraw a source, use
 `compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
 original worker. The credentials and plotter identity are retained. An explicit
@@ -2365,9 +2373,20 @@ For finer control, `fill --max-host-ram 48G --offer-ram 12G` permits up
 to 12 GiB of that 48 GiB for local member generation. Remote workers
 supply their own RAM.
 
-On a worker, `--offer-ram` limits the RAM it lends. The same resource
-options include `--offer-cpus`, `--offer-vram`, `--offer-slots` and
-`--offer-backend`. To save machine-wide ceilings for future jobs, run the following.
+On a worker, `compute join --offer-ram 8G` caps that launch. A background join
+remembers its launch options across service restarts. A later join can change
+the offer within the machine-wide ceilings set by `compute configure`.
+
+Use `compute join --lend-when idle` to admit new work after five seconds of
+observed low activity (CPU and, for GPU workers, GPU use at or below 10%).
+A missing activity reading keeps admission paused. Accepted tasks finish.
+The default `available` policy uses current resource headroom. A machine set
+to `idle` with `compute configure` keeps that restriction on subsequent joins.
+`compute status --verbose` shows the selected launch policy with the saved
+machine ceiling applied. A worker applies those settings when it starts.
+Its live status reports whether it is currently admitting work.
+You can also set `--offer-cpus`, `--offer-vram`, `--offer-slots` and
+`--offer-backend` per launch or as machine-wide ceilings.
 
 ```bash
 xchplot2 compute configure --offer-cpus 4 --offer-ram 8G --offer-vram 4G
@@ -2619,7 +2638,10 @@ xchplot2 compute firewall --firewall firewalld --zone FedoraServer --role broker
 xchplot2 compute firewall --firewall ufw --interface enp3s0 --role worker --from 192.168.1.0/24
 ```
 
-Review and run the printed commands locally. The firewalld commands add both
+On Windows, `compute firewall --firewall windows --role worker --from 192.168.1.0/24`
+prints source-scoped PowerShell rules. Add `--interface "Ethernet 2"` to limit
+them to a named adapter. Review the commands and run them in an elevated shell.
+The firewalld commands add both
 runtime and permanent rules. The UFW commands use the selected or saved
 interfaces. Use `--discovery off` for direct routes without mDNS, and repeat
 `--from` for additional IPv4 or IPv6 peers. Use `firewall-cmd --get-active-zones`
@@ -2644,7 +2666,9 @@ Old ordinary manifests continue to use their original engine; use
 `--compute off` disables automatic sharing for a plotting command.
 `--compute-local off` delegates member generation to pool workers. The
 plotting machine still receives the results and assembles the files.
-Omit explicit private NUMA or multi-device selectors for remote-only work.
+Use `--devices cpu` or `--devices gpu` to select a backend for remote workers.
+Local device selections such as `--device 0`, `--devices gpu0`, and
+`--devices cpu0,gpu0` require local compute.
 `--compute-broker HOST:PORT` overrides the saved broker for one job.
 Advanced direct connections can still supply `--compute-owner-id`,
 `--compute-ca`, `--compute-cert` and `--compute-key`; the broker and worker
@@ -2744,7 +2768,7 @@ the affected HDDs and suspends writer trials there.
 a repeatable comparison. The default is `auto`. The plotting JSON includes
 the peak active destinations, packed members streamed to scratch, fresh
 groups received from workers, and counts of independent contribution leases
-and members. Set `POS2GPU_PHASE_TIMING=1` on the worker to
+and members. Set `--phase-timing on` on the worker to
 see member generation and chunk encoding wall times. For independent
 contributions, `pinned output wait` measures how long the preceding consumer
 holds the buffer before the device-to-host copy. Packed GPU generation
@@ -2822,6 +2846,7 @@ is available. Keep plot manifests for recovery of existing output identities.
 ## Configuration and argument files
 
 `--config FILE` loads a configuration file. Without it, xchplot2 looks for
+`$XDG_CONFIG_HOME/xchplot2/config.toml`, falling back to
 `$HOME/.config/xchplot2/config.toml` (Windows: `%APPDATA%\xchplot2\config.toml`).
 The supported syntax is a small TOML
 subset: named sections and scalar `key = value` entries, with double-quoted
@@ -2960,8 +2985,8 @@ reduces the count to fit available RAM. `max` is bounded by RAM and core count;
 
 Each CPU worker needs its own working set. Before each new plot, it checks
 available RAM again and waits for a peer to free memory if necessary. It
-retires after `XCHPLOT2_CPU_WAIT_SECS` (default 300) if memory does not return.
-`XCHPLOT2_CPU_RESERVE_MB` keeps RAM available for other work.
+retires after five minutes if memory stays unavailable.
+Use `--reserve-ram SIZE` to keep RAM available for other work.
 
 CPU workers run at nice +10 by default and are pinned to their selected NUMA
 node. The native generator sizes its thread team from the available CPUs and
@@ -2978,7 +3003,7 @@ For a running plotter, inspect all thread masks with:
 grep -h Cpus_allowed_list /proc/$(pgrep -n xchplot2)/task/*/status | sort | uniq -c
 ```
 
-`XCHPLOT2_CPU_NO_PIN=1` disables pinning for comparison. Use
+Use
 [`bench`](#benchmarking) on your machine before increasing worker counts.
 
 ### Batch completion and worker rates
@@ -2986,7 +3011,7 @@ grep -h Cpus_allowed_list /proc/$(pgrep -n xchplot2)/task/*/status | sort | uniq
 With `-v`, multi-worker jobs report each worker's rate and suggested batch
 sizes that reduce idle time at the end. A tail guard stops a slower worker from starting
 a plot when faster workers are expected to finish the remaining queue sooner.
-It applies to CPUs and GPUs. `XCHPLOT2_TAIL_GUARD=0` disables the guard.
+It applies to CPUs and GPUs.
 Rate estimates and already-running plots can still leave a tail.
 
 Shared stderr lines may interleave between workers. The stdout paths identify
@@ -3007,12 +3032,11 @@ Precedence, highest first:
 
 1. A specific GPU's `<id>:<tier>` token.
 2. `gpu:<tier>` or `all:<tier>`.
-3. A non-auto global `--tier`, then `XCHPLOT2_STREAMING_TIER`.
+3. A non-auto global `--tier`.
 4. Automatic selection from free VRAM.
 
 The specific `:auto` override restores automatic selection for that GPU.
-Global `--tier auto` leaves the environment default in effect; unset
-`XCHPLOT2_STREAMING_TIER` to restore global automatic selection.
+Global `--tier auto` restores automatic selection.
 CPU tier suffixes, unknown tiers, and conflicting tiers for the same GPU ID
 are rejected. See [memory requirements](#memory-requirements) for this branch's
 tiers. `scripts/test-multi-gpu.sh` checks parsing and, when enough GPUs are
@@ -3044,7 +3068,9 @@ colon-separated `tiny` or `minimal` values). Pipeline plotting rejects
 `--pipeline-depth N` controls the preallocated boundary-buffer count
 (default 2); increasing it uses more pinned host RAM. These strategy and
 stage controls apply to `plot` and `batch`. Remove `--prefer-peer-copy`
-from older commands. Peer transport is the default.
+from older commands. Sharded plots use peer transport by default. A
+two-GPU pipeline uses pinned host memory by default and accepts
+`--pipeline-peer-copy on` for a device-memory handoff.
 
 ## Benchmarking
 
@@ -3120,15 +3146,15 @@ reading or insufficient `peak + buffer` causes refusal before allocation.
 
 On Windows with the HIP backend, direct single-GPU plotting and its memory
 watchdog use the driver's reading for the plotting process. When sharing the
-Radeon with another application, `POS2GPU_MAX_VRAM_MB` can bound a direct
+Radeon with another application, `--max-vram SIZE` can bound a direct
 plot's memory use. A compute worker with an automatic GPU limit also reads
 Windows' adapter-wide usage and process budget as it updates its offer.
 
 Integrated Intel GPUs share host memory. Admission uses the driver's free
 host-memory reading, bounded by physical host RAM and the runtime's allocation
 cap. CPU allocations and cache activity affect those counters, so they cannot
-measure dedicated GPU memory use. `POS2GPU_ASSERT_VRAM=1` is unavailable on
-these devices; use `POS2GPU_ASSERT_VRAM=0` for throughput benchmarks. CPU byte
+measure dedicated GPU memory use. `--check-vram on` is unavailable on
+these devices; use `--check-vram off` for throughput benchmarks. CPU byte
 parity and full-proof checks still apply to plotting correctness.
 See the [integrated Intel limitation](#troubleshooting) before production use.
 
@@ -3152,7 +3178,7 @@ A roomy card's measured use is therefore not a required tier floor.
 
 The `vram:` diagnostic shows the selected allowance. `bench` samples driver
 memory throughout the run and fails if use exceeds the budget.
-`POS2GPU_VRAM_MARGIN_MB` changes the buffer; desktop activity may need more
+`--vram-margin SIZE` changes the buffer; desktop activity may need more
 than the default. Models scale with k.
 
 Lower VRAM tiers generally need more host RAM. Set `--max-host-ram` to leave
@@ -3210,7 +3236,7 @@ Notes:
 - **Only spilled tables need a temp directory.** Before spilling, xchplot2
   checks that the directory is writable and disk-backed. Spilling to a
   RAM-backed directory such as a `/tmp` mounted on tmpfs consumes host memory.
-  Set `XCHPLOT2_ALLOW_RAM_TEMP_DIR=1` to allow it.
+  Set `--allow-ram-temp on` to allow it.
 - **Budget ~7.1 GiB of free space** for tiny at k=28, ~5.1 GiB for
   compact or minimal — the latter two route `h_frags` as well, a full
   2.03 GiB table even though it makes no engine I/O. This is checked
@@ -3337,7 +3363,7 @@ common commands and options; use this reference for the complete command guide.
 
   These Intel driver settings are not set automatically. Use an up-to-date
   build for the Level Zero disk-spill synchronization fix.
-  With Tiny/Pinned on this stack, set `POS2GPU_VRAM_MARGIN_MB=1024` to
+  With Tiny/Pinned on this stack, set `--vram-margin 1G` to
   accommodate the additional driver-reported VRAM use.
 
 - **Hybrid hosts (NVIDIA + AMD/Intel on the same box)**: a single
@@ -3362,8 +3388,8 @@ common commands and options; use this reference for the complete command guide.
   `gfx1012`, including the Radeon Pro W5700 / RX 5700 XT). The
   community `gfx1013` AOT-spoof default was observed to silently
   compile no-op kernel stubs on at least one W5700 + ROCm 6 +
-  AdaptiveCpp 25.10 host. Cargo now defaults to `ACPP_TARGETS=generic`
-  (SSCP JIT) for RDNA1, while the container script retains the spoof.
+  AdaptiveCpp 25.10 host. Cargo, CMake and the container helper select
+  `generic` (SSCP JIT) for RDNA1.
   Follow [AMD target selection](INSTALL.md#amd-target-selection) for the
   build path and explicit overrides. The startup self-
   test in `SyclBackend::queue()` catches the no-op-kernel case at
@@ -3378,42 +3404,49 @@ common commands and options; use this reference for the complete command guide.
   the device list). The runtime sort dispatcher fixes both — `git
   pull && cargo install --path . --force` to upgrade.
 
-- **Deep-pipeline diagnostics**: set `POS2GPU_T1_DEBUG=1` for verbose
+- **Deep-pipeline diagnostics**: set `--gpu-trace on` for verbose
   per-stage dumps (Xs gen / sort intermediates, T1 match input/output
   samples, AES T-table sanity). Useful when the symptom isn't on the
   list above and you want to localize where the data goes wrong.
 
-## Environment variables
+## Plotting controls
 
-| Variable                      | Effect                                                                  |
-|-------------------------------|-------------------------------------------------------------------------|
-| `NEOReadDebugKeys=1`, `EnableDirectSubmission=0` | Intel driver workaround for B580 submission hangs. See [troubleshooting](#troubleshooting). |
-| `XCHPLOT2_BUILD_CUDA=ON\|OFF` | Override the build-time CUB / nvcc-TU switch. Default is vendor-aware (NVIDIA → ON; AMD / Intel → OFF; no GPU → `nvcc`-presence). Force `OFF` on dual-toolchain hosts (CUDA + ROCm) where you want the SYCL-only build. |
-| `XCHPLOT2_STREAMING=1`        | Force the low-VRAM streaming pipeline even when the pool would fit.     |
-| `XCHPLOT2_STREAMING_TIER=plain\|compact\|minimal\|tiny\|pinned` | Force a streaming tier even when the pool fits. A non-auto `--tier` takes precedence. See [memory requirements](#memory-requirements). |
-| `XCHPLOT2_TEMP_DIR=/path`     | Where spilled tables live. Falls back to `$TMPDIR`, then the system temp directory. The plotter checks this directory when it routes tables to disk. Equivalent CLI flag: `--temp-dir`. |
-| `XCHPLOT2_ALLOW_RAM_TEMP_DIR=1` | Allow a RAM-backed spill directory with a warning. The spilled bytes consume RAM outside the stated host budget. No override is needed for a disk-backed directory. |
-| `XCHPLOT2_HOST_RESERVE_MB=N`  | Host RAM left for the rest of the box when admitting a streaming tier. Default 512. |
-| `XCHPLOT2_DRAIN_SLOTS=N`      | Pin the D2H drain slot count (1-3) and skip the budget's automatic reduction. Fewer slots means less pinned host memory and less producer/consumer overlap. |
-| `XCHPLOT2_SPILL_IO_THREADS=N` | Worker threads per spill I/O job, 1-32. Default 2. Threads share the staging memory; measure on the target drive before increasing the count. `1` processes the job serially. |
-| `XCHPLOT2_HOST_FREE_MB=N`     | Testing only — make the host report at most N MB free, so the host-RAM guard and the automatic spill can be exercised on a box that is not actually short. Clamps only: it can never talk the plotter past a real shortage. |
-| `POS2GPU_MAX_VRAM_MB=N` | Cap the free-VRAM query and enforce the selected budget. This tests admission and the watchdog on the current GPU; it does not emulate another physical card. |
-| `POS2GPU_VRAM_MARGIN_MB=N` | Buffer beyond the selected modeled VRAM peak, in MiB. Default 128. Raise it when other activity takes VRAM after admission. |
-| `POS2GPU_ASSERT_VRAM=1` | Fail when the sampled decrease in free VRAM exceeds the declared budget, including its margin. The Windows HIP reading covers the plotting process. On a backend with device-wide readings, repeat on an idle GPU before attributing a failure to the model. Enabled by `bench`. |
-| `POS2GPU_STREAMING_STATS=1`   | Log every streaming-path `malloc_device` / `free`.                      |
-| `POS2GPU_POOL_DEBUG=1`        | Log pool allocation sizes at construction.                              |
-| `POS2GPU_PHASE_TIMING=1`      | Writes phase timings for Xs, sort and T1–T3 to stderr. Group construction also reports controller waits and the target, collection and member range for hashing, fresh payload writes, file commit and durable publication. Per-target counters include time in codec, write and sync calls. Diagnostic synchronization can affect overlap. |
-| `ACPP_GFX=gfxXXXX` | AMD container AOT target; Cargo detects the GPU separately. See [AMD target selection](INSTALL.md#amd-target-selection). |
-| `ACPP_TARGETS=...` | Override Cargo target selection, such as `generic` or `hip:gfx1031`. For direct CMake use `-DACPP_TARGETS=...`. |
-| `CUDA_ARCHITECTURES=89`    | Override the CUDA arch autodetected from `nvidia-smi`.                  |
-| `CUDA_PATH=/path/to/cuda`     | Override the CUDA Toolkit root for linking (default: `/opt/cuda`, `/usr/local/cuda`). Useful on JetPack / non-standard installs. |
-| `CUDA_HOME=/path/to/cuda`     | Fallback for `CUDA_PATH` — same effect.                                 |
-| `POS2_CHIP_DIR=/path`         | Build-time: point at a local pos2-chip checkout instead of FetchContent.|
-| `XCHPLOT2_TEST_GPU_COUNT=N`   | Override `scripts/test-multi-gpu.sh`'s auto-detected GPU count (forces run / skip without consulting `nvidia-smi`). |
-| `XCHPLOT2_CPU_AUTO_WORKERS=N` | Override the automatic CPU worker starting count, before the host-RAM cap. |
-| `XCHPLOT2_CPU_RESERVE_MB=N` | Additional host RAM reserved from CPU workers, in MiB. |
-| `XCHPLOT2_CPU_WAIT_SECS=N` | Maximum wait for host RAM before retiring a CPU worker; default 300 seconds. |
-| `XCHPLOT2_CPU_NICE=N` | CPU worker nice value; default 10. |
-| `XCHPLOT2_CPU_NO_PIN=1` | Disable CPU NUMA affinity for comparison. |
-| `XCHPLOT2_CPU_WORKERS_UNGATED=1` | Bypass CPU host-RAM admission checks; an allocation failure can terminate the batch. |
-| `XCHPLOT2_TAIL_GUARD=0` | Disable the slower-worker tail guard. |
+Supply these flags directly or save their long names in the matching command
+section of `config.toml`. Sizes accept bytes or binary suffixes such as `512M`
+and `4G`. When migrating an old MiB value, include the `M` suffix. For example,
+replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
+
+| Option | Effect | Former environment setting |
+|---|---|---|
+| `--max-vram SIZE` | Limit local GPU memory admission. Zero uses measured headroom. | `POS2GPU_MAX_VRAM_MB` |
+| `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
+| `--phase-timing on\|off` | Print stage times. Group jobs also report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
+| `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
+| `--check-vram on\|off` | Compare sampled driver use with the modeled budget in single-member plotting. Enabled by default for `bench`. | `POS2GPU_ASSERT_VRAM` |
+| `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
+| `--drain-slots N` | Use one to three pinned output slots in single-member streaming. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
+| `--spill-io-threads N` | Use one to 32 threads per single-member spill job. Default two. | `XCHPLOT2_SPILL_IO_THREADS` |
+| `--allow-ram-temp on\|off` | Permit single-member spill to RAM-backed storage. It consumes host RAM outside the spill budget. | `XCHPLOT2_ALLOW_RAM_TEMP_DIR` |
+| `--adaptive-cpu on\|off` | Adjust automatic batch CPU concurrency alongside GPUs using measured rates. | `XCHPLOT2_CPU_ADAPTIVE` |
+| `--pipeline-peer-copy on\|off` | Use device memory for the two-GPU pipeline handoff. | `POS2GPU_PIPELINE_PEER_COPY` |
+| `--host-guard on\|off` | Add guard regions to pinned host allocations for debugging. | `XCHPLOT2_HOST_GUARD` |
+| `--sycl-cpu-test on\|off` | Run SYCL kernels on a CPU for backend qualification. Ordinary CPU plotting uses the native C++ generator. | `XCHPLOT2_SYCL_CPU_BENCH` |
+
+Grouped plotting and `compute join` accept the local GPU cap, VRAM margin,
+phase timing and GPU trace. Single-member `plot`, `batch` and `bench` also
+accept the worker, spill and pipeline controls above. Check the command's
+`--help-all` for its options.
+
+Use `--tier` for `XCHPLOT2_STREAMING_TIER`, `--temp-dir` for
+`XCHPLOT2_TEMP_DIR`, and `--cpu-workers` for a specific CPU worker count.
+Replace `--max-ram` with `--max-host-ram` (or `-M`). The system temporary
+directory is the fallback for single-member spill. CPU affinity, the memory
+admission check and the slower-worker tail guard now follow the scheduler.
+
+### Environment variables
+
+Standard environment settings still locate user directories, the Chia
+configuration and installed toolchains. Driver settings such as
+`ACPP_VISIBILITY_MASK` belong to the backend. Cargo builds accept build-time
+selectors because `cargo install` does not forward CMake options. Direct CMake
+and container builds accept explicit build arguments. See [installation](INSTALL.md).

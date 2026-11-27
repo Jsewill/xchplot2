@@ -1,16 +1,5 @@
-// T1Offsets.cuh — backend-dispatched wrapper for compute_bucket_offsets.
-//
-// One-thread-per-bucket binary search that emits offsets[num_buckets+1]
-// for T1's sorted XsCandidateGpu stream. Two implementations live in
-// sibling TUs and are selected at configure time:
-//
-//   XCHPLOT2_BACKEND=cuda  →  T1OffsetsCuda.cu  (default; existing __global__)
-//   XCHPLOT2_BACKEND=sycl  →  T1OffsetsSycl.cpp (AdaptiveCpp parallel_for)
-//
-// The CUDA stream parameter is honoured by both: the CUDA path launches
-// directly on it; the SYCL path syncs the stream before its own launch
-// and waits for the SYCL queue to complete before returning, so the
-// caller can chain subsequent CUDA work on `stream` unchanged.
+// Bucket offsets and matching for T1's sorted XsCandidateGpu stream.
+// T1OffsetsSycl.cpp runs the kernels on the caller's SYCL queue.
 
 #pragma once
 
@@ -19,11 +8,6 @@
 
 #include <cstdint>
 
-// Forward-declare cudaStream_t instead of including <cuda_runtime.h>, so the
-// SYCL backend implementation (compiled by acpp/clang in non-CUDA mode) can
-// include this header without dragging in nvcc-only intrinsics from the
-// transitive AesGpu.cuh chain. CUDA-side TUs include <cuda_runtime.h>
-// themselves; the typedef redeclaration to the same type is permitted.
 #include "gpu/CudaHalfShim.hpp"
 #include <sycl/sycl.hpp>
 

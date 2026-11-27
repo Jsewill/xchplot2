@@ -199,13 +199,27 @@ std::string progress_waits(uint32_t mask);
 #ifdef XCHPLOT2_GROUP_COMMANDS
 class DashboardPoolBrowser
 {
+    std::jthread enrollment_;
     std::unique_ptr<group_grow::pool::ComputeDiscovery> browser_;
     std::chrono::steady_clock::time_point refresh_{};
     std::string status_;
 public:
-    void update(group_grow::DashboardTerminal& dashboard, std::string const& directory)
+    void update(group_grow::DashboardTerminal& dashboard, Arguments const& args)
     {
+        auto const& directory = args.pool_directory;
         namespace pool = group_grow::pool;
+        auto path = directory.empty() ? pool::pool_directory() : file_io::native_path(directory);
+        if (auto selected = dashboard.take_pool_action(); selected && args.change_plotting_pool)
+        {
+            enrollment_ = std::jthread([path, selected = *selected, change = args.change_plotting_pool, &dashboard](std::stop_token stop) {
+                try
+                {
+                    change(path, selected.id, !selected.plotting_source, stop, [&](std::string notice) { dashboard.pool_action_status(std::move(notice)); });
+                    dashboard.pool_action_status((selected.plotting_source ? "Stopped using pool " : "Now using pool ") + selected.id.substr(0, 12), true, true);
+                }
+                catch (std::exception const& e) { dashboard.pool_action_status(e.what(), true); }
+            });
+        }
         if (!dashboard.browsing_pools())
         { browser_.reset(); status_.clear(); refresh_ = {}; return; }
         if (std::chrono::steady_clock::now() < refresh_) return;
@@ -214,9 +228,8 @@ public:
         {
             if (!browser_ && status_.empty())
             {
-                auto member = pool::load_pool(directory.empty() ? pool::pool_directory() :
-                    fs::path(reinterpret_cast<char8_t const*>(directory.c_str())));
-                if (member && !member->defaults.discovery) status_ = "LAN discovery is off. Use compute discover on the worker to browse.";
+                auto member = pool::load_pool(path);
+                if (member && !member->defaults.discovery) status_ = "LAN discovery is off. Saved pools are available.";
                 else
                 {
                     pool::DiscoveryOptions options;
@@ -226,7 +239,17 @@ public:
             }
             auto status = browser_ ? browser_->status() : status_;
             if (status == "LAN discovery active") status = "Looking for pools advertising on the LAN.";
-            dashboard.pool_choices(browser_ ? pool::pool_choices(browser_->pools()) : std::vector<pool::PoolChoice>{}, std::move(status));
+            auto primary = pool::load_pool(path);
+            std::vector<pool::PoolIdentity> saved;
+            if (primary)
+            {
+                std::vector<pool::PoolEnrollmentIssue> issues;
+                saved = pool::additional_enrollments(path, issues);
+                saved.insert(saved.begin(), *primary);
+                if (!issues.empty()) status = issues.front().reason;
+            }
+            dashboard.pool_choices(pool::pool_choices(browser_ ? browser_->pools() : pool::AdvertisedPools{}, saved,
+                primary ? primary->defaults.join_policy : pool::PairingPolicy::Open), std::move(status));
         }
         catch (std::exception const& error) { status_ = error.what(); dashboard.pool_choices({}, status_); }
     }
@@ -310,7 +333,7 @@ public:
 #ifdef XCHPLOT2_GROUP_COMMANDS
             DashboardPairingMonitor pairing;
             DashboardPoolBrowser pool_browser;
-            if (args_.dashboard) args_.dashboard->enable_pool_browser();
+            if (args_.dashboard) args_.dashboard->enable_pool_browser(bool(args_.change_plotting_pool));
 #endif
             auto next_sample = std::chrono::steady_clock::now();
             std::unique_lock lock(mutex_);
@@ -321,7 +344,7 @@ public:
 #ifdef XCHPLOT2_GROUP_COMMANDS
                 if (drawn && args_.dashboard->interactive())
                 {
-                    pool_browser.update(*args_.dashboard, args_.pool_directory);
+                    pool_browser.update(*args_.dashboard, args_);
                     if (args_.compute_session) pairing.update(*args_.dashboard, *args_.compute_session);
                 }
 #endif
@@ -1847,7 +1870,7 @@ struct Backend
                 identity.params.get_strength(), options);
             require(admit_gpu_generation(args, fixed, input ? gpu->host_tiled_generation_peak_bytes() : generation_peak(identity, args),
                         generation_peak(identity, args, true), available_host_bytes(), retained()),
-                    "GPU producer model exceeds --max-ram or available host memory");
+                    "GPU producer model exceeds --max-host-ram or available host memory");
             mode = "gpu";
             tier = gpu->tier();
             fallback_retained = 0;
@@ -2719,7 +2742,7 @@ struct Producer
     std::unique_ptr<PendingMember> generate_pending(uint16_t index, uint64_t retained,
                                                    group_grow::MemberBatchHash* hash, bool borrowed_output)
     {
-        require(fits(index, retained), "member producer exceeds --max-ram or available host memory");
+        require(fits(index, retained), "member producer exceeds --max-host-ram or available host memory");
         uint64_t const count = fragment_bound(identity.params) / sizeof(uint64_t);
         auto const k = uint8_t(identity.params.get_k());
         auto pending = std::make_unique<PendingMember>();
@@ -2853,7 +2876,7 @@ struct Producer
             if (!admitted)
             {
                 require(!values.empty() || other_retained,
-                        "member producer exceeds --max-ram or available host memory");
+                        "member producer exceeds --max-host-ram or available host memory");
                 fill_stop = FillStop::memory;
                 break;
             }
@@ -2973,7 +2996,7 @@ struct Producer
             check_cancel(args);
             if (member && stop && stop()) { fill_stop = FillStop::requested; break; }
             uint16_t const index = uint16_t(first + member);
-            require(fits_input(index, other_retained), "prepared member producer exceeds --max-ram or host headroom");
+            require(fits_input(index, other_retained), "prepared member producer exceeds --max-host-ram or host headroom");
             generation_peak = std::max(generation_peak, input_peak(index));
             if (args.command.empty() || args.verbose) std::cerr << progress << index << '\n';
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -3082,7 +3105,7 @@ struct Producer
             auto const plan = inspect_raw(fixture->paths[index], identity, index);
             predicted = fixture_peak(plan);
             uint64_t const planned = sum(sum(fixed, retained), std::max(predicted, backend.retained()));
-            require(planned <= budget, "fixture producer exceeds --max-ram");
+            require(planned <= budget, "fixture producer exceeds --max-host-ram");
             peak = std::max(peak, planned);
             values = group_grow::Member(load_raw(fixture->paths[index], plan,
                                                  uint8_t(identity.params.get_k())));
@@ -3091,7 +3114,7 @@ struct Producer
         {
             predicted = next_peak(index, lease != nullptr);
             require(fits(index, retained, lease != nullptr),
-                    "member producer exceeds --max-ram or available host memory");
+                    "member producer exceeds --max-host-ram or available host memory");
             auto const available = available_host_bytes();
             uint64_t const already_resident = backend.retained();
             require(!available || predicted <= already_resident || predicted - already_resident <= *available,
@@ -3105,7 +3128,7 @@ struct Producer
                 uint8_t(identity.params.get_k()), values.size());
             uint64_t const conversion = sum(sum(sum(sum(fixed, retained), backend.retained()),
                                                    values.storage_bytes()), compact);
-            require(conversion <= budget, "member compact conversion exceeds --max-ram");
+            require(conversion <= budget, "member compact conversion exceeds --max-host-ram");
             auto const available = available_host_bytes();
             require(!available || compact <= *available,
                     "available host memory is below the member compact conversion model");
@@ -3118,7 +3141,7 @@ struct Producer
         uint64_t const actual = sum(sum(sum(fixed, retained), backend.retained()),
                                     values.storage_bytes());
         require(actual <= budget,
-                "returned producer allocation exceeds --max-ram");
+                "returned producer allocation exceeds --max-host-ram");
         peak = std::max(peak, actual);
         progress_generated(backend.progress);
         return values;
@@ -3126,7 +3149,7 @@ struct Producer
     void admit_engine(std::span<group_grow::Member const> values, uint64_t other_retained = 0)
     {
         uint64_t const planned = sum(sum(sum(fixed, resident(values)), other_retained), backend.retained());
-        require(planned <= budget, "engine and retained producer buffers exceed --max-ram");
+        require(planned <= budget, "engine and retained producer buffers exceed --max-host-ram");
         peak = std::max(peak, planned);
     }
 };
@@ -3419,7 +3442,7 @@ std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
         // Discovery and the controller's exact alias mapping retain separate
         // native directory pins, including Windows ancestor handles.
         directory_memory = product(group_grow::farming_metadata_memory_bound(path.parent_path(), *job), 2);
-        require(directory_memory < memory_limit, "published migration metadata directory pins exceed --max-ram");
+        require(directory_memory < memory_limit, "published migration metadata directory pins exceed --max-host-ram");
         metadata = std::make_unique<group_grow::FarmingReplotDirectory>(path.parent_path(), *job, false, metadata_layout);
         if (!metadata->metadata.legacy && metadata->pin) directories.push_back(metadata->path);
     }
@@ -3437,7 +3460,7 @@ std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
         }
         if (name != base + ".external" && !retired) continue;
         uint64_t const held = sum(directory_memory, active ? external_metadata(*active) : 0);
-        require(held < memory_limit, "saved output metadata exceeds --max-ram");
+        require(held < memory_limit, "saved output metadata exceeds --max-host-ram");
         if (!retired) saved = group_grow::ExternalEngine::inspect(file_io::path_text(path), memory_limit - held, path_bindings);
         else if (alias)
             saved = group_grow::ExternalEngine::inspect_retired_published(
@@ -3479,7 +3502,7 @@ void preserve_published_retired(group_grow::ScratchPool& pool, PublishedRetireme
         if (!published.job.empty())
         {
             directory_memory = product(group_grow::farming_metadata_memory_bound(root, published.job), 2);
-            require(directory_memory < memory_limit, "published retirement metadata directory pins exceed --max-ram");
+            require(directory_memory < memory_limit, "published retirement metadata directory pins exceed --max-host-ram");
             metadata = std::make_unique<group_grow::FarmingReplotDirectory>(root, published.job, false, legacy);
             if (metadata->pin && metadata->path != root) directories.push_back(metadata->path);
         }
@@ -3549,7 +3572,7 @@ group_grow::Config configuration(Arguments const& args, uint64_t capacity, uint6
     config.release_cache = args.cache_release;
     config.private_output = true;
     config.cancelled = args.cancelled;
-    require(caller_fixed < args.max_ram, "caller metadata exceeds --max-ram");
+    require(caller_fixed < args.max_ram, "caller metadata exceeds --max-host-ram");
     config.memory_limit_bytes = args.max_ram - caller_fixed;
     return config;
 }
@@ -5580,7 +5603,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     bool const compact = args.member_storage == "compact";
     unsigned const cpu_workers = args.workers ? unsigned(args.workers) : std::max(1u, std::thread::hardware_concurrency());
     external_bytes = sum(external_bytes, group_grow::CodecScheduler::memory_bytes(cpu_workers));
-    require(external_bytes < args.max_ram, "codec scheduler metadata exceeds --max-ram");
+    require(external_bytes < args.max_ram, "codec scheduler metadata exceeds --max-host-ram");
     if (backend && !has_compute(args)) backend->cpu_scheduler.reset();
     auto cpu_scheduler = backend && backend->cpu_scheduler ? backend->cpu_scheduler :
         std::make_shared<group_grow::CodecScheduler>(cpu_workers);
@@ -5702,7 +5725,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             args.max_ram - std::min(args.max_ram, sum(caller_fixed, generation)), member_storage_bound(args, identity),
             [&](uint16_t n) { return group_grow::Engine::memory_bytes(initial->header.k, config, n, 0, compact ? n : 0); });
         if (!batch && input_fits) { input_required = true; batch = 1; }
-        require(batch, "member producer and engine workspace exceed --max-ram");
+        require(batch, "member producer and engine workspace exceed --max-host-ram");
         bool const partial = input_required || batch < maximum;
         mode_choice = {partial, partial ? group_grow::ConstructionModeReason::partial_batch :
             group_grow::ConstructionModeReason::ordinary};
@@ -5763,7 +5786,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
                         probe.fixed = sum(probe.fixed, group_grow::ExternalEngine::input_memory_bytes(config, 1));
                         bounded = probe.fits_input(0, 0);
                     }
-                    require(bounded || args.construction != "external", "external construction and producer exceed --max-ram");
+                    require(bounded || args.construction != "external", "external construction and producer exceed --max-host-ram");
                     scratch_pool->release_scratch_after_cleanup(0); scratch.reset();
                     require(scratch_pool->try_reserve_output(0, target.parent_path(), prior_capacity),
                         "cannot restore an unused destination reservation");
@@ -5841,7 +5864,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             input_required = admitted = probe.fits_input(first, 0);
         }
         require(admitted,
-            "member producer and engine workspace exceed --max-ram or available host memory");
+            "member producer and engine workspace exceed --max-host-ram or available host memory");
         // The batch bound adds its owning prefix. Its last member may borrow
         // output, while the first generation above still needs its own copy.
         generation_reserve = std::max(input_required ? probe.input_peak(first) : probe.next_peak(first, borrowed), backend->retained());
@@ -5851,13 +5874,13 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         input_required ? 0 : member_storage_bound(args, identity), [&](uint16_t count)
         { return sum(sum(engine.memory_bytes(count, compact), sum(product(count, 2 * sizeof(group_grow::Member)), batch_hash_bytes(args, count))),
             input_required ? group_grow::ExternalEngine::input_memory_bytes(engine.config, count) : 0); });
-    require(batch_cap, "engine workspace exceeds --max-ram");
+    require(batch_cap, "engine workspace exceeds --max-host-ram");
     uint64_t engine_bytes = sum(engine.memory_bytes(batch_cap, compact),
         input_required ? group_grow::ExternalEngine::input_memory_bytes(engine.config, batch_cap) : 0);
     uint64_t fixed = sum(sum(sum(sum(sum(engine_bytes, external_bytes),
         fixture ? fixture->bytes : 0), product(batch_cap, 2 * sizeof(group_grow::Member))), mib),
         batch_hash_bytes(args, batch_cap));
-    require(fixed < args.max_ram, "engine workspace exceeds --max-ram");
+    require(fixed < args.max_ram, "engine workspace exceeds --max-host-ram");
     require(!saved.pending || saved.target_members <= maximum,
             "pending transaction membership exceeds requested limit or available fixtures");
     Producer producer{identity, fixture, *backend, args, args.max_ram, fixed, fixed, target};
@@ -5884,7 +5907,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     }
     if (pending_count)
         require(producer.fits(saved.old_members, 0, producer.can_borrow() && pending_count == 1),
-                "member producer exceeds --max-ram or available host memory");
+                "member producer exceeds --max-host-ram or available host memory");
     engine.confirm_identity(saved.pending || engine.is_staging() || engine.member_count() < maximum);
     Metrics metrics;
     if (args.resume) mode_choice.reason = group_grow::ConstructionModeReason::recovery;
@@ -5946,7 +5969,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         metrics.generated_members += producer.fill(incoming, saved.old_members, pending_count, 0,
             hash.get(), &borrowed, "regenerating member ", {}, false, work_horizon(saved.old_members, pending_count));
         require(incoming.size() == pending_count,
-                "recovery member batch exceeds --max-ram or available host memory");
+                "recovery member batch exceeds --max-host-ram or available host memory");
         producer.admit_engine(incoming);
         if (engine.external && compact)
             engine.consumed([&](uint64_t first) { for (auto& member : incoming) member.release_before(first); });
@@ -6902,7 +6925,7 @@ int rollover(Arguments const& args, Keys const& keys)
         if (!ordinal) continue;
         require(!migration_publication_job(entry.path()), "standalone rollover cannot grow an immutable migration publication");
         require(product(sum(outputs.size(), 1), sizeof(Output) * 4) < args.max_ram / 16,
-                "rollover output metadata exceeds --max-ram");
+                "rollover output metadata exceeds --max-host-ram");
         outputs.push_back(snapshot(entry.path(), *ordinal));
     }
     std::sort(outputs.begin(), outputs.end(), [](auto const& a, auto const& b) { return a.ordinal < b.ordinal; });
@@ -7145,7 +7168,7 @@ int rollover(Arguments const& args, Keys const& keys)
         backend = std::make_unique<Backend>();
         total.peak_modeled_bytes = sum(fixed, backend->retained());
         total.engine_reserved_bytes = fixed;
-        require(total.peak_modeled_bytes <= args.max_ram, "engine and retained GPU runtime exceed --max-ram");
+        require(total.peak_modeled_bytes <= args.max_ram, "engine and retained GPU runtime exceed --max-host-ram");
     }
     print_metrics(args, total, *backend, outputs.size(), last_members, charged);
     return total.members ? 0 : 2;
@@ -7711,7 +7734,7 @@ struct FarmingRun
         for (size_t lane = 0; lane < lanes.size(); ++lane)
             inputs = sum(inputs, product(membership_files(lane), 2 * sizeof(uint16_t)));
         if (occupied >= memory_limit || inputs >= memory_limit - occupied)
-            throw group_grow::FarmingResourceError("frozen farming assessment input exceeds --max-ram", true);
+            throw group_grow::FarmingResourceError("frozen farming assessment input exceeds --max-host-ram", true);
         std::vector<group_grow::FarmingDestination> destinations; destinations.reserve(lanes.size());
         std::vector<group_grow::FarmingDrivePlan> layouts; layouts.reserve(lanes.size());
         std::vector<std::vector<uint16_t>> members(lanes.size());
@@ -7724,7 +7747,7 @@ struct FarmingRun
         admission = state.version >= 7 ? group_grow::farming_assess_state(state, members, memory_limit - occupied - inputs) :
             group_grow::farming_assess(state.config, destinations, layouts, members, memory_limit - occupied - inputs);
         planning_peak = std::max(planning_peak, sum(sum(occupied, inputs), admission->planning_memory_bytes));
-        require(planning_peak <= memory_limit, "frozen farming assessment exceeds --max-ram");
+        require(planning_peak <= memory_limit, "frozen farming assessment exceeds --max-host-ram");
         if (admission->feasible)
         {
             auto const old = certificate_memory(); certified_members = std::move(members);
@@ -7745,7 +7768,7 @@ struct FarmingRun
                 metadata = sum(metadata, bytes); occupied = sum(occupied, bytes);
                 metadata_directories.push_back(std::make_shared<group_grow::FarmingMetadataDirectory>(file_io::native_path(directory.directory), legacy));
             }
-            require(metadata < memory_limit, "farming metadata directory pins exceed --max-ram");
+            require(metadata < memory_limit, "farming metadata directory pins exceed --max-host-ram");
         }
         for (auto const& lock : locks) if (lock) lock->check();
         for (auto const& [path, stamp] : manifests)
@@ -7767,7 +7790,7 @@ struct FarmingRun
         auto const staging = farming_staging_memory(state,
             farming_staging_workers(staging_resources, selected, metadata_workers), !stage_submit);
         auto const peak = sum(sum(occupied, product(contents.capacity(), 4)), staging);
-        require(peak <= memory_limit, "capacity-fill revision exceeds --max-ram");
+        require(peak <= memory_limit, "capacity-fill revision exceeds --max-host-ram");
         planning_peak = std::max(planning_peak, peak);
         auto const digest = stream_state::digest(contents); contents += digest + '\n';
         group_grow::check_farming_state_size(contents.size(), memory_limit);
@@ -7869,7 +7892,7 @@ struct FarmingRun
                 }
             }
             if (occupied >= memory_limit || extra >= memory_limit - occupied)
-                throw group_grow::FarmingResourceError("independent farming transition exceeds --max-ram", true);
+                throw group_grow::FarmingResourceError("independent farming transition exceeds --max-host-ram", true);
             auto const old = group_grow::farming_extent_memory(state);
             for (auto& change : changes)
             {
@@ -8016,7 +8039,7 @@ struct FarmingRun
             auto const live = sum(occupied - baseline_metadata, metadata);
             auto const peak = sum(live, product(contents.capacity(), 4));
             if (peak > memory_limit)
-                throw group_grow::FarmingResourceError("capacity-fill sizing exceeds --max-ram", true);
+                throw group_grow::FarmingResourceError("capacity-fill sizing exceeds --max-host-ram", true);
             planning_peak = std::max(planning_peak, peak);
             // Every accepted proposal is present in this full-job input, or
             // covered by one earlier joint certificate. Seals cannot reduce
@@ -8895,7 +8918,7 @@ FarmingJob farming_arguments(Arguments& args)
         if (revisions.contains(digest)) return;
         require(revisions.size() < 2050, "farming revision discovery exceeds its member bound");
         revisions_memory = sum(revisions_memory, sum(product(file.body.size(), 4), group_grow::farming_extent_memory(state)));
-        require(revisions_memory < args.max_ram / 2, "farming revision discovery exceeds --max-ram");
+        require(revisions_memory < args.max_ram / 2, "farming revision discovery exceeds --max-host-ram");
         for (auto const& d : state.directories) directories.push_back(file_io::native_path(d.directory));
         revisions.emplace(digest, std::move(state));
     };
@@ -9529,7 +9552,7 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         initialize_farming_grants(state);
         auto const current_memory = farming_extent_memory(state);
         run.metadata = sum(run.metadata - retained_memory, current_memory); retained_memory = current_memory;
-        require(run.metadata < args.max_ram, "revised farming metadata exceeds --max-ram");
+        require(run.metadata < args.max_ram, "revised farming metadata exceeds --max-host-ram");
         std::vector<std::vector<uint16_t>> members;
         for (auto const& d : state.directories) members.push_back(farming_member(d) ? d.extents : d.grant_extents);
         state.estimate = planned;
@@ -9538,7 +9561,7 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
             static_cast<FarmingAssessment&>(state.estimate) = expand_farming_grants(state, args.max_ram - run.metadata);
         auto const granted_memory = farming_extent_memory(state);
         run.metadata = sum(run.metadata - retained_memory, granted_memory); retained_memory = granted_memory;
-        require(run.metadata < args.max_ram, "farming allocation grants exceed --max-ram");
+        require(run.metadata < args.max_ram, "farming allocation grants exceed --max-host-ram");
         auto k = state.config.k;
         for (auto const& d : state.directories) for (auto const& cohort : d.cohorts) k = std::max(k, cohort.config.k);
         state.estimate.index_bytes = (uint64_t(1) << (k - 6)) * 8;
@@ -9651,7 +9674,7 @@ void settle_farming_membership(Arguments const& args, FarmingJob const& job, Far
         uint64_t grants = 0;
         for (auto const& directory : before.directories) grants = sum(grants, product(directory.extents.size(), sizeof(uint16_t)));
         require(run.metadata < args.max_ram && grants < args.max_ram - run.metadata,
-            "legacy retirement grants exceed --max-ram; retirement was not applied");
+            "legacy retirement grants exceed --max-host-ram; retirement was not applied");
     }
     ++run.state.revision; run.state.policy_revision = run.state.revision; run.state.parent_digest = job.digest;
     if (legacy_upgrade) initialize_farming_retirement_upgrade(before, run.state);
@@ -9729,7 +9752,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     if (job.preview) run->metadata = sum(run->metadata, product(job.preview->stamp.bytes, 4));
     run->memory_limit = args.max_ram;
     run->metadata_workers = args.workers ? unsigned(args.workers) : std::max(1u, std::thread::hardware_concurrency());
-    require(run->metadata < args.max_ram, "farming destination metadata exceeds --max-ram");
+    require(run->metadata < args.max_ram, "farming destination metadata exceeds --max-host-ram");
     std::vector<group_grow::StorageDevice> devices(directories.size());
     std::vector<std::string> identities(directories.size());
     std::vector<fs::path> missing;
@@ -9820,7 +9843,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         run->metadata_directories.push_back(std::make_shared<group_grow::FarmingMetadataDirectory>(directory, legacy_metadata));
         if (!job.saved) run->metadata_directories.back()->require_fresh();
     }
-    require(run->metadata < args.max_ram, "farming metadata directory pins exceed --max-ram");
+    require(run->metadata < args.max_ram, "farming metadata directory pins exceed --max-host-ram");
     std::map<std::string, uint64_t> allocated, space_available;
     std::vector<uint64_t> plan_charges(directories.size());
     uint64_t alignment = 1;
@@ -9836,7 +9859,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             require(i < previous, "new destination contains rollover outputs without its saved farming job");
             lane.outputs.push_back(snapshot(entry.path(), *ordinal));
             run->metadata = sum(run->metadata, sizeof(Output) * 4);
-            require(run->metadata < args.max_ram / 2, "saved farming output metadata exceeds --max-ram");
+            require(run->metadata < args.max_ram / 2, "saved farming output metadata exceeds --max-host-ram");
         }
         std::sort(lane.outputs.begin(), lane.outputs.end(), [](auto const& a, auto const& b) { return a.ordinal < b.ordinal; });
         for (size_t ordinal = 0; ordinal < lane.outputs.size(); ++ordinal)
@@ -9911,7 +9934,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             if (!run->metadata_writable[lane]) continue;
             auto const bytes = group_grow::farming_progress_memory_bound(run->state, lane);
             progress_memory = sum(progress_memory, bytes); run->metadata = sum(run->metadata, bytes);
-            require(run->metadata < args.max_ram, "local farming progress exceeds --max-ram");
+            require(run->metadata < args.max_ram, "local farming progress exceeds --max-host-ram");
             run->progress[lane] = group_grow::load_farming_progress(*run->metadata_directories[lane], args.max_ram - run->metadata,
                 progress_bindings[lane]);
             if (run->progress[lane])
@@ -9921,7 +9944,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
                 {
                     progress_memory = sum(progress_memory, retained - bytes);
                     run->metadata = sum(run->metadata, retained - bytes);
-                    require(run->metadata < args.max_ram, "retained farming progress exceeds --max-ram");
+                    require(run->metadata < args.max_ram, "retained farming progress exceeds --max-host-ram");
                 }
                 if (job.progress_source)
                 {
@@ -9938,7 +9961,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     }
     uint64_t extent_metadata = group_grow::farming_extent_memory(run->state);
     run->metadata = sum(run->metadata, extent_metadata);
-    require(run->metadata < args.max_ram, "saved farming extents exceed --max-ram");
+    require(run->metadata < args.max_ram, "saved farming extents exceed --max-host-ram");
     if (job.preview && job.saved && !job.policy_changed && run->state.version >= 9)
         for (size_t lane = 0; lane < previous; ++lane)
         {
@@ -9973,7 +9996,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     {
         auto const changed_extents = group_grow::farming_extent_memory(run->state);
         run->metadata = sum(run->metadata - extent_metadata, changed_extents); extent_metadata = changed_extents;
-        require(run->metadata < args.max_ram, "farming retirement metadata exceeds --max-ram");
+        require(run->metadata < args.max_ram, "farming retirement metadata exceeds --max-host-ram");
     }
     bool const publish_progress = local_progress && run->all_replicas && run->state.version < 9;
     if (job.changed || publish_progress)
@@ -10039,7 +10062,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         // journal overlay, including progress made after the review.
         auto const reviewed_extents = group_grow::farming_extent_memory(run->state);
         run->metadata = sum(run->metadata - extent_metadata, reviewed_extents); extent_metadata = reviewed_extents;
-        require(run->metadata < args.max_ram, "reviewed farming extents exceed --max-ram");
+        require(run->metadata < args.max_ram, "reviewed farming extents exceed --max-host-ram");
         auto resources = group_grow::writer_groups(devices);
         if (run->state.conservative_storage_topology) std::fill(resources.begin(), resources.end(), 0);
         auto const resource_count = *std::max_element(resources.begin(), resources.end()) + 1;
@@ -10187,7 +10210,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             run->state.estimate = group_grow::farming_plan(run->state.config, destinations,
                 args.max_ram - run->metadata, frozen);
             run->planning_peak = std::max(run->planning_peak, sum(run->metadata, run->state.estimate.planning_memory_bytes));
-            require(run->planning_peak <= args.max_ram, "farming planner exceeds --max-ram");
+            require(run->planning_peak <= args.max_ram, "farming planner exceeds --max-host-ram");
             for (size_t i = 0; i < directories.size(); ++i) run->state.directories[i].layout = run->state.estimate.destinations[i];
             group_grow::initialize_farming_extents(run->state, previous);
             if (run->state.version >= 9)
@@ -10199,7 +10222,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             }
             auto const planned_extents = group_grow::farming_extent_memory(run->state);
             run->metadata = sum(run->metadata - extent_metadata, planned_extents); extent_metadata = planned_extents;
-            require(run->metadata < args.max_ram, "planned farming extents exceed --max-ram");
+            require(run->metadata < args.max_ram, "planned farming extents exceed --max-host-ram");
             uint64_t needed = 0;
             {
                 // Reserve the published copy and one durable replacement.
@@ -10207,7 +10230,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
                 // lengths without copying retained extents or public profile.
                 auto const text = group_grow::farming_state_text(run->state);
                 uint64_t const serialization_memory = sum(run->metadata, product(text.capacity(), 4));
-                require(serialization_memory < args.max_ram, "farming reservation serialization exceeds --max-ram");
+                require(serialization_memory < args.max_ram, "farming reservation serialization exceeds --max-host-ram");
                 run->planning_peak = std::max(run->planning_peak, serialization_memory);
                 needed = farming_manifest_reservation(run->state, text.size(), alignment);
                 if (!legacy_metadata) needed = sum(needed, product(alignment, 2));
@@ -10217,7 +10240,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             {
                 auto const text = farming_review_text(args, job, run->state);
                 uint64_t const serialization_memory = sum(run->metadata, product(text.capacity(), 4));
-                require(serialization_memory < args.max_ram, "saved farming preview serialization exceeds --max-ram");
+                require(serialization_memory < args.max_ram, "saved farming preview serialization exceeds --max-host-ram");
                 run->planning_peak = std::max(run->planning_peak, serialization_memory);
                 uint64_t const preview_bytes = sum(text.size(), 65 + 1024);
                 preview_needed = product(preview_bytes / alignment + bool(preview_bytes % alignment), alignment);
@@ -10252,14 +10275,14 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         for (size_t lane = 0; lane < directories.size(); ++lane) if (run->available[lane])
             bound = sum(bound, group_grow::farming_progress_memory_bound(run->state, lane));
         if (bound > progress_memory) run->metadata = sum(run->metadata, bound - progress_memory);
-        require(run->metadata < args.max_ram, "farming progress records exceed --max-ram");
+        require(run->metadata < args.max_ram, "farming progress records exceed --max-host-ram");
     }
     if (run->state.version >= 9)
     {
         run->metadata = sum(run->metadata, group_grow::farming_control_memory_bound(run->state));
         for (size_t lane = 0; lane < directories.size(); ++lane) if (run->available[lane])
             run->metadata = sum(run->metadata, group_grow::farming_owner_memory_bound(directories[lane]));
-        require(run->metadata < args.max_ram, "farming ownership observations exceed --max-ram");
+        require(run->metadata < args.max_ram, "farming ownership observations exceed --max-host-ram");
     }
     for (size_t i = 0; i < directories.size(); ++i) if (run->available[i])
     {
@@ -10351,7 +10374,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             }
             uint64_t const publication_metadata = sum(sum(run->metadata, product(contents.capacity(), 4)),
                 farming_staging_memory(run->state, farming_staging_workers(physical, selected, run->metadata_workers), true));
-            require(publication_metadata < args.max_ram, "farming publication metadata exceeds --max-ram");
+            require(publication_metadata < args.max_ram, "farming publication metadata exceeds --max-host-ram");
             run->planning_peak = std::max(run->planning_peak, publication_metadata);
             // A revised policy can withdraw the terminal probe's ordinal.
             // Retire its empty private target under the old writer lock
@@ -10460,7 +10483,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         {
             auto const publication_peak = sum(run->metadata, farming_staging_memory(run->state,
                 farming_staging_workers(physical, publish_selected, run->metadata_workers), true));
-            require(publication_peak < args.max_ram, "farming publication metadata exceeds --max-ram");
+            require(publication_peak < args.max_ram, "farming publication metadata exceeds --max-host-ram");
             run->planning_peak = std::max(run->planning_peak, publication_peak);
             // The original publication failpoint fires before peers start,
             // preserving the recoverable partial-commit interruption.
@@ -10504,7 +10527,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     if (args.capacity)
         for (auto const& [filesystem, charge] : charged)
             require(charge <= args.capacity, "saved farming outputs and job exceed --capacity-bytes");
-    require(run->metadata < args.max_ram, "farming job and output metadata exceed --max-ram");
+    require(run->metadata < args.max_ram, "farming job and output metadata exceed --max-host-ram");
     if (run->state.capacity_fill && (job.saved || (!args.plan_only && run->feasible())))
     {
         group_grow::FarmingUpdateMailbox mailbox(run->state, job.legacy_metadata, false, args.max_ram,
@@ -10547,7 +10570,7 @@ void save_farming_review(Arguments const& args, FarmingJob const& job, FarmingRu
     text += stream_state::digest(text) + '\n';
     group_grow::check_farming_state_size(text.size(), args.max_ram);
     uint64_t const serialization_memory = sum(run.metadata, product(text.capacity(), 4));
-    require(serialization_memory < args.max_ram, "saved farming preview serialization exceeds --max-ram");
+    require(serialization_memory < args.max_ram, "saved farming preview serialization exceeds --max-host-ram");
     run.planning_peak = std::max(run.planning_peak, serialization_memory);
     stream_state::atomic_save(args.save_plan, text, false);
 }
@@ -10963,14 +10986,14 @@ void save_replot_setup_profile(Arguments const& args, group_grow::farm::FarmInve
     uint64_t const retained = sum(farm_inventory_memory(inventory), sum(farming_profile_memory(profile), replot_adapter_memory(adapters)));
     auto const text_bound = sum(product(exported, 6), 65536);
     require(sum(retained, product(text_bound, 2)) < args.max_ram,
-        "reusable migration profile export exceeds --max-ram");
+        "reusable migration profile export exceeds --max-host-ram");
     std::ostringstream out; out << "{\"farming_profile\":"; write_farming_profile_json(out, profile);
     out << ",\"farm_resources\":"; write_profile_json(out, *inventory.resource_template);
     out << ",\"resource_preparation\":"; write_resource_preparation_json(out, *inventory.resource_preparation);
     if (!adapters.routes.empty()) { out << ",\"farm_adapters\":"; write_farm_adapters_json(out, adapters); }
     if (!args.compute_settings.empty()) { out << ",\"compute_settings\":"; pos2gpu::write_group_compute_settings(out, args); }
     out << "}\n"; auto const text = out.str();
-    require(sum(retained, product(text.capacity(), 4)) < args.max_ram, "reusable migration profile export exceeds --max-ram");
+    require(sum(retained, product(text.capacity(), 4)) < args.max_ram, "reusable migration profile export exceeds --max-host-ram");
     check_cancel(args); stream_state::atomic_save(args.save_profile, text, false);
 }
 void print_replot_setup_decisions(group_grow::farm::ResourcePreparation const& preparation)
@@ -11059,7 +11082,7 @@ int print_farm_inventory(Arguments const& args)
     auto const inventory = inspect_farm_inventory(args);
     auto const adapters = replot_adapter_table(args);
     auto const body = farm_inventory_text(inventory, replot_inventory_limits(args));
-    require(body.size() < args.max_ram / 16, "saved farm inventory exceeds --max-ram");
+    require(body.size() < args.max_ram / 16, "saved farm inventory exceeds --max-host-ram");
     if (!args.save_plan.empty()) stream_state::atomic_save(args.save_plan, body, false);
     if (!args.save_profile.empty()) save_replot_setup_profile(args, inventory, adapters);
     if (args.json) std::cout << body << '\n';
@@ -11092,7 +11115,7 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
         "--cache-release", args.cache_release ? "on" : "off"});
     auto limit = [&](char const* option, uint64_t value, uint64_t omitted)
     { if (value != omitted) command.insert(command.end(), {option, std::to_string(value)}); };
-    if (args.max_ram_set) command.insert(command.end(), {"--max-ram", std::to_string(args.max_ram_limit ? args.max_ram_limit : args.max_ram)});
+    if (args.max_ram_set) command.insert(command.end(), {"--max-host-ram", std::to_string(args.max_ram_limit ? args.max_ram_limit : args.max_ram)});
     limit("--workers", args.workers, 0); limit("--capacity-bytes", args.capacity, 0);
     limit("--temp-capacity-bytes", args.temporary_capacity, 0);
     limit("--max-groups", args.max_groups, UINT64_MAX); limit("--max-total-members", args.max_total_members, UINT64_MAX);
@@ -11679,7 +11702,7 @@ void replot_input_memory(ReplotInputs& inputs, Arguments const& args)
     }
     if (inputs.job) inputs.memory_bytes = sum(inputs.memory_bytes,
         product(sum(sum(inputs.job->review.capacity(), inputs.job->profile.capacity()), sum(8192, inputs.job->bindings.compute_settings.capacity())), 4));
-    require(inputs.memory_bytes < args.max_ram / 2, "retained migration review and planner inputs exceed --max-ram");
+    require(inputs.memory_bytes < args.max_ram / 2, "retained migration review and planner inputs exceed --max-host-ram");
 }
 ReplotInputs load_replot_review(Arguments const& args)
 {
@@ -11759,7 +11782,7 @@ void validate_replot_physical_policy(Arguments const& args, ReplotInputs const& 
                 require(inputs.stamp.has_value(), "migration destination cannot use the reserved .xchplot2 recovery namespace");
                 std::vector<fs::path> directories;
                 for (auto const& member : inputs.review.farm.directories) directories.push_back(file_io::native_path(member.directory));
-                require(inputs.memory_bytes < args.max_ram, "legacy migration admission exceeds --max-ram");
+                require(inputs.memory_bytes < args.max_ram, "legacy migration admission exceeds --max-host-ram");
                 auto available = args.max_ram - inputs.memory_bytes;
                 for (auto const& member : directories)
                 {
@@ -12181,7 +12204,7 @@ ReplotInputs make_replot_review(Arguments const& args)
     auto const retained_selection = sum(sum(product(result.inventory.roots.size(), 2), selector_path_memory),
         sum(group_grow::farm::farm_inventory_memory(result.inventory), group_grow::farm::profile_memory(result.resources)));
     require(retained_selection < args.max_ram / 2,
-        "migration source selection and retained inventory exceed --max-ram");
+        "migration source selection and retained inventory exceed --max-host-ram");
     std::vector<uint64_t> candidates; candidates.reserve(result.inventory.plots.size()); auto const source_roots = replot_source_roots(args, result.inventory);
     for (size_t index = 0; index < result.inventory.plots.size(); ++index)
     {
@@ -12332,7 +12355,7 @@ ReplotInputs make_replot_review(Arguments const& args)
             resource_memory = 0;
         }
     }
-    require(sum(result.memory_bytes, resource_memory) < args.max_ram / 2, "resource-aware source mapping exceeds --max-ram");
+    require(sum(result.memory_bytes, resource_memory) < args.max_ram / 2, "resource-aware source mapping exceeds --max-host-ram");
     map_replot_sources(review, result.inventory, candidates, args.max_ram / 2 - result.memory_bytes - resource_memory,
         resource_capacity, &result.mapping_search_exhausted);
     if (!args.reclaim_before_set)
@@ -12975,7 +12998,7 @@ Arguments replot_review_options(Arguments const& supplied, group_grow::ReplotRev
         if (available < 16 * mib) throw group_grow::farm::ReplotResourcesUnavailable("migration is waiting for RAM to inspect its saved state");
         args.max_ram = std::min(args.max_ram, available);
     }
-    require(args.max_ram >= 16 * mib, "saved migration workspace or requested --max-ram is too small");
+    require(args.max_ram >= 16 * mib, "saved migration workspace or requested --max-host-ram is too small");
     auto same_limit = [](bool specified, uint64_t requested, uint64_t saved, char const* name)
     { require(!specified || requested == saved, std::string(name) + " differs from the reviewed migration"); };
     same_limit(args.capacity_set, args.capacity, review.farm.capacity, "--capacity-bytes");
@@ -13448,7 +13471,7 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
     }
     else result.assessment = farming_assess(result.config, destinations, layouts, members, memory.limit - memory.used);
     result.planning_memory_bytes = std::max(memory.peak, sum(memory.used, result.assessment.planning_memory_bytes));
-    require(result.planning_memory_bytes <= args.max_ram, "joint farming assessment exceeds --max-ram");
+    require(result.planning_memory_bytes <= args.max_ram, "joint farming assessment exceeds --max-host-ram");
     for (size_t job = 0; job < result.sources.size(); ++job)
         require(stream_state::stamp(args.assessment_plans[job]) == result.sources[job].saved.stamp,
             "joint farming summary changed while assessing");
@@ -14031,7 +14054,7 @@ int print_farming_status_once(Arguments args)
         product(control_bindings.capacity(), sizeof(control_bindings.front()) + 512)));
     auto const controls_memory = group_grow::farming_control_handoff_memory_bound(state, control_bindings);
     require(retained < args.max_ram && controls_memory < (args.max_ram - retained) / 8,
-        "saved farming status and control observations exceed --max-ram; use a larger inspection budget");
+        "saved farming status and control observations exceed --max-host-ram; use a larger inspection budget");
     // Retained controls/requests/report details and one lane's metadata,
     // progress, output list, inspection and path bindings have disjoint grants.
     uint64_t const observation_memory = (args.max_ram - retained) / 8;
@@ -14052,7 +14075,7 @@ int print_farming_status_once(Arguments args)
     auto retain_status = [&](Status const& status)
     {
         report_memory = sum(report_memory, status_memory(status));
-        require(report_memory < observation_memory, "status report details exceed --max-ram; use a larger inspection budget");
+        require(report_memory < observation_memory, "status report details exceed --max-host-ram; use a larger inspection budget");
     };
     auto diagnose = [&](Status& status)
     {
@@ -14101,7 +14124,7 @@ int print_farming_status_once(Arguments args)
     for (auto const& binding : cfg.path_bindings)
         for (auto const* value : {&binding.saved_root, &binding.current_root, &binding.directory_identity})
             binding_memory = sum(binding_memory, value->capacity() + 1);
-    require(binding_memory < observation_memory, "status path bindings exceed --max-ram; use a larger inspection budget");
+    require(binding_memory < observation_memory, "status path bindings exceed --max-host-ram; use a larger inspection budget");
     for (size_t lane = 0; lane < state.directories.size(); ++lane)
     {
         auto const& d = state.directories[lane];
@@ -14130,7 +14153,7 @@ int print_farming_status_once(Arguments args)
                 incomplete = true; diagnose(status); retain_status(status); destinations.push_back(std::move(status)); continue;
             }
             require(group_grow::farming_metadata_memory_bound(directory) < observation_memory,
-                "status native metadata pins exceed --max-ram; use a larger inspection budget");
+                "status native metadata pins exceed --max-host-ram; use a larger inspection budget");
             group_grow::FarmingMetadataDirectory metadata(directory, job.legacy_metadata);
             status.owner = group_grow::observe_farming_owner(metadata, state, lane, observation_memory,
                 native_bindings[lane] ? std::optional(native_bindings[lane]->source_identity) : std::nullopt);
@@ -14168,7 +14191,7 @@ int print_farming_status_once(Arguments args)
                     if (auto ordinal = rollover_entry(directory, entry.path(), observation_memory, {}, true, cfg.path_bindings))
                     {
                         output_memory = sum(output_memory, sum(2 * sizeof(outputs.front()), product(entry.path().native().size(), 8)));
-                        require(output_memory < observation_memory, "status output metadata exceeds --max-ram");
+                        require(output_memory < observation_memory, "status output metadata exceeds --max-host-ram");
                         outputs.emplace_back(*ordinal, entry.path().extension() == ".partial" ?
                             entry.path().parent_path() / entry.path().stem() : entry.path());
                     }
@@ -14192,7 +14215,7 @@ int print_farming_status_once(Arguments args)
                     {
                         status.checkpoints.push_back(inspected.saved.checkpoint_identity);
                         require(sum(report_memory, status_memory(status)) < observation_memory,
-                            "status checkpoint identities exceed --max-ram; use a larger inspection budget");
+                            "status checkpoint identities exceed --max-host-ram; use a larger inspection budget");
                     }
                     same_identity(expected, identity_from(inspected.saved.identity));
                     if (stopped_empty_probe(state, d, output, inspected, outputs[file].second))
@@ -14523,7 +14546,7 @@ group_grow::FarmingAdjustments farming_model_alternatives(FarmingRun const& run,
         auto const files = run.membership_files(lane);
         input_bytes = sum(input_bytes, product(files, 2 * sizeof(uint16_t)));
         if (sum(run.metadata, input_bytes) >= args.max_ram)
-            throw group_grow::FarmingResourceError("model alternatives exceed --max-ram", true);
+            throw group_grow::FarmingResourceError("model alternatives exceed --max-host-ram", true);
         members[lane].reserve(size_t(files));
         for (uint64_t file = 0; file < files; ++file) members[lane].push_back(run.membership(lane, file));
     }
@@ -15058,14 +15081,14 @@ int save_harvester_profile(Arguments const& args, bool report = true, group_grow
     // fields and simultaneous serialization buffers before allocating them.
     uint64_t const serialized_bound = sum(product(group_grow::farming_profile_memory(profile), 6), 4096);
     require(sum(metadata, product(serialized_bound, 4)) < args.max_ram,
-        "harvester profile export exceeds --max-ram");
+        "harvester profile export exceeds --max-host-ram");
     std::string text;
     {
         std::ostringstream out; group_grow::write_farming_profile_json(out, profile);
         out << '\n'; text = out.str();
     }
     require(sum(metadata, product(text.capacity(), 4)) < args.max_ram,
-        "harvester profile export exceeds --max-ram");
+        "harvester profile export exceeds --max-host-ram");
     check_cancel(args);
     stream_state::atomic_save(args.save_profile, text, false);
     if (!report) return 0;
@@ -15271,7 +15294,7 @@ int calibrate_harvester_reader(Arguments const& args)
     uint64_t const parent_bytes = sum(sum(product(retained, 2), parsing_bytes),
         sum(product(profile_bound, 4), product(args.calibration_plots.size(), sum(mib, product(output_limit, 4)))));
     require(parsing_bytes >= mib && parent_bytes < args.max_ram,
-        "calibration profile, report and parser reservations exceed --max-ram");
+        "calibration profile, report and parser reservations exceed --max-host-ram");
     uint64_t const child_bytes = std::min(args.calibration_memory_bytes, args.max_ram - parent_bytes);
     require(child_bytes, "calibration has no admitted child memory cap");
     group_grow::calibration_process::Limits limits{child_bytes, args.calibration_timeout_ms, output_limit, args.cancelled};
@@ -15549,7 +15572,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     uint64_t metadata = sum(sum(farm ? farm->metadata : product(paths.size(), mib), path_metadata(args.temporary)),
         product(paths.size(), 64 * sizeof(group_grow::ConstructionRun)));
     metadata = sum(metadata, path_metadata(publication_directories));
-    require(metadata < args.max_ram, "destination metadata exceeds --max-ram");
+    require(metadata < args.max_ram, "destination metadata exceeds --max-host-ram");
     std::vector<group_grow::StorageDevice> devices; devices.reserve(paths.size());
     std::vector<std::optional<Output>> guards; guards.reserve(paths.size());
     std::vector<file_io::Stat> directories; directories.reserve(paths.size());
@@ -15611,7 +15634,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         {
             require(guards[i].has_value() && args.resume, "external construction requires its destination and --resume");
             metadata = sum(metadata, external_metadata(*inspections[i]));
-            require(metadata < args.max_ram, "saved destination metadata exceeds --max-ram");
+            require(metadata < args.max_ram, "saved destination metadata exceeds --max-host-ram");
             if (args.temporary.empty())
                 for (auto const& grant : inspections[i]->external.scratch)
                     if (std::find(roots.begin(), roots.end(), file_io::native_path(grant.directory)) == roots.end())
@@ -15634,7 +15657,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         next->metadata_bytes = sum(external_metadata(*next->recovery), sum(sizeof(GroupSuccessor),
             sum(next->path.native().capacity() + 1, next->requested.memo.capacity())));
         metadata = sum(metadata, next->metadata_bytes);
-        require(metadata < args.max_ram, "saved farming successor metadata exceeds --max-ram");
+        require(metadata < args.max_ram, "saved farming successor metadata exceeds --max-host-ram");
         spaces[devices[i].filesystem].allocated = sum(spaces[devices[i].filesystem].allocated,
             sum(next->guard.allocated, next->guard.auxiliary_allocated));
         if (args.temporary.empty()) for (auto const& grant : next->recovery->external.scratch)
@@ -15643,7 +15666,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         saved_successors[i] = std::move(next);
     }
     metadata = sum(metadata, path_metadata(roots));
-    require(metadata < args.max_ram, "destination metadata exceeds --max-ram");
+    require(metadata < args.max_ram, "destination metadata exceeds --max-host-ram");
     std::unique_ptr<group_grow::ScratchPool> scratch_pool;
     std::vector<uint64_t> minimum_peaks(paths.size(), 0);
     std::map<std::string, uint64_t> output_room;
@@ -15693,7 +15716,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     auto const topology_workspace = product(topology_bytes, 8);
     auto const included_workspace = product(paths.size(), mib / 2);
     if (topology_workspace > included_workspace) metadata = sum(metadata, topology_workspace - included_workspace);
-    require(metadata < args.max_ram, "destination and storage topology metadata exceed --max-ram");
+    require(metadata < args.max_ram, "destination and storage topology metadata exceed --max-host-ram");
     enum class Work { append, recover, prepare_finish, finish, recover_finish, fallback_input };
     struct Task
     {
@@ -15833,7 +15856,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     unsigned const workers = args.workers ? unsigned(args.workers) : std::max(1u, std::thread::hardware_concurrency());
     uint64_t const scheduler_memory = group_grow::CodecScheduler::memory_bytes(workers);
     metadata = sum(metadata, scheduler_memory); fixed = sum(fixed, scheduler_memory);
-    require(fixed < args.max_ram, "codec scheduler metadata exceeds --max-ram");
+    require(fixed < args.max_ram, "codec scheduler metadata exceeds --max-host-ram");
     auto cpu_scheduler = std::make_shared<group_grow::CodecScheduler>(workers);
     backend->cpu_scheduler = cpu_scheduler;
     backend->configure_network(args);
@@ -15995,7 +16018,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 (!farm || !farm->state.capacity_fill || farm->lanes[i].ordinal < farm->state.directories[i].sealed_files);
             audit_peak = std::max(audit_peak, sum(fixed, audit.memory_bytes(
                 std::max(uint16_t(1), uint16_t(d.saved.target_members - d.saved.old_members)), args.member_storage == "compact")));
-            require(audit_peak <= args.max_ram, "saved destination workspace exceeds --max-ram");
+            require(audit_peak <= args.max_ram, "saved destination workspace exceeds --max-host-ram");
             static_cast<group_grow::Stats&>(d.metrics) = audit.stats();
         }
         if (recovery_only)
@@ -17503,7 +17526,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         uint64_t const actual = sum(engine_bytes, batch_metadata(batch));
         uint64_t const peak = std::max(generation_peak(actual), transfer_peak(actual));
         require(peak <= args.max_ram,
-            "active destination workspace exceeds --max-ram");
+            "active destination workspace exceeds --max-host-ram");
         require(fits_fallback(actual), "active destination consumed compact-input fallback headroom");
         engine->confirm_identity(true);
         if (d.guard) mode_choice.reason = group_grow::ConstructionModeReason::recovery;
@@ -17749,7 +17772,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         {
             uint64_t const extra = d.prefunded_rows ? 0 : sizeof(Output) * 4;
             require(sum(sum(sum(fixed, extra), retained()), backend->retained()) <= args.max_ram,
-                "farming output metadata and retained buffers exceed --max-ram");
+                "farming output metadata and retained buffers exceed --max-host-ram");
             if (d.prefunded_rows) --d.prefunded_rows;
             lane.outputs.push_back(output); metadata = sum(metadata, extra); fixed = sum(fixed, extra);
             farm->metadata = sum(farm->metadata, extra);
@@ -19594,11 +19617,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 }, !d.engine->external);
             task.fill_stop = wanted ? producer.fill_stop : Producer::FillStop::requested;
             require(!wanted || !task.members.empty(), "destination producer returned an empty batch");
-            require(!d.needs_resume || task.members.size() == wanted, "saved destination batch exceeds --max-ram");
+            require(!d.needs_resume || task.members.size() == wanted, "saved destination batch exceeds --max-host-ram");
             producer.admit_engine(task.members);
             total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, producer.peak);
             total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, sum(sum(fixed, retained()), backend->retained()));
-            require(total.peak_modeled_bytes <= args.max_ram, "queued destination buffers exceed --max-ram");
+            require(total.peak_modeled_bytes <= args.max_ram, "queued destination buffers exceed --max-host-ram");
             total.generation_overlap_members = sum(total.generation_overlap_members, producer.overlap_members);
             total.record_generation(backend->mode, producer.generation_peak);
             if (writing && wanted) ++total.drive_overlap_batches;
@@ -19648,7 +19671,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 fixed -= prefetched.metadata_bytes; prefetched.clear(); continue;
             }
             require(pending, farming_resource_error.empty() ?
-                "member producer and destination workspaces exceed --max-ram or available host memory" : farming_resource_error);
+                "member producer and destination workspaces exceed --max-host-ram or available host memory" : farming_resource_error);
             bool completed = false;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
             completed = pool_prefetch.ready.valid() &&
@@ -21286,7 +21309,7 @@ int revalidate_replot(Arguments const& supplied, ReplotInputs inputs)
         retained = sum(retained, sum(4 * mib, product(inputs.inventory.plots.size(), 512)));
         return sum(retained, sum(refresh_working, target_readiness_supervision_bytes(refresh_limits)));
     };
-    require(preparation_memory() < args.max_ram, "revalidation inputs, exact-object audit, reader refresh and RPC supervision exceed --max-ram");
+    require(preparation_memory() < args.max_ram, "revalidation inputs, exact-object audit, reader refresh and RPC supervision exceed --max-host-ram");
     fallback.limits = refresh_limits;
     for (auto& route : routes.routes) route.options.limits = refresh_limits;
     auto readers = refresh_replot_reader_observations(inputs.inventory, routes, fallback, audit.nonactive, published, nullptr, refresh_working);
@@ -21321,7 +21344,7 @@ int revalidate_replot(Arguments const& supplied, ReplotInputs inputs)
     auto body = replot_revalidation_text(*inputs.revalidation); auto const digest = stream_state::digest(body);
     require(body.size() < args.max_ram / 16, "reviewed successor exceeds its parsing memory budget");
     require(sum(preparation_memory(), product(body.capacity(), 4)) < args.max_ram,
-        "revalidation retained policy, exact-object audit, serialization and RPC supervision exceed --max-ram");
+        "revalidation retained policy, exact-object audit, serialization and RPC supervision exceed --max-host-ram");
     auto next = next_replot_revision(journal.state, journal.digest, [&](auto& state) { state.policy_digest = digest; });
     auto const journal_bytes = replot_journal_text(next).size(), farming_bytes = farming_state_text(next.farm).size();
     for (size_t lane = 0; lane < destinations.size(); ++lane)
@@ -24100,6 +24123,39 @@ std::unique_ptr<FarmingRun> farming_guided_plan(Arguments& args, FarmingJob& job
 int run_farming(Arguments args)
 {
     auto const cancelled = args.cancelled;
+    bool use_selected_compute = false, try_other_compute = false;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    std::optional<fs::file_time_type> checked_pool_selection;
+    auto check_pool_workers = std::chrono::steady_clock::time_point::max();
+    std::future<bool> selected_workers;
+    if (!args.plan_only && args.automatic_compute && pos2gpu::optional_fill_pool(args))
+    {
+        // Plan and recover with the job's local allowance. The construction attempt
+        // admits its pool session separately, just as for a pool selected mid-fill.
+        auto local = args;
+        if (local.local_compute && !local.workers_set) local.workers = 0;
+        pos2gpu::restore_group_compute_request(local);
+        try
+        {
+            pos2gpu::configure_group_compute(local, false);
+            if (!local.seed_owner) local.seed_owner = args.pool_owner;
+            use_selected_compute = args.local_compute || args.pool_offer_ram;
+            try_other_compute = true;
+            if (use_selected_compute)
+            {
+                std::error_code error;
+                auto const stamp = fs::last_write_time(file_io::native_path(args.pool_directory), error);
+                if (!error) checked_pool_selection = stamp;
+            }
+            args = std::move(local);
+        }
+        catch (std::exception const& error)
+        {
+            // An explicit local device or offer limit can require the selected pool.
+            if (args.verbose) std::cerr << "[fill] local fallback unavailable: " << error.what() << '\n';
+        }
+    }
+#endif
     auto discovery_scopes = args.mounts_under;
     for (auto& root : discovery_scopes) root = fs::weakly_canonical(root).lexically_normal();
     bool const control_command = !args.farm_action.empty();
@@ -24485,8 +24541,56 @@ int run_farming(Arguments args)
             { return true; } // Validate changed or invalid metadata at the owned recovery boundary.
         };
         auto noticed = std::make_shared<std::atomic<bool>>(false);
+        auto attach_compute = std::make_shared<std::atomic<bool>>(false);
+        std::function<bool()> first_pool_selected;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        if (!use_selected_compute && args.command == "fill" && args.compute_mode == "auto" && !args.automatic_compute && args.pool_broker.empty() &&
+            !args.replot && !args.protected_resources &&
+            sum(args.max_ram, args.compute_reserved_ram) > pos2gpu::ComputeSession::memory_bytes + (32ULL << 20))
+        {
+            auto directory = args.pool_directory.empty() ? group_grow::pool::pool_directory() : file_io::native_path(args.pool_directory);
+            // Enrollment publishes profiles atomically and touches the primary directory for a changed selection.
+            first_pool_selected = [directory, &checked_pool_selection, &check_pool_workers, &selected_workers, &args, cancelled] {
+                using Clock = std::chrono::steady_clock;
+                std::error_code error;
+                auto current = fs::last_write_time(directory, error);
+                if (selected_workers.valid())
+                {
+                    if (selected_workers.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+                    bool const same_selection = !error && checked_pool_selection == current;
+                    try { if (selected_workers.get() && same_selection) return true; }
+                    catch (std::exception const& issue)
+                    { if (same_selection && args.verbose) std::osyncstream(std::cerr) << "[fill] compute worker inspection failed: " << issue.what() << '\n'; }
+                    if (same_selection)
+                    {
+                        check_pool_workers = Clock::now() + std::chrono::seconds(5);
+                        return false;
+                    }
+                }
+                if (error) { checked_pool_selection.reset(); return false; }
+                if (checked_pool_selection == current && Clock::now() < check_pool_workers) return false;
+                checked_pool_selection = current; check_pool_workers = Clock::time_point::max();
+                try
+                {
+                    if (!pos2gpu::saved_compute_available(directory)) return false;
+                    auto selected = args; selected.cancelled = cancelled;
+                    pos2gpu::restore_group_compute_request(selected);
+                    pos2gpu::configure_group_compute(selected);
+                    if (!selected.automatic_compute) return false;
+                    if (selected.local_compute || selected.pool_offer_ram) return true;
+                    // A capped local offer can make this a remote-only session. Keep producing
+                    // locally until an eligible worker is visible, without recycling construction.
+                    selected_workers = std::async(std::launch::async, pos2gpu::selected_plotting_worker_available, std::move(selected));
+                }
+                catch (std::exception const& issue)
+                { if (args.verbose) std::osyncstream(std::cerr) << "[fill] selected compute pool unavailable: " << issue.what() << '\n'; }
+                return false;
+            };
+        }
+#endif
         auto next_check = std::make_shared<std::atomic<int64_t>>(0);
-        args.cancelled = [cancelled, watched, present, noticed, next_check, available, bindings, discovery_scopes, boundary_pending]
+        args.cancelled = [cancelled, watched, present, noticed, next_check, available, bindings, discovery_scopes, boundary_pending,
+            first_pool_selected = std::move(first_pool_selected), attach_compute]
         {
             if (cancelled && cancelled()) return true;
             if (noticed->load()) return true;
@@ -24499,7 +24603,8 @@ int run_farming(Arguments args)
             {
                 try
                 {
-                    if (available(*watched, bindings) != present ||
+                    if (first_pool_selected && first_pool_selected()) { attach_compute->store(true); noticed->store(true); }
+                    else if (available(*watched, bindings) != present ||
                         farming_runtime_bindings(*watched, bindings, discovery_scopes, cancelled) != bindings ||
                         boundary_pending(bindings, present)) noticed->store(true);
                 }
@@ -24513,21 +24618,34 @@ int run_farming(Arguments args)
         farm->metadata = sum(farm->metadata, sum(group_grow::farming_extent_memory(*watched),
             product(group_grow::farming_state_text(*watched).size(), 4)));
         farm->metadata = sum(farm->metadata, product(policy_heads.capacity(), sizeof(policy_heads.front())));
-        require(farm->metadata < args.max_ram, "farming recovery observations exceed --max-ram");
+        require(farm->metadata < args.max_ram, "farming recovery observations exceed --max-host-ram");
         farm->select_available();
         bool const work = std::any_of(farm->lanes.begin(), farm->lanes.end(), [&](auto const& lane)
             { return farm->maximum(args, size_t(&lane - farm->lanes.data())) != 0; });
-#ifdef XCHPLOT2_GROUP_COMMANDS
-        if (args.automatic_compute && work) args.compute_session = std::make_shared<pos2gpu::ComputeSession>(args);
-#endif
         int result = 0; bool interrupted = false;
+        auto execution = args;
         try
         {
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            if (use_selected_compute)
+            {
+                // Keep the admitted local configuration for recovery if the new session or
+                // the exact saved member and receiver do not fit their separate partitions.
+                execution.seed_owner = watched->seed_owner;
+                pos2gpu::restore_group_compute_request(execution);
+                pos2gpu::configure_group_compute(execution);
+                use_selected_compute = execution.automatic_compute;
+                if (!use_selected_compute) try_other_compute = false;
+                require(farm->metadata < execution.max_ram, "farming recovery observations exceed the compute owner's RAM partition");
+            }
+            if (execution.automatic_compute && work)
+                execution.compute_session = std::make_shared<pos2gpu::ComputeSession>(execution);
+#endif
             using group_grow::farm::LocalFarmingService;
             std::unique_ptr<LocalFarmingService> monitor;
             if (work && !args.protected_resources && !args.disk_io)
             {
-                auto const deadline = uint64_t(farm->state.config.deadline_seconds * 1e9L), grant = (args.max_ram - farm->metadata) / 8;
+                auto const deadline = uint64_t(farm->state.config.deadline_seconds * 1e9L), grant = (execution.max_ram - farm->metadata) / 8;
                 if (args.farming_detect_local || !args.harvester_logs.empty())
                 {
                     std::vector<group_grow::DiskIoGovernor::FarmingScope> scopes;
@@ -24557,20 +24675,30 @@ int run_farming(Arguments args)
             if (monitor)
             {
                 farm->metadata = sum(farm->metadata, monitor->memory_bytes());
-                auto observed = args;
-                observed.disk_io = monitor->governor;
-                result = multiple_destinations(observed, &*keys, farm.get());
+                execution.disk_io = monitor->governor;
             }
-            else result = multiple_destinations(args, &*keys, farm.get());
+            result = multiple_destinations(execution, &*keys, farm.get());
         }
         catch (Interrupted const&)
         { if (!noticed->load() || (cancelled && cancelled())) throw; interrupted = true; }
-        catch (std::runtime_error const&)
+        catch (std::exception const& error)
         {
-            if (!independent || (available(*watched, bindings) == present &&
-                farming_runtime_bindings(*watched, bindings, discovery_scopes, cancelled) == bindings)) throw;
+            if (try_other_compute)
+            {
+                // A ready remote worker may be the only way to produce a large member.
+                // Give each configuration one attempt even if the live probe is still pending.
+                try_other_compute = false;
+                use_selected_compute = !use_selected_compute;
+                if (!args.quiet) std::cerr << (use_selected_compute ? "[fill] trying the selected compute pools: " :
+                    "[fill] continuing with local compute: ") << error.what() << '\n';
+            }
+            else
+            {
+                if (!dynamic_cast<std::runtime_error const*>(&error) || !independent || (available(*watched, bindings) == present &&
+                    farming_runtime_bindings(*watched, bindings, discovery_scopes, cancelled) == bindings)) throw;
+                if (!args.quiet) std::cerr << "[fill] destination availability changed; recovering available reserved work.\n";
+            }
             interrupted = true;
-            if (!args.quiet) std::cerr << "[fill] destination availability changed; recovering available reserved work.\n";
         }
         args.cancelled = cancelled;
         // Keep this intent through availability recovery, including a saved
@@ -24593,7 +24721,7 @@ int run_farming(Arguments args)
         // Keep a connected coordinator in charge while a queued update is
         // published or refused. Reuse locks only for the same complete set of lanes.
         if (!missing && farm->bound_directories == bindings) held_locks = std::move(farm->locks);
-        args.compute_session.reset(); farm.reset();
+        execution.compute_session.reset(); farm.reset();
         auto current_bindings = farming_runtime_bindings(*watched, bindings, discovery_scopes, cancelled);
         check_cancel(args);
         auto now = available(*watched, current_bindings);
@@ -24681,6 +24809,13 @@ int run_farming(Arguments args)
         }
         if (!args.quiet && !args.json) std::cerr << "[fill] recovering the saved job at a construction boundary.\n";
         resume(*watched, manifest, current_bindings);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        if (attach_compute->load())
+        {
+            use_selected_compute = true; try_other_compute = true;
+            if (!args.quiet && !args.json) std::cerr << "[fill] using newly selected compute pools for remaining work.\n";
+        }
+#endif
         job = farming_reload_arguments(args, *watched, current_bindings);
     }
 }

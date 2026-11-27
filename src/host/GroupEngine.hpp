@@ -1,6 +1,7 @@
 // Same-file construction of ordinary upstream v2 groups. The temporary redo
 // workspace is part of the destination file and is removed before publication.
 #pragma once
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupCodec.hpp"
 #include "host/GroupCheckpointPolicy.hpp"
 #include "host/GroupFile.hpp"
@@ -224,8 +225,7 @@ public:
     };
     static bool enabled()
     {
-        static bool const value = [] { auto p = std::getenv("POS2GPU_PHASE_TIMING"); return p && p[0] == '1'; }();
-        return value;
+        return pos2gpu::plot_runtime_options().phase_timing;
     }
     static uint64_t now() { return enabled() ? WorkProgress::now() : 0; }
     explicit ConstructionTiming(Stats const* stats = nullptr) : begin_(now()), stats_(stats)

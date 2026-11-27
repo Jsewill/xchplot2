@@ -1,3 +1,4 @@
+#include "host/PlotRuntimeOptions.hpp"
 // temp_file_test — unit tests for TempFile.
 //
 // Validates: mkstemp + unlink-on-create, pwrite/pread round-trip,
@@ -142,21 +143,13 @@ int main()
 
     // Test 7: env-based dir resolution.
     {
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_TEMP_DIR", temp.c_str());
-#else
-        ::setenv("XCHPLOT2_TEMP_DIR", temp.c_str(), 1);
-#endif
+        pos2gpu::plot_runtime_options().temp_directory = temp;
         std::string const d = pos2gpu::TempFile::resolve_dir("");
-        all_ok = check(d == temp, "resolve_dir uses XCHPLOT2_TEMP_DIR") && all_ok;
+        all_ok = check(d == temp, "resolve_dir uses the configured temporary directory") && all_ok;
         std::string const explicit_d = pos2gpu::TempFile::resolve_dir("/var/tmp");
         all_ok = check(explicit_d == "/var/tmp",
-                       "explicit dir overrides env") && all_ok;
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_TEMP_DIR", "");
-#else
-        ::unsetenv("XCHPLOT2_TEMP_DIR");
-#endif
+                       "explicit directory takes precedence") && all_ok;
+        pos2gpu::plot_runtime_options().temp_directory.clear();
     }
 
     // Test 8: dir_problem — the spill guard's usability probe.

@@ -3335,7 +3335,7 @@ def check_replot(binary, root, reference=None):
     rollover_reference = reference.with_name("pos2_pr118_grow") if reference else None
     if rollover_reference and rollover_reference.is_file():
         rolled = subprocess.run([str(rollover_reference), str(farm), "--resume", "-k", "18", *keys,
-                                 "--group-members", "1", "--max-ram", str(ram)], capture_output=True,
+                                 "--group-members", "1", "--max-host-ram", str(ram)], capture_output=True,
                                 text=True, encoding="utf-8", timeout=5)
         (directory / "guarded-rollover.log").write_text(rolled.stdout + rolled.stderr, encoding="utf-8")
         assert rolled.returncode == 1 and "migration-managed directory" in rolled.stdout + rolled.stderr
@@ -4450,8 +4450,7 @@ def check_compute(binary, root):
         for name, overrides in (("serial", ["--generation-overlap", "off"]), ("overlap", [])):
             target = root / ("ram-series-" + name)
             target.mkdir()
-            process = pool.Process([binary, "fill", target, *series, *overrides], root / (target.name + ".log"),
-                                   extra_env={"POS2GPU_PHASE_TIMING": "1"})
+            process = pool.Process([binary, "fill", target, *series, *overrides, "--phase-timing", "on"], root / (target.name + ".log"))
             processes.append(process)
             log = process.finish()
             report = json.loads(log.splitlines()[-1])
@@ -4479,7 +4478,7 @@ def check_compute(binary, root):
         for peer in reference_peers:
             peer.mkdir()
         pool.run([binary, "fill", *reference_peers, *series, "--generation-overlap", "off"])
-        process = pool.Process([binary, "fill", *peers, *series], root / "ram-peers.log", extra_env={"POS2GPU_PHASE_TIMING": "1"})
+        process = pool.Process([binary, "fill", *peers, *series, "--phase-timing", "on"], root / "ram-peers.log")
         processes.append(process)
         log = process.finish()
         report = json.loads(log.splitlines()[-1])

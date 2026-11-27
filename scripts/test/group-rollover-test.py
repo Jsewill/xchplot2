@@ -128,7 +128,7 @@ def check_pending_pairs(args, root):
     common = [args.grow, "--group-members", 2, "--seed", SEED,
               "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
               "--strength", 2, "--collection", 7, "--backend", "cpu",
-              "--batch-members", 2, "--workers", 2, "--max-ram", args.max_ram,
+              "--batch-members", 2, "--workers", 2, "--max-host-ram", args.max_ram,
               "--capacity-bytes", 67108864, "--construction", "external"]
     root.mkdir(mode=0o700)
 
@@ -141,7 +141,7 @@ def check_pending_pairs(args, root):
              "--memo", identity[1], "--k", 18, "--strength", 2, "--collection", 7,
              "--max-members", 1, "--batch-members", 1, "--construction", "external",
              "--temp-dir", scratch, "--backend", "cpu", "--workers", 1,
-             "--capacity-bytes", 33554432, "--max-ram", args.max_ram], code=86, point=point)
+             "--capacity-bytes", 33554432, "--max-host-ram", args.max_ram], code=86, point=point)
 
     def saved(case, members=2, next_point="external-run-after-checkpoint", wrong=False, third=False):
         work = root / case
@@ -202,7 +202,7 @@ def check(args, root):
     common = [args.grow, "--group-members", 2, "--seed", SEED,
               "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
               "--strength", 2, "--collection", 7, "--backend", args.backend,
-              "--batch-members", 2, "--workers", 2, "--max-ram", args.max_ram,
+              "--batch-members", 2, "--workers", 2, "--max-host-ram", args.max_ram,
               "--capacity-bytes", 67108864]
     results = {"backend": args.backend, "parity": [], "recovery": [], "rejections": []}
 
@@ -259,7 +259,7 @@ def check(args, root):
     before = snapshot(main)
     for options in [["--seed", "bb" * 32], ["--collection", 8],
                     ["--group-members", 3],
-                    ["--max-ram", 16777216, "--window-bytes", 33554432],
+                    ["--max-host-ram", 16777216, "--window-bytes", 33554432],
                     ["--max-total-members", 4]]:
         run([*common, main, "--resume", *options], 1)
         assert snapshot(main) == before, "rejected rollover request changed output"
@@ -345,7 +345,7 @@ def check_mode(args, root, mode):
     common = [args.grow, "--group-members", 2, "--seed", SEED,
               "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
               "--strength", 2, "--collection", 7, "--backend", args.backend,
-              "--batch-members", 1, "--workers", 2, "--max-ram", args.max_ram,
+              "--batch-members", 1, "--workers", 2, "--max-host-ram", args.max_ram,
               "--capacity-bytes", 67108864, "--construction", construction,
               "--member-storage", storage]
     if construction == "merged":
@@ -456,7 +456,7 @@ def main():
     parser.add_argument("plotter", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
-    parser.add_argument("--max-ram", type=int, default=536870912)
+    parser.add_argument("--max-host-ram", type=int, default=536870912)
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--modes", nargs="+", choices=("default", "staged-raw", "staged-compact", "merged-raw", "merged-compact"),
                         default=["default"], help="opt-in retained-member and same-file staging integration checks")

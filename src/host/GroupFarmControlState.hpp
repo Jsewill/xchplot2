@@ -213,7 +213,7 @@ inline FarmingControlState parse_farming_controls(FarmingState const& target, st
     std::span<FarmingControlNativeBinding const> bindings)
 {
     if (bindings.empty()) return parse_farming_controls(target, body, memory_limit);
-    require(farming_control_handoff_memory_bound(target, bindings) < memory_limit, "farming control native handoff exceeds --max-ram");
+    require(farming_control_handoff_memory_bound(target, bindings) < memory_limit, "farming control native handoff exceeds --max-host-ram");
     try { return parse_farming_controls(target, body, memory_limit); }
     catch (std::runtime_error const&)
     {

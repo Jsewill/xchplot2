@@ -47,7 +47,6 @@ struct HostRamSpillInputs {
     // safe to route.
     bool tier_tiny    = false;   // Tiny or Pinned
     bool tier_streams = false;   // anything but Plain
-    bool force_t1_meta = false;  // XCHPLOT2_SPILL_T1META on Tiny/Pinned
 
     // Minimal or Tiny — the tiers whose T2 sort gathers in tiles. Needed
     // only for the disk-traffic estimate: the tiled gather re-reads and
@@ -56,7 +55,7 @@ struct HostRamSpillInputs {
     bool tier_tiled_gather = false;
 
     // D2H drain slots to start from, and whether the user pinned that
-    // count themselves (XCHPLOT2_DRAIN_SLOTS). A forced count is honoured
+    // count themselves (--drain-slots). A forced count is honoured
     // even when it leaves the budget unmet — the user's explicit number
     // outranks the policy's preference.
     int  pinned_slots = 0;

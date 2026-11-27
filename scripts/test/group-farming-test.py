@@ -432,7 +432,7 @@ def compatible_builds(original, replacement, root, maximum_ram):
     original_job, replacement_job = root / "original job", root / "replacement job"
     original_job.mkdir(mode=0o700)
     replacement_job.mkdir(mode=0o700)
-    limits = ["--k", 18, "--strength", 2, "--backend", "cpu", "--max-ram", maximum_ram,
+    limits = ["--k", 18, "--strength", 2, "--backend", "cpu", "--max-host-ram", maximum_ram,
               "--workers", 2, "--window-bytes", 65536, "--checkpoint-bytes", 65536,
               "--capacity-bytes", 100000000, "--headroom-bytes", 0, "--construction", "incremental"]
     policy = ["--group-members", "auto", "--max-total-members", 1, "--max-groups", 1]
@@ -521,7 +521,7 @@ def check(args, root):
         results["compatibility"] = compatible_builds(args.grow, args.replacement_grow, root / "compatible builds", args.max_ram)
     keys = ["--seed", SEED, "--farmer-pk", FARMER, "--pool-ph", POOL]
     construction = ["--k", 18, "--strength", 2, "--backend", args.backend,
-                    "--max-ram", args.max_ram, "--window-bytes", 65536,
+                    "--max-host-ram", args.max_ram, "--window-bytes", 65536,
                     "--checkpoint-bytes", 65536, "--workers", 2, "--batch-members", 2,
                     "--capacity-bytes", 100000000, "--headroom-bytes", 0]
 
@@ -819,7 +819,7 @@ def check(args, root):
         stream.flush()
         os.fsync(stream.fileno())
     continued = run([*partial_command, "--resume", "--max-total-members", 3,
-                     "--max-ram", bounded_ram, "--capacity-bytes", 90000000])
+                     "--max-host-ram", bounded_ram, "--capacity-bytes", 90000000])
     assert frozen_plan(plan(continued)) == frozen_plan(initial_plan)
     assert plan(continued)["extent_assessment"]["feasible"], continued.stdout
     assert metrics(continued)["farming_certified_max_eligible_groups"] == 4, continued.stdout
@@ -1061,7 +1061,7 @@ def main():
     parser.add_argument("plotter", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--backend", choices=("cpu", "gpu", "auto"), default="cpu")
-    parser.add_argument("--max-ram", type=int, default=536870912)
+    parser.add_argument("--max-host-ram", type=int, default=536870912)
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--results", type=Path)
     parser.add_argument("--replacement-grow", type=Path,

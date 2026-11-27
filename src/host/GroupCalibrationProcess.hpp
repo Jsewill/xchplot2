@@ -272,6 +272,16 @@ inline std::filesystem::path executable()
 #endif
 }
 
+inline std::filesystem::path worker_executable()
+{
+#ifdef __linux__
+    // Exec the running image even if an upgrade has replaced its installed file.
+    return "/proc/self/exe";
+#else
+    return executable();
+#endif
+}
+
 enum class Worker { calibration, migration_proof, migration_structure };
 class WorkerPaused : public std::runtime_error
 {
@@ -297,7 +307,7 @@ inline std::string run_worker(std::filesystem::path const& plot, uint64_t sample
         "invalid calibration worker limits");
     std::error_code error; auto const absolute = std::filesystem::absolute(plot, error);
     check(!error, "cannot resolve calibration input path");
-    auto const self = executable();
+    auto const self = worker_executable();
     std::string output;
     static std::atomic<uint64_t> generations{1};
     farm::SupervisedProcess observed; observed.generation = generations.fetch_add(1);

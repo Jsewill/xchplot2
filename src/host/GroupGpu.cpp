@@ -1,3 +1,4 @@
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupGpu.hpp"
 #include "host/GpuCleanup.hpp"
 #include "host/GroupGpuPacked.hpp"
@@ -208,8 +209,7 @@ struct GpuProducer::Impl
     Impl(int k_, int strength_, GpuProducerOptions options_)
         : k(k_), strength(strength_), options(std::move(options_)), capacity(0)
     {
-        char const* const phase_timing = std::getenv("POS2GPU_PHASE_TIMING");
-        profile = options.profile || (phase_timing && phase_timing[0] == '1');
+        profile = options.profile || pos2gpu::plot_runtime_options().phase_timing;
         if (k < 18 || k > 28 || (k & 1) || strength < 2 || strength > k - 3)
             throw std::invalid_argument("GPU producer requires even k in [18, 28] and strength in [2, k-3]");
         if (options.tier != "auto" && options.tier != "pool" && options.tier != "plain" &&
@@ -217,11 +217,9 @@ struct GpuProducer::Impl
             options.tier != "tiny" && options.tier != "pinned")
             throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
         if (pos2gpu::host_guard_on())
-            throw std::invalid_argument("GPU growth RAM admission requires XCHPLOT2_HOST_GUARD to be disabled");
+            throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");
         if (options.device_id < 0 || options.device_id >= pos2gpu::gpu_device_count())
             throw std::invalid_argument("GPU device index is outside the available GPU inventory");
-        if (char const* v = std::getenv("XCHPLOT2_SPILL_T1META"); v && v[0] == '1')
-            throw std::invalid_argument("same-file GPU growth does not permit XCHPLOT2_SPILL_T1META disk offload");
         pos2gpu::bind_current_device(options.device_id);
         capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
         for (auto* buffer : {&output, &meta, &t3, &t2_meta}) buffer->get_deleter().bytes = capacity * sizeof(uint64_t);
@@ -509,9 +507,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         options.tier != "compact" && options.tier != "minimal" && options.tier != "tiny" && options.tier != "pinned")
         throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
     if (pos2gpu::host_guard_on())
-        throw std::invalid_argument("GPU growth RAM admission requires XCHPLOT2_HOST_GUARD to be disabled");
-    if (char const* v = std::getenv("XCHPLOT2_SPILL_T1META"); v && v[0] == '1')
-        throw std::invalid_argument("same-file GPU growth does not permit XCHPLOT2_SPILL_T1META disk offload");
+        throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");
     pos2gpu::bind_current_device(options.device_id);
     auto const adapter_host_bytes = runtime_host_bytes + sizeof(Impl);
     uint64_t room = UINT64_MAX;

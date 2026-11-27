@@ -29,19 +29,28 @@ bool enabled(std::string const& value)
     require(value == "on" || value == "off" || value == "true" || value == "false", "--discovery requires on or off");
     return value == "on" || value == "true";
 }
+std::string powershell_literal(std::string value)
+{
+    // PowerShell accepts typographic apostrophes as single-quote delimiters.
+    for (std::string_view quote : {"'", "‘", "’", "‚", "‛"})
+        for (size_t i = value.find(quote); i != value.npos; i = value.find(quote, i + 2 * quote.size()))
+            value.insert(i, quote);
+    return "'" + value + "'";
+}
 std::string shell_path(std::filesystem::path const& path)
 {
-    auto const text = path.u8string(); std::string result = "'";
+    auto const text = path.u8string();
+#ifdef _WIN32
+    return powershell_literal({text.begin(), text.end()});
+#else
+    std::string result = "'";
     for (char8_t c : text)
     {
-#ifdef _WIN32
-        if (c == '\'') result += '\'';
-#else
         if (c == '\'') result += "'\\'";
-#endif
         result += char(c);
     }
     return result + '\'';
+#endif
 }
 } // namespace
 pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults defaults,
@@ -67,6 +76,11 @@ pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults
                 key + " requires a port in 1..65535; only --worker-port accepts 0 for an available port");
             if (key == "--broker-port") defaults.broker_port = uint16_t(port);
             else defaults.worker_port = uint16_t(port);
+        }
+        else if (key == "--lend-when")
+        {
+            require(value == "available" || value == "idle", "--lend-when requires available or idle");
+            defaults.idle_only = value == "idle";
         }
         else if (key == "--offer-cpus")
         { auto cpus = number(value, key); require(cpus <= 1024, "--offer-cpus must be between 0 and 1024; 0 selects an automatic limit"); defaults.cpus = uint32_t(cpus); }
@@ -143,6 +157,7 @@ void help(std::string_view command)
                      "  --worker-port N         worker TCP listener (0 for automatic)\n"
                      "  --interface auto|NAME   LAN by default, repeat to select interfaces\n"
                      "  --discovery on|off      LAN advertising and discovery, default on\n"
+                     "  --lend-when available|idle  when this machine may lend resources (default available)\n"
                      "  --offer-cpus N          CPU threads for local compute (0 for automatic)\n"
                      "  --offer-ram SIZE        RAM limit for local compute, e.g. 8G (0 for automatic)\n"
                      "  --offer-vram SIZE       GPU memory limit, e.g. 4G (0 for automatic)\n"
@@ -167,6 +182,9 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
     {
         auto directory = pool::pool_directory();
         std::string firewall, zone, role = "both", interface;
+#ifdef _WIN32
+        firewall = "windows";
+#endif
         std::vector<std::string> sources;
         std::optional<bool> discovery;
         ComputeOutputOptions output;
@@ -175,12 +193,12 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
             std::string const key = argv[i];
             if (key == "--help" || key == "-h" || key == "--help-all")
             {
-                std::cout << "Usage: xchplot2 compute firewall --firewall firewalld|ufw --from IP[/PREFIX] [OPTIONS]\n"
-                    "Print source-scoped Linux firewall commands using saved listener ports. No rules are applied.\n"
+                std::cout << "Usage: xchplot2 compute firewall --firewall firewalld|ufw|windows --from IP[/PREFIX] [OPTIONS]\n"
+                    "Print source-scoped firewall commands using saved listener ports. Windows defaults to PowerShell.\n"
                     "  --from IP[/PREFIX]       permitted peer or subnet; repeat for more\n"
                     "  --role broker|worker|both  inbound listeners to permit, default both\n"
                     "  --zone NAME              required firewalld zone for the LAN interface\n"
-                    "  --interface NAME         UFW interface; otherwise use saved interfaces\n"
+                    "  --interface NAME         UFW interface or Windows interface alias; defaults to saved interfaces\n"
                     "  --discovery on|off       include UDP 5353; default from saved setup\n"
                     "  --directory DIR          saved compute setup directory\n"
                     << compute_output_help;
@@ -198,7 +216,7 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
             else throw std::invalid_argument("unknown firewall option: " + key);
         }
         output.validate();
-        require(firewall == "firewalld" || firewall == "ufw", "--firewall requires firewalld or ufw");
+        require(firewall == "firewalld" || firewall == "ufw" || firewall == "windows", "--firewall requires firewalld, ufw or windows");
         require(role == "broker" || role == "worker" || role == "both", "--role requires broker, worker or both");
         require(!sources.empty(), "--from requires a permitted peer address or subnet");
         auto name = [](std::string const& value)
@@ -207,6 +225,7 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
             "firewalld requires --zone NAME; select the zone assigned to the LAN interface");
         require(firewall != "ufw" || (zone.empty() && (interface.empty() || name(interface))),
             "ufw accepts --interface NAME, not --zone");
+        require(firewall != "windows" || zone.empty(), "Windows Firewall uses --interface, not --zone");
         for (auto const& source : sources)
         {
             auto const slash = source.find('/'); auto const host = source.substr(0, slash);
@@ -228,7 +247,11 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
         if (interfaces.empty()) interfaces.emplace_back();
         if (firewall == "ufw") for (auto const& selected : interfaces)
             require(selected.empty() || name(selected), "saved interface cannot be rendered as a Linux firewall command");
-        if (!output.quiet) std::cout << "# Run these commands on this machine to allow the specified peers.\n";
+        if (firewall == "windows") for (auto const& selected : interfaces)
+            require(selected.find_first_of("\r\n*?[]`") == std::string::npos,
+                "Windows Firewall requires an exact interface alias without wildcard characters");
+        if (!output.quiet) std::cout << (firewall == "windows" ? "# Run in an elevated PowerShell on this machine.\n" :
+            "# Run these commands on this machine to allow the specified peers.\n");
         for (auto const& source : sources) for (auto const& [port, protocol] : ports)
         {
             if (firewall == "firewalld")
@@ -238,6 +261,14 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
                     "\" protocol=\"" + protocol + "\" accept";
                 for (bool permanent : {false, true}) std::cout << "sudo firewall-cmd --zone=" << zone
                     << (permanent ? " --permanent" : "") << " --add-rich-rule='" << rule << "'\n";
+            }
+            else if (firewall == "windows") for (auto const& selected : interfaces)
+            {
+                std::cout << "New-NetFirewallRule -DisplayName 'xchplot2 " << protocol << " " << port
+                    << "' -Direction Inbound -Action Allow -Profile Any -Protocol " << protocol << " -LocalPort "
+                    << port << " -RemoteAddress '" << source << "'";
+                if (!selected.empty()) std::cout << " -InterfaceAlias " << powershell_literal(selected);
+                std::cout << '\n';
             }
             else for (auto const& selected : interfaces)
                 std::cout << "sudo ufw allow in" << (selected.empty() ? "" : " on " + selected)

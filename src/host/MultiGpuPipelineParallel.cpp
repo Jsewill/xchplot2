@@ -1,5 +1,6 @@
 // MultiGpuPipelineParallel.cpp — Phase 2.1c/d orchestrator. See header.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/MultiGpuPipelineParallel.hpp"
 
 #include "gpu/SyclBackend.hpp"
@@ -183,15 +184,6 @@ void free_boundary(BoundaryBuffers& b)
     b.h_keys_merged = nullptr;
 }
 
-bool pipeline_peer_copy_enabled()
-{
-    static bool const enabled = [] {
-        char const* v = std::getenv("POS2GPU_PIPELINE_PEER_COPY");
-        return v && v[0] == '1';
-    }();
-    return enabled;
-}
-
 } // namespace
 
 PipelineParallelSplitResult run_pipeline_parallel_split(
@@ -234,19 +226,19 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
 
     // Allocate the boundary buffers.
     //
-    // Default path (POS2GPU_PIPELINE_PEER_COPY unset): host-pinned on a
+    // Default path (--pipeline-peer-copy off): host-pinned on a
     // queue bound to device_first. bind_current_device(device_first)
     // makes sycl_backend::queue() lazily construct a queue rooted at
     // that device; the buffers land in its host-pinned pool, portable
     // to every device in the same process on CUDA.
     //
-    // Peer-copy path (POS2GPU_PIPELINE_PEER_COPY=1): T2 metadata and xbits
+    // Peer-copy path (--pipeline-peer-copy on): T2 metadata and xbits
     // use device memory on device_second's queue. Stage 1's gather q.memcpy to these
     // pointers becomes cross-device D2D — AdaptiveCpp's CUDA backend
     // routes it through cudaMemcpyPeerAsync, eliminating the H2D leg
     // of the boundary handoff. Targets the T2-sort PCIe contention
     // that bloats stage 1's wall in pipelined batch.
-    bool const peer_copy = pipeline_peer_copy_enabled();
+    bool const peer_copy = pos2gpu::plot_runtime_options().pipeline_peer_copy;
     BoundaryBuffers buf;
     buf.peer_copy_active = peer_copy;
     {
@@ -512,13 +504,13 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
 
     // Allocate `depth` boundary buffer sets. Default path: host-pinned
     // on stage-0's queue (portable on CUDA). Peer-copy path
-    // (POS2GPU_PIPELINE_PEER_COPY=1, N=2 only for now): T2 metadata and xbits
+    // (--pipeline-peer-copy on, N=2 only for now): T2 metadata and xbits
     // use device memory on the *consumer* stage's queue — stage 1's gather q.memcpy to
     // these pointers becomes cross-device D2D via AdaptiveCpp's
     // cudaMemcpyPeerAsync routing. N=3+ stays on host-pinned (each
     // boundary's consumer differs; per-boundary allocation is a
     // follow-up).
-    bool const peer_copy = pipeline_peer_copy_enabled() && (N == 2);
+    bool const peer_copy = pos2gpu::plot_runtime_options().pipeline_peer_copy && (N == 2);
     int const alloc_stage = peer_copy ? (N - 1) : 0;
     bind_current_device(roles[alloc_stage].device_id);
     sycl::queue& alloc_q = sycl_backend::queue();
@@ -534,7 +526,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
         uint64_t const boundary_bytes = uint64_t(depth) * cap *
             (sizeof(std::uint64_t) + sizeof(std::uint32_t));
         if (!vram_fits(mem.free_bytes, boundary_bytes + peak, vram_safety_margin()))
-            throw InsufficientVramError("pipeline peer buffers plus tier and VRAM buffer do not fit; disable POS2GPU_PIPELINE_PEER_COPY or reduce depth");
+            throw InsufficientVramError("pipeline peer buffers plus tier and VRAM buffer do not fit; use --pipeline-peer-copy off or reduce depth");
     }
     // pinned_dst, h_meta and h_keys_merged are always host-pinned: Tiny
     // scans the sorted T2 keys on the CPU. With peer_copy, T2 metadata and

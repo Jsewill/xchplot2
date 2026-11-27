@@ -484,7 +484,7 @@ void exit_observation_fixture(process::Limits const& limits)
 }
 int launch_direct(std::string const& mode)
 {
-    auto const self = process::executable(); auto const until = process::Clock::now() + std::chrono::seconds(5);
+    auto const self = process::worker_executable(); auto const until = process::Clock::now() + std::chrono::seconds(5);
 #ifdef _WIN32
     auto command = group_grow::profile_detail::windows_argument(self.wstring()) + L" " + std::wstring(mode.begin(), mode.end());
     PROCESS_INFORMATION child{}; STARTUPINFOW startup{}; startup.cb = sizeof(startup);

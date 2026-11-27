@@ -48,11 +48,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-// Read-only resolution of saved membership and resource defaults. It neither
-// creates a pool nor starts any compute. Called before option validation.
-void prepare_group_compute(GroupOptions&);
 bool pinned_compute_broker(GroupOptions const&);
-bool saved_compute_available(std::filesystem::path const& directory = {});
+bool optional_fill_pool(GroupOptions const&);
 // Read-only construction of the same finalized offer used by the backend.
 // Saved membership, broker transport limits and default resources are resolved;
 // no listener, worker, discovery service or GPU executor is started.
@@ -85,6 +82,9 @@ struct ComputeInspection
 // lease, service, saved-policy import or compute executor is created. The
 // caller shares one deadline with any other live diagnostics.
 ComputeInspection inspect_group_compute(GroupOptions const&, std::chrono::steady_clock::time_point deadline);
+// Called off the construction path. Configured broker names may need the
+// system resolver before the bounded TLS and status requests can proceed.
+bool selected_plotting_worker_available(GroupOptions const&);
 class ComputeSession
 {
 public:

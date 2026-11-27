@@ -83,7 +83,7 @@ inline auto queue_error_handler()
 //   kDefaultGpuId (-1)  : sycl::gpu_selector_v (single-device default,
 //                         pre-multi-GPU zero-config path)
 //   kCpuDeviceId  (-2)  : AdaptiveCpp's OpenMP host device when exercising the
-//                         SYCL kernels with XCHPLOT2_SYCL_CPU_BENCH=1. Normal
+//                         SYCL kernels with --sycl-cpu-test on. Normal
 //                         CPU workers call the native C++ generator.
 //   0..N-1              : explicit GPU index from
 //                         sycl::device::get_devices(gpu)
@@ -128,15 +128,11 @@ inline std::vector<sycl::device> usable_gpu_devices()
 // APU's 1-CU Raphael iGPU, say -- sits far below any discrete card (an Arc A310
 // is 6 Xe-cores, an RX 6400 is 12 CUs, the Arc B580 is 160). Auto-dispatching a
 // plot to one crawls, and the tier picker would size buffers against the system
-// RAM the iGPU presents as VRAM. Overridable via XCHPLOT2_MIN_GPU_CUS; an
+// RAM the iGPU presents as VRAM. An
 // explicit --devices <index> bypasses the filter, so such a device stays
 // targetable on purpose.
 inline int min_auto_dispatch_cus()
 {
-    if (char const* e = std::getenv("XCHPLOT2_MIN_GPU_CUS")) {
-        int const v = std::atoi(e);
-        if (v >= 0) return v;
-    }
     return 4;
 }
 
@@ -205,9 +201,6 @@ inline int default_dispatch_index()
 // on this host produces a no-op kernel stub at JIT/AOT time, the throw
 // surfaces here — at the first GPU work request — instead of much later
 // as a confusing "T1 match produced 0 entries" / streaming-tier error.
-// Set POS2GPU_SKIP_SELFTEST=1 to bypass; useful when you've already
-// validated the device this session and want lower startup overhead
-// across many short-lived processes.
 // Forward-declared type used purely as the SYCL kernel name for the
 // selftest body in SyclBackend.cpp. AdaptiveCpp uses the type identity
 // to key kernel-launcher registration; the class is never defined.
@@ -253,7 +246,7 @@ inline sycl::queue& queue()
             // the CUDA backend live, devs.front() is the GPU — so asking for
             // the CPU device silently handed back the GPU, and the whole
             // pipeline ran there while every log line still said "[batch:cpu]".
-            // XCHPLOT2_SYCL_CPU_BENCH=1 reported 8.05 s/plot at k=28 for a
+            // --sycl-cpu-test on reported 8.05 s/plot at k=28 for a
             // "CPU" that was an RTX 4090. A benchmark that can hand you the
             // wrong device is worse than one that refuses to run, so:
             // *never* return a GPU here. Filter for a non-GPU device and throw

@@ -40,7 +40,7 @@ void check_eq(std::uint64_t got, std::uint64_t want, char const* what)
 
 void test_arc_b580_idle()
 {
-    // Intel Arc B580, idle, as reported by POS2GPU_VRAM_PROBE_DEBUG=1:
+    // Intel Arc B580, idle, as reported by --gpu-trace on:
     //   sysman size 12216 MiB, sysman free 11688 MiB, global_mem_size 11605 MiB
     // Free EXCEEDS global_mem_size because sysman measures physical memory and
     // 611 MiB of the card is not allocatable. Bounding free by global_mem_size

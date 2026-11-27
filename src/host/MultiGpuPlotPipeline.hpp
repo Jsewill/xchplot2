@@ -188,7 +188,7 @@ private:
     void free_phase_outputs();
 
     // Sub-phase profiling. Populated by sub_begin/sub_end when
-    // run_through() sees POS2GPU_PHASE_TIMING_VERBOSE=1; otherwise
+    // run_through() sees --phase-timing on and --gpu-trace on; otherwise
     // nullptr and the helpers degenerate to no-ops. Each entry is a
     // (sub-phase label, milliseconds) pair grouped within the parent
     // phase. Cleared between phase reports so the vector stays small.

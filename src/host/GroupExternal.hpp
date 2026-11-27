@@ -1,6 +1,7 @@
 // Distributed contribution runs followed by direct sequential ordinary-v2
 // packing. The packet codec is shared with same-file merge construction.
 #pragma once
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupEngine.hpp"
 #include "host/GroupStorage.hpp"
 #include "host/GroupWriter.hpp"
@@ -30,8 +31,7 @@ struct IOContext
 };
 inline bool io_profile()
 {
-    static bool const enabled = [] { auto value = std::getenv("POS2GPU_PHASE_TIMING"); return value && value[0] == '1'; }();
-    return enabled;
+    return pos2gpu::plot_runtime_options().phase_timing;
 }
 // Resolve file identity only for diagnostics. A missing/replaced descriptor or
 // unavailable /proc must neither fail the operation nor change its errno.

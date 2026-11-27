@@ -8,8 +8,7 @@
 //
 // Reaching these branches for real needs a GPU, a k=28-sized host AND a
 // specific free-RAM reading, which is why the policy shipped untested: on the
-// 63 GiB dev box every path below is unreachable. XCHPLOT2_HOST_FREE_MB can
-// fake the shortage for an end-to-end run, but that is one sample of one
+// 63 GiB dev box every path below is unreachable. The fixtures supply free memory directly.
 // branch per run. This covers all of them, in milliseconds, on any machine.
 //
 // Pure arithmetic over integers — no SYCL, no CUDA, no device, no filesystem.
@@ -131,14 +130,6 @@ void test_fits_without_spilling()
     check_eq(r.pinned_slots, kSlots, "fits: drain slots untouched");
     check_eq(r.resident, kTinyNeed, "fits: peak unchanged");
     check(r.meets_budget, "fits: budget met");
-
-    auto in = tiny_at(kTinyNeed + kGiB);
-    in.force_t1_meta = true;
-    auto const forced = pos2gpu::plan_host_ram_spill(in);
-    check(forced.tables.h_t1_meta, "fits: legacy T1 meta override needs disk");
-    check_eq(forced.spilled_bytes, kTable8, "fits: only the forced table needs space");
-    in.tier_tiny = false;
-    check(!pos2gpu::plan_host_ram_spill(in).tables.any(), "fits: other tiers ignore the T1 meta override");
 }
 
 // ---- largest-first, and stop as soon as the budget is met ------------------
@@ -263,7 +254,7 @@ void test_floor_is_budget_independent()
 
 void test_forced_slots()
 {
-    // XCHPLOT2_DRAIN_SLOTS pins the count. The policy must not walk it —
+    // --drain-slots pins the count. The policy must not walk it —
     // neither down (the user's number is explicit) nor, by arithmetic
     // accident, into a credit for slots that were never given up.
     pos2gpu::HostRamSpillInputs in = tiny_at(0);

@@ -69,14 +69,9 @@ def qualification_result(logs, summary):
         save()
 
 
-def test_environment(source, backend, strict_memory=True):
-    # Keep driver/toolchain paths, but remove plotting overrides and bypasses.
-    env = {k: v for k, v in source.items()
-           if not k.startswith(("POS2GPU_", "XCHPLOT2_"))}
-    if "POS2GPU_VRAM_MARGIN_MB" in source:
-        env["POS2GPU_VRAM_MARGIN_MB"] = source["POS2GPU_VRAM_MARGIN_MB"]
-    env.update(ACPP_VISIBILITY_MASK=MASKS[backend], POS2GPU_ASSERT_VRAM="1" if strict_memory else "0",
-               POS2GPU_STREAMING_STATS="1")
+def test_environment(source, backend):
+    env = {key: value for key, value in source.items() if not key.startswith(("POS2GPU_", "XCHPLOT2_"))}
+    env["ACPP_VISIBILITY_MASK"] = MASKS[backend]
     return env
 
 
@@ -142,7 +137,6 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
 
     # Rounding the pool up to MiB leaves less room than the additional k=18
     # device output. A fresh RAM batch can use one full host output instead.
-    plot_env = dict(env, POS2GPU_MAX_VRAM_MB=str(cap), POS2GPU_PHASE_TIMING="1")
     manifest = work / "group-pool.tsv"
     reference = work / "group-cpu.gplot"
     result = dict(status="passed", cap_mib=cap)
@@ -155,8 +149,8 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
                    "--member-storage", "compact", "--workers", "2", "--max-host-ram", "2G",
                    "--destination-temp", "off", "--no-auto-spill", "--no-progress", "--config", "/dev/null"]
         if case != "cpu":
-            command += ["--tier", "pool", "--generation-overlap", case]
-        run(label, command, env if case == "cpu" else plot_env, cwd=work)
+            command += ["--tier", "pool", "--generation-overlap", case, "--max-vram", f"{cap}M", "--phase-timing", "on"]
+        run(label, command, env, cwd=work)
         if case == "cpu":
             continue
         if not filecmp.cmp(reference, plot, shallow=False):
@@ -227,7 +221,7 @@ def main():
                    host_ram_policy=dict(max_host_ram_gib=args.max_host_ram_gib, spill_cases="min"),
                    memory_measurement="watchdog samples device-wide free-memory deltas; other processes can contribute")
     with qualification_result(logs, summary):
-        env = test_environment(os.environ, args.backend, strict_memory)
+        env = test_environment(os.environ, args.backend)
         ram_flags = ["--max-host-ram", f"{args.max_host_ram_gib}G"] if args.max_host_ram_gib is not None else []
         scratch = args.scratch.resolve()
         if not scratch.is_dir():
@@ -294,8 +288,9 @@ def main():
                           "--parallel", "1", "--timeout", "900", "--output-junit", logs / "ctest.xml"])
             if caps and strict_memory:
                 specs = [f"{tier}:{cap - info['margin_bytes'] // MIB}" for tier, cap in caps.items()]
-                run("vram-boundaries", [Path(__file__).with_name("vram-tiers.sh"), binary, "0", *specs],
-                    dict(env, XCHPLOT2_TEST_LOG_DIR=str(logs / "boundaries")))
+                run("vram-boundaries", [Path(__file__).with_name("vram-tiers.sh"), binary, "0",
+                                        "--margin-mib", str(info["margin_bytes"] // MIB),
+                                        "--logs", logs / "boundaries", *ram_flags, *specs])
 
             with tempfile.TemporaryDirectory(prefix=".gpu-ci-", dir=scratch) as directory:
                 work = Path(directory)
@@ -327,20 +322,21 @@ def main():
                                 f"{vector['collection']} {'raw-v2' if vector['raw'] else 'gplot-v2'} "
                                 f"{vector['group_id']} {vector['memo']} . {plot.name}\n")
                             command = [binary, "batch", manifest, "--devices", "0", "--tier", tier,
-                                       "--verbose", "--no-progress", "--config", "/dev/null"]
-                            plot_env = (dict(env, POS2GPU_MAX_VRAM_MB=str(caps[tier]))
-                                        if args.suite in ("correctness", "vram") else env)
+                                       "--verbose", "--no-progress", "--config", "/dev/null",
+                                       "--check-vram", "on" if strict_memory else "off"]
+                            if args.suite in ("correctness", "vram"):
+                                command += ["--max-vram", f"{caps[tier]}M"]
                             if spill:
                                 command += ["--max-host-ram", "min", "--temp-dir", work]
                             elif vector["name"] == "index-collection-max" and tier == "tiny" and tier in info["spill_tiers"]:
                                 # The manifest is a regular file. Only a plan routing tables to disk needs a directory.
                                 command += ["--temp-dir", manifest, "--no-auto-spill"]
-                                run(f"{label}-unusable-spill", [*command, "--max-host-ram", "min"], plot_env, cwd=work,
+                                run(f"{label}-unusable-spill", [*command, "--max-host-ram", "min"], env, cwd=work,
                                     expect_error="no spill file can be created")
                                 command += ram_flags or ["--max-host-ram", "2G"]
                             else:
                                 command += ram_flags
-                            run(label, command, plot_env, cwd=work)
+                            run(label, command, env, cwd=work)
                             summary["stage"] = f"{label}-parity"
                             trace = (logs / f"{label}.log").read_text()
                             if f"streaming tier: {tier} (" not in trace:
@@ -365,7 +361,8 @@ def main():
                 if args.suite == "physical":
                     # No software cap: exercise automatic selection on the real card.
                     run("physical-auto", [binary, "bench", "--devices", "0", "-k", "28", "-n", "3",
-                                          "--warmup", "0", "--keep", "--out", work, "--config", "/dev/null", *ram_flags])
+                                          "--warmup", "0", "--keep", "--out", work, "--config", "/dev/null",
+                                          "--check-vram", "on", *ram_flags])
                     summary["stage"] = "physical-auto-plots"
                     plots = sorted(work.glob("bench-*.gplot"))
                     if len(plots) != 3:

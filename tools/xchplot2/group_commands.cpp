@@ -1,3 +1,4 @@
+#include "runtime_options.hpp"
 #include "group_commands.hpp"
 #include "host/Cancel.hpp"
 #include <iostream>
@@ -12,6 +13,9 @@ pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<st
     for (auto& token : tokens) argv.push_back(token.data());
     auto args = pos2gpu::parse_group_options(int(argv.size()), argv.data(), command);
     args.cancelled = pos2gpu::cancel_requested;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    if (args.compute_mode != "off") args.change_plotting_pool = pos2gpu::change_dashboard_plotting_pool;
+#endif
     return args;
 }
 
@@ -186,6 +190,7 @@ void command_help_all(std::string_view command)
         "  -v, --verbose             show assumptions, construction details and metrics\n"
         "  --tui                     show the live dashboard and worker onboarding\n"
         "  --progress / --no-progress  force aggregate progress on or off\n";
+    std::cout << pos2gpu::plot_runtime_help;
     std::cout << "Construction recovery requires compatible checkpoint format, algorithm and\n"
         "native representation. Legacy checkpoints need their original build.\n";
     if (command == "grow") std::cout <<
@@ -357,7 +362,7 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
         require(!selection.empty(), "no local devices selected");
         tokens.insert(tokens.end(), {"--devices", selection});
     }
-    if (options.has_max_host_ram) tokens.insert(tokens.end(), {"--max-ram", std::to_string(options.max_host_ram)});
+    if (options.has_max_host_ram) tokens.insert(tokens.end(), {"--max-host-ram", std::to_string(options.max_host_ram)});
     if (options.skip_existing) tokens.emplace_back("--resume");
     if (options.quiet) tokens.emplace_back("--quiet");
     if (options.verbose) tokens.emplace_back("--verbose");

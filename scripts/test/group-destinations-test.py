@@ -32,7 +32,7 @@ def run(command, code=0, point=None, timing=False, **kwargs):
     if point:
         env["XCHPLOT2_GROW_FAILPOINT"] = point
     if timing:
-        env["POS2GPU_PHASE_TIMING"] = "1"
+        command = [*command, "--phase-timing", "on"]
     result = subprocess.run([str(value) for value in command], capture_output=True,
                             text=True, env=env, **kwargs)
     assert result.returncode == code, (command, result.returncode, result.stdout, result.stderr)
@@ -47,7 +47,7 @@ def report(result):
 def check(args, root):
     common = [args.grow, "--seed", SEED, "--farmer-pk", FARMER, "--pool-ph", POOL,
               "--k", 18, "--max-members", 3, "--batch-members", 1,
-              "--capacity-bytes", 64 * 1024 * 1024, "--max-ram", args.max_ram,
+              "--capacity-bytes", 64 * 1024 * 1024, "--max-host-ram", args.max_ram,
               "--window-bytes", 65536, "--checkpoint-bytes", 1048576, "--workers", 2,
               "--backend", args.backend, "--destination-temp", "off"]
     results = {"parity": [], "recovery": [], "rejections": []}
@@ -204,7 +204,7 @@ def check(args, root):
         run([*command, "--resume", "--seed", "bb" * 32], code=1)
         assert snapshot(paths) == before, "identity rejection changed a destination"
         if mode == "merged":
-            bounded = report(run([*command, "--resume", "--max-ram", 32 * 1024 * 1024]))
+            bounded = report(run([*command, "--resume", "--max-host-ram", 32 * 1024 * 1024]))
             assert bounded["mode"] == "idle" and bounded["written_bytes"] == 0 and snapshot(paths) == before
             results["parity"].append({"case": "completed destinations audited without active workspaces", **bounded})
         saved_last = paths[-1].read_bytes()
@@ -283,7 +283,7 @@ def check(args, root):
             assert result["selected_window_bytes"] == 65536 and result["selected_checkpoint_bytes"] == 1048576, result
         before = snapshot(paths)
         idle_ram = args.max_ram if name == "automatic-io" else 32 * 1024 * 1024
-        idle = report(run([*command, "--resume", "--backend", "gpu", "--max-ram", idle_ram]))
+        idle = report(run([*command, "--resume", "--backend", "gpu", "--max-host-ram", idle_ram]))
         assert idle["mode"] == "idle" and idle["written_bytes"] == 0 and snapshot(paths) == before, idle
         results["parity"].append({"case": name, **result})
         for path in paths:
@@ -310,7 +310,7 @@ def check(args, root):
         options += ["--destination", path]
     bounded_ram = min(args.max_ram, 256 * 1024 * 1024)
     command = [*common, *options, "--construction", "incremental", "--max-members", 1,
-               "--capacity-bytes", len(paths) * 64 * 1024 * 1024, "--max-ram", bounded_ram,
+               "--capacity-bytes", len(paths) * 64 * 1024 * 1024, "--max-host-ram", bounded_ram,
                "--generation-overlap", "on"]
     filled = run(command, timing=True)
     first = next(row for row in filled.stderr.splitlines() if row.startswith("[grow-controller-timing] phase=grant "))
@@ -326,7 +326,7 @@ def check(args, root):
         path.unlink()
 
     paths, options = targets("budget")
-    run([*common, *options, "--construction", "merged", "--max-ram", 16 * 1024 * 1024], code=1)
+    run([*common, *options, "--construction", "merged", "--max-host-ram", 16 * 1024 * 1024], code=1)
     assert not list(paths[0].parent.iterdir()), "budget rejection left empty destinations"
     results["rejections"].append("combined engine budget before generation")
     run([*common, *options, "--destination", paths[0]], code=1)
@@ -345,7 +345,7 @@ def main():
     parser.add_argument("--scratch", type=Path, required=True, help="existing directory on the test device")
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "gpu", "auto"), default="cpu")
-    parser.add_argument("--max-ram", type=int, default=1024 * 1024 * 1024)
+    parser.add_argument("--max-host-ram", type=int, default=1024 * 1024 * 1024)
     args = parser.parse_args()
     args.grow = args.grow.resolve()
     with tempfile.TemporaryDirectory(prefix="grow-destinations-", dir=args.scratch) as work:

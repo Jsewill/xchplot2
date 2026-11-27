@@ -1,3 +1,4 @@
+#include "host/PlotRuntimeOptions.hpp"
 // TempFile.cpp — see header for design.
 
 #include "host/TempFile.hpp"
@@ -64,7 +65,7 @@ DWORD transfer_at(int fd, std::uint64_t offset, void* data, std::size_t bytes, b
 std::string TempFile::resolve_dir(std::string_view explicit_dir)
 {
     if (!explicit_dir.empty()) return std::string(explicit_dir);
-    if (char const* p = std::getenv("XCHPLOT2_TEMP_DIR"); p && *p) return p;
+    if (!plot_runtime_options().temp_directory.empty()) return plot_runtime_options().temp_directory;
     if (char const* p = std::getenv("TMPDIR");            p && *p) return p;
 #ifdef _WIN32
     return std::filesystem::temp_directory_path().string();
@@ -266,8 +267,8 @@ void TempFile::preallocate(std::uint64_t bytes)
         "TempFile::preallocate(" + std::to_string(bytes) + ") failed on " +
         path_ + ": " + std::strerror(e) +
         (e == ENOSPC
-            ? ". The temp dir cannot hold this spill table — point --temp-dir "
-              "(or XCHPLOT2_TEMP_DIR) at a filesystem with more free space."
+            ? ". The temp directory cannot hold this spill table. Set --temp-dir "
+              "to a directory on a filesystem with more free space."
             : ""));
 #else
     (void)bytes;   // no portable non-zeroing preallocation; grow on demand

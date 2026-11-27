@@ -1,18 +1,5 @@
-// T1OffsetsSycl.cpp — SYCL/AdaptiveCpp implementation of
-// launch_compute_bucket_offsets, selected when XCHPLOT2_BACKEND=sycl.
-//
-// Same algorithm and output layout as T1OffsetsCuda.cu. The SYCL queue
-// uses AdaptiveCpp's CUDA backend (gpu_selector picks the RTX 4090 in
-// our test bench), which uses libcuda directly and shares the primary
-// CUDA context with the rest of the pipeline — so raw CUDA device
-// pointers from cudaMalloc are valid USM device pointers in the SYCL
-// kernel without any copy or remap.
-//
-// Synchronisation: the function syncs `stream` before launching SYCL
-// (so prior CUDA writes to d_sorted are visible) and waits for the
-// SYCL queue after (so subsequent CUDA reads of d_offsets see the
-// SYCL writes). Two extra host syncs vs. the pure-CUDA path; not
-// perf-relevant for slice 2.
+// One SYCL work-item per bucket finds the first qualifying row by binary
+// search. The offset kernels wait for their results before returning.
 
 #include "gpu/MatchKernelCommon.cuh"
 #include "gpu/SyclBackend.hpp"

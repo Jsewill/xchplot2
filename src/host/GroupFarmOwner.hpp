@@ -331,7 +331,7 @@ inline void handoff_farming_owner(FarmingMetadataDirectory const& metadata, Farm
     using namespace farming_owner_detail;
     metadata.check(); auto const path = metadata.path / filename;
     if (!farm_metadata_detail::present(path)) return;
-    require(farming_owner_memory_bound(metadata.root) < memory_limit, "farming owner native handoff exceeds --max-ram");
+    require(farming_owner_memory_bound(metadata.root) < memory_limit, "farming owner native handoff exceeds --max-host-ram");
     file_io::Space alignment{};
     require(!file_io::space_path(metadata.root, &alignment) && reserved_bytes >= farming_owner_reservation(alignment.f_frsize),
         "farming owner native handoff lacks its reserved metadata allowance");

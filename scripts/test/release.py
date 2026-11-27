@@ -259,9 +259,8 @@ with os.add_dll_directory(str(directory)) if os.name == "nt" else contextlib.nul
         assert (work / "cpu.gplot").read_bytes() == reference, "CPU batch differs from single plot"
         manifest.write_text(f"18 2 0 0 gplot-v2 {group_id} {memo} . sycl.gplot\n")
         subprocess.run([binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
-                        "--no-progress", "--config", os.devnull],
-                       cwd=work, env=dict(os.environ, ACPP_VISIBILITY_MASK="omp",
-                                          XCHPLOT2_SYCL_CPU_BENCH="1"),
+                        "--no-progress", "--sycl-cpu-test", "on", "--config", os.devnull],
+                       cwd=work, env=dict(os.environ, ACPP_VISIBILITY_MASK="omp"),
                        check=True, timeout=180)
         assert (work / "sycl.gplot").read_bytes() == reference, "SYCL plot differs from CPU reference"
         if os.name == "nt":

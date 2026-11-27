@@ -64,13 +64,8 @@ env = ci["test_environment"]({"PATH": "/bin", "LD_LIBRARY_PATH": "/toolchain",
     "POS2GPU_ASSERT_VRAM": "0", "POS2GPU_VRAM_MARGIN_MB": "256",
     "XCHPLOT2_MAX_HOST_RAM": "1G", "XCHPLOT2_SYCL_CPU_BENCH": "1", "ACPP_VISIBILITY_MASK": "omp"}, "level_zero")
 assert env["PATH"] == "/bin" and env["LD_LIBRARY_PATH"] == "/toolchain"
-assert env["ACPP_VISIBILITY_MASK"] == "ze" and env["POS2GPU_ASSERT_VRAM"] == "1"
-assert env["POS2GPU_VRAM_MARGIN_MB"] == "256"
-assert "POS2GPU_MAX_VRAM_MB" not in env and "POS2GPU_SKIP_SELFTEST" not in env
-assert "XCHPLOT2_SYCL_CPU_BENCH" not in env
-assert "XCHPLOT2_MAX_HOST_RAM" not in env
-diagnostic = ci["test_environment"]({"POS2GPU_ASSERT_VRAM": "1"}, "cuda", strict_memory=False)
-assert diagnostic["POS2GPU_ASSERT_VRAM"] == "0"
+assert env["ACPP_VISIBILITY_MASK"] == "ze"
+assert not any(key.startswith(("XCHPLOT2_", "POS2GPU_")) for key in env)
 for budget in ("0", "-1", str(2**34)):
     result = subprocess.run([sys.executable, str(Path(__file__).with_name("gpu-ci.py")), ".",
                              "--backend", "cuda", "--logs", "/invalid-unused-log-path",
@@ -143,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-result-check-") as directory:
     inventory = build / "tools/sanity/gpu_ci_info"
     inventory.write_text('''#!/usr/bin/env python3
 import os, sys
-assert os.environ["POS2GPU_ASSERT_VRAM"] == os.environ["CI_ASSERT_VRAM"]
+assert "POS2GPU_ASSERT_VRAM" not in os.environ
 if sys.argv[2:] == ["--group-pool-k18"]:
     host = {"group-low-host": 1024**3, "shared-low-host": 2 * 1024**3}.get(os.environ["CI_FAIL"], 3 * 1024**3)
     print(f"pool_bytes=16777217 free_bytes=4294967296 host_available_bytes={host}")
@@ -167,14 +162,14 @@ if kind == "test":
     (Path(sys.argv[sys.argv.index("-o") + 1]) / sys.argv[sys.argv.index("-N") + 1]).write_bytes(json.dumps(params).encode())
 if kind == "batch":
     # Simulate an external memory spike; correctness must still check the plot.
-    if os.environ["POS2GPU_ASSERT_VRAM"] == "1":
+    if "--check-vram" in sys.argv and sys.argv[sys.argv.index("--check-vram") + 1] == "on":
         sys.exit(19)
     row = Path(sys.argv[2]).read_text().split()
     if row[4] == "gplot-v2-grouped":
         assert row[0] == "18" and row[9] == "2" and sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
         Path(row[8]).write_bytes(b"group")
         if "--generation-overlap" in sys.argv:
-            assert os.environ["POS2GPU_MAX_VRAM_MB"] == "145"
+            assert sys.argv[sys.argv.index("--max-vram") + 1] == "145M"
             auto = sys.argv[sys.argv.index("--generation-overlap") + 1] == "auto"
             if auto and failure == "group-pin-refused":
                 print("[grow-gpu-timing] event=host-output-allocation member=0 end_ns=1 status=failed")
@@ -185,7 +180,7 @@ if kind == "batch":
                     print(f"[grow-gpu-timing] event={event} member={member} end_ns=1 status=complete")
         sys.exit(0)
     if failure == "correctness":
-        assert int(os.environ["POS2GPU_MAX_VRAM_MB"]) > 0
+        assert int(sys.argv[sys.argv.index("--max-vram") + 1].removesuffix("M")) > 0
     if "--temp-dir" in sys.argv and Path(sys.argv[sys.argv.index("--temp-dir") + 1]).is_file():
         if sys.argv[sys.argv.index("--max-host-ram") + 1] == "min":
             print("unrelated failure" if failure == "spill-rejection" else "no spill file can be created")
@@ -261,8 +256,7 @@ if kind == "verify":
                                  "--backend", "cuda", "--suite", suite,
                                  "--binary", str(binary), "--logs", str(logs), "--scratch", str(root), *physical_args, *host_args],
             env=dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"],
-                     CI_FAIL=failure, CI_INVENTORY=fixture, CI_CALLS=str(root / f"{failure}-calls.jsonl"),
-                     CI_ASSERT_VRAM="1" if suite in ("vram", "physical") else "0"),
+                     CI_FAIL=failure, CI_INVENTORY=fixture, CI_CALLS=str(root / f"{failure}-calls.jsonl")),
             capture_output=True, text=True)
         summary = json.loads((logs / "summary.json").read_text())
         assert summary["stage"] == stage, result.stdout + result.stderr
@@ -322,10 +316,11 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-ci-check-") as directory:
     fake.write_text('''#!/usr/bin/env python3
 import os, sys
 assert sys.argv[1] == "bench" and sys.argv[sys.argv.index("--devices") + 1] == "0"
-if int(os.environ["POS2GPU_MAX_VRAM_MB"]) < 138:
+assert sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
+if int(sys.argv[sys.argv.index("--max-vram") + 1].removesuffix("M")) < 138:
     print("tier does not fit, including the VRAM buffer")
     sys.exit(1)
-assert os.environ["POS2GPU_ASSERT_VRAM"] == "1"
+assert sys.argv[sys.argv.index("--check-vram") + 1] == "on"
 assert sys.argv[sys.argv.index("-n") + 1] == "3"
 peak = os.environ["CI_FAKE_PEAK"]
 if peak != "missing":
@@ -333,9 +328,9 @@ if peak != "missing":
 ''')
     fake.chmod(0o755)
     for peak, success in (("100", True), ("139", False), ("missing", False)):
-        result = subprocess.run([str(Path(__file__).with_name("vram-tiers.sh")), str(fake), "0", "tiny:10"],
-            env=dict(os.environ, POS2GPU_VRAM_MARGIN_MB="128", CI_FAKE_PEAK=peak,
-                     XCHPLOT2_TEST_LOG_DIR=str(root / peak)), capture_output=True, text=True)
+        result = subprocess.run([str(Path(__file__).with_name("vram-tiers.sh")), str(fake), "0",
+                                 "--logs", root / peak, "--max-host-ram", "2G", "--margin-mib", "128", "tiny:10"],
+            env=dict(os.environ, CI_FAKE_PEAK=peak), capture_output=True, text=True)
         assert (result.returncode == 0) == success, result.stdout + result.stderr
         assert (root / peak / "tiny-boundary.log").exists()
     assert (root / "100/tiny-rejection.log").exists()

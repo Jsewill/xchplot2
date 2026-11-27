@@ -1,5 +1,7 @@
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/ComputeWorker.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/GroupHardwareTelemetry.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/GroupCodec.hpp"
@@ -66,8 +68,7 @@ constexpr uint8_t status_with_gpu_recovery = 4; // optional read-only V8 control
 enum class WorkerError : uint8_t { Permanent = 0, Unsupported = 1, Transport = 2, Stale = 3 };
 bool phase_timing()
 {
-    static bool const enabled = [] { auto v = std::getenv("POS2GPU_PHASE_TIMING"); return v && *v == '1'; }();
-    return enabled;
+    return pos2gpu::plot_runtime_options().phase_timing;
 }
 void trace_task_failure(pool::Lease const& lease, char const* side, char const* reason) noexcept
 {
@@ -253,6 +254,13 @@ uint64_t service_overhead(WorkerConfig const& config, size_t brokers)
         multiply(2 * config.capacity.slots, config.tls.max_frame_bytes)),
         add(add(controller, multiply(brokers, broker_registration_bytes())), CodecScheduler::memory_bytes(config.capacity.cpu_threads)));
 }
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+bool gpu_runtime_fits(WorkerConfig const& config, uint64_t baseline)
+{
+    return baseline < config.capacity.host_bytes &&
+        GpuProducer::runtime_host_allowance_bytes() < config.capacity.host_bytes - baseline;
+}
+#endif
 std::chrono::milliseconds control_grace(pool::TlsOptions const& tls)
 { return std::chrono::milliseconds(std::min(100u, tls.timeout_ms)); }
 pool::BrokerClient cleanup_control(pool::BrokerClient const& broker, pool::TlsOptions const& tls)
@@ -293,6 +301,10 @@ class ResourceSampler
     pool::Resources available_{0, 0, 0, 0};
     uint64_t owned_host_bytes_ = 0, locked_output_bytes_ = 0;
     uint32_t active_cpu_ = 0;
+    std::optional<uint64_t> cpu_busy_;
+    std::optional<HardwareTelemetry> gpu_telemetry_;
+    std::optional<Clock::time_point> quiet_since_, idle_sample_;
+    bool idle_ = false;
 public:
     ResourceSampler() : sampler_(profile_detail::host_name())
     {
@@ -325,7 +337,7 @@ public:
     {
         std::lock_guard lock(mutex_); auto const now = Clock::now();
         if (sampled_ && active_cpu_ == active_cpu && now - *sampled_ < std::chrono::milliseconds(50)) return available_;
-        available_ = {0, 0, 0, 0};
+        available_ = {0, 0, 0, 0}; cpu_busy_.reset();
         auto const reading = sampler_.sample(profile_, now, active_cpu, nullptr, true);
         // GPU drivers can map the worker's own page-locked output as shared
         // memory. Either observation is a lower bound; they can overlap.
@@ -334,9 +346,31 @@ public:
         {
             if (resource.resource == "ram" && resource.available_known) available_.host_bytes = resource.available_units;
             if (resource.resource == "cpu" && resource.cpu_busy_known)
+            {
+                cpu_busy_ = resource.cpu_busy_permille;
                 available_.cpu_threads = uint32_t(uint64_t(profile_detail::logical_cpus()) * (1000 - resource.cpu_busy_permille) / 1000);
+            }
         }
         sampled_ = now; active_cpu_ = active_cpu; return available_;
+    }
+    bool idle(uint32_t active_cpu, bool check_gpu)
+    {
+        (void)sample(active_cpu);
+        std::lock_guard lock(mutex_);
+        auto now = Clock::now();
+        if (idle_sample_ && now - *idle_sample_ < std::chrono::seconds(1)) return idle_;
+        idle_sample_ = now;
+        bool quiet = cpu_busy_ && *cpu_busy_ <= 100;
+        if (quiet && check_gpu)
+        {
+            if (!gpu_telemetry_) gpu_telemetry_.emplace();
+            auto busy = gpu_telemetry_->gpu_busy_percent();
+            quiet = busy && *busy <= 10;
+        }
+        if (!quiet) quiet_since_.reset();
+        else if (!quiet_since_) quiet_since_ = now;
+        idle_ = quiet_since_ && now - *quiet_since_ >= std::chrono::seconds(5);
+        return idle_;
     }
     uint64_t owned_host_bytes()
     { std::lock_guard lock(mutex_); return owned_host_bytes_; }
@@ -660,7 +694,7 @@ uint64_t worker_service_baseline_bytes(WorkerConfig const& config)
         std::max<size_t>(1, config.brokers.size() + bool(config.broker.port));
     auto result = worker_detail::service_overhead(config, brokers);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-    if (config.backend != "cpu" && config.capacity.gpu_bytes)
+    if (config.capacity.gpu_bytes && (config.backend == "gpu" || (config.backend == "auto" && gpu_runtime_fits(config, result))))
         result = worker_detail::add(result, GpuProducer::runtime_host_allowance_bytes());
 #endif
     return result;
@@ -721,6 +755,9 @@ int run_worker_gpu_child(char const* handle, char const* bytes)
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     auto mapping = worker_gpu::Mapping::open(worker_gpu::number(bytes), worker_gpu::number(handle));
     auto& r = mapping->request();
+    auto& tuning = pos2gpu::plot_runtime_options();
+    tuning.max_vram = r.max_vram; tuning.vram_margin = r.vram_margin;
+    tuning.phase_timing = r.phase_timing; tuning.gpu_trace = r.gpu_trace;
     try
     {
         require(r.k >= 18 && r.k <= 28 && !(r.k % 2) && r.strength >= 2 && r.strength <= r.k - 3 &&
@@ -1058,9 +1095,19 @@ struct WorkerService::Impl
         if (gpu_enabled)
         {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-            WorkerCancellation immediate; immediate.deadline = Clock::now() + std::chrono::milliseconds(1);
-            gpu_retained = budget->acquire(GpuProducer::runtime_host_allowance_bytes(), false, immediate, true);
-            retained_gpu_host.store(gpu_retained.bytes);
+            auto const runtime = GpuProducer::runtime_host_allowance_bytes();
+            if (config.backend == "auto" && !gpu_runtime_fits(config, baseline))
+            {
+                // The machine ceiling cannot admit a GPU context. Its CPU can still serve work.
+                gpu_enabled = false;
+                config.capacity.gpu_bytes = 0;
+            }
+            else
+            {
+                WorkerCancellation immediate; immediate.deadline = Clock::now() + std::chrono::milliseconds(1);
+                gpu_retained = budget->acquire(runtime, false, immediate, true);
+                retained_gpu_host.store(gpu_retained.bytes);
+            }
 #endif
         }
         physical.host = profile_detail::host_name(); physical.logical_cpus = profile_detail::logical_cpus();
@@ -1073,8 +1120,8 @@ struct WorkerService::Impl
             for (auto const& device : devices) if (device.id == size_t(config.device))
             {
                 if (device.vram_bytes) config.capacity.gpu_bytes = std::min(config.capacity.gpu_bytes, uint64_t(device.vram_bytes));
-                if (char const* cap = std::getenv("POS2GPU_MAX_VRAM_MB"); cap && cap[0])
-                    config.capacity.gpu_bytes = std::min<uint64_t>(config.capacity.gpu_bytes, pos2gpu::vram_mib_bytes(cap, "POS2GPU_MAX_VRAM_MB"));
+                if (pos2gpu::plot_runtime_options().max_vram)
+                    config.capacity.gpu_bytes = std::min<uint64_t>(config.capacity.gpu_bytes, pos2gpu::plot_runtime_options().max_vram);
                 physical.partition.gpu_bytes = config.capacity.gpu_bytes;
                 gpu_identity = device; physical.gpu_identity = device.physical_identity; physical.total_gpu_bytes = device.vram_bytes;
                 distinct_gpu = std::count_if(devices.begin(), devices.end(), [&](auto const& other)
@@ -1128,9 +1175,14 @@ struct WorkerService::Impl
 
     struct AdmissionRefused : pool::TransientTransport
     { AdmissionRefused() : pool::TransientTransport("worker is not accepting new work") {} };
-    pool::WorkerAdmission effective_admission(std::optional<bool> farming_pressure) const
+    std::optional<bool> waiting_for_idle() const
     {
-        return admission == pool::WorkerAdmission::Accepting && farming_pressure.value_or(false) ?
+        if (!config.idle_only) return {};
+        return !resource_sampler.idle(offered_cpu.active().first, gpu_enabled);
+    }
+    pool::WorkerAdmission effective_admission(std::optional<bool> farming_pressure, std::optional<bool> idle) const
+    {
+        return admission == pool::WorkerAdmission::Accepting && (farming_pressure.value_or(false) || idle.value_or(false)) ?
             pool::WorkerAdmission::Paused : admission;
     }
     class Acceptance
@@ -1140,7 +1192,7 @@ struct WorkerService::Impl
         {
             auto const pressure = owner_.resource_sampler.farming_pressure();
             std::lock_guard lock(owner_.admission_mutex);
-            if (owner_.effective_admission(pressure) != pool::WorkerAdmission::Accepting || owner_.stopping.load())
+            if (owner_.effective_admission(pressure, owner_.waiting_for_idle()) != pool::WorkerAdmission::Accepting || owner_.stopping.load())
                 throw AdmissionRefused();
             ++owner_.accepted_tasks;
         }
@@ -1180,8 +1232,8 @@ struct WorkerService::Impl
         auto const memory = budget->active(); auto const cpu = offered_cpu.active();
         value.active = {cpu.first, memory.second, memory.first, gpu_active.load()};
         value.waiting_cpu = cpu.second; value.baseline_host_bytes = budget->baseline();
-        value.farming_pressure = resource_sampler.farming_pressure();
-        { std::lock_guard lock(admission_mutex); value.admission = effective_admission(value.farming_pressure); value.accepted_tasks = accepted_tasks; }
+        value.farming_pressure = resource_sampler.farming_pressure(); value.waiting_for_idle = waiting_for_idle();
+        { std::lock_guard lock(admission_mutex); value.admission = effective_admission(value.farming_pressure, value.waiting_for_idle); value.accepted_tasks = accepted_tasks; }
         { std::lock_guard lock(brokers_mutex); value.known_brokers = brokers.size(); value.deferred_brokers = deferred_brokers;
           for (auto const& broker : brokers) value.healthy_brokers += broker->healthy; }
         value.broker_limit = config.max_brokers; value.broker_transport_bytes = broker_transport_bytes;
@@ -1312,7 +1364,7 @@ struct WorkerService::Impl
             {
                 auto const pressure = resource_sampler.farming_pressure();
                 std::lock_guard lock(admission_mutex);
-                if (effective_admission(pressure) != pool::WorkerAdmission::Accepting)
+                if (effective_admission(pressure, waiting_for_idle()) != pool::WorkerAdmission::Accepting)
                     throw AdmissionRefused();
             }
             // A delayed pause can reach the broker after local resume. Let
@@ -1724,7 +1776,11 @@ struct WorkerService::Impl
     {
         auto mapping = worker_gpu::Mapping::open(worker_gpu::mapping_size(
             probe == worker_gpu::budget_only ? 1 : fragment_count_bound(k,strength)));
-        auto& r = mapping->request(); r.k = k; r.strength = strength; r.threads = threads; r.id = id;
+        auto& r = mapping->request();
+        auto const& tuning = pos2gpu::plot_runtime_options();
+        r.max_vram = tuning.max_vram; r.vram_margin = tuning.vram_margin;
+        r.phase_timing = tuning.phase_timing; r.gpu_trace = tuning.gpu_trace;
+        r.k = k; r.strength = strength; r.threads = threads; r.id = id;
         r.probe = probe; r.host_bytes = host_bytes; r.gpu_bytes = gpu_bytes; r.original_total = gpu_identity.vram_bytes;
         r.live_budget_required = config.gpu_capacity_measured; gpu_text(r.tier,tier);
         gpu_text(r.name,gpu_identity.name); gpu_text(r.physical,gpu_identity.physical_identity);
@@ -2775,7 +2831,7 @@ struct WorkerService::Impl
 #endif
         if (gpu_enabled) value.capabilities |= pool::capability(pool::Kind::GenerateGpu);
         auto const pressure = resource_sampler.farming_pressure();
-        { std::lock_guard lock(admission_mutex); value.admission = effective_admission(pressure); }
+        { std::lock_guard lock(admission_mutex); value.admission = effective_admission(pressure, waiting_for_idle()); }
         value.min_k = 18; value.max_k = 28; value.hardware = hardware(); return value;
     }
     void start()

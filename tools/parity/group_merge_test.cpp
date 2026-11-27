@@ -128,7 +128,7 @@ void test_producer_options()
         defaults.max_ram <= profile_detail::physical_memory(), "automatic RAM budget exceeds the host limit");
     for (auto const* cap : {"67108864", "34359738368"})
     {
-        auto const limited = parse({"grow", "group.gplot", "--max-ram", cap});
+        auto const limited = parse({"grow", "group.gplot", "--max-host-ram", cap});
         require(limited.max_ram_set && limited.max_ram == std::stoull(cap) &&
             limited.max_ram_limit == limited.max_ram, "explicit RAM cap was replaced by automatic memory detection");
     }
@@ -6034,7 +6034,7 @@ void farming_joint_forecasts(fs::path const& root)
     require(farming_joint_assessment(limited).planning_memory_bytes <= limited.max_ram,
         "single joint source exceeded its bounded parser/model grant");
     limited.assessment_plans.push_back(b);
-    reject(limited, "joint assessment applied --max-ram independently to each source");
+    reject(limited, "joint assessment applied --max-host-ram independently to each source");
     auto excessive = first; excessive.state.capacity_fill = false; excessive.state.directories[0].extents.clear();
     excessive.state.directories[0].layout.files = farming_detail::maximum_files + 1;
     excessive.state.directories[0].layout.total_members = farming_detail::maximum_files + 1;
@@ -6912,7 +6912,7 @@ void farming_preview_handoff(fs::path const& root)
         memory.max_ram = sum(reference->metadata - progress_memory, product(text.size(), 3));
         bool refused = false;
         try { (void)farming_run(memory, nullptr, source); }
-        catch (std::exception const& error) { refused = std::string(error.what()).find("reservation serialization exceeds --max-ram") != std::string::npos; }
+        catch (std::exception const& error) { refused = std::string(error.what()).find("reservation serialization exceeds --max-host-ram") != std::string::npos; }
         require(refused && fs::is_empty(memory.target), "private planning omitted its serialization working memory");
     }
     auto planned = farming_run(options, nullptr, job);

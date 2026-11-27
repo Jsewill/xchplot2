@@ -190,7 +190,7 @@ private:
 // Free + allocatable device memory at call time. An unavailable or invalid
 // driver reading fails admission. Integrated Intel readings use measured
 // host free memory, bounded by physical host RAM and the runtime's allocation
-// cap. POS2GPU_MAX_VRAM_MB caps both fields when set.
+// cap. --max-vram caps both fields when set.
 struct DeviceMemInfo {
     size_t free_bytes  = 0;
     size_t total_bytes = 0;
@@ -242,7 +242,7 @@ std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident = 
 // What the margin actually buys is tolerance for *other tenants* on the card —
 // a compositor, a browser, a second plotter — taking VRAM after the pick. 128
 // MiB leaves ~100 MiB for that. That is right for a headless plotting rig and
-// thin for a GPU also driving a desktop: raise it with POS2GPU_VRAM_MARGIN_MB
+// thin for a GPU also driving a desktop: raise it with --vram-margin
 // if you share the card. (Idle drift on a desktop RTX 4090 measured 31 MiB over
 // 40 s, for calibration.)
 //
@@ -259,7 +259,7 @@ size_t vram_safety_margin();
 // Upper bound on streaming-pipeline peak device VRAM at given k.
 //
 // IMPORTANT for anyone re-anchoring these: the streaming-stats trace
-// (POS2GPU_STREAMING_STATS=1) only sees allocations that go through s_malloc.
+// (--gpu-trace on) only sees allocations that go through s_malloc.
 // It is NOT the true device peak. Raw sycl::malloc_device allocations — the
 // T2/T3 two-phase candidate scratch was one, to the tune of 3128 MiB — are
 // invisible to it, and calibrating an anchor against a blind instrument is
@@ -369,7 +369,7 @@ size_t streaming_minimal_host_bytes(int k);
 size_t streaming_tiny_host_bytes(int k);
 
 // Host RAM held back from pinned allocation, so the OS and other tenants keep
-// a working set. Override with XCHPLOT2_HOST_RESERVE_MB.
+// a working set. Override with --reserve-ram.
 size_t host_memory_reserve();
 
 // Throws if committing `bytes` of pinned host memory would push the host below

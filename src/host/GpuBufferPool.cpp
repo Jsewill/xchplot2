@@ -6,6 +6,7 @@
 // works regardless of which runtime is doing the allocations (SYCL +
 // CUDA host code share the same primary CUDA context).
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/GpuCleanup.hpp"
 
@@ -92,30 +93,12 @@ inline void* sycl_alloc_device_or_throw(size_t bytes, sycl::queue& q,
             std::string("sycl::malloc_device(") + what + ", " +
             fmt_alloc_bytes(bytes) + ") " + std::move(detail) +
             ". Likely transient OOM — check for other GPU consumers, or set "
-            "POS2GPU_MAX_VRAM_MB lower if VRAM is shared with a "
+            "--max-vram lower if VRAM is shared with a "
             "display/compositor.");
         e.required_bytes  = bytes;
         e.from_allocation = true;
         return e;
     };
-    // Fault injection. A real "gate said yes, allocation said no" needs another
-    // process to take VRAM in the window between the two, which cannot be
-    // staged reliably — so without this the fallback above is code nobody ever
-    // runs until a user's compositor triggers it for real. POS2GPU_FAIL_ALLOC_AFTER=N
-    // fails the (N+1)th pool allocation of the process. Test-only.
-    {
-        static int const fail_after = [] {
-            char const* v = std::getenv("POS2GPU_FAIL_ALLOC_AFTER");
-            return (v && v[0]) ? std::atoi(v) : -1;
-        }();
-        if (fail_after >= 0) {
-            static std::atomic<int> seen{0};
-            if (seen.fetch_add(1, std::memory_order_relaxed) == fail_after)
-                throw fail("returned null (out of device memory) "
-                           "[POS2GPU_FAIL_ALLOC_AFTER]");
-        }
-    }
-
     void* p = nullptr;
     try {
         p = sycl::malloc_device(bytes, q);
@@ -256,7 +239,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     // size against the card's *total* VRAM and ignored the CUDA context, the
     // display server, and every other process on the device — so it waved cards
     // into the pool path that could not hold it. It also meant
-    // POS2GPU_MAX_VRAM_MB, the knob for rehearsing a smaller card, had no
+    // --max-vram, the knob for rehearsing a smaller card, had no
     // effect here at all.
     {
         size_t const required_device =
@@ -277,25 +260,26 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         size_t const total_b = mem.total_bytes;
         size_t const free_b = max_device_bytes ? std::min<uint64_t>(mem.free_bytes, max_device_bytes) : mem.free_bytes;
         if (!vram_fits(free_b, required_device, margin)) {
+            auto const needed = vram_peak_with_margin(required_device, margin);
             auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
             InsufficientVramError e(
                 "GpuBufferPool: insufficient device VRAM for k=" +
                 std::to_string(k) + " strength=" + std::to_string(strength) +
-                "; need ~" + std::to_string(to_gib(required_device + margin)).substr(0, 5) +
+                "; need ~" + std::to_string(to_gib(needed)).substr(0, 5) +
                 " GiB (pool " + std::to_string(to_gib(required_device)).substr(0, 5) +
                 " GiB + " + std::to_string(to_gib(margin)).substr(0, 4) +
                 " GiB runtime), only " +
                 std::to_string(to_gib(free_b)).substr(0, 5) +
                 " GiB free of " + std::to_string(to_gib(total_b)).substr(0, 5) +
                 " GiB total. Falling back to the streaming pipeline.");
-            e.required_bytes = required_device + margin;
+            e.required_bytes = needed;
             e.free_bytes     = free_b;
             e.total_bytes    = total_b;
             throw e;
         }
     }
 
-    if (getenv("POS2GPU_POOL_DEBUG")) {
+    if (pos2gpu::plot_runtime_options().gpu_trace) {
         DeviceMemInfo const dbg_mem = query_device_memory();
         std::fprintf(stderr,
             "[pool] k=%d strength=%d cap=%llu total_xs=%llu "
@@ -478,17 +462,14 @@ struct ZesMemState {
 };
 constexpr std::uint32_t kZesStructureTypeMemState = 0x1e;
 
-// POS2GPU_VRAM_PROBE_DEBUG=1 traces exactly where the probe gives up. There are
+// --gpu-trace on traces exactly where the probe gives up. There are
 // six places it can decline (no loader, no zesInit symbol, zesInit failure, no
 // sysman drivers/devices, no memory modules, validation reject) and they are
 // indistinguishable from the outside — the only outward sign is a missing
 // "vram: peak" line. Diagnosing that by guesswork costs a round trip per guess.
 inline bool zes_debug()
 {
-    static bool const on = [] {
-        char const* v = std::getenv("POS2GPU_VRAM_PROBE_DEBUG");
-        return v && v[0] && v[0] != '0';
-    }();
+    bool const on = pos2gpu::plot_runtime_options().gpu_trace;
     return on;
 }
 
@@ -751,27 +732,6 @@ bool hip_query_device_memory(int device_ordinal,
 // tier for no reason. This box: MemFree 13 GiB, MemAvailable 77 GiB.
 namespace {
 
-// Testing knob: XCHPLOT2_HOST_FREE_MB makes the host look SMALLER than it is,
-// so the host-RAM gate and the disk-offload rescue can be exercised on a box
-// that has plenty. It CLAMPS — it can only ever lower the figure, never raise
-// it — so no setting of it can talk the plotter past a real shortage and into
-// the OOM killer. Because every consumer sees the reduced number, including
-// host_pinned_reserve_check() at each allocation, a run under this knob is a
-// faithful simulation and not just a way to steer the tier picker: the spill
-// really does have to fit under the pretend ceiling or the run fails the same
-// way it would on the small host.
-void apply_host_free_override(size_t& free_bytes)
-{
-    static size_t const cap = [] () -> size_t {
-        if (char const* v = std::getenv("XCHPLOT2_HOST_FREE_MB"); v && v[0]) {
-            size_t const mb = size_t(std::strtoull(v, nullptr, 10));
-            if (mb > 0) return mb << 20;
-        }
-        return 0;   // 0 == no override
-    }();
-    if (cap && cap < free_bytes) free_bytes = cap;
-}
-
 bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
 {
 #if defined(_WIN32)
@@ -780,7 +740,7 @@ bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
     if (!::GlobalMemoryStatusEx(&st)) return false;
     free_bytes  = static_cast<size_t>(st.ullAvailPhys);
     total_bytes = static_cast<size_t>(st.ullTotalPhys);
-    apply_host_free_override(free_bytes);
+
     return true;
 #else
     std::FILE* fp = std::fopen("/proc/meminfo", "re");
@@ -800,7 +760,7 @@ bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
     // allocation failures be the backstop, rather than silently choosing Tiny.
     free_bytes  = static_cast<size_t>(avail_kb ? avail_kb : total_kb) << 10;
     total_bytes = static_cast<size_t>(total_kb) << 10;
-    apply_host_free_override(free_bytes);
+
     return true;
 #endif
 }
@@ -1022,20 +982,14 @@ std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident, [
 #endif
     }
 #endif
-    if (char const* v = std::getenv("POS2GPU_MAX_VRAM_MB"); v && v[0])
-        free = std::min(free, vram_mib_bytes(v, "POS2GPU_MAX_VRAM_MB"));
+    if (pos2gpu::plot_runtime_options().max_vram)
+        free = std::min(free, size_t(pos2gpu::plot_runtime_options().max_vram));
     return free;
 }
 
 size_t vram_safety_margin()
 {
-    static size_t const margin = [] () -> size_t {
-        if (char const* v = std::getenv("POS2GPU_VRAM_MARGIN_MB"); v && v[0]) {
-            return vram_mib_bytes(v, "POS2GPU_VRAM_MARGIN_MB");
-        }
-        return 128ULL << 20;
-    }();
-    return margin;
+    return pos2gpu::plot_runtime_options().vram_margin;
 }
 
 DeviceMemInfo query_device_memory()
@@ -1062,8 +1016,8 @@ DeviceMemInfo query_device_memory()
         info.total_bytes = t;
     }
 
-    if (char const* v = std::getenv("POS2GPU_MAX_VRAM_MB"); v && v[0]) {
-        size_t const cap = vram_mib_bytes(v, "POS2GPU_MAX_VRAM_MB");
+    if (pos2gpu::plot_runtime_options().max_vram) {
+        size_t const cap = size_t(pos2gpu::plot_runtime_options().max_vram);
         info.free_bytes  = std::min(info.free_bytes,  cap);
         info.total_bytes = std::min(info.total_bytes, cap);
     }
@@ -1202,17 +1156,7 @@ size_t streaming_tiny_host_bytes(int k)    { return streaming_host_bytes(k, 80);
 
 size_t host_memory_reserve()
 {
-    static size_t const reserve = [] () -> size_t {
-        if (char const* v = std::getenv("XCHPLOT2_HOST_RESERVE_MB"); v && v[0]) {
-            size_t const mb = size_t(std::strtoull(v, nullptr, 10));
-            if (mb > 0) return mb << 20;
-        }
-        // Enough for the OS, a shell, and the writer's own heap growth after
-        // the last pinned buffer lands. Not enough to protect a desktop
-        // session — raise it if the plotting host is also driving one.
-        return size_t(512) << 20;
-    }();
-    return reserve;
+    return std::max<size_t>(size_t(512) << 20, pos2gpu::plot_runtime_options().reserve_ram);
 }
 
 void host_pinned_reserve_check(size_t bytes, char const* what)
@@ -1221,7 +1165,7 @@ void host_pinned_reserve_check(size_t bytes, char const* what)
     if (!host_memory_probe(free_b, total_b)) return;   // no probe → inert
 
     size_t const reserve = host_memory_reserve();
-    if (bytes + reserve <= free_b) return;
+    if (reserve <= free_b && bytes <= free_b - reserve) return;
 
     auto const gib = [](size_t b) { return b / double(1ULL << 30); };
     char msg[768];
@@ -1232,7 +1176,7 @@ void host_pinned_reserve_check(size_t bytes, char const* what)
         "and a LOWER tier costs MORE host RAM, not less, so it will not help. "
         "The requirement is fixed for PoS2's k=28. Close what else is holding "
         "RAM, or plot on a host with more. "
-        "(XCHPLOT2_HOST_RESERVE_MB overrides the reserve.)",
+        "(--reserve-ram overrides the reserve.)",
         gib(bytes), what, gib(reserve), gib(free_b), gib(total_b));
     throw std::runtime_error(msg);
 }

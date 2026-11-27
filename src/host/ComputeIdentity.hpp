@@ -32,6 +32,7 @@ struct ComputeDefaults
     uint64_t host_bytes = 0, gpu_bytes = 0;
     std::string backend = "auto";
     bool discovery = true;
+    bool idle_only = false; // A join can narrow this machine-wide lending policy.
     bool plotting_source = false; // This pool can supply workers to plotting jobs started here.
     PairingPolicy broker_policy = PairingPolicy::Open, join_policy = PairingPolicy::Open;
     bool operator==(ComputeDefaults const&) const = default;

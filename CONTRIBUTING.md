@@ -207,7 +207,9 @@ x86-64 and Arm64. Installer changes exercise every native and WSL install in
 the table, including the three Cargo toolchain bootstrap cases. Changes to
 the build system or its toolchains also rebuild the five production containers.
 GPU source changes exercise those containers alongside the representative
-install. Containerfile and container-only test changes run the container matrix.
+install. Changes to the Containerfile, Compose services or build helper run
+the container matrix. The CPU lane uses the Compose entrypoint to generate a
+plot, verify full proofs and reopen saved compute settings in a fresh container.
 Weekly and manual runs cover all installs and containers. The
 [binary release job](#binary-releases) checks native Windows separately.
 
@@ -405,7 +407,7 @@ uncertified.
 `gpu_ci_info` obtains each k=28 floor from the production backend, including
 sort scratch, and records physical/free VRAM and the safety margin. The
 boundary script requires a positive driver-reported peak within the allowed
-budget, independently of allocator bookkeeping. `POS2GPU_VRAM_MARGIN_MB`
+budget, independently of allocator bookkeeping. `--vram-margin SIZE`
 remains available for driver/hardware calibration; record why a runner needs
 a different value. Other plotting overrides and self-test bypasses are
 removed by the harness.
@@ -668,8 +670,8 @@ rejected). The *what* is in the diff.
 - Keep unrelated refactors out of correctness or performance commits.
 - Performance changes should cite before/after numbers on a named GPU
   at a specified `k`.
-- New runtime knobs go in `REFERENCE.md`'s
-  [environment table](REFERENCE.md#environment-variables) so users can discover them.
+- Document new runtime flags in command help and the
+  [plotting controls](REFERENCE.md#plotting-controls).
 
 ## PRs
 
@@ -685,6 +687,6 @@ Open an issue with:
 
 - Exact command line and the full stderr output.
 - GPU vendor + model + VRAM (`nvidia-smi -L` / `rocminfo | grep gfx`).
-- Build flavor: container (service name + `ACPP_GFX` / `CUDA_ARCH`),
+- Build flavor: container (service name and `--amd-target` or `--cuda-arch`),
   native `scripts/install-deps.sh`, or `cargo install`.
 - Whether parity tests pass on your build.

@@ -16,10 +16,11 @@
 #   scripts/install-deps.sh --no-acpp      # skip AdaptiveCpp build (use FetchContent)
 #   scripts/install-deps.sh --gpu amd      # force AMD path (ROCm HIP SDK)
 #   scripts/install-deps.sh --gpu nvidia   # force NVIDIA path (full CUDA Toolkit)
-#   scripts/install-deps.sh --rebuild-acpp # wipe + rebuild AdaptiveCpp even if
-#                                          # $ACPP_PREFIX already has an install
-#                                          # (use after a driver / toolchain
-#                                          # change, or to re-pin $ACPP_REF).
+#   scripts/install-deps.sh --gpu nvidia --cuda-root /opt/cuda-12.9
+#   scripts/install-deps.sh --gpu amd --level-zero on  # also build for Intel
+#   scripts/install-deps.sh --acpp-prefix /opt/adaptivecpp --acpp-ref v25.10.0
+#   scripts/install-deps.sh --rebuild-acpp # replace the installed AdaptiveCpp
+#                                          # after a driver or toolkit upgrade
 #
 # Supported distros: Arch family, Ubuntu/Debian, Fedora/RHEL.
 # For anything else, install the equivalents listed at the bottom and
@@ -27,8 +28,10 @@
 
 set -euo pipefail
 
-ACPP_REF=${ACPP_REF:-v25.10.0}
-ACPP_PREFIX=${ACPP_PREFIX:-/opt/adaptivecpp}
+ACPP_REF=v25.10.0
+ACPP_PREFIX=/opt/adaptivecpp
+CUDA_ROOT_HINT=""
+LEVEL_ZERO=auto
 SKIP_ACPP=0
 REBUILD_ACPP=0
 GPU=""
@@ -46,7 +49,20 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --no-acpp)      SKIP_ACPP=1; shift ;;
         --rebuild-acpp) REBUILD_ACPP=1; shift ;;
-        --gpu)          GPU="$2"; GPU_EXPLICIT=1; shift 2 ;;
+        --gpu|--acpp-prefix|--acpp-ref|--cuda-root|--level-zero)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "$1 needs a value" >&2; exit 2
+            fi
+            case "$1" in
+                --gpu)
+                    [[ "$2" =~ ^(amd|intel|nvidia)$ ]] || { echo "--gpu requires amd, intel or nvidia" >&2; exit 2; }
+                    GPU="$2"; GPU_EXPLICIT=1 ;;
+                --acpp-prefix) ACPP_PREFIX=$(realpath -m -- "$2") ;;
+                --acpp-ref) ACPP_REF="$2" ;;
+                --cuda-root) CUDA_ROOT_HINT=$(realpath -m -- "$2") ;;
+                --level-zero) LEVEL_ZERO="$2" ;;
+            esac
+            shift 2 ;;
         -h|--help)      sed -n '2,/^$/p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 1 ;;
     esac
@@ -134,6 +150,11 @@ if [[ -z "$GPU" ]]; then
     exit 1
 fi
 
+if [[ -n "$CUDA_ROOT_HINT" && "$GPU" != nvidia ]]; then
+    echo "--cuda-root requires the NVIDIA build" >&2
+    exit 2
+fi
+
 # Automatic setup includes the detected Intel GPU too. An explicit --gpu
 # selects that vendor's dependencies; a dormant iGPU must not add another
 # development stack to an explicitly selected NVIDIA or AMD build.
@@ -141,11 +162,11 @@ WANT_INTEL=""
 if [[ "$GPU" == "intel" ]] || { [[ $GPU_EXPLICIT -eq 0 ]] && intel_gpu_present; }; then
     WANT_INTEL=1
 fi
-case "${WITH_LEVEL_ZERO_BACKEND:-auto}" in
-    ON|on|TRUE|true|1) WANT_INTEL=1 ;;
-    OFF|off|FALSE|false|0) WANT_INTEL="" ;;
+case "$LEVEL_ZERO" in
+    on) WANT_INTEL=1 ;;
+    off) WANT_INTEL="" ;;
     auto) ;;
-    *) echo "WITH_LEVEL_ZERO_BACKEND must be ON or OFF" >&2; exit 1 ;;
+    *) echo "--level-zero requires auto, on or off" >&2; exit 2 ;;
 esac
 if [[ -n "$WANT_INTEL" && "$GPU" != "intel" ]]; then
     echo "[install-deps] Including Intel Level Zero support."
@@ -521,7 +542,12 @@ fi
 # this script, and make it stick for future shells.
 CUDA_ROOT=""
 if [[ "$GPU" == "nvidia" ]]; then
-    for cand in "${ACPP_CUDA_TOOLKIT_ROOT:-}" /opt/cuda /usr/local/cuda /usr/local/cuda-*; do
+    if [[ -n "$CUDA_ROOT_HINT" && ! -x "$CUDA_ROOT_HINT/bin/nvcc" ]]; then
+        echo "--cuda-root needs a toolkit containing bin/nvcc: $CUDA_ROOT_HINT" >&2
+        exit 1
+    fi
+    for cand in "$CUDA_ROOT_HINT" "${CUDAToolkit_ROOT:-}" "${CUDA_PATH:-}" "${CUDA_HOME:-}" \
+                /opt/cuda /usr/local/cuda /usr/local/cuda-*; do
         [[ -n "$cand" ]] || continue
         if [[ -x "$cand/bin/nvcc" ]]; then
             CUDA_ROOT="$cand"
@@ -545,7 +571,7 @@ if [[ "$GPU" == "nvidia" ]]; then
             # literal $PATH that expands per-shell, not this script's PATH baked
             # in at install time. shellcheck flags that as SC2016.
             # shellcheck disable=SC2016
-            printf 'export CUDA_PATH=%s\nexport PATH=%s/bin:$PATH\n' "$CUDA_ROOT" "$CUDA_ROOT" \
+            printf 'export CUDA_PATH=%q\nexport PATH=%q/bin:$PATH\n' "$CUDA_ROOT" "$CUDA_ROOT" \
                 | sudo tee /etc/profile.d/xchplot2-cuda.sh >/dev/null
             sudo chmod +x /etc/profile.d/xchplot2-cuda.sh
         fi
@@ -576,14 +602,10 @@ fi
 
 if [[ -f "$ACPP_PREFIX/lib/cmake/AdaptiveCpp/adaptivecpp-config.cmake" ]]; then
     if [[ $REBUILD_ACPP -eq 1 ]]; then
-        echo "[install-deps] --rebuild-acpp: wiping existing $ACPP_PREFIX and rebuilding."
-        # $ACPP_PREFIX usually lives under /opt or another root-owned tree, so
-        # the wipe needs sudo. The build + install step further down already
-        # uses sudo for cmake --install; reusing it here is consistent.
-        sudo rm -rf "$ACPP_PREFIX"
+        echo "[install-deps] Rebuilding AdaptiveCpp for $ACPP_PREFIX."
     else
         echo "[install-deps] AdaptiveCpp already installed at $ACPP_PREFIX. Skipping."
-        echo "[install-deps] Pass --rebuild-acpp to wipe + rebuild (e.g. after a driver change)."
+        echo "[install-deps] Pass --rebuild-acpp to rebuild (e.g. after a driver change)."
         exit 0
     fi
 fi
@@ -739,7 +761,7 @@ done
 # and isn't a location FindCUDA scans on its own — so without a hint
 # the backend silently turns off and `acpp-info` lists only OpenMP/OCL,
 # even with two NVIDIA cards in the box. Override the default with
-# ACPP_CUDA_TOOLKIT_ROOT=... if your toolkit lives elsewhere.
+# --cuda-root DIR if your toolkit lives elsewhere.
 #
 # AMD: same probe, opposite problem — on hosts where a CUDA *headers*
 # subset is installed (distro cuda, JetPack fragments, /usr/lib from
@@ -750,31 +772,12 @@ done
 ACPP_CUDA_FLAGS=()
 case "$GPU" in
     nvidia)
-        # Probe candidate CUDA toolkit roots in order. Without an
-        # explicit hint here, AdaptiveCpp's cmake silently builds
-        # without the CUDA backend on hosts where CUDA isn't at the
-        # standard cmake-default path (e.g. Ubuntu RunPod / NGC images
-        # where CUDA lives under /usr/local/cuda-X.Y rather than
-        # /opt/cuda). Caller can still override via ACPP_CUDA_TOOLKIT_
-        # ROOT for non-standard installs.
-        # The PATH step above already resolved a toolkit root — reuse it so
-        # AdaptiveCpp and the xchplot2 build agree on which nvcc they target.
-        if [[ -z "${ACPP_CUDA_TOOLKIT_ROOT:-}" ]] && [[ -n "${CUDA_ROOT:-}" ]]; then
-            ACPP_CUDA_TOOLKIT_ROOT="$CUDA_ROOT"
-        fi
-        if [[ -z "${ACPP_CUDA_TOOLKIT_ROOT:-}" ]]; then
-            for cand in /opt/cuda /usr/local/cuda /usr/local/cuda-12 /usr/local/cuda-13 /usr/local/cuda-12.9 /usr/local/cuda-12.8; do
-                if [[ -x "$cand/bin/nvcc" ]]; then
-                    ACPP_CUDA_TOOLKIT_ROOT="$cand"
-                    break
-                fi
-            done
-        fi
-        if [[ -n "${ACPP_CUDA_TOOLKIT_ROOT:-}" ]] && [[ -d "$ACPP_CUDA_TOOLKIT_ROOT" ]]; then
-            echo "[install-deps] AdaptiveCpp CUDA backend → $ACPP_CUDA_TOOLKIT_ROOT"
+        # Build AdaptiveCpp with the same toolkit found for nvcc above.
+        if [[ -n "$CUDA_ROOT" ]]; then
+            echo "[install-deps] AdaptiveCpp CUDA backend → $CUDA_ROOT"
             ACPP_CUDA_FLAGS+=(
-                -DCUDA_TOOLKIT_ROOT_DIR="$ACPP_CUDA_TOOLKIT_ROOT"
-                -DCUDAToolkit_ROOT="$ACPP_CUDA_TOOLKIT_ROOT"
+                "-DCUDA_TOOLKIT_ROOT_DIR=$CUDA_ROOT"
+                "-DCUDAToolkit_ROOT=$CUDA_ROOT"
             )
         else
             echo "[install-deps] WARNING: no CUDA toolkit found at /opt/cuda or /usr/local/cuda* — AdaptiveCpp will build without the CUDA backend"
@@ -796,7 +799,7 @@ cmake -S "$ACPP_BUILD_DIR/src" -B "$ACPP_BUILD_DIR/build" -G Ninja \
     "${ACPP_CUDA_FLAGS[@]}" \
     "${ACPP_ROCM_FLAGS[@]}" \
     "${ACPP_INTEL_FLAGS[@]}"
-cmake --build "$ACPP_BUILD_DIR/build" --parallel
+cmake --build "$ACPP_BUILD_DIR/build"
 sudo cmake --install "$ACPP_BUILD_DIR/build"
 
 # AdaptiveCpp's SSCP path doesn't emit SPIR-V itself — it shells out to a
@@ -814,24 +817,34 @@ sudo cmake --install "$ACPP_BUILD_DIR/build"
 # target explicitly from the top-level build dir, where it resolves.
 if [[ -n "$WANT_INTEL" ]]; then
     LLVM_SPIRV_BIN="$ACPP_PREFIX/lib/hipSYCL/ext/llvm-spirv/bin/llvm-spirv"
-    sudo cmake --build "$ACPP_BUILD_DIR/build" --target InstallLLVMSpirvTranslator || true
-    if [[ -x "$LLVM_SPIRV_BIN" ]]; then
-        echo "[install-deps] llvm-spirv installed for the SPIR-V JIT: $LLVM_SPIRV_BIN"
-    else
-        echo "[install-deps] WARNING: $LLVM_SPIRV_BIN is missing." >&2
-        echo "[install-deps] Intel devices will enumerate but every kernel will fail" >&2
-        echo "[install-deps] with \"llvm-spirv invocation failed\". Build it by hand:" >&2
-        echo "[install-deps]   cmake --build $ACPP_BUILD_DIR/build --target InstallLLVMSpirvTranslator" >&2
-    fi
+    sudo cmake --build "$ACPP_BUILD_DIR/build" --target InstallLLVMSpirvTranslator
+    "$LLVM_SPIRV_BIN" --version
+fi
+
+if (( REBUILD_ACPP )); then
+    # AdaptiveCpp discovers backends by enumerating these plugin files.
+    # Remove obsolete plugins only after the replacement install succeeds.
+    for backend in omp cuda hip ze ocl; do
+        plugin="$ACPP_PREFIX/lib/hipSYCL/librt-backend-$backend.so"
+        [[ -f "$plugin" ]] || continue
+        if grep -Fxq -- "$plugin" "$ACPP_BUILD_DIR/build/install_manifest.txt"; then
+            continue
+        elif [[ $? != 1 ]]; then
+            exit 1
+        fi
+        sudo rm -f -- "$plugin"
+    done
 fi
 
 echo
 echo "[install-deps] Done."
 echo "  AdaptiveCpp: $ACPP_PREFIX"
 echo "  Build xchplot2:"
-echo "    export CMAKE_PREFIX_PATH=$ACPP_PREFIX:\$CMAKE_PREFIX_PATH"
+# shellcheck disable=SC2016  # print shell commands for the invoking user
+printf '    export CMAKE_PREFIX_PATH=%q:$CMAKE_PREFIX_PATH\n' "$ACPP_PREFIX"
 if [[ -n "${CUDA_ROOT:-}" ]]; then
-    echo "    export PATH=$CUDA_ROOT/bin:\$PATH        # nvcc (new login shells get this on their own)"
+    # shellcheck disable=SC2016
+    printf '    export PATH=%q:$PATH        # nvcc (new login shells get this on their own)\n' "$CUDA_ROOT/bin"
 fi
 echo "    cargo install --path .                  # or:"
 echo "    cmake -B build -S . && cmake --build build -j"

@@ -1,3 +1,4 @@
+#include "runtime_options.hpp"
 #include "host/ComputeWorker.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
@@ -58,6 +59,7 @@ void help(std::string_view command, bool all)
         "  --background            lend now and at login through this user's worker service\n"
         "  --pool ID               select a pool by ID or unique prefix\n"
         "  --tui                   choose a saved or nearby pool interactively\n"
+        "  --invitation FILE       enroll using this private invitation (also accepted positionally)\n"
         "  --join-policy MODE      enrollment minimum: open (default), approve, code or invite\n"
         "  --name NAME             this machine's display name on first enrollment\n"
         "  --broker HOST:PORT      direct broker route; repeat for additional routes\n"
@@ -70,6 +72,7 @@ void help(std::string_view command, bool all)
     std::cout << "Usage: pos2_pr118_grow_worker --broker HOST:PORT --listen HOST:PORT\n";
 #endif
     std::cout <<
+        "  --lend-when available|idle  accept tasks as resources permit or only during idle periods\n"
         "  --offer-cpus N           CPU threads offered to the pool\n"
         "  --offer-ram SIZE         RAM offered to the pool\n"
         "  --offer-vram SIZE        GPU memory offered to the pool\n"
@@ -92,16 +95,36 @@ void help(std::string_view command, bool all)
         "  --tls-timeout-ms N       timeout for each TLS operation in milliseconds\n"
         "  --max-brokers N          maximum broker registrations, default 128\n";
     else std::cout << "Use --help-all for TLS, transport and task limits.\n";
+    if (all) std::cout << pos2gpu::plot_runtime_help;
     std::cout << pos2gpu::compute_output_help;
 }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+pool::ComputeDefaults worker_defaults(pool::ComputeDefaults const& saved, Settings const& settings)
+{
+    auto defaults = pos2gpu::configured_compute_defaults(saved, settings);
+    defaults.cpus = uint32_t(pool::capped_offer(defaults.cpus, saved.cpus));
+    defaults.slots = uint32_t(pool::capped_offer(defaults.slots, saved.slots));
+    defaults.host_bytes = pool::capped_offer(defaults.host_bytes, saved.host_bytes);
+    defaults.gpu_bytes = pool::capped_offer(defaults.gpu_bytes, saved.gpu_bytes);
+    defaults.idle_only = saved.idle_only || defaults.idle_only;
+    if (saved.backend != "auto")
+    {
+        require(defaults.backend == "auto" || defaults.backend == saved.backend, "--offer-backend conflicts with the configured worker backend");
+        defaults.backend = saved.backend;
+    }
+    return defaults;
+}
+#endif
 struct WorkerOptions
 {
     group_grow::WorkerConfig config;
+    Settings offers;
     fs::path chia_root;
     bool observe_farming = false, brokers_set = false;
     void parse(std::string const& option, std::string const& argument)
     {
         auto const value = argument.c_str();
+        if (option.starts_with("--offer-") || option == "--lend-when") offers.emplace_back(option, argument);
         if (option == "--broker") config.brokers.push_back(pool::parse_endpoint(value));
         else if (option == "--listen") config.listen = group_grow::pool::parse_endpoint(value);
         else if (option == "--advertise") config.advertise = group_grow::pool::parse_endpoint(value);
@@ -119,6 +142,12 @@ struct WorkerOptions
             config.farming_deadline_ms = small(value, option);
             if (!config.farming_deadline_ms) throw std::runtime_error("--farming-deadline-ms must be positive");
         }
+        else if (option == "--lend-when")
+        {
+            require(argument == "available" || argument == "idle", "--lend-when requires available or idle");
+            config.idle_only = argument == "idle";
+        }
+        else if (pos2gpu::group_runtime_option(option)) pos2gpu::set_plot_runtime_option(option, argument);
         else if (option == "--offer-cpus") config.capacity.cpu_threads = small(value, option);
         else if (option == "--offer-slots")
         {
@@ -168,8 +197,11 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
         config.tls.ca_file = identity->tls.ca_file; config.tls.cert_file = identity->tls.cert_file; config.tls.key_file = identity->tls.key_file;
         config.tls.membership_directory = identity->tls.membership_directory;
         config.server_name = identity->server_name;
-        auto const& local = primary->defaults;
-        config.backend = local.backend;
+        auto local = primary->defaults;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        local = worker_defaults(local, options.offers);
+#endif
+        config.backend = local.backend; config.idle_only = local.idle_only;
         config.max_brokers = options.brokers_set ? std::min<size_t>(config.max_brokers, local.max_brokers) : local.max_brokers;
         config.capacity = {local.cpus, local.slots ? local.slots : 1, local.host_bytes, local.gpu_bytes};
         if (!identity->defaults.broker.empty())
@@ -235,13 +267,19 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
         << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM.\n" << std::flush;
     uint64_t healthy = UINT64_MAX;
     std::string gpu_recovery;
-    std::optional<bool> farming_pressure;
+    std::optional<bool> farming_pressure, idle_wait;
     auto admission = pool::WorkerAdmission::Accepting;
     try
     {
         while (selected())
         {
             auto const status = worker.status();
+            if (!output.quiet && status.waiting_for_idle != idle_wait)
+            {
+                idle_wait = status.waiting_for_idle;
+                if (idle_wait) std::cout << (*idle_wait ? "Waiting for idle CPU and offered GPU activity.\n" :
+                    "Idle policy permits new work.\n") << std::flush;
+            }
             if (!output.quiet && options.observe_farming && (healthy == UINT64_MAX || status.farming_pressure != farming_pressure))
             {
                 farming_pressure = status.farming_pressure;
@@ -291,17 +329,8 @@ struct JoinOptions
 
 bool saved_setting(std::string const& key)
 {
-    return key.starts_with("--offer-") || key == "--max-brokers" || key == "--worker-port" ||
+    return key == "--max-brokers" || key == "--worker-port" ||
         key == "--interface" || key == "--discovery" || key == "--join-policy";
-}
-pool::ComputeDefaults worker_defaults(pool::ComputeDefaults const& saved, Settings const& settings)
-{
-    auto defaults = pos2gpu::configured_compute_defaults(saved, settings);
-    defaults.cpus = uint32_t(pool::capped_offer(defaults.cpus, saved.cpus));
-    defaults.slots = uint32_t(pool::capped_offer(defaults.slots, saved.slots));
-    defaults.host_bytes = pool::capped_offer(defaults.host_bytes, saved.host_bytes);
-    defaults.gpu_bytes = pool::capped_offer(defaults.gpu_bytes, saved.gpu_bytes);
-    return defaults;
 }
 WorkerOptions worker_options(std::vector<std::string> const& arguments)
 {
@@ -314,10 +343,17 @@ void update_arguments(std::vector<std::string>& arguments, Settings const& chang
 {
     require(arguments.size() % 2 == 0, "incomplete saved worker arguments");
     std::map<std::string, std::vector<std::string>> values;
-    for (size_t i = 0; i < arguments.size(); i += 2) values[arguments[i]].push_back(arguments[i + 1]);
+    auto append = [&](std::string const& key, std::string const& value) {
+        auto& entries = values[key];
+        if (key != "--broker") entries.clear(); // Only fallback broker routes repeat.
+        entries.push_back(value);
+    };
+    for (size_t i = 0; i < arguments.size(); i += 2) append(arguments[i], arguments[i + 1]);
+    auto const previous = values;
     if (broker_changed) values.erase("--broker");
     for (auto const& change : changes) values.erase(change.first);
-    for (auto const& [key, value] : changes) values[key].push_back(value);
+    for (auto const& [key, value] : changes) append(key, value);
+    if (values == previous) return; // Keep a running worker with an equivalent older argument list.
     arguments.clear();
     for (auto const& [key, entries] : values)
         for (auto const& value : entries) arguments.insert(arguments.end(), {key, value});
@@ -404,7 +440,8 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     enrollment.worker_lifetime = Lifetime::Stopped; enrollment.plotting_source = false;
     enrollment.broker = route;
     if (!primary && options.background) enrollment.worker_port = 18445;
-    enrollment = worker_defaults(enrollment, options.settings);
+    enrollment = pos2gpu::configured_compute_defaults(enrollment, options.settings);
+    (void)worker_defaults(enrollment, direct.offers); // Reject invalid offers before creating an enrollment.
     pool::PoolIdentity member;
     if (!options.invitation.empty())
         member = pool::join_pool(options.invitation, options.directory, pool::JoinMode::AddPool, enrollment, options.selector);
@@ -426,13 +463,14 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     member = std::move(*current_member);
     auto const previous = primary->defaults.worker_lifetime;
     auto const lifetime = options.background ? Lifetime::Background : Lifetime::Foreground;
-    auto local = worker_defaults(primary->defaults, options.settings);
+    auto local = pos2gpu::configured_compute_defaults(primary->defaults, options.settings);
     bool const same_pool = worker_pool_id(*primary) == member.pool_id;
     local.worker_pool = member.pool_id == primary->pool_id ? "" : member.pool_id;
     local.worker_lifetime = lifetime;
     if (previous == Lifetime::Stopped && !restore_service_options) local.worker_arguments.clear();
     update_arguments(local.worker_arguments, changes, broker_changed || !same_pool);
     auto launch = worker_options(local.worker_arguments);
+    (void)worker_defaults(local, launch.offers); // Validate against the machine ceiling before stopping a worker.
     bool const new_route = broker_changed && route != member.defaults.broker;
     if (broker_changed && primary->pool_id == member.pool_id) local.broker = route;
     pool::validate_compute_defaults(local);
@@ -518,6 +556,11 @@ int pos2gpu::run_compute_worker(int argc, char** argv) try
         else if ((command == "join" || command == "leave") && key == "--pool")
         { validate_compute_pool_selector(value); options.selector = value; }
         else if (command != "join") throw std::invalid_argument("unknown compute " + std::string(command) + " option: " + key);
+        else if (key == "--invitation")
+        {
+            require(options.invitation.empty() && !value.empty(), "supply one invitation file");
+            options.invitation = fs::path(reinterpret_cast<char8_t const*>(value.c_str()));
+        }
         else if (key == "--name") options.name = std::move(value);
         else if (key == "--broker") options.brokers.push_back(std::move(value));
         else if (saved_setting(key))

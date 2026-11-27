@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +45,8 @@ struct GroupComputeOptions
 
 struct GroupOptions : GroupComputeOptions
 {
+    std::function<void(std::filesystem::path const&, std::string const&, bool, std::stop_token,
+        std::function<void(std::string)> const&)> change_plotting_pool;
     std::string command;
     bool json = false, quiet = false, verbose = false, progress = false, report_metrics = true;
     bool tui = false;
@@ -143,6 +146,9 @@ struct GroupOptions : GroupComputeOptions
     std::string compute_requested_backend;
 };
 
-void configure_group_compute(GroupOptions&);
+// Resolve saved plotting sources and local offers before validating the job budget.
+bool saved_compute_available(std::filesystem::path const& directory = {});
+void prepare_group_compute(GroupOptions&, bool use_saved_pool = true);
+void configure_group_compute(GroupOptions&, bool use_saved_pool = true);
 
 } // namespace pos2gpu

@@ -63,7 +63,7 @@ def check(args, root):
     expected = source_hashes[reference]
     capacity = reference.stat().st_size * 2 + 1048576
     common_options = ["--fixture-inputs", inputs, "--max-members", len(originals),
-              "--capacity-bytes", capacity, "--max-ram", args.max_ram,
+              "--capacity-bytes", capacity, "--max-host-ram", args.max_ram,
               "--window-bytes", 262144, "--workers", 2]
     common = [args.grow, "--construction", "incremental", *common_options]
     results = {"k": k, "members": len(originals), "parity": [], "recovery": [], "rejections": []}
@@ -149,7 +149,7 @@ def check(args, root):
         # a larger codec budget may admit the entire fixture in one window.
         checkpoint_ram = min(args.max_ram, 268435456)
         checkpoint_common = [*common, "--batch-members", len(originals),
-                             "--io-overlap", "off", "--max-ram", checkpoint_ram]
+                             "--io-overlap", "off", "--max-host-ram", checkpoint_ram]
         path = target("unoverlapped-control")
         control = complete(path, [*checkpoint_common, path])
         assert control["overlap_windows"] == 0, control
@@ -182,7 +182,7 @@ def check(args, root):
         cpu_options = ["--group-id", group, "--memo", memo,
                        "--k", k, "--strength", strength, "--collection", meta,
                        "--max-members", len(originals), "--batch-members", 3,
-                       "--max-ram", args.max_ram, "--capacity-bytes", capacity,
+                       "--max-host-ram", args.max_ram, "--capacity-bytes", capacity,
                        "--workers", 2, "--window-bytes", 262144]
         command = [args.grow, path, *cpu_options]
         metrics = complete(path, command)
@@ -375,7 +375,7 @@ def check(args, root):
                        "--farmer-pk", farmer, "--pool-ph", "42" * 32, "--k", 18,
                        "--backend", "cpu", "--max-members", 2, "--batch-members", 1,
                        "--workers", 2, "--window-bytes", 262144, "--checkpoint-bytes", 65536,
-                       "--capacity-bytes", 67108864, "--max-ram", args.max_ram,
+                       "--capacity-bytes", 67108864, "--max-host-ram", args.max_ram,
                        "--generation-overlap", "off", "--construction", "external", "--temp-dir", scratch]
             run([*command, "--construction", "incremental", "--max-members", 1])
             paths[1].unlink()
@@ -426,7 +426,7 @@ def check(args, root):
                 path.unlink()
             for name, options in (
                 ("automatic-one-batch", ["--batch-members", len(originals)]),
-                ("automatic-memory", ["--batch-members", 1, "--max-ram", 16777216, "--window-bytes", 524288]),
+                ("automatic-memory", ["--batch-members", 1, "--max-host-ram", 16777216, "--window-bytes", 524288]),
                 ("automatic-reserve", ["--batch-members", 1, "--capacity-bytes", capacity, "--window-bytes", 4194304]),
             ):
                 path = target(name)
@@ -447,7 +447,7 @@ def check(args, root):
             path = target("automatic-io-budgets")
             command = [args.grow, path, "--fixture-inputs", inputs, "--max-members", len(originals),
                        "--batch-members", 1, "--capacity-bytes", 67108864,
-                       "--max-ram", args.max_ram, "--workers", 2, "--destination-temp", "off"]
+                       "--max-host-ram", args.max_ram, "--workers", 2, "--destination-temp", "off"]
             metrics = complete(path, command, loaded_members=range(len(originals)))
             assert metrics["tuning_changes"] > 0 and metrics["selected_window_bytes"] <= 16777216, metrics
             assert metrics["selected_checkpoint_bytes"] <= 268435456 and metrics["max_batch_members"] == 1, metrics
@@ -485,7 +485,7 @@ def check(args, root):
     wrong_group = "ff" * 32 if group != "ff" * 32 else "00" * 32
     for options in [["--group-id", wrong_group], ["--collection", (meta + 1) % 256],
                     ["--memo", "ff" if memo != "ff" else "00"],
-                    ["--max-ram", 16777216, "--window-bytes", 33554432]]:
+                    ["--max-host-ram", 16777216, "--window-bytes", 33554432]]:
         run([*common, path, "--resume", *options], 1)
         assert digest(path) == before, "rejected request changed the target"
     run([*common, path], 1)
@@ -542,7 +542,7 @@ def check(args, root):
             before = stamp(private_output(path))
             run(command + ["--resume", "--group-id", wrong_group], 1)
             assert stamp(private_output(path)) == before, "identity mismatch modified interrupted file"
-            run(command + ["--resume", "--max-ram", 16777216, "--window-bytes", 33554432], 1)
+            run(command + ["--resume", "--max-host-ram", 16777216, "--window-bytes", 33554432], 1)
             assert stamp(private_output(path)) == before, "budget rejection modified interrupted file"
             complete(path, command, True)
         results["rejections"].append("interrupted identity/RAM rejection preserves bytes")
@@ -595,7 +595,7 @@ def check(args, root):
             run(command, 86, "stage-run-committed")
             before = stamp(private_output(path))
             for options in [["--group-id", wrong_group], ["--max-members", 1],
-                            ["--max-ram", 16777216, "--window-bytes", 33554432]]:
+                            ["--max-host-ram", 16777216, "--window-bytes", 33554432]]:
                 run([*command, *options], 1)
                 assert stamp(private_output(path)) == before, \
                     "rejected staged request changed the interrupted file"
@@ -618,7 +618,7 @@ def main():
     parser.add_argument("grow", type=Path)
     parser.add_argument("plotter", type=Path, help="normal CLI with the unmodified upstream verifier")
     parser.add_argument("fixture_dir", type=Path, help="group.inputs, native.gplot and reference.gplot")
-    parser.add_argument("--max-ram", type=int, default=14000000000)
+    parser.add_argument("--max-host-ram", type=int, default=14000000000)
     parser.add_argument("--cpu", action="store_true", help="also regenerate the fixture entirely in RAM")
     parser.add_argument("--recovery", action="store_true", help="repeat all fault boundaries on a k18 fixture")
     parser.add_argument("--modes", action="store_true",

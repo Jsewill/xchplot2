@@ -236,7 +236,7 @@ struct WorkerConfig
     pool::Resources capacity;
     std::string backend = "cpu", tier = "auto";
     int device = 0;
-    bool gpu_capacity_measured = false;
+    bool gpu_capacity_measured = false, idle_only = false;
     // Optional CPU/NUMA selection. CPU generation restores the caller's mask
     // after scoped pinning; GPU runtime/codec threads keep their own policy.
     std::vector<int> cpu_affinity;
@@ -280,7 +280,7 @@ struct WorkerStatus
     bool broker_saturated = false;
     std::string gpu_recovery;
     pool::WorkerHardware hardware;
-    std::optional<bool> farming_pressure;
+    std::optional<bool> farming_pressure, waiting_for_idle;
 };
 struct WorkerTaskAdmission
 {

@@ -182,7 +182,7 @@ void launch_streaming_partition_u32_u64(
     // P1.5 spill: prime tile 0's disk pread before the loop so the
     // first wait() below has something in flight. Every subsequent tile
     // is prefetched during the prior tile's kernel (double-buffered).
-    // (XCHPLOT2_SPILL_NO_OVERLAP forces the synchronous per-tile path
+    // (the synchronous fixture processes each tile in sequence
     // below — measurement only.)
     if (spill_reader && spill_reader->overlap && tiles > 0) {
         uint64_t const n0 = std::min(tile_size, count);
@@ -219,7 +219,7 @@ void launch_streaming_partition_u32_u64(
             q.memcpy(d_vals_tile, spill_reader->win[slot],
                      tile_n * sizeof(uint64_t)).wait();          // H2D from window
         } else if (spill_reader) {
-            // Synchronous per-tile disk read (XCHPLOT2_SPILL_NO_OVERLAP,
+            // Synchronous per-tile disk read (overlap disabled,
             // measurement only): pread tile t, then H2D, no prefetch.
             if (tile_n > spill_reader->win_entries) {
                 throw std::runtime_error(
