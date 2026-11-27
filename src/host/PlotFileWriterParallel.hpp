@@ -38,7 +38,7 @@ bool plot_file_matches(std::string const& filename, BatchEntry const& expected);
 // `entry` contains the group identity, derived member ID, parameters, and memo.
 // No upstream types cross this boundary.
 //
-// `thread_count == 0` uses std::thread::hardware_concurrency().
+// `thread_count == 0` uses the shared pool sized from the available logical CPUs.
 size_t write_plot_file_parallel(
     std::string const& filename,
     std::span<uint64_t const> t3_fragments,

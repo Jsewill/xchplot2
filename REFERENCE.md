@@ -558,6 +558,19 @@ xchplot2 status /disk/plots
 ```
 
 Completed plots and started groups retain their identities and reservations.
+New group filenames include the first member's plot ID so Chia can discover
+distinct groups across destinations, including groups that share a family
+with different collection numbers. Resume uses each existing file's original
+name. If Chia reports duplicate filenames for older groups, preserve the
+managed files and their job. Once each group is complete, give its `.gplot`
+copy a unique name in a separate reader directory and configure the harvester to
+read one copy per group. On a filesystem that supports copy-on-write reflinks, a same-volume
+copy with `cp --reflink=always` can share the plot's existing data blocks.
+Run `xchplot2 verify FILE --full` on each copy. Confirm its `filename`,
+`group_plot_id`, collection (`meta_group`) and member count (`group_size`) in
+the harvester's `get_plots` response. Chia's `plots check -l` diagnostic groups
+files by the embedded group ID, which different collections can share.
+
 If a destination fills while testing room for another group, an empty
 `.gplot.partial` can remain. Status and resume exclude that file from the
 pending and published group counts. Withdrawing its reservation releases
@@ -1316,6 +1329,9 @@ Paths are normalized and deduplicated. `--exclude-destination /keep-a /keep-b`
 accepts several exclusions at once, including descendants and filesystem
 aliases. Excluded locations receive no output, scratch or source deletion.
 Their inventoried plots still count toward the active farm's resource demand.
+If automatic resume discovers an ordinary job with an excluded destination
+or a saved scratch grant on an excluded path, `plan` and `fill` stop before
+writing to that job.
 Like `--temp-dirs`, these lists end at another option or `--`; prefix names
 starting with `-` with `./`.
 
@@ -1759,7 +1775,13 @@ publication as an immutable, job-qualified `.gplot` file. New reviews default
 to these structural checks. Optional full-proof verification samples the
 replacement plots only.
 
-New migration reviews use format v5 and require a version that can read it.
+New migration reviews use format v6 and require a version that can read it.
+Each filename includes the job's batch number, so groups on different
+destinations have distinct names even when their local file ordinals coincide.
+Saved v5 reviews keep their original names. If Chia reports one of those
+names as a duplicate, follow the [instructions for older groups](#revising-a-running-fill)
+to register a verified copy. Before further source retirement, the original
+job requires confirmation of its recorded publication path.
 Earlier releases published replacements with a `.plot2` suffix. On resume,
 `fill` promotes a verified group to `.gplot` if the publication was interrupted
 before its first journaled publication stamp. A recorded publication or receipt
@@ -1827,10 +1849,17 @@ Older saved reviews retain their original file policy.
 Without an early-deletion allowance, the selected checks precede retirement of
 mapped old files. With an allowance, they complete the batch after its authorized
 early retirement. The target network must remain synced, active for PoS2 and
-compatible with the replacement parameters. Matched peer observations bind the
-selected harvester, farmer, full node and solver, using explicit reciprocal TLS
-identities for remote links. Other receivers must fit their reviewed service
-reservations. Protected retirement actions recheck service connections,
+compatible with the replacement parameters. Before retiring a source, the
+controller checks the replacement's strength against the active limit at the
+full node's last transaction height. If the node cannot report its filter
+schedule, the controller preserves the source. A group can register with a
+harvester before its strength becomes eligible for challenges. Ordinary
+plotting and offline plans can use strengths that become eligible later.
+
+Matched peer observations bind the selected harvester, farmer, full node and
+solver, using explicit reciprocal TLS identities for remote links. Other
+receivers must fit their reviewed service reservations. Protected retirement
+actions recheck service connections,
 completed plot synchronization, pool route/difficulty and native file identities.
 Completed synchronization can remain valid while services are idle. Imported
 JSON cannot assert readiness. Missing capabilities or changed populations block
@@ -2372,9 +2401,10 @@ A local `fill` can attach its first selected pool at a recoverable construction
 boundary. The pool session needs a host RAM budget above 160 MiB, and the
 current group's assembly workspace must also fit. An automatic fill that can
 run locally can start or continue that way when the pool cannot supply usable
-work within those limits. A fill started with an enrolled pool keeps its
-original plot identity through a fallback. With no selected pools it keeps its
-full local construction budget. On a routed network, supply
+work within those limits. After a worker outage, it continues checking for
+workers that can handle the remaining groups. A fill started with an enrolled
+pool keeps its original plot identity through a fallback. With no selected
+pools it keeps its full local construction budget. On a routed network, supply
 `compute plotting add-pool --broker HOST:PORT`.
 Use `--invitation FILE` for private enrollment. To withdraw a source, use
 `compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
@@ -2477,9 +2507,10 @@ new figures to admit its next queued job as the previous lease finishes.
 A pooled job budgets for local generation, construction, coordination and optional remote encoding within its host limit.
 A worker registers with up to 128 brokers by default. Save another limit with
 `compute configure --max-brokers N`, or override it with
-`compute join --max-brokers N` (1..4096). Each registration reserves
-transport RAM. With discovery enabled, workers lower their saved registration
-ceiling as needed to leave room for generation. An explicit
+`compute join --max-brokers N` (1..4096) for the current lending session.
+A background worker reuses that override when its service restarts.
+Each registration reserves transport RAM. With discovery enabled, workers can
+register with fewer brokers than their saved ceiling to leave room for generation. An explicit
 `compute join --max-brokers N` requests that transport capacity at startup
 and reports an error if the offered RAM cannot hold it.
 Status reports deferred brokers when the limit is
@@ -2692,6 +2723,8 @@ Old ordinary manifests continue to use their original engine; use
 `--compute-local off` delegates member generation to pool workers. The
 plotting machine still receives the results and assembles the files.
 Use `--devices cpu` or `--devices gpu` to select a backend for remote workers.
+`--devices all` allows either backend. A plotting machine with only CPUs can
+use GPU workers in any of its selected pools.
 Local device selections such as `--device 0`, `--devices gpu0`, and
 `--devices cpu0,gpu0` require local compute.
 `--compute-broker HOST:PORT` overrides the saved broker for one job.
@@ -3203,9 +3236,10 @@ these devices; use `--check-vram off` for throughput benchmarks. CPU byte
 parity and full-proof checks still apply to plotting correctness.
 See the [integrated Intel limitation](#troubleshooting) before production use.
 
-The streaming base peaks below come from [VramBudget.hpp](src/host/VramBudget.hpp).
-They are allocation models, not the desktop driver deltas or host RSS in
-[BENCHMARKS.md](BENCHMARKS.md#gpu-results).
+The table gives the modeled device allocations for k28 at the default strength
+of 2. Higher strengths use more memory for the T2 and T3 match indexes. The
+tier selector accounts for the requested strength in [VramBudget.hpp](src/host/VramBudget.hpp).
+For measured driver usage and host RSS, see [BENCHMARKS.md](BENCHMARKS.md#gpu-results).
 
 | Tier | Base peak, MiB | Base + default 128 MiB buffer |
 |---|---:|---:|

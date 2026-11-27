@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PoolSizing.hpp"
+#include "PlotParameters.hpp"
 
 #include <cstdint>
 #include <limits>
@@ -12,10 +13,9 @@ enum class StreamingTier { Plain, Compact, Minimal, Tiny, Pinned };
 
 // Device-allocation floors measured at k=28 with optional match scratch off.
 // Backend sort scratch and the configurable safety buffer are added separately.
-inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier)
+inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier, int strength = 2)
 {
-    if (k < 18 || k > 28 || (k & 1))
-        throw std::invalid_argument("k must be even in [18, 28]");
+    validate_plot_parameters(k, strength);
     std::uint64_t mib = 0;
     switch (tier) {
         case StreamingTier::Plain:   mib = 7290; break;
@@ -32,7 +32,7 @@ inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier)
     auto const cap = match_phase_capacity(k, section_bits);
     auto const reference_mib = match_phase_capacity(28, 2) >> 20;
     return ((mib - fixed_mib) * cap + reference_mib - 1) / reference_mib
-        + (fixed_mib << 20);
+        + (fixed_mib << 20) + streaming_match_index_growth(k, strength);
 }
 
 inline bool vram_fits(std::uint64_t free, std::uint64_t peak,

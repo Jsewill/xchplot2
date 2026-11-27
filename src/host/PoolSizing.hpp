@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -31,6 +32,38 @@ inline std::uint64_t match_phase_capacity(int k, int num_section_bits) noexcept
     return static_cast<std::uint64_t>(
         max_pairs_per_section(k, num_section_bits))
         * (std::uint64_t{1} << num_section_bits);
+}
+
+// Match preparation stores one coarse offset per bucket and one per fine
+// bucket, plus the two end offsets. A zero-bit index still needs both tables.
+inline constexpr std::uint64_t match_index_bytes(std::uint64_t buckets, int fine_bits)
+{
+    return (buckets + (buckets << fine_bits) + 2) * sizeof(std::uint64_t);
+}
+
+inline constexpr std::uint64_t match_index_budget = 8u << 20;
+
+inline constexpr int match_index_bits(std::uint64_t buckets, int desired, std::uint64_t budget)
+{
+    int bits = 0;
+    while (bits < desired && match_index_bytes(buckets, bits + 1) <= budget) ++bits;
+    return bits;
+}
+
+// Streaming and sharding own their index. Retain the measured eight-bit
+// layout where it fits and use a shallower search index as bucket count grows.
+inline constexpr int streaming_match_index_bits(int bucket_bits, int target_bits)
+{
+    return match_index_bits(std::uint64_t{1} << bucket_bits, std::min(8, target_bits), match_index_budget);
+}
+
+// The measured streaming floors already include the strength-two index.
+inline constexpr std::uint64_t streaming_match_index_growth(int k, int strength)
+{
+    int const section_bits = k < 28 ? 2 : k - 26;
+    int const bucket_bits = section_bits + strength;
+    return match_index_bytes(std::uint64_t{1} << bucket_bits, streaming_match_index_bits(bucket_bits, k - bucket_bits))
+         - match_index_bytes(std::uint64_t{1} << (section_bits + 2), 8);
 }
 
 // T2 and T3 share one per-bucket candidate allocation. Keep admission and

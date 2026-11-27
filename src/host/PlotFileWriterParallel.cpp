@@ -13,6 +13,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/CpuTables.hpp"
+#include "host/NumaTopology.hpp"
 #include "host/BoundedProofSampling.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/GroupFarmMetadata.hpp"
@@ -75,7 +76,7 @@ namespace {
 // std::async with hardware_concurrency() tasks — so N concurrent
 // writers spawned N × core_count OS threads, destructively
 // oversubscribing the host. With the shared pool the total number of
-// compression threads is fixed at hardware_concurrency() regardless of
+// compression threads is fixed at the available logical CPU count regardless of
 // N; concurrent writers' tasks simply queue and drain through the same
 // workers (work-conserving — a lone writer still gets every core).
 //
@@ -105,15 +106,19 @@ public:
 
 private:
     WriterThreadPool() {
-        unsigned n = std::thread::hardware_concurrency();
-        if (n == 0) n = 4;
+        unsigned const n = std::max(1u, available_cpu_threads());
         workers_.reserve(n);
-        for (unsigned i = 0; i < n; ++i) {
-            workers_.emplace_back([this] { worker_loop(); });
+        try {
+            for (unsigned i = 0; i < n; ++i) workers_.emplace_back([this] { worker_loop(); });
+        } catch (...) {
+            stop();
+            throw;
         }
     }
 
-    ~WriterThreadPool() {
+    ~WriterThreadPool() { stop(); }
+
+    void stop() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
@@ -627,7 +632,7 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
             count += member.quality_chains.size();
             if (!full || member.quality_chains.empty()) continue;
             auto const params = group_params.get_plot_params_for_index(member.plot_index);
-            Solver solver(params);
+            Solver solver(params, std::max(1u, available_cpu_threads()));
             ProofFragmentCodec codec(params);
             ProofValidator validator(group_params, member.plot_index);
             for (auto const& chain : member.quality_chains) {
@@ -811,7 +816,7 @@ VerifyResult verify_plot_file_bounded(std::string const& filename, BoundedVerify
                 for (auto x : codec.get_x_bits_from_proof_fragment(fragment)) x_bits.at(index++) = x;
             if (index != x_bits.size()) throw std::runtime_error("Sampled quality chain has an invalid proof width");
             if (check_cancelled) check_cancelled();
-            Solver solver(member_params, cpu_threads ? cpu_threads : std::thread::hardware_concurrency());
+            Solver solver(member_params, cpu_threads ? cpu_threads : std::max(1u, available_cpu_threads()));
             ProofValidator validator(params, member.plot_index);
             for (auto const& proof : solver.solve(x_bits)) {
                 if (check_cancelled) check_cancelled();

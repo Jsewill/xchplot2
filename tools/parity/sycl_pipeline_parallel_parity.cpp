@@ -284,6 +284,13 @@ static bool check_strategy_picker()
     using namespace pos2gpu;
     BatchOptions opts;
     bool ok = resolve_batch_strategy(opts) == BatchStrategy::WorkQueue;
+    {
+        BatchOptions cpu_only;
+        cpu_only.devices_specified = cpu_only.use_all_cpu_nodes = true;
+        cpu_only.cpu_workers = 0;
+        try { (void)resolve_batch_devices(cpu_only, 18, 2); ok = false; }
+        catch (std::invalid_argument const& e) { ok = ok && std::strstr(e.what(), "no local devices selected"); }
+    }
     auto const tiny = streaming_base_peak_bytes(28, StreamingTier::Tiny);
     constexpr size_t sort_scratch = 32ULL << 20;
     auto check = [&](std::vector<int> const& ids, std::vector<size_t> const& free,

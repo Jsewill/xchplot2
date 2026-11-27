@@ -863,6 +863,22 @@ inline unsigned logical_cpus()
 #elif defined(__linux__)
     cpu_set_t cpus; CPU_ZERO(&cpus);
     if (!::sched_getaffinity(0, sizeof(cpus), &cpus)) return unsigned(CPU_COUNT(&cpus));
+    // Linux can expose a mask wider than cpu_set_t. procfs lists its
+    // complete per-thread mask in comma-separated 32-bit hexadecimal words.
+    std::ifstream status("/proc/thread-self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        constexpr std::string_view field = "Cpus_allowed:";
+        if (!line.starts_with(field)) continue;
+        std::istringstream mask(line.substr(field.size()));
+        unsigned count = 0;
+        uint32_t word;
+        while (mask >> std::hex >> word) {
+            count += std::popcount(word);
+            if (mask.get() != ',') break;
+        }
+        if (count) return count;
+    }
 #endif
     return std::thread::hardware_concurrency();
 }

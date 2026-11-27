@@ -111,9 +111,9 @@ void host_pinned_reserve_check(size_t, char const*)
 }
 DeviceMemInfo query_device_memory() { return {.free_bytes = free_vram, .total_bytes = 8ULL << 30}; }
 size_t vram_safety_margin() { return 128ULL << 20; }
-size_t streaming_peak_bytes(int k) { return streaming_base_peak_bytes(k, StreamingTier::Compact); }
-size_t streaming_minimal_peak_bytes(int k) { return streaming_base_peak_bytes(k, StreamingTier::Minimal); }
-size_t streaming_tiny_peak_bytes(int k) { return streaming_base_peak_bytes(k, StreamingTier::Tiny); }
+size_t streaming_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Compact, strength); }
+size_t streaming_minimal_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Minimal, strength); }
+size_t streaming_tiny_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Tiny, strength); }
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const&, uint64_t* dst, size_t,
                                              StreamingPinnedScratch const& scratch)
 {
@@ -188,17 +188,20 @@ int main(int argc, char** argv)
     if (peer_copy) {
         GpuPipelineConfig cfg;
         cfg.k = 22;
+        cfg.strength = 9;
         auto const boundary = match_phase_capacity(cfg.k, 2) * (sizeof(uint64_t) + sizeof(uint32_t));
         auto& limit = plot_runtime_options().max_vram;
         for (auto tier : {PipelineStageTier::Tiny, PipelineStageTier::Minimal}) {
-            auto const peak = tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k) : streaming_minimal_peak_bytes(cfg.k);
+            auto const peak = tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k, cfg.strength)
+                                                               : streaming_minimal_peak_bytes(cfg.k, cfg.strength);
             for (int depth : {1, 2}) {
                 limit = free_vram = uint64_t(depth) * boundary + peak + vram_safety_margin();
-                run_pipeline_parallel_batch({cfg, cfg}, {0, 1}, depth);
+                auto lower = cfg; lower.strength = 2;
+                run_pipeline_parallel_batch({lower, cfg}, {0, 1}, depth);
                 assert(consumer_tiny == (tier == PipelineStageTier::Tiny) && !consumer_full_sort);
                 --limit;
                 bool refused = false;
-                try { run_pipeline_parallel_batch({cfg, cfg}, {0, 1}, depth, {PipelineStageTier::Tiny, tier}); }
+                try { run_pipeline_parallel_batch({lower, cfg}, {0, 1}, depth, {PipelineStageTier::Tiny, tier}); }
                 catch (InsufficientVramError const&) { refused = true; }
                 assert(refused);
                 if (depth == 1) {

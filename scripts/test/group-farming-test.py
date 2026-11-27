@@ -90,12 +90,16 @@ def frozen_plan(value):
     # stay fixed while live extent admission and its required resources have
     # their own assessment, checked against the declarations by plan().
     result = {name: field for name, field in value.items() if name not in (
-        "extent_assessment", "profile_input", "required_reader_memory_bytes",
+        "extent_assessment", "profile_input", "completion_forecast", "required_reader_memory_bytes",
         "required_max_eligible_groups", "required_response_seconds")}
     result["destinations"] = [{name: field for name, field in lane.items()
                                if name not in ("admitted_files", "admitted_members", "sealed_files", "fill_stop")}
                               for lane in value["destinations"]]
     return result
+
+
+def same_saved_plan(previous, current):
+    return current == {**previous, "profile_input": "saved job", "completion_forecast": current["completion_forecast"]}
 
 
 def metrics(result):
@@ -274,7 +278,7 @@ def bounded(result, directories, maximum_ram):
     assert actual <= result["accounted_file_bytes"] <= result["capacity_bytes"], (actual, result)
 
 
-def memberships(directories, forecast, expected=None):
+def memberships(directories, forecast, expected=None, historical=False):
     identities = set()
     families = {}
     counts = []
@@ -282,8 +286,10 @@ def memberships(directories, forecast, expected=None):
         files = outputs(directory)
         lane_counts = []
         for ordinal, path in enumerate(files):
-            assert path.name == f"grow-group-{ordinal:020d}.gplot", path
             group, _, _, count, meta, _ = header(path)
+            first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, meta))).hexdigest()
+            assert path.name == f"grow-group-{ordinal:020d}-p{first}.gplot" or (
+                historical and path.name == f"grow-group-{ordinal:020d}.gplot"), path
             assert count <= forecast["destinations"][lane]["group_members"], (path, count, forecast)
             for member in range(count):
                 identity = (group, meta, member)
@@ -344,9 +350,9 @@ def saved_external_pairs(args, root, references, results, construction):
         path = directory / f"grow-group-{ordinal:020d}.gplot"
         command = [args.grow, path, *construction, "--collection", 0,
                    "--group-id", group, "--memo", memo, "--construction", "external",
-                   "--temp-dir", scratch, "--max-members", max(1, count),
-                   "--batch-members", max(1, count)]
-        run(command, 86, point or ("external-run-after-checkpoint" if count else
+                   "--temp-dir", scratch, "--max-members", count + 1,
+                   "--batch-members", 1]
+        run(command, 86, point or (f"external-run-after-checkpoint:{count}" if count else
                                   "external-initialized-after-checkpoint"))
         return path
 
@@ -362,11 +368,22 @@ def saved_external_pairs(args, root, references, results, construction):
                    "--group-members", 2, "--max-groups", groups, "--max-total-members", groups * 2,
                    "--farming-max-eligible-groups", groups, "--construction", "external",
                    "--temp-dir", scratch[0], "--batch-members", prior]
-        run(command, 86, "external-run-after-checkpoint")
+        run(command, 86, "farm-plan-published")
         forecast = plan(run([*command, "--resume", "--plan-only"]))
         lane, = forecast["destinations"]
         assert [lane[key] for key in ("resource", "resource_rank", "resource_lanes", "collection_slots")] == [0, 0, 1, 1]
-        next_path = stage(directory, scratch[1], 1, following, point, seed)
+        # Create the two historical checkpoint files with their exact paths.
+        # Attach the fixture's saved plan after the standalone writers exit.
+        metadata = farming_record(directory).parent
+        parked = parent / "saved farm metadata"
+        metadata.rename(parked)
+        try:
+            stage(directory, scratch[0], 0, prior)
+            next_path = stage(directory, scratch[1], 1, following, point, seed)
+            if groups == 3:
+                stage(directory, scratch[2], 2, 1)
+        finally:
+            parked.rename(metadata)
         resume = [*command, "--resume"]
         for path in scratch[1:]:
             resume += ["--temp-dir", path]
@@ -402,7 +419,7 @@ def saved_external_pairs(args, root, references, results, construction):
         recovered = run(command)
         assert digest(manifest) == original_plan
         bounded(metrics(recovered), [directory], args.max_ram)
-        memberships([directory], plan(recovered), [[2, 2]])
+        memberships([directory], plan(recovered), [[2, 2]], historical=True)
         assert metrics(recovered)["generated_members"] == 2 - following, "resume regenerated a committed external prefix"
         assert all(not list(path.iterdir()) for path in scratch), "saved-pair resume retained owned scratch"
         for ordinal, path in enumerate(outputs(directory)):
@@ -419,8 +436,6 @@ def saved_external_pairs(args, root, references, results, construction):
             ("external-pair-wrong-next-identity", {"seed": OTHER_SEED}),
             ("external-pair-third-pending", {"groups": 3, "following": 2})):
         directory, scratch, _, command = fixture(name, **options)
-        if options.get("groups") == 3:
-            stage(directory, scratch[2], 2, 1)
         reject_unchanged(command, [directory, *scratch])
         results["rejections"].append(name)
     print("PASS consecutive external saved-pair audit, prior-first recovery and bounds", flush=True)
@@ -637,7 +652,7 @@ def check(args, root):
     omitted = [args.grow, *options(opted), *keys, *construction, "--group-members", 2,
                "--max-total-members", 1, "--max-groups", 1, "--resume"]
     repeated = run([*omitted, "--backend", "gpu", "--device", 2147483647])
-    assert plan(repeated) == {**opted_preview, "profile_input": "saved job"}
+    assert same_saved_plan(opted_preview, plan(repeated))
     assert metrics(repeated)["generated_members"] == 0
     assert snapshot(opted) == before
     run([*omitted, "--group-members", 3], 1)
@@ -730,7 +745,7 @@ def check(args, root):
     before = snapshot(multiple)
     repeated = run([*command, "--resume", "--backend", "gpu", "--device", 2147483647])
     assert metrics(repeated)["generated_members"] == 0 and snapshot(multiple) == before
-    assert plan(repeated) == {**saved_plan, "profile_input": "saved job"}
+    assert same_saved_plan(saved_plan, plan(repeated))
     results["recovery"].append("planned multi-group fill, terminal partial and producer-free no-op")
 
     # Preview and apply must reserve the same manifest space. Resume with no
@@ -766,13 +781,13 @@ def check(args, root):
                          "--group-members", 1, "--max-total-members", 1,
                          "--max-groups", 1, "--construction", "incremental"]
         mixed_plan = plan(run([*mixed_command, "--plan-only"]))
-        run([*mixed_command, *keys], 86, "published")
+        run([*mixed_command, *keys], 86, "publication-renamed")
         completed = {path: digest(path) for directory in mixed for path in outputs(directory)
                      if path.read_bytes()[4] == 2}
         assert len(completed) == 1
         result = run([*mixed_command, *keys, "--resume"])
         bounded(metrics(result), mixed, args.max_ram)
-        assert plan(result) == {**mixed_plan, "profile_input": "saved job"}
+        assert same_saved_plan(mixed_plan, plan(result))
         assert all(digest(path) == saved for path, saved in completed.items())
         assert metrics(result)["generated_members"] > 0
         assert not list(scratch.iterdir())
@@ -958,7 +973,7 @@ def check(args, root):
     for point in ("farm-extent-all-staged", "farm-extent-one-published", "farm-extent-published"):
         interrupted = directories(point, 2)
         recovery_command = [args.plotter, "fill", *interrupted, "--compute", "off", "--json", *keys, *construction,
-                            "--max-total-members", 2, "--max-groups", 2]
+                            "--max-total-members", 2, "--max-groups", 2, "--destination-temp", "off"]
         forecast = plan(run([*recovery_command, "--plan-only"]))
         assert forecast["fill_policy"] == "capacity-with-joint-admission", forecast
         published = [farming_record(directory, "grow-farm.plan") for directory in interrupted]
@@ -1016,7 +1031,7 @@ def check(args, root):
         if point in ("farm-progress-renamed", "farm-progress-published"):
             # Replace an existing journal after native work has committed;
             # the staged case above also covers first journal creation.
-            run(continuation, 86, "published")
+            run(continuation, 86, "publication-renamed")
             committed = {path: (digest(path), path.stat().st_ino)
                          for directory in interrupted for path in outputs(directory)}
             assert committed, "native publication interruption committed no ordinary file"
@@ -1061,7 +1076,7 @@ def main():
     parser.add_argument("plotter", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--backend", choices=("cpu", "gpu", "auto"), default="cpu")
-    parser.add_argument("--max-host-ram", type=int, default=536870912)
+    parser.add_argument("--max-host-ram", dest="max_ram", type=int, default=536870912)
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--results", type=Path)
     parser.add_argument("--replacement-grow", type=Path,

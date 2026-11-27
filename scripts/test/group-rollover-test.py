@@ -64,11 +64,10 @@ def clone(source, target):
     return target
 
 
-def check_memberships(args, directory):
+def check_memberships(args, directory, historical=False):
     counts = []
     ids = []
     for ordinal, path in enumerate(outputs(directory)):
-        assert path.name == f"grow-group-{ordinal:020d}.gplot"
         with path.open("rb") as file:
             magic, version, group, k, strength, count, meta, index, memo_size = HEADER.unpack(
                 file.read(HEADER.size))
@@ -79,8 +78,10 @@ def check_memberships(args, directory):
         # derivation, then ask its existing group tool for the identity.
         subseed = hashlib.sha256(bytes.fromhex(SEED) + ordinal.to_bytes(8, "little")).hexdigest()
         expected = run([args.reference, "prepare", 18, 2, 7, count],
-                       input=f"{subseed} {FARMER} {POOL}\n").stdout.splitlines()[0].split()
-        assert [group.hex(), memo.hex()] == expected, "rollover identity differs from key derivation"
+                       input=f"{subseed} {FARMER} {POOL}\n").stdout.splitlines()
+        assert [group.hex(), memo.hex()] == expected[0].split(), "rollover identity differs from key derivation"
+        assert path.name == f"grow-group-{ordinal:020d}-p{expected[1]}.gplot" or (
+            historical and path.name == f"grow-group-{ordinal:020d}.gplot"), path
         assert path.stat().st_mode & 0o777 == 0o600
         assert path.stat().st_nlink == 1
         ids.append(group)
@@ -132,14 +133,16 @@ def check_pending_pairs(args, root):
               "--capacity-bytes", 67108864, "--construction", "external"]
     root.mkdir(mode=0o700)
 
-    def stage_next(directory, scratch, ordinal, point, identity_ordinal=None):
+    def stage_next(directory, scratch, ordinal, point, identity_ordinal=None, count=1):
         index = ordinal if identity_ordinal is None else identity_ordinal
         subseed = hashlib.sha256(bytes.fromhex(SEED) + index.to_bytes(8, "little")).hexdigest()
         identity = run([args.reference, "prepare", 18, 2, 7, 1],
                        input=f"{subseed} {FARMER} {POOL}\n").stdout.splitlines()[0].split()
+        if point == "external-run-after-checkpoint":
+            point += f":{count}"
         run([args.grow, directory / f"grow-group-{ordinal:020d}.gplot", "--group-id", identity[0],
              "--memo", identity[1], "--k", 18, "--strength", 2, "--collection", 7,
-             "--max-members", 1, "--batch-members", 1, "--construction", "external",
+             "--max-members", count + 1, "--batch-members", 1, "--construction", "external",
              "--temp-dir", scratch, "--backend", "cpu", "--workers", 1,
              "--capacity-bytes", 33554432, "--max-host-ram", args.max_ram], code=86, point=point)
 
@@ -152,8 +155,9 @@ def check_pending_pairs(args, root):
         current.mkdir(mode=0o700)
         future = work / "next-scratch"
         future.mkdir(mode=0o700)
-        run([*common, directory, "--max-total-members", members, "--temp-dir", current],
-            code=86, point="external-run-after-checkpoint")
+        # The extra unstarted member keeps the acknowledged prefix at a run
+        # checkpoint before the terminal batch can pack directly to the target.
+        stage_next(directory, current, 0, "external-run-after-checkpoint", count=members)
         stage_next(directory, future, 1, next_point, 9 if wrong else None)
         if third:
             extra = work / "third-scratch"
@@ -181,7 +185,7 @@ def check_pending_pairs(args, root):
         assert result["groups"] == 2 and result["members"] == 4 and result["recovered"], result
         assert result["peak_modeled_bytes"] <= args.max_ram, result
         assert result["accounted_file_bytes"] <= result["capacity_bytes"], result
-        assert check_memberships(args, directory) == [2, 2]
+        assert check_memberships(args, directory, historical=True) == [2, 2]
         assert [digest(path) for path in outputs(directory)] == expected
         checked.append(case + " adjacent durable successor resumes after full pending prefix")
     for case, options in (
@@ -456,7 +460,7 @@ def main():
     parser.add_argument("plotter", type=Path)
     parser.add_argument("reference", type=Path)
     parser.add_argument("--backend", choices=("cpu", "gpu"), default="cpu")
-    parser.add_argument("--max-host-ram", type=int, default=536870912)
+    parser.add_argument("--max-host-ram", dest="max_ram", type=int, default=536870912)
     parser.add_argument("--work-dir", type=Path)
     parser.add_argument("--modes", nargs="+", choices=("default", "staged-raw", "staged-compact", "merged-raw", "merged-compact"),
                         default=["default"], help="opt-in retained-member and same-file staging integration checks")

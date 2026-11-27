@@ -218,6 +218,7 @@ struct ReplotReview
     std::optional<ReplotVerification> verification;
     bool directory_confirmation = false;
     bool gplot_publications = false;
+    bool batch_publications = false;
 };
 inline uint64_t replot_native_root_memory(ReplotReview const& review)
 {
@@ -233,6 +234,7 @@ inline void validate_replot_review(ReplotReview const& review)
 {
     if (review.verification) validate_replot_verification(*review.verification);
     require(!review.gplot_publications || review.verification.has_value(), "current migration publications require an explicit verification policy");
+    require(!review.batch_publications || review.gplot_publications, "batch publication names require a .gplot review");
     require(!review.directory_confirmation || review.verification.has_value(), "directory confirmation requires an explicit verification policy");
     auto const& state = review.farm;
     require(state.version == 6 && state.fixed_extent && !state.capacity_fill && state.estimate.feasible &&
@@ -299,7 +301,8 @@ inline std::string replot_review_text(ReplotReview const& review)
 {
     validate_replot_review(review);
     std::ostringstream out;
-    out << (review.gplot_publications ? "ordinary-group-replot-review-v5\n" : review.directory_confirmation ? "ordinary-group-replot-review-v4\n" :
+    out << (review.batch_publications ? "ordinary-group-replot-review-v6\n" : review.gplot_publications ? "ordinary-group-replot-review-v5\n" :
+        review.directory_confirmation ? "ordinary-group-replot-review-v4\n" :
         review.verification ? "ordinary-group-replot-review-v3\n" : review.owned_roots.empty() ? "ordinary-group-replot-review-v1\n" : "ordinary-group-replot-review-v2\n") << std::quoted(review.inventory_json) << '\n'
         << std::quoted(review.resources_json) << '\n' << std::quoted(farming_state_text(review.farm, true)) << '\n'
         << review.reclaim_before_bytes << ' ' << review.memory_limit_bytes << ' ' << review.sources.size();
@@ -332,10 +335,12 @@ inline ReplotReview parse_replot_review(std::string const& body, uint64_t memory
     require(body.size() < memory_limit / 16, "replot review exceeds its parsing memory budget");
     std::istringstream in(body); std::string version, farm; std::getline(in, version);
     require(version == "ordinary-group-replot-review-v1" || version == "ordinary-group-replot-review-v2" ||
-        version == "ordinary-group-replot-review-v3" || version == "ordinary-group-replot-review-v4" || version == "ordinary-group-replot-review-v5", "expected a saved replot review");
+        version == "ordinary-group-replot-review-v3" || version == "ordinary-group-replot-review-v4" || version == "ordinary-group-replot-review-v5" ||
+        version == "ordinary-group-replot-review-v6", "expected a saved replot review");
     ReplotReview result; size_t count = 0;
     result.directory_confirmation = version == "ordinary-group-replot-review-v4";
-    result.gplot_publications = version == "ordinary-group-replot-review-v5";
+    result.batch_publications = version == "ordinary-group-replot-review-v6";
+    result.gplot_publications = version == "ordinary-group-replot-review-v5" || result.batch_publications;
     bool const explicit_verification = version == "ordinary-group-replot-review-v3" || result.directory_confirmation || result.gplot_publications;
     in >> std::quoted(result.inventory_json) >> std::quoted(result.resources_json) >> std::quoted(farm)
         >> result.reclaim_before_bytes >> result.memory_limit_bytes >> count;
@@ -441,7 +446,7 @@ inline std::string replot_revalidation_text(ReplotRevalidation const& value)
         "invalid reviewed replot revalidation");
     require(value.origin_review.starts_with("ordinary-group-replot-review-v1\n") || value.origin_review.starts_with("ordinary-group-replot-review-v2\n") ||
         value.origin_review.starts_with("ordinary-group-replot-review-v3\n") || value.origin_review.starts_with("ordinary-group-replot-review-v4\n") ||
-        value.origin_review.starts_with("ordinary-group-replot-review-v5\n"),
+        value.origin_review.starts_with("ordinary-group-replot-review-v5\n") || value.origin_review.starts_with("ordinary-group-replot-review-v6\n"),
         "revalidation must embed one original review, never a nested successor");
     require(value.readers.size() <= 1024, "revalidation reader observations exceed their root bound");
     std::set<uint64_t> roots;

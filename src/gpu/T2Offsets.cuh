@@ -9,12 +9,26 @@
 
 #include "gpu/AesHashGpu.cuh"
 
+#include <algorithm>
 #include <cstdint>
 
 #include "gpu/CudaHalfShim.hpp"
 #include <sycl/sycl.hpp>
 
 namespace pos2gpu {
+
+// The single-kernel T2 and T3 grids put one bucket on each grid-Y row.
+// CUDA permits 65535 rows per launch. Preserve the output cursor across
+// launches when the requested strength spans more buckets.
+template<class Submit>
+void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, Submit submit)
+{
+    while (begin < end) {
+        uint32_t const count = std::min(end - begin, uint32_t{65535});
+        q.submit([&](sycl::handler& h) { submit(h, begin, count); }).wait();
+        begin += count;
+    }
+}
 
 void launch_t2_compute_bucket_offsets(
     uint32_t const* d_sorted_mi,

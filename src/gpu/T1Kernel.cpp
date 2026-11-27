@@ -51,9 +51,6 @@ struct T1Derived {
     uint32_t num_sections;
     uint32_t num_match_keys;
     uint32_t num_buckets;
-    uint64_t fine_entries;
-    size_t   bucket_bytes;
-    size_t   fine_bytes;
     size_t   temp_needed;
     uint32_t target_mask;
     uint64_t l_count_max;
@@ -68,11 +65,7 @@ T1Derived derive_t1(T1MatchParams const& params)
     d.num_sections    = 1u << params.num_section_bits;
     d.num_match_keys  = 1u << params.num_match_key_bits;
     d.num_buckets     = d.num_sections * d.num_match_keys;
-    uint64_t const fine_count = 1ull << params.fine_bits;
-    d.fine_entries    = uint64_t(d.num_buckets) * fine_count + 1;
-    d.bucket_bytes    = sizeof(uint64_t) * (d.num_buckets + 1);
-    d.fine_bytes      = sizeof(uint64_t) * d.fine_entries;
-    d.temp_needed     = d.bucket_bytes + d.fine_bytes;
+    d.temp_needed     = match_index_bytes(d.num_buckets, params.fine_bits);
     d.target_mask     = (params.num_match_target_bits >= 32)
                           ? 0xFFFFFFFFu
                           : ((1u << params.num_match_target_bits) - 1u);

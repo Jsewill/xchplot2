@@ -194,11 +194,12 @@ int main() try
             require(text.starts_with("ordinary-group-replot-review-v3\n") && replot_review_text(parse_replot_review(text, 64 * mib)) == text,
                 "explicit structural policy lost its canonical review representation");
             structural.gplot_publications = true;
-            for (bool directory : {false, true})
+            for (bool batch_names : {false, true}) for (bool directory : {false, true})
             {
-                structural.directory_confirmation = directory;
+                structural.batch_publications = batch_names; structural.directory_confirmation = directory;
                 auto const current = replot_review_text(structural); auto parsed = parse_replot_review(current, 64 * mib);
-                require(current.starts_with("ordinary-group-replot-review-v5\n") && parsed.gplot_publications &&
+                require(current.starts_with(batch_names ? "ordinary-group-replot-review-v6\n" : "ordinary-group-replot-review-v5\n") &&
+                    parsed.gplot_publications && parsed.batch_publications == batch_names &&
                     parsed.directory_confirmation == directory && replot_review_text(parsed) == current, "current review lost its publication naming or confirmation policy");
             }
             auto const legacy_text = replot_review_text(review);

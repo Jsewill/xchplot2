@@ -136,21 +136,21 @@ struct FreePinned
 using PinnedU64 = std::unique_ptr<uint64_t, FreePinned<uint64_t, pos2gpu::streaming_free_pinned_uint64>>;
 using PinnedU32 = std::unique_ptr<uint32_t, FreePinned<uint32_t, pos2gpu::streaming_free_pinned_uint32>>;
 
-uint64_t device_peak(int k, std::string const& tier)
+uint64_t device_peak(int k, int strength, std::string const& tier)
 {
-    if (tier == "plain") return pos2gpu::streaming_plain_peak_bytes(k);
-    if (tier == "compact") return pos2gpu::streaming_peak_bytes(k);
-    if (tier == "minimal") return pos2gpu::streaming_minimal_peak_bytes(k);
-    if (tier == "tiny") return pos2gpu::streaming_tiny_peak_bytes(k);
-    return pos2gpu::streaming_pinned_peak_bytes(k);
+    if (tier == "plain") return pos2gpu::streaming_plain_peak_bytes(k, strength);
+    if (tier == "compact") return pos2gpu::streaming_peak_bytes(k, strength);
+    if (tier == "minimal") return pos2gpu::streaming_minimal_peak_bytes(k, strength);
+    if (tier == "tiny") return pos2gpu::streaming_tiny_peak_bytes(k, strength);
+    return pos2gpu::streaming_pinned_peak_bytes(k, strength);
 }
 
-uint64_t host_peak(int k, std::string const& tier)
+uint64_t host_peak(int k, int strength, std::string const& tier)
 {
     if (tier == "pool" || tier == "plain") return pos2gpu::streaming_plain_host_bytes(k);
     if (tier == "compact") return pos2gpu::streaming_compact_host_bytes(k);
-    if (tier == "minimal") return pos2gpu::streaming_minimal_host_bytes(k);
-    return pos2gpu::streaming_tiny_host_bytes(k);
+    if (tier == "minimal") return pos2gpu::streaming_minimal_host_bytes(k, strength);
+    return pos2gpu::streaming_tiny_host_bytes(k, strength);
 }
 // The mandatory floor includes lazy tables and the same margin as preflight.
 // Candidate scratch can also use smaller runtime allocations below its full
@@ -327,10 +327,10 @@ struct GpuProducer::Impl
             for (char const* candidate : {"plain", "compact", "minimal", "tiny"})
             {
                 selected = candidate;
-                if (pos2gpu::vram_fits(memory.free_bytes, device_peak(k, selected), margin)) break;
+                if (pos2gpu::vram_fits(memory.free_bytes, device_peak(k, strength, selected), margin)) break;
             }
         }
-        auto const required = device_peak(k, selected);
+        auto const required = device_peak(k, strength, selected);
         if (!pos2gpu::vram_fits(memory.free_bytes, required, margin))
             throw pos2gpu::InsufficientVramError("GPU growth tier peak plus VRAM buffer exceeds free device memory");
         base_device_floor = required + margin;
@@ -540,7 +540,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     for (auto tier : {"plain", "compact", "minimal", "tiny", "pinned"})
         if (options.tier == tier || (options.tier == "auto" && std::string_view(tier) != "pinned"))
         {
-            append(tier, device_peak(k, tier), std::max(host_peak(k, tier), adapter_host_bytes + capacity * sizeof(uint64_t)));
+            append(tier, device_peak(k, strength, tier), std::max(host_peak(k, strength, tier), adapter_host_bytes + capacity * sizeof(uint64_t)));
             if (current && !result.empty()) break;
         }
     return result;
@@ -603,7 +603,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
     }
     // Production host estimates include rotating drains and compression/index
     // scratch. Keep that conservative bound for borrowed generation as well.
-    return std::max(host_peak(impl_->k, impl_->selected), planned);
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
@@ -615,7 +615,7 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     // The production bound also includes host-sort buffers and cached streaming
     // tables. Do not subtract them or claim the device-sort output saving for
     // the tiny/pinned host-sort paths.
-    return std::max(host_peak(impl_->k, impl_->selected), retained) + window;
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), retained) + window;
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
 uint64_t GpuProducer::locked_host_output_bytes() const

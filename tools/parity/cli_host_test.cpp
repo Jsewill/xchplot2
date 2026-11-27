@@ -914,7 +914,9 @@ int main(int argc, char** argv)
     assert(cli({"plan", dir.string(), "--config", config.string(), "@" + argfile.string()}) == 0);
     assert(last_group_options.plan_only && last_group_options.group_members == 3 && last_group_options.max_ram == 768ull * 1024 * 1024);
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "all"}) == 0);
-    assert(last_group_options.devices == "all" && last_group_options.backend == "cpu");
+    assert(last_group_options.devices == "all" && last_group_options.backend == "cpu" &&
+        last_group_options.compute_requested_backend == "auto");
+    assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "gpu", "--compute", "off"}) != 0);
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "cpu,cpu"}) == 0);
     assert(last_group_options.backend == "cpu");
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "all", "--backend", "gpu", "--device", "2"}) == 0);

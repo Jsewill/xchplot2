@@ -91,14 +91,21 @@ void failed_successor_publication(grow_controller_test::Arguments args, fs::path
     args.capacity = uint64_t(256) << 20; args.headroom = 0; args.farming_detect_local = false;
     args.farming_max_eligible_groups = 16; args.pool_output = "packed"; args.pool_codec_ram = 0;
     args.pool_owner = "failed-successor";
-    auto const destination = args.target, first = group_path(destination, 0);
+    auto const destination = args.target;
+    auto published = [](fs::path const& directory, uint64_t ordinal) -> fs::path
+    {
+        for (auto const& file : fs::directory_iterator(directory))
+            if (auto const name = farming_publication_name(file_io::path_text(file.path().filename()));
+                name && name->ordinal == ordinal && !name->member.empty()) return file.path();
+        return {};
+    };
     auto const worker = original.status().identity;
     std::atomic<unsigned> selected{0}, before_publication{0}, after_publication{0};
     args.compute_admit_task = [&](WorkerTaskAdmission const& admission)
     {
         auto const attempt = ++selected;
         if (attempt == 1) return;
-        if (fs::exists(first))
+        if (!published(destination, 0).empty())
         {
             // A short predecessor write can finish before a speculative grant.
             auto const expected = before_publication ? survivor.status().identity : worker;
@@ -130,7 +137,7 @@ void failed_successor_publication(grow_controller_test::Arguments args, fs::path
     args.target = root / "ordinary-successor"; fs::create_directory(args.target);
     require(run_farming(args) == 0, "ordinary successor reference failed");
     for (unsigned i = 0; i < 2; ++i)
-        require(contents(group_path(destination, i)) == contents(group_path(args.target, i)),
+        require(contents(published(destination, i)) == contents(published(args.target, i)),
             "a failed speculative receipt changed the canonical published prefix");
 
     WorkerCancellation expired; expired.deadline = std::chrono::steady_clock::now();
@@ -225,8 +232,8 @@ void concurrent_writer_publication(grow_controller_test::Arguments args, fs::pat
     worker_detail::CpuLimit limit(1);
     for (auto const& lane : state.directories)
     {
-        auto const directory = file_io::native_path(lane.directory), actual = group_path(directory, 0);
         auto const requested = farming_identity(keys, state, lane, 0);
+        auto const directory = file_io::native_path(lane.directory), actual = member_group_path(directory, 0, requested);
         std::vector<std::vector<uint64_t>> raw;
         for (uint16_t i = 0; i < args.group_members; ++i)
             raw.push_back(worker_original_reference(requested.params.get_k(), requested.params.get_strength(),

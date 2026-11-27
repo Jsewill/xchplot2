@@ -299,10 +299,11 @@ Shared-memory counters include CPU and cache activity,
 so `vram` and `physical` reject them. A runtime allocation cap does not qualify
 as a physical dedicated VRAM capacity.
 
-Every suite also compares two k=18 raw-member vectors against CPU output on each
-selected tier and spill variant: strength 3 with an all-`ff` group ID, maximum
-index/collection (65535/255), and a patterned 255-byte memo; strength 4 with a
-group ID containing bytes `00` through `1f` and index/collection 1/1. Each path must
+Every suite also compares three k=18 raw-member vectors against CPU output on each
+selected tier and spill variant. Strength 3 uses an all-`ff` group ID, maximum
+index/collection (65535/255), and a patterned 255-byte memo. Strength 4 uses a
+group ID containing bytes `00` through `1f` and index/collection 1/1. Strength 9
+exercises the smaller match index required at this test size. Each path must
 report positive solved full proofs. The summary records vector parameters,
 reference hashes, and proof counts. Production k=28 checks and original log
 names remain intact. The baseline writes an official single-member `.gplot`; the boundary
@@ -348,7 +349,9 @@ runs, including AMD and Intel:
 Keep entries for the capacities and vendors you intend to certify. Missing
 runner labels leave jobs queued; no GPU or a wrong backend fails the job.
 Physical capacity comes from the device inventory, so a software-capped 24 GiB
-GPU cannot pass a 2 GiB lane. A physical card with no fitting k=28 tier fails.
+GPU cannot pass a 2 GiB lane. The lane requires enough free VRAM for every
+k=28 tier that fits the card's physical capacity. A card with no fitting
+tier fails.
 
 Install the project's build dependencies before registering runners: CMake
 3.24+, a supported C++ compiler, Rust, Python 3.11+, and the matching GPU

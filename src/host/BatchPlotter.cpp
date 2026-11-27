@@ -1743,11 +1743,11 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
         // explicit peer of Tiny; every selection, including overrides, must fit.
         {
             auto const mem            = query_device_memory();
-            size_t const plain_peak   = streaming_plain_peak_bytes(pool_k);
-            size_t const compact_peak = streaming_peak_bytes(pool_k);
-            size_t const minimal_peak = streaming_minimal_peak_bytes(pool_k);
-            size_t const tiny_peak    = streaming_tiny_peak_bytes(pool_k);
-            size_t const pinned_peak  = streaming_pinned_peak_bytes(pool_k);
+            size_t const plain_peak   = streaming_plain_peak_bytes(pool_k, pool_strength);
+            size_t const compact_peak = streaming_peak_bytes(pool_k, pool_strength);
+            size_t const minimal_peak = streaming_minimal_peak_bytes(pool_k, pool_strength);
+            size_t const tiny_peak    = streaming_tiny_peak_bytes(pool_k, pool_strength);
+            size_t const pinned_peak  = streaming_pinned_peak_bytes(pool_k, pool_strength);
             size_t const margin       = vram_safety_margin();
             auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
 
@@ -1804,17 +1804,17 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             // These are estimates. host_pinned_reserve_check() at each
             // allocation is the mechanism that actually keeps the host alive;
             // this exists to fail before the setup cost rather than during it.
-            auto const host_need = [pool_k](Tier t) -> size_t {
+            auto const host_need = [pool_k, pool_strength](Tier t) -> size_t {
                 switch (t) {
                     case Tier::Plain:   return streaming_plain_host_bytes(pool_k);
                     case Tier::Compact: return streaming_compact_host_bytes(pool_k);
-                    case Tier::Minimal: return streaming_minimal_host_bytes(pool_k);
+                    case Tier::Minimal: return streaming_minimal_host_bytes(pool_k, pool_strength);
                     // Pinned shares tiny_mode's host-park behaviour, so it
                     // carries tiny's host cost too.
                     case Tier::Tiny:
                     case Tier::Pinned:  break;
                 }
-                return streaming_tiny_host_bytes(pool_k);
+                return streaming_tiny_host_bytes(pool_k, pool_strength);
             };
             auto const configured_host_need = [&](Tier which) {
                 return host_bytes_with_drain_slots(host_need(which), cap_entries,
@@ -3494,16 +3494,16 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        std::vector<std::string>* rejected)
 {
     validate_plot_parameters(k, strength);
-    std::vector<int> device_ids;
+    std::vector<int> device_ids = opts.device_ids;
     if (opts.use_all_devices) {
-        // "gpu"/"all" means every card fit for AUTOMATIC dispatch -- the tiny
-        // integrated GPUs (a 1-CU iGPU) are filtered out here so a plot never
-        // lands on one. The explicit --devices <index> branch below is verbatim
-        // and bypasses this, so such a device stays deliberately targetable.
-        device_ids = sycl_backend::auto_dispatchable_indices();
-    } else if (!opts.device_ids.empty()) {
-        device_ids = opts.device_ids;
+        // A named index can opt a device into a mixed selector even when
+        // automatic dispatch skips it. An overlapping index gets one worker.
+        for (int id : sycl_backend::auto_dispatchable_indices())
+            if (std::find(device_ids.begin(), device_ids.end(), id) == device_ids.end()) device_ids.push_back(id);
+        std::sort(device_ids.begin(), device_ids.end());
     }
+    if (opts.devices_specified && !opts.use_all_devices && device_ids.empty() && !opts.cpu_selected())
+        throw std::invalid_argument("no local devices selected");
 
     // Zero-config (no --devices and not --devices all) historically means "the
     // one default GPU, on the single-worker fast path" — signalled by leaving the
@@ -3552,7 +3552,7 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // back to, and the original failure is a better message than "dropped".
     if (strategy == BatchStrategy::WorkQueue && !device_ids.empty() &&
         (device_ids.size() > 1 || opts.cpu_selected())) {
-        auto budget = [k](int id, StreamingTier tier) {
+        auto budget = [k, strength](int id, StreamingTier tier) {
             sycl_backend::set_current_device_id(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
             if (plot_runtime_options().check_vram.value_or(false)) {
@@ -3560,7 +3560,7 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                 if (!device_memory_probe(id, free, total, true))
                     throw std::runtime_error("no dedicated-memory measurement for --check-vram on");
             }
-            return std::pair{mem.free_bytes, streaming_tier_peak_bytes(k, tier)};
+            return std::pair{mem.free_bytes, streaming_tier_peak_bytes(k, tier, strength)};
         };
         std::vector<std::string> dropped;
         device_ids = usable_batch_devices(opts, device_ids, budget, &dropped);

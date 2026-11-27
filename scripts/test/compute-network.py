@@ -540,7 +540,7 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
                 if worker_node.poll(gpu_worker) is not None or time.monotonic() >= ready_until:
                     raise RuntimeError("GPU worker did not become ready:\n" + output)
                 time.sleep(1)
-            job = nodes[1].start("remote-gpu", *plot_options(nodes[1], "remote-gpu", device="gpu0"),
+            job = nodes[1].start("remote-gpu", *plot_options(nodes[1], "remote-gpu", device="gpu"),
                                  "--compute-local", "off", "--compute-timeout-ms", 600000,
                                  "--compute-socket-timeout-ms", 60000)
             compare(nodes[1], nodes[1].finish(job, timeout=900), 1,

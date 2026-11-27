@@ -8,6 +8,7 @@
 #include "host/PlotRuntimeOptions.hpp"
 #include "gpu/MatchKernelCommon.cuh"
 #include "gpu/SyclBackend.hpp"
+#include "gpu/T2Offsets.cuh"
 #include "gpu/T3Offsets.cuh"
 #include "host/PoolSizing.hpp"
 
@@ -542,7 +543,6 @@ void launch_t3_match_all_buckets(
 {
     (void)num_buckets;  // only the [begin, end) sub-range is iterated
     if (bucket_end <= bucket_begin) return;
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
@@ -575,13 +575,13 @@ void launch_t3_match_all_buckets(
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
-    q.submit([&](sycl::handler& h) {
+    submit_match_buckets(q, bucket_begin, bucket_end, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         sycl::local_accessor<uint32_t, 1> sT_local{
             sycl::range<1>{4 * 256}, h};
 
         h.parallel_for(
             sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
+                sycl::range<2>{ static_cast<size_t>(count),
                                 blocks_x * threads },
                 sycl::range<2>{ 1, threads }
             },
@@ -594,7 +594,7 @@ void launch_t3_match_all_buckets(
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                uint32_t bucket_id   = bucket_begin + static_cast<uint32_t>(it.get_group(0));
+                uint32_t bucket_id   = first + static_cast<uint32_t>(it.get_group(0));
                 uint32_t section_l   = bucket_id / num_match_keys;
                 uint32_t match_key_r = bucket_id % num_match_keys;
 
@@ -654,7 +654,7 @@ void launch_t3_match_all_buckets(
                     d_out_pairings[out_idx] = p;
                 }
             });
-    }).wait();
+    });
 }
 
 void launch_t3_match_section_pair(
@@ -686,7 +686,6 @@ void launch_t3_match_section_pair(
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
@@ -715,13 +714,13 @@ void launch_t3_match_section_pair(
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
-    q.submit([&](sycl::handler& h) {
+    submit_match_buckets(q, bucket_begin, bucket_end, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         sycl::local_accessor<uint32_t, 1> sT_local{
             sycl::range<1>{4 * 256}, h};
 
         h.parallel_for(
             sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
+                sycl::range<2>{ static_cast<size_t>(count),
                                 blocks_x * threads },
                 sycl::range<2>{ 1, threads }
             },
@@ -734,7 +733,7 @@ void launch_t3_match_section_pair(
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                uint32_t bucket_id   = bucket_begin + static_cast<uint32_t>(it.get_group(0));
+                uint32_t bucket_id   = first + static_cast<uint32_t>(it.get_group(0));
                 uint32_t section_l   = bucket_id / num_match_keys;
                 uint32_t match_key_r = bucket_id % num_match_keys;
 
@@ -796,7 +795,7 @@ void launch_t3_match_section_pair(
                     d_out_pairings[out_idx] = p;
                 }
             });
-    }).wait();
+    });
 }
 
 void launch_t3_match_section_pair_split(
@@ -829,7 +828,6 @@ void launch_t3_match_section_pair_split(
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
@@ -840,13 +838,13 @@ void launch_t3_match_section_pair_split(
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
-    q.submit([&](sycl::handler& h) {
+    submit_match_buckets(q, bucket_begin, bucket_end, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         sycl::local_accessor<uint32_t, 1> sT_local{
             sycl::range<1>{4 * 256}, h};
 
         h.parallel_for(
             sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
+                sycl::range<2>{ static_cast<size_t>(count),
                                 blocks_x * threads },
                 sycl::range<2>{ 1, threads }
             },
@@ -859,7 +857,7 @@ void launch_t3_match_section_pair_split(
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                uint32_t bucket_id   = bucket_begin + static_cast<uint32_t>(it.get_group(0));
+                uint32_t bucket_id   = first + static_cast<uint32_t>(it.get_group(0));
                 uint32_t section_l   = bucket_id / num_match_keys;
                 uint32_t match_key_r = bucket_id % num_match_keys;
 
@@ -929,7 +927,7 @@ void launch_t3_match_section_pair_split(
                     d_out_pairings[out_idx] = p;
                 }
             });
-    }).wait();
+    });
 }
 
 } // namespace pos2gpu

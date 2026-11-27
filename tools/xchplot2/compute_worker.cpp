@@ -195,7 +195,7 @@ void prepare_worker(WorkerOptions& options, pool::ComputeDefaults const* machine
         local = worker_defaults(local, options.offers);
 #endif
         config.backend = local.backend; config.idle_only = local.idle_only;
-        config.max_brokers = options.brokers_set ? std::min<size_t>(config.max_brokers, local.max_brokers) : local.max_brokers;
+        if (!options.brokers_set) config.max_brokers = local.max_brokers;
         config.capacity = {local.cpus, local.slots ? local.slots : 1, local.host_bytes, local.gpu_bytes};
         if (!route.empty()) config.brokers.insert(config.brokers.begin(), pool::parse_endpoint(route));
         if (config.listen.host.empty()) config.listen = {"::", local.worker_port};
@@ -338,8 +338,7 @@ struct JoinOptions
 
 bool saved_setting(std::string const& key)
 {
-    return key == "--max-brokers" || key == "--worker-port" ||
-        key == "--interface" || key == "--discovery" || key == "--join-policy";
+    return key == "--worker-port" || key == "--interface" || key == "--discovery" || key == "--join-policy";
 }
 WorkerOptions worker_options(std::vector<std::string> const& arguments)
 {
@@ -586,11 +585,7 @@ int pos2gpu::run_compute_worker(int argc, char** argv) try
         }
         else if (key == "--name") options.name = std::move(value);
         else if (key == "--broker") options.brokers.push_back(std::move(value));
-        else if (saved_setting(key))
-        {
-            if (key == "--max-brokers") options.advanced.emplace_back(key, value);
-            options.settings.emplace_back(key, std::move(value));
-        }
+        else if (saved_setting(key)) options.settings.emplace_back(key, std::move(value));
         else
         {
             if (key == "--chia-root")

@@ -231,7 +231,8 @@ int fake_adapter(int argc, char** argv)
     if (mode == "flood") { for (unsigned i = 0; i < 65536; ++i) std::cout << "private-memo-must-never-be-logged\n"; return 1; }
     if (mode == "failed") { std::cout << "private-memo-must-never-be-logged"; return 1; }
     if (argc == 4 && std::string_view(argv[3]) == "version") { std::cout << "fixture-native-1\n"; return 0; }
-    std::string endpoint = argv[argc - 1];
+    if (argc < 6) return 2;
+    std::string endpoint = argv[5];
     auto const root = fs::path(argv[2]); std::string const service = argv[4];
     auto flag = [&](char const* name) { return fs::exists(root / name); };
     if (endpoint == "get_version")
@@ -298,7 +299,15 @@ int fake_adapter(int argc, char** argv)
         }
         std::cout << "]}";
     }
-    else if (endpoint == "get_constants") std::cout << "{\"success\":true,\"constants\":{\"GENESIS_CHALLENGE\":\"" << std::string(64, 'a') << "\",\"HARD_FORK2_HEIGHT\":100,\"MIN_PLOT_STRENGTH\":2,\"MAX_PLOT_STRENGTH\":17,\"PLOT_SIZE_V2\":28}}";
+    else if (endpoint == "get_constants")
+    {
+        std::cout << "{\"success\":true,\"constants\":{\"GENESIS_CHALLENGE\":\"" << std::string(64, 'a')
+            << "\",\"HARD_FORK2_HEIGHT\":100,\"MIN_PLOT_STRENGTH\":2,\"MAX_PLOT_STRENGTH\":17,\"PLOT_SIZE_V2\":28";
+        if (!flag("missing-filter-schedule"))
+            std::cout << ",\"NUMBER_ZERO_BITS_PLOT_FILTER_V2\":9,\"PLOT_FILTER_V2_RELATIVE_HEIGHT\":[90,80,70,60,50,40,30,20,"
+                << (flag("zero-offset") ? 0 : 10) << ']';
+        std::cout << "}}";
+    }
     else if (endpoint == "get_plots")
     {
         if (auto const* delay = std::getenv("XCHPLOT2_INVENTORY_TEST_RPC_DELAY_MS"))
@@ -310,11 +319,25 @@ int fake_adapter(int argc, char** argv)
         if (flag("retirement-version-change")) { std::ofstream changed(root / "version"); changed << "fixture-native-2"; }
         if (flag("retirement-config-change")) { std::ofstream changed(root / "config/config.yaml", std::ios::app); changed << "# changed during registry query\n"; }
     }
-    else if (endpoint == "get_blockchain_state")
+    else if (endpoint == "get_blockchain_state" || endpoint == "get_block_record_by_height")
     {
-        bool const inactive = fs::exists(fs::path(argv[2]) / "inactive");
-        std::cout << "{\"success\":true,\"blockchain_state\":{\"sync\":{\"synced\":" << (flag("unsynced") ? "false" : "true") << ",\"sync_mode\":false},\"peak\":{\"prev_transaction_block_height\":"
-            << (inactive ? 99 : 101) << ",\"timestamp\":" << std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) << "}}}";
+        uint32_t transaction = flag("inactive") ? 99 : 101;
+        if (std::ifstream input{root / "last-transaction-height"}) input >> transaction;
+        auto const timestamp = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        if (endpoint == "get_block_record_by_height")
+        {
+            if (argc != 7 || argv[6] != "{\"height\":" + std::to_string(transaction) + '}') return 2;
+            std::cout << "{\"success\":true,\"block_record\":{\"height\":" << transaction
+                << ",\"timestamp\":" << (flag("stale-transaction") ? 0 : timestamp) << "}}";
+        }
+        else
+        {
+            bool const nontransaction = flag("nontransaction-peak");
+            std::cout << "{\"success\":true,\"blockchain_state\":{\"sync\":{\"synced\":" << (flag("unsynced") ? "false" : "true")
+                << ",\"sync_mode\":false},\"peak\":{\"height\":" << (nontransaction ? transaction + 2 : transaction)
+                << ",\"prev_transaction_block_height\":" << (nontransaction ? transaction : transaction - 1)
+                << ",\"timestamp\":" << (nontransaction ? "null" : std::to_string(timestamp)) << "}}}";
+        }
     }
     else return 2;
     return 0;
@@ -583,6 +606,39 @@ void adapters(fs::path const& directory)
     require(projection.available && projection.network == "simulator0" && projection.genesis_challenge == std::string(64, 'a') && projection.plot_size == 28,
         "actual typed RPC projection was not observed");
     require(observe_target_network(options, projection, 28, 2).ready, "active target-only network gate incorrectly required a replacement publication");
+    require(observe_target_network(options, projection, 28, 8).ready, "initial maximum k28 strength was rejected");
+    auto initial = observe_target_network(options, projection, 28, 10);
+    require(!initial.ready && initial.reason.find("active maximum 8 at last transaction height 101") != std::string::npos,
+        "target-only retirement admitted a future k28 strength");
+    auto const height_path = root / "last-transaction-height";
+    { std::ofstream out(root / "zero-offset"); out << '1'; }
+    { std::ofstream out(height_path); out << 100; }
+    require(observe_target_network(options, projection, 28, 8).ready && !observe_target_network(options, projection, 28, 9).ready,
+        "the hard-fork height must admit the initial k28 strengths before applying filter reductions");
+    { std::ofstream out(height_path); out << 101; }
+    require(observe_target_network(options, projection, 28, 9).ready, "a zero-offset reduction did not take effect after activation");
+    fs::remove(root / "zero-offset");
+    { std::ofstream out(height_path); out << 119; }
+    require(observe_target_network(options, projection, 28, 9).ready && !observe_target_network(options, projection, 28, 10).ready,
+        "first filter reduction admitted the wrong k28 strengths");
+    { std::ofstream out(height_path); out << 120; }
+    require(observe_target_network(options, projection, 28, 10).ready, "strength 10 was rejected on its first eligible height");
+    { std::ofstream out(root / "nontransaction-peak"); out << '1'; }
+    require(observe_target_network(options, projection, 28, 10).ready, "recent transaction at the threshold was lost behind a nontransaction peak");
+    { std::ofstream out(root / "stale-transaction"); out << '1'; }
+    auto stale = observe_target_network(options, projection, 28, 10);
+    require(!stale.ready && stale.reason.find("timestamp") != std::string::npos, "stale transaction behind a nontransaction peak authorized retirement");
+    fs::remove(root / "stale-transaction");
+    { std::ofstream out(height_path); out << 119; }
+    auto before = observe_target_network(options, projection, 28, 10);
+    require(!before.ready && before.reason.find("active maximum 9 at last transaction height 119") != std::string::npos,
+        "nontransaction peak 121 activated strength 10 before a qualifying transaction block");
+    fs::remove(root / "nontransaction-peak");
+    fs::remove(height_path);
+    { std::ofstream out(root / "missing-filter-schedule"); out << '1'; }
+    auto unknown = observe_target_network(options, projection, 28, 2);
+    require(!unknown.ready && unknown.reason.find("filter schedule") != std::string::npos, "missing consensus schedule authorized retirement");
+    fs::remove(root / "missing-filter-schedule");
     ReplacementExpectation expected; expected.path = directory / "published.gplot"; expected.network = "simulator0"; expected.genesis_challenge = std::string(64, 'a');
     expected.reader_version = projection.reader_version; expected.reader_identity = projection.reader_identity;
     expected.network_version = projection.version;
@@ -713,6 +769,18 @@ void adapters(fs::path const& directory)
     require(!observe_replacement_readiness(options, expected).ready, "public metadata substituted for private first-publication evidence");
     ReplacementPublication publication{expected.path, expected.identity, std::string(64, 'b'), 0};
     require(observe_replacement_readiness(options, expected, publication).ready, "actual native API fields could not attest a sealed first publication");
+    auto future = expected; future.strength = 10;
+    auto held = observe_replacement_readiness(options, future, publication);
+    require(!held.ready && held.reason.find("active maximum 8") != std::string::npos, "replacement retirement skipped the active strength limit");
+    {
+        { std::ofstream out(height_path); out << 120; }
+        TargetReadinessSnapshot snapshot(options, projection, future.k, future.strength, service);
+        snapshot.finish();
+        { std::ofstream out(height_path); out << 119; }
+        { std::ofstream out(root / "nontransaction-peak"); out << '1'; }
+        rejects([&] { snapshot.finish(); }, "a transaction rollback below the strength threshold survived the final readiness check");
+        fs::remove(root / "nontransaction-peak"); fs::remove(height_path);
+    }
     for (char const* failure : {"connection-churn", "sync-churn", "farmer-syncing", "solver-stopped", "pool-external", "farmer-version", "solver-version", "harvester-version", "full-node-version", "inactive", "unsynced"})
     {
         TargetReadinessSnapshot snapshot(options, projection, expected.k, expected.strength, service);
@@ -1236,7 +1304,8 @@ void farming_log(fs::path const& directory)
     {
         auto const epoch = system_clock::to_time_t(when); auto time = *std::localtime(&epoch); std::ostringstream out;
         out << std::put_time(&time, "%Y-%m-%dT%H:%M:%S") << ".000 2.5.5 harvester chia.harvester.harvester: INFO     "
-            << "3 plots were eligible for farming challenge Found 0 proofs. Time: " << elapsed << " s. Total 500 plots\n";
+            << "challenge_hash: 0123456789 ...3 plots were eligible for farming challengeFound 0 V1 proofs and 0 V2 qualities. Time: "
+            << elapsed << " s. Total 500 plots\n";
         return out.str();
     };
     auto write = [&](std::string const& text, bool append = true)

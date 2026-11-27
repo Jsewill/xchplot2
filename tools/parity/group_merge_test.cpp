@@ -6428,7 +6428,7 @@ void replot_publication_names(fs::path const& root, Members input)
     auto const published = group_path(directory, 0, job); fs::rename(ordinary, published);
     auto const saved = snapshot(published, 0);
     require(saved.migration_output && !saved.legacy_plot2 && published.extension() == ".gplot" &&
-        group_tools::hex(saved.publication_job) == job && group_output_path(directory, saved) == published &&
+        group_tools::hex(saved.publication_id) == job && group_output_path(directory, saved) == published &&
         rollover_entry(directory, published, 512 * mib) == 0 && contents(published) == before,
         "migration publication changed bytes or lost its canonical name");
     Arguments args; args.max_ram = 512 * mib; args.workers = 1; args.max_groups = 4; args.max_total_members = 8; args.headroom = 0;
@@ -6443,7 +6443,7 @@ void replot_publication_names(fs::path const& root, Members input)
     std::vector<fs::path> const directories{directory}; std::vector<StorageDevice> const devices{{"fs", {"drive"}}};
     std::vector<size_t> const physical{0}; std::map<std::string, uint64_t> const spaces{{"fs", 128 * mib}};
     auto valid = fixture(); valid.audit_outputs(args, nullptr, directories, devices, physical, spaces, 1);
-    require(valid.lanes.front().ordinal == 1 && valid.path(0) == group_path(directory, 1),
+    require(valid.lanes.front().ordinal == 1 && valid.maximum(args, 0) == 0,
         "complete published fixed group was scheduled for regrowth");
     auto wrong = fixture(); wrong.state.job_id = std::string(64, 'b'); bool rejected = false;
     try { wrong.audit_outputs(args, nullptr, directories, devices, physical, spaces, 1); }
@@ -6458,6 +6458,23 @@ void replot_publication_names(fs::path const& root, Members input)
         group_output_path(directory, previous) == legacy && migration_group_path(directory, 0, job) == legacy &&
         migration_group_path(directory, 0, job, true) == published && rollover_entry(directory, legacy, args.max_ram) == 0,
         "legacy migration output lost its exact publication spelling");
+    ReplotReview review; review.farm.job_id = job; review.gplot_publications = review.batch_publications = true;
+    review.batches = {{0, 0}, {1, 0}};
+    auto const peer = root / "replot-publication-peer"; fs::create_directory(peer);
+    auto const first = reviewed_group_path(directory, review, 0), second = reviewed_group_path(peer, review, 1);
+    require(first.filename() != second.filename() && reviewed_group_path(peer, review, 0).filename() == first.filename(),
+        "migration publication basename collided across reviewed batches or depended on a mount path");
+    fs::copy_file(legacy, second); auto const observed = snapshot(second, 0);
+    require(observed.publication_batch == 1 && observed.migration_output && group_output_path(peer, observed) == second &&
+        rollover_entry(peer, second, args.max_ram) == 0 && migration_publication_job(second) == job,
+        "new migration publication lost its batch or job under ordinary discovery");
+    check_farming_publication_assignment(observed, valid.state, 1);
+    rejected = false;
+    try { check_farming_publication_assignment(observed, valid.state, 0); } catch (std::runtime_error const&) { rejected = true; }
+    require(rejected, "inspection accepted a migration publication under a different reviewed batch");
+    rejected = false;
+    try { (void)group_grow::require_unmanaged_group_output(second); } catch (std::runtime_error const&) { rejected = true; }
+    require(rejected && contents(second) == before, "standalone writer admitted a reviewed batch publication");
 }
 
 void farming_parallel_audits(fs::path const& root, Members input)

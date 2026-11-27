@@ -18,7 +18,8 @@ parse = ci["parse_inventory"]
 select = ci["tier_caps"]
 vectors = ci["plot_vectors"](28)
 assert [(v["k"], v["strength"], v["plot_index"], v["collection"], v["raw"])
-        for v in vectors] == [(28, 2, 0, 0, False), (18, 3, 65535, 255, True), (18, 4, 1, 1, True)]
+        for v in vectors] == [(28, 2, 0, 0, False), (18, 3, 65535, 255, True),
+                              (18, 4, 1, 1, True), (18, 9, 0, 0, True)]
 assert vectors[0]["group_id"] == "ab" * 32 and vectors[0]["memo"] == "00" * 112
 assert vectors[1]["group_id"] == "ff" * 32 and bytes.fromhex(vectors[1]["memo"]) == bytes(range(255))
 assert bytes.fromhex(vectors[2]["group_id"]) == bytes(range(32))
@@ -61,7 +62,8 @@ rejects(select, small)  # A nightly lane cannot quietly omit larger tiers.
 rejects(select, info, 2048)  # A large card cannot stand in for a small one.
 rejects(select, info, 24576)
 rejects(select, dict(small, free_bytes=500 * MIB), 2048)
-assert select(dict(info, free_bytes=1228 * MIB, total_bytes=2048 * MIB), 2048) == {"tiny": 1228}
+rejects(select, dict(small, free_bytes=1228 * MIB), 2048)
+rejects(select, dict(info, free_bytes=2048 * MIB), 8192)
 rejects(select, dict(small, free_bytes=1228 * MIB - 1), 2048)
 
 env = ci["test_environment"]({"PATH": "/bin", "LD_LIBRARY_PATH": "/toolchain",
@@ -359,19 +361,20 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert (logs / "inventory.txt").read_text().strip() == fixture.strip()
         if failure == "vector-parity":
             assert summary["failure"]["vector"] == "index-collection-max"
-            assert [v["status"] for v in summary["vectors"]] == ["passed", "failed", "pending"]
+            assert [v["status"] for v in summary["vectors"]] == ["passed", "failed", "pending", "pending"]
         if not error_type:
-            assert "vector" not in summary and len(summary["vectors"]) == 3
+            assert "vector" not in summary and len(summary["vectors"]) == len(vectors)
             assert summary["vectors"][0]["k"] == (28 if suite == "correctness" else 18)
             assert summary["reference_sha256"] == summary["vectors"][0]["reference_sha256"]
             calls = [json.loads(line) for line in (root / f"{failure}-calls.jsonl").read_text().splitlines()]
             if failure == "group-low-budget":
                 budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
                 assert set(budgets) == {"1G", "min"}
-            assert sum(command[0] == "test" for command in calls) == 3
+            assert sum(command[0] == "test" for command in calls) == len(vectors)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
-            assert sum(command[0] == "batch" for command in calls) == 28 + (3 if group_ran else 0)
-            assert sum(command[0] == "verify" for command in calls) == 27 + int(group_ran)
+            tier_runs = 9 * len(vectors)  # Five tiers, four with a spill case.
+            assert sum(command[0] == "batch" for command in calls) == tier_runs + 1 + (3 if group_ran else 0)
+            assert sum(command[0] == "verify" for command in calls) == tier_runs + int(group_ran)
             if suite == "correctness":
                 group = summary["group_handoff"]
                 assert group["status"] == ("passed" if failure in ("correctness", "shared-correctness") else "skipped")
@@ -388,6 +391,9 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
                 params = [str(vector["k"]), vector["group_id"], str(vector["strength"]),
                           str(vector["plot_index"]), str(vector["collection"]), vector["memo"]]
                 assert vector["reference_sha256"] == hashlib.sha256(json.dumps(params).encode()).hexdigest()
+            traced = [call for call in calls if call[0] == "batch" and "--gpu-trace" in call and
+                      call[call.index("--gpu-trace") + 1] == "on" and "--tier" in call]
+            assert len(traced) == 1 and traced[0][traced[0].index("--tier") + 1] == "tiny"
 
 # Exercise the actual boundary script: missing/oversized driver measurements
 # must fail even if the plot command itself succeeds.

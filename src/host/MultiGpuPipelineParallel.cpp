@@ -264,7 +264,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
         buf.alloc_queue = &q;
         if (peer_copy) {
             auto const peak = [&](PipelineStageTier tier) {
-                return tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k) : streaming_minimal_peak_bytes(cfg.k);
+                return tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k, cfg.strength) : streaming_minimal_peak_bytes(cfg.k, cfg.strength);
             };
             auto const required = device_first == device_second ? std::max(peak(tier_first), peak(tier_second)) : peak(tier_second);
             check_peer_buffer_budget(cap * (sizeof(uint64_t) + sizeof(uint32_t)), required);
@@ -463,6 +463,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     // Validate cfgs are uniform on cap-relevant fields. Each plot
     // re-uses the same boundary slots; cap must be the same.
     int const k0 = cfgs[0].k;
+    int max_strength = cfgs[0].strength;
     for (auto const& c : cfgs) {
         if (c.k != k0) {
             throw std::runtime_error(
@@ -471,6 +472,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
         }
         if (c.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
         validate_plot_parameters(c.k, c.strength);
+        max_strength = std::max(max_strength, c.strength);
     }
 
     int const num_section_bits = (k0 < 28) ? 2 : (k0 - 26);
@@ -534,7 +536,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     } boundary_guard{bufs};
     uint64_t const peer_bytes = peer_copy ? uint64_t(depth) * cap * (sizeof(uint64_t) + sizeof(uint32_t)) : 0;
     if (peer_copy) {
-        auto const tiny = streaming_tiny_peak_bytes(k0), minimal = streaming_minimal_peak_bytes(k0);
+        auto const tiny = streaming_tiny_peak_bytes(k0, max_strength), minimal = streaming_minimal_peak_bytes(k0, max_strength);
         auto const peak = tiers.empty() ? std::min(tiny, minimal) :
             tiers.back() == PipelineStageTier::Tiny ? tiny : minimal;
         check_peer_buffer_budget(peer_bytes, peak);
@@ -635,18 +637,18 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
                 auto const free = stage_free_bytes(query_device_memory().free_bytes,
                     roles[s].device_id == roles[alloc_stage].device_id ? peer_bytes : 0);
                 auto const buffer = vram_safety_margin();
-                auto const minimal = streaming_minimal_peak_bytes(k0);
+                auto const minimal = streaming_minimal_peak_bytes(k0, max_strength);
                 if (tiers.empty()) {
                     roles[s].tier = vram_fits(free, minimal, buffer)
                         ? PipelineStageTier::Minimal : PipelineStageTier::Tiny;
                 }
                 auto const peak = roles[s].tier == PipelineStageTier::Minimal
-                    ? minimal : streaming_tiny_peak_bytes(k0);
+                    ? minimal : streaming_tiny_peak_bytes(k0, max_strength);
                 if (!vram_fits(free, peak, buffer))
                     throw InsufficientVramError("pipeline stage tier plus VRAM buffer exceeds free memory");
                 roles[s].t3_sort_full_cap = s == N - 1 &&
                     roles[s].tier == PipelineStageTier::Minimal &&
-                    vram_fits(free, streaming_peak_bytes(k0), buffer);
+                    vram_fits(free, streaming_peak_bytes(k0, max_strength), buffer);
 
                 // Per-thread host-pinned pool: amortises per-plot allocs
                 // (h_t1_mi, h_t2_mi, h_t3, h_keys_merged, h_merged_vals)

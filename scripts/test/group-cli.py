@@ -123,11 +123,14 @@ def replot_rpc_fixture(args):
     elif endpoint == "get_constants":
         assert service == "full_node"
         result = {"constants": {"GENESIS_CHALLENGE": "a1" * 32, "HARD_FORK2_HEIGHT": 100,
-                                "MIN_PLOT_STRENGTH": 2, "MAX_PLOT_STRENGTH": 17, "PLOT_SIZE_V2": 18}}
+                                "MIN_PLOT_STRENGTH": 2, "MAX_PLOT_STRENGTH": 17, "PLOT_SIZE_V2": 18,
+                                "NUMBER_ZERO_BITS_PLOT_FILTER_V2": 9,
+                                "PLOT_FILTER_V2_RELATIVE_HEIGHT": [90, 80, 70, 60, 50, 40, 30, 20, 10]}}
     elif endpoint == "get_blockchain_state":
         assert service == "full_node"
+        height = 99 if fixture.get("inactive") else 101
         result = {"blockchain_state": {"sync": {"synced": True, "sync_mode": False},
-                  "peak": {"prev_transaction_block_height": 99 if fixture.get("inactive") else 101,
+                  "peak": {"height": height, "prev_transaction_block_height": height - 1,
                            "timestamp": 0 if fixture.get("stale") else int(time.time())}}}
     elif endpoint in ("get_plots", "get_harvesters", "get_harvesters_summary"):
         assert service == ("harvester" if endpoint == "get_plots" else "farmer")
@@ -1246,6 +1249,57 @@ def check_farm_returning_drives(run, command, verify, root):
                "--construction", "incremental", "--batch-members", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--destination-temp", "off"]
 
+    members = [root / "excluded resume a", root / "excluded resume b"]
+    for member in members:
+        member.mkdir()
+    run("fill", *members, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "64M", "--headroom-bytes", 0, *runtime, point="initialized", code=86)
+    original = [snapshot(member) for member in members]
+    for operation in ("plan", "fill"):
+        refused = run(operation, *members, "--exclude-destination", members[1], *runtime, "--json", code=2)
+        assert "excluded destination belongs to the saved farming job" in refused.stderr
+        assert [snapshot(member) for member in members] == original
+    run("fill", members[0], *runtime)
+    separate = root / "independent ordinal zero"
+    separate.mkdir()
+    run("fill", separate, "-f", FARMER, "--pool-ph", POOL, "--seed", "bb" * 32, "-k", 18,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "64M", "--headroom-bytes", 0, *runtime)
+    names = set()
+    for destination in [*members, separate]:
+        plot, = destination.glob("*.gplot")
+        group, _, _, count, collection, _ = header(plot)
+        first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, collection))).hexdigest()
+        assert count == 1 and plot.name == f"grow-group-{0:020d}-p{first}.gplot"
+        names.add(plot.name)
+    assert len(names) == 3
+    plot, = separate.glob("*.gplot")
+    for suffix, message in (("p" + "0" * 64, "first plot ID"), ("0" * 64, "migration publication nonce")):
+        mislabeled = separate / f"grow-group-{0:020d}-{suffix}.gplot"
+        assert plot != mislabeled
+        plot.rename(mislabeled)
+        try:
+            status = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)["destinations"][0]
+            assert status["status"] == "inspection-incomplete" and message in status["reason"]
+            assert status["completed_files"] == status["completed_members"] == 0
+        finally:
+            mislabeled.rename(plot)
+
+    external, scratch = (root / name for name in ("excluded scratch owner", "excluded scratch"))
+    external.mkdir()
+    scratch.mkdir()
+    run("fill", external, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
+        "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, *runtime, "--construction", "external",
+        "--capacity-bytes", "64M", "--headroom-bytes", 0, "--temp-dir", scratch, "--temp-capacity-bytes", "64M",
+        point="external-run-after-checkpoint", code=86)
+    original = [snapshot(external), snapshot(scratch)]
+    assert list(scratch.rglob("run-*"))
+    for operation in ("plan", "fill"):
+        refused = run(operation, external, "--exclude-destination", scratch, "--json", code=2)
+        assert "excluded destination owns scratch" in refused.stderr
+        assert [snapshot(external), snapshot(scratch)] == original
+
     def wait_for(test, process, log):
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
@@ -1345,8 +1399,11 @@ def check_empty_capacity_probe(run, root, keys, construction):
     before = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)["destinations"]
     closed = before[0]
     assert closed["reason"] == "capacity" and closed["completed_files"] < closed["allocation_grant_files"]
-    placeholder = probe_dirs[0] / f"grow-group-{closed['completed_files']:020d}.gplot.partial"
-    if not placeholder.exists():
+    prefix = f"grow-group-{closed['completed_files']:020d}"
+    placeholders = list(probe_dirs[0].glob(prefix + "*.gplot.partial"))
+    assert len(placeholders) <= 1
+    placeholder = placeholders[0] if placeholders else probe_dirs[0] / (prefix + ".gplot.partial")
+    if not placeholders:
         placeholder.touch()
     stamp = placeholder.stat()
     assert stamp.st_size == 0
@@ -3301,7 +3358,7 @@ def check_replot(binary, root, reference=None):
     assert review["verification_policy"]["mode"] == "strict" and review["batches"][0]["full_proof_required"]
     legacy_review = directory / "legacy strict migration.plan"
     legacy_rows = farming_plan_rows(review_file.read_bytes()[:-65])
-    assert legacy_rows[0] == b"ordinary-group-replot-review-v5\n" and legacy_rows.pop() == b"0\n"
+    assert legacy_rows[0] == b"ordinary-group-replot-review-v6\n" and legacy_rows.pop() == b"0\n"
     # Exercise the current reader against an original review that allowed the
     # historical publication name, including its interruption before receipt.
     legacy_rows[0] = b"ordinary-group-replot-review-v3\n"
@@ -3318,7 +3375,8 @@ def check_replot(binary, root, reference=None):
     legacy_metadata = json.loads(run("plan", "--from-plan", legacy_review, "--json").stdout)
     assert legacy_metadata["verification_policy"]["mode"] == "strict"
     assert legacy_metadata["batches"][0]["full_proof_required"] and snapshot(farm) == before
-    final = Path(review["batches"][0]["path"])
+    final = Path(legacy_metadata["batches"][0]["path"])
+    assert final.name != Path(review["batches"][0]["path"]).name
     assert final.suffix == ".gplot" and review["job_id"] in final.name
     assert SEED not in review_file.read_text(encoding="utf-8")
     # Compatible old records may contain trailing whitespace. A successor must
@@ -3750,6 +3808,7 @@ def check_replot(binary, root, reference=None):
     assert tuple(snapshot(path) for path in [chain_old, *chain_destinations]) == chain_before
     assert [batch["source_count"] for batch in chain_review["batches"]] == [2, 0]
     assert {Path(batch["path"]).parent for batch in chain_review["batches"]} == set(chain_destinations)
+    assert len({Path(batch["path"]).name for batch in chain_review["batches"]}) == len(chain_destinations)
     replicas = [private_record(Path(item["directory"]), "grow-replot.plan") for item in chain_review["space"]]
     run("fill", "--from-plan", chain_review_file, "--harvester", chain_profile_file, *chain_adapter, *chain_options, *keys,
         point=f"replot-journal-one-published:{len(replicas)}", code=86)

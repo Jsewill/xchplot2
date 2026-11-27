@@ -212,10 +212,17 @@ struct ReplacementReadiness
     std::string status = "unavailable", reason, version, network, host, captured_at, method;
     InventoryFileIdentity identity;
 };
+// Retirement uses consensus constants from the live node. Saved inventories
+// carry the absolute bounds so an offline plan can describe a future strength.
+struct LiveNetworkProjection : NetworkProjection
+{
+    std::optional<uint8_t> initial_filter_bits;
+    std::vector<uint32_t> filter_reduction_heights;
+};
 struct TargetNetworkReadiness
 {
     bool ready = false, retryable = false;
-    NetworkProjection observed;
+    LiveNetworkProjection observed;
     std::string reason;
 };
 struct TargetServiceExpectation
@@ -237,7 +244,7 @@ struct OtherHarvesterObservation
 struct TargetPrerequisites
 {
     bool ready = false, retryable = false;
-    NetworkProjection observed;
+    LiveNetworkProjection observed;
     std::string reason, pool_mode;
     TargetPoolState pool;
     std::vector<OtherHarvesterObservation> other_harvesters;
@@ -811,9 +818,9 @@ inline bool matches_reviewed_reader(Session const& session, HarvesterAdapterOpti
         return session.matches_reader_identity(current->identity) && current->version == version && current->reader == name(options.kind);
     return session.matches_reader_identity(plot.reader_identity) && plot.reader_version == version && plot.reader == name(options.kind);
 }
-inline NetworkProjection projection(Session& session)
+inline LiveNetworkProjection projection(Session& session)
 {
-    NetworkProjection result; result.source = session.source(); result.captured_at = inventory_detail::timestamp();
+    LiveNetworkProjection result; result.source = session.source(); result.captured_at = inventory_detail::timestamp();
     result.version = version(session.rpc(AdapterOperation::full_node_version));
     result.reader_version = version(session.rpc(AdapterOperation::harvester_version)); result.reader_identity = session.reader_identity();
     auto network = session.rpc(AdapterOperation::full_node_network); result.network = inventory_detail::string(network, "network_name");
@@ -824,9 +831,23 @@ inline NetworkProjection projection(Session& session)
     result.plot_size = inventory_detail::integer(constants, "PLOT_SIZE_V2");
     require(!result.network.empty() && result.min_strength <= result.max_strength && result.max_strength <= 255 && result.plot_size >= 18 && result.plot_size <= 50,
         "native network constants have unsupported v2 parameters");
+    auto const* bits = profile_detail::field(constants, "NUMBER_ZERO_BITS_PLOT_FILTER_V2");
+    auto const* heights = profile_detail::field(constants, "PLOT_FILTER_V2_RELATIVE_HEIGHT");
+    if (bits && heights)
+    {
+        auto const initial = profile_detail::integer(*bits);
+        require(initial <= UINT8_MAX && heights->kind == Json::array, "invalid live PoS2 filter schedule");
+        result.initial_filter_bits = uint8_t(initial);
+        for (auto const& entry : heights->items)
+        {
+            auto const height = profile_detail::integer(entry);
+            require(height <= UINT32_MAX, "invalid live PoS2 filter reduction height");
+            result.filter_reduction_heights.push_back(uint32_t(height));
+        }
+    }
     result.available = true; return result;
 }
-inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, NetworkProjection const& projection)
+inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, LiveNetworkProjection const& projection)
 {
     require(projection.available && expected.network == projection.network && expected.genesis_challenge == projection.genesis_challenge,
         "replacement target network/genesis differs from the reviewed live network");
@@ -838,10 +859,27 @@ inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& 
     auto const& sync = inventory_detail::required_field(state, "sync");
     require_service_available(inventory_detail::boolean(sync, "synced") && !inventory_detail::boolean(sync, "sync_mode"), "replacement requires a synced full node outside sync mode");
     auto const& peak = inventory_detail::required_field(state, "peak");
-    auto const last_transaction = inventory_detail::integer(peak, "prev_transaction_block_height");
-    require(peak.kind == Json::object && last_transaction > projection.hard_fork2_height && last_transaction <= UINT32_MAX,
+    auto const& peak_time = inventory_detail::required_field(peak, "timestamp");
+    auto const peak_height = inventory_detail::integer(peak, "height");
+    // Chia broadcasts its most recent transaction block at each signage point.
+    // A peak with its own timestamp is itself that transaction block.
+    auto const last_transaction = peak_time.kind == Json::null ? inventory_detail::integer(peak, "prev_transaction_block_height") : peak_height;
+    require(peak_height <= UINT32_MAX && last_transaction <= peak_height, "invalid transaction height in the live full-node peak");
+    require(last_transaction >= projection.hard_fork2_height,
         "replacement PoS2 consensus is not active at the observed last transaction height");
-    auto const& peak_time = inventory_detail::required_field(peak, "timestamp"); uint64_t timestamp = 0;
+    require(projection.initial_filter_bits.has_value(), "live full node did not report the PoS2 filter schedule required for replacement eligibility");
+    // Chia's max_plot_strength subtracts the base filter bits still in effect.
+    // Offsets are fork-relative and the first reached entry counts all remaining reductions.
+    auto const relative_height = last_transaction - projection.hard_fork2_height;
+    auto const& heights = projection.filter_reduction_heights;
+    auto const reached = relative_height == 0 ? heights.end() :
+        std::find_if(heights.begin(), heights.end(), [&](uint32_t offset) { return relative_height >= offset; });
+    int const initial = *projection.initial_filter_bits;
+    int const remaining_bits = initial - int(std::min<size_t>(initial, size_t(heights.end() - reached)));
+    int const active_max = int(projection.max_strength) - remaining_bits;
+    require(int(expected.strength) <= active_max, "replacement strength " + std::to_string(expected.strength) +
+        " exceeds the active maximum " + std::to_string(active_max) + " at last transaction height " + std::to_string(last_transaction));
+    uint64_t timestamp = 0;
     if (peak_time.kind != Json::null) timestamp = profile_detail::integer(peak_time);
     else
     {
@@ -858,7 +896,7 @@ inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& 
     return timestamp;
 }
 inline uint64_t reviewed_target(Session& session, HarvesterAdapterOptions const& options, NetworkProjection const& reviewed,
-    NetworkProjection const& observed, uint8_t k, uint8_t strength)
+    LiveNetworkProjection const& observed, uint8_t k, uint8_t strength)
 {
     require(reviewed.available && session.matches_reader_identity(reviewed.reader_identity) && reviewed.reader_version == observed.reader_version &&
         reviewed.version == observed.version && (reviewed.target_route.empty() || reviewed.target_route == options.harvester),
@@ -1307,7 +1345,7 @@ public:
             auto const start = prefix.find_last_not_of("0123456789");
             auto const suffix = line.substr(total + std::string_view(" s. Total ").size());
             auto const last = suffix.find(" plots");
-            record.counts_known = start != prefix.npos && prefix[start] == ' ' && last != suffix.npos &&
+            record.counts_known = start != prefix.npos && (prefix[start] == ' ' || prefix.substr(0, start + 1).ends_with(" ...")) && last != suffix.npos &&
                 number_at(prefix.substr(start + 1), record.eligible) && number_at(suffix.substr(0, last), record.loaded) &&
                 record.eligible <= record.loaded;
         }
@@ -2433,7 +2471,7 @@ class TargetReadinessSnapshot
 {
     HarvesterAdapterOptions options_;
     adapter_detail::Session session_;
-    NetworkProjection projection_;
+    LiveNetworkProjection projection_;
     std::string reviewed_reader_identity_;
     adapter_detail::Json response_;
     TargetServiceExpectation service_;

@@ -2,9 +2,12 @@
 // retain their original location; discovery never creates or moves anything.
 #pragma once
 #include "host/GroupFarmFile.hpp"
+#include <charconv>
+#include <iomanip>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 
 namespace group_grow
 {
@@ -193,13 +196,67 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
     auto const path = std::filesystem::absolute(directory).lexically_normal();
     return reserved(path) || reserved(std::filesystem::weakly_canonical(path));
 }
+// An ordinary group can share its family with other collections. Its first
+// member identifies both. A keyless migration review instead binds the batch
+// across the entire job before the farmer supplies keys.
+struct FarmingPublicationName
+{
+    uint64_t ordinal = 0;
+    std::string member, job;
+    std::optional<uint64_t> batch;
+    bool legacy_plot2 = false;
+
+    std::string filename() const
+    {
+        std::ostringstream name;
+        name << "grow-group-" << std::setfill('0') << std::setw(20) << ordinal;
+        if (!member.empty()) name << "-p" << member;
+        if (!job.empty()) name << '-' << job;
+        if (batch) name << '-' << std::setw(20) << *batch;
+        name << (legacy_plot2 ? ".plot2" : ".gplot");
+        return name.str();
+    }
+};
+inline std::optional<FarmingPublicationName> farming_publication_name(std::string_view name)
+{
+    constexpr std::string_view prefix = "grow-group-";
+    if (!name.starts_with(prefix) || (!name.ends_with(".gplot") && !name.ends_with(".plot2"))) return {};
+    FarmingPublicationName result; result.legacy_plot2 = name.ends_with(".plot2");
+    name.remove_prefix(prefix.size()); name.remove_suffix(6);
+    auto ordinal = [](std::string_view digits, uint64_t& value)
+    {
+        if (digits.size() != 20) return false;
+        auto const end = digits.data() + digits.size();
+        auto const parsed = std::from_chars(digits.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    if (!ordinal(name.substr(0, 20), result.ordinal)) return {};
+    name.remove_prefix(20);
+    if (name.starts_with("-p"))
+    {
+        result.member = std::string(name.substr(2));
+        if (result.legacy_plot2 || !replot_digest(result.member)) return {};
+    }
+    else if (name.starts_with('-'))
+    {
+        name.remove_prefix(1); result.job = std::string(name.substr(0, 64));
+        if (!replot_digest(result.job)) return {};
+        name.remove_prefix(64);
+        if (!name.empty())
+        {
+            uint64_t number = 0;
+            if (result.legacy_plot2 || !name.starts_with('-') || !ordinal(name.substr(1), number)) return {};
+            result.batch = number;
+        }
+    }
+    else if (!name.empty() || result.legacy_plot2) return {};
+    return result;
+}
 inline std::optional<std::string> migration_publication_job(std::filesystem::path const& path)
 {
-    auto const name = file_io::path_text(path.filename()); constexpr std::string_view prefix = "grow-group-";
-    if (!name.starts_with(prefix) || name.size() != prefix.size() + 20 + 1 + 64 + 6 ||
-        (!name.ends_with(".gplot") && !name.ends_with(".plot2")) ||
-        name[prefix.size() + 20] != '-' || name.substr(prefix.size(), 20).find_first_not_of("0123456789") != std::string::npos) return {};
-    auto job = name.substr(prefix.size() + 21, 64); return replot_digest(job) ? std::optional(std::move(job)) : std::nullopt;
+    auto const parsed = farming_publication_name(file_io::path_text(path.filename()));
+    if (parsed && !parsed->job.empty()) return parsed->job;
+    return {};
 }
 inline bool require_unmanaged_group_directory(std::filesystem::path const& directory, bool farm_name = false)
 {

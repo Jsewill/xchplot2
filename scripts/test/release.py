@@ -65,7 +65,7 @@ def check_cli_suites(binary, work):
             results.append(farm.result())
     else:
         results.append(run_suite("group-cli.py", group_options, 60 * 60))
-    results.append(run_suite("compute-cli.py", ["--scratch", work, *service_options], 420))
+    results.append(run_suite("compute-cli.py", ["--scratch", work, *service_options], 15 * 60))
     failures = [error for error in results if error]
     if failures:
         raise SystemExit("\n".join(failures))

@@ -20,7 +20,6 @@
 #include <fstream>
 #include <iostream>
 #include <set>
-#include <thread>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -55,19 +54,21 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     }
     pos2gpu::BatchOptions selection;
     require(pos2gpu::parse_devices_arg(result.devices, selection), "invalid --devices selection");
+    bool const selects_gpu = selection.use_all_devices || !selection.device_ids.empty();
+    result.backend = selection.cpu_selected() ? (selects_gpu ? "auto" : "cpu") : "gpu";
+    result.backend_set = true;
+    result.local_device_backend = result.backend;
     // Backend-wide selectors also describe remote-only work on a machine
     // with no matching local GPU, or with several NUMA nodes.
     if (!result.automatic_local_compute && result.compute_mode != "off")
     {
         require(selection.device_ids.empty() && selection.cpu_node_ids.empty(), "--compute-local off conflicts with selected local devices");
-        result.backend = selection.use_all_devices ? (selection.cpu_selected() ? "auto" : "gpu") : "cpu";
-        result.backend_set = true; return;
+        return;
     }
     // A single explicit GPU keeps the existing deferred admission: saved
     // plans and publication-only recovery need not initialize that device.
     if (!selection.use_all_devices && !selection.cpu_selected() && selection.device_ids.size() == 1)
     {
-        result.backend = "gpu"; result.backend_set = true;
         result.device = uint64_t(selection.device_ids.front());
         if (auto const tier = selection.per_device_tier.find(int(result.device)); tier != selection.per_device_tier.end()) result.tier = tier->second;
         return;
@@ -115,11 +116,10 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
             devices.push_back({pos2gpu::cpu_device_id(id), "auto", found->cpus});
         }
     }
-    require(!devices.empty(), "no selected local producers are available; inspect xchplot2 devices");
     require(devices.size() <= 1024, "too many selected local producers");
     bool const cpu = std::any_of(devices.begin(), devices.end(), [](auto const& value) { return pos2gpu::is_cpu_device(value.device); });
     bool const gpu = std::any_of(devices.begin(), devices.end(), [](auto const& value) { return !pos2gpu::is_cpu_device(value.device); });
-    result.backend = cpu && gpu ? "auto" : cpu ? "cpu" : "gpu"; result.backend_set = true;
+    result.local_device_backend = cpu && gpu ? "auto" : cpu ? "cpu" : gpu ? "gpu" : "";
     if (devices.size() == 1 && !cpu_nodes_explicit)
     {
         if (gpu) { result.device = uint64_t(devices.front().device); result.tier = devices.front().tier; }
@@ -128,7 +128,6 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
 #else
     require(!selection.use_all_devices && selection.device_ids.size() <= 1 && selection.cpu_node_ids.empty() &&
         !(selection.cpu_selected() && !selection.device_ids.empty()), "multiple local producers require the installed xchplot2 command");
-    result.backend = selection.cpu_selected() ? "cpu" : "gpu"; result.backend_set = true;
     if (!selection.device_ids.empty())
     {
         result.device = uint64_t(selection.device_ids.front());
@@ -264,9 +263,9 @@ void reference_help()
         "Same-file methods keep construction state inside TARGET. External construction\n"
         "also requires its private checkpoint directory and temporary contributions. New destinations are\n"
         "created exclusively. Existing ordinary groups require --resume. A complete\n"
-        "group may be continued with a larger cap. Rollover uses private grow-group-\n"
-        "<ordinal>.gplot files, distinct key-derived identities, and index zero in each\n"
-        "group. Its capacity cap covers all output files and active construction.\n"
+        "group may be continued with a larger cap. New rollover files use\n"
+        "grow-group-<ordinal>-p<first-plot-id>.gplot and start at index zero.\n"
+        "The capacity cap covers all output files and active construction.\n"
         "File rollover resumes must reuse the same seed, keys and group parameters.\n"
         "Directory farming jobs save their seed, keys and destinations for --resume.\n"
         "The RAM budget models app buffers; physical memory qualification is separate.\n";
@@ -307,6 +306,13 @@ void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
     if (result.save_profile.empty() || !result.local_devices.empty() || result.replot) prepare_group_compute(result, use_saved_pool);
     if (result.local_compute && !result.workers) result.workers = std::clamp(group_grow::profile_detail::logical_cpus(), 1u, 1024u);
 #endif
+    if (result.pool_broker.empty() && !result.devices.empty() && result.automatic_local_compute)
+    {
+        // Only a local job is limited to the kinds found on this machine.
+        // The request snapshot keeps the selector for pools attached later.
+        require(!result.local_device_backend.empty(), "no selected local producers are available; inspect xchplot2 devices");
+        result.backend = result.local_device_backend;
+    }
     if (!result.pool_offer_slots) result.pool_offer_slots = 1;
     bool const pool_options = !result.pool_owner.empty() || !result.pool_ca.empty() || !result.pool_cert.empty() ||
         !result.pool_key.empty() || !result.pool_listen.empty() || !result.pool_advertise.empty() ||
@@ -333,7 +339,7 @@ void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
         require(!offer || ((result.local_compute || result.automatic_compute || (!result.pool_listen.empty() && !result.pool_advertise.empty())) &&
             result.pool_offer_ram && result.pool_offer_cpus),
             "offering local compute requires listen, advertise, RAM and CPU grants");
-        unsigned const workers = result.workers ? unsigned(result.workers) : std::max(1u, std::thread::hardware_concurrency());
+        unsigned const workers = result.workers ? unsigned(result.workers) : std::max(1u, group_grow::profile_detail::logical_cpus());
         require(!offer || (result.pool_offer_cpus && result.pool_offer_cpus <= 1024 && result.pool_offer_slots && result.pool_offer_slots <= 1024),
             "local compute offer exceeds CPU or slot bounds");
         bool const shared = workers == 1 ? result.pool_offer_cpus == 1 : result.pool_offer_cpus < workers;

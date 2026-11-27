@@ -298,13 +298,13 @@ size_t vram_safety_margin();
 //   on top of minimal: tighter match staging, aggressive park-to-host of the
 //   full Xs and intermediate streams, smaller per-tile sort scratch. Serves
 //   ~2 GiB cards and up, and is the FLOOR of the auto-pick ladder.
-// Dominant terms scale with 2^k, so other k extrapolate linearly.
+// Tier floors scale with match capacity and include the strength-specific offset tables.
 enum class StreamingTier;
-size_t streaming_tier_peak_bytes(int k, StreamingTier tier);
-size_t streaming_peak_bytes(int k);
-size_t streaming_plain_peak_bytes(int k);
-size_t streaming_minimal_peak_bytes(int k);
-size_t streaming_tiny_peak_bytes(int k);
+size_t streaming_tier_peak_bytes(int k, StreamingTier tier, int strength = 2);
+size_t streaming_peak_bytes(int k, int strength = 2);
+size_t streaming_plain_peak_bytes(int k, int strength = 2);
+size_t streaming_minimal_peak_bytes(int k, int strength = 2);
+size_t streaming_tiny_peak_bytes(int k, int strength = 2);
 // streaming_pinned_peak_bytes: pinned tier — replaces the in-VRAM T1 sort
 // gather with a streaming-partition + per-bucket-sort flow that keeps d_t1_meta
 // host-resident.
@@ -321,7 +321,7 @@ size_t streaming_tiny_peak_bytes(int k);
 // The bench watchdog cannot catch this class of error (it only fires when the
 // true peak EXCEEDS the declaration); over-declaring just quietly costs the user
 // card capability. Re-derive from the watchdog's true peak, never from a ratio.
-size_t streaming_pinned_peak_bytes(int k);
+size_t streaming_pinned_peak_bytes(int k, int strength = 2);
 
 // ---------------------------------------------------------------------------
 // Host memory. The tier ladder above bounds VRAM; these bound the other side.
@@ -377,8 +377,8 @@ size_t streaming_pinned_peak_bytes(int k);
 // keeps the machine alive.
 size_t streaming_plain_host_bytes(int k);
 size_t streaming_compact_host_bytes(int k);
-size_t streaming_minimal_host_bytes(int k);
-size_t streaming_tiny_host_bytes(int k);
+size_t streaming_minimal_host_bytes(int k, int strength = 2);
+size_t streaming_tiny_host_bytes(int k, int strength = 2);
 
 // Host RAM held back from pinned allocation, so the OS and other tenants keep
 // a working set. Override with --reserve-ram.

@@ -1062,34 +1062,34 @@ inline size_t streaming_sort_scratch_adjustment(int k)
 
 } // namespace
 
-size_t streaming_tier_peak_bytes(int k, StreamingTier tier)
+size_t streaming_tier_peak_bytes(int k, StreamingTier tier, int strength)
 {
-    return streaming_base_peak_bytes(k, tier) + streaming_sort_scratch_adjustment(k);
+    return streaming_base_peak_bytes(k, tier, strength) + streaming_sort_scratch_adjustment(k);
 }
 
-size_t streaming_peak_bytes(int k)
+size_t streaming_peak_bytes(int k, int strength)
 {
-    return streaming_tier_peak_bytes(k, StreamingTier::Compact);
+    return streaming_tier_peak_bytes(k, StreamingTier::Compact, strength);
 }
 
-size_t streaming_plain_peak_bytes(int k)
+size_t streaming_plain_peak_bytes(int k, int strength)
 {
-    return streaming_tier_peak_bytes(k, StreamingTier::Plain);
+    return streaming_tier_peak_bytes(k, StreamingTier::Plain, strength);
 }
 
-size_t streaming_minimal_peak_bytes(int k)
+size_t streaming_minimal_peak_bytes(int k, int strength)
 {
-    return streaming_tier_peak_bytes(k, StreamingTier::Minimal);
+    return streaming_tier_peak_bytes(k, StreamingTier::Minimal, strength);
 }
 
-size_t streaming_tiny_peak_bytes(int k)
+size_t streaming_tiny_peak_bytes(int k, int strength)
 {
-    return streaming_tier_peak_bytes(k, StreamingTier::Tiny);
+    return streaming_tier_peak_bytes(k, StreamingTier::Tiny, strength);
 }
 
-size_t streaming_pinned_peak_bytes(int k)
+size_t streaming_pinned_peak_bytes(int k, int strength)
 {
-    return streaming_tier_peak_bytes(k, StreamingTier::Pinned);
+    return streaming_tier_peak_bytes(k, StreamingTier::Pinned, strength);
 }
 
 namespace {
@@ -1136,8 +1136,16 @@ size_t streaming_host_bytes(int k, unsigned bytes_per_entry)
 
 size_t streaming_plain_host_bytes(int k)   { return streaming_host_bytes(k, 24); }
 size_t streaming_compact_host_bytes(int k) { return streaming_host_bytes(k, 52); }
-size_t streaming_minimal_host_bytes(int k) { return streaming_host_bytes(k, 68); }
-size_t streaming_tiny_host_bytes(int k)    { return streaming_host_bytes(k, 80); }
+size_t streaming_minimal_host_bytes(int k, int strength)
+{
+    // Minimal copies the coarse T3 offsets to the host for section transfers.
+    int const section_bits = k < 28 ? 2 : k - 26;
+    return streaming_host_bytes(k, 68) + ((size_t{1} << strength) - 4) * (size_t{1} << section_bits) * sizeof(uint64_t);
+}
+size_t streaming_tiny_host_bytes(int k, int strength)
+{
+    return streaming_host_bytes(k, 80) + streaming_match_index_growth(k, strength);
+}
 
 size_t host_memory_reserve()
 {

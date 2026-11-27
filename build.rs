@@ -769,7 +769,7 @@ fn main() {
 
     // ---- rebuild triggers ----
     for p in &[
-        "src", "tools", "keygen-rs/src", "keygen-rs/Cargo.toml",
+        "src", "tools", "keygen-rs/src", "keygen-rs/include", "keygen-rs/Cargo.toml",
         "keygen-rs/Cargo.lock", "CMakeLists.txt", "cmake", "contrib", "build.rs",
     ] {
         println!("cargo:rerun-if-changed={p}");

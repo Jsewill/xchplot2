@@ -96,8 +96,8 @@ struct BatchResult {
 //                       a 3x-faster GPU finishes roughly 3x the plots of
 //                       its CPU peer. Nothing here hands each worker an
 //                       equal share, and callers must not assume one.
-//   use_all_devices   — enumerate all SYCL GPU devices at runtime and
-//                       use them. Overrides device_ids. Useful when the
+//   use_all_devices   — include the GPUs eligible for automatic dispatch
+//                       alongside explicit device_ids. Useful when the
 //                       caller doesn't know the host's device count up
 //                       front (e.g. `--devices all` on the CLI).
 //   cpu_workers       — how many CPU workers run ON EACH selected CPU node.

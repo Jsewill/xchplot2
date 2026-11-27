@@ -72,7 +72,8 @@ def plot_vectors(k, *, release_archive=False):
     vectors = [baseline, dict(name="index-collection-max", k=18, strength=3, plot_index=65535,
                               collection=255, raw=True, group_id="ff" * 32, memo=bytes(range(255)).hex()),
                dict(name="strength4", k=18, strength=4, plot_index=1, collection=1,
-                    raw=True, group_id=bytes(range(32)).hex(), memo="00" * 112)]
+                    raw=True, group_id=bytes(range(32)).hex(), memo="00" * 112),
+               dict(baseline, name="strength9", k=18, strength=9, raw=True)]
     if release_archive and k == 28:
         vectors.append(dict(baseline, name="k22", k=22))
     return vectors
@@ -154,12 +155,11 @@ def tier_caps(info, physical_mib=0, *, archive_correctness=False):
             raise ValueError("Actual GPU capacity does not match the physical CI lane")
     caps = {tier: (info[tier] + MIB - 1) // MIB + info["margin_bytes"] // MIB
             for tier in TIERS if tier in info}
-    if archive_correctness:
+    if physical_mib or archive_correctness:
         caps = {tier: cap for tier, cap in caps.items() if cap * MIB <= info["total_bytes"]}
-    fits = {tier: cap for tier, cap in caps.items() if cap * MIB <= info["free_bytes"]}
-    if not fits or (not physical_mib and fits != caps):
+    if not caps or any(cap * MIB > info["free_bytes"] for cap in caps.values()):
         raise ValueError("Insufficient physical free VRAM for the requested k=28 tiers")
-    return fits
+    return caps
 
 
 def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
@@ -399,6 +399,8 @@ def main():
                             command = [binary, "batch", manifest, "--devices", "0", "--tier", tier,
                                        "--verbose", "--no-progress", "--config", os.devnull,
                                        "--check-vram", "on" if strict_memory else "off"]
+                            if vector["name"] == "strength9" and tier == "tiny" and not spill:
+                                command += ["--gpu-trace", "on"]
                             if args.suite in ("correctness", "vram"):
                                 command += ["--max-vram", f"{caps[tier]}M"]
                             if spill:

@@ -459,13 +459,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         d_match_temp = pool.d_sort_scratch; match_bytes = pool.sort_scratch_bytes;
         // Some sort backends need little scratch. The Xs sort destination and
         // the later permutation indices are idle during their respective matches.
-        if ((2 * buckets + 2) * sizeof(uint64_t) > match_bytes)
+        if (match_index_bytes(buckets, 0) > match_bytes)
         { d_match_temp = spare; match_bytes = spare_bytes; }
-        uint64_t const words = std::min<uint64_t>(match_bytes, 8u << 20) / sizeof(uint64_t);
         int const desired = std::min(params.num_match_target_bits - 1, std::max(8, params.num_match_target_bits - 8));
-        int bits = 0;
-        while (bits < desired && buckets + 2 + (buckets << (bits + 1)) <= words) ++bits;
-        return bits;
+        return match_index_bits(buckets, desired, std::min<uint64_t>(match_bytes, match_index_budget));
     };
 
     // Sort key/val arrays alias d_storage. Safe because Xs is fully consumed
@@ -803,6 +800,30 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
 // =====================================================================
 namespace { // anon: shared impl, not part of the public API.
 
+// Tiny keeps the sorted keys on the host. One ascending scan builds the fine
+// offsets. Sampling the start of each bucket produces the coarse offsets
+// retained by the caller for its section transfers.
+static std::vector<uint64_t> prepare_host_match_offsets(uint32_t const* keys, uint64_t count,
+    uint32_t buckets, int target_bits, int fine_bits, void* device_storage, uint64_t* counter, sycl::queue& q)
+{
+    uint32_t const fine_count = buckets << fine_bits;
+    std::vector<uint64_t> fine(fine_count + 1);
+    int const shift = target_bits - fine_bits;
+    uint64_t row = 0;
+    for (uint32_t bin = 0; bin < fine_count; ++bin) {
+        while (row < count && (keys[row] >> shift) < bin) ++row;
+        fine[bin] = row;
+    }
+    fine.back() = count;
+    std::vector<uint64_t> coarse(buckets + 1);
+    for (uint32_t bucket = 0; bucket <= buckets; ++bucket) coarse[bucket] = fine[uint64_t(bucket) << fine_bits];
+    auto* device = static_cast<uint64_t*>(device_storage);
+    q.memcpy(device, coarse.data(), coarse.size() * sizeof(uint64_t)).wait();
+    q.memcpy(device + coarse.size(), fine.data(), fine.size() * sizeof(uint64_t)).wait();
+    q.memset(counter, 0, sizeof(uint64_t)).wait();
+    return coarse;
+}
+
 GpuPipelineResult run_gpu_pipeline_streaming_impl(
     GpuPipelineConfig const& cfg,
     uint64_t* pinned_dst,                       // nullable
@@ -892,12 +913,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // Apply the same admission and allocation limit to standalone and split
     // callers as batch plotting. Existing optional scratch is already resident.
-    size_t base = scratch.plain_mode ? streaming_plain_peak_bytes(cfg.k)
-                : scratch.pinned_mode ? streaming_pinned_peak_bytes(cfg.k)
-                : scratch.tiny_mode ? streaming_tiny_peak_bytes(cfg.k)
-                : scratch.gather_tile_count > 1 ? streaming_minimal_peak_bytes(cfg.k)
-                : streaming_peak_bytes(cfg.k);
-    if (scratch.t3_sort_full_cap) base = std::max(base, streaming_peak_bytes(cfg.k));
+    size_t base = scratch.plain_mode ? streaming_plain_peak_bytes(cfg.k, cfg.strength)
+                : scratch.pinned_mode ? streaming_pinned_peak_bytes(cfg.k, cfg.strength)
+                : scratch.tiny_mode ? streaming_tiny_peak_bytes(cfg.k, cfg.strength)
+                : scratch.gather_tile_count > 1 ? streaming_minimal_peak_bytes(cfg.k, cfg.strength)
+                : streaming_peak_bytes(cfg.k, cfg.strength);
+    if (scratch.t3_sort_full_cap) base = std::max(base, streaming_peak_bytes(cfg.k, cfg.strength));
     auto const mem = query_device_memory();
     auto const held = sycl_backend::twophase_bytes_held(q);
     size_t const available = mem.free_bytes + std::min<size_t>(
@@ -1661,9 +1682,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sample_n = (total_xs < 16ULL) ? total_xs : 16ULL;
             XsCandidateGpu sample[16] = {};
-            q.memcpy(sample, d_xs, sample_n * sizeof(XsCandidateGpu)).wait();
+            if (scratch.tiny_mode) std::copy_n(h_xs_pinned, sample_n, sample);
+            else q.memcpy(sample, d_xs, sample_n * sizeof(XsCandidateGpu)).wait();
             std::fprintf(stderr,
-                "[t1-debug] sliced pre-launch k=%d total_xs=%llu cap=%llu  d_xs[0..%llu]:\n",
+                "[t1-debug] sliced pre-launch k=%d total_xs=%llu cap=%llu  xs[0..%llu]:\n",
                 cfg.k, (unsigned long long)total_xs,
                 (unsigned long long)cap, (unsigned long long)sample_n);
             for (uint64_t i = 0; i < sample_n; ++i) {
@@ -2632,7 +2654,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Tiny default produced.
         uint64_t const t2_bucket_pair_cap =
             ((cap + uint64_t(t2_num_buckets) - 1) / uint64_t(t2_num_buckets)) * 5ULL / 4ULL;
-        uint64_t const t2_stage_cap =
+        uint64_t t2_stage_cap =
             scratch.tiny_mode ? t2_bucket_pair_cap : t2_tile_cap;
 
         size_t t2_temp_bytes = 0;
@@ -2644,9 +2666,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t* d_t2_mi_stage    = nullptr;
         uint32_t* d_t2_xbits_stage = nullptr;
         void*     d_t2_match_temp  = nullptr;
-        s_malloc(stats, d_t2_meta_stage,  t2_stage_cap * sizeof(uint64_t), "d_t2_meta_stage");
-        s_malloc(stats, d_t2_mi_stage,    t2_stage_cap * sizeof(uint32_t), "d_t2_mi_stage");
-        s_malloc(stats, d_t2_xbits_stage, t2_stage_cap * sizeof(uint32_t), "d_t2_xbits_stage");
+        auto allocate_t2_stage = [&] {
+            s_malloc(stats, d_t2_meta_stage,  t2_stage_cap * sizeof(uint64_t), "d_t2_meta_stage");
+            s_malloc(stats, d_t2_mi_stage,    t2_stage_cap * sizeof(uint32_t), "d_t2_mi_stage");
+            s_malloc(stats, d_t2_xbits_stage, t2_stage_cap * sizeof(uint32_t), "d_t2_xbits_stage");
+        };
+        allocate_t2_stage();
         s_malloc(stats, d_t2_match_temp,  t2_temp_bytes,                  "d_t2_match_temp");
 
         // Full-cap pinned host that will hold the concatenated T2 output.
@@ -2744,80 +2769,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 : scratch.h_t2_xbits;
         }
 
-        // Compute bucket + fine-bucket offsets once; both passes share
-        // them. Also zeroes d_counter.
-        //
-        // Phase 1.6d — Tiny path computes offsets on host via binary
-        // search on h_t1_keys_merged (sorted by mi), then H2Ds the
-        // small offsets arrays (~33 KB total at k=26) directly to
-        // d_t2_match_temp. Eliminates the 264 MB d_t1_keys_merged_prep
-        // device spike that previously set the T2 match floor.
-        uint32_t const num_buckets_t2_early =
-            (1u << t2p.num_section_bits) * (1u << t2p.num_match_key_bits);
-        if (scratch.tiny_mode) {
-            // d_t2_match_temp layout (matches launch_t2_match_prepare):
-            //   [0 .. num_buckets]      = bucket offsets (u64)
-            //   [num_buckets+1 .. + fine_count + 1] = fine offsets (u64)
-            // fine_count = num_buckets * 2^kT2FineBits with kT2FineBits=8.
-            constexpr int kT2FineBitsLocal = 8;
-            uint32_t const num_buckets_t2 = num_buckets_t2_early;
-            uint32_t const fine_count =
-                num_buckets_t2 * (1u << kT2FineBitsLocal);
-            int const bucket_shift = t2p.num_match_target_bits;
-            int const fine_shift   = t2p.num_match_target_bits - kT2FineBitsLocal;
-
-            std::vector<uint64_t> h_bucket_off(num_buckets_t2 + 1);
-            std::vector<uint64_t> h_fine_off  (fine_count + 1);
-
-            // One linear sweep instead of num_buckets × 256 cache-
-            // hostile binary searches over pinned memory: keys are
-            // sorted by mi, so key >> fine_shift (the global fine
-            // index = (bucket << fineBits) | fine) is non-decreasing.
-            // Bucket offsets are the fine table sampled at each
-            // bucket's first fine slot. Same shape as the T3 prepare.
-            (void)bucket_shift;
-            {
-                uint64_t idx = 0;
-                for (uint64_t fi = 0; fi < fine_count; ++fi) {
-                    while (idx < t1_count &&
-                           uint64_t(h_t1_keys_merged[idx] >> fine_shift) < fi) {
-                        ++idx;
-                    }
-                    h_fine_off[fi] = idx;
-                }
-                h_fine_off[fine_count] = t1_count;
-            }
-            for (uint32_t b = 0; b <= num_buckets_t2; ++b) {
-                h_bucket_off[b] = (b == num_buckets_t2)
-                    ? t1_count
-                    : h_fine_off[uint64_t(b) << kT2FineBitsLocal];
-            }
-
-            q.memcpy(d_t2_match_temp, h_bucket_off.data(),
-                     (num_buckets_t2 + 1) * sizeof(uint64_t)).wait();
-            q.memcpy(static_cast<uint64_t*>(d_t2_match_temp) + (num_buckets_t2 + 1),
-                     h_fine_off.data(),
-                     (fine_count + 1) * sizeof(uint64_t)).wait();
-            q.memset(d_counter, 0, sizeof(uint64_t)).wait();
-        } else {
-            launch_t2_match_prepare(cfg.plot_id.data(), t2p,
-                                    d_t1_keys_merged,
-                                    t1_count,
-                                    d_counter, d_t2_match_temp, &t2_temp_bytes, q);
-        }
-
-        // Tiny mode: D2H the bucket-offsets table so we can compute each
-        // section's row range host-side. Only the bucket-offsets prefix
-        // is needed (fine-offsets stay on device for the kernel's binary
-        // search).
-        uint32_t const num_sections_t2   = 1u << t2p.num_section_bits;
+        uint32_t const num_sections_t2 = 1u << t2p.num_section_bits;
         uint32_t const num_match_keys_t2 = 1u << t2p.num_match_key_bits;
-        uint32_t const num_buckets_t2    = num_sections_t2 * num_match_keys_t2;
+        uint32_t const num_buckets_t2 = num_sections_t2 * num_match_keys_t2;
         std::vector<uint64_t> h_t2_bucket_offsets;
         if (scratch.tiny_mode) {
-            h_t2_bucket_offsets.resize(num_buckets_t2 + 1);
-            q.memcpy(h_t2_bucket_offsets.data(), d_t2_match_temp,
-                     (num_buckets_t2 + 1) * sizeof(uint64_t)).wait();
+            h_t2_bucket_offsets = prepare_host_match_offsets(h_t1_keys_merged, t1_count, num_buckets_t2,
+                t2p.num_match_target_bits, t2p.fine_bits, d_t2_match_temp, d_counter, q);
+        } else {
+            launch_t2_match_prepare(cfg.plot_id.data(), t2p, d_t1_keys_merged, t1_count,
+                                    d_counter, d_t2_match_temp, &t2_temp_bytes, q);
         }
 
         auto compute_section_r_t2 = [&](uint32_t section_l) -> uint32_t {
@@ -2973,32 +2934,32 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 uint32_t const section_r = compute_section_r_t2(section_l);
                 uint32_t const mk        = bucket_id % num_match_keys_t2;
                 uint32_t const r_bucket_id = section_r * num_match_keys_t2 + mk;
+                if (h_t2_bucket_offsets[r_bucket_id] == h_t2_bucket_offsets[r_bucket_id + 1]) continue;
 
                 ensure_t2_l_slice(section_l);
                 uint64_t const r_row_start = load_t2_r_bucket(r_bucket_id);
 
-                if (d_t2_meta_l_slice &&
-                    (d_t2_meta_r_slice || h_t2_bucket_offsets[r_bucket_id + 1] ==
-                                          h_t2_bucket_offsets[r_bucket_id]))
-                {
-                    launch_t2_match_section_pair_split_range(
-                        cfg.plot_id.data(), t2p,
-                        d_t2_meta_l_slice, cur_section_l_row_start,
-                        d_t2_meta_r_slice, d_t2_mi_r_slice, r_row_start,
-                        d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
-                        d_counter, t2_stage_cap, d_t2_match_temp,
-                        bucket_id, bucket_id + 1, q);
-
+                if (d_t2_meta_l_slice) {
                     uint64_t pass_count = 0;
-                    q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
-                    if (pass_count > t2_stage_cap) {
-                        throw std::runtime_error(
-                            "tiny T2 match bucket " + std::to_string(bucket_id) +
-                            " produced " + std::to_string(pass_count) +
-                            " pairs, staging holds " + std::to_string(t2_stage_cap));
-                    }
-                    if (t2_count + pass_count > cap) {
-                        throw std::runtime_error("T2 overflow (staged accumulation)");
+                    for (;;) {
+                        launch_t2_match_section_pair_split_range(
+                            cfg.plot_id.data(), t2p,
+                            d_t2_meta_l_slice, cur_section_l_row_start,
+                            d_t2_meta_r_slice, d_t2_mi_r_slice, r_row_start,
+                            d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
+                            d_counter, t2_stage_cap, d_t2_match_temp,
+                            bucket_id, bucket_id + 1, q);
+                        q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                        if (pass_count > cap - t2_count) throw std::runtime_error("T2 overflow (staged accumulation)");
+                        if (pass_count <= t2_stage_cap) break;
+                        // At high strength a bucket may average only a few rows.
+                        // Replay a skewed bucket before appending any of its output.
+                        s_free(stats, d_t2_meta_stage);
+                        s_free(stats, d_t2_mi_stage);
+                        s_free(stats, d_t2_xbits_stage);
+                        t2_stage_cap = std::min(cap - t2_count, std::max(2 * t2_stage_cap, pass_count));
+                        allocate_t2_stage();
+                        q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                     }
                     // Append this pass's triple. meta/xbits may be on disk
                     // (A2) — write_from_device waits its own D2H into the
@@ -3984,75 +3945,16 @@ t3_match_entry:
         }
         if (!h_t3 && !t3_spill) throw std::runtime_error("sycl::malloc_host(h_t3) failed");
 
-        // Compute bucket + fine-bucket offsets in d_t3_match_temp; also
-        // zero d_counter. Same call shape as compact path.
-        //
-        // Tiny mode: d_t2_keys_merged is parked. The prepare kernel
-        // needs the sorted mi stream on device for its histogram
-        // counts. Briefly rehydrate, run prepare, then free again. The
-        // 1040 MB spike is bounded to this prepare phase; the subsequent
-        // per-section loop reads only sliced mi.
-        // Phase 1.6d (T3) — Tiny path computes T3 prepare offsets on
-        // host via binary search on h_t2_keys_merged (sorted by mi).
-        // Eliminates the cap-sized d_t2_keys_merged_prep device spike
-        // (264 MB at k=26 / 1 GB at k=28) that previously bounded
-        // T3 match phase from above.
+        std::vector<uint64_t> h_t3_offsets;
         if (scratch.tiny_mode) {
-            constexpr int kT3FineBitsLocal = 8;
-            uint32_t const num_buckets_t3_p =
-                (1u << t3p.num_section_bits) * (1u << t3p.num_match_key_bits);
-            uint32_t const fine_count =
-                num_buckets_t3_p * (1u << kT3FineBitsLocal);
-            int const bucket_shift = t3p.num_match_target_bits;
-            int const fine_shift   = t3p.num_match_target_bits - kT3FineBitsLocal;
-
-            std::vector<uint64_t> h_bucket_off(num_buckets_t3_p + 1);
-            std::vector<uint64_t> h_fine_off  (fine_count + 1);
-
-            // One linear sweep instead of num_buckets × 256 cache-
-            // hostile binary searches over pinned memory: keys are
-            // sorted by mi, so key >> fine_shift (the global fine
-            // index = (bucket << fineBits) | fine) is non-decreasing
-            // and every lower bound falls out of one advancing cursor.
-            // Bucket offsets are then just the fine table sampled at
-            // each bucket's first fine slot.
-            (void)bucket_shift;
-            {
-                uint64_t idx = 0;
-                for (uint64_t fi = 0; fi < fine_count; ++fi) {
-                    while (idx < t2_count &&
-                           uint64_t(h_t2_keys_merged[idx] >> fine_shift) < fi) {
-                        ++idx;
-                    }
-                    h_fine_off[fi] = idx;
-                }
-                h_fine_off[fine_count] = t2_count;
-            }
-            for (uint32_t b = 0; b <= num_buckets_t3_p; ++b) {
-                h_bucket_off[b] = (b == num_buckets_t3_p)
-                    ? t2_count
-                    : h_fine_off[uint64_t(b) << kT3FineBitsLocal];
-            }
-
-            q.memcpy(d_t3_match_temp, h_bucket_off.data(),
-                     (num_buckets_t3_p + 1) * sizeof(uint64_t)).wait();
-            q.memcpy(static_cast<uint64_t*>(d_t3_match_temp) + (num_buckets_t3_p + 1),
-                     h_fine_off.data(),
-                     (fine_count + 1) * sizeof(uint64_t)).wait();
-            q.memset(d_counter, 0, sizeof(uint64_t)).wait();
+            h_t3_offsets = prepare_host_match_offsets(h_t2_keys_merged, t2_count, num_buckets_t3,
+                t3p.num_match_target_bits, t3p.fine_bits, d_t3_match_temp, d_counter, q);
         } else {
-            launch_t3_match_prepare(cfg.plot_id.data(), t3p,
-                                    d_t2_keys_merged,
-                                    t2_count,
+            launch_t3_match_prepare(cfg.plot_id.data(), t3p, d_t2_keys_merged, t2_count,
                                     d_counter, d_t3_match_temp, &t3_temp_bytes, q);
+            h_t3_offsets.resize(num_buckets_t3 + 1);
+            q.memcpy(h_t3_offsets.data(), d_t3_match_temp, h_t3_offsets.size() * sizeof(uint64_t)).wait();
         }
-
-        // D2H the bucket-offsets table (small: 17 × u64 at k=28
-        // strength=2) so we can compute each section's global row range
-        // host-side.
-        std::vector<uint64_t> h_t3_offsets(num_buckets_t3 + 1);
-        q.memcpy(h_t3_offsets.data(), d_t3_match_temp,
-                 (num_buckets_t3 + 1) * sizeof(uint64_t)).wait();
 
         auto compute_section_r = [&](uint32_t section_l) -> uint32_t {
             // Mirror the kernel's section_l → section_r permutation.
