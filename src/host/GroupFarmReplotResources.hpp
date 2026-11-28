@@ -319,14 +319,15 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     result.compute_offer_backend = args.pool_offer_backend;
     result.compute_worker_reservation = args.compute_worker_reservation;
     require(!result.host.empty(), "cannot establish migration execution host");
-    auto const cpus = profile_detail::logical_cpus(); require(cpus, "cannot establish inherited migration CPU affinity");
-    result.cpu_affinity_lanes = cpus;
+    result.cpu_affinity_lanes = profile_detail::affinity_cpus();
+    auto const cpus = profile_detail::cgroup_cpu_limit(unsigned(result.cpu_affinity_lanes));
+    require(cpus, "cannot establish the available migration CPU capacity");
     result.k = state.config.k; result.strength = state.config.strength;
     result.reader = state.config.reader == FarmingReader::stateless ? "stateless" : "cached";
     result.backend = args.backend; result.engine = args.construction;
     result.ram_bytes = args.max_ram;
     result.cpu_threads = args.workers ? args.workers : std::min<uint64_t>(native.max_cpu_threads, cpus);
-    require(result.cpu_threads && result.cpu_threads <= cpus, "migration construction workers exceed inherited CPU affinity");
+    require(result.cpu_threads && result.cpu_threads <= cpus, "migration construction workers exceed available CPU capacity");
     result.batch_members = std::min(args.batch, native.max_batch_members);
     result.gpu_bytes = gpu_bytes; result.gpu_identity = std::move(gpu_identity);
     result.standing_gpu_bytes = args.backend == "gpu" && !result.compute_enabled ? native.standing_gpu_bytes : 0;
@@ -336,7 +337,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     result.construction_us = native.max_construction_us; result.verification_us = native.max_verification_us;
     // New policies install a conservative worker affinity before solver fanout.
     // Legacy absence retains its reviewed inherited-affinity interpretation.
-    result.verification_cpu_threads = native.verification_cpu_threads ? native.verification_cpu_threads : legacy_verification ? cpus : 1;
+    result.verification_cpu_threads = native.verification_cpu_threads ? native.verification_cpu_threads : legacy_verification ? result.cpu_affinity_lanes : 1;
 #if !defined(__linux__) && !defined(_WIN32)
     require(!native.verification_cpu_threads, "explicit migration verifier CPU affinity is unsupported on this platform");
 #endif
@@ -344,7 +345,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     require(result.verification_ram_bytes && result.verification_ram_bytes <= native.max_ram_bytes,
             "migration proof worker exceeds the reviewed memory cap");
     require(supervision.controller_ram_bytes && supervision.adapter_ram_bytes && supervision.adapter_cpu_threads &&
-            supervision.adapter_cpu_threads <= cpus && supervision.adapter_timeout_us,
+            supervision.adapter_cpu_threads <= result.cpu_affinity_lanes && supervision.adapter_timeout_us,
             "migration requires the actual bounded controller/RPC memory, CPU and deadline ledger");
     result.controller_ram_bytes = supervision.controller_ram_bytes; result.adapter_ram_bytes = supervision.adapter_ram_bytes;
     result.adapter_cpu_threads = supervision.adapter_cpu_threads; result.adapter_timeout_us = supervision.adapter_timeout_us;

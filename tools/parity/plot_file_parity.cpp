@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <span>
 #include <string>
@@ -135,10 +136,24 @@ bool file_safety(bool raw)
     entry.raw = raw; entry.plot_index = raw ? 65535 : 0;
     entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.collection);
     entry.out_dir = dir.string(); entry.out_name = path.filename().string();
+    try { pos2gpu::write_manifest(path.string(), {entry}); return false; }
+    catch (std::invalid_argument const&) {}
+    if (std::filesystem::exists(path)) return false;
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);
     auto expected = fragments;
     if (!raw) expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
     auto write = [&] { pos2gpu::write_plot_file_parallel(path.string(), fragments, entry); };
+    auto refuses_replacement = [&] {
+        std::ifstream before(path, std::ios::binary);
+        std::string original{std::istreambuf_iterator<char>(before), {}};
+        before.close();
+        try { write(); return false; } catch (std::exception const&) {}
+        std::ifstream after(path, std::ios::binary);
+        return original == std::string(std::istreambuf_iterator<char>(after), {});
+    };
+    { std::ofstream unrelated(path); unrelated << "private recovery manifest\n"; }
+    if (!refuses_replacement()) return false;
+    std::filesystem::remove(path);
     write();
     std::ifstream in(victim);
     std::string sentinel; std::getline(in, sentinel);
@@ -228,6 +243,8 @@ bool file_safety(bool raw)
         file.seekp(4); file.put(1);
     }
     if (pos2gpu::plot_file_matches(path.string(), entry)) return false;
+    if (!refuses_replacement()) return false;
+    std::filesystem::remove(path);
     write();
     auto const size = std::filesystem::file_size(path);
     std::filesystem::resize_file(path, size - 1);
@@ -236,8 +253,13 @@ bool file_safety(bool raw)
         try { pos2gpu::check_plot_file_structure_bounded(path.string(), uint64_t(512) << 20); return false; }
         catch (std::exception const&) {}
     }
+    entry.memo[0] ^= 1;
+    if (!refuses_replacement()) return false;
+    entry.memo[0] ^= 1;
+    write();
+    if (!pos2gpu::plot_file_matches(path.string(), entry)) return false;
     { std::ofstream junk(path); junk << "pos2" << std::string(60, 'x'); }
-    if (pos2gpu::plot_file_matches(path.string(), entry)) return false;
+    if (pos2gpu::plot_file_matches(path.string(), entry) || !refuses_replacement()) return false;
     std::printf("  OK exclusive temp, concurrent writers, resume identity/bounds, and %zu full proofs\n",
                 verification.full_proofs_validated);
     return true;

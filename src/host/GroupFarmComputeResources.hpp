@@ -227,7 +227,7 @@ inline void bind_replot_compute(pos2gpu::GroupOptions& options, Profile const& p
                 if (resource.kind == ResourceKind::cpu && resource.host == worker.host)
                     reserved = resource_detail::add(reserved, demand.reserved_units);
             }
-            auto const inherited = profile_detail::logical_cpus();
+            auto const inherited = profile_detail::affinity_cpus();
             reject(inherited && reserved >= inherited, "local GPU compute must reserve the inherited CPU set for GPU runtime threads");
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
             auto const physical = pos2gpu::gpu_physical_identity(config.device);

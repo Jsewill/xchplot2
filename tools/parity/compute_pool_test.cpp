@@ -27,6 +27,22 @@
 #include <stdexcept>
 #include <thread>
 
+#ifdef GROW_TEST_WRAP_GETADDRINFO
+#include <netdb.h>
+static std::atomic<unsigned> slow_lookups{0};
+extern "C" int __real_getaddrinfo(char const*, char const*, addrinfo const*, addrinfo**);
+extern "C" int __wrap_getaddrinfo(char const* host, char const* port, addrinfo const* hints, addrinfo** result)
+{
+    if (host && std::string_view(host).starts_with("slow-resolver-"))
+    {
+        ++slow_lookups;
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        return EAI_AGAIN;
+    }
+    return __real_getaddrinfo(host, port, hints, result);
+}
+#endif
+
 using namespace group_grow::pool;
 namespace fs = std::filesystem;
 namespace
@@ -245,6 +261,27 @@ void cn_only(TlsOptions const& server_tls, TlsOptions const& client_tls)
 }
 void task_deadlines(TlsOptions server_tls, TlsOptions client_tls)
 {
+#ifdef GROW_TEST_WRAP_GETADDRINFO
+    {
+        using Clock = std::chrono::steady_clock;
+        auto const start = Clock::now();
+        for (auto host : {"slow-resolver-a", "slow-resolver-a", "slow-resolver-b", "slow-resolver-c", "slow-resolver-d", "slow-resolver-e"})
+        {
+            auto bounded = client_tls; bounded.deadline = Clock::now() + std::chrono::milliseconds(50);
+            transient_rejects([&] { (void)Channel::connect({host, 1}, bounded); });
+        }
+        require(Clock::now() - start < std::chrono::seconds(1) && slow_lookups == 4,
+            "timed-out hostname lookups blocked the caller or escaped the resolver limit");
+        BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = server_tls;
+        RunningBroker broker(std::move(options));
+        require(!BrokerClient(broker.server.endpoint(), client_tls).status().identity.empty(),
+            "busy hostname lookups prevented a numeric fallback from authenticating");
+        auto hostname = broker.server.endpoint(); hostname.host = "localhost";
+        auto resolving_tls = client_tls; resolving_tls.timeout_ms = 4000;
+        auto client = BrokerClient(hostname, resolving_tls).with_deadline(Clock::now() + std::chrono::seconds(4));
+        require(!client.status().identity.empty(), "a healthy hostname did not recover a resolver slot within its deadline");
+    }
+#endif
     // A queued tile must reach its caller while the peer is idle. Time spent
     // delivering it is local work, including when it exceeds the socket timeout.
     {
@@ -365,7 +402,12 @@ void broker(BrokerOptions options, TlsOptions const& a_tls, TlsOptions const& b_
     RunningBroker running(options); auto endpoint = running.server.endpoint();
     BrokerClient a(endpoint, a_tls), b(endpoint, b_tls), wa(endpoint, wa_tls), wb(endpoint, wb_tls);
     wa.register_worker(offer("worker-a", 42001)); wb.register_worker(offer("worker-b", 42002));
-    auto owner_a = a.open_owner("jbod-a"), owner_b = b.open_owner("jbod-b");
+    std::string peer;
+    auto owner_a = a.open_owner("jbod-a", false, &peer), owner_b = b.open_owner("jbod-b");
+    require(peer == certificate_identity(options.tls.cert_file) && a.epoch() == owner_a.epoch &&
+        a.matches_epoch(owner_a.epoch, peer) && !a.matches_epoch(random_token(), peer) &&
+        !a.matches_epoch(owner_a.epoch, certificate_identity(b_tls.cert_file)),
+        "the legacy epoch probe did not bind the broker process and certificate");
     auto a1 = a.acquire(owner_a, task("a1", 1)); auto a2 = a.acquire(owner_a, task("a2", 2));
     require(a1 && a2 && a1->worker_identity != a2->worker_identity, "owner could not draw from every eligible worker");
     auto worker = [&](Lease const& lease) -> BrokerClient&

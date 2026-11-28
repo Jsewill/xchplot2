@@ -1,4 +1,5 @@
 #include "host/NumaTopology.hpp"
+#include "host/HostCgroup.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -217,7 +218,7 @@ unsigned available_cpu_threads()
     return group_grow::profile_detail::logical_cpus();
 #else
     auto const cpus = current_thread_cpus();
-    return cpus.empty() ? std::thread::hardware_concurrency() : unsigned(cpus.size());
+    return group_grow::profile_detail::cgroup_cpu_limit(cpus.empty() ? std::thread::hardware_concurrency() : unsigned(cpus.size()));
 #endif
 }
 

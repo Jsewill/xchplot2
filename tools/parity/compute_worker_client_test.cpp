@@ -1873,17 +1873,18 @@ void adaptive_resources()
     require(!stopped.capacity.cpu_threads && stopped.admission == pool::WorkerAdmission::Paused &&
         !local.capacity.cpu_threads && !local.demand.cpu_threads && !local.demand.slots && !local.max_batch_members,
         "worker advertised a generation lane while every CPU permit was unavailable");
-    require(one_cpu.demand.host_bytes && local.demand.host_bytes == one_cpu.demand.host_bytes &&
+    require(one_cpu.demand.cpu_threads == 1 && one_cpu.demand.host_bytes && local.demand.host_bytes == one_cpu.demand.host_bytes &&
         !service.local_generation_offer(18, 2, config.max_batch_members + 1).demand.host_bytes,
         "private scheduling lost the supported one-CPU task cost while waiting for CPU headroom");
     std::array<uint8_t, 32> id{};
     rejects([&] { service.generate_local(18, 2, id, [](auto const&, auto) {}, {}); });
     require(!service.status().accepted_tasks, "worker accepted a task while every CPU permit was unavailable");
     ram.store(uint64_t(2) << 30); cpus.store(4); auto const recovered = service.status();
-    require(recovered.capacity == high.capacity && recovered.admission == pool::WorkerAdmission::Accepting,
+    require(recovered.capacity == high.capacity && recovered.admission == pool::WorkerAdmission::Accepting &&
+        service.local_generation_offer(18, 2, 1).demand.cpu_threads == recovered.capacity.cpu_threads,
         "worker resource offer did not recover without restarting its identity");
     WorkerConfig automatic; default_worker_resources(automatic);
-    require(automatic.capacity.cpu_threads == profile_detail::logical_cpus() &&
+    require(automatic.capacity.cpu_threads == profile_detail::affinity_cpus() &&
         automatic.capacity.host_bytes == profile_detail::physical_memory(),
         "automatic worker retained a fixed half-host or fixed RAM default");
 }
@@ -1997,8 +1998,18 @@ void automatic_pool_growth(bool separate_pool = false)
     pos2gpu::ComputeSession session(args);
     WorkerClientConfig config; config.broker = pool::parse_endpoint(args.pool_broker);
     config.broker.server_name = owner_id.server_name; config.tls = owner_id.tls;
-    config.owner_id = args.pool_session_owner; config.ephemeral_owner = true;
-    config.owner_brokers = [&] { return session.owner_brokers(); };
+    config.owner_id = separate_pool ? "storage-a" : args.pool_session_owner;
+    config.ephemeral_owner = !separate_pool;
+    config.owner_brokers = [&]
+    {
+        auto routes = session.owner_brokers();
+        if (separate_pool && std::any_of(routes.begin(), routes.end(), [&](auto const& peer) { return peer.endpoint == config.broker; }))
+        {
+            auto alias = config.broker; alias.host = "localhost";
+            routes.push_back({std::move(alias), owner_id.tls, {}, owner_id.pool_id});
+        }
+        return routes;
+    };
     config.generation_kind = pool::Kind::GenerateCpu; config.task_timeout_ms = 20000;
     config.local_service_provider = [&] { return session.local_worker(); };
     std::mutex mutex; std::vector<WorkerTaskObservation> deliveries; std::vector<size_t> rosters;
@@ -2033,8 +2044,11 @@ void automatic_pool_growth(bool separate_pool = false)
         });
         return data;
     };
-    auto cold = std::async(std::launch::async, [&] { return generate(false); });
     pool::BrokerClient control(config.broker, config.tls);
+    // Actual submissions reclaim an explicit owner displaced in the same
+    // broker epoch. Its aliases must use the replacement session together.
+    if (separate_pool) (void)control.open_owner(config.owner_id);
+    auto cold = std::async(std::launch::async, [&] { return generate(false); });
     auto const queued_by = Clock::now() + std::chrono::seconds(5);
     while (!control.status().queued && Clock::now() < queued_by) std::this_thread::sleep_for(std::chrono::milliseconds(25));
     require(control.status().queued == 1, "empty broker failed to retain the pending owner's request");
@@ -2080,7 +2094,8 @@ void automatic_pool_growth(bool separate_pool = false)
         auto other = pool::create_pool(directory.path / "addition", "independent pool");
         pool::invite_pool(other, invitation, "storage");
         subscription = pool::join_pool(invitation, owner_id.directory, pool::JoinMode::AddPool);
-        auto saved = subscription->defaults; saved.interfaces = {"lo"}; pool::configure_pool(*subscription, saved);
+        auto saved = subscription->defaults; saved.interfaces = {"lo"}; saved.broker = "127.0.0.1:1";
+        pool::configure_pool(*subscription, saved);
         pool::set_plotting_source(owner_id, *subscription, true);
         require(subscription->pool_id != owner_id.pool_id && pool::load_pool(owner_id.directory)->node_id == owner_id.node_id,
             "joining a second pool replaced the plotting identity");
@@ -2099,6 +2114,13 @@ void automatic_pool_growth(bool separate_pool = false)
             "shared broker registrations duplicated the two one-slot worker offers");
         if (separate_pool)
         {
+            auto second_endpoint = pool::parse_endpoint(second_worker_args.pool_broker);
+            second_endpoint.server_name = subscription->server_name;
+            auto const secondary = pool::BrokerClient(second_endpoint, subscription->tls).status({pool::StatusSection::Owners});
+            auto const first = control.status({pool::StatusSection::Owners});
+            require(first.owner_records.size() == 1 && first.owner_records.front().owner_id == config.owner_id &&
+                secondary.owner_records.size() == 1 && secondary.owner_records.front().owner_id == config.owner_id,
+                "aliases or an independent pool changed the explicit scheduling owner");
             // The original lease is still delivering. Its retirement affects
             // only future work; the independently enrolled source stays usable.
             pool::set_plotting_source(owner_id, owner_id, false);
@@ -2429,8 +2451,11 @@ void status_inspection()
         "live status dropped the GPU recovery cause or withdrew accepting CPU work");
     args.pool_broker = "localhost:" + std::to_string(broker.server.endpoint().port);
     auto hostname = inspect();
-    require(!hostname.complete && !hostname.checked && !hostname.issues.empty() && hostname.issues.front().reason.find("numeric") != std::string::npos,
-        "bounded inspection silently used unbounded hostname resolution");
+    require(hostname.complete && hostname.checked && hostname.workers == recovering.workers,
+        "live compute inspection did not authenticate a hostname within its deadline");
+    args.pool_server_name = "wrong-certificate.example";
+    require(!inspect().checked, "hostname inspection lost TLS server name verification");
+    args.pool_server_name.clear();
     {
         StalledPeer peer(tls); args.pool_broker = "127.0.0.1:" + std::to_string(peer.listener.endpoint().port);
         auto const began = Clock::now();

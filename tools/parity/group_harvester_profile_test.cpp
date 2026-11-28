@@ -35,18 +35,62 @@ void memory_bound_tests()
     struct Remove { fs::path path; ~Remove() { std::error_code error; fs::remove_all(path, error); } } remove{root};
     write(root / "memory.max", "1024"); write(root / "memory.current", "256");
     write(root / "child" / "memory.max", "768"); write(root / "child" / "memory.current", "512");
-    profile_detail::HostMemoryBound bound{4096, 4096};
-    profile_detail::tighten_memory_bound(bound, root / "child" / "leaf", root);
+    auto const mounts = "20 10 0:28 /slice " + root.string() + " rw - cgroup2 cgroup rw\n";
+    auto const legacy = "21 10 0:29 /slice " + root.string() + " rw - cgroup cgroup rw,memory,cpu,cpuacct\n";
+    auto visit = [&](std::string controller, bool unified, auto observer) {
+        std::istringstream memberships(unified ? "0::/slice/child/leaf" : "5:cpu,cpuacct,memory:/slice/child/leaf");
+        std::istringstream filesystems(unified ? mounts : legacy);
+        profile_detail::visit_cgroup_ancestors(controller, memberships, filesystems, observer);
+    };
+    auto memory = [&](bool unified = true, uint64_t host_available = 4096) {
+        profile_detail::HostMemoryBound result{4096, host_available};
+        visit("memory", unified, [&](auto const& path, bool current) { profile_detail::tighten_memory_bound(result, path, current); });
+        return result;
+    };
+    auto bound = memory();
     check(bound.capacity == 768 && bound.available == 768 - 512, "ancestor cgroup limits did not bound effective free memory");
+    write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 64\nfile_writeback 32\nshmem 500\nunevictable 125\n");
+    check(memory().available == 544 && memory(true, 300).available == 300, "clean cache credit escaped the cgroup or host bounds");
+    write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 1024\nfile_writeback 32\n");
+    check(memory().available == 256, "dirty cache increased the memory offer");
+    write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 0\n");
+    check(memory().available == 256, "incomplete cache counters increased the memory offer");
     write(root / "child" / "memory.max", "max");
-    bound = {4096, 4096}; profile_detail::tighten_memory_bound(bound, root / "child" / "leaf", root);
+    bound = memory();
     check(bound.capacity == 1024 && bound.available == 1024 - 256, "unlimited child hid an inherited cgroup limit");
+    write(root / "memory.stat", "inactive_file 1024\nfile_dirty 0\nfile_writeback 0\n");
+    check(memory().available == 1024, "cache credit exceeded charged memory");
     fs::remove(root / "memory.current");
-    bound = {4096, 4096}; profile_detail::tighten_memory_bound(bound, root / "child", root);
+    bound = memory();
     check(bound.capacity == 1024 && !bound.available, "unobservable cgroup usage granted host headroom");
     write(root / "memory.limit_in_bytes", "512"); write(root / "memory.usage_in_bytes", "128");
-    bound = {4096, 4096}; profile_detail::tighten_memory_bound(bound, root / "child", root, false);
+    bound = memory(false);
     check(bound.capacity == 512 && bound.available == 512 - 128, "legacy memory-controller limit was ignored");
+    write(root / "memory.stat", "inactive_file 25\ndirty 10\nwriteback 5\ntotal_inactive_file 96\ntotal_dirty 32\ntotal_writeback 8\n");
+    check(memory(false).available == 440, "hierarchical v1 charges used local cache statistics");
+    write(root / "memory.use_hierarchy", "0");
+    check(memory(false).available == 394, "local v1 charges used hierarchical cache statistics");
+
+    auto cpus = [&](unsigned inherited, bool unified = true) {
+        visit("cpu", unified, [&](auto const& path, bool current) { inherited = profile_detail::cgroup_cpu_lanes(path, current, inherited); });
+        return inherited;
+    };
+    write(root / "cpu.max", "250000 100000"); write(root / "child/cpu.max", "max 100000");
+    check(cpus(24) == 2 && cpus(1) == 1, "CPU bandwidth must bound the inherited affinity");
+    write(root / "child/cpu.max", "5000 10000");
+    check(cpus(24) == 1 && cpus(0) == 0, "a fractional CPU must grant one lane within the inherited affinity");
+    write(root / "cpu.cfs_quota_us", "300000"); write(root / "cpu.cfs_period_us", "100000");
+    write(root / "child/cpu.cfs_quota_us", "-1"); write(root / "child/cpu.cfs_period_us", "100000");
+    check(cpus(8, false) == 3, "an unlimited v1 child hid its parent CPU quota");
+    write(root / "cpu.cfs_period_us", "0");
+    check(cpus(8, false) == 8, "an invalid quota period changed CPU capacity");
+    // A subtree bind may retain its host root while membership names a path
+    // in the cgroup namespace. Only the mount containing this thread applies.
+    write(root / "child/cgroup.threads", std::to_string(::syscall(SYS_gettid)));
+    std::istringstream members("0::/child"), mounted(mounts + "22 10 0:28 /other " + (root / "elsewhere").string() + " rw - cgroup2 cgroup rw\n");
+    std::vector<fs::path> visited;
+    profile_detail::visit_cgroup_ancestors("cpu", members, mounted, [&](auto const& path, bool) { visited.push_back(path); });
+    check(visited == std::vector<fs::path>{root / "child", root}, "namespace-relative membership matched the wrong subtree");
     check(profile_detail::cgroup_mount_path("/memory\\040limit\\134name") == "/memory limit\\name", "escaped cgroup mount path changed identity");
 #endif
 }

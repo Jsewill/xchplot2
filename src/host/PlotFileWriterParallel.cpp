@@ -222,18 +222,11 @@ std::vector<std::size_t> chunk_boundaries_span(
 
 // Check structure before a reader can allocate from file-controlled lengths.
 // This scans the small index and length prefixes, not every compressed payload.
-bool valid_raw_structure(std::string const& filename, BatchEntry const* expected)
+template<class Read>
+bool read_raw_identity(Read const& read, BatchEntry const* expected, uint8_t& k, uint8_t& memo_size)
 {
-    std::error_code ec;
-    uint64_t const size = std::filesystem::file_size(filename, ec);
-    if (ec || size < 51) return false;
-    std::ifstream in(filename, std::ios::binary);
-    auto read = [&](void* data, size_t bytes) {
-        in.read(static_cast<char*>(data), static_cast<std::streamsize>(bytes));
-        return bool(in);
-    };
     char magic[4];
-    uint8_t version = 0, k = 0, strength = 0, group = 0, memo_size = 0;
+    uint8_t version = 0, strength = 0, group = 0;
     uint16_t index = 0;
     std::array<uint8_t, 32> id{};
     if (!read(magic, 4) || std::memcmp(magic, "pos2", 4) != 0 ||
@@ -243,9 +236,24 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
     if (!supported_plot_parameters(k, strength)) return false;
     std::vector<uint8_t> memo(memo_size);
     if (memo_size && !read(memo.data(), memo.size())) return false;
-    if (expected && (!expected->raw || id != expected->group_id || k != expected->k ||
-        strength != expected->strength || index != expected->plot_index ||
-        group != expected->collection || memo != expected->memo)) return false;
+    return !expected || (expected->raw && id == expected->group_id && k == expected->k &&
+        strength == expected->strength && index == expected->plot_index &&
+        group == expected->collection && memo == expected->memo);
+}
+
+bool valid_raw_structure(std::string const& filename, BatchEntry const* expected)
+{
+    std::error_code ec;
+    auto const path = group_grow::file_io::native_path(filename);
+    uint64_t const size = std::filesystem::file_size(path, ec);
+    if (ec || size < 51) return false;
+    std::ifstream in(path, std::ios::binary);
+    auto read = [&](void* data, size_t bytes) {
+        in.read(static_cast<char*>(data), static_cast<std::streamsize>(bytes));
+        return bool(in);
+    };
+    uint8_t k = 0, memo_size = 0;
+    if (!read_raw_identity(read, expected, k, memo_size)) return false;
     uint64_t count = 0;
     if (!read(&count, sizeof(count)) || count == 0 || count > (1ULL << (k - PlotFile::CHUNK_SPAN_RANGE_BITS)))
         return false;
@@ -265,6 +273,64 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
 }
 
 bool valid_group_structure(std::string const& filename, BatchEntry const* expected);
+
+bool group_identity_matches(PlotGroupFile::Header const& header, BatchEntry const& entry,
+                            std::vector<uint8_t> const& memo)
+{
+    return !entry.raw && header.group_id == PlotGroupId(entry.group_id) && header.k == entry.k &&
+        header.strength == entry.strength && header.meta_group == entry.collection && memo == entry.memo;
+}
+
+// A matching single-member header and memo identify an output even if its
+// payload or chunk index needs repair. Inspect the descriptor held for rename.
+group_grow::farm::inventory_detail::Handle open_plot_destination(
+    std::string const& filename, BatchEntry const& entry, bool lock, group_grow::file_io::Stat& held)
+{
+    namespace io = group_grow::file_io;
+    using group_grow::farm_metadata_detail::require;
+    auto const use = io::FileUse::ordinary;
+    io::Stat current{};
+    if (io::inspect_link(filename, &current, use)) {
+        require(errno == ENOENT, "Cannot inspect plot destination: " + filename);
+        return {};
+    }
+    require(io::is_regular(current.st_mode), "Plot destination is not a regular file: " + filename);
+    int flags = io::read_only | io::close_on_exec | io::no_follow;
+#ifndef _WIN32
+    flags |= O_NONBLOCK;  // an exchanged FIFO must not block admission
+#endif
+    int const fd = io::open_file(filename, flags, 0600, use);
+    require(fd >= 0, "Cannot open plot destination: " + filename);
+    group_grow::farm::inventory_detail::Handle target(fd);
+    if (lock) require(!io::lock_file(target.fd, io::lock_exclusive | io::lock_nonblocking, use),
+        "Plot destination is already in use: " + filename);
+    require(!io::inspect_fd(target.fd, &held, use) && io::same_file(held, current),
+        "Plot destination changed during inspection: " + filename);
+    io::Offset offset = 0;
+    auto read = [&](void* data, size_t bytes) {
+        auto const n = io::read_at(target.fd, data, bytes, offset);
+        if (n != static_cast<io::Count>(bytes)) return false;
+        offset += n;
+        return true;
+    };
+    bool matches = false;
+    if (entry.raw) {
+        uint8_t k = 0, memo_size = 0;
+        matches = read_raw_identity(read, &entry, k, memo_size);
+    } else {
+        PlotGroupFile::Header header{};
+        if (read(&header, sizeof(header)) && header.magic == PlotGroupFile::MAGIC &&
+            header.version == PlotGroupFile::FORMAT_VERSION) {
+            require(header.group_size <= 1, "Cannot replace a multi-member group with a single plot: " + filename);
+            std::vector<uint8_t> memo(header.memo_length);
+            matches = header.group_size == 1 && (memo.empty() || read(memo.data(), memo.size())) &&
+                group_identity_matches(header, entry, memo);
+        }
+    }
+    require(matches, "Cannot identify the occupied destination as this plot (format, identity or memo differs): " +
+        filename + "; preserve the file and choose a different output name or move it aside before retrying");
+    return target;
+}
 
 bool valid_plot_structure(std::string const& filename, BatchEntry const* expected)
 {
@@ -357,7 +423,16 @@ bool plot_file_matches(std::string const& filename, BatchEntry const& expected)
 {
     try { validate_batch_entry(expected); }
     catch (std::invalid_argument const&) { return false; }
-    return valid_plot_structure(filename, &expected);
+    namespace io = group_grow::file_io;
+    io::Stat file{};
+    return !io::inspect_link(filename, &file, io::FileUse::ordinary) && io::is_regular(file.st_mode) &&
+        valid_plot_structure(filename, &expected);
+}
+
+void check_plot_destination(std::string const& filename, BatchEntry const& expected)
+{
+    group_grow::file_io::Stat held{};
+    (void)open_plot_destination(filename, expected, false, held);
 }
 
 size_t write_plot_file_parallel(
@@ -561,34 +636,19 @@ size_t write_plot_file_parallel(
     group_grow::require_unmanaged_group_output(io::native_path(filename));
     static std::mutex publish_mutex;
     std::unique_lock publish_lock(publish_mutex);
-    io::Stat current{};
-    bool const exists = !io::inspect_link(filename, &current, use);
-    require(exists || errno == ENOENT, "Cannot inspect plot destination: " + filename);
-    group_grow::farm::inventory_detail::Handle target;
-    if (exists) {
-        require(io::is_regular(current.st_mode), "Plot destination is not a regular file: " + filename);
-        target = group_grow::farm::inventory_detail::Handle(io::open_file(filename, io::read_only | io::close_on_exec | io::no_follow, 0600, use));
-        require(!io::lock_file(target.fd, io::lock_exclusive | io::lock_nonblocking, use), "Plot destination is already in use: " + filename);
-        PlotGroupFile::Header header{};
-        io::Stat held{};
-        require(!io::inspect_fd(target.fd, &held, use), "Cannot inspect open plot destination: " + filename);
-        if (held.st_size >= static_cast<int64_t>(sizeof(header))) {
-            require(io::read_at(target.fd, &header, sizeof(header), 0) == sizeof(header), "Cannot inspect plot header: " + filename);
-            require(header.magic != PlotGroupFile::MAGIC || header.version != PlotGroupFile::FORMAT_VERSION || header.group_size <= 1,
-                "Cannot replace a multi-member group with a single plot: " + filename);
-        }
-        require(valid_plot_structure(filename, &entry) || !valid_plot_structure(filename, nullptr),
-            "Cannot replace a completed plot with a different identity or memo: " + filename);
-        require(!io::inspect_link(filename, &current, use) && io::same_file(held, current),
-            "Plot destination changed before publication: " + filename);
-    }
+    io::Stat held{}, current{};
+    auto const target = open_plot_destination(filename, entry, true, held);
     io::Stat pending{};
     if (!io::inspect_link(filename + ".partial", &pending, use))
         require(!io::is_regular(pending.st_mode), "Group construction is pending; resume its owning job: " + filename);
     else require(errno == ENOENT, "Cannot inspect pending group construction: " + filename);
     // An output that appeared after an absent-target check must be inspected
     // before it can be replaced. Leave the competing publication intact.
-    if (io::rename_file(partial, filename, exists))
+    if (target.fd >= 0) require(!io::inspect_link(filename, &current, use) && io::same_file(held, current) &&
+        held.st_size == current.st_size && held.st_mtim.tv_sec == current.st_mtim.tv_sec &&
+        held.st_mtim.tv_nsec == current.st_mtim.tv_nsec,
+        "Plot destination changed before publication: " + filename);
+    if (io::rename_file(partial, filename, target.fd >= 0))
         throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
     guard.committed = true;
     publish_lock.unlock();
@@ -728,8 +788,7 @@ CanonicalGroupIndex read_canonical_group_index(std::string const& filename, uint
         // A grown group still contains member zero of the original job.
         std::vector<uint8_t> memo(header.memo_length);
         input.read(reinterpret_cast<char*>(memo.data()), memo.size());
-        require(!entry->raw && header.group_id == PlotGroupId(entry->group_id) && header.k == entry->k &&
-            header.strength == entry->strength && header.meta_group == entry->collection && memo == entry->memo,
+        require(group_identity_matches(header, *entry, memo),
             "group identity differs from the manifest");
     }
     uint64_t const begin = sizeof(header) + header.memo_length;

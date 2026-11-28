@@ -46,6 +46,7 @@ char const* kind(pool::Kind value)
 struct BrokerSnapshot
 {
     pool::Endpoint endpoint;
+    std::string epoch;
     pool::BrokerStatusPage summary;
     std::vector<pool::BrokerWorkerStatus> workers;
     std::vector<pool::BrokerOwnerStatus> owners;
@@ -56,13 +57,15 @@ BrokerSnapshot snapshot(pool::Endpoint const& endpoint, pool::TlsOptions const& 
     unsigned limit, Clock::time_point deadline)
 {
     pool::BrokerClient base(endpoint, tls, 1); auto client = base.with_deadline(deadline);
-    BrokerSnapshot result; result.endpoint = endpoint;
+    std::string broker_identity;
+    BrokerSnapshot result; result.endpoint = endpoint; result.epoch = client.epoch(&broker_identity);
     for (auto section : {pool::StatusSection::Workers, pool::StatusSection::Owners, pool::StatusSection::Jobs})
     {
         uint64_t cursor = 0; unsigned remaining = limit;
         do
         {
             auto page = client.status({section, cursor, std::min(remaining, pool::max_status_page_size)});
+            require(page.identity == broker_identity, "broker identity changed during status");
             result.summary.identity = page.identity; result.summary.host = page.host;
             result.summary.workers = page.workers; result.summary.owners = page.owners; result.summary.jobs = page.jobs;
             result.summary.queued = page.queued; result.summary.granted = page.granted;
@@ -423,6 +426,26 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         for (auto const& issue : additional->issues()) errors.push_back({issue.pool_id, "enrollment", issue.reason});
     }
+    if (!explicit_endpoints && !local.worker_arguments.empty())
+    {
+        auto add_worker_brokers = [&](pool::PoolIdentity const& member)
+        {
+            if (member.pool_id != worker_pool_id || member.certificate_expired || member.authority_expired) return;
+            auto credentials = member.tls;
+            credentials.max_frame_bytes = tls.max_frame_bytes; credentials.timeout_ms = tls.timeout_ms;
+            for (size_t i = 0; i + 1 < local.worker_arguments.size(); i += 2)
+                if (local.worker_arguments[i] == "--broker")
+                {
+                    auto endpoint = pool::parse_endpoint(local.worker_arguments[i + 1]); endpoint.server_name = member.server_name;
+                    broker_routes.push_back({std::move(endpoint), credentials, {}, member.pool_id});
+                }
+        };
+        add_worker_brokers(*identity);
+        if (additional) for (auto const& member : additional->members()) add_worker_brokers(member);
+    }
+    std::set<std::pair<std::string, std::string>> addresses;
+    std::erase_if(broker_routes, [&](auto const& route)
+    { return !addresses.emplace(route.pool_id, pool::endpoint_text(route.endpoint)).second; });
     bool const worker_selected = local.worker_lifetime != pool::WorkerLifetime::Stopped;
     bool worker_idle = local.idle_only;
     if (!local.idle_only)
@@ -507,16 +530,17 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     else if (!json && identity->certificate_expired)
         std::cerr << "This machine's certificate needs renewal before it can connect.\n";
     bool comma = false; unsigned authenticated = 0, changed = 0;
-    std::set<std::pair<std::string, std::string>> live_instances;
-    for (auto const& route : broker_routes)
+    std::set<std::pair<std::string, std::string>> live_brokers;
+    for (size_t i = 0; i < broker_routes.size(); ++i)
     {
+        auto const& route = broker_routes[i];
         auto const& endpoint = route.endpoint;
-        if (!route.instance.empty() && live_instances.contains({route.pool_id, route.instance})) continue;
         if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "broker", "status time budget exhausted"}); continue; }
         try
         {
-            auto value = snapshot(endpoint, route.tls, limit, deadline); ++authenticated;
-            if (!route.instance.empty()) live_instances.emplace(route.pool_id, route.instance);
+            auto value = snapshot(endpoint, route.tls, limit, pool::route_deadline(deadline, broker_routes.size() - i + worker_routes.size()));
+            if (!value.epoch.empty() && !live_brokers.emplace(value.summary.identity, value.epoch).second) continue;
+            ++authenticated;
             if (!explicit_workers)
                 for (auto const& worker : value.workers) if (worker_routes.size() < 256)
                 {
@@ -532,18 +556,21 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "broker", error.what()}); }
     }
-    std::set<std::pair<std::string, std::string>> seen_workers; comma = false;
+    std::set<std::pair<std::string, std::string>> seen_workers, live_workers; comma = false;
     if (json) std::cout << "],\"workers\":[";
-    for (auto const& route : worker_routes)
+    for (size_t i = 0; i < worker_routes.size(); ++i)
     {
+        auto const& route = worker_routes[i];
         auto const& endpoint = route.endpoint;
         if (!seen_workers.emplace(route.pool_id, pool::endpoint_text(endpoint)).second) continue;
         if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "worker", "status time budget exhausted"}); continue; }
         try
         {
             auto bounded = route.tls;
-            bounded.deadline = deadline;
+            bounded.deadline = pool::route_deadline(deadline, worker_routes.size() - i);
             auto value = group_grow::WorkerService::remote_status(endpoint, bounded);
+            auto const worker = std::pair{value.identity, value.instance};
+            if (live_workers.contains(worker)) continue;
             if (control)
             {
                 if (value.node_id != identity->node_id)
@@ -552,7 +579,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                     group_grow::WorkerControl::Drain : group_grow::WorkerControl::Resume;
                 value = group_grow::WorkerService::remote_control(endpoint, bounded, action); ++changed;
             }
-            ++authenticated;
+            live_workers.insert(worker); ++authenticated;
             if (json) { if (comma) std::cout << ','; comma = true; worker_json(endpoint, value, route.pool_id); }
             else worker_text(endpoint, value, output.details());
         }

@@ -31,8 +31,7 @@ struct Endpoint
 struct TlsOptions
 {
     std::string ca_file, cert_file, key_file;
-    // Per-operation socket/TLS/frame timeout. OS hostname resolution remains
-    // synchronous; the task deadline cannot interrupt it.
+    // Per-operation timeout, including hostname resolution and TLS setup.
     unsigned timeout_ms = 30000;
     uint32_t max_frame_bytes = 1048576;
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
@@ -62,7 +61,13 @@ struct OwnerBrokerRoute
     TlsOptions tls;
     std::string instance, pool_id;
 };
-// A numeric route avoids the synchronous hostname resolver. Scoped IPv6
+// Leave a share of the overall deadline for each untried route.
+inline auto route_deadline(std::chrono::steady_clock::time_point deadline, size_t remaining)
+{
+    auto const now = std::chrono::steady_clock::now();
+    return remaining <= 1 || now >= deadline ? deadline : now + (deadline - now) / int64_t(remaining);
+}
+// A numeric route avoids a hostname lookup. Scoped IPv6
 // interface suffixes are local routing information and are accepted here.
 bool numeric_host(std::string const&);
 // Network integers are big-endian. Strings and blobs carry bounded lengths;

@@ -29,6 +29,9 @@ std::array<uint8_t, 32> plot_id_for_group(
     std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection);
 // Bounded header/chunk-index validation; checks identity when resuming a batch.
 bool plot_file_matches(std::string const& filename, BatchEntry const& expected);
+// Before admitting a row, an occupied output must have its single-member
+// identity and memo. The writer checks again under the publication lock.
+void check_plot_destination(std::string const& filename, BatchEntry const& expected);
 
 // Writes a single-member .gplot, or a raw-v2 member for assembly. Returns bytes written.
 //

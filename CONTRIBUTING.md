@@ -310,6 +310,11 @@ names remain intact. The baseline writes an official single-member `.gplot`; the
 vectors write temporary raw-v2 members. PoS2 1.0 removes testnet-specific
 proof parameters.
 
+On the SYCL build, `quick`, `correctness` and the daily `vram` suite also
+run a grouped GPU batch containing strengths 2 and 3. Each output must
+match its CPU reference byte for byte and yield a positive full-proof count.
+The daily case uses the production k=28 size for both rows.
+
 Archive runs of `correctness`, `vram`, and `physical` also compare k=22 group
 files to the CPU reference and validate full proofs on each selected path.
 Archive `correctness` records tiers exceeding the device's total capacity

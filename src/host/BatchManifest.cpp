@@ -12,6 +12,7 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #ifdef _WIN32
@@ -65,6 +66,21 @@ namespace {
 
 constexpr char plot_job_header[] = "# xchplot2 PoS2 1.0 job manifest; contains private plot keys";
 
+void check_manifest_output(std::filesystem::path const& manifest, BatchEntry const& entry)
+{
+    auto const output = std::filesystem::path(entry.out_dir) / entry.out_name;
+    auto const canonical = std::filesystem::weakly_canonical(std::filesystem::absolute(output));
+#ifdef _WIN32
+    auto const same_name = ::CompareStringOrdinal(canonical.c_str(), -1, manifest.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+    auto const same_name = canonical == manifest;
+#endif
+    std::error_code ec;
+    if (same_name || std::filesystem::equivalent(output, manifest, ec))
+        throw std::invalid_argument("plot output and job manifest share a path: " + output.string() +
+            "; choose separate filenames for the manifest and plot");
+}
+
 bool parse_hex(std::string const& s, std::vector<uint8_t>& out)
 {
     if (s.size() % 2) return false;
@@ -99,6 +115,7 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
     if (saved_plot_job) *saved_plot_job = false;
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open manifest: " + path);
+    auto const manifest = std::filesystem::weakly_canonical(std::filesystem::absolute(path));
 
     std::vector<BatchEntry> out;
     std::string line;
@@ -106,9 +123,13 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
     while (std::getline(in, line)) {
         ++line_no;
         auto const first = line.find_first_not_of(" \t\r\n");
-        if (saved_plot_job && line_no == 1 && (line == plot_job_header || line == std::string(plot_job_header) + '\r'))
-            *saved_plot_job = true;
-        if (first == std::string::npos || line[first] == '#') continue;
+        if (first == std::string::npos) continue;
+        if (line[first] == '#') {
+            if (saved_plot_job && out.empty() &&
+                std::string_view(line).substr(first, line.find_last_not_of(" \t\r") - first + 1) == plot_job_header)
+                *saved_plot_job = true;
+            continue;
+        }
         std::istringstream is(line);
         BatchEntry e;
         std::string format_s, group_id_s, memo_s;
@@ -139,7 +160,7 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
                                      ": memo invalid hex or > 255 bytes");
         }
         e.plot_id = plot_id_for_group(e.group_id, uint16_t(e.plot_index), uint8_t(e.collection));
-        try { validate_batch_entry(e); }
+        try { validate_batch_entry(e); check_manifest_output(manifest, e); }
         catch (std::exception const& ex) {
             throw std::invalid_argument("manifest line " + std::to_string(line_no) + ": " + ex.what());
         }
@@ -163,9 +184,11 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         return text;
     };
     std::ostringstream data;
+    auto const manifest = std::filesystem::weakly_canonical(std::filesystem::absolute(path));
     data << plot_job_header << '\n';
     for (auto const& e : entries) {
         validate_batch_entry(e);
+        check_manifest_output(manifest, e);
         if (e.out_dir.find_first_of("\r\n") != std::string::npos ||
             e.out_name.find_first_of("\r\n") != std::string::npos)
             throw std::invalid_argument("manifest paths cannot contain line breaks");

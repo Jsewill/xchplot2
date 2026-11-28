@@ -258,10 +258,11 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                            1 beside a GPU, trimmed to host RAM.\n"
         << "                                        max            — as many as fit in RAM,\n"
         << "                                                         capped at core count.\n"
-        << "                                        N              — exactly N per node.\n"
+        << "                                        N              — up to N per node.\n"
         << "                                        off            — none, overriding\n"
         << "                                                         --devices cpu.\n"
-        << "                                      Each worker needs its own host working set.\n"
+        << "                                      Available RAM and the Linux CPU quota cap\n"
+        << "                                      the total across selected nodes.\n"
         << "    --shard-plot                    : EXPERIMENTAL — opt in to single-plot\n"
         << "                                      multi-GPU. Each plot is processed by\n"
         << "                                      ALL --devices cooperatively (one plot\n"
@@ -467,7 +468,7 @@ bool parse_hex(std::string const& s, std::array<uint8_t, 32>& out)
 //                 `--devices all`, or `--cpu`).
 //   max         — as many as fit in RAM, capped at the core count.
 //   off / none / 0 — no CPU workers, whatever --devices asked for.
-//   N           — exactly N (still RAM-trimmed).
+//   N           — up to N per node, within the host RAM and CPU quota.
 //
 // Naming any count but zero is itself a request for the CPU: `--cpu-workers 4`
 // on its own means the CPU is in, on every node. Zero means it is out — that is
@@ -1156,12 +1157,9 @@ std::vector<std::string> expand_argfiles(int argc, char* argv[])
             append(std::move(tok));
             continue;
         }
-        std::ifstream in(resolve_path(tok.substr(1)));
-        if (!in) {
-            std::cerr << "Error: cannot open argfile '" << tok.substr(1) << "'\n";
-            out.push_back(std::move(tok));
-            continue;
-        }
+        auto const path = resolve_path(tok.substr(1));
+        std::ifstream in(path);
+        if (!in) throw std::runtime_error("cannot open argument file '" + path + "'");
         std::string line;
         while (std::getline(in, line)) {
             if (auto h = line.find('#'); h != std::string::npos) line = line.substr(0, h);
@@ -1169,6 +1167,7 @@ std::vector<std::string> expand_argfiles(int argc, char* argv[])
             std::string word;
             while (is >> word) append(std::move(word));
         }
+        if (in.bad() || !in.eof()) throw std::runtime_error("cannot read argument file '" + path + "'");
     }
     return out;
 }
@@ -1355,7 +1354,13 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
 #endif
     }
-    auto expanded = expand_argfiles(strip_argc, argv_stripped.data());
+    std::vector<std::string> expanded;
+    try {
+        expanded = expand_argfiles(strip_argc, argv_stripped.data());
+    } catch (std::exception const& ex) {
+        std::cerr << "Error: " << ex.what() << "\n";
+        return 1;
+    }
     std::vector<std::string> config_tokens;
     if (!config_path.empty()) {
         pos2gpu::ConfigFile cfg;
@@ -2754,13 +2759,20 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             opts.progress          = plot_tui || resolve_progress(plot_progress_tri, plot_quiet);
 
             pos2gpu::GroupOptions parsed_group_options;
+            std::optional<std::array<uint8_t, 32>> legacy_seed;
             if (group_requested) {
                 group_options = group_arguments(group_options);
 #ifdef XCHPLOT2_GROUP_COMMANDS
                 parsed_group_options = pos2gpu::group_batch_options(opts, group_options);
                 parsed_group_options.command_started = command_started;
-                if (have_base_seed && !parsed_group_options.pool_broker.empty())
-                    base_seed = pos2gpu::compute_owner_seed(base_seed, parsed_group_options.pool_owner);
+                auto const owner = parsed_group_options.seed_owner.value_or(
+                    parsed_group_options.pool_broker.empty() ? "" : parsed_group_options.pool_owner);
+                if (have_base_seed && !owner.empty()) {
+                    if (skip_existing && !parsed_group_options.pool_owner_explicit &&
+                        (parsed_group_options.seed_owner || parsed_group_options.automatic_compute))
+                        legacy_seed = base_seed;
+                    base_seed = pos2gpu::compute_owner_seed(base_seed, owner);
+                }
 #endif
             }
             out_dir = std::filesystem::absolute(out_dir).lexically_normal().string();
@@ -2816,17 +2828,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (recovered) check_saved_plot_keys(entries);
             std::filesystem::create_directories(out_dir);
             entries.reserve(static_cast<size_t>(num));
-            for (int i = 0; !recovered && i < num; ++i) {
+            auto derive_entry = [&](int i, std::array<uint8_t, 32> const& base) {
                 uint8_t seed[32];
                 if (have_base_seed) {
                     int rc = pos2_keygen_derive_subseed(
-                        base_seed.data(),
+                        base.data(),
                         static_cast<uint64_t>(i),
                         seed);
-                    if (rc != POS2_OK) {
-                        std::cerr << "Error: subseed derivation failed (rc=" << rc << ")\n";
-                        return 2;
-                    }
+                    if (rc != POS2_OK) throw std::runtime_error("subseed derivation failed (rc=" + std::to_string(rc) + ")");
                 } else {
                     pos2gpu::read_random_bytes(seed, sizeof(seed));
                 }
@@ -2837,10 +2846,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 int rc = pos2_keygen_derive_group(
                     seed, sizeof(seed), farmer_pk.data(), pool_key.data(), pool_kind,
                     static_cast<uint8_t>(strength), group_id, memo.data(), &memo_len);
-                if (rc != POS2_OK) {
-                    std::cerr << "Error: pos2_keygen_derive_group failed (rc=" << rc << ")\n";
-                    return 2;
-                }
+                if (rc != POS2_OK) throw std::runtime_error("pos2_keygen_derive_group failed (rc=" + std::to_string(rc) + ")");
                 memo.resize(memo_len);
 
                 pos2gpu::BatchEntry e;
@@ -2856,20 +2862,36 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 e.memo       = std::move(memo);
                 e.out_dir    = out_dir;
                 e.out_name   = plot_id_to_filename(k, e.plot_id);
-                entries.push_back(std::move(e));
-
+                return e;
+            };
+            auto default_manifest = [&](pos2gpu::BatchEntry const& first) {
+                return std::filesystem::path(out_dir) /
+                    ("xchplot2-job-" + bytes_to_hex(first.plot_id)
+                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
+                     + (group_requested ? "-m" + std::to_string(group_members) : "")
+                     + (testnet ? "-testnet" : "") + ".tsv");
+            };
+            // Earlier grouped jobs started without a plotting source used the
+            // original seed. Adopt that namespace only for an existing manifest.
+            // Publication below verifies every derived entry against it.
+            if (legacy_seed && (job_path.empty() || std::filesystem::exists(job_path))) {
+                if (job_path.empty()) {
+                    if (!std::filesystem::exists(default_manifest(derive_entry(0, base_seed))) &&
+                        std::filesystem::exists(default_manifest(derive_entry(0, *legacy_seed))))
+                        base_seed = *legacy_seed;
+                } else {
+                    auto const saved = pos2gpu::parse_manifest(job_path.string());
+                    if (!saved.empty() && saved.front() == derive_entry(0, *legacy_seed)) base_seed = *legacy_seed;
+                }
+            }
+            for (int i = 0; !recovered && i < num; ++i) {
+                entries.push_back(derive_entry(i, base_seed));
                 if (verbose) {
                     std::cerr << "[plot] prepared " << (i + 1) << "/" << num
                               << " " << entries.back().out_name << "\n";
                 }
             }
-            if (job_path.empty()) {
-                job_path = std::filesystem::path(out_dir) /
-                    ("xchplot2-job-" + bytes_to_hex(entries.front().plot_id)
-                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
-                     + (group_requested ? "-m" + std::to_string(group_members) : "")
-                     + (testnet ? "-testnet" : "") + ".tsv");
-            }
+            if (job_path.empty()) job_path = default_manifest(entries.front());
             pos2gpu::write_manifest(job_path.string(), entries);
             if (!plot_quiet)
                 std::cerr << "[plot] " << (recovered ? "resuming" : "saved")

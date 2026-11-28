@@ -202,10 +202,16 @@ void inventory(fs::path const& directory)
     rejects([&] { (void)farm_inventory_text(malicious); }, "root-relative path escaped inventory root");
     malicious = observed; malicious.plots[1].alias_of = 0;
     rejects([&] { (void)farm_inventory_text(malicious); }, "forged alias hid another native file");
-    std::array<fs::path, 2> overlap{directory, directory / "nested"}; auto overlapped = scan_farm_inventory(overlap);
-    require(std::count_if(overlapped.plots.begin(), overlapped.plots.end(), [](auto const& p) { return p.status == "protected" && p.reason == "duplicate native file identity"; }) == 2,
-        "overlapping roots counted the same native file as reclaimable twice");
-    (void)farm_inventory_text(overlapped);
+    std::array<fs::path, 2> overlap{directory, directory / "nested"};
+    for (size_t child : {1, 0})
+    {
+        auto nested = scan_farm_inventory(overlap);
+        require(nested.plots.size() == observed.plots.size() && std::count_if(nested.plots.begin(), nested.plots.end(),
+            [&](auto const& p) { return p.root == child && p.relative_path == "bb.plot" && !p.alias_of &&
+                p.status == bb.status && matches_inventory_identity(bb.identity, p.identity); }) == 1,
+            "nested explicit root did not own its original plot exactly once");
+        (void)farm_inventory_text(nested); std::reverse(overlap.begin(), overlap.end());
+    }
     write(directory / "og.plot", {0}); rejects([&] { (void)recheck_inventory_source(observed.roots[0], og); }, "changed source accepted");
 #ifndef _WIN32
     fs::create_directory_symlink(directory, directory / "loop"); fs::create_symlink(directory / "group.gplot", directory / "linked.plot");
@@ -219,7 +225,7 @@ void inventory(fs::path const& directory)
     require(recovered.matches_claim(".claim/one"), "crash after claim could not reopen the exact source");
     write(directory / ".claim" / "one", {1}); require(!pin.matches_claim(".claim/one"), "claimed source mutation was ignored");
     fs::create_hard_link(directory / "nested" / "bb.plot", directory / "alias.plot");
-    links = scan_farm_inventory(roots);
+    links = scan_farm_inventory(overlap);
     require(std::count_if(links.plots.begin(), links.plots.end(), [](auto const& p) { return p.identity.links > 1 && p.status == "protected"; }) == 2,
         "hardlinks were independently reclaimable");
 #endif
@@ -654,11 +660,14 @@ void adapters(fs::path const& directory)
     std::array<fs::path, 1> roots{directory}; auto observed = scan_farm_inventory(roots);
     auto found = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.gplot"; });
     require(found != observed.plots.end(), "replacement fixture not inventoried"); expected.identity = found->identity;
-    auto loaded = [&](std::string const& key)
+    auto loaded = [&](std::string const& key, std::optional<std::string> geometry = {}, bool modern = false)
     {
         std::ofstream out(root / "plots.json"); out << "{\"success\":true,\"plots\":[{\"filename\":"; profile_detail::quote(out, file_io::path_text(expected.path));
-        out << ",\"size\":130,\"plot_id\":\"" << expected.group_id << "\",\"file_size\":" << expected.identity.stamp.bytes << ",\"time_modified\":" << expected.identity.stamp.mtime
-            << ",\"pool_contract_puzzle_hash\":\"" << expected.pool_contract_puzzle_hash << "\",\"plot_public_key\":\"" << key << "\",\"group_size\":" << expected.members << "}]}";
+        if (modern) out << ",\"size\":null,\"plot_id\":null,\"compression_level\":null,\"strength\":2,\"group_plot_id\":\"" << expected.group_id << '"';
+        else out << ",\"size\":130,\"plot_id\":\"" << expected.group_id << '"';
+        out << ",\"file_size\":" << expected.identity.stamp.bytes << ",\"time_modified\":" << expected.identity.stamp.mtime
+            << ",\"pool_contract_puzzle_hash\":\"" << expected.pool_contract_puzzle_hash << "\",\"plot_public_key\":\"" << key << '"'
+            << geometry.value_or(",\"group_size\":" + std::to_string(expected.members)) << "}]}";
     };
     TargetServiceExpectation service{expected.farmer_public_key, expected.pool_public_key, expected.pool_contract_puzzle_hash};
     require(observe_target_prerequisites(options, projection, 28, 2, service).ready,
@@ -782,6 +791,36 @@ void adapters(fs::path const& directory)
         "configured reader threads became a bounded physical CPU grant");
     auto enriched = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.gplot"; });
     require(enriched != observed.plots.end() && enriched->reader == "chia" && enriched->reader_version == "fixture-native-1", "installed reader inventory provenance was lost");
+    {
+        RegistryScopeIndex scope(observed, options.limits);
+        auto stale = [&](auto operation)
+        {
+            try { operation(); }
+            catch (std::runtime_error const& error)
+            {
+                std::string_view reason(error.what());
+                require(reason.find("published.gplot") != reason.npos && reason.find("plot_manager_v2.dat") != reason.npos,
+                    "stale existing group lacked the file and Chia cache recovery action");
+                return;
+            }
+            throw std::runtime_error("stale existing group was accepted");
+        };
+        for (bool modern : {false, true})
+            for (auto const* geometry : {",\"meta_group\":0,\"group_size\":1", ",\"meta_group\":7,\"group_size\":4", ",\"meta_group\":0,\"collection\":7,\"group_size\":4"})
+            {
+                loaded(loaded_key, geometry, modern); auto capture = observed;
+                stale([&] { observe_harvester_inventory(capture, options, false); });
+                stale([&] { observe_registry_scope(options, observed); });
+                stale([&] { observe_registry_scope(options, observed, {}, &scope); });
+                adapter_detail::Session session(options); auto response = session.rpc(AdapterOperation::harvester_plots);
+                stale([&] { adapter_detail::require_matching_catalog_metadata(inventory_detail::required_field(response, "plots").items.front(), *enriched); });
+            }
+        loaded(loaded_key, ""); auto compatible = observed;
+        observe_harvester_inventory(compatible, options);
+        require(!compatible.plots[size_t(enriched - observed.plots.begin())].native_identified,
+            "packed reader without group geometry gained an exact readiness claim");
+        loaded(loaded_key);
+    }
     require(!observe_replacement_readiness(options, expected).ready, "public metadata substituted for private first-publication evidence");
     ReplacementPublication publication{expected.path, expected.identity, std::string(64, 'b'), 0};
     require(observe_replacement_readiness(options, expected, publication).ready, "actual native API fields could not attest a sealed first publication");

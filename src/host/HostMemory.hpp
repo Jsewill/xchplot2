@@ -1,11 +1,10 @@
 #pragma once
+#include "host/HostCgroup.hpp"
 #include <algorithm>
-#include <charconv>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include <sstream>
 #include <string>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -18,41 +17,41 @@ namespace group_grow::profile_detail
 {
 struct HostMemoryBound { uint64_t capacity = 0, available = 0; };
 #ifdef __linux__
-inline std::optional<uint64_t> memory_counter(std::filesystem::path const& path)
+inline uint64_t clean_inactive_file(std::filesystem::path const& directory, bool unified)
 {
-    std::ifstream input(path); std::string text;
-    if (!(input >> text) || text == "max") return {};
-    uint64_t value = 0; auto const parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return {};
-    return value;
-}
-inline void tighten_memory_bound(HostMemoryBound& bound, std::filesystem::path directory,
-    std::filesystem::path const& mount, bool unified = true)
-{
-    for (;;)
+    // The inactive file LRU excludes swap-backed shmem and unevictable pages.
+    // Dirty and writeback counters can include active pages too. Discount both
+    // in full to avoid counting memory that needs I/O before it can be reused.
+    bool const totals = !unified && cgroup_counter(directory / "memory.use_hierarchy").value_or(1) != 0;
+    auto const inactive_key = totals ? "total_inactive_file" : "inactive_file";
+    auto const dirty_key = unified ? "file_dirty" : totals ? "total_dirty" : "dirty";
+    auto const writeback_key = unified ? "file_writeback" : totals ? "total_writeback" : "writeback";
+    std::optional<uint64_t> inactive, dirty, writeback;
+    std::ifstream stats(directory / "memory.stat");
+    std::string key, text;
+    while (stats >> key >> text)
     {
-        auto const limit = memory_counter(directory / (unified ? "memory.max" : "memory.limit_in_bytes"));
-        if (limit)
-        {
-            bound.capacity = std::min(bound.capacity, *limit);
-            auto const before = memory_counter(directory / (unified ? "memory.current" : "memory.usage_in_bytes"));
-            auto const after = memory_counter(directory / (unified ? "memory.current" : "memory.usage_in_bytes"));
-            auto const used = before && after ? std::max(*before, *after) : *limit;
-            bound.available = std::min(bound.available, *limit - std::min(*limit, used));
-        }
-        if (directory == mount || directory == directory.parent_path()) break;
-        directory = directory.parent_path();
+        if (key == inactive_key) inactive = cgroup_number(text);
+        else if (key == dirty_key) dirty = cgroup_number(text);
+        else if (key == writeback_key) writeback = cgroup_number(text);
+        if (inactive && dirty && writeback) break;
     }
+    if (!inactive || !dirty || !writeback) return 0;
+    auto const clean = *inactive - std::min(*inactive, *dirty);
+    return clean - std::min(clean, *writeback);
 }
-inline std::string cgroup_mount_path(std::string value)
+inline void tighten_memory_bound(HostMemoryBound& bound, std::filesystem::path const& directory, bool unified)
 {
-    for (size_t at = 0; at + 3 < value.size(); ++at) if (value[at] == '\\')
-    {
-        auto const code = value.substr(at, 4);
-        char decoded = code == "\\040" ? ' ' : code == "\\011" ? '\t' : code == "\\012" ? '\n' : code == "\\134" ? '\\' : '\0';
-        if (decoded) value.replace(at, 4, 1, decoded);
-    }
-    return value;
+    auto const limit = cgroup_counter(directory / (unified ? "memory.max" : "memory.limit_in_bytes"));
+    if (!limit) return;
+    bound.capacity = std::min(bound.capacity, *limit);
+    auto const usage = directory / (unified ? "memory.current" : "memory.usage_in_bytes");
+    auto const before = cgroup_counter(usage);
+    auto const clean = clean_inactive_file(directory, unified);
+    auto const after = cgroup_counter(usage);
+    if (!before || !after) { bound.available = 0; return; }
+    auto const charged = std::max(*before, *after) - std::min({clean, *before, *after});
+    bound.available = std::min(bound.available, *limit - std::min(*limit, charged));
 }
 #endif
 inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
@@ -72,35 +71,10 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
         }
         if (result.capacity && result.available) break;
     }
-    if (!process_limits) return result;
-    std::string unified, legacy, line;
-    std::ifstream memberships("/proc/self/cgroup");
-    while (std::getline(memberships, line))
-    {
-        auto const first = line.find(':'), second = first == line.npos ? line.npos : line.find(':', first + 1);
-        if (second == line.npos) continue;
-        auto const controllers = ',' + line.substr(first + 1, second - first - 1) + ',';
-        if (first == 1 && line[0] == '0' && second == first + 1) unified = line.substr(second + 1);
-        if (controllers.find(",memory,") != controllers.npos) legacy = line.substr(second + 1);
-    }
-    std::ifstream mounts("/proc/self/mountinfo");
-    while (std::getline(mounts, line))
-    {
-        auto const separator = line.find(" - "); if (separator == line.npos) continue;
-        std::istringstream fields(line.substr(0, separator)), system(line.substr(separator + 3));
-        std::string id, parent, device, root, mount, type, source, options;
-        if (!(fields >> id >> parent >> device >> root >> mount) || !(system >> type >> source >> options)) continue;
-        bool const current = type == "cgroup2";
-        if (!current && !(type == "cgroup" && (',' + options + ',').find(",memory,") != std::string::npos)) continue;
-        auto const& membership = current ? unified : legacy; if (membership.empty()) continue;
-        auto const mount_path = std::filesystem::path(cgroup_mount_path(mount)).lexically_normal();
-        auto const root_path = std::filesystem::path(cgroup_mount_path(root)).lexically_normal();
-        auto const member_path = std::filesystem::path(membership).lexically_normal();
-        auto relative = member_path.lexically_relative(root_path);
-        if (member_path == "/") relative = "."; // cgroup-namespace root
-        if (relative.empty() || *relative.begin() == "..") continue;
-        tighten_memory_bound(result, (mount_path / relative).lexically_normal(), mount_path, current);
-    }
+    if (process_limits)
+        visit_cgroup_ancestors("memory", [&](auto const& directory, bool unified) {
+            tighten_memory_bound(result, directory, unified);
+        });
 #endif
     return result;
 }

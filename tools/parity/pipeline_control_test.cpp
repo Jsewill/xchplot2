@@ -158,6 +158,18 @@ int main(int argc, char** argv)
             } catch (std::runtime_error const&) { threw = true; }
             assert(threw == (fail >= 0));
         }
+        // The batch caller can account for a failed row and recycle its slot.
+        // Without a callback the same stage error above still propagates.
+        failing_device = int(devices.size()) - 1;
+        for (bool keep_going : {false, true}) {
+            std::atomic<int> failed{0};
+            auto results = run_pipeline_parallel_batch(configs, devices, 1, {}, {}, {}, nullptr,
+                [&](int i, std::exception const& e) {
+                    assert(i == failed++ && std::string_view(e.what()) == "injected stage failure");
+                }, [&] { return !keep_going && failed.load(); });
+            assert(failed == (keep_going ? int(configs.size()) : 1));
+            for (auto const& r : results) assert(r.fragments_storage.empty());
+        }
         failing_device = -1;
         bool threw = false;
         try {

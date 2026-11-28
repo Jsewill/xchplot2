@@ -200,6 +200,7 @@ def replot_rpc_fixture(args):
                             meta_group=plot.pop("collection"), plot_id=None, size=None, compression_level=None)
                 if fixture.get("conflicting_group_id"):
                     plot["plot_id"] = "a5" * 32
+            plot.update(fixture.get("reported_groups", {}).get(plot["filename"], {}))
     else:
         raise AssertionError(endpoint)
     print(json.dumps({"success": True, **result}))
@@ -1257,7 +1258,35 @@ def check_farm_updates(run, command, verify, root):
     print("PASS resizing, future parameter cohorts, live updates, refusal/cancellation, read-only status and revision recovery", flush=True)
 
 
+def check_unavailable_partial(run, root):
+    directory = root / "unavailable first partial"
+    members = [directory / name for name in ("left", "right")]
+    for lane in members:
+        lane.mkdir(parents=True)
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
+               "--construction", "incremental", "--destination-temp", "on", "--batch-members", 1]
+    run("fill", *members, *runtime, "-k", 18, "--group-members", 2, "--max-total-members", 2, "--max-groups", 1,
+        "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="initialized", code=86)
+    partial, = directory.glob("*/*.gplot.partial")
+    owner = partial.parent
+    available, = [member for member in members if member != owner]
+    offline = directory / "offline"
+    owner.rename(offline)
+    before = snapshot(offline)
+    try:
+        paused = run("fill", "-r", "--allow-missing", available, *runtime, "--json", code=4)
+        totals = [json.loads(row) for row in paused.stdout.splitlines() if row.startswith("{")][-1]
+        assert totals["stop_reason"] == "pending-replicas" and totals["members"] == 0
+        assert snapshot(offline) == before and not owner.exists() and not list(available.glob("*.gplot*"))
+    finally:
+        offline.rename(owner)
+    run("fill", "-r", available, *runtime, "--quiet")
+    assert all(header(next(member.glob("*.gplot")))[3] == 2 for member in members)
+
+
 def check_farm_returning_drives(run, command, verify, root):
+    check_unavailable_partial(run, root)
     # Independent offline grants require a policy without shared scratch.
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 2,
                "--construction", "incremental", "--batch-members", 1,
@@ -1484,6 +1513,7 @@ def check(binary, root, reference=None, suite="all"):
         check_farm(run, command, verify, root)
         return
 
+    check_farm_exports(run, root)
     keys = ["-f", FARMER, "--pool-ph", POOL]
     construction = ["-d", "cpu", "-M", "512M", "-j", 2,
                     "--window-bytes", "64K", "--checkpoint-bytes", "64K",
@@ -2660,6 +2690,118 @@ def replot_command(binary, name, *args):
     return [str(binary), name, "--config", os.devnull, *options]
 
 
+def check_farm_exports(run, root):
+    area = root / "public exports"
+    source, other = area / "source", area / "other farm"
+    source.mkdir(parents=True)
+    private = other / ".xchplot2"
+    private.mkdir(mode=0o700, parents=True)
+    old = other / "user profile.json"
+    old.write_bytes(b"existing user profile")
+    before = snapshot(other)
+    survey = area / "survey.plan"
+    for args in (("plan", source, "--save-plan", private / "grow-farm.plan.next"),
+                 ("plan", source, "--save-plan", source / "grow-replot.review"),
+                 ("plan", "--inventory", source, "--save-plan", other / "grow-replot.plan"),
+                 ("plan", "--inventory", source, "--save-profile", private / "setup.json", "--save-plan", survey),
+                 ("plan", "--save-profile", other / "grow-farm.plan.next"),
+                 ("plan", source, "--replot", "--save-profile", other / "grow-replot.review"),
+                 ("plan", source, "--replot", "--save-plan", private / "unused.plan")):
+        refused = run(*args, code=2)
+        assert "reserved" in refused.stderr and snapshot(other) == before
+        assert not survey.exists() and not list(source.iterdir())
+    run("plan", "--save-profile", old, "--compute", "off", code=2)
+    assert snapshot(other) == before
+    run("plan", "--inventory", source, "--save-plan", survey, "--quiet")
+    assert json.loads(survey.read_text(encoding="utf-8"))["complete"] and not list(source.iterdir())
+
+
+def check_existing_group_registry(run, directory, legacy, executable, profile, options):
+    area = directory / "existing group registry"
+    parent, child = area / "plots", area / "plots" / "legacy plots"
+    output, producer, reader = area / "destination", area / "producer", area / "reader"
+    child.mkdir(parents=True)
+    output.mkdir()
+    producer.mkdir()
+    (reader / "config").mkdir(parents=True)
+    (reader / "config/config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n" +
+        "".join("  - " + json.dumps(str(path)) + "\n" for path in (parent, child)), encoding="utf-8")
+    adapter = ["--chia-root", reader, "--chia-executable", executable]
+    keys = ["-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+    run("fill", producer, *keys, *options, "--collection", 7, "--group-members", 2, "--max-total-members", 2, "--quiet")
+    existing = parent / "existing.gplot"
+    shutil.copy(next(producer.glob("*.gplot")), existing)
+    assert header(existing)[3:5] == (2, 7)
+    source = child / "legacy.plot"
+    source.write_bytes(legacy)
+    originals = snapshot(parent)
+    def flags(**values):
+        (reader / "fixture.json").write_text(json.dumps({"roots": list(map(str, (parent, child, output))), **values}), encoding="utf-8")
+    flags()
+    inventory = area / "saved.inventory"
+    for roots in ((parent, child), (child, parent), ("--discover-farm", parent)):
+        catalog = json.loads(run("plan", "--inventory", *roots, *adapter, "--json").stdout)
+        entries = {(Path(catalog["roots"][p["root"]]["path"]), p["relative_path"]): p for p in catalog["plots"]}
+        assert set(entries) == {(parent, existing.name), (child, source.name)} and len(catalog["plots"]) == 2
+        assert entries[parent, existing.name]["members"] == 2 and entries[parent, existing.name]["collection"] == 7
+        assert all(p.get("alias_of") is None for p in catalog["plots"])
+    run("plan", "--inventory", parent, child, *adapter, "--save-plan", inventory)
+    local_profile = area / "profile.json"
+    declared = json.loads(json.dumps(profile))
+    template = declared["farm_resources"]["workloads"][0]
+    declared["farm_resources"]["workloads"] = [
+        {**template, "id": workload["id"], "plot_count": workload["plot_count"], "format": workload["format"]}
+        for workload in catalog["farm_resources"]["workloads"]]
+    local_profile.write_text(json.dumps(declared), encoding="utf-8")
+    selectors = ["--replot", inventory, "--harvester", local_profile, *adapter, *options, "--reclaim-before-bytes", 0]
+    excluded = run("plan", parent, *selectors, "--replot-exclude-root", child, code=2)
+    assert "no supported PoS1 retirement candidates" in excluded.stderr
+    included = json.loads(run("plan", parent, *selectors, "--replot-source-root", child, "--json").stdout)
+    assert included["feasible"] and included["selected_source_files"] == 1 and included["protected_inventory_entries"] == 1
+    for packed, field, reported, expected in ((False, "group_size", 1, 2), (False, "meta_group", 6, 7),
+                                             (True, "collection", 6, 7)):
+        flags(packed_plots=packed, reported_groups={str(existing): {field: reported}})
+        rejected = area / "unconfirmed.inventory"
+        for command in (("plan", "--inventory", parent, child, *adapter, "--save-plan", rejected),
+                        ("plan", parent, *selectors, "--save-plan", rejected)):
+            stale = run(*command, code=2)
+            assert str(existing) in stale.stderr and "plot_manager_v2.dat" in stale.stderr
+            assert f"reader reported {field}={reported}" in stale.stderr and f"header records {expected}" in stale.stderr
+            assert not rejected.exists() and snapshot(parent) == originals
+    flags()
+    run("fill", output, *selectors, *keys, point="replot-controller-authority-durable", code=86)
+    saved = private_record(output, "grow-replot.review")
+    raw_before = digest(saved)
+    control_path = private_record(output, "grow-farm.plan.next")
+    refused = run("plan", "--revalidate", "--from-plan", saved, "--harvester", local_profile, *adapter, *options,
+                  "--save-plan", control_path, code=2)
+    assert "reserved" in refused.stderr and not control_path.exists() and digest(saved) == raw_before
+    missing_reader = area / "missing reader"
+    for override in (("--chia-executable", missing_reader), ("--farm-adapter", "gigahorse")):
+        direct = run("fill", output, *override, *options, code=2)
+        explicit = run("fill", "--from-plan", saved, *override, *options, code=2)
+        assert direct.stderr == explicit.stderr and "requires inventory" not in direct.stderr
+        if override[0] == "--chia-executable":
+            assert str(missing_reader) in direct.stderr
+        assert digest(saved) == raw_before and snapshot(parent) == originals
+    flags(reported_groups={str(existing): {"group_size": 1}})
+    successor = area / "unconfirmed successor.plan"
+    for command in (("fill", output, "--harvester", local_profile, "--farm-adapter", "chia", *adapter,
+                     "--farm-adapter-timeout-ms", 120000, *options),
+                    ("plan", "--revalidate", "--from-plan", saved, "--harvester", local_profile, *adapter, *options,
+                     "--save-plan", successor)):
+        stale = run(*command, code=2)
+        assert str(existing) in stale.stderr and "plot_manager_v2.dat" in stale.stderr
+        assert not successor.exists() and snapshot(parent) == originals and digest(saved) == raw_before
+    flags()
+    run("fill", output, "--harvester", local_profile, "--farm-adapter", "chia", *adapter,
+        "--farm-adapter-timeout-ms", 120000, *options)
+    assert not source.exists() and digest(existing) == originals[existing.name][-1]
+    for selector in ((producer,), (output,)):
+        refused = run("fill", *selector, "--farm-adapter-timeout-ms", 120000, *options, code=2)
+        assert "requires inventory" in refused.stderr
+
+
 def check_mount_boundaries(binary, directory, options):
     # Called in a private Linux mount namespace. The reviewed source and all
     # mountpoints belong to this test's temporary fixture.
@@ -2711,6 +2853,18 @@ def check_mount_boundaries(binary, directory, options):
     kept = json.loads(run(alias, output, "-k", "18", "--max-total-members", "1", "--capacity-bytes", "32M",
                           "--exclude-destination", farm).stdout)
     assert [item["directory"] for item in kept["destinations"]] == [str(output)]
+    subprocess.run(["umount", alias], check=True)
+    subprocess.run(["umount", child], check=True)
+    marker = child / "same-volume"
+    marker.touch()
+    subprocess.run(["mount", "--bind", child, alias], check=True)
+    for roots in ((farm, alias), (alias, farm)):
+        catalog = json.loads(run("--inventory", *roots).stdout)
+        copies = [plot for plot in catalog["plots"] if plot["relative_path"].endswith(marker.name)]
+        assert len(copies) == 2 and all(plot["status"] == "protected" for plot in copies)
+        assert sum(plot["alias_of"] is not None for plot in copies) == 1
+    subprocess.run(["umount", alias], check=True)
+    marker.unlink()
 
 
 def check_replot(binary, root, reference=None):
@@ -2888,6 +3042,7 @@ def check_replot(binary, root, reference=None):
                "--workers", 1, "--batch-members", 1, "--construction", "incremental", "--destination-temp", "off",
                "--devices", "cpu", "--compute", "off", "-M", ram, "--headroom-bytes", 0,
                "--capacity-bytes", ram + 256 * mib, "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    check_existing_group_registry(run, directory, legacy, executable, profile, options)
     # A fresh job needs no hand-written resource graph. Public preview remains
     # read-only; automatic limits do not promote foreign costs to known bounds.
     automatic = directory / "automatic fill"

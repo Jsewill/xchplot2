@@ -22,6 +22,44 @@ pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
 
 
+def check_unselected_seed_scopes(binary, root):
+    def produce(command, name, enrollment, *options):
+        directory = root / (command + "-" + name)
+        directory.mkdir(exist_ok=True)
+        target = ["-o", directory] if command == "plot" else [
+            directory, "--max-total-members", 1, "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
+        pool.run([binary, command, *target, "--group-members", 1, "-k", 18, "--collection", 0,
+                  "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--backend", "cpu",
+                  "--compute-directory", enrollment, "--workers", 1, "--max-host-ram", "512M",
+                  "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--quiet", "--config", os.devnull, *options])
+        output, = directory.glob("*.gplot")
+        return output
+
+    nodes = []
+    for name in ("seed-owner-a", "seed-owner-b"):
+        enrollment = root / name
+        cmd = [binary, "compute"]
+        args = ["--directory", enrollment, "--config", os.devnull]
+        pool.run([*cmd, "create", "--no-start", "--discovery", "off", *args])
+        member = json.loads(pool.run([*cmd, "status", "--json", *args]).stdout)
+        pool.run([*cmd, "plotting", "remove-pool", member["pool_id"], *args])
+        nodes.append((enrollment, member["node_id"]))
+    (first, owner), (second, _) = nodes
+    for command in ("fill", "plot"):
+        scoped = produce(command, "first", first)
+        assert produce(command, "second", second).name != scoped.name
+        assert produce(command, "override", second, "--compute-owner-id", owner).name == scoped.name
+        legacy = produce(command, "legacy", first, "--compute", "off")
+        assert legacy.name != scoped.name
+        stamp = legacy.stat().st_mtime_ns
+        assert produce(command, "legacy", first, "--resume") == legacy and legacy.stat().st_mtime_ns == stamp
+        if command == "plot":
+            manifest, = legacy.parent.glob("*.tsv")
+            assert produce(command, "legacy", first, "--resume", "--manifest", manifest) == legacy
+        assert produce(command, "first", first, "--resume") == scoped
+    print("PASS fixed-seed storage owners and saved grouped plot/fill recovery after withdrawing all pools", flush=True)
+
+
 def check(binary, root, service_manager=False):
     services = []
     worker_address = None
@@ -134,6 +172,7 @@ def check(binary, root, service_manager=False):
             detailed = run("authority", name, "--help-all").stdout
             assert "--verbose" in common and advanced not in common and advanced in detailed
         assert not status("authority")["configured"]
+        check_unselected_seed_scopes(binary, root)
         initialized = run("authority", "create", "--no-start", "--name", "authority", "--quiet")
         assert "Created pool" in initialized.stdout and "Plot, fill" not in initialized.stdout
         created = status("authority")
@@ -215,6 +254,31 @@ def check(binary, root, service_manager=False):
         until(lambda: "Waiting for an authenticated broker connection." in worker.log.read_text(encoding="utf-8"))
         broker = start("authority", "broker", "--worker-ms", 3000, "--pairing", "on",
                        "--lease-ms", 3000, "--verbose", "--no-verbose", port=broker_port)
+        with socket.socket() as stalled:
+            stalled.bind(("127.0.0.1", 0))
+            stalled.listen()
+            slow = f"localhost:{stalled.getsockname()[1]}"
+            routes = json.loads(run("authority", "status", "--broker", slow, "--broker", broker_address,
+                                    "--timeout-ms", 500, "--json").stdout)
+            assert [entry["endpoint"] for entry in routes["brokers"]] == [broker_address] and routes["errors"], routes
+        aliases = status("authority", "--broker", broker_address, "--broker", f"localhost:{broker_port}")
+        assert len(aliases["brokers"]) == 1, aliases
+        if socket.has_ipv6:
+            shared_port = pool.port()
+            ipv4, ipv6 = f"127.0.0.1:{shared_port}", f"[::1]:{shared_port}"
+            first = start("authority", "broker", "--listen", ipv4, "--discovery", "off", port=shared_port)
+            second = launch("authority", "broker", "--listen", ipv6, "--discovery", "off")
+            try:
+                def ipv6_ready():
+                    assert second.process.poll() is None, second.log.read_text()
+                    with socket.socket(socket.AF_INET6) as probe:
+                        return probe.connect_ex(("::1", shared_port)) == 0
+                until(ipv6_ready)
+                distinct = status("authority", "--broker", ipv4, "--broker", ipv6)
+                assert {entry["endpoint"] for entry in distinct["brokers"]} == {ipv4, ipv6}, distinct
+            finally:
+                second.stop()
+                first.stop()
         policies = ("open", "approve", "code", "invite")
         saved = status("authority")["defaults"]
         assert saved["broker_policy"] == saved["join_policy"] == "open"
@@ -590,6 +654,7 @@ def check(binary, root, service_manager=False):
         capped_id = json.loads(run("capped-fallback", "discover", "--json").stdout)["pools"][0]["pool_id"]
         # Reusing a saved direct route also works when the broker is offline.
         run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", capped_address)
+        run("capped-fallback", "plotting", "add-pool", "--broker", capped_address)
         for budget, selector in (("512M", ("--devices", "cpu0")), ("160M", ("--backend", "cpu"))):
             target = root / ("bounded-private-" + budget)
             target.mkdir()
@@ -648,6 +713,33 @@ def check(binary, root, service_manager=False):
         run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", capped_address)
         lender_port = pool.port()
         lender_address = f"127.0.0.1:{lender_port}"
+        run("capped-fallback", "configure", "--pool", second_pool, "--broker", capped_address)
+        for operation in (("plotting", "add-pool"), ("join",)):
+            ambiguous = run("capped-fallback", *operation, "--broker", capped_address, code=1)
+            assert "--pool ID" in ambiguous.stderr, ambiguous
+        offline = f"127.0.0.1:{pool.port()}"
+        run("capped-fallback", "configure", "--pool", second_pool, "--broker", offline, "--max-brokers", 3)
+        run("capped-fallback", "plotting", "add-pool", "--broker", offline)
+        run("capped-fallback", "plotting", "remove-pool", second_pool)
+        lender = start("capped-fallback", "join", "--broker", offline, "--broker", second_address, "--broker", second_address,
+                       "--listen", lender_address, "--advertise", lender_address, "--offer-cpus", 1,
+                       "--offer-backend", "cpu", "--offer-ram", "256M", "--discovery", "off", port=lender_port)
+        selected = until(lambda: next((worker for worker in status("capped-fallback", "--pool", second_pool)["workers"]
+                                       if worker["endpoint"] == lender_address), None))
+        assert selected["pool_id"] == second_pool, selected
+        assert any(worker["instance"] == selected["instance"] for worker in status("capped-fallback")["workers"])
+        assert all(worker["instance"] != selected["instance"] for worker in status("capped-fallback", "--pool", capped_id)["workers"])
+        for action, state in (("pause", "paused"), ("drain", "drained"), ("resume", "accepting")):
+            change = json.loads(run("capped-fallback", action, "--json", "--timeout-ms", 2000).stdout)
+            assert change["changed"] == 1 and change["workers"][0]["instance"] == selected["instance"], change
+            assert change["workers"][0]["admission"] == state, change
+        pinned = json.loads(run("capped-fallback", "pause", "--broker", offline, "--json", "--timeout-ms", 100, code=1).stdout)
+        assert not pinned["changed"] and not pinned["workers"], pinned
+        run("capped-fallback", "leave")
+        lender.finish()
+        assert any(entry["endpoint"] == second_address for entry in status("capped-fallback", "--pool", second_pool)["brokers"])
+        run("capped-fallback", "configure", "--pool", second_pool, "--broker", second_address, "--max-brokers", 1)
+
         def lend_to_second():
             lender = start("capped-fallback", "join", "--pool", second_pool, "--broker", f"localhost:{second_port}",
                            "--listen", lender_address, "--advertise", lender_address, "--offer-cpus", 1,

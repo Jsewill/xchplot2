@@ -10,6 +10,7 @@
 #include "host/GpuBufferPool.hpp"
 #include "host/VramBudget.hpp"
 #include "host/GpuPipeline.hpp"
+#include "host/HostCgroup.hpp"
 #include "host/HostPinnedPool.hpp"
 #include "host/PlotParameters.hpp"
 #include "host/HostRamPolicy.hpp"  // plan_host_ram_spill — the spill budget policy
@@ -74,6 +75,15 @@ struct WorkItem {
     size_t            index = 0;
 };
 
+// Workers claim positions in the pending queue. Log and callback identities
+// always refer to the original manifest, including on a partial resume.
+struct PendingPlots {
+    std::span<BatchEntry const> manifest;
+    std::span<size_t const> indices;
+    BatchEntry const& operator[](size_t i) const { return manifest[indices[i]]; }
+    size_t size() const { return indices.size(); }
+};
+
 // Rough per-plot upper-bound estimate for the disk preflight. The actual
 // compressed plot file is smaller (FSE over proof-fragment stubs); this
 // uncompressed ceiling is deliberately pessimistic so we only WARN when
@@ -92,13 +102,12 @@ uint64_t approx_plot_bytes_upper_bound(int k)
 // Print a warning if the available free space on each unique output
 // directory looks insufficient for the plots targeted there. Purely
 // advisory — the atomic .partial write handles actual ENOSPC cleanly.
-void preflight_disk_space(std::vector<BatchEntry> const& entries,
+void preflight_disk_space(PendingPlots entries,
                           BatchOptions const& opts)
 {
-    if (entries.empty()) return;
-
     std::map<std::string, std::pair<size_t, uint64_t>> per_dir;  // dir -> (count, bytes)
-    for (auto const& e : entries) {
+    for (auto index : entries.indices) {
+        auto const& e = entries.manifest[index];
         uint64_t const est = approx_plot_bytes_upper_bound(e.k);
         auto& slot = per_dir[e.out_dir.empty() ? std::string(".") : e.out_dir];
         slot.first  += 1;
@@ -422,6 +431,7 @@ struct LiveWorker {
     std::atomic<double>      work_start{0.0};
     std::atomic<double>      first_done{0.0};
     std::atomic<double>      last_done{0.0};
+    std::optional<uint64_t>  gpu_host_share;
 
     // What to call this worker in a log line — "gpu0", "cpu#1". Written by
     // run_batch before any worker thread exists, read-only thereafter (the
@@ -544,7 +554,6 @@ private:
 
 struct BatchProgress {
     std::vector<LiveWorker>    workers;
-    std::size_t const first_entry;  // processed by preceding shapes of this batch
     // Retired = written + skipped + failed. It doubles as the ticket counter for the
     // display: each emitting thread prints the value its own fetch_add returned,
     // so two threads can never race to the same total and print it twice. (That
@@ -591,7 +600,6 @@ struct BatchProgress {
     // workers and no GPU is now a legal batch, and nicing all of them equally
     // yields to nobody while permanently out-ranking them under the writer pool.
     bool gpu_peer_present = false;
-    std::optional<uint64_t> gpu_host_share;
 
     // Admission control for the CPU workers, re-asked at every plot boundary.
     // Null when the batch has no CPU worker. See CpuMemoryGate.
@@ -610,7 +618,7 @@ struct BatchProgress {
     std::condition_variable rate_changed;
 
     BatchProgress(std::size_t worker_count, std::size_t total_entries, BatchResult const& prior)
-        : workers(worker_count), first_entry(prior.plots_written + prior.plots_skipped + prior.plots_failed), retired(first_entry),
+        : workers(worker_count), retired(prior.plots_written + prior.plots_skipped + prior.plots_failed),
           written(prior.plots_written), skipped(prior.plots_skipped), bytes(prior.bytes_written), total(total_entries),
           worker_prior_s(worker_count, 0.0) {}
 };
@@ -636,6 +644,7 @@ bool tail_guard_estimate(BatchProgress const& live, int worker_id, std::size_t r
     if (t_self <= 0.0) return false;  // no estimate for this worker — do not guard
 
     double measured_rate = 0.0;
+    bool awaiting_admission = false;
     double rate_faster = 0.0;  // plots/sec of workers meaningfully faster than self
     int    n_faster    = 0;
     std::string faster_label;  // the sole faster worker's label, when there is one
@@ -644,6 +653,7 @@ bool tail_guard_estimate(BatchProgress const& live, int worker_id, std::size_t r
         double const t_i = s_per_plot(i);
         if (t_i > 0.0 && t_i < 0.9 * t_self) {
             rate_faster += 1.0 / t_i;
+            if (!live.workers[i].work_start.load(std::memory_order_relaxed)) awaiting_admission = true;
             if (worker_measured_s_per_plot(live.workers[i]) > 0.0) measured_rate += 1.0 / t_i;
             if (++n_faster == 1) faster_label = live.workers[i].label;
         }
@@ -654,7 +664,7 @@ bool tail_guard_estimate(BatchProgress const& live, int worker_id, std::size_t r
 
     // An optimistic peer estimate may park a worker before either has run.
     // Give peers time to establish a rate while the queue can still feed both.
-    if (remaining > size_t(n_faster) && remaining > t_self * measured_rate)
+    if (awaiting_admission || (remaining > size_t(n_faster) && remaining > t_self * measured_rate))
         probe_seconds = 2.0 * n_faster / rate_faster;
 
     if (why) {
@@ -778,19 +788,10 @@ void emit_progress_line(std::string const& log_prefix,
     std::size_t const unclaimed =
         total > retired + in_flight_total ? total - retired - in_flight_total : 0;
 
-    // Entries that get skipped on arrival cost nothing, so the queue's tail is
-    // not all work. Discount it by the skip rate this run has actually seen,
-    // rather than promising to plot entries that are already on disk.
-    double const write_frac =
-        retired > 0 ? static_cast<double>(written) / static_cast<double>(retired)
-                    : 1.0;
-    std::size_t const queued_writes = static_cast<std::size_t>(
-        std::llround(static_cast<double>(unclaimed) * write_frac));
-
     double const avg =
         written > 0 ? elapsed_s / static_cast<double>(written) : 0.0;
     pos2gpu::EtaEstimate const eta =
-        pos2gpu::estimate_eta_seconds(model, queued_writes, elapsed_s);
+        pos2gpu::estimate_eta_seconds(model, unclaimed, elapsed_s);
     double const rate_tib_s =
         static_cast<double>(live.bytes.load(std::memory_order_relaxed))
         / elapsed_s / kTibBytes;
@@ -998,6 +999,7 @@ void live_work_start(BatchProgress& live, int slot, double at_s)
 {
     live.workers[static_cast<std::size_t>(slot)].work_start.store(
         at_s, std::memory_order_relaxed);
+    live.rate_changed.notify_all();
 }
 
 // A worker pulled an entry off the queue. It now owes a retirement — a plot or a
@@ -1056,10 +1058,13 @@ std::size_t live_skip(BatchProgress& live, int slot)
 // nothing). Exactly one of live_skip / live_fail / record_plot_completion pairs
 // with each live_claim — on the paths that claim at all; see
 // live_retire_in_flight for the two that do not.
-std::size_t live_fail(BatchProgress& live, int slot)
+void live_fail(BatchProgress& live, int slot, std::string const& prefix, BatchOptions const& opts,
+               std::chrono::steady_clock::time_point start)
 {
     live_retire_in_flight(live.workers[static_cast<std::size_t>(slot)]);
-    return live.retired.fetch_add(1, std::memory_order_relaxed) + 1;
+    auto const done = live.retired.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (opts.progress) emit_progress_line(prefix, opts, live, done,
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
 // ...retired by producing a plot. Returns this thread's display ticket.
@@ -1317,6 +1322,34 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
     return {};
 }
 
+StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free)
+{
+    for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal})
+        if (vram_fits(free, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin())) return tier;
+    return StreamingTier::Tiny;
+}
+
+HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier)
+{
+    HostRamSpillInputs inputs;
+    switch (tier) {
+        case StreamingTier::Plain: inputs.host_required = streaming_plain_host_bytes(k); break;
+        case StreamingTier::Compact: inputs.host_required = streaming_compact_host_bytes(k); break;
+        case StreamingTier::Minimal: inputs.host_required = streaming_minimal_host_bytes(k, strength); break;
+        case StreamingTier::Tiny:
+        case StreamingTier::Pinned: inputs.host_required = streaming_tiny_host_bytes(k, strength); break;
+    }
+    inputs.cap_entries = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    inputs.tier_tiny = tier == StreamingTier::Tiny || tier == StreamingTier::Pinned;
+    inputs.tier_streams = tier != StreamingTier::Plain;
+    inputs.tier_tiled_gather = tier == StreamingTier::Minimal || inputs.tier_tiny;
+    auto const slots = plot_runtime_options().drain_slots;
+    inputs.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
+    inputs.pinned_slots = slots ? slots : inputs.baseline_slots;
+    inputs.forced_slots = slots != 0;
+    return inputs;
+}
+
 } // namespace
 
 // run_epoch (default null) is the steady_clock origin every worker in a
@@ -1325,7 +1358,7 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
 // construction and pinned-host allocation, seconds behind a CPU slice's — so
 // merging them yields a timeline that never happened. Null → take a local
 // origin (single-worker paths, where nothing is compared across workers).
-BatchResult run_batch_slice(std::span<BatchEntry const> entries,
+BatchResult run_batch_slice(PendingPlots entries,
                             BatchOptions const& opts,
                             int                 device_id,
                             int                 worker_id,
@@ -1373,12 +1406,16 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
     std::string const progress_prefix =
         live.workers.size() > 1 ? std::string("[batch]") : log_prefix;
 
+    auto stop_claiming = [&] {
+        if (shared_idx) shared_idx->store(entries.size(), std::memory_order_relaxed);
+        live.rate_changed.notify_all();
+    };
+
     // CPU workers claim from the same queue as GPUs. Each has its own table
     // allocation and shares the compression pool with the other workers.
     if (is_cpu_device(device_id) && !pos2gpu::plot_runtime_options().sycl_cpu_test) {
         BatchResult res;
         res.pipeline = "cpu";  // no tier to pick; see WorkerTimeline::pipeline
-        if (entries.empty()) return res;
 
         // Pin before allocating tables or creating lanes so first-touch memory
         // and workers stay on the selected node. Restore the caller's mask on exit.
@@ -1509,7 +1546,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                 ? shared_idx->fetch_add(1, std::memory_order_relaxed)
                 : local_idx++;
             if (i >= entries.size()) break;
-            auto const index = live.first_entry + i;
+            auto const index = entries.indices[i];
             live_claim(live, worker_id);
             if (opts.skip_existing) {
                 auto out_path = std::filesystem::path(entries[i].out_dir)
@@ -1558,13 +1595,10 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                     "%s plot %zu FAILED: %s\n",
                     log_prefix.c_str(), index, ex.what());
                 ++res.plots_failed;
-                live_fail(live, worker_id);
+                live_fail(live, worker_id, progress_prefix, opts, t_start);
                 if (!opts.continue_on_error) {
-                    if (shared_idx) shared_idx->store(entries.size(), std::memory_order_relaxed);
-                    live.rate_changed.notify_all();
-                    res.total_wall_seconds = std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - t_start).count();
-                    return res;
+                    stop_claiming();
+                    break;
                 }
             }
             if (cancel_requested()) break;
@@ -1579,7 +1613,6 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
     bool const verbose = opts.verbose;
 
     BatchResult res;
-    if (entries.empty()) return res;
 
     // This worker receives one contiguous run with the same valid pool shape.
     int  pool_k        = entries[0].k;
@@ -1662,13 +1695,35 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
     // streaming code at all.
     HostPinnedPool stream_pool;
 
+    // Release even a partially allocated ring or scratch set on admission failure.
+    struct StreamBuffersGuard {
+        uint64_t** pinned;
+        StreamingPinnedScratch* scratch;
+        ~StreamBuffersGuard() {
+            for (int s = 0; s < GpuBufferPool::kNumPinnedBuffers; ++s) {
+                if (pinned[s]) streaming_free_pinned_uint64(pinned[s]);
+                pinned[s] = nullptr;
+            }
+            if (scratch->h_meta)        streaming_free_pinned_uint64(scratch->h_meta);
+            if (scratch->h_keys_merged) streaming_free_pinned_uint32(scratch->h_keys_merged);
+            if (scratch->h_t2_xbits)    streaming_free_pinned_uint32(scratch->h_t2_xbits);
+            if (scratch->h_t2_meta)     streaming_free_pinned_uint64(scratch->h_t2_meta);
+            if (scratch->h_t3)          streaming_free_pinned_uint64(scratch->h_t3);
+            scratch->h_meta = nullptr;
+            scratch->h_keys_merged = nullptr;
+            scratch->h_t2_xbits = nullptr;
+            scratch->h_t2_meta = nullptr;
+            scratch->h_t3 = nullptr;
+        }
+    } stream_buffers_guard{stream_pinned, &stream_scratch};
+
     size_t host_free = 0, host_total = 0;
     bool const have_host = device_memory_probe(kCpuDeviceId, host_free, host_total);
     auto const host_reserve = host_memory_reserve();
-    auto const usable_host = std::min<uint64_t>(host_free - std::min(host_free, host_reserve),
-                                                live.gpu_host_share.value_or(UINT64_MAX));
-    auto const budget_limit = have_host ? std::min<uint64_t>(opts.max_host_ram, usable_host) : opts.max_host_ram;
-    auto const cap_entries = match_phase_capacity(pool_k, pool_k < 28 ? 2 : pool_k - 26);
+    auto const usable_host = std::min<uint64_t>(have_host ? host_free - std::min(host_free, host_reserve) : UINT64_MAX,
+                                                live.workers[worker_id].gpu_host_share.value_or(UINT64_MAX));
+    if (!usable_host) throw std::runtime_error(log_prefix + " no host RAM available for this GPU after reservations");
+    auto const budget_limit = std::min<uint64_t>(opts.max_host_ram, usable_host);
     bool pool_host_limited = false;
     auto const requested_tier = requested_streaming_tier(opts, device_id);
     try {
@@ -1677,12 +1732,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
         }
         // The persistent pool retains the same fragment drain ring as Plain.
         // Choose its depth before allocating any device or pinned buffers.
-        HostRamSpillInputs pool_host;
-        pool_host.host_required = streaming_plain_host_bytes(pool_k);
-        pool_host.cap_entries = cap_entries;
-        pool_host.pinned_slots = num_pinned_slots;
-        pool_host.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
-        pool_host.forced_slots = forced_drain_slots != 0;
+        auto pool_host = tier_host_inputs(pool_k, pool_strength, StreamingTier::Plain);
         pool_host.budget = opts.has_max_host_ram ? budget_limit : (have_host ? usable_host : UINT64_MAX);
         auto const ring = plan_host_ram_spill(pool_host);
         if (!ring.meets_budget || (have_host && ring.resident > usable_host)) {
@@ -1743,27 +1793,12 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
         // explicit peer of Tiny; every selection, including overrides, must fit.
         {
             auto const mem            = query_device_memory();
-            size_t const plain_peak   = streaming_plain_peak_bytes(pool_k, pool_strength);
-            size_t const compact_peak = streaming_peak_bytes(pool_k, pool_strength);
-            size_t const minimal_peak = streaming_minimal_peak_bytes(pool_k, pool_strength);
-            size_t const tiny_peak    = streaming_tiny_peak_bytes(pool_k, pool_strength);
-            size_t const pinned_peak  = streaming_pinned_peak_bytes(pool_k, pool_strength);
             size_t const margin       = vram_safety_margin();
             auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
 
             using Tier = StreamingTier;
-            Tier tier;
-            if (requested_tier) {
-                tier = *requested_tier;
-            } else {
-                // Auto: pick the largest tier that fits with margin, flooring
-                // at Tiny. Pinned has a similar footprint and stays a manual
-                // choice rather than an automatic fallback below Tiny.
-                tier = (vram_fits(mem.free_bytes, plain_peak, margin)) ? Tier::Plain   :
-                       (vram_fits(mem.free_bytes, compact_peak, margin)) ? Tier::Compact :
-                       (vram_fits(mem.free_bytes, minimal_peak, margin)) ? Tier::Minimal :
-                                                                   Tier::Tiny;
-            }
+            auto const auto_tier = automatic_streaming_tier(pool_k, pool_strength, mem.free_bytes);
+            auto const tier = requested_tier.value_or(auto_tier);
 
             auto tier_name = [](Tier t) -> char const* {
                 return t == Tier::Plain   ? "plain"
@@ -1772,12 +1807,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                      : t == Tier::Tiny    ? "tiny"
                      :                      "pinned";
             };
-            size_t const required =
-                tier == Tier::Plain   ? plain_peak   :
-                tier == Tier::Compact ? compact_peak :
-                tier == Tier::Minimal ? minimal_peak :
-                tier == Tier::Tiny    ? tiny_peak    :
-                                        pinned_peak;
+            size_t const required = streaming_tier_peak_bytes(pool_k, tier, pool_strength);
 
             bool const auto_picked = !requested_tier;
             if (!vram_fits(mem.free_bytes, required, margin)) {
@@ -1804,21 +1834,9 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
             // These are estimates. host_pinned_reserve_check() at each
             // allocation is the mechanism that actually keeps the host alive;
             // this exists to fail before the setup cost rather than during it.
-            auto const host_need = [pool_k, pool_strength](Tier t) -> size_t {
-                switch (t) {
-                    case Tier::Plain:   return streaming_plain_host_bytes(pool_k);
-                    case Tier::Compact: return streaming_compact_host_bytes(pool_k);
-                    case Tier::Minimal: return streaming_minimal_host_bytes(pool_k, pool_strength);
-                    // Pinned shares tiny_mode's host-park behaviour, so it
-                    // carries tiny's host cost too.
-                    case Tier::Tiny:
-                    case Tier::Pinned:  break;
-                }
-                return streaming_tiny_host_bytes(pool_k, pool_strength);
-            };
             auto const configured_host_need = [&](Tier which) {
-                return host_bytes_with_drain_slots(host_need(which), cap_entries,
-                                                   GpuBufferPool::kNumPinnedBuffers, num_pinned_slots);
+                auto const pin = tier_host_inputs(pool_k, pool_strength, which);
+                return host_bytes_with_drain_slots(pin.host_required, pin.cap_entries, pin.baseline_slots, pin.pinned_slots);
             };
             uint64_t const host_required = configured_host_need(tier);
 
@@ -1826,11 +1844,6 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
             // worth saying out loud: --tier tiny is the obvious reach for "use
             // less memory", and it is the single worst choice for host RAM.
             if (!auto_picked && have_host) {
-                Tier const auto_tier =
-                    (vram_fits(mem.free_bytes, plain_peak, margin)) ? Tier::Plain   :
-                    (vram_fits(mem.free_bytes, compact_peak, margin)) ? Tier::Compact :
-                    (vram_fits(mem.free_bytes, minimal_peak, margin)) ? Tier::Minimal :
-                                                                Tier::Tiny;
                 size_t const auto_host = configured_host_need(auto_tier);
                 if (tier != auto_tier && host_required > auto_host) {
                     std::fprintf(stderr,
@@ -1954,10 +1967,6 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
 
             bool const tier_tiny = tier == Tier::Tiny || tier == Tier::Pinned;
             if (do_spill) {
-
-                // cap entries, from the public estimators: each is
-                // cap·bpe + fixed, so the difference over the bpe delta
-                // (52-24) is cap exactly.
                 uint64_t const B = budget;   // 0 == "min"
 
                 // Routable tables for this tier, LARGEST-FIRST (all 8-B
@@ -1983,7 +1992,6 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                 // A2 lifted the Tiny restriction on h_t2_meta / h_t2_xbits:
                 // the T2-sort partition used to read both USM-host, and now
                 // pulls each through its own SpillTileReader.
-                bool const tier_streams = (tier != Tier::Plain);
 
                 // The arithmetic itself lives in HostRamPolicy.cpp, as a pure
                 // function, so host_spill_policy_test can reach every branch
@@ -2003,19 +2011,8 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                 // the user actually watches. Track them separately and report
                 // both, or a user who measures 7.26 GiB against a modelled
                 // "5.33 GiB" concludes the tool lied to them.
-                HostRamSpillInputs pin;
-                pin.host_required  = host_need(tier);
-                pin.cap_entries    = cap_entries;
-                pin.budget         = B;
-                pin.tier_tiny      = tier_tiny;
-                pin.tier_streams   = tier_streams;
-                // Minimal joins Tiny in gathering T2 sort in tiles, which
-                // costs h_t2_xbits two extra passes over the temp dir that
-                // Compact does not pay. Traffic estimate only.
-                pin.tier_tiled_gather = (tier == Tier::Minimal) || tier_tiny;
-                pin.pinned_slots   = num_pinned_slots;
-                pin.forced_slots   = (forced_drain_slots != 0);
-                pin.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
+                auto pin = tier_host_inputs(pool_k, pool_strength, tier);
+                pin.budget = B;
 
                 HostRamSpillPlan const sp = plan_host_ram_spill(pin);
 
@@ -2206,7 +2203,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                     tier_name(tier),
                     to_gib(mem.free_bytes),
                     to_gib(required),
-                    to_gib(plain_peak + margin));
+                    to_gib(streaming_plain_peak_bytes(pool_k, pool_strength) + margin));
             }
         }
         // Size the pinned buffers using the same cap formula as the pool.
@@ -2227,16 +2224,9 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
         // Only the slots this run will actually rotate through (B1: one under
         // a host-RAM budget). The rest stay null; every free path below is
         // null-guarded and the array is zero-initialised.
-        bool any_fail = false;
         for (int s = 0; s < num_pinned_slots; ++s) {
             stream_pinned[s] = streaming_alloc_pinned_uint64(stream_pinned_cap);
-            if (!stream_pinned[s]) { any_fail = true; break; }
-        }
-        if (any_fail) {
-            for (int s = 0; s < GpuBufferPool::kNumPinnedBuffers; ++s) {
-                if (stream_pinned[s]) streaming_free_pinned_uint64(stream_pinned[s]);
-            }
-            throw std::runtime_error(
+            if (!stream_pinned[s]) throw std::runtime_error(
                 log_prefix + " streaming-fallback: pinned D2H buffer allocation failed");
         }
 
@@ -2298,47 +2288,11 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                 (!spill_t3 && !stream_scratch.h_t3) ||
                 (stream_scratch.tiny_mode && !spill_t2meta && !stream_scratch.h_t2_meta))
             {
-                if (stream_scratch.h_meta)        streaming_free_pinned_uint64(stream_scratch.h_meta);
-                if (stream_scratch.h_keys_merged) streaming_free_pinned_uint32(stream_scratch.h_keys_merged);
-                if (stream_scratch.h_t2_xbits)    streaming_free_pinned_uint32(stream_scratch.h_t2_xbits);
-                if (stream_scratch.h_t3)          streaming_free_pinned_uint64(stream_scratch.h_t3);
-                if (stream_scratch.h_t2_meta)     streaming_free_pinned_uint64(stream_scratch.h_t2_meta);
-                for (int s = 0; s < GpuBufferPool::kNumPinnedBuffers; ++s) {
-                    if (stream_pinned[s]) streaming_free_pinned_uint64(stream_pinned[s]);
-                }
                 throw std::runtime_error(
                     log_prefix + " streaming-fallback: pinned-host scratch allocation failed");
             }
         }
     }
-    // RAII release of the streaming-fallback pinned buffers. These
-    // MUST be freed on every exit path, not just the straight-line
-    // return: the producer rethrows through `catch (...)` and the
-    // consumer error path rethrows after join — and in multi-device
-    // work-queue mode the peer workers keep running, so ~6-12 GB of
-    // leaked pinned host memory would starve their allocations long
-    // before process exit.
-    struct StreamBuffersGuard {
-        uint64_t** pinned;
-        StreamingPinnedScratch* scratch;
-        ~StreamBuffersGuard() {
-            for (int s = 0; s < GpuBufferPool::kNumPinnedBuffers; ++s) {
-                if (pinned[s]) streaming_free_pinned_uint64(pinned[s]);
-                pinned[s] = nullptr;
-            }
-            if (scratch->h_meta)        streaming_free_pinned_uint64(scratch->h_meta);
-            if (scratch->h_keys_merged) streaming_free_pinned_uint32(scratch->h_keys_merged);
-            if (scratch->h_t2_xbits)    streaming_free_pinned_uint32(scratch->h_t2_xbits);
-            if (scratch->h_t2_meta)     streaming_free_pinned_uint64(scratch->h_t2_meta);
-            if (scratch->h_t3)          streaming_free_pinned_uint64(scratch->h_t3);
-            scratch->h_meta = nullptr;
-            scratch->h_keys_merged = nullptr;
-            scratch->h_t2_xbits = nullptr;
-            scratch->h_t2_meta = nullptr;
-            scratch->h_t3 = nullptr;
-        }
-    } stream_buffers_guard{stream_pinned, &stream_scratch};
-
     if (verbose && pool_ptr) {
         double gb = 1.0 / (1024.0 * 1024.0 * 1024.0);
         std::fprintf(stderr,
@@ -2380,6 +2334,12 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
     live_work_start(live, worker_id, res.work_start_seconds);
 
     std::atomic<size_t> plots_failed_consumer{0};
+    auto stop_consumer = [&] {
+        stop_claiming();
+        consumer_failed = true;
+        chan.close();
+        slot_gate.abort();
+    };
 
     // Consumer: takes finished GpuPipelineResults and writes plot files.
     // Under continue_on_error, per-plot exceptions (e.g. ENOSPC for a
@@ -2420,13 +2380,16 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                                 std::chrono::steady_clock::now() - t_start).count());
                     }
                 } catch (std::exception const& e) {
-                    if (!opts.continue_on_error) throw;
                     ++plots_failed_consumer;
-                    live_fail(live, worker_id);
+                    live_fail(live, worker_id, progress_prefix, opts, t_start);
                     std::fprintf(stderr,
-                        "%s plot %zu FAILED (write %s): %s — continuing\n",
+                        "%s plot %zu FAILED (write %s): %s\n",
                         log_prefix.c_str(),
                         item.index, full_path.string().c_str(), e.what());
+                    if (!opts.continue_on_error) {
+                        stop_consumer();
+                        return;
+                    }
                 }
                 // Success or logged failure: either way we're done
                 // reading this item's pinned slot — let the producer
@@ -2435,16 +2398,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
             }
         } catch (...) {
             consumer_err = std::current_exception();
-            consumer_failed = true;
-            // Unblock a producer waiting on a slot ack that will
-            // never come.
-            slot_gate.abort();
-            // ENOSPC from the writer, or any other consumer-side I/O
-            // failure, means peer workers will hit the same problem.
-            // Cooperative-cancel them so they stop pulling new plots
-            // off the queue instead of writing more partials that the
-            // RAII guard then has to clean up.
-            request_cancel();
+            stop_consumer();
         }
     });
 
@@ -2481,7 +2435,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                 : local_idx++;
             if (i >= entries.size()) break;
 
-            auto const index = live.first_entry + i;
+            auto const index = entries.indices[i];
             if (cancel_requested()) {
                 std::fprintf(stderr,
                     "%s cancel received — stopping before plot %zu\n",
@@ -2557,12 +2511,16 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                         stream_scratch);
                 }
             } catch (std::exception const& e) {
-                if (!opts.continue_on_error) throw;
+                if (cancel_requested()) break;
                 ++producer_failed;
-                live_fail(live, worker_id);
+                live_fail(live, worker_id, progress_prefix, opts, t_start);
                 std::fprintf(stderr,
-                    "%s plot %zu FAILED (GPU): %s — continuing\n",
+                    "%s plot %zu FAILED (GPU): %s\n",
                     log_prefix.c_str(), index, e.what());
+                if (!opts.continue_on_error) {
+                    stop_claiming();
+                    break;
+                }
                 continue;
             }
 
@@ -2579,11 +2537,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
             }
 
             if (!chan.push(std::move(item))) {
-                // Channel closed under us (consumer died): this plot's
-                // GPU work completed but will never be written. Count
-                // it as a failure so the batch summary stays honest.
-                ++producer_failed;
-                live_fail(live, worker_id);
+                // An earlier row stopped the writer. This row was never published.
                 break;
             }
             ++local_count;
@@ -2687,7 +2641,7 @@ BatchResult run_batch_slice(std::span<BatchEntry const> entries,
 //   - opts.shard_plot is true
 //   - device_ids.size() > 1
 //   - entries is non-empty
-BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
+BatchResult run_batch_sharded(PendingPlots entries,
                               BatchOptions const& opts,
                               std::vector<int> const& device_ids, std::chrono::steady_clock::time_point t_start,
                               size_t total, BatchResult const& prior)
@@ -2783,6 +2737,7 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
         std::unique_ptr<MultiGpuPlotPipeline> pipeline;
         std::filesystem::path                 full_path;
         BatchEntry                            entry;
+        size_t                                index;
     };
 
     std::mutex                   q_mu;
@@ -2791,7 +2746,6 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
     std::queue<WriteJob>         q;
     bool                         producer_done   = false;
     std::atomic<bool>            consumer_failed{false};
-    std::exception_ptr           consumer_err;
     std::atomic<std::size_t>     plots_written_consumer{0};
     std::atomic<std::size_t>     plots_failed_consumer{0};
     // The team plots one at a time, so it publishes as a single worker. No
@@ -2829,14 +2783,13 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
                             std::chrono::steady_clock::now() - t_start).count());
                 }
             } catch (std::exception const& e) {
-                live_fail(live, 0);
+                live_fail(live, 0, "[shard-plot]", opts, t_start);
                 std::fprintf(stderr,
-                    "[shard-plot] FAILED writing '%s': %s\n",
-                    job.entry.out_name.c_str(), e.what());
+                    "[shard-plot] plot %zu FAILED writing '%s': %s\n",
+                    job.index, job.entry.out_name.c_str(), e.what());
                 ++plots_failed_consumer;
                 if (!opts.continue_on_error) {
-                    consumer_err = std::current_exception();
-                    consumer_failed.store(true, std::memory_order_release);
+                    { std::lock_guard lock(q_mu); consumer_failed.store(true, std::memory_order_release); }
                     // Wake a producer that may be blocked on cv_not_full
                     // so it can observe consumer_failed and exit cleanly.
                     cv_not_full.notify_all();
@@ -2849,7 +2802,6 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
     });
 
     std::size_t plots_failed_producer = 0;
-    bool        early_stop            = false;
     // Everything above — per-shard SYCL queues, shard pools, shard contexts — is
     // per-batch setup, not per-plot cost. Record where it ended: under --warmup 0
     // this is the bench's epoch, and leaving it at 0 amortised the whole
@@ -2858,9 +2810,9 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
         std::chrono::steady_clock::now() - t_start).count();
     live_work_start(live, 0, res.work_start_seconds);
 
-    for (BatchEntry const& entry : entries) {
+    for (auto index : entries.indices) {
+        auto const& entry = entries.manifest[index];
         if (consumer_failed.load(std::memory_order_acquire) || cancel_requested()) {
-            early_stop = true;
             break;
         }
         try {
@@ -2877,6 +2829,7 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
             job.pipeline   = std::move(pipeline);
             job.full_path  = std::move(full_path);
             job.entry      = entry;
+            job.index      = index;
 
             {
                 std::unique_lock<std::mutex> lock(q_mu);
@@ -2885,7 +2838,6 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
                         || consumer_failed.load(std::memory_order_acquire);
                 });
                 if (consumer_failed.load(std::memory_order_acquire)) {
-                    early_stop = true;
                     break;
                 }
                 q.push(std::move(job));
@@ -2893,11 +2845,11 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
             }
         } catch (std::exception const& e) {
             std::fprintf(stderr,
-                "[shard-plot] FAILED for plot '%s': %s\n",
-                entry.out_name.c_str(), e.what());
+                "[shard-plot] plot %zu FAILED (%s): %s\n",
+                index, entry.out_name.c_str(), e.what());
             ++plots_failed_producer;
+            live_fail(live, 0, "[shard-plot]", opts, t_start);
             if (!opts.continue_on_error) {
-                early_stop = true;
                 break;
             }
         }
@@ -2910,19 +2862,14 @@ BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
     }
     consumer.join();
 
-    if (consumer_failed.load(std::memory_order_acquire) && consumer_err) {
-        std::rethrow_exception(consumer_err);
-    }
-
     res.plots_written = plots_written_consumer.load();
     res.plots_failed  = plots_failed_producer + plots_failed_consumer.load();
-    (void)early_stop;
     res.total_wall_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t_start).count();
     return res;
 }
 
-BatchResult run_batch_pipeline_plot(std::span<BatchEntry const> entries,
+BatchResult run_batch_pipeline_plot(PendingPlots entries,
                                     BatchOptions const& opts,
                                     std::vector<int> const& device_ids, std::chrono::steady_clock::time_point t_start,
                                     size_t total, BatchResult const& prior)
@@ -2975,7 +2922,8 @@ BatchResult run_batch_pipeline_plot(std::span<BatchEntry const> entries,
     // Convert BatchEntry sequence to GpuPipelineConfig sequence.
     std::vector<GpuPipelineConfig> cfgs;
     cfgs.reserve(entries.size());
-    for (auto const& e : entries) {
+    for (auto index : entries.indices) {
+        auto const& e = entries.manifest[index];
         GpuPipelineConfig cfg;
         cfg.k        = e.k;
         cfg.strength = e.strength;
@@ -3010,6 +2958,7 @@ BatchResult run_batch_pipeline_plot(std::span<BatchEntry const> entries,
     std::queue<WriteJob>    q;
     std::atomic<bool>       q_done{false};
     std::atomic<bool>       writer_abort{false};
+    std::atomic<bool>       stop_claiming{false};
 
     std::atomic<std::size_t> plots_written_ct{0};
     std::atomic<std::size_t> plots_failed_ct{0};
@@ -3064,13 +3013,13 @@ BatchResult run_batch_pipeline_plot(std::span<BatchEntry const> entries,
                 }
             } catch (std::exception const& e) {
                 std::fprintf(stderr,
-                    "[pipeline-plot] FAILED for plot '%s': %s\n",
-                    entry.out_name.c_str(), e.what());
+                    "[pipeline-plot] plot %zu FAILED (%s): %s\n",
+                    entries.indices[job.idx], entry.out_name.c_str(), e.what());
                 ++plots_failed_ct;
-                live_fail(live, 0);
+                live_fail(live, 0, "[pipeline-plot]", opts, t_start);
                 if (!opts.continue_on_error) {
-                    writer_abort.store(true);
-                    request_cancel();
+                    { std::lock_guard lock(q_mtx); writer_abort.store(true); }
+                    stop_claiming.store(true);
                     q_cv.notify_all();
                 }
             }
@@ -3105,22 +3054,30 @@ BatchResult run_batch_pipeline_plot(std::span<BatchEntry const> entries,
 
     std::vector<PipelineStageStats> stage_stats;
 
+    auto on_plot_error = [&](int cfg_idx, std::exception const& e) {
+        if (cancel_requested()) return;
+        std::fprintf(stderr, "[pipeline-plot] plot %zu FAILED (GPU): %s\n", entries.indices[cfg_idx], e.what());
+        ++plots_failed_ct;
+        live_fail(live, 0, "[pipeline-plot]", opts, t_start);
+        if (!opts.continue_on_error) stop_claiming.store(true);
+    };
+    auto finish_writer = [&] {
+        { std::lock_guard lock(q_mtx); q_done.store(true); }
+        q_cv.notify_all();
+        writer.join();
+    };
     try {
         run_pipeline_parallel_batch(
             cfgs, staged_devices, depth, resolved_tiers, on_plot_complete,
-            on_ready, &stage_stats);
+            on_ready, &stage_stats, on_plot_error, [&] { return stop_claiming.load(); });
     } catch (...) {
         // Make sure the writer thread can exit even if the
         // orchestrator throws — otherwise we leak the std::thread.
-        q_done.store(true);
-        q_cv.notify_all();
-        writer.join();
+        finish_writer();
         throw;
     }
 
-    q_done.store(true);
-    q_cv.notify_all();
-    writer.join();
+    finish_writer();
 
     res.plots_written = plots_written_ct.load();
     res.plots_failed  = plots_failed_ct.load();
@@ -3186,10 +3143,8 @@ namespace {
 // Fits A·2^k + B to within 1.4% across all three, with A = 20.07 B/entry and
 // B = 262 MB (context + binary + pool, none of which scale with k).
 //
-// Measured on a 24 GB card, which auto-picks the largest streaming tier and so
-// the largest host pinned pool. A smaller card picks a smaller tier and needs
-// less host memory than this — over-estimating the reserve costs at most one
-// CPU worker, and that is the direction to err in.
+// Measured on a 24 GB card. Streaming tiers can need more host RAM; admission
+// reserves at least the reachable host floor for each selected device.
 std::uint64_t gpu_worker_host_peak_bytes(int k)
 {
     constexpr double kBytesPerEntry = 20.07;
@@ -3220,19 +3175,15 @@ std::uint64_t host_reserve_bytes()
     return pos2gpu::plot_runtime_options().reserve_ram;
 }
 
-// Plain has the smallest resident host floor of the GPU tiers. A pinned
-// drain depth can raise that floor for every worker sharing the same host.
-uint64_t minimum_gpu_host_bytes(int k)
-{
-    auto const slots = plot_runtime_options().drain_slots;
-    HostRamSpillInputs inputs;
-    inputs.host_required = streaming_plain_host_bytes(k);
-    inputs.cap_entries = match_phase_capacity(k, k < 28 ? 2 : k - 26);
-    inputs.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
-    inputs.pinned_slots = slots ? slots : inputs.baseline_slots;
-    inputs.forced_slots = slots != 0;
-    return plan_host_ram_spill(inputs).resident;
-}
+struct GpuHostReservations {
+    std::map<int, uint64_t> floors;
+    uint64_t minimum = 0, physical = 0;
+    void admit(int id, uint64_t floor, int k) {
+        floors.emplace(id, floor);
+        minimum += floor;
+        physical += std::max(floor, gpu_worker_host_peak_bytes(k));
+    }
+};
 
 // How many bytes the CPU workers may collectively hold, at batch start.
 //
@@ -3241,22 +3192,20 @@ uint64_t minimum_gpu_host_bytes(int k)
 // pressure against. If they disagreed about what "budget" means, the live gate
 // would spend the batch either denying workers the static gate had already
 // approved, or approving ones it had not.
-std::uint64_t cpu_budget_ceiling(BatchOptions const& opts, int k, int strength, std::size_t gpus)
+std::uint64_t cpu_budget_ceiling(BatchOptions const& opts, int k, int strength, GpuHostReservations const& gpus)
 {
     if (!opts.has_max_host_ram) return INT64_MAX;
     // "min" requests the lowest footprint. Native generation needs one in-memory member.
-    if (!opts.max_host_ram) return gpus ? 0 : cpu_worker_peak_bytes(k, strength);
-    auto const gpu_reserve = gpus * minimum_gpu_host_bytes(k);
-    return opts.max_host_ram - std::min<uint64_t>(opts.max_host_ram, gpu_reserve);
+    if (!opts.max_host_ram) return gpus.floors.empty() ? cpu_worker_peak_bytes(k, strength) : 0;
+    return opts.max_host_ram - std::min(opts.max_host_ram, gpus.minimum);
 }
 
-std::uint64_t cpu_budget_bytes(std::optional<uint64_t> available, uint64_t ceiling, int k, std::size_t gpus)
+std::uint64_t cpu_budget_bytes(std::optional<uint64_t> available, uint64_t ceiling, GpuHostReservations const& gpus)
 {
     if (!available) return ceiling;
-    uint64_t const held = gpus ? host_memory_reserve() : host_reserve_bytes();
+    uint64_t const held = gpus.floors.empty() ? host_reserve_bytes() : host_memory_reserve();
     auto usable = *available - std::min(*available, held);
-    auto const reserve = std::min(kHostSlackBytes, usable / 8) +
-                         gpus * std::max(gpu_worker_host_peak_bytes(k), minimum_gpu_host_bytes(k));
+    auto const reserve = std::min(kHostSlackBytes, usable / 8) + gpus.physical;
     return std::min(ceiling, usable - std::min(usable, reserve));
 }
 
@@ -3311,9 +3260,9 @@ int cpu_target_for_gpu_rate(double s_gpu_seconds)
 //   kCpuWorkersAuto (-1): the knee per node, then trimmed to what RAM holds.
 //   kCpuWorkersMax  (-2): as many as RAM holds, no knee cap.
 //   0                   : none.
-//   N > 0               : exactly N per node, still RAM-trimmed.
+//   N > 0               : up to N per node, within host RAM and CPU quota.
 //
-int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::size_t gpu_count,
+int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostReservations const& gpus,
                          std::vector<NumaNode> const& nodes, std::vector<int>& node_limits,
                          std::string* note)
 {
@@ -3330,12 +3279,13 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
     // single-node CONFIG_NUMA host — the common case — DOES list its cpus, so
     // this fallback is for the sysfs-less host, not the single-socket one.
     auto node_cores = [&](NumaNode const& n) {
-        return n.cpus.empty() ? host_cores : static_cast<int>(n.cpus.size());
+        return n.cpus.empty() ? host_cores : std::min(host_cores, static_cast<int>(n.cpus.size()));
     };
 
     // Only `auto` is GPU-aware. `max` and an exact N are the caller saying what
     // they want; this is the one setting that asked US to choose, so it is the
     // only one entitled to change its mind about the answer.
+    auto const gpu_count = gpus.floors.size();
     bool const gpu_peer = gpu_count > 0;
     int knee = 0;
     uint64_t total = 0;
@@ -3346,7 +3296,10 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
         node_limits.push_back(is_auto ? automatic : is_max ? cores : asked);
         total += unsigned(node_limits.back());
     }
-    int const target = int(std::min<uint64_t>(total, INT_MAX));
+    auto const concurrency = is_auto || is_max ? unsigned(host_cores) :
+        group_grow::profile_detail::cgroup_cpu_limit(INT_MAX);
+    int const target = int(std::min<uint64_t>(total, concurrency));
+    knee = std::min(knee, target);
 
     auto gib = [](std::uint64_t b) {
         char buf[32];
@@ -3372,8 +3325,8 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
         return n;
     }
 
-    auto const ceiling = cpu_budget_ceiling(opts, k, strength, gpu_count);
-    auto const budget = cpu_budget_bytes(available, ceiling, k, gpu_count);
+    auto const ceiling = cpu_budget_ceiling(opts, k, strength, gpus);
+    auto const budget = cpu_budget_bytes(available, ceiling, gpus);
     int const ram_fits = int(std::min<uint64_t>(budget / per_worker, INT_MAX));
     int const fits = std::min(target, ram_fits);
 
@@ -3383,8 +3336,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
             if (gpu_count > 0) {
                 s += ", " + std::to_string(gpu_count) + " GPU worker" +
                      (gpu_count == 1 ? " reserves " : "s reserve ") +
-                     gib(static_cast<std::uint64_t>(gpu_count) *
-                         std::max(gpu_worker_host_peak_bytes(k), minimum_gpu_host_bytes(k))) + " GiB";
+                     gib(gpus.physical) + " GiB";
             }
             if (std::uint64_t const held = host_reserve_bytes(); held > 0) {
                 s += ", " + gib(held) + " GiB kept back (--reserve-ram)";
@@ -3449,8 +3401,10 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, std::siz
                     " GiB available";
             reserves(*note);
         }
-        // Every (asked, fits) pair now says something; nothing falls through
-        // silently. See the auto note above for why that changed.
+        if (total > concurrency) {
+            if (!note->empty()) *note += "; ";
+            *note += "process CPU capacity limits the job to " + std::to_string(concurrency) + " CPU worker(s)";
+        }
     }
     return fits;
 }
@@ -3488,11 +3442,12 @@ std::vector<std::string> worker_labels(std::vector<int> const& device_ids)
     return labels;
 }
 
-std::vector<int> resolve_batch_devices(BatchOptions const& opts,
+static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 k,
                                        int                 strength,
                                        std::string*        gate_note,
-                                       std::vector<std::string>* rejected)
+                                       std::vector<std::string>* rejected,
+                                       GpuHostReservations& gpus)
 {
     validate_plot_parameters(k, strength);
     std::vector<int> device_ids = opts.device_ids;
@@ -3551,9 +3506,10 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // Validate the selection before committing to it, but only when something
     // else could carry the run — with a single worker there is nothing to fall
     // back to, and the original failure is a better message than "dropped".
+    std::map<int, uint64_t> host_floors;
     if (strategy == BatchStrategy::WorkQueue && !device_ids.empty() &&
         (device_ids.size() > 1 || opts.cpu_selected())) {
-        auto budget = [k, strength](int id, StreamingTier tier) {
+        auto budget = [&](int id, StreamingTier tier) {
             sycl_backend::set_current_device_id(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
             if (plot_runtime_options().check_vram.value_or(false)) {
@@ -3561,7 +3517,16 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                 if (!device_memory_probe(id, free, total, true))
                     throw std::runtime_error("no dedicated-memory measurement for --check-vram on");
             }
-            return std::pair{mem.free_bytes, streaming_tier_peak_bytes(k, tier, strength)};
+            auto const requested = requested_streaming_tier(opts, id);
+            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k).device_bytes();
+            bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
+            auto const chosen = requested ? *requested : pool_fits ? StreamingTier::Plain :
+                automatic_streaming_tier(k, strength, mem.free_bytes);
+            auto pin = tier_host_inputs(k, strength, chosen);
+            if (!pool_fits && !opts.has_max_host_ram && !opts.auto_host_ram_spill)
+                pin.budget = UINT64_MAX; // streaming workers cannot spill to reach the floor
+            host_floors[id] = plan_host_ram_spill(pin).resident;
+            return std::pair{mem.free_bytes, pool_fits ? pool_bytes : streaming_tier_peak_bytes(k, tier, strength)};
         };
         std::vector<std::string> dropped;
         device_ids = usable_batch_devices(opts, device_ids, budget, &dropped);
@@ -3572,26 +3537,31 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             throw std::runtime_error(msg);
         }
     }
-    if (!device_ids.empty() && strategy == BatchStrategy::WorkQueue) {
+    if (!host_floors.empty()) {
         auto const available = host_free_bytes_now();
         uint64_t budget = available ? *available - std::min<uint64_t>(*available, host_memory_reserve()) : UINT64_MAX;
         if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
-        auto count = std::min<uint64_t>(device_ids.size(), budget / minimum_gpu_host_bytes(k));
-        if (opts.has_max_host_ram && !opts.max_host_ram) count = std::min<uint64_t>(count, 1);
-        // For GPU-only jobs retain one device to give its precise allocation
-        // diagnostic. A mixed request can complete on a native CPU alone.
-        if (!opts.cpu_selected()) count = std::max<uint64_t>(count, 1);
-        if (count < device_ids.size()) {
-            if (rejected) {
-                auto const reason = ": host RAM budget admits " + std::to_string(count) + " of " +
-                                    std::to_string(device_ids.size()) + " selected GPU workers";
-                for (size_t i = size_t(count); i < device_ids.size(); ++i)
-                    rejected->push_back(device_label(device_ids[i]) + reason);
+        bool const minimum = opts.has_max_host_ram && !opts.max_host_ram;
+        std::vector<int> admitted;
+        bool const fallback = !opts.cpu_selected() && std::none_of(device_ids.begin(), device_ids.end(),
+            [&](int id) { return !host_floors.contains(id) || host_floors.at(id) <= budget; });
+        for (int id : device_ids) {
+            auto it = host_floors.find(id);
+            if (it == host_floors.end()) { admitted.push_back(id); continue; }
+            // A GPU-only request with no fit runs its first device alone for
+            // the detailed allocation error.
+            if ((fallback && id == device_ids.front()) || (it->second <= budget && (!minimum || gpus.floors.empty()))) {
+                gpus.admit(id, it->second, k);
+                budget -= std::min(budget, it->second);
+                admitted.push_back(id);
+            } else if (rejected) {
+                rejected->push_back(device_label(id) + ": selected tier needs at least " +
+                    std::to_string(it->second) + " host bytes; remaining budget " + std::to_string(budget) +
+                    (minimum ? " (--max-host-ram min admits one GPU)" : ""));
             }
-            device_ids.resize(size_t(count));
         }
+        device_ids = std::move(admitted);
     }
-    auto const gpu_count = device_ids.size();
 
     // Which CPU nodes are in. `cpu` / `all` take every node the host has, as
     // `gpu` takes every card; `cpu0` names one, as `gpu0` does. An unselected
@@ -3627,7 +3597,7 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // (auto/max/exact) and RAM-trimmed host-wide.
     std::vector<int> node_limits;
     int const cpu_count =
-        cpu_workers_that_fit(opts, k, strength, gpu_count, cpu_nodes, node_limits, gate_note);
+        cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, node_limits, gate_note);
 
     // Round-robin across the selected nodes rather than filling one at a time:
     // the RAM trim is host-wide, so when it cuts the total the survivors should
@@ -3642,6 +3612,13 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
         }
     }
     return device_ids;
+}
+
+std::vector<int> resolve_batch_devices(BatchOptions const& opts, int k, int strength,
+    std::string* gate_note, std::vector<std::string>* rejected)
+{
+    GpuHostReservations gpus;
+    return resolve_batch_devices(opts, k, strength, gate_note, rejected, gpus);
 }
 
 // Drop selected GPUs that cannot actually run kernels, so one bad device does
@@ -3708,7 +3685,7 @@ std::size_t batch_worker_count(BatchOptions const& opts, int k, int strength)
     return device_ids.size();
 }
 
-static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOptions const& opts,
+static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opts,
     std::chrono::steady_clock::time_point t_start, size_t total, BatchResult const& prior);
 
 BatchResult run_batch(std::vector<BatchEntry> const& entries,
@@ -3761,22 +3738,27 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
             throw std::invalid_argument("duplicate batch output: " + output.string());
     }
 
-    if (cancel_requested()) return BatchResult{};
-    if (opts.skip_existing) {
-        std::vector<BatchEntry> pending;
-        for (auto const& entry : entries) {
+    auto const t_start = std::chrono::steady_clock::now();
+    BatchResult result;
+    std::vector<size_t> indices;
+    indices.reserve(entries.size());
+    {
+        BatchProgress audit(1, entries.size(), result);
+        for (size_t i = 0; i < entries.size() && !cancel_requested(); ++i) {
+            auto const& entry = entries[i];
             auto const path = std::filesystem::path(entry.out_dir) / entry.out_name;
-            if (!plot_file_matches(path.string(), entry)) pending.push_back(entry);
-            else if (opts.on_plot_ready) opts.on_plot_ready(entry);
-        }
-        if (pending.size() != entries.size()) {
-            auto pending_opts = opts;
-            pending_opts.skip_existing = false;
-            auto result = run_batch(pending, pending_opts);
-            result.plots_skipped += entries.size() - pending.size();
-            return result;
+            if (!opts.skip_existing || !plot_file_matches(path.string(), entry)) {
+                indices.push_back(i);
+                continue;
+            }
+            if (opts.verbose) std::fprintf(stderr, "[batch] skipping plot %zu: %s (already exists)\n", i, path.string().c_str());
+            ++result.plots_skipped;
+            if (opts.on_plot_ready) opts.on_plot_ready(entry);
+            auto const done = live_skip(audit, 0);
+            emit_progress_line("[batch]", opts, audit, done, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
         }
     }
+    if (indices.empty() || cancel_requested()) return result;
 
     // Pin WHO builds the shared FSE pool: this thread, before any worker exists.
     //
@@ -3791,19 +3773,40 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     // Free: the pool would be constructed by the first write regardless.
     warm_writer_pool();
 
-    preflight_disk_space(entries, opts);
-    auto const t_start = std::chrono::steady_clock::now();
-    BatchResult result;
+    preflight_disk_space({entries, indices}, opts);
     std::map<int, std::vector<size_t>> worker_slots;
-    std::span<BatchEntry const> pending(entries);
+    std::span<size_t const> pending(indices);
     while (!pending.empty() && !cancel_requested()) {
-        auto const end = std::find_if(pending.begin() + 1, pending.end(), [&](BatchEntry const& entry) {
-            return entry.k != pending.front().k || entry.strength != pending.front().strength;
-        });
+        auto const& first = entries[pending.front()];
+        size_t count = 0;
+        for (auto i : pending) {
+            auto const& entry = entries[i];
+            if (entry.k != first.k || entry.strength != first.strength) break;
+            try {
+                check_plot_destination((std::filesystem::path(entry.out_dir) / entry.out_name).string(), entry);
+            } catch (std::exception const& e) {
+                // Finish the valid prefix first. Report the occupied row when
+                // it reaches the front, in the same order as a writer failure.
+                if (!count) {
+                    std::fprintf(stderr, "[batch] plot %zu FAILED (%s): %s\n", i, entry.out_name.c_str(), e.what());
+                    if (opts.progress) {
+                        BatchProgress progress(1, entries.size(), result);
+                        live_fail(progress, 0, "[batch]", opts, t_start);
+                    }
+                    ++result.plots_failed;
+                }
+                break;
+            }
+            ++count;
+        }
+        if (!count) {
+            if (!opts.continue_on_error) break;
+            pending = pending.subspan(1);
+            continue;
+        }
         // Changing shape requires new buffer pools and fresh host/device admission.
         // Drain this run and its writers before claiming the next manifest entry.
-        auto const count = size_t(end - pending.begin());
-        auto part = run_batch_shape(pending.first(count), opts, t_start, entries.size(), result);
+        auto part = run_batch_shape({entries, pending.first(count)}, opts, t_start, entries.size(), result);
         if (count == entries.size()) return part;
         result.plots_written += part.plots_written;
         result.plots_skipped += part.plots_skipped;
@@ -3840,10 +3843,10 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     return result;
 }
 
-static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOptions const& opts,
+static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opts,
     std::chrono::steady_clock::time_point t_start, size_t total, BatchResult const& prior)
 {
-    int const pool_k = entries.front().k, pool_strength = entries.front().strength;
+    int const pool_k = entries[0].k, pool_strength = entries[0].strength;
 
     // Resolve the target device list (see resolve_batch_devices):
     //   use_all_devices  → enumerate at runtime, one worker per GPU
@@ -3856,8 +3859,9 @@ static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOpt
     //                      The count is capped at what host RAM holds.
     std::string gate_note;
     std::vector<std::string> rejected;
+    GpuHostReservations gpus;
     std::vector<int> device_ids =
-        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected);
+        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus);
     for (auto const& reason : rejected)
         std::fprintf(stderr, "[batch] device dropped — %s\n", reason.c_str());
     std::string resolved_reason;
@@ -3953,21 +3957,35 @@ static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOpt
     // boundary what the start-of-batch gate could only ask once — see
     // CpuMemoryGate. Only built when there is a CPU worker to gate, and skipped
     // whenever a CPU worker can take a member.
-    auto make_cpu_gate = [&](std::size_t gpu_count)
+    auto make_cpu_gate = [&]()
         -> std::unique_ptr<CpuMemoryGate> {
         if (cpu_workers_placed == 0) return nullptr;
-        auto const ceiling = std::min<uint64_t>(INT64_MAX, cpu_budget_ceiling(opts, pool_k, pool_strength, gpu_count));
+        auto const ceiling = std::min<uint64_t>(INT64_MAX, cpu_budget_ceiling(opts, pool_k, pool_strength, gpus));
         auto const available = host_free_bytes_now();
-        auto const physical = cpu_budget_bytes(available, INT64_MAX, pool_k, gpu_count);
+        auto const physical = cpu_budget_bytes(available, INT64_MAX, gpus);
         return std::make_unique<CpuMemoryGate>(cpu_worker_peak_bytes(pool_k, pool_strength), physical, ceiling, available);
+    };
+    auto run_selected_cpus = [&] {
+        auto cpu_opts = opts;
+        cpu_opts.device_ids.clear();
+        cpu_opts.devices_specified = true;
+        cpu_opts.use_all_devices = false;
+        return run_batch_shape(entries, cpu_opts, t_start, total, prior);
     };
 
     if (device_ids.size() <= 1) {
         int const dev = device_ids.empty() ? kDefaultGpuId : device_ids[0];
         BatchProgress live(1, total, prior);
-        live.cpu_gate = make_cpu_gate(/*gpu_count=*/0);
-        BatchResult r = run_batch_slice(entries, opts, dev, 0, live,
-                                        nullptr, &t_start);
+        live.cpu_gate = make_cpu_gate();
+        BatchResult r;
+        try { r = run_batch_slice(entries, opts, dev, 0, live, nullptr, &t_start); }
+        catch (std::exception const& e) {
+            // CPU workers may have been trimmed to fund this GPU. Until a
+            // row is claimed they can be re-admitted with its budget released.
+            if (is_cpu_device(dev) || !opts.cpu_selected() || live.workers[0].work_start.load()) throw;
+            std::fprintf(stderr, "[batch] device dropped — %s: %s\n", device_label(dev).c_str(), e.what());
+            return run_selected_cpus();
+        }
         r.total_wall_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start).count();
         as_single_worker(r, dev);
@@ -4011,29 +4029,30 @@ static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOpt
         std::any_of(device_ids.begin(), device_ids.end(),
                     [](int id) { return !is_cpu_device(id); });
 
-    const double scale = plot_work_scale(entries.front().k, entries.front().strength);
+    const double scale = plot_work_scale(entries[0].k, entries[0].strength);
     for (std::size_t i = 0; i < N && i < live.worker_prior_s.size(); ++i) {
         live.worker_prior_s[i] = is_cpu_device(device_ids[i])
                                      ? cpu_plot_seconds_prior(scale)
                                      : kGpuPlotSecondsPrior * scale;
     }
 
-    auto const gpu_count = N - cpu_workers_placed;
-    live.cpu_gate = make_cpu_gate(gpu_count);
-    // CPU workers share their admission gate. Give the GPUs disjoint shares of
-    // the remaining explicit job budget before any thread allocates a ring.
-    auto gpu_opts = opts;
+    live.cpu_gate = make_cpu_gate();
+    // Reserve each GPU's selected tier before dividing spare RAM. Equal total
+    // shares can starve one tier while its lighter peer has unused headroom.
     auto const cpu_bytes = cpu_workers_placed * cpu_worker_peak_bytes(pool_k, pool_strength);
-    if (gpu_count) {
-        if (auto available = host_free_bytes_now()) {
-            auto usable = *available - std::min<uint64_t>(*available, host_memory_reserve());
-            live.gpu_host_share = (usable - std::min(usable, cpu_bytes)) / gpu_count;
-        }
-    }
-    if (gpu_count && opts.has_max_host_ram && opts.max_host_ram) {
-        gpu_opts.max_host_ram = (opts.max_host_ram - std::min(opts.max_host_ram, cpu_bytes)) / gpu_count;
-        if (!gpu_opts.max_host_ram)
-            throw std::runtime_error("--max-host-ram is too small for the selected workers");
+    auto const available = host_free_bytes_now();
+    uint64_t budget = available ? *available - std::min<uint64_t>(*available, host_memory_reserve()) : UINT64_MAX;
+    if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
+    budget -= std::min(budget, cpu_bytes);
+    auto remaining = budget;
+    for (size_t i = 0; i < N; ++i) {
+        auto floor = gpus.floors.find(device_ids[i]);
+        if (floor == gpus.floors.end()) continue;
+        uint64_t share = floor->second;
+        if (budget >= gpus.minimum) share += (budget - gpus.minimum) / gpus.floors.size();
+        else if (share > remaining) share = 0;
+        live.workers[i].gpu_host_share = share;
+        remaining -= share;
     }
 
     // Adaptive CPU throttle: only when opted in, and only on a mixed GPU+CPU team
@@ -4063,11 +4082,11 @@ static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOpt
         workers.emplace_back([&, i]() {
             try {
                 per_worker[i] = run_batch_slice(
-                    entries, is_cpu_device(device_ids[i]) ? opts : gpu_opts, device_ids[i],
+                    entries, opts, device_ids[i],
                     static_cast<int>(i), live, &next_idx, &t_start);
-            } catch (InsufficientVramError const& e) {
-                // Free VRAM can fall between preflight and allocation. A GPU
-                // that has not started pulling entries owns no work to retry.
+            } catch (std::exception const& e) {
+                // Memory, scratch availability or device initialization may
+                // change after preflight. Setup owns no rows to retry.
                 if (!is_cpu_device(device_ids[i]) && live.workers[i].work_start.load() == 0) {
                     admission_refusals[i] = std::current_exception();
                     std::fprintf(stderr, "[batch] device dropped — %s: %s\n", labels[i].c_str(), e.what());
@@ -4098,8 +4117,10 @@ static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOpt
         if (ep) std::rethrow_exception(ep);
     }
     if (std::all_of(admission_refusals.begin(), admission_refusals.end(),
-                    [](auto const& ep) { return bool(ep); }))
+                    [](auto const& ep) { return bool(ep); })) {
+        if (opts.cpu_selected() && !cpu_workers_placed) return run_selected_cpus();
         std::rethrow_exception(admission_refusals.front());
+    }
 
     BatchResult agg;
     agg.workers.reserve(N);

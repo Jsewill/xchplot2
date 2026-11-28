@@ -452,8 +452,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     enrollment.broker = route;
     if (!primary && options.background) enrollment.worker_port = 18445;
     enrollment = pos2gpu::configured_compute_defaults(enrollment, options.settings);
-    bool const saved = primary && options.invitation.empty() && !options.tui && options.selector.empty() &&
-        (route.empty() || route == pool::saved_worker_pool(*primary).defaults.broker);
+    bool const saved = primary && options.invitation.empty() && !options.tui && options.selector.empty() && route.empty();
     if (!saved)
     {
         // Pairing and invitation import can install a new membership. Check

@@ -196,7 +196,7 @@ struct AdditionalPlottingPools::Impl
         {
             if (member.certificate_expired || member.authority_expired)
             { issues.push_back({member.pool_id, "expired compute enrollment"}); continue; }
-            if (!member.defaults.broker.empty() || !member.defaults.discovery) continue;
+            if (!member.defaults.discovery) continue;
             auto const& interfaces = member.defaults.interfaces;
             if (needed.insert(interfaces).second && !browsers.contains(interfaces))
             {
@@ -226,7 +226,7 @@ std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers()
             auto endpoint = pool::parse_endpoint(member.defaults.broker); endpoint.server_name = member.server_name;
             routes.push_back({std::move(endpoint), member.tls, {}, member.pool_id});
         }
-        else if (member.defaults.discovery)
+        if (member.defaults.discovery)
         {
             for (auto const& service : impl_->browsers.at(member.defaults.interfaces)->services())
             {
@@ -486,16 +486,16 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         requested_limits = requested_limits || defaults.cpus || defaults.host_bytes || defaults.gpu_bytes ||
             defaults.slots || defaults.backend != "auto";
     }
-    if (!reviewed && args.pool_broker.empty() && !has_plotting_source(*identity))
-    {
+    bool const no_sources = !reviewed && args.pool_broker.empty() && !has_plotting_source(*identity);
+    if (no_sources)
         require(args.automatic_local_compute, "--compute-local off requires a selected plotting pool; use compute create or compute plotting add-pool");
-        standalone();
-        return;
-    }
-    if (!use_saved_pool || (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args)))
+    if (no_sources || !use_saved_pool || (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args)))
     {
-        // Keep the enrolled key namespace and generation ceilings when the pool is unavailable.
-        if (!args.seed_owner) args.seed_owner = identity->node_id;
+        // Keep the storage owner's key namespace through local execution.
+        require(!args.pool_owner_explicit || (!args.pool_owner.empty() && args.pool_owner.size() <= 128),
+            "invalid --compute-owner-id");
+        if (!args.seed_owner) args.seed_owner = args.pool_owner_explicit ? args.pool_owner : identity->node_id;
+        args.pool_owner.clear();
         standalone();
         return;
     }
@@ -634,7 +634,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         if (use_primary && !route.empty() && route != "auto") primary_route(pool::parse_endpoint(route));
         result.discovery = "not requested; explicit broker selected";
         std::unique_ptr<pool::ComputeDiscovery> discovery;
-        if (use_primary && brokers.empty() && identity && !pinned && identity->defaults.discovery && !expired())
+        if (use_primary && identity && !pinned && identity->defaults.discovery && !expired())
             discovery = std::make_unique<pool::ComputeDiscovery>(discovery_options(*identity));
         if (discovery || (additional && additional->browsing()))
         {
@@ -705,20 +705,18 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             else if (worker.admission == pool::WorkerAdmission::Draining) ++result.draining;
             else if (worker.admission == pool::WorkerAdmission::Drained) ++result.drained;
         };
-        std::set<std::pair<std::string, uint16_t>> authenticated_brokers;
-        for (auto const& broker : brokers)
+        std::set<std::pair<std::string, std::string>> authenticated_brokers;
+        for (size_t i = 0; i < brokers.size(); ++i)
         {
+            auto const& broker = brokers[i];
             auto const& endpoint = broker.endpoint;
             auto const address = pool::endpoint_text(endpoint);
             if (!endpoints.insert(broker.pool_id + ':' + address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
-            if (!pool::numeric_host(endpoint.host))
-            {
-                issue(address, "hostname resolution is not deadline bounded; select a numeric broker route with its enrolled TLS server name"); continue;
-            }
             try
             {
-                pool::BrokerClient base(endpoint, broker.tls, 1); auto client = base.with_deadline(deadline);
+                pool::BrokerClient base(endpoint, broker.tls, 1);
+                auto client = base.with_deadline(pool::route_deadline(deadline, brokers.size() - i + direct_workers.size()));
                 uint64_t cursor = 0; unsigned remaining = 128;
                 do
                 {
@@ -726,7 +724,9 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                     auto page = client.status({pool::StatusSection::Workers, cursor, std::min(remaining, pool::max_status_page_size)});
                     if (!cursor)
                     {
-                        if (!authenticated_brokers.emplace(page.identity, endpoint.port).second) break;
+                        std::string broker_identity; auto epoch = client.epoch(&broker_identity);
+                        require(page.identity == broker_identity, "broker identity changed during inspection");
+                        if (!epoch.empty() && !authenticated_brokers.emplace(page.identity, std::move(epoch)).second) break;
                         ++result.brokers; result.checked = true;
                         result.broker_resources.push_back({page.identity, page.host});
                     }
@@ -743,17 +743,17 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             catch (std::exception const& error) { issue(address, error.what()); }
         }
         endpoints.clear();
-        for (auto endpoint : direct_workers)
+        for (size_t i = 0; i < direct_workers.size(); ++i)
         {
+            auto endpoint = direct_workers[i];
             auto const address = pool::endpoint_text(endpoint);
             if (!endpoints.insert(address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
-            if (!pool::numeric_host(endpoint.host))
-            { issue(address, "discovered worker has no numeric route"); continue; }
             endpoint.server_name = args.pool_server_name.empty() && identity ? identity->server_name : args.pool_server_name;
             try
             {
-                auto worker = group_grow::WorkerService::remote_status(endpoint, tls);
+                auto bounded = tls; bounded.deadline = pool::route_deadline(deadline, direct_workers.size() - i);
+                auto worker = group_grow::WorkerService::remote_status(endpoint, bounded);
                 result.checked = true;
                 uint64_t capabilities = pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::Pack);
                 if (worker.hardware.partition.gpu_bytes) capabilities |= pool::capability(pool::Kind::GenerateGpu);
@@ -853,12 +853,14 @@ bool selected_plotting_worker_available(GroupOptions const& args, std::set<std::
         while (Clock::now() < until && !(args.cancelled && args.cancelled()))
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    for (auto& route : plotting_brokers(additional, discovery.get()))
+    auto routes = plotting_brokers(additional, discovery.get());
+    for (size_t i = 0; i < routes.size(); ++i)
     {
+        auto& route = routes[i];
         if (Clock::now() >= deadline || (args.cancelled && args.cancelled())) break;
         group_grow::WorkerClientConfig config;
         config.broker = std::move(route.endpoint); config.tls = std::move(route.tls);
-        config.tls.read_only_membership = true; config.tls.deadline = deadline;
+        config.tls.read_only_membership = true; config.tls.deadline = pool::route_deadline(deadline, routes.size() - i);
         config.tls.timeout_ms = 1000; config.tls.max_frame_bytes = 65536;
         config.owner_id = pool::random_token(); config.ephemeral_owner = true;
         config.generation_kind = args.backend == "gpu" ? pool::Kind::GenerateGpu :

@@ -79,7 +79,7 @@ struct ComputeInspection
     bool configured = false, checked = false, complete = true, blocking = false;
     bool certificate_expired = false, authority_expired = false;
 };
-// Bounded advisory inspection only: saved membership, numeric broker routes,
+// Bounded advisory inspection only: saved membership, selected broker routes,
 // authenticated worker registrations and admission intent. No owner session,
 // lease, service, saved-policy import or compute executor is created. The
 // caller shares one deadline with any other live diagnostics.

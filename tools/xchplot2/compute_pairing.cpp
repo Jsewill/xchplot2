@@ -76,7 +76,20 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
             return {member->pool_id, member->name, {}};
     }
     if (!defaults.broker.empty())
+    {
+        if (selector.empty())
+        {
+            auto matches = [&](auto const& member) { return member.defaults.broker == defaults.broker; };
+            auto member = std::find_if(saved.begin(), saved.end(), matches);
+            if (member != saved.end())
+            {
+                require(std::none_of(std::next(member), saved.end(), matches),
+                    "several saved pools use this broker address; select one with --pool ID");
+                return {member->pool_id, member->name, {}};
+            }
+        }
         return {selector.size() == 64 ? selector : "", defaults.broker, {pool::parse_endpoint(defaults.broker)}};
+    }
     std::unique_ptr<pool::ComputeDiscovery> browser;
     if (defaults.discovery)
     {

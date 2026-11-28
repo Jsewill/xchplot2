@@ -880,7 +880,7 @@ inline std::optional<WindowsCpuScope> windows_cpu_scope(HANDLE process = ::GetCu
     return windows_process_cpus(groups, affinity, system, active, available, ids, process_sets, threads);
 }
 #endif
-inline unsigned logical_cpus()
+inline unsigned affinity_cpus()
 {
 #ifdef _WIN32
     auto scope = windows_cpu_scope();
@@ -907,6 +907,7 @@ inline unsigned logical_cpus()
 #endif
     return std::thread::hardware_concurrency();
 }
+inline unsigned logical_cpus() { return cgroup_cpu_limit(affinity_cpus()); }
 inline std::string host_name()
 {
 #ifdef _WIN32
@@ -975,7 +976,7 @@ inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options
     profile_require(options.timeout.count() > 0 && options.max_output_bytes && options.max_output_bytes <= 64 * 1024 * 1024 && options.max_memory_bytes,
         "invalid Chia detection timeout, output limit or parsing memory budget");
     FarmingProfile result; result.source = "local-detection";
-    result.assumptions.push_back("Local hardware observations use this process's affinity and available memory; they do not measure the running harvester's grant or spare capacity.");
+    result.assumptions.push_back("Local observations describe the plotting process's usable CPUs and available RAM, including Linux cgroup limits. The running harvester's resource grant must be established separately.");
     auto now = std::time(nullptr); std::tm utc{};
 #ifdef _WIN32
     ::gmtime_s(&utc, &now);

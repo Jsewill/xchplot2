@@ -779,7 +779,7 @@ inline ResourcePreparation prepare_farm_inventory_resources(FarmInventory const&
         reused_declarations ? "Saved declarations copied unchanged; observations below do not revalidate their worst-case bounds or physical scope." :
             "Editable topology skeleton; no resource capacity, foreign queue bound or full-proof reserve has been established.");
     fact("local.logical_cpus", std::to_string(profile_detail::logical_cpus()), "observed", "local-os",
-        "This process's affinity when available, otherwise hardware concurrency; not the running services' CPU grant or spare capacity.");
+        "CPUs available to this process, including inherited affinity and Linux CPU bandwidth limits. Running services have their own grants.");
     fact("local.available_memory_bytes", std::to_string(profile_detail::available_memory()), "observed", "local-os",
         "Current OS availability snapshot; zero means unavailable. Not an offered budget, service memory bound or persistent capacity guarantee.");
     for (auto const& [role, host] : bindings.target_hosts)
@@ -855,12 +855,13 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
     FarmInventory result; result.host = profile_detail::host_name(); result.captured_at = timestamp(); result.producer_build = GROW_IDENTITY;
     result.roots.reserve(paths.size());
     uint64_t retained = memory(result), enumerated = 0;
-    std::set<std::pair<uint64_t, uint64_t>> roots;
+    std::map<std::pair<uint64_t, uint64_t>, size_t> roots;
     std::map<std::pair<uint64_t, uint64_t>, size_t> files;
     for (auto const& path : paths)
     {
         check(limits, deadline); RootHandle root(path); auto const info = stat(root.handle);
-        require(roots.emplace(uint64_t(info.st_dev), uint64_t(info.st_ino)).second, "farm inventory contains duplicate root identities");
+        require(roots.emplace(std::pair{uint64_t(info.st_dev), uint64_t(info.st_ino)}, result.roots.size()).second,
+            "farm inventory contains duplicate root identities");
         InventoryRoot recorded{file_io::path_text(root.path), farming_directory_identity(root.path), storage_device(root.path), uint64_t(info.st_dev), uint64_t(info.st_ino)};
         (void)file_io::capture_durable_identity(root.handle.fd, &recorded.durable);
         root.matches(recorded);
@@ -920,6 +921,15 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
 #endif
                 if (inspected && file_io::is_directory(info.st_mode))
                 {
+                    auto const selected = roots.find({uint64_t(info.st_dev), uint64_t(info.st_ino)});
+                    if (selected != roots.end())
+                    {
+                        // Delegate the selected path, not other bind aliases of its native object.
+                        auto const& child = result.roots[selected->second];
+                        auto const selected_path = file_io::native_path(child.path), found = root.path / file_io::native_path(relative_name);
+                        if (farming_mount_within(selected_path, found) && farming_mount_within(found, selected_path))
+                        { RootHandle pin(selected_path); pin.matches(child); continue; }
+                    }
                     if (uint64_t(info.st_dev) != recorded.device)
                     {
                         // A child mount belongs to its own inventory root. Pin

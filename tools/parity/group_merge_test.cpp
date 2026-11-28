@@ -5637,6 +5637,19 @@ void replot_destination_namespace(fs::path const& root)
     reject([&] { replot_destination_coverage(args, catalog, destination, supplied); },
         "changed metadata received an unverified destination exemption");
 
+    auto const child = destination / "child"; fs::create_directory(child);
+    auto const child_file = child / "opaque"; { std::ofstream out(child_file); out << "child data"; }
+    std::array<fs::path, 2> nested{child, destination}; catalog = scan_farm_inventory(nested, replot_inventory_limits(args));
+    replot_destination_coverage(args, catalog, destination, {});
+    auto const child_input = child / "profile.json"; { std::ofstream out(child_input); out << "typed input"; }
+    reject([&] { replot_destination_coverage(args, catalog, destination, {}); },
+        "parent destination ignored an unreviewed file under a selected child");
+    std::array<ReplotMetadataFile, 1> child_metadata{{{child_input, stream_state::stamp(child_input)}}};
+    replot_destination_coverage(args, catalog, destination, child_metadata, &catalog);
+    require(catalog.plots.back().root == 0 && catalog.plots.back().relative_path == "profile.json" && replot_nonplot(catalog.plots.back()),
+        "new typed metadata did not retain its most specific inventory root");
+    replot_destination_coverage(args, catalog, destination, {});
+
     auto const writers = root / "reserved-writers"; fs::create_directory(writers);
     FarmingMetadataDirectory private_metadata(writers); private_metadata.create();
     FarmingReplotDirectory private_job(writers, std::string(64, 'e'), true);

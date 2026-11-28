@@ -341,6 +341,31 @@ static bool check_strategy_picker()
     return ok;
 }
 
+// A pinned k=20 worker costs more host RAM than Plain even after all
+// routable tables spill. Probe the actual device, as mixed dispatch does.
+static bool check_pinned_host_admission(int device)
+{
+    using namespace pos2gpu;
+    auto& tuning = plot_runtime_options();
+    auto const saved = tuning;
+    tuning.max_vram = 1ULL << 30;
+    BatchOptions opts;
+    opts.devices_specified = opts.use_all_cpu_nodes = opts.has_max_host_ram = true;
+    opts.device_ids = {device};
+    opts.cpu_workers = 1;
+    opts.per_device_tier[device] = "pinned";
+    opts.max_host_ram = 1330ULL << 20;
+    auto const cpu = resolve_batch_devices(opts, 20, 2);
+    opts.max_host_ram = (1350ULL << 20) + cpu_worker_peak_bytes(20, 2);
+    auto const both = resolve_batch_devices(opts, 20, 2);
+    tuning = saved;
+    bool const ok = !cpu.empty() && std::all_of(cpu.begin(), cpu.end(), is_cpu_device) &&
+        std::find(both.begin(), both.end(), device) != both.end() &&
+        std::any_of(both.begin(), both.end(), is_cpu_device);
+    std::printf("%s mixed pinned-tier host admission\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv)
 {
     int single_k = -1;
@@ -380,7 +405,7 @@ int main(int argc, char** argv)
         }
     }
 
-    bool all_ok = true;
+    bool all_ok = check_pinned_host_admission(dev_first);
     if (batch_only) {
         if (three_stage) {
             all_ok = run_batch_3stage(single_k >= 0 ? single_k : 22,

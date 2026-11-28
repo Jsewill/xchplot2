@@ -17,6 +17,7 @@
 #include "host/GpuPipeline.hpp"
 
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <span>
 #include <vector>
@@ -135,7 +136,9 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     std::vector<PipelineStageTier> const& tiers = {},
     PipelineBatchPlotCallback             on_plot_complete = {},
     PipelineReadyCallback                 on_ready = {},
-    std::vector<PipelineStageStats>*      stage_stats = nullptr);
+    std::vector<PipelineStageStats>*      stage_stats = nullptr,
+    std::function<void(int, std::exception const&)> on_plot_error = {},
+    std::function<bool()>                 stop_claiming = {});
 
 // Phase 2-C: device-VRAM-aware stage assignment.
 //

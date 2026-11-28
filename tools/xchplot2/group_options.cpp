@@ -135,7 +135,7 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     }
 #endif
 }
-void load_harvester_profile(pos2gpu::GroupOptions& result)
+void load_harvester_profile(pos2gpu::GroupOptions& result, bool migration = false)
 {
     if (result.farming_detect_local)
     {
@@ -149,8 +149,6 @@ void load_harvester_profile(pos2gpu::GroupOptions& result)
     {
         std::ifstream input(result.farming_profile_path, std::ios::binary);
         require(input.is_open(), "cannot open farming profile: " + result.farming_profile_path.string());
-        bool const migration = result.replot || (!result.from_plan.empty() &&
-            group_grow::farm::inventory_detail::is_replot_review(result.from_plan));
         if (migration)
         {
             {
@@ -370,6 +368,21 @@ void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
     result.compute_reserved_ram = combined_ram - result.max_ram;
 }
 
+void pos2gpu::configure_group_reader_options(GroupOptions& result, bool migration)
+{
+    require(!result.farm_adapter_set || migration, "--farm-adapter requires inventory, replot review or a saved migration plan");
+    require(!result.farm_adapter_timeout_set || migration, "--farm-adapter-timeout-ms requires inventory, replot review or a saved migration plan");
+    require(result.harvester_logs.empty() || !migration, "--harvester-log requires an ordinary fill or fill plan");
+    require(result.farming_detect_local || migration || (result.chia_root.empty() && result.chia_executable.empty()),
+        "--chia-root and --chia-executable require --harvester local");
+    load_harvester_profile(result, migration);
+    // An imported migration profile can supply compute settings, so resolve its
+    // devices and budget only after choosing the applicable profile format.
+    resolve_group_devices(result);
+    if (result.save_profile.empty() || !result.local_devices.empty()) configure_group_compute(result);
+    else { auto checked = result; configure_group_compute(checked); }
+    result.deferred_reader_selection = false;
+}
 pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::string_view command)
 {
     bool const action = command == "pause" || command == "drain" || command == "resume" || command == "retire";
@@ -943,17 +956,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         "migration proof group schedules require --replot-verification sampled");
     require(result.replot_verification != "sampled" || result.replot_proof_first_groups.value_or(1) || result.replot_proof_every_groups.value_or(0),
         "sampled migration verification requires a nonzero first or periodic group count");
-    require(result.farm_adapter == "chia" || result.replot || !result.from_plan.empty(),
-        "native farm adapters require inventory, replot review or a saved migration plan");
-    require(result.harvester_logs.empty() || (!result.replot && !result.inventory && !result.replot_status &&
-        !result.assess_jobs && !result.metadata_only && !result.calibrate &&
-        (result.from_plan.empty() || !group_grow::farm::inventory_detail::is_replot_review(result.from_plan))),
-        "--harvester-log requires an ordinary fill or fill plan");
     std::sort(result.harvester_logs.begin(), result.harvester_logs.end());
     result.harvester_logs.erase(std::unique(result.harvester_logs.begin(), result.harvester_logs.end()), result.harvester_logs.end());
-    require(!result.farm_adapter_timeout_set || result.replot ||
-        (farm_command && !result.from_plan.empty() && group_grow::farm::inventory_detail::is_replot_review(result.from_plan)),
-        "--farm-adapter-timeout-ms requires inventory, replot review or a saved migration plan");
     if (result.extend || result.update || result.cancel_update || !result.relocations.empty()) result.resume = true;
     require(!result.cancel_update || (command == "fill" && !result.update && !result.extend && result.from_plan.empty() &&
         result.relocations.empty() && !result.plan_only && !result.allow_missing),
@@ -984,9 +988,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require((!result.farming_detect_local && result.farming_profile_path.empty() &&
         result.chia_root.empty() && result.chia_executable.empty()) || farm_command,
         "harvester profiles require plan or fill");
-    require(result.farming_detect_local || result.replot || !result.from_plan.empty() ||
-        (result.chia_root.empty() && result.chia_executable.empty()),
-        "--chia-root and --chia-executable require --harvester local");
     require(result.batch > 0 && result.batch <= 65535 && result.max_members > 0 &&
                 result.max_members <= 65535, "member caps must be in 1..65535");
     require(result.workers <= 1024, "plotting CPU budget exceeds 1024");
@@ -1057,10 +1058,15 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(!result.strength || pos2gpu::supported_plot_strength(result.k.value_or(28), *result.strength),
         "strength must be in [2, min(17, k - 3)]");
     require(!result.collection || *result.collection <= 255, "invalid collection number");
-    load_harvester_profile(result);
-    resolve_group_devices(result);
-    if (result.save_profile.empty() || !result.local_devices.empty()) configure_group_compute(result);
-    else { auto checked = result; configure_group_compute(checked); }
+    // A destination can select either an ordinary fill or its private migration
+    // review. The latter can also hand a completed job back to ordinary fill.
+    result.deferred_reader_selection = farm_command && !result.replot && result.from_plan.empty() && result.manifest.empty() &&
+        (directory_target || !result.destinations.empty() || !result.mounts_under.empty() || result.discover_farm || !result.farm_configs.empty()) &&
+        (result.farm_adapter_set || result.farm_adapter_timeout_set || result.chia_root_set || result.chia_executable_set ||
+            result.farming_profile_set || !result.harvester_logs.empty());
+    if (!result.deferred_reader_selection)
+        configure_group_reader_options(result, result.replot || (!result.from_plan.empty() &&
+            group_grow::farm::inventory_detail::is_replot_review(result.from_plan)));
     if (result.directory_farm && !farm_command)
     {
         result.target = fs::canonical(result.target);

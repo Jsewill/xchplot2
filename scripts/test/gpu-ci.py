@@ -465,7 +465,7 @@ def main():
                     reference.unlink()
                     vector["status"] = "passed"
                 summary.pop("vector")
-                if "pinned" in info and args.suite in ("quick", "correctness"):
+                if "pinned" in info and args.suite in ("quick", "correctness", "vram"):
                     summary["mixed_groups"] = mixed_group_batch(binary, summary["vectors"][0], work, ram_flags, run, verify)
                 if args.suite == "correctness":
                     summary["group_handoff"] = grouped_handoff(

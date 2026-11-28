@@ -176,6 +176,8 @@ inline std::string writer_filename(std::filesystem::path const& path)
 #endif
     return name;
 }
+inline bool farming_control_filename(std::string_view name)
+{ return name.starts_with("grow-farm.") || name.starts_with("grow-replot."); }
 inline bool farming_metadata_namespace(std::filesystem::path const& directory, bool standalone_writer = false)
 {
     auto reserved = [&](std::filesystem::path const& path)
@@ -277,12 +279,13 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
 inline bool require_unmanaged_group_output(std::filesystem::path const& path)
 {
     auto const name = writer_filename(path);
+    farm_metadata_detail::require(!farming_control_filename(name), "output filename is reserved for farming job recovery");
     farm_metadata_detail::require(!name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),
         "group construction files belong to their original output; resume its owning job");
     farm_metadata_detail::require(!migration_publication_job(file_io::native_path(name)),
         "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
     return require_unmanaged_group_directory(std::filesystem::absolute(path).parent_path(),
-        name.starts_with("grow-group-") || name.starts_with("grow-farm.") || name.starts_with("grow-replot."));
+        name.starts_with("grow-group-"));
 }
 inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesystem::path const& path)
 {
@@ -304,24 +307,14 @@ inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesyste
     require_unmanaged_group_output(path);
     return pin;
 }
-inline void require_farming_review_path(std::filesystem::path const& directory, std::filesystem::path const& output)
+inline void require_farming_export_path(std::filesystem::path const& output)
 {
-    auto const parent = std::filesystem::weakly_canonical(directory / ".xchplot2");
-    auto const child = std::filesystem::weakly_canonical(output);
-    auto part = parent.begin(), descendant = child.begin(); bool contains = true;
-    for (; part != parent.end(); ++part, ++descendant)
-    {
-        if (descendant == child.end()) { contains = false; break; }
-#ifdef _WIN32
-        auto left = part->native(), right = descendant->native();
-        std::replace(left.begin(), left.end(), L'/', L'\\'); std::replace(right.begin(), right.end(), L'/', L'\\');
-        if (::CompareStringOrdinal(left.data(), int(left.size()), right.data(), int(right.size()), TRUE) != CSTR_EQUAL)
-        { contains = false; break; }
-#else
-        if (*part != *descendant) { contains = false; break; }
-#endif
-    }
-    farm_metadata_detail::require(!contains, "save portable reviews outside the reserved .xchplot2 recovery directory");
+    farm_metadata_detail::require(!farming_metadata_namespace(output, true),
+        "save plans and profiles outside the reserved .xchplot2 recovery namespace");
+    auto const name = writer_filename(output);
+    farm_metadata_detail::require(!farming_control_filename(name) && !name.starts_with("grow-group-") &&
+        !name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),
+        "export filename is reserved for farming job recovery or outputs");
 }
 inline std::filesystem::path farming_replot_directory(std::filesystem::path const& directory,
     std::string const& job, std::optional<bool> legacy = {})

@@ -122,7 +122,7 @@ struct BatchResult {
 //                         0 — none, whatever --devices asked for. This is the one
 //                             way a count speaks to selection, and it is what
 //                             `--no-cpu` used to be.
-//                         N > 0 — exactly N per node (still RAM-trimmed).
+//                         N > 0 — up to N per node, within host RAM and CPU quota.
 //                       Each worker is one CPU-node id in device_ids — see
 //                       cpu_device_id() in src/gpu/DeviceIds.hpp — so they are
 //                       ordinary work-queue workers. Set via

@@ -66,6 +66,7 @@ struct GroupOptions : GroupComputeOptions
     uint64_t farm_adapter_timeout_ms = 30000;
     bool farm_adapter_set = false, farm_adapter_timeout_set = false;
     bool chia_root_set = false, chia_executable_set = false, farming_profile_set = false;
+    bool deferred_reader_selection = false;
     uint64_t reclaim_before_bytes = 0;
     bool reclaim_before_set = false;
     std::vector<std::filesystem::path> replot_source_roots, replot_exclude_roots;
@@ -154,5 +155,6 @@ struct GroupOptions : GroupComputeOptions
 bool saved_compute_available(std::filesystem::path const& directory = {});
 void prepare_group_compute(GroupOptions&, bool use_saved_pool = true);
 void configure_group_compute(GroupOptions&, bool use_saved_pool = true);
+void configure_group_reader_options(GroupOptions&, bool migration);
 
 } // namespace pos2gpu

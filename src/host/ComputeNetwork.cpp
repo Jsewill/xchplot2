@@ -30,11 +30,16 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 
 namespace group_grow::pool
 {
@@ -119,6 +124,64 @@ Deadline operation_deadline(TlsOptions const& options)
 { return std::min(deadline(options.timeout_ms), options.deadline); }
 void check_deadline(Deadline until)
 { transport_require(Clock::now() < until, "network operation timed out"); }
+using Addresses = std::shared_ptr<addrinfo>;
+Addresses resolve_endpoint(Endpoint const& endpoint, Deadline until)
+{
+    auto const numeric = numeric_host(endpoint.host);
+    auto lookup = [host = endpoint.host, port = endpoint.port, numeric]
+    {
+        addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_NUMERICSERV | (numeric ? AI_NUMERICHOST : 0);
+        addrinfo* addresses = nullptr;
+        int const resolved = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &addresses);
+        if (resolved == EAI_AGAIN
+#ifndef _WIN32
+            || (resolved == EAI_SYSTEM && transient_errno(errno))
+#endif
+           ) throw TransientTransport("cannot resolve network endpoint temporarily");
+        require(resolved == 0, "cannot resolve network endpoint");
+        return Addresses(addresses, freeaddrinfo);
+    };
+    if (numeric) return lookup();
+
+    // The system resolver may outlive the caller's deadline. Share in-flight
+    // lookups, bound their total number, and never retain a caller's transport.
+    using Lookup = std::shared_future<Addresses>;
+    struct Resolver
+    {
+        std::mutex mutex;
+        std::condition_variable available;
+        std::map<std::pair<std::string, uint16_t>, Lookup> pending;
+    };
+    static auto const resolver = std::make_shared<Resolver>();
+    Lookup result;
+    {
+        auto key = std::pair{endpoint.host, endpoint.port};
+        std::unique_lock lock(resolver->mutex);
+        auto& pending = resolver->pending;
+        transport_require(resolver->available.wait_until(lock, until, [&] { return pending.size() < 4 || pending.contains(key); }),
+            "hostname resolver is busy");
+        check_deadline(until);
+        if (auto found = pending.find(key); found != pending.end()) result = found->second;
+        else
+        {
+            std::packaged_task<Addresses()> task(std::move(lookup));
+            result = task.get_future().share();
+            auto entry = pending.emplace(key, result).first;
+            try
+            {
+                std::thread([state = resolver, key = std::move(key), work = std::move(task)]() mutable {
+                    work();
+                    { std::lock_guard lock(state->mutex); state->pending.erase(key); }
+                    state->available.notify_all();
+                }).detach();
+            }
+            catch (...) { pending.erase(entry); resolver->available.notify_all(); throw; }
+        }
+    }
+    transport_require(result.wait_until(until) == std::future_status::ready, "hostname resolution timed out");
+    return result.get();
+}
 bool wait_fd(SocketHandle fd, short events, Deadline until, bool optional = false)
 {
     for (;;)
@@ -694,27 +757,16 @@ Channel Channel::connect_impl(Endpoint const& endpoint, TlsOptions const& option
 {
     require(!endpoint.host.empty() && endpoint.port, "network endpoint requires host and port");
     initialize_sockets();
-    auto const ceiling = std::min(options.deadline, connect_deadline);
-    check_deadline(ceiling);
+    auto const until = std::min(operation_deadline(options), connect_deadline);
+    check_deadline(until);
     auto impl = std::make_unique<Impl>(); impl->options = options; impl->creator_deadline = options.deadline;
     impl->context = context(options, false, applicant);
-    check_deadline(ceiling);
-    addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
-    if (numeric_host(endpoint.host)) hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-    addrinfo* addresses = nullptr;
-    int const resolved = ::getaddrinfo(endpoint.host.c_str(), std::to_string(endpoint.port).c_str(), &hints, &addresses);
-    if (resolved == EAI_AGAIN
-#ifndef _WIN32
-        || (resolved == EAI_SYSTEM && transient_errno(errno))
-#endif
-       )
-        throw TransientTransport("cannot resolve network endpoint temporarily");
-    require(resolved == 0, "cannot resolve network endpoint");
-    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> cleanup(addresses, freeaddrinfo);
-    auto const until = std::min(operation_deadline(options), ceiling);
     check_deadline(until);
+    auto addresses = resolve_endpoint(endpoint, until);
     bool temporary = false;
-    for (auto item = addresses; item; item = item->ai_next)
+    size_t remaining = 0;
+    for (auto item = addresses.get(); item; item = item->ai_next) ++remaining;
+    for (auto item = addresses.get(); item; item = item->ai_next, --remaining)
     {
         check_deadline(until);
         Socket socket{::socket(item->ai_family, item->ai_socktype, item->ai_protocol)};
@@ -723,7 +775,7 @@ Channel Channel::connect_impl(Endpoint const& endpoint, TlsOptions const& option
         if (::connect(socket.value, item->ai_addr, item->ai_addrlen) != 0)
         {
             if (!retry_socket(socket_error())) { temporary = temporary || transient_errno(socket_error()); continue; }
-            wait_fd(socket.value, POLLOUT, until);
+            if (!wait_fd(socket.value, POLLOUT, route_deadline(until, remaining), true)) { temporary = true; continue; }
             int error = 0; AddressSize size = sizeof(error);
             if (::getsockopt(socket.value, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) != 0)
             { temporary = temporary || transient_errno(socket_error()); continue; }

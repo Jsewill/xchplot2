@@ -48,7 +48,7 @@ constexpr char broker_restarted[] = "broker restarted; open a new owner session"
 void require(bool value, char const* message) { if (!value) throw std::runtime_error(message); }
 enum class ErrorCode : uint8_t { Invalid = 1, StaleOwner = 2, StaleDelivery = 3, StaleLease = 4 };
 enum class BeginResult : uint8_t { Stale, Running, AwaitingAdmission };
-enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute, PairingList, PairingDecision };
+enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute, PairingList, PairingDecision, Epoch };
 constexpr size_t max_pairing_requests = 16;
 class UnknownOperation : public std::runtime_error { using std::runtime_error::runtime_error; };
 class UnsupportedProfiles : public std::runtime_error { using std::runtime_error::runtime_error; };
@@ -359,11 +359,32 @@ void BrokerClient::pairing_decision(std::string const& request, std::span<uint8_
     Writer out; out.u32(protocol_version); out.u8(uint8_t(Operation::PairingDecision)); out.string(request); out.bytes(signed_decision);
     auto data = call(out); Reader in(data); in.finish();
 }
-OwnerSession BrokerClient::open_owner(std::string const& owner_id, bool ephemeral)
+OwnerSession BrokerClient::open_owner(std::string const& owner_id, bool ephemeral, std::string* broker_identity)
 {
-    auto writer = request(Operation::OpenOwner); writer.string(owner_id); writer.u8(ephemeral); auto bytes = call(writer);
+    auto writer = request(Operation::OpenOwner); writer.string(owner_id); writer.u8(ephemeral); auto bytes = call(writer, broker_identity);
     Reader reader(bytes); auto result = read_session(reader); reader.finish();
     connections_->generation_api.store(std::make_shared<Connections::GenerationApi>()); return result;
+}
+std::string BrokerClient::epoch(std::string* broker_identity)
+{
+    try
+    {
+        auto bytes = call(request(Operation::Epoch), broker_identity); Reader in(bytes); auto value = in.string(64); in.finish();
+        require(!value.empty(), "broker omitted its epoch"); return value;
+    }
+    catch (UnknownOperation const&) { return {}; }
+}
+bool BrokerClient::matches_epoch(std::string const& epoch, std::string const& broker_identity)
+{
+    // Older brokers check the restart epoch before the owner token on their
+    // read-only generation hint. Send no session secret to a prospective alias.
+    auto probe = request(Operation::GenerationHint);
+    write_session(probe, {{}, {}, epoch, 0}); write_task(probe, {});
+    std::string peer;
+    try { (void)call(probe, &peer); }
+    catch (BrokerRestarted const&) { return false; }
+    catch (StaleOwnerSession const&) { return peer == broker_identity; }
+    throw std::runtime_error("broker accepted an empty owner token");
 }
 void BrokerClient::close_owner(OwnerSession const& session)
 { auto writer = request(Operation::CloseOwner); write_session(writer, session); auto bytes = call(writer); Reader(bytes).finish(); }
@@ -1724,6 +1745,7 @@ struct BrokerServer::Impl
         }
         case Operation::Status:
         case Operation::StatusGpuRecovery: status(reader, response, operation == Operation::StatusGpuRecovery); break;
+        case Operation::Epoch: reader.finish(); response.string(epoch); break;
         case Operation::WorkerAdmission:
         {
             auto const instance = reader.string(64); auto const admission = WorkerAdmission(reader.u8()); reader.finish();

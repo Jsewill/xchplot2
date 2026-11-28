@@ -59,11 +59,17 @@ int main() try
             "migration bookkeeping escaped its private destination namespace");
         (void)metadata.allocation(); (void)migration.allocation();
         metadata.check(); migration.check();
-        rejects([&] { require_farming_review_path(fresh, metadata.path / "review.plan"); },
+        rejects([&] { require_farming_export_path(metadata.path / "review.plan"); },
             "portable review claimed the private recovery namespace");
-        rejects([&] { require_farming_review_path(fresh, migration.path / "successor.plan"); },
+        rejects([&] { require_farming_export_path(migration.path / "successor.plan"); },
             "portable successor claimed the private job namespace");
-        require_farming_review_path(fresh, fixture.path / "review.plan");
+        for (auto const* name : {"grow-replot.plan", "grow-replot.review", "grow-farm.plan.next", "grow-farm.update.controls"})
+        {
+            rejects([&] { require_farming_export_path(fresh / name); }, "portable export claimed an absent recovery record");
+            rejects([&] { require_unmanaged_group_output(fresh / name); }, "standalone output claimed an absent recovery record");
+            check(!fs::exists(fresh / name), "refused output created a recovery record");
+        }
+        require_farming_export_path(fixture.path / "review.plan");
         check(!fs::exists(metadata.path / "review.plan") && !fs::exists(migration.path / "successor.plan"),
             "reserved review path validation wrote a file");
     }

@@ -219,7 +219,7 @@ with open(os.environ["CI_CALLS"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
 if failure == kind:
     sys.exit(17)
-if kind == "bench" and failure == "boundary-runtime":
+if kind == "bench" and failure in ("boundary-runtime", "daily", "daily-second-proof"):
     reject = sys.argv[sys.argv.index("-n") + 1] == "1"
     print("including the VRAM buffer" if reject else "[batch:gpu0] vram: peak 100 MiB")
     sys.exit(int(reject))
@@ -229,7 +229,8 @@ if kind == "test":
     (Path(sys.argv[sys.argv.index("-o") + 1]) / sys.argv[sys.argv.index("-N") + 1]).write_bytes(json.dumps(params).encode())
 if kind == "batch":
     # Simulate an external memory spike; correctness must still check the plot.
-    if "--check-vram" in sys.argv and sys.argv[sys.argv.index("--check-vram") + 1] == "on":
+    if (failure not in ("daily", "daily-second-proof") and "--check-vram" in sys.argv
+            and sys.argv[sys.argv.index("--check-vram") + 1] == "on"):
         sys.exit(19)
     rows = [line.split() for line in Path(sys.argv[2]).read_text().splitlines()]
     if len(rows) > 1:
@@ -270,7 +271,8 @@ if kind == "batch":
     Path(name).write_bytes(b"different" if corrupt else json.dumps(params).encode())
 if kind == "verify":
     assert "--full" in sys.argv and sys.argv[sys.argv.index("--trials") + 1] == "100"
-    missing_mixed_proof = failure == "mixed-second-proof" and Path(sys.argv[2]).name == "mixed-k18-s3.gplot"
+    missing_mixed_proof = (failure, Path(sys.argv[2]).name) in (
+        ("mixed-second-proof", "mixed-k18-s3.gplot"), ("daily-second-proof", "mixed-k28-s3.gplot"))
     count = 0 if failure == "zero-proofs" or missing_mixed_proof else 2
     if failure != "missing-proofs":
         print(f"[verify] {count} full proofs validated")
@@ -316,6 +318,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("zero-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
              ("missing-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
              ("mixed-second-proof", "group-mixed-k18-s3-proofs-proof-count", "RuntimeError", None),
+             ("daily-second-proof", "group-mixed-k28-s3-proofs-proof-count", "RuntimeError", None),
+             ("daily", "complete", None, None),
              ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
              ("spill-rejection", "index-collection-max-tiny-unusable-spill", "RuntimeError", None),
              ("none", "complete", None, None),
@@ -337,7 +341,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
         if failure.startswith("shared-"):
             fixture = fixture.replace("memory_kind=dedicated", "memory_kind=shared")
         suite = ("physical" if failure == "shared-physical" else
-                 "vram" if failure in ("capacity", "shared-vram", "boundary-runtime") else
+                 "vram" if failure in ("capacity", "shared-vram", "boundary-runtime", "daily", "daily-second-proof") else
                  "correctness" if failure in ("correctness", "shared-correctness", "shared-low-host")
                  or failure.startswith("group-") else "quick")
         physical_args = ["--physical-vram-mib", "8192"] if suite == "physical" else []
@@ -374,13 +378,13 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert [v["status"] for v in summary["vectors"]] == ["passed", "failed", "pending", "pending"]
         if not error_type:
             assert "vector" not in summary and len(summary["vectors"]) == len(vectors)
-            assert summary["vectors"][0]["k"] == (28 if suite == "correctness" else 18)
+            assert summary["vectors"][0]["k"] == (18 if suite == "quick" else 28)
             assert summary["reference_sha256"] == summary["vectors"][0]["reference_sha256"]
             calls = [json.loads(line) for line in (root / f"{failure}-calls.jsonl").read_text().splitlines()]
             if failure == "group-low-budget":
                 budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
                 assert set(budgets) == {"1G", "min"}
-            mixed_shapes = [(28, 2), (28, 3)] if suite == "correctness" else [(18, 2), (18, 3), (20, 3)]
+            mixed_shapes = [(18, 2), (18, 3), (20, 3)] if suite == "quick" else [(28, 2), (28, 3)]
             assert sum(command[0] == "test" for command in calls) == len(vectors) + len(mixed_shapes) - 1
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = 9 * len(vectors)  # Five tiers, four with a spill case.

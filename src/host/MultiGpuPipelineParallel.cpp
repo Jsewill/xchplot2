@@ -437,7 +437,9 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     std::vector<PipelineStageTier> const& tiers,
     PipelineBatchPlotCallback             on_plot_complete,
     PipelineReadyCallback                 on_ready,
-    std::vector<PipelineStageStats>*      stage_stats)
+    std::vector<PipelineStageStats>*      stage_stats,
+    std::function<void(int, std::exception const&)> on_plot_error,
+    std::function<bool()>                 stop_claiming)
 {
     if (cfgs.empty()) return {};
     if (depth < 1) depth = 1;
@@ -680,7 +682,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
 
                     int cfg_idx;
                     if (is_first) {
-                        if (plot_idx >= cfgs.size()) break;
+                        if (plot_idx >= cfgs.size() || (stop_claiming && stop_claiming())) break;
                         cfg_idx = static_cast<int>(plot_idx++);
                     } else {
                         cfg_idx = slot_state[slot].cfg_idx;
@@ -706,8 +708,15 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
                     // Busy: this stage's own GPU work. The bottleneck stage is
                     // the one whose busy time approaches the whole run's wall.
                     auto const t_busy = clock::now();
-                    auto r = run_gpu_pipeline_streaming(
-                        cfgs[cfg_idx], bufs[slot].pinned_dst, cap, sc);
+                    GpuPipelineResult r;
+                    try {
+                        r = run_gpu_pipeline_streaming(cfgs[cfg_idx], bufs[slot].pinned_dst, cap, sc);
+                    } catch (std::exception const& e) {
+                        if (!on_plot_error) throw;
+                        on_plot_error(cfg_idx, e);
+                        channels[0]->send(slot);
+                        continue;
+                    }
                     st.busy_seconds += since(t_busy);
                     ++st.plots;
 

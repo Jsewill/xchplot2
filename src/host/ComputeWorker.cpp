@@ -353,7 +353,8 @@ public:
             if (resource.resource == "cpu" && resource.cpu_busy_known)
             {
                 cpu_busy_ = resource.cpu_busy_permille;
-                available_.cpu_threads = uint32_t(sampler_.cpu_processors() * (1000 - resource.cpu_busy_permille) / 1000);
+                auto const idle_lanes = uint32_t(sampler_.cpu_processors() * (1000 - resource.cpu_busy_permille) / 1000);
+                available_.cpu_threads = profile_detail::cgroup_cpu_limit(idle_lanes);
             }
         }
         sampled_ = now; active_cpu_ = active_cpu; return available_;
@@ -914,7 +915,8 @@ void default_worker_resources(WorkerConfig& config)
 {
     if (!config.capacity.cpu_threads)
     {
-        config.capacity.cpu_threads = profile_detail::logical_cpus();
+        // The configured partition outlives changes to the sampled CPU quota.
+        config.capacity.cpu_threads = profile_detail::affinity_cpus();
         require(config.capacity.cpu_threads, "cannot determine worker CPU capacity; set --offer-cpus");
     }
     if (!config.capacity.host_bytes)
@@ -1278,7 +1280,7 @@ struct WorkerService::Impl
     };
     pool::WorkerHardware hardware() const
     {
-        auto value = physical; value.logical_cpus = profile_detail::logical_cpus(); value.available_host_bytes = profile_detail::available_memory();
+        auto value = physical; value.logical_cpus = profile_detail::affinity_cpus(); value.available_host_bytes = profile_detail::available_memory();
         value.standing_host_bytes = budget->baseline();
         auto const now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (now > 0) value.observed_at_unix_ms = uint64_t(now);
@@ -4289,15 +4291,24 @@ struct WorkerPackedRoute::Placement
 struct WorkerClient::Impl
 {
     WorkerClientConfig config;
+    struct Session
+    {
+        pool::OwnerSession owner;
+        std::string retry_id, broker_identity;
+    };
+    struct EnrollmentOwners
+    {
+        std::timed_mutex sequence;
+        std::vector<std::weak_ptr<Session>> sessions;
+    };
     struct Authority
     {
         pool::OwnerBrokerRoute route;
         pool::BrokerClient broker;
         std::string owner_id;
         bool ephemeral;
-        pool::OwnerSession owner;
-        std::string retry_session;
-        std::timed_mutex sequence_mutex;
+        std::shared_ptr<EnrollmentOwners> enrollment;
+        std::shared_ptr<Session> session;
         std::mutex paths_mutex;
         std::string paths_session;
         pool::BrokerClient::GenerationPaths generation_paths;
@@ -4311,17 +4322,19 @@ struct WorkerClient::Impl
         uint8_t measured_k = 0, measured_strength = 0;
         pool::GenerationOutput measured_output = pool::GenerationOutput::Packed;
         long double member_ns = 0;
-        Authority(pool::OwnerBrokerRoute value, std::string id, bool automatic, pool::BrokerClient const* shared = nullptr) :
+        Authority(pool::OwnerBrokerRoute value, std::string id, bool automatic, pool::BrokerClient const* shared = nullptr,
+            std::shared_ptr<EnrollmentOwners> owners = {}) :
             route(std::move(value)), broker(shared ? shared->for_peer(route.endpoint, route.tls) : pool::BrokerClient(route.endpoint, route.tls)),
-            owner_id(std::move(id)), ephemeral(automatic) {}
+            owner_id(std::move(id)), ephemeral(automatic), enrollment(owners ? std::move(owners) : std::make_shared<EnrollmentOwners>()) {}
         ~Authority()
         {
-            if (ephemeral && !owner.token.empty()) try { worker_detail::cleanup_control(broker, route.tls).close_owner(owner); }
+            if (ephemeral && session) try { worker_detail::cleanup_control(broker, route.tls).close_owner(session->owner); }
             catch (...) { /* An abandoned automatic session expires at the broker. */ }
         }
     };
     std::shared_ptr<Authority> primary;
     std::vector<std::shared_ptr<Authority>> authorities;
+    std::map<std::string, std::weak_ptr<EnrollmentOwners>> explicit_owners;
     std::mutex authorities_mutex, authorities_refresh_mutex;
     Clock::time_point next_authorities{};
     std::vector<std::shared_ptr<Authority>> broker_routes()
@@ -4356,8 +4369,7 @@ struct WorkerClient::Impl
                     route = *old;
                     if (previous.probe_failed && !route.instance.empty())
                     {
-                        // Start a separately fenced session on an alternate
-                        // address. Existing leases retain the original route.
+                        // Try an alternate address. Existing leases retain their route.
                         auto alternate = [&](auto const& offer) { return same(previous.route, offer) && offer.endpoint != previous.route.endpoint; };
                         auto candidate = std::find_if(std::next(old), offers.end(), alternate);
                         if (candidate == offers.end()) candidate = std::find_if(offers.begin(), old, alternate);
@@ -4368,13 +4380,21 @@ struct WorkerClient::Impl
             }
             {
                 route.tls.timeout_ms = config.tls.timeout_ms; route.tls.max_frame_bytes = config.tls.max_frame_bytes;
-                // An alternate LAN address may terminate at the primary broker.
-                // Its independently fenced session must never displace that owner.
-                auto owner = config.owner_id.substr(0, 223) + '-' + pool::random_token().substr(0, 32);
-                next.push_back(std::make_shared<Authority>(std::move(route), std::move(owner), true, &primary->broker));
+                auto owner = config.owner_id;
+                std::shared_ptr<EnrollmentOwners> enrollment;
+                if (config.ephemeral_owner) owner = owner.substr(0, 223) + '-' + pool::random_token().substr(0, 32);
+                else
+                {
+                    auto& known = explicit_owners[route.tls.membership_directory];
+                    enrollment = known.lock();
+                    if (!enrollment) known = enrollment = std::make_shared<EnrollmentOwners>();
+                }
+                next.push_back(std::make_shared<Authority>(std::move(route), std::move(owner), config.ephemeral_owner,
+                    &primary->broker, std::move(enrollment)));
             }
         }
         retired.swap(authorities); authorities = next;
+        std::erase_if(explicit_owners, [](auto const& item) { return item.second.expired(); });
         lock.unlock();
         return next;
     }
@@ -4463,6 +4483,8 @@ struct WorkerClient::Impl
             config.owner_id, config.ephemeral_owner)),
         generation_admission(0, config.max_active_generation, 0), planning(config.task_timeout_ms, config.generation_calibration)
     {
+        if (config.owner_brokers && !config.ephemeral_owner)
+            explicit_owners[config.tls.membership_directory] = primary->enrollment;
         if (config.compatibility.empty()) config.compatibility = worker_compatibility();
         if (config.codec_compatibility.empty()) config.codec_compatibility = worker_compatibility(pool::Kind::Pack);
         require(!config.compatibility.empty() && (config.local_only || !config.owner_id.empty()),
@@ -4493,7 +4515,7 @@ struct WorkerClient::Impl
     }
     std::unique_lock<std::timed_mutex> sequence_lock(Authority& authority, WorkerCancellation const& cancel)
     {
-        std::unique_lock lock(authority.sequence_mutex, std::defer_lock);
+        std::unique_lock lock(authority.enrollment->sequence, std::defer_lock);
         for (;;)
         {
             cancel.check();
@@ -4510,17 +4532,39 @@ struct WorkerClient::Impl
     }
     void prepare_session_locked(Authority& authority, pool::BrokerClient& control, pool::OwnerSession& session, bool refresh)
     {
-        auto& owner = authority.owner;
-        if (owner.token.empty() || (refresh && session.token == owner.token))
+        auto& binding = authority.session;
+        if (!binding || (refresh && session.token == binding->owner.token))
         {
-            // Retry state spans brokers. Give it a local identity independent
-            // of the session token each remote authority chooses.
-            auto retry_session = pool::random_token();
-            owner = control.open_owner(authority.owner_id, authority.ephemeral);
-            authority.retry_session = std::move(retry_session);
+            std::shared_ptr<Session> fenced;
+            auto& known = authority.enrollment->sessions;
+            if (config.owner_brokers && !authority.ephemeral)
+            {
+                // Two addresses can reach one broker, even when the saved direct
+                // route has no discovery instance. Reuse its session and sequence
+                // gate. Opening the explicit owner again would cancel its leases.
+                std::erase_if(known, [](auto const& entry) { return entry.expired(); });
+                std::string broker_identity;
+                auto const epoch = known.empty() ? std::string{} : control.epoch(&broker_identity);
+                for (auto const& entry : known)
+                    if (auto existing = entry.lock(); existing && existing->broker_identity == broker_identity &&
+                        (epoch.empty() ? control.matches_epoch(existing->owner.epoch, broker_identity) : existing->owner.epoch == epoch))
+                    {
+                        if (refresh && existing == binding) { fenced = std::move(existing); break; }
+                        binding = std::move(existing); session = binding->owner; return;
+                    }
+            }
+            auto opened = std::make_shared<Session>(); opened->retry_id = pool::random_token();
+            opened->owner = control.open_owner(authority.owner_id, authority.ephemeral, &opened->broker_identity);
+            if (fenced && fenced->broker_identity == opened->broker_identity && fenced->owner.epoch == opened->owner.epoch)
+                *fenced = std::move(*opened); // All aliases of the stale token move to the same replacement.
+            else
+            {
+                binding = std::move(opened);
+                if (config.owner_brokers && !authority.ephemeral) known.push_back(binding);
+            }
             if (!config.owner_brokers) task_states.reset();
         }
-        session = owner;
+        session = binding->owner;
     }
     std::atomic<uint64_t> input_bytes{0}, output_bytes{0}, generations{0}, contributions{0}, codecs{0}, failures{0};
     std::atomic<uint64_t> local_tasks{0}, task_elapsed_ns{0};
@@ -4898,7 +4942,7 @@ struct WorkerClient::Impl
         {
             auto lock = sequence_lock(*held->peer, cancel);
             prepare_session_locked(*held->peer, control, session, refresh);
-            state = task_states.acquire(identity, held->peer->retry_session);
+            state = task_states.acquire(identity, held->peer->session->retry_id);
             task.sequence = state->sequence; task.attempt = std::max(identity.attempt, state->next_attempt);
             require(task.attempt < UINT64_MAX, "compute task attempt exhausted"); state->next_attempt = task.attempt + 1;
             submitted = true; lease = acquire();

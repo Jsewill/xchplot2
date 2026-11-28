@@ -323,6 +323,27 @@ inline void normalize_native_plots(Json& plots, size_t limit)
         row.fields.erase("compression_level");
     }
 }
+// Packed readers can omit these fields. Current RPCs expose both, and the
+// farmer's completed view must establish the exact size of a multi-member replacement.
+inline void require_group_metadata(Json const& row, uint8_t collection, uint16_t members, bool farmer_confirmation = false)
+{
+    auto check = [&](char const* name, uint64_t expected)
+    {
+        if (auto const* value = profile_detail::field(row, name))
+        {
+            auto const reported = profile_detail::integer(*value);
+            if (reported != expected)
+                throw std::runtime_error("reader reported " + std::string(name) + "=" + std::to_string(reported) + " for " +
+                    inventory_detail::string(row, "filename") + ", but the PoS2 header records " + std::to_string(expected) +
+                    ". Refresh the reader's plot cache. For Chia, stop the harvester, "
+                    "move cache/plot_manager_v2.dat aside under its Chia root if present and restart it. After plot sync, "
+                    "confirm group_size and meta_group in harvester get_plots and farmer get_harvesters");
+        }
+    };
+    check("collection", collection); check("meta_group", collection); check("group_size", members);
+    require(!farmer_confirmation || members == 1 || profile_detail::field(row, "group_size"),
+        "connected farmer lacks exact multi-member group metadata; this replacement is unsupported");
+}
 // Canonical bounded public RPC projection, including loaded population and
 // failure lists. Retain only its digest between the phase's capture/final fence.
 inline std::string registry_identity(Json const& document)
@@ -1567,7 +1588,11 @@ public:
             {
                 auto const& plot = *at->second;
                 if ((plot.harvester.empty() || options.harvester.empty() || plot.harvester == options.harvester) &&
-                    (plot.plot_id.empty() || plot.plot_id == id)) { covered = true; break; }
+                    (plot.plot_id.empty() || plot.plot_id == id))
+                {
+                    if (plot.algorithm == PlotAlgorithm::pos2) adapter_detail::require_group_metadata(native, plot.collection, plot.members);
+                    covered = true; break;
+                }
             }
             inventory_detail::require(covered || (published && published(name, id)),
                 "loaded plot is outside the reviewed reader/catalog scope; inventory every loaded source root and review the complete workload");
@@ -1789,7 +1814,12 @@ inline void require_plot_scope(Session& session, Json const& plots, FarmInventor
             if (filename.size() <= offset || filename.compare(0, prefix.size(), prefix) ||
                 (!separator && filename[prefix.size()] != '/' && filename[prefix.size()] != '\\')) continue;
             auto const found = paths.find({root, std::string_view(filename).substr(offset)});
-            if (found != paths.end() && (found->second->plot_id.empty() || found->second->plot_id == id)) { covered = true; break; }
+            if (found != paths.end() && (found->second->plot_id.empty() || found->second->plot_id == id))
+            {
+                auto const& plot = *found->second;
+                if (plot.algorithm == PlotAlgorithm::pos2) require_group_metadata(native, plot.collection, plot.members);
+                covered = true; break;
+            }
         }
         inventory_detail::require(covered || (published && published(filename, id)),
             "loaded plot is outside the reviewed reader/catalog scope; inventory every loaded source root and review the complete workload");
@@ -1971,6 +2001,7 @@ inline void observe_inventory(FarmInventory& inventory, HarvesterAdapterOptions 
         inventory_detail::require(size <= 255, "native reader returned invalid plot parameters");
         if (plot.header_validated) inventory_detail::require(size == (plot.algorithm == PlotAlgorithm::pos1 ? plot.k : uint64_t(0x80 | plot.strength)),
             "native reader and public header plot parameters disagree");
+        if (plot.algorithm == PlotAlgorithm::pos2) require_group_metadata(native, plot.collection, plot.members);
         if (!plot.header_validated && size >= 18 && size <= 50) { plot.algorithm = PlotAlgorithm::pos1; plot.k = uint8_t(size); }
         if (auto const* compression = profile_detail::field(native, "compression_level"))
         {
@@ -2209,8 +2240,7 @@ inline void require_matching_catalog_metadata(Json const& native, InventoryPlot 
         else if (name != std::string_view("plot_public_key") && (!reviewed.pool_public_key.empty() || !reviewed.pool_contract_puzzle_hash.empty()))
             require(!field || field->kind == Json::null, "fresh reader added an incompatible original pool route");
     }
-    if (reviewed.algorithm == PlotAlgorithm::pos2) if (auto const* members = profile_detail::field(native, "group_size"))
-        require(profile_detail::integer(*members) == reviewed.members, "fresh reader changed an original group membership");
+    if (reviewed.algorithm == PlotAlgorithm::pos2) require_group_metadata(native, reviewed.collection, reviewed.members);
 }
 } // namespace adapter_detail
 inline uint64_t replot_reader_refresh_memory_bound(FarmInventory const& inventory)
@@ -2601,13 +2631,7 @@ public:
                 inventory_detail::require(adapter_detail::hex_string(inventory_detail::required_field(p, "plot_id"), 32) == expected.group_id &&
                     inventory_detail::integer(p, "file_size") == expected.identity.stamp.bytes && inventory_detail::integer(p, "size") == uint64_t(0x80 | expected.strength) &&
                     inventory_detail::integer(p, "time_modified") == uint64_t(expected.identity.stamp.mtime), "native harvester replacement ID/parameters differ");
-                for (auto field : {"collection", "meta_group"})
-                    if (auto const* collection = profile_detail::field(p, field))
-                        inventory_detail::require(profile_detail::integer(*collection) == expected.collection, "native harvester replacement collection differs");
-                if (auto const* count = profile_detail::field(p, "group_size"))
-                    inventory_detail::require(profile_detail::integer(*count) == expected.members, "target service replacement group membership differs");
-                else inventory_detail::require(record != farmer_at->second || expected.members == 1,
-                    "connected farmer lacks exact multi-member group metadata; this replacement is unsupported");
+                adapter_detail::require_group_metadata(p, expected.collection, expected.members, record == farmer_at->second);
                 auto const* pool = profile_detail::field(p, expected.pool_public_key.empty() ? "pool_contract_puzzle_hash" : "pool_public_key");
                 inventory_detail::require(pool && adapter_detail::hex_string(*pool, expected.pool_public_key.empty() ? 32 : 48) ==
                     (expected.pool_public_key.empty() ? expected.pool_contract_puzzle_hash : expected.pool_public_key), "native harvester replacement pool route differs");

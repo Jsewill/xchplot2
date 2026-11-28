@@ -319,7 +319,11 @@ public:
     // copies still share their channels, including during broker outages.
     bool shared() const noexcept;
     void disconnect_idle();
-    OwnerSession open_owner(std::string const& owner_id, bool ephemeral = false);
+    OwnerSession open_owner(std::string const& owner_id, bool ephemeral = false, std::string* broker_identity = nullptr);
+    // Authenticated process identity, empty for older brokers. Probe a known
+    // epoch on those peers without opening or fencing an owner there.
+    std::string epoch(std::string* broker_identity = nullptr);
+    bool matches_epoch(std::string const& epoch, std::string const& broker_identity);
     std::vector<PairingRequest> pairing_requests(std::string const& pool_id);
     void pairing_decision(std::string const& request, std::span<uint8_t const> signed_decision);
     void close_owner(OwnerSession const&);

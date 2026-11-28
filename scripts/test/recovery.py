@@ -98,7 +98,7 @@ def main(cancel_signal):
                     original = job.read_text(encoding="utf-8")
                     memo = shlex.split(next(line for line in original.splitlines() if line and not line.startswith("#")))[6]
                     damaged = memo[:-1] + format(int(memo[-1], 16) ^ 1, "x")
-                    job.write_text(original.replace(memo, damaged, 1), encoding="utf-8")
+                    job.write_text("\n  # recovery copy\n" + original.replace(memo, damaged, 1), encoding="utf-8")
                     def outputs():
                         return {path: (path.stat().st_ino, path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
                                 for path in pool_pk.glob("*.gplot")}
@@ -127,21 +127,54 @@ def main(cancel_signal):
                         for name in names), encoding="utf-8")
                     command = [binary, "batch", str(manifest), "--config", os.devnull,
                                "--devices", "cpu", "--cpu-workers", "2", "--quiet", "--no-progress"]
+                    # Both formats accept arbitrary output filenames. No output
+                    # may replace a different file or the manifest it came from.
+                    foreign = work / "private backup"
+                    foreign.write_bytes(b"preserve this file\n")
+                    for raw in (False, True):
+                        form = row.replace("gplot-v2", "raw-v2") if raw else row
+                        collision = work / "collision.tsv"
+                        target = work / "new member.tsv"
+                        collision.write_text(f'{form} {json.dumps(str(work), ensure_ascii=False)} "{target.name}"\n',
+                                             encoding="utf-8")
+                        run([binary, "batch", str(collision), *common])
+                        before = target.stat()
+                        run([binary, "batch", str(collision), "--resume", *common, "--max-host-ram", "1"])
+                        assert target.stat().st_mtime_ns == before.st_mtime_ns
+                        target.unlink()
+                        for target in (foreign, collision, job):
+                            collision.write_text(f'{form} {json.dumps(str(target.parent), ensure_ascii=False)} '
+                                                 f'{json.dumps(target.name)}\n', encoding="utf-8")
+                            contents = target.read_bytes()
+                            for resume in ([], ["--resume"]):
+                                code = run([binary, "batch", str(collision), *common, *resume], check=False).returncode
+                                assert code == (2 if target == collision else 3) and target.read_bytes() == contents
+                        if not windows:
+                            alias = work / "manifest-link"
+                            os.link(collision, alias)
+                            collision.write_text(f'{form} {json.dumps(str(work), ensure_ascii=False)} "{alias.name}"\n',
+                                                 encoding="utf-8")
+                            contents = collision.read_bytes()
+                            assert run([binary, "batch", str(collision), *common], check=False).returncode == 2
+                            assert alias.read_bytes() == contents == collision.read_bytes()
+                            alias.unlink()
                     assert run(command + ["--max-host-ram", "1"], check=False).returncode != 0
                     diagnostic = run(command + ["--sycl-cpu-test", "on", "--max-host-ram", "1G"], check=False)
                     log.flush()
                     assert diagnostic.returncode == 2 and "Use the native CPU plotter" in (
                         out / "check.log").read_text(encoding="utf-8")
                     assert not list(work.glob("*.gplot"))
-                    # Whichever worker claims the first row must see a publication failure.
+                    # These private group files block publication after admission.
+                    # Whichever worker claims the first row must see a writer failure.
                     for name in names[:2]:
-                        (work / name).mkdir()
+                        (work / (name + ".partial")).write_bytes(b"pending group")
                     failed = run(command + ["--no-continue-on-error"], check=False)
                     assert failed.returncode == 3 and not failed.stdout.strip(), failed
                     assert not any((work / name).exists() for name in names[2:])
                     continued = run(command + ["--continue-on-error", "--max-host-ram", "256M"], check=False)
                     assert continued.returncode == 3
                     assert {p.name for p in work.glob("*.gplot") if p.is_file()} == set(names[2:])
+                    assert all((work / (name + ".partial")).read_bytes() == b"pending group" for name in names[:2])
                     run([binary, "verify", str(work / names[-1]), "--full", "--trials", "100",
                          "--config", os.devnull])
                     assert not list(work.glob("*.partial.*"))
@@ -164,6 +197,15 @@ def main(cancel_signal):
                         assert filecmp.cmp(plot, reference, shallow=False), plot
                         run([binary, "verify", str(plot), "--full", "--trials", "100", "--config", os.devnull])
                     print(f"{label} mixed CPU batch: all three rows match their single-row references")
+                    # Skip nonadjacent rows without renumbering the pending
+                    # work; budget and callbacks apply once to each original row.
+                    mixed_paths[1].unlink()
+                    resumed = subprocess.run([binary, "batch", str(mixed), "--resume", "--config", os.devnull,
+                        "--devices", "cpu", "--cpu-workers", "1", "--verbose", "--progress"],
+                        capture_output=True, text=True, encoding="utf-8", check=True, timeout=180)
+                    assert "skipping plot 0:" in resumed.stderr and "skipping plot 2:" in resumed.stderr
+                    assert "plot 1 done:" in resumed.stderr
+                    assert "plot 3/3 done (100.0%, 2 skipped," in resumed.stderr
 
                 if windows:
                     bench = out / "benchmark é"
