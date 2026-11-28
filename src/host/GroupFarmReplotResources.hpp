@@ -610,9 +610,9 @@ inline FarmingAssessment replot_native_farming_assessment(FarmingState const& st
 }
 inline void write_replot_request_json(std::ostream& out, NativeRequest const& request)
 {
-    out << "{\"host\":"; pos2gpu::write_json_string(out, request.host);
-    out << ",\"backend\":"; pos2gpu::write_json_string(out, request.backend);
-    out << ",\"engine\":"; pos2gpu::write_json_string(out, request.engine);
+    out << "{\"host\":"; pos2gpu::write_json_text(out, request.host);
+    out << ",\"backend\":"; pos2gpu::write_json_text(out, request.backend);
+    out << ",\"engine\":"; pos2gpu::write_json_text(out, request.engine);
     out << ",\"ram_bytes\":" << request.ram_bytes << ",\"cpu_threads\":" << request.cpu_threads
         << ",\"cpu_affinity_lanes\":" << request.cpu_affinity_lanes
         << ",\"gpu_bytes\":" << request.gpu_bytes << ",\"standing_gpu_bytes\":" << request.standing_gpu_bytes
@@ -623,7 +623,7 @@ inline void write_replot_request_json(std::ostream& out, NativeRequest const& re
         << ",\"controller_ram_bytes\":" << request.controller_ram_bytes << ",\"adapter_ram_bytes\":" << request.adapter_ram_bytes
         << ",\"adapter_cpu_threads\":" << request.adapter_cpu_threads << ",\"adapter_timeout_us\":" << request.adapter_timeout_us
         << ",\"gpu_binding_verified\":" << (request.gpu_binding_verified ? "true" : "false") << ",\"gpu_identity\":";
-    pos2gpu::write_json_string(out, request.gpu_identity);
+    pos2gpu::write_json_text(out, request.gpu_identity);
     if (request.generation_peak_bytes) out << ",\"generation_peak_bytes\":" << request.generation_peak_bytes;
     if (request.compute_enabled)
         out << ",\"compute_enabled\":true,\"compute_session_ram_bytes\":" << request.compute_session_ram_bytes
@@ -636,7 +636,7 @@ inline void write_replot_request_json(std::ostream& out, NativeRequest const& re
     for (auto const& [name, values] : {std::pair{"output_resources", &request.output_resources}, {"scratch_resources", &request.scratch_resources}, {"source_resources", &request.source_resources}})
     {
         out << ",\"" << name << "\":["; bool comma = false;
-        for (auto const& id : *values) { if (comma) out << ','; comma = true; pos2gpu::write_json_string(out, id); }
+        for (auto const& id : *values) { if (comma) out << ','; comma = true; pos2gpu::write_json_text(out, id); }
         out << ']';
     }
     out << '}';

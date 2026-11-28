@@ -14,6 +14,7 @@
 // Pure arithmetic over integers — no SYCL, no CUDA, no device, no filesystem.
 
 #include "host/HostRamPolicy.hpp"
+#include "host/CpuPlotMemory.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -432,6 +433,13 @@ void test_traffic_estimate()
 
 int main()
 {
+    // At the one-worker ceiling, outside allocations shrink the physical
+    // headroom first. Severe pressure may exhaust it, and can later relent.
+    using pos2gpu::cpu::live_worker_budget;
+    check_eq(live_worker_budget(800, 100, 1200, 900), 100, "CPU process cap survives external allocations with headroom");
+    check_eq(live_worker_budget(800, 100, 1200, 450), 50, "CPU worker sees physical pressure below the cap");
+    check_eq(live_worker_budget(800, 100, 1200, 390), 0, "CPU physical budget saturates at zero");
+    check_eq(live_worker_budget(800, 1000, 1200, 1300), 900, "CPU worker can use returned physical capacity");
     test_tier_gating();
     test_fits_without_spilling();
     test_largest_first_and_minimal_work();

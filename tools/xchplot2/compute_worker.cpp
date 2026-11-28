@@ -487,6 +487,15 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     auto const lifetime = options.background ? Lifetime::Background : Lifetime::Foreground;
     auto local = pos2gpu::configured_compute_defaults(primary->defaults, options.settings);
     bool const same_pool = worker_pool_id(*primary) == member.pool_id;
+    for (size_t i = 0; i < options.brokers.size(); ++i)
+    {
+        auto const& address = options.brokers[i];
+        if (address == "auto" || address == member.defaults.broker) continue;
+        bool known = false;
+        if (i && same_pool) for (size_t j = 0; j + 1 < local.worker_arguments.size(); j += 2)
+            known = known || (local.worker_arguments[j] == "--broker" && local.worker_arguments[j + 1] == address);
+        if (!known) pos2gpu::verify_compute_broker(member, address);
+    }
     local.worker_pool = member.pool_id == primary->pool_id ? "" : member.pool_id;
     local.worker_lifetime = lifetime;
     if (previous == Lifetime::Stopped && !restore_service_options) local.worker_arguments.clear();

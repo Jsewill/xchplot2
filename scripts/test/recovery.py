@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check process cancellation and durable recovery with real CPU plots."""
 import ctypes
+import filecmp
 import hashlib
 import json
 import os
@@ -61,6 +62,10 @@ def main(cancel_signal):
                            if not line.startswith("#")]
                 expected = {str(Path(e[7]) / e[8]) for e in entries}
                 hashes = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in paths}
+                missing = out / "misspelled-job.tsv"
+                mistaken = run(args + ["--resume", "--manifest", str(missing)], check=False)
+                assert mistaken.returncode == 2 and not mistaken.stdout and not missing.exists()
+                assert {str(p) for p in out.glob("*.gplot")} == set(paths) and job.read_bytes() == saved
                 result = run(args + ["--resume"])
                 assert set(result.stdout.splitlines()) == expected
                 assert job.read_bytes() == saved
@@ -141,6 +146,24 @@ def main(cancel_signal):
                          "--config", os.devnull])
                     assert not list(work.glob("*.partial.*"))
                     print(f"{label} CPU batch: RAM cap and stop/continue after publication failure passed")
+
+                    mixed = work / "mixed.tsv"
+                    rows = [(18, 2, "ab" * 32), (20, 3, "cd" * 32), (18, 2, "ef" * 32)]
+                    mixed.write_text("".join(
+                        f'{k} {strength} 0 0 gplot-v2 {group_id} {memo} '
+                        f'{json.dumps(str(work), ensure_ascii=False)} mixed-{i}.gplot\n'
+                        for i, (k, strength, group_id) in enumerate(rows)), encoding="utf-8")
+                    mixed_paths = [work / f"mixed-{i}.gplot" for i in range(len(rows))]
+                    command = [binary, "batch", str(mixed), *common, "--max-host-ram", "min"]
+                    run(command)
+                    assert set(work.glob("mixed-*.gplot")) == set(mixed_paths)
+                    for (k, strength, group_id), plot in zip(rows, mixed_paths):
+                        reference = work / ("ref-" + plot.name)
+                        run([binary, "test", str(k), group_id, str(strength), "0", "0", "-m", memo,
+                             "-o", str(work), "-N", reference.name, "--config", os.devnull])
+                        assert filecmp.cmp(plot, reference, shallow=False), plot
+                        run([binary, "verify", str(plot), "--full", "--trials", "100", "--config", os.devnull])
+                    print(f"{label} mixed CPU batch: all three rows match their single-row references")
 
                 if windows:
                     bench = out / "benchmark é"

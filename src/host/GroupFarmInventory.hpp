@@ -613,7 +613,7 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
 {
     using namespace inventory_detail;
     validate_limits(limits); auto input = profile_detail::read_text(in, limits.max_output_bytes);
-    auto j = profile_detail::JsonReader(input, limits.memory_bytes / 2, limits.memory_bytes / 1024).read();
+    auto j = profile_detail::JsonReader(input, limits.memory_bytes / 2, limits.memory_bytes / 1024).read_native();
     auto const version = integer(j, "schema_version");
     require(version >= 1 && version <= 3 && string(j, "kind") == "farm-inventory", "unsupported farm inventory schema");
     FarmInventory result; result.version = unsigned(version); result.host = string(j, "host"); result.captured_at = string(j, "captured_at"); result.producer_build = string(j, "producer_build");
@@ -846,7 +846,8 @@ inline ResourcePreparation prepare_farm_inventory_resources(FarmInventory const&
     validate_resource_preparation(result); return result;
 }
 
-inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> paths, InventoryLimits const& limits = {})
+inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> paths, InventoryLimits const& limits = {},
+    std::span<InventoryRoot const> reviewed_roots = {})
 {
     using namespace inventory_detail;
     validate_limits(limits); require(!paths.empty() && paths.size() <= limits.max_roots, "invalid farm inventory root count");
@@ -862,12 +863,17 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
         require(roots.emplace(uint64_t(info.st_dev), uint64_t(info.st_ino)).second, "farm inventory contains duplicate root identities");
         InventoryRoot recorded{file_io::path_text(root.path), farming_directory_identity(root.path), storage_device(root.path), uint64_t(info.st_dev), uint64_t(info.st_ino)};
         (void)file_io::capture_durable_identity(root.handle.fd, &recorded.durable);
-        root.matches(recorded); size_t const index = result.roots.size();
+        root.matches(recorded);
         retained += 2 * (recorded.path.capacity() + recorded.directory_identity.capacity() + recorded.storage.filesystem.capacity() +
             recorded.durable.filesystem.capacity() + recorded.durable.object.capacity()) + 256;
         for (auto const& d : recorded.storage.drives) retained += 2 * d.capacity() + sizeof(std::string);
         require(retained + 65536 < limits.memory_bytes / 2, "farm inventory roots exceed its memory budget");
-        result.roots.push_back(recorded);
+        result.roots.push_back(std::move(recorded));
+    }
+    for (size_t index = 0; index < result.roots.size(); ++index)
+    {
+        auto const& recorded = result.roots[index];
+        RootHandle root(file_io::native_path(recorded.path)); root.matches(recorded);
         std::vector<std::string> pending{std::string{}};
         while (!pending.empty())
         {
@@ -914,7 +920,24 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
 #endif
                 if (inspected && file_io::is_directory(info.st_mode))
                 {
-                    require(uint64_t(info.st_dev) == recorded.device, "farm inventory must name mounted child filesystems as separate explicit roots");
+                    if (uint64_t(info.st_dev) != recorded.device)
+                    {
+                        // A child mount belongs to its own inventory root. Pin
+                        // that reviewed directory even when the mount is empty.
+                        auto const identity = farming_directory_identity(root.path / file_io::native_path(relative_name));
+                        auto registered = [&](std::span<InventoryRoot const> candidates)
+                        {
+                            auto at = std::find_if(candidates.begin(), candidates.end(), [&](auto const& r)
+                                { return r.directory_identity == identity; });
+                            if (at == candidates.end()) return false;
+                            RootHandle child(file_io::native_path(at->path)); child.matches(*at);
+                            auto const held = stat(child.handle);
+                            return held.st_dev == info.st_dev && held.st_ino == info.st_ino;
+                        };
+                        require(registered(result.roots) || registered(reviewed_roots),
+                            "farm inventory must name mounted child filesystems as separate explicit roots");
+                        continue;
+                    }
                     pending.push_back(relative_name); continue;
                 }
                 require(result.plots.size() < limits.max_files &&

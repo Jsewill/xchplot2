@@ -3,6 +3,7 @@
 #include "host/GroupOptions.hpp"
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -86,6 +87,19 @@ ComputeInspection inspect_group_compute(GroupOptions const&, std::chrono::steady
 // Probe selected brokers off the construction path. A temporary owner requests
 // capacity hints for the pending member shapes without acquiring a lease.
 bool selected_plotting_worker_available(GroupOptions const&, std::set<std::pair<uint8_t, uint8_t>> shapes);
+// A plotting job shares the machine's worker reservation even when it has no broker.
+class PlottingWorkerIdentity
+{
+public:
+    explicit PlottingWorkerIdentity(group_grow::pool::PoolIdentity const&);
+    std::string const certificate;
+    bool handoff_requested();
+private:
+    std::filesystem::path directory_;
+    std::mutex mutex_;
+    std::optional<std::filesystem::file_time_type> stamp_;
+    std::chrono::steady_clock::time_point next_check_{}, handoff_until_{};
+};
 class ComputeSession
 {
 public:
@@ -96,7 +110,6 @@ public:
     ComputeSession& operator=(ComputeSession const&) = delete;
     void offer_local(group_grow::WorkerConfig);
     std::shared_ptr<group_grow::WorkerService> local_worker() const;
-    bool worker_handoff_requested() const;
     std::vector<group_grow::pool::OwnerBrokerRoute> owner_brokers() const;
     std::unique_ptr<PoolPairings> pairing_authority() const;
     // Total partition, including service baseline, only while this session

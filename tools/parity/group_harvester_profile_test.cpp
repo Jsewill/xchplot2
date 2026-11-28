@@ -99,11 +99,11 @@ void json_tests()
     native.assumptions.push_back("truncated-\xe2\x82 surrogate-\xed\xa0\x80");
     std::ostringstream escaped; write_farming_profile_json(escaped, native);
     auto imported = profile(escaped.str());
-    check(imported.host_name == "native-byte-\xc3\xbf" &&
-        imported.assumptions[0] == partial.assumptions[0] &&
-        imported.assumptions.back() == "truncated-\xc3\xa2\xc2\x82 surrogate-\xc3\xad\xc2\xa0\xc2\x80" &&
-        escaped.str().find("native-byte-\\u00ff") != std::string::npos,
-        "native text bytes did not produce a valid, importable JSON profile");
+    check(imported.host_name == native.host_name && imported.assumptions == native.assumptions &&
+        escaped.str().find(R"("host_name":{"bytes_hex":"6e61746976652d627974652dff"})") != std::string::npos,
+        "native text bytes did not round-trip through a portable profile");
+    check(profile_detail::JsonReader(R"({"bytes_hex":"ff"})").read().kind == profile_detail::Json::object,
+        "external RPC JSON was interpreted as xchplot2 native text");
     for (auto const& bad : std::vector<std::string>{
         "", "{", prefix, prefix + ",}", prefix + ",\"lookup_workers\":1,\"lookup_workers\":2}",
         prefix + ",\"lookup_workers\":01}", prefix + ",\"lookup_workers\":-1}",
@@ -112,6 +112,8 @@ void json_tests()
         prefix + ",\"reader\":\"future-reader\"}", prefix + ",\"memory_bytes\":0}",
         prefix + ",\"deadline_seconds\":1e9999}", prefix + ",\"deadline_seconds\":-2}",
         prefix + ",\"source\":\"\\ud800\"}", prefix + ",\"source\":\"\\udc00\"}",
+        prefix + R"(,"source":{"bytes_hex":"f"}})", prefix + R"(,"source":{"bytes_hex":"fg"}})",
+        prefix + R"(,"source":{"bytes_hex":"c3bf"}})", prefix + R"(,"source":{"bytes_hex":1}})",
         prefix + ",\"source\":\"\xc0\xaf\"}", prefix + ",\"source\":\"\xed\xa0\x80\"}",
         prefix + ",\"unknown\":{\"duplicate\":1,\"duplicate\":2}}", prefix + ",\"inventory_available\":true}", prefix + "} trailing",
         "{\"schema_version\":2,\"model\":\"group-farming-3\"}",

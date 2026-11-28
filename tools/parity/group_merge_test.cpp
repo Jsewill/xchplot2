@@ -5300,9 +5300,9 @@ void replot_source_selection(fs::path const& directory)
     auto const protected_root = directory / "protected";
     fs::create_directories(protected_root / "nested");
     auto const alias = directory / "protected-alias"; fs::create_directory_symlink(protected_root, alias);
-    std::array<fs::path, 1> exclusions{protected_root};
-    require(farming_path_excluded(protected_root, exclusions) && farming_path_excluded(alias / "nested/old.plot", exclusions) &&
-        !farming_path_excluded(directory / "protected-other", exclusions),
+    std::array<fs::path, 1> excluded{protected_root}; FarmingPathExclusions exclusions(excluded);
+    require(exclusions.contains(protected_root) && exclusions.contains(alias / "nested/old.plot") &&
+        !exclusions.contains(directory / "protected-other"),
         "destination exclusions missed a descendant/alias or matched only a string prefix");
 }
 

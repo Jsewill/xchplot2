@@ -8,6 +8,7 @@ namespace worker_gpu_test
 {
 inline bool child = false;
 inline bool shared_load = false;
+inline uint64_t extra_host_bytes(int strength) { return strength == 3 ? 8ull << 20 : 0; }
 inline std::atomic<int> usable_mib{32}, resident_mib{0}, probes{0}, setups{0};
 inline std::string active_tier;
 inline std::atomic<bool> fast_buffers{false}, fail_trim{false};
@@ -95,8 +96,9 @@ GpuProducer::~GpuProducer()
     pos2gpu::release_gpu_memory("test remaining allocation", worker_gpu_test::async_device_free, &pos2gpu::GpuCleanupCharges::device,
         [&] { report(); worker_gpu_test::mark("last-free-attempted"); });
 }
-GpuProducerPreflight GpuProducer::preflight(int k, int, GpuProducerOptions const& options)
+GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOptions const& options)
 {
+    auto const extra = worker_gpu_test::extra_host_bytes(strength);
     if (worker_gpu_test::lose_preflight.exchange(false))
     {
         pos2gpu::record_async_error("ZE_RESULT_ERROR_DEVICE_LOST");
@@ -109,16 +111,17 @@ GpuProducerPreflight GpuProducer::preflight(int k, int, GpuProducerOptions const
         int const pool = k == 18 ? 40 : k == 20 ? 56 : 96;
         int const plain = k == 18 ? 12 : k == 20 ? 44 : 72;
         if ((options.tier == "auto" || options.tier == "pool") && available >= (uint64_t(pool)<<20))
-            return {"pool", 12ull<<20, 16ull<<20, uint64_t(pool)<<20,"gpu"};
+            return {"pool", (12ull<<20) + extra, (16ull<<20) + extra, uint64_t(pool)<<20,"gpu"};
         if ((options.tier == "auto" || options.tier == "plain") && available >= (uint64_t(plain)<<20))
-            return {"plain", 20ull<<20, 24ull<<20, uint64_t(plain)<<20,"gpu"};
+            return {"plain", (20ull<<20) + extra, (24ull<<20) + extra, uint64_t(plain)<<20,"gpu"};
         throw pos2gpu::InsufficientVramError("injected device headroom below selected tier");
     }
     if (k != 18 || options.max_vram_bytes < (16ull<<20)) throw pos2gpu::InsufficientVramError("insufficient test VRAM");
-    return {"pool", 12ull<<20, 16ull<<20, 16ull<<20, pos2gpu::list_gpu_devices().at(options.device_id).physical_identity};
+    return {"pool", (12ull<<20) + extra, (16ull<<20) + extra, 16ull<<20, pos2gpu::list_gpu_devices().at(options.device_id).physical_identity};
 }
 std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int strength, GpuProducerOptions const& options)
 {
+    auto const extra = worker_gpu_test::extra_host_bytes(strength);
     ++worker_gpu_test::tier_queries;
     if (!worker_gpu_test::shared_load &&
         !(worker_gpu_test::child && std::filesystem::exists(worker_gpu_test::directory()/"child-tiers")))
@@ -129,14 +132,14 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int streng
     uint64_t const pool = uint64_t(k == 18 ? 40 : k == 20 ? 56 : 96)<<20;
     uint64_t const plain = uint64_t(k == 18 ? 12 : k == 20 ? 44 : 72)<<20;
     std::vector<GpuProducerPreflight> result;
-    if (options.tier=="auto" || options.tier=="pool") result.push_back({"pool",12ull<<20,16ull<<20,pool,"gpu"});
-    if (options.tier=="auto" || options.tier=="plain") result.push_back({"plain",20ull<<20,24ull<<20,plain,"gpu"});
+    if (options.tier=="auto" || options.tier=="pool") result.push_back({"pool",(12ull<<20) + extra,(16ull<<20) + extra,pool,"gpu"});
+    if (options.tier=="auto" || options.tier=="plain") result.push_back({"plain",(20ull<<20) + extra,(24ull<<20) + extra,plain,"gpu"});
     return result;
 }
 uint64_t GpuProducer::runtime_host_allowance_bytes() noexcept { return 1ull<<20; }
-uint64_t GpuProducer::host_generation_peak_bytes() const { return 16ull<<20; }
-uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const { return 12ull<<20; }
-uint64_t GpuProducer::host_tiled_generation_peak_bytes() const { return 12ull<<20; }
+uint64_t GpuProducer::host_generation_peak_bytes() const { return (16ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
+uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const { return (12ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
+uint64_t GpuProducer::host_tiled_generation_peak_bytes() const { return (12ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
 unsigned GpuProducer::worker_budget_class(int, int, GpuProducerPreflight const& profile, uint64_t room)
 { return worker_gpu_test::shared_load && profile.tier=="pool" && room>=profile.device_bytes+(20ull<<20); }
 bool GpuProducer::apply_device_budget(uint64_t room)
@@ -514,7 +517,7 @@ inline void shared_capacity()
     {
         auto lease = control.acquire(session, task);
         if (expected)
-            require(lease.has_value(), "broker did not sign feasible generation shape");
+            require(lease.has_value(), "broker did not sign feasible generation task " + task.task_id);
         else
             require(!lease, "broker signed a generation shape unsupported at this tier");
         return lease;
@@ -595,8 +598,6 @@ inline void shared_capacity()
     control.cancel(session, smaller_task.task_id, smaller_task.attempt);
     generate(18);
     require(fast_buffers, "subsequent job retained a previous lease's smaller envelope");
-    auto running_task = request(1, false, true);
-    auto running = grant(running_task, true);
     std::array<uint8_t, 32> id{};
     id.front() = 42;
     auto run_signed = [&](pool::Lease const& lease, uint8_t first)
@@ -625,6 +626,26 @@ inline void shared_capacity()
             if (frame.type == pool::Message::Error) throw_worker_error(frame.payload);
         }
     };
+    auto check_strength = [&]
+    {
+        auto const base = worker.local_generation_offer(18, 2, 1);
+        auto const stronger = worker.local_generation_offer(18, 3, 1);
+        require(stronger.demand.slots && stronger.demand.host_bytes == base.demand.host_bytes + extra_host_bytes(3),
+            "local GPU offer charged the wrong strength");
+        auto task = request(1, false, true);
+        task.strength = 3;
+        auto lease = grant(task, true);
+        require(lease->task.resources == stronger.demand, "broker signed a different strength's GPU resources");
+        run_signed(*lease, 42);
+        require(eventually([&]
+        {
+            auto const page = control.status({});
+            return !page.worker_records.empty() && !page.worker_records.front().reserved.gpu_bytes;
+        }), "completed strength-specific lease kept its GPU reservation");
+    };
+    check_strength();
+    auto running_task = request(1, false, true);
+    auto running = grant(running_task, true);
     auto active = std::async(std::launch::async, [&] { run_signed(*running, 0xaa); });
     require(eventually([&] { return entered.load(); }), "signed GPU lease did not begin");
     usable_mib = 32;
@@ -795,6 +816,7 @@ inline void shared_capacity()
                    (route(18).first.independent_width(UINT32_MAX) > 1) == two_cpus;
         },
         "fresh streamed child lost the originally supported independent shape");
+    check_strength();
     auto const low_child = worker.local_generation_offer(18, 2, 1);
     auto child_task = request(2, true);
     auto independent_child = grant(child_task, two_cpus);

@@ -1165,10 +1165,10 @@ std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait
 }
 void request_worker_handoff(PoolIdentity const& primary)
 { fs::last_write_time(primary.directory / "worker-running.lock", fs::file_time_type::clock::now()); }
-std::optional<fs::file_time_type> worker_handoff_stamp(PoolIdentity const& primary)
+std::optional<fs::file_time_type> worker_handoff_stamp(fs::path const& directory)
 {
     std::error_code error;
-    auto const observed = fs::last_write_time(primary.directory / "worker-running.lock", error);
+    auto const observed = fs::last_write_time(directory / "worker-running.lock", error);
     return error ? std::nullopt : std::optional(observed);
 }
 bool worker_selection_current(PoolIdentity const& primary)

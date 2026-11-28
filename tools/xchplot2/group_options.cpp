@@ -156,7 +156,7 @@ void load_harvester_profile(pos2gpu::GroupOptions& result)
             {
                 using namespace group_grow::profile_detail;
                 auto const memory = std::min(result.max_ram / 8, parsing_memory_bytes);
-                auto const document = JsonReader(read_text(input, std::min<uint64_t>(profile_bytes, memory / 4)), memory).read();
+                auto const document = JsonReader(read_text(input, std::min<uint64_t>(profile_bytes, memory / 4)), memory).read_native();
                 (void)apply_group_compute_settings(result, document);
             }
             input.clear(); input.seekg(0);

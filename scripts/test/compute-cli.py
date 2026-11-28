@@ -584,7 +584,12 @@ def check(binary, root, service_manager=False):
         assert local_plots[0] == local_plots[1] and not directories["unenrolled"].exists()
         directories["capped-fallback"] = root / "capped-fallback"
         run("capped-fallback", "create", "--no-start", "--discovery", "off", "--offer-cpus", "1", "--offer-ram", "16M")
-        run("capped-fallback", "configure", "--broker", f"127.0.0.1:{pool.port()}")
+        capped_port = pool.port()
+        capped_address = f"127.0.0.1:{capped_port}"
+        run("capped-fallback", "configure", "--broker", capped_address)
+        capped_id = json.loads(run("capped-fallback", "discover", "--json").stdout)["pools"][0]["pool_id"]
+        # Reusing a saved direct route also works when the broker is offline.
+        run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", capped_address)
         for budget, selector in (("512M", ("--devices", "cpu0")), ("160M", ("--backend", "cpu"))):
             target = root / ("bounded-private-" + budget)
             target.mkdir()
@@ -598,7 +603,14 @@ def check(binary, root, service_manager=False):
             else:
                 assert "local generation cannot fit a member within --offer-ram and --max-host-ram" in rejected.stderr, rejected.stderr
             assert not list(target.glob("*.gplot"))
-        run("capped-fallback", "configure", "--offer-ram", "256M")
+        run("capped-fallback", "plotting", "remove-pool", capped_id)
+        unselected = root / "no-source-ceiling"
+        unselected.mkdir()
+        rejected = pool.run([*fill_command(unselected, "capped-fallback", 1, remote_only=False, selection=("--backend", "cpu")),
+                             "--workers", 4, "-M", "512M", "--compute-frame-bytes", "4K"], code=2)
+        assert "local generation cannot fit a member within --offer-ram" in rejected.stderr, rejected.stderr
+        run("capped-fallback", "plotting", "add-pool", capped_id)
+        run("capped-fallback", "configure", "--offer-ram", "256M", "--max-brokers", 1)
         allowed = root / "bounded-private"
         allowed.mkdir()
         args = fill_command(allowed, "capped-fallback", 1, remote_only=False, selection=("--devices", "cpu0"))
@@ -609,6 +621,112 @@ def check(binary, root, service_manager=False):
         plot, = allowed.glob("*.gplot")
         proof = pool.run([binary, "verify", plot, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        capped_broker = start("capped-fallback", "broker", "--listen", capped_address, "--discovery", "off",
+                              "--pairing", "off", port=capped_port)
+        second_invite = root / "fallback-worker.invite"
+        run("second", "invite", second_invite, "--name", "capped-fallback")
+        run("capped-fallback", "plotting", "add-pool", "--invitation", second_invite, "--broker", second_address)
+        run("capped-fallback", "plotting", "remove-pool", second_pool)
+        profile = directories["capped-fallback"] / "profile"
+        before = profile.read_bytes()
+        for operation in (("plotting", "add-pool"), ("join",)):
+            for selector in (capped_id, capped_id[:12]):
+                rejected = run("capped-fallback", *operation, "--pool", selector, "--broker", second_address, code=1)
+                assert "cannot authenticate broker" in rejected.stderr and profile.read_bytes() == before, rejected.stderr
+        second_profile = directories["capped-fallback"] / ("pool-" + second_pool) / "profile"
+        second_before = second_profile.read_bytes()
+        for selection in (("plotting", "add-pool", "--invitation", second_invite), ("join", second_invite, "--pool", second_pool)):
+            rejected = run("capped-fallback", *selection, "--broker", capped_address, code=1)
+            assert "cannot authenticate broker" in rejected.stderr and profile.read_bytes() == before, rejected.stderr
+            assert second_profile.read_bytes() == second_before
+        rejected = run("capped-fallback", "join", "--pool", capped_id, "--broker", capped_address,
+                       "--broker", second_address, "--max-brokers", 2, code=1)
+        assert "cannot authenticate broker" in rejected.stderr and profile.read_bytes() == before, rejected.stderr
+        alternate = f"localhost:{capped_port}"
+        run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", alternate)
+        assert status("capped-fallback", "--pool", capped_id)["defaults"]["broker"] == alternate
+        run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", capped_address)
+        lender_port = pool.port()
+        lender_address = f"127.0.0.1:{lender_port}"
+        def lend_to_second():
+            lender = start("capped-fallback", "join", "--pool", second_pool, "--broker", f"localhost:{second_port}",
+                           "--listen", lender_address, "--advertise", lender_address, "--offer-cpus", 1,
+                           "--offer-backend", "cpu", "--offer-ram", "256M", "--max-frame-bytes", "4K",
+                           "--max-task-bytes", "16M", "--discovery", "off", port=lender_port)
+            until(lambda: status("capped-fallback", "--worker", lender_address)["workers"][0]["healthy_brokers"])
+            return lender
+
+        def start_fill(folder, owner, members, remote_only, selection, *extra):
+            folder = root / folder
+            folder.mkdir()
+            process = pool.Process([*fill_command(folder, owner, members, remote_only, selection),
+                                    "--construction", "staged", "--compute-output", "packed", "--compute-frame-bytes", "4K",
+                                    "--batch-members", 1, "-j", 1, "--phase-timing", "on", *extra], folder.with_suffix(".log"))
+            services.append(process)
+            return process
+
+        # A worker from this machine serves real work for the other pool throughout
+        # the first pool's timeout and the owner's transition to private generation.
+        run("fresh", "pause", "--worker", f"127.0.0.1:{second_worker}")
+        lender = lend_to_second()
+        direct = start_fill("fallback-while-lending", "capped-fallback", 1, False, ("--devices", "cpu0"),
+                            "-M", "512M", "--compute-timeout-ms", 2000, "--verbose")
+        until(lambda: "Waiting for this machine's current compute reservation" in direct.log.read_text())
+        assert "continuing with local compute" in direct.log.read_text()
+        borrowed = start_fill("other-pool-borrower", "second", 1, True, ("--devices", "cpu"), "--compute-broker", second_address)
+        borrowed_output = borrowed.finish()
+        assert "local_direct=0" in borrowed_output and not list((root / "fallback-while-lending").glob("*.gplot"))
+        assert direct.process.poll() is None and "Local producers:" not in direct.log.read_text()
+        run("capped-fallback", "leave")
+        lender.finish()
+        output = direct.finish()
+        assert "local_device=cpu0" in output, output
+        run("fresh", "resume", "--worker", f"127.0.0.1:{second_worker}")
+        run("capped-fallback", "plotting", "remove-pool", capped_id)
+        run("capped-fallback", "configure", "--offer-cpus", 1, "--offer-ram", "1G")
+        native = start_fill("no-source-handoff", "capped-fallback", 8, False, ("--backend", "cpu"), "-k", 20,
+                            "-M", "194M", "-j", 4, "--capacity-bytes", "128M", "--verbose")
+        until(lambda: "phase=append " in native.log.read_text())
+        lender = lend_to_second()
+        until(lambda: "Waiting for this machine's current compute reservation" in native.log.read_text())
+        assert native.process.poll() is None
+        run("capped-fallback", "leave")
+        lender.finish()
+        assert "Local producers:" not in native.finish()
+        path, = (root / "no-source-handoff").glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        run("capped-fallback", "plotting", "add-pool", capped_id)
+        run("capped-fallback", "configure", "--offer-cpus", 1, "--offer-ram", "256M")
+
+        # The fill's selected listener cannot run its own large member. It lends
+        # to another owner, drains, and advertises again after the standalone leaves.
+        embedded_port = pool.port()
+        embedded_address = f"127.0.0.1:{embedded_port}"
+        embedded = start_fill("embedded-handoff", "capped-fallback", 1, False, ("--backend", "cpu"), "-k", 22,
+                              "--capacity-bytes", "128M", "-M", "1G", "-j", 2, "--compute-broker", capped_address,
+                              "--compute-listen", embedded_address, "--compute-advertise", embedded_address,
+                              "--offer-ram", "256M", "--offer-cpus", 1, "--offer-backend", "cpu", "--verbose")
+        def embedded_worker(previous=None):
+            assert embedded.process.poll() is None, embedded.log.read_text()
+            return next((w["instance"] for w in status("capped-fallback", "--broker", capped_address)["workers"]
+                         if w["instance"] != previous), None)
+        instance = until(embedded_worker)
+        for active in (False, True):
+            if active:
+                borrowed = start_fill("embedded-borrower", "capped-fallback", 1, True, ("--devices", "cpu"),
+                                      "-k", 20, "--compute-broker", capped_address)
+                until(lambda: status("capped-fallback", "--pool", capped_id, "--worker", embedded_address)["workers"][0]["accepted_tasks"])
+            lender = lend_to_second()
+            assert not embedded_worker()
+            if active:
+                assert "instance=" + instance in borrowed.finish()
+            run("capped-fallback", "leave")
+            lender.finish()
+            instance = until(lambda: embedded_worker(instance))
+        embedded.stop()
+        capped_broker.stop()
+        print("PASS bounded local fallback, inter-pool lending, embedded drain and local worker recovery", flush=True)
         blocked = root / "disabled-compute"
         blocked.mkdir()
         rejected = pool.run([*fill_command(blocked, "unenrolled", remote_only=False, selection=("--backend", "cpu")),
@@ -691,7 +809,6 @@ def check(binary, root, service_manager=False):
         until(lambda: any(w["admission"] == "accepting" and w["capacity"]["host_bytes"] <= 64 << 20
                           for w in status("second", "--broker", second_address)["workers"]))
         # Only the named secondary broker can supply this job's first remote member.
-        run("fill-owner", "configure", "--offer-ram", "32M")
         run("fill-owner", "configure", "--pool", second_pool, "--broker", f"localhost:{second_port}")
         first = pool.Process([*fill_command(target, "fill-owner", 16, remote_only=False, selection=("--backend", "cpu")),
                               "-k", "20", "--workers", "1", "--max-host-ram", "1G", "--capacity-bytes", "128M",
@@ -699,6 +816,7 @@ def check(binary, root, service_manager=False):
                              root / "first-pool.log")
         services.append(first)
         until(lambda: "phase=append " in first.log.read_text())
+        run("fill-owner", "configure", "--offer-ram", "32M")
         run("fill-owner", "plotting", "add-pool", second_pool)
         completed = first.log.read_text().count("phase=append ")
         until(lambda: first.log.read_text().count("phase=append ") >= completed + 2)
@@ -712,6 +830,7 @@ def check(binary, root, service_manager=False):
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         run("fill-owner", "configure", "--pool", second_pool, "--broker", second_address)
         run("fill-owner", "plotting", "remove-pool", second_pool)
+        run("fill-owner", "configure", "--offer-ram", combined["defaults"]["host_bytes"])
         returning = root / "first-pool-lost"
         returning.mkdir()
         switched = pool.Process([*fill_command(returning, "fill-owner", 16, remote_only=False, selection=("--backend", "cpu")),
@@ -720,6 +839,7 @@ def check(binary, root, service_manager=False):
                                  "--phase-timing", "on", "--no-json"], root / "first-pool-lost.log")
         services.append(switched)
         until(lambda: "phase=append " in switched.log.read_text())
+        run("fill-owner", "configure", "--offer-ram", "32M")
         run("fill-owner", "plotting", "add-pool", second_pool)
         until(lambda: "using newly selected compute pools" in switched.log.read_text())
         run("fresh", "pause", "--worker", f"127.0.0.1:{second_worker}")

@@ -231,7 +231,15 @@ if kind == "batch":
     # Simulate an external memory spike; correctness must still check the plot.
     if "--check-vram" in sys.argv and sys.argv[sys.argv.index("--check-vram") + 1] == "on":
         sys.exit(19)
-    row = Path(sys.argv[2]).read_text().split()
+    rows = [line.split() for line in Path(sys.argv[2]).read_text().splitlines()]
+    if len(rows) > 1:
+        expected = [("28", "2"), ("28", "3")] if rows[0][0] == "28" else [("18", "2"), ("18", "3"), ("20", "3")]
+        assert [(row[0], row[1]) for row in rows] == expected
+        for k, strength, index, collection, form, group_id, memo, directory, name, count in rows:
+            assert form == "gplot-v2-grouped" and directory == "." and count == "1"
+            Path(name).write_bytes(json.dumps([k, group_id, strength, index, collection, memo]).encode())
+        sys.exit(0)
+    row, = rows
     if row[4] == "gplot-v2-grouped":
         assert row[0] == "18" and row[9] == "2" and sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
         Path(row[8]).write_bytes(b"group")
@@ -262,7 +270,8 @@ if kind == "batch":
     Path(name).write_bytes(b"different" if corrupt else json.dumps(params).encode())
 if kind == "verify":
     assert "--full" in sys.argv and sys.argv[sys.argv.index("--trials") + 1] == "100"
-    count = 0 if failure == "zero-proofs" else 2
+    missing_mixed_proof = failure == "mixed-second-proof" and Path(sys.argv[2]).name == "mixed-k18-s3.gplot"
+    count = 0 if failure == "zero-proofs" or missing_mixed_proof else 2
     if failure != "missing-proofs":
         print(f"[verify] {count} full proofs validated")
 ''')
@@ -306,6 +315,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("verify", "tiny-proofs", "CalledProcessError", 17),
              ("zero-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
              ("missing-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
+             ("mixed-second-proof", "group-mixed-k18-s3-proofs-proof-count", "RuntimeError", None),
              ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
              ("spill-rejection", "index-collection-max-tiny-unusable-spill", "RuntimeError", None),
              ("none", "complete", None, None),
@@ -370,11 +380,14 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             if failure == "group-low-budget":
                 budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
                 assert set(budgets) == {"1G", "min"}
-            assert sum(command[0] == "test" for command in calls) == len(vectors)
+            mixed_shapes = [(28, 2), (28, 3)] if suite == "correctness" else [(18, 2), (18, 3), (20, 3)]
+            assert sum(command[0] == "test" for command in calls) == len(vectors) + len(mixed_shapes) - 1
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = 9 * len(vectors)  # Five tiers, four with a spill case.
-            assert sum(command[0] == "batch" for command in calls) == tier_runs + 1 + (3 if group_ran else 0)
-            assert sum(command[0] == "verify" for command in calls) == tier_runs + int(group_ran)
+            assert sum(command[0] == "batch" for command in calls) == tier_runs + 2 + (3 if group_ran else 0)
+            assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + int(group_ran)
+            assert summary["mixed_groups"]["rows"] == [dict(k=k, strength=s, full_proofs_validated=2)
+                                                       for k, s in mixed_shapes]
             if suite == "correctness":
                 group = summary["group_handoff"]
                 assert group["status"] == ("passed" if failure in ("correctness", "shared-correctness") else "skipped")

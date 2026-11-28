@@ -771,6 +771,8 @@ fn main() {
     for p in &[
         "src", "tools", "keygen-rs/src", "keygen-rs/include", "keygen-rs/Cargo.toml",
         "keygen-rs/Cargo.lock", "CMakeLists.txt", "cmake", "contrib", "build.rs",
+        "ci/release/adaptivecpp-level-zero-events.patch",
+        "ci/release/adaptivecpp-level-zero-event-lifetime.patch",
     ] {
         println!("cargo:rerun-if-changed={p}");
     }

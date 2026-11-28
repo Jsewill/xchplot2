@@ -50,6 +50,7 @@
 #include <queue>
 #include <sstream>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -222,14 +223,16 @@ class CpuMemoryGate {
 public:
     enum class Verdict { Admitted, Denied };
 
-    CpuMemoryGate(std::uint64_t per_worker, std::uint64_t budget_at_start, std::uint64_t ceiling)
+    CpuMemoryGate(std::uint64_t per_worker, std::uint64_t physical_at_start, std::uint64_t ceiling,
+                  std::optional<std::uint64_t> available)
         : per_worker_(per_worker)
-        , budget_at_start_(budget_at_start)
+        , physical_at_start_(physical_at_start)
         , ceiling_(ceiling)
         // Both halves probed at the same instant, or their sum means nothing.
-        , baseline_sum_(static_cast<std::int64_t>(host_free_bytes_now().value_or(0)) +
-                        static_cast<std::int64_t>(self_rss_bytes()))
-    {}
+    {
+        auto const rss = self_rss_bytes();
+        if (available && rss) baseline_sum_ = *available + rss;
+    }
 
     // Waits until this worker's next plot can be funded.
     //
@@ -343,16 +346,15 @@ private:
     {
         auto const free_now = host_free_bytes_now();
         std::uint64_t const rss_now  = self_rss_bytes();
-        if (!free_now || rss_now == 0) {
+        if (!baseline_sum_ || !free_now || rss_now == 0) {
             // No probe (not Linux, or /proc unreadable). Fall back to the answer
             // the start-of-batch gate already gave — never to "unlimited".
-            return static_cast<std::int64_t>(budget_at_start_);
+            return static_cast<std::int64_t>(std::min(ceiling_, physical_at_start_));
         }
         if (!*free_now) return 0;
-        std::int64_t const sum_now = static_cast<std::int64_t>(*free_now) +
-                                     static_cast<std::int64_t>(rss_now);
-        std::int64_t const external = baseline_sum_ - sum_now;  // >0: box got busier
-        return std::min(static_cast<std::int64_t>(ceiling_), static_cast<std::int64_t>(budget_at_start_) - external);
+        // External allocations consume physical headroom before they touch an
+        // explicit process ceiling, including a one-worker "min" allowance.
+        return static_cast<std::int64_t>(cpu::live_worker_budget(physical_at_start_, ceiling_, *baseline_sum_, *free_now + rss_now));
     }
 
     // How long the box may stay too small for a single plot, with nobody of ours
@@ -363,9 +365,9 @@ private:
     }
 
     std::uint64_t const        per_worker_;
-    std::uint64_t const        budget_at_start_;
+    std::uint64_t const        physical_at_start_;
     std::uint64_t const        ceiling_;
-    std::int64_t const         baseline_sum_;
+    std::optional<std::uint64_t> baseline_sum_;
     std::chrono::seconds const grace_ = grace_seconds();
     std::uint64_t              committed_ = 0;  // bytes promised to admitted workers
     int                        holders_   = 0;  // CPU workers currently plotting
@@ -542,7 +544,8 @@ private:
 
 struct BatchProgress {
     std::vector<LiveWorker>    workers;
-    // Retired = written + skipped. It doubles as the ticket counter for the
+    std::size_t const first_entry;  // processed by preceding shapes of this batch
+    // Retired = written + skipped + failed. It doubles as the ticket counter for the
     // display: each emitting thread prints the value its own fetch_add returned,
     // so two threads can never race to the same total and print it twice. (That
     // is what summing the per-worker counters at print time would allow.)
@@ -606,8 +609,9 @@ struct BatchProgress {
     std::mutex rate_mutex;
     std::condition_variable rate_changed;
 
-    BatchProgress(std::size_t worker_count, std::size_t total_entries)
-        : workers(worker_count), total(total_entries),
+    BatchProgress(std::size_t worker_count, std::size_t total_entries, BatchResult const& prior)
+        : workers(worker_count), first_entry(prior.plots_written + prior.plots_skipped + prior.plots_failed), retired(first_entry),
+          written(prior.plots_written), skipped(prior.plots_skipped), bytes(prior.bytes_written), total(total_entries),
           worker_prior_s(worker_count, 0.0) {}
 };
 
@@ -1187,7 +1191,7 @@ namespace {
 // Per-worker pipeline. Extracted from run_batch so the multi-device
 // fan-out can spawn N of these concurrently — one thread per device,
 // each with its own pool / channel / consumer. The outer run_batch
-// validates homogeneity and runs the disk-space preflight once; this
+// partitions by pool shape after the manifest disk-space preflight; this
 // helper assumes both have already been done on `entries`.
 //
 // device_id sentinels (see src/gpu/DeviceIds.hpp):
@@ -1321,7 +1325,7 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
 // construction and pinned-host allocation, seconds behind a CPU slice's — so
 // merging them yields a timeline that never happened. Null → take a local
 // origin (single-worker paths, where nothing is compared across workers).
-BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
+BatchResult run_batch_slice(std::span<BatchEntry const> entries,
                             BatchOptions const& opts,
                             int                 device_id,
                             int                 worker_id,
@@ -1441,13 +1445,9 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
             // needs any more. Shared by both admission gates below.
             auto const still_wanted = [&]() -> bool {
                 if (cancel_requested()) return false;
-                if (shared_idx &&
-                    shared_idx->load(std::memory_order_relaxed) >=
-                        entries.size()) {
-                    return false;
-                }
-                return true;
+                return (shared_idx ? shared_idx->load(std::memory_order_relaxed) : local_idx) < entries.size();
             };
+            if (!still_wanted()) break;
 
             // Adaptive admission, ahead of the memory gate: park this worker until
             // the GPU's measured rate justifies its ordinal (--adaptive-cpu).
@@ -1509,6 +1509,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 ? shared_idx->fetch_add(1, std::memory_order_relaxed)
                 : local_idx++;
             if (i >= entries.size()) break;
+            auto const index = live.first_entry + i;
             live_claim(live, worker_id);
             if (opts.skip_existing) {
                 auto out_path = std::filesystem::path(entries[i].out_dir)
@@ -1517,7 +1518,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                     if (opts.verbose) {
                         std::fprintf(stderr,
                             "%s skipping plot %zu: %s (already exists)\n",
-                            log_prefix.c_str(), i, out_path.string().c_str());
+                            log_prefix.c_str(), index, out_path.string().c_str());
                     }
                     ++res.plots_skipped;
                     if (opts.on_plot_ready) opts.on_plot_ready(entries[i]);
@@ -1543,7 +1544,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                     std::fprintf(stderr,
                         "%s plot %zu done: %s\n",
                         log_prefix.c_str(),
-                        i, entries[i].out_name.c_str());
+                        index, entries[i].out_name.c_str());
                 }
                 if (opts.progress) {
                     emit_progress_line(
@@ -1555,7 +1556,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 if (cancel_requested()) break;
                 std::fprintf(stderr,
                     "%s plot %zu FAILED: %s\n",
-                    log_prefix.c_str(), i, ex.what());
+                    log_prefix.c_str(), index, ex.what());
                 ++res.plots_failed;
                 live_fail(live, worker_id);
                 if (!opts.continue_on_error) {
@@ -1580,8 +1581,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
     BatchResult res;
     if (entries.empty()) return res;
 
-    // Pool shape from the first entry. Homogeneity (all entries share
-    // k/strength/testnet) was checked by the outer run_batch.
+    // This worker receives one contiguous run with the same valid pool shape.
     int  pool_k        = entries[0].k;
     int  pool_strength = entries[0].strength;
     bool pool_testnet  = entries[0].testnet;
@@ -2481,10 +2481,11 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 : local_idx++;
             if (i >= entries.size()) break;
 
+            auto const index = live.first_entry + i;
             if (cancel_requested()) {
                 std::fprintf(stderr,
                     "%s cancel received — stopping before plot %zu\n",
-                    log_prefix.c_str(), i);
+                    log_prefix.c_str(), index);
                 break;
             }
 
@@ -2501,7 +2502,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                         std::fprintf(stderr,
                             "%s skipping plot %zu: %s (already exists)\n",
                             log_prefix.c_str(),
-                            i, out_path.string().c_str());
+                            index, out_path.string().c_str());
                     }
                     ++res.plots_skipped;
                     if (opts.on_plot_ready) opts.on_plot_ready(entries[i]);
@@ -2530,7 +2531,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
 
             WorkItem item;
             item.entry  = entries[i];
-            item.index  = i;
+            item.index  = index;
             int const slot = static_cast<int>(
                 local_count % std::size_t(num_pinned_slots));
             // Slot-reuse gate: the previous occupant of this slot was
@@ -2561,7 +2562,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 live_fail(live, worker_id);
                 std::fprintf(stderr,
                     "%s plot %zu FAILED (GPU): %s — continuing\n",
-                    log_prefix.c_str(), i, e.what());
+                    log_prefix.c_str(), index, e.what());
                 continue;
             }
 
@@ -2571,7 +2572,7 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
                 std::fprintf(stderr,
                     "%s producer finished GPU for plot %zu in %.2f ms "
                     "(T1=%lu T2=%lu T3=%lu)\n",
-                    log_prefix.c_str(), i, ms,
+                    log_prefix.c_str(), index, ms,
                     (unsigned long)item.result.t1_count,
                     (unsigned long)item.result.t2_count,
                     (unsigned long)item.result.t3_count);
@@ -2686,12 +2687,12 @@ BatchResult run_batch_slice(std::vector<BatchEntry> const& entries,
 //   - opts.shard_plot is true
 //   - device_ids.size() > 1
 //   - entries is non-empty
-BatchResult run_batch_sharded(std::vector<BatchEntry> const& entries,
+BatchResult run_batch_sharded(std::span<BatchEntry const> entries,
                               BatchOptions const& opts,
-                              std::vector<int> const& device_ids)
+                              std::vector<int> const& device_ids, std::chrono::steady_clock::time_point t_start,
+                              size_t total, BatchResult const& prior)
 {
     BatchResult res;
-    auto const t_start = std::chrono::steady_clock::now();
 
     // Per-shard SYCL queues — one sycl::queue per target device.
     //
@@ -2796,7 +2797,7 @@ BatchResult run_batch_sharded(std::vector<BatchEntry> const& entries,
     // The team plots one at a time, so it publishes as a single worker. No
     // live_claim(): with one worker an in-flight plot and a queued one land at
     // the same instant (base + k*s), so the claim would change nothing.
-    BatchProgress                live(1, entries.size());
+    BatchProgress                live(1, total, prior);
 
     std::thread consumer([&] {
         for (;;) {
@@ -2921,9 +2922,10 @@ BatchResult run_batch_sharded(std::vector<BatchEntry> const& entries,
     return res;
 }
 
-BatchResult run_batch_pipeline_plot(std::vector<BatchEntry> const& entries,
+BatchResult run_batch_pipeline_plot(std::span<BatchEntry const> entries,
                                     BatchOptions const& opts,
-                                    std::vector<int> const& device_ids)
+                                    std::vector<int> const& device_ids, std::chrono::steady_clock::time_point t_start,
+                                    size_t total, BatchResult const& prior)
 {
     BatchResult res{};
     if (opts.has_max_host_ram)
@@ -3013,8 +3015,7 @@ BatchResult run_batch_pipeline_plot(std::vector<BatchEntry> const& entries,
     std::atomic<std::size_t> plots_failed_ct{0};
     // The stages plot one at a time, so the rig publishes as a single worker —
     // see the note in run_batch_sharded for why no live_claim() is needed.
-    BatchProgress live(1, entries.size());
-    auto const t_start = std::chrono::steady_clock::now();
+    BatchProgress live(1, total, prior);
 
     auto writer_fn = [&]() {
         while (true) {
@@ -3707,6 +3708,9 @@ std::size_t batch_worker_count(BatchOptions const& opts, int k, int strength)
     return device_ids.size();
 }
 
+static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOptions const& opts,
+    std::chrono::steady_clock::time_point t_start, size_t total, BatchResult const& prior);
+
 BatchResult run_batch(std::vector<BatchEntry> const& entries,
                       BatchOptions const& opts)
 {
@@ -3787,23 +3791,59 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     // Free: the pool would be constructed by the first write regardless.
     warm_writer_pool();
 
-    // Homogeneity check (all entries must share k/strength/testnet) —
-    // runs once on the full list before any per-worker dispatch so both
-    // the single- and multi-device paths share the same error surface.
-    int  const pool_k        = entries[0].k;
-    int  const pool_strength = entries[0].strength;
-    bool const pool_testnet  = entries[0].testnet;
-    for (size_t i = 1; i < entries.size(); ++i) {
-        if (entries[i].k != pool_k
-            || entries[i].strength != pool_strength
-            || entries[i].testnet  != pool_testnet)
-        {
-            throw std::runtime_error(
-                "run_batch: all entries must share (k, strength, testnet)");
-        }
-    }
-
     preflight_disk_space(entries, opts);
+    auto const t_start = std::chrono::steady_clock::now();
+    BatchResult result;
+    std::map<int, std::vector<size_t>> worker_slots;
+    std::span<BatchEntry const> pending(entries);
+    while (!pending.empty() && !cancel_requested()) {
+        auto const end = std::find_if(pending.begin() + 1, pending.end(), [&](BatchEntry const& entry) {
+            return entry.k != pending.front().k || entry.strength != pending.front().strength;
+        });
+        // Changing shape requires new buffer pools and fresh host/device admission.
+        // Drain this run and its writers before claiming the next manifest entry.
+        auto const count = size_t(end - pending.begin());
+        auto part = run_batch_shape(pending.first(count), opts, t_start, entries.size(), result);
+        if (count == entries.size()) return part;
+        result.plots_written += part.plots_written;
+        result.plots_skipped += part.plots_skipped;
+        result.plots_failed += part.plots_failed;
+        result.bytes_written += part.bytes_written;
+        result.completion_seconds.insert(result.completion_seconds.end(), part.completion_seconds.begin(), part.completion_seconds.end());
+        // CPU workers can share a NUMA node. Match their ordinals within the
+        // device so sequential shape changes do not inflate the worker count.
+        std::map<int, size_t> next_slot;
+        for (auto& worker : part.workers) {
+            auto& slots = worker_slots[worker.device_id];
+            auto const ordinal = next_slot[worker.device_id]++;
+            if (ordinal == slots.size()) {
+                slots.push_back(result.workers.size());
+                result.workers.push_back(std::move(worker));
+            } else {
+                auto& timeline = result.workers[slots[ordinal]];
+                if (timeline.completion_seconds.empty()) timeline = std::move(worker);
+                else if (!worker.completion_seconds.empty()) {
+                    if (timeline.pipeline != worker.pipeline) timeline.pipeline.clear();
+                    timeline.completion_seconds.insert(timeline.completion_seconds.end(),
+                        worker.completion_seconds.begin(), worker.completion_seconds.end());
+                }
+            }
+        }
+        if (part.plots_failed && !opts.continue_on_error) break;
+        pending = pending.subspan(count);
+    }
+    result.total_wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    if (result.workers.size() == 1) {
+        result.work_start_seconds = result.workers.front().work_start_seconds;
+        result.pipeline = result.workers.front().pipeline;
+    }
+    return result;
+}
+
+static BatchResult run_batch_shape(std::span<BatchEntry const> entries, BatchOptions const& opts,
+    std::chrono::steady_clock::time_point t_start, size_t total, BatchResult const& prior)
+{
+    int const pool_k = entries.front().k, pool_strength = entries.front().strength;
 
     // Resolve the target device list (see resolve_batch_devices):
     //   use_all_devices  → enumerate at runtime, one worker per GPU
@@ -3860,8 +3900,6 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     if (opts.use_all_devices && device_ids.empty())
         throw std::runtime_error("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
 
-    auto const t_start = std::chrono::steady_clock::now();
-
     if (opts.verbose) {
         char const* name = "work-queue";
         switch (resolved_strategy) {
@@ -3892,7 +3930,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     // distributing plots between independent workers. Niche on
     // PCIe-only — see README. N=1 falls through to single-GPU path.
     if (resolved_strategy == BatchStrategy::ShardPlot && device_ids.size() > 1) {
-        BatchResult r = run_batch_sharded(entries, opts, device_ids);
+        BatchResult r = run_batch_sharded(entries, opts, device_ids, t_start, total, prior);
         r.total_wall_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start).count();
         as_single_worker(r, device_ids[0]);  // the team plots as one worker
@@ -3900,7 +3938,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     }
 
     if (resolved_strategy == BatchStrategy::PipelinePlot) {
-        BatchResult r = run_batch_pipeline_plot(entries, opts, device_ids);
+        BatchResult r = run_batch_pipeline_plot(entries, opts, device_ids, t_start, total, prior);
         r.total_wall_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start).count();
         as_single_worker(r, device_ids.empty() ? kDefaultGpuId : device_ids[0]);
@@ -3919,13 +3957,14 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         -> std::unique_ptr<CpuMemoryGate> {
         if (cpu_workers_placed == 0) return nullptr;
         auto const ceiling = std::min<uint64_t>(INT64_MAX, cpu_budget_ceiling(opts, pool_k, pool_strength, gpu_count));
-        return std::make_unique<CpuMemoryGate>(cpu_worker_peak_bytes(pool_k, pool_strength),
-            cpu_budget_bytes(host_free_bytes_now(), ceiling, pool_k, gpu_count), ceiling);
+        auto const available = host_free_bytes_now();
+        auto const physical = cpu_budget_bytes(available, INT64_MAX, pool_k, gpu_count);
+        return std::make_unique<CpuMemoryGate>(cpu_worker_peak_bytes(pool_k, pool_strength), physical, ceiling, available);
     };
 
     if (device_ids.size() <= 1) {
         int const dev = device_ids.empty() ? kDefaultGpuId : device_ids[0];
-        BatchProgress live(1, entries.size());
+        BatchProgress live(1, total, prior);
         live.cpu_gate = make_cpu_gate(/*gpu_count=*/0);
         BatchResult r = run_batch_slice(entries, opts, dev, 0, live,
                                         nullptr, &t_start);
@@ -3962,7 +4001,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     // otherwise reflect — and the ETA reads each worker's OWN rate and in-flight
     // count out of here, because a work-queue's last plots are held by specific
     // workers and no batch-wide mean can price that drain.
-    BatchProgress live(N, entries.size());
+    BatchProgress live(N, total, prior);
     for (size_t i = 0; i < N; ++i) live.workers[i].label = labels[i];
 
     // Only a GPU peer is worth yielding to — see the nice call in the CPU branch

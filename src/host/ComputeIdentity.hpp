@@ -65,7 +65,7 @@ std::shared_ptr<void> lock_worker_command(PoolIdentity const& primary);
 std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait);
 // Signal a waiting worker without competing for the join/leave process lock.
 void request_worker_handoff(PoolIdentity const& primary);
-std::optional<std::filesystem::file_time_type> worker_handoff_stamp(PoolIdentity const& primary);
+std::optional<std::filesystem::file_time_type> worker_handoff_stamp(std::filesystem::path const& directory);
 bool worker_selection_current(PoolIdentity const& primary);
 void finish_foreground_worker(PoolIdentity const& primary);
 std::filesystem::path pool_directory();

@@ -3,6 +3,7 @@
 #include "compute_output.hpp"
 #include "host/Cancel.hpp"
 #include "host/ComputeDiscovery.hpp"
+#include "host/ComputePool.hpp"
 #include "host/ComputeSession.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/Json.hpp"
@@ -71,8 +72,7 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
         auto matches = [&](auto const& member) { return member.pool_id.starts_with(selector); };
         require(std::count_if(saved.begin(), saved.end(), matches) <= 1, "ambiguous --pool ID; supply a longer prefix");
         auto member = std::find_if(saved.begin(), saved.end(), matches);
-        if (member != saved.end() && (member->pool_id == selector ||
-            (!defaults.broker.empty() && defaults.broker == member->defaults.broker)))
+        if (member != saved.end() && (member->pool_id == selector || !defaults.broker.empty()))
             return {member->pool_id, member->name, {}};
     }
     if (!defaults.broker.empty())
@@ -134,6 +134,15 @@ void validate_compute_pool_selector(std::string_view selector)
 {
     require(selector.size() >= 4 && selector.size() <= 64 && selector.find_first_not_of("0123456789abcdef") == selector.npos,
         "--pool requires a full pool ID or a unique prefix of at least four hexadecimal characters");
+}
+void verify_compute_broker(pool::PoolIdentity const& member, std::string const& route)
+{
+    auto endpoint = pool::parse_endpoint(route); endpoint.server_name = member.server_name;
+    auto tls = member.tls; tls.read_only_membership = true;
+    tls.deadline = Clock::now() + std::chrono::seconds(3);
+    try { (void)pool::BrokerClient(endpoint, tls, 1).status({pool::StatusSection::Workers, 0, 1}); }
+    catch (std::exception const& error)
+    { throw std::runtime_error("cannot authenticate broker " + route + " for pool " + member.pool_id + ": " + error.what()); }
 }
 std::vector<pool::PoolIdentity> saved_compute_pools(std::filesystem::path const& directory)
 {
@@ -365,15 +374,15 @@ int run_compute_approval(int argc, char** argv) try
             if (json)
             {
                 if (i) std::cout << ',';
-                std::cout << "{\"request\":"; write_json_string(std::cout, req.reference); std::cout << ",\"name\":"; write_json_string(std::cout, req.name);
-                std::cout << ",\"purpose\":"; write_json_string(std::cout, req.purpose);
-                std::cout << ",\"policy\":"; write_json_string(std::cout, pool::pairing_policy_name(std::max(req.policy, member->defaults.broker_policy)));
+                std::cout << "{\"request\":"; write_json_text(std::cout, req.reference); std::cout << ",\"name\":"; write_json_text(std::cout, req.name);
+                std::cout << ",\"purpose\":"; write_json_text(std::cout, req.purpose);
+                std::cout << ",\"policy\":"; write_json_text(std::cout, pool::pairing_policy_name(std::max(req.policy, member->defaults.broker_policy)));
                 std::cout << ",\"expires\":" << req.expires << '}';
             }
             else std::cout << req.reference << "  " << req.name << "  " << req.purpose << "  "
                 << pool::pairing_policy_name(std::max(req.policy, member->defaults.broker_policy)) << '\n';
         }
-        if (json) { std::cout << "],\"diagnostic\":"; write_json_string(std::cout, authority.diagnostic()); std::cout << "}\n"; }
+        if (json) { std::cout << "],\"diagnostic\":"; write_json_text(std::cout, authority.diagnostic()); std::cout << "}\n"; }
         else
         {
             if (pending.empty()) std::cout << "No pending machines. On the worker run xchplot2 compute join.\n";

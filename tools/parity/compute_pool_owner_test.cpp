@@ -1397,6 +1397,11 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     require(selected.automatic_compute && selected.local_compute && selected.automatic_devices.empty() &&
         selected.generation_devices().size() == args.local_devices.size(), "enrollment replaced explicit local devices");
     args.local_devices.clear(); args.command = "fill"; args.backend = "cpu"; args.backend_set = true;
+    auto native = args; native.directory_farm = true; native.max_ram = 160ULL << 20; native.workers = 4;
+    pos2gpu::prepare_group_compute(native, false);
+    Backend native_backend; native_backend.cpu_scheduler = std::make_shared<CodecScheduler>(unsigned(native.workers));
+    require(!has_compute(native) && native.plotting_worker_identity && native_backend.cpu_threads(native) == defaults.cpus,
+        "a native fill lost its enrolled identity or exceeded the generation CPU ceiling");
     auto capped = [&](uint64_t ram)
     {
         auto options = args;
@@ -1421,7 +1426,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     Backend mixed; mixed.cpu_scheduler = std::make_shared<CodecScheduler>(1);
     mixed.configure_network(args);
     auto mixed_client = mixed.acquire_pool_client(); // The codec can create it before generation starts.
-    mixed.private_schedule->worker_handoff_requested = [&] { return session->worker_handoff_requested(); };
+    mixed.private_schedule->worker_handoff_requested = [&] { return args.plotting_worker_identity->handoff_requested(); };
     auto busy = WorkerService::reserve_identity(args.pool_cert);
     mixed.initialize(args, requested, 0, false);
     require(!mixed_client->generation_capacity(18, 2).slots && !mixed_client->local_available(18, 2),

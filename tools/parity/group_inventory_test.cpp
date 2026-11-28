@@ -286,13 +286,13 @@ int fake_adapter(int argc, char** argv)
         auto const start = raw.find('['), end = raw.rfind(']'); require(start != raw.npos && end != raw.npos, "bad fake farmer registry");
         std::cout << "{\"success\":true,\"harvesters\":[{\"connection\":{\"node_id\":\"" << std::string(64, flag("farmer-mismatch") ? '6' : '3')
             << "\",\"host\":\"" << (flag("remote-peers") ? "10.0.0.1" : "127.0.0.1") << "\",\"port\":61934},\"syncing\":" << (flag("farmer-syncing") ? "{}" : "null")
-            << ",\"last_sync_time\":" << (flag("farmer-zero-sync") ? "0" : flag("farmer-future-sync") ? "99999999999" : flag("sync-churn") ? "2.25" : "1.25") << ",\"plots\":";
+            << ",\"last_sync_time\":" << (flag("farmer-first-sync") ? "null" : flag("farmer-zero-sync") ? "0" : flag("farmer-future-sync") ? "99999999999" : flag("sync-churn") ? "2.25" : "1.25") << ",\"plots\":";
         if (endpoint == "get_harvesters_summary") std::cout << count; else std::cout << raw.substr(start, end - start + 1);
         std::cout << '}';
         if (flag("other-harvester"))
         {
             std::cout << ",{\"connection\":{\"node_id\":\"" << std::string(64, '9') << "\",\"host\":\"10.0.0.9\",\"port\":61939},\"syncing\":" << (flag("other-harvester-syncing") ? "{}" : "null") << ",\"last_sync_time\":"
-                << (flag("other-harvester-growth") ? "2.25" : "1.25") << ",\"plots\":";
+                << (flag("other-harvester-first-sync") ? "null" : flag("other-harvester-growth") ? "2.25" : "1.25") << ",\"plots\":";
             if (endpoint == "get_harvesters_summary") std::cout << (flag("other-harvester-empty") ? 0 : flag("other-harvester-growth") ? 2 : 1);
             else std::cout << (flag("other-harvester-empty") ? "[]" : "[{\"size\":130,\"group_size\":4}]");
             std::cout << '}';
@@ -694,7 +694,10 @@ void adapters(fs::path const& directory)
         "pool-uninitialized", "pool-version-invalid", "pool-mismatch", "farmer-version", "solver-version", "farmer-zero-port", "harvester-port-mismatch"})
     {
         { std::ofstream flag(root / failure); flag << '1'; }
-        require(!observe_target_prerequisites(options, projection, 28, 2, service).ready, "missing genuine target service prerequisite was accepted");
+        auto result = observe_target_prerequisites(options, projection, 28, 2, service);
+        require(!result.ready, "missing genuine target service prerequisite was accepted");
+        if (std::string_view(failure) == "farmer-zero-sync" || std::string_view(failure) == "farmer-future-sync")
+            require(!result.retryable, "invalid receiver timestamp was treated as a pending first synchronization");
         rejects([&] { observe_farming_health(options, projection, 28, 2, service); },
             "automatic health check accepted an unavailable or changed farming service");
         fs::remove(root / failure);
@@ -713,6 +716,10 @@ void adapters(fs::path const& directory)
     auto other_receivers = observe_target_prerequisites(options, projection, 28, 2, service);
     require(other_receivers.ready && other_receivers.other_harvesters.size() == 1 && other_receivers.other_harvesters[0].files == 1 && other_receivers.other_harvesters[0].members == 4,
         "other receiver population was hidden or conflated with the selected exact file scope");
+    { std::ofstream pending(root / "other-harvester-first-sync"); pending << '1'; }
+    auto invalid_peer = observe_target_prerequisites(options, projection, 28, 2, service);
+    require(!invalid_peer.ready && !invalid_peer.retryable, "a populated peer without a completed synchronization was accepted as a startup transient");
+    fs::remove(root / "other-harvester-first-sync");
     {
         TargetReadinessSnapshot snapshot(options, projection, expected.k, expected.strength, service);
         { std::ofstream growth(root / "other-harvester-growth"); growth << '1'; }
@@ -720,6 +727,10 @@ void adapters(fs::path const& directory)
         fs::remove(root / "other-harvester-growth");
     }
     { std::ofstream empty(root / "other-harvester-empty"); empty << '1'; }
+    { std::ofstream pending(root / "other-harvester-first-sync"); pending << '1'; }
+    auto pending_peer = observe_target_prerequisites(options, projection, 28, 2, service);
+    require(!pending_peer.ready && pending_peer.retryable, "empty receiver before its first synchronization must wait");
+    fs::remove(root / "other-harvester-first-sync");
     { std::ofstream syncing(root / "other-harvester-syncing"); syncing << '1'; }
     require(!observe_target_prerequisites(options, projection, 28, 2, service).ready,
         "empty partial sync was mistaken for a known empty other-harvester workload");
@@ -727,6 +738,11 @@ void adapters(fs::path const& directory)
     {
         TargetReadinessSnapshot snapshot(options, projection, expected.k, expected.strength, service);
         snapshot.finish();
+        { std::ofstream pending(root / "other-harvester-first-sync"); pending << '1'; }
+        bool waiting = false;
+        try { snapshot.finish(); } catch (FarmServiceUnavailable const&) { waiting = true; }
+        require(waiting, "an empty peer awaiting first synchronization did not invalidate final readiness");
+        fs::remove(root / "other-harvester-first-sync");
         { std::ofstream syncing(root / "other-harvester-syncing"); syncing << '1'; }
         rejects([&] { snapshot.finish(); }, "empty other receiver began synchronization without invalidating readiness");
         fs::remove(root / "other-harvester-syncing");
@@ -814,6 +830,10 @@ void adapters(fs::path const& directory)
         { std::ofstream flag(root / "farmer-override"); flag << '1'; }
     };
     farmer_override(true, true);
+    { std::ofstream flag(root / "farmer-first-sync"); flag << '1'; }
+    auto first_sync = observe_replacement_readiness(options, expected, publication);
+    require(!first_sync.ready && first_sync.retryable, "a new selected receiver permanently failed replacement readiness");
+    fs::remove(root / "farmer-first-sync");
     auto pending = observe_replacement_readiness(options, expected, publication);
     require(!pending.ready && pending.retryable, "missing farmer synchronization was accepted or classified as a permanent failure");
     farmer_override(false, false);

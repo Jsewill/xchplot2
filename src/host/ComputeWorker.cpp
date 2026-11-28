@@ -32,6 +32,7 @@
 #include <cinttypes>
 #include <exception>
 #include <future>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -799,23 +800,24 @@ int run_worker_gpu_child(char const* handle, char const* bytes)
             throw pool::UnsupportedResources("isolated GPU generation exceeds its host grant");
         if (r.probe == worker_gpu::canary)
             for (unsigned k = 18; k <= 28; k += 2)
-            {
-                auto& target = r.profiles[(k-18)/2];
-                for (auto const& profile : GpuProducer::preflight_tiers(k, 2, options))
+                for (unsigned strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
                 {
-                    if (profile.device_bytes > r.gpu_bytes) continue;
-                    if (!target.minimum_owning || profile.owning_host_bytes < target.minimum_owning)
-                        target.minimum_owning = profile.owning_host_bytes;
-                    if (target.device) continue;
-                    if (profile.device_bytes > r.safe_gpu_bytes)
+                    auto& target = r.profiles[worker_gpu::profile_index(k, strength)];
+                    for (auto const& profile : GpuProducer::preflight_tiers(k, strength, options))
                     {
-                        r.next_upgrade = std::min(r.next_upgrade, profile.device_bytes);
-                        continue;
+                        if (profile.device_bytes > r.gpu_bytes) continue;
+                        if (!target.minimum_owning || profile.owning_host_bytes < target.minimum_owning)
+                            target.minimum_owning = profile.owning_host_bytes;
+                        if (target.device) continue;
+                        if (profile.device_bytes > r.safe_gpu_bytes)
+                        {
+                            r.next_upgrade = std::min(r.next_upgrade, profile.device_bytes);
+                            continue;
+                        }
+                        target.borrowed = profile.borrowed_host_bytes; target.owning = profile.owning_host_bytes;
+                        target.device = profile.device_bytes; gpu_text(target.tier, profile.tier);
                     }
-                    target.borrowed = profile.borrowed_host_bytes; target.owning = profile.owning_host_bytes;
-                    target.device = profile.device_bytes; gpu_text(target.tier, profile.tier);
                 }
-            }
         {
             GpuProducer producer(r.k, r.strength, options);
             auto const tiled = producer.host_tiled_generation_peak_bytes();
@@ -1048,9 +1050,11 @@ struct WorkerService::Impl
     uint64_t service_baseline = 0;
     pool::WorkerHardware physical;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-    using GpuProfiles = std::unordered_map<unsigned, GpuProducerPreflight>;
+    using GpuShape = std::pair<unsigned, unsigned>;
+    using GpuProfiles = std::map<GpuShape, GpuProducerPreflight>;
     GpuProfiles gpu_profiles; // possible original profiles, immutable after startup
-    std::unordered_map<unsigned, std::vector<GpuProducerPreflight>> gpu_tiers;
+    uint32_t independent_k_mask = 0;
+    std::map<GpuShape, std::vector<GpuProducerPreflight>> gpu_tiers;
     struct NativeGpuOffer { uint64_t bytes = 0; GpuProfiles profiles; };
     std::atomic<std::shared_ptr<NativeGpuOffer const>> native_gpu;
     bool sample_gpu = false; // jobs_mutex
@@ -1060,7 +1064,7 @@ struct WorkerService::Impl
         uint64_t gpu_bytes = 0;
         GpuProfiles profiles;
         uint64_t next_upgrade = UINT64_MAX;
-        std::array<uint64_t,6> minimum_owning{};
+        worker_gpu::Profiles<uint64_t> minimum_owning{};
     };
     std::atomic<std::shared_ptr<Recovery const>> gpu_recovery;
     pos2gpu::GpuDeviceInfo gpu_identity;
@@ -1068,13 +1072,13 @@ struct WorkerService::Impl
     uint64_t probe_host_bytes = 0;
     Clock::time_point next_gpu_probe{};
     std::chrono::seconds gpu_probe_delay{1};
-    std::optional<GpuProducerPreflight> gpu_profile(unsigned k) const
+    std::optional<GpuProducerPreflight> gpu_profile(unsigned k, unsigned strength) const
     {
         auto state = gpu_recovery.load();
         auto native = native_gpu.load();
         if (!state && !native) return {};
         auto const& profiles = state ? state->profiles : native->profiles;
-        auto at = profiles.find(k);
+        auto at = profiles.find({k, strength});
         if (at == profiles.end()) return {};
         return at->second;
     }
@@ -1189,28 +1193,34 @@ struct WorkerService::Impl
             if (gpu_enabled) on_gpu([this]
             {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-                for (uint8_t k = 18; k <= 28; k += 2)
-                {
-                    GpuProducerOptions options; options.device_id = config.device;
-                    options.tier = config.tier; options.max_vram_bytes = config.capacity.gpu_bytes;
-                    options.host_threads = config.generation_threads;
-                    options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
-                    try
+                for (uint8_t k = 18; k <= 28 && !gpu_recovery.load(); k += 2)
+                    for (uint8_t strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
                     {
-                        auto tiers = GpuProducer::preflight_tiers(k, 2, options);
-                        std::erase_if(tiers, [&](auto const& tier) { return tier.device_bytes > config.capacity.gpu_bytes; });
-                        if (!tiers.empty())
-                        { gpu_profiles.emplace(k, tiers.front()); gpu_tiers.emplace(k, std::move(tiers)); }
-                        if (auto cause = pos2gpu::async_device_loss(gpu_identity.backend); !cause.empty())
-                        { lost_gpu(std::move(cause)); break; }
+                        GpuProducerOptions options; options.device_id = config.device;
+                        options.tier = config.tier; options.max_vram_bytes = config.capacity.gpu_bytes;
+                        options.host_threads = config.generation_threads;
+                        options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
+                        try
+                        {
+                            auto tiers = GpuProducer::preflight_tiers(k, strength, options);
+                            std::erase_if(tiers, [&](auto const& tier) { return tier.device_bytes > config.capacity.gpu_bytes; });
+                            if (!tiers.empty())
+                            {
+                                if (tiers.front().tier == "pool") independent_k_mask |= 1u << k;
+                                GpuShape const shape{k, strength};
+                                gpu_profiles.emplace(shape, tiers.front());
+                                gpu_tiers.emplace(shape, std::move(tiers));
+                            }
+                            if (auto cause = pos2gpu::async_device_loss(gpu_identity.backend); !cause.empty())
+                            { lost_gpu(std::move(cause)); break; }
+                        }
+                        catch (...)
+                        {
+                            if (auto cause = gpu_failure(std::current_exception(), gpu_identity.backend); !cause.empty())
+                            { lost_gpu(std::move(cause)); break; }
+                            try { throw; } catch (pos2gpu::InsufficientVramError const&) {}
+                        }
                     }
-                    catch (...)
-                    {
-                        if (auto cause = gpu_failure(std::current_exception(), gpu_identity.backend); !cause.empty())
-                        { lost_gpu(std::move(cause)); break; }
-                        try { throw; } catch (pos2gpu::InsufficientVramError const&) {}
-                    }
-                }
                 if (!gpu_recovery.load()) refresh_native_gpu();
                 if (!gpu_recovery.load() && gpu_profiles.empty())
                 {
@@ -1647,9 +1657,9 @@ struct WorkerService::Impl
         auto const reading = pos2gpu::worker_gpu_headroom(config.device, resident, !config.gpu_capacity_measured);
         return std::min<uint64_t>(reading.value_or(0), config.capacity.gpu_bytes);
     }
-    GpuProducerPreflight const* native_tier(unsigned k, uint64_t room) const
+    GpuProducerPreflight const* native_tier(GpuShape shape, uint64_t room) const
     {
-        auto const found = gpu_tiers.find(k);
+        auto const found = gpu_tiers.find(shape);
         if (found != gpu_tiers.end()) for (auto const& tier : found->second)
             if (tier.device_bytes <= room) return &tier;
         return nullptr;
@@ -1661,7 +1671,7 @@ struct WorkerService::Impl
         auto room = native_headroom(gpu ? gpu->device_resident_bytes() : 0);
         if (gpu && recycle)
         {
-            auto const* next = native_tier(gpu_k, room);
+            auto const* next = native_tier({gpu_k, gpu_strength}, room);
             if (!next || next->tier != gpu->tier() || !gpu->apply_device_budget(room))
             {
                 discard_gpu();
@@ -1671,25 +1681,24 @@ struct WorkerService::Impl
         }
         auto previous = native_gpu.load();
         bool changed = !previous;
-        for (auto const& [k, tiers] : gpu_tiers)
+        for (auto const& [shape, tiers] : gpu_tiers)
         {
             if (changed || room == previous->bytes) break;
-            auto const* selected = native_tier(k, room);
-            auto const old = previous->profiles.find(k);
+            auto const* selected = native_tier(shape, room);
+            auto const old = previous->profiles.find(shape);
             if ((old != previous->profiles.end()) != bool(selected)) { changed = true; break; }
             if (!selected) continue;
             if (old->second.tier != selected->tier) { changed = true; break; }
-            auto const maximum = std::min<unsigned>(STRENGTH_MAX, k - PlotProofParams::num_section_bits_for_k(k) - 1);
-            for (unsigned strength = STRENGTH_MIN; strength <= maximum; ++strength)
-                if (GpuProducer::worker_budget_class(k, strength, *selected, room) !=
-                    GpuProducer::worker_budget_class(k, strength, *selected, previous->bytes))
-                { changed = true; break; }
+            auto const [k, strength] = shape;
+            if (GpuProducer::worker_budget_class(k, strength, *selected, room) !=
+                GpuProducer::worker_budget_class(k, strength, *selected, previous->bytes))
+            { changed = true; break; }
         }
         if (changed)
         {
             auto value = std::make_shared<NativeGpuOffer>();
-            for (auto const& [k, tiers] : gpu_tiers)
-                if (auto const* selected = native_tier(k, room)) value->profiles.emplace(k, *selected);
+            for (auto const& [shape, tiers] : gpu_tiers)
+                if (auto const* selected = native_tier(shape, room)) value->profiles.emplace(shape, *selected);
             // The grant serializes one device. Keep it stable while the same
             // tiers, output buffers and match paths fit. Each native job also
             // checks its exact signed envelope against the current headroom.
@@ -1723,12 +1732,13 @@ struct WorkerService::Impl
     {
         if (auto state = gpu_recovery.load())
         {
-            if (k < 18 || k > 28 || k % 2 || !state->minimum_owning[(k-18)/2]) return 0;
+            if (!pos2gpu::supported_plot_parameters(k, strength)) return 0;
             GpuProducerPreflight profile;
-            profile.owning_host_bytes = state->minimum_owning[(k-18)/2];
+            profile.owning_host_bytes = state->minimum_owning[worker_gpu::profile_index(k, strength)];
+            if (!profile.owning_host_bytes) return 0;
             return gpu_generation_host_bytes(profile,k,strength,members,0,true);
         }
-        auto at = gpu_tiers.find(k);
+        auto at = gpu_tiers.find({k, strength});
         if (at == gpu_tiers.end()) return 0;
         uint64_t minimum = UINT64_MAX;
         for (auto const& profile : at->second)
@@ -1739,7 +1749,7 @@ struct WorkerService::Impl
     {
         if (!gpu) return;
         resource_sampler.locked_output(gpu->locked_host_output_bytes());
-        auto selected = gpu_profile(gpu_k);
+        auto selected = gpu_profile(gpu_k, gpu_strength);
         if (!selected || selected->tier != gpu->tier()) { discard_gpu(); return; }
         auto const minimum = gpu_singleton_bytes(*selected, gpu_k, gpu_retained.bytes);
         if (budget->task_capacity() >= minimum) { idle_generation_bytes.store(minimum); return; }
@@ -1773,7 +1783,7 @@ struct WorkerService::Impl
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (use_gpu)
         {
-            auto const selected = gpu_profile(k);
+            auto const selected = gpu_profile(k, strength);
             if (!selected)
             {
                 if (minimum_gpu_host_bytes(k,strength,members,retained)) throw GenerationCapacityChanged("GPU adapter headroom changed");
@@ -1802,8 +1812,8 @@ struct WorkerService::Impl
                 cpu.max_batch_members = config.max_batch_members;
                 result.push_back(cpu);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-                auto const original = gpu_profiles.find(k);
-                auto const selected = gpu_profile(k);
+                auto const original = gpu_profiles.find({k, strength});
+                auto const selected = gpu_profile(k, strength);
                 if (selected || original != gpu_profiles.end() || (gpu_enabled && k == 18 && gpu_recovery.load()))
                 {
                     auto gpu = cpu; gpu.kind = pool::Kind::GenerateGpu;
@@ -1816,8 +1826,9 @@ struct WorkerService::Impl
                     else if (original != gpu_profiles.end())
                         gpu.resources.host_bytes = gpu_singleton_bytes(original->second, k, retained);
                     // Preserve the immutable physical capability; eligibility follows this tier revision.
-                    if (!gpu_recovery.load() && selected && selected->tier != "pool" && original != gpu_profiles.end() && original->second.tier == "pool")
-                        gpu.independent_unavailable = true;
+                    if (selected && (independent_k_mask & (1u << k)))
+                        gpu.independent_unavailable = gpu_recovery.load() ?
+                            original == gpu_profiles.end() || original->second.tier != "pool" : selected->tier != "pool";
                     // V8 instances have immutable GPU capability and pooled-k masks. Keep their
                     // shapes on re-registration. A withdrawn shape cannot fit the live capacity.
                     gpu.resources.gpu_bytes = selected ? capacity.gpu_bytes :
@@ -1857,7 +1868,7 @@ struct WorkerService::Impl
             if (probe || !state || !state->gpu_bytes) return;
             auto const ceiling = config.capacity.gpu_bytes - std::min(config.capacity.gpu_bytes, unconfirmed_gpu_frees.device);
             auto const room = r.measured_room == UINT64_MAX ? 0 : std::min(ceiling, r.measured_room);
-            auto current = state->profiles.find(k);
+            auto current = state->profiles.find({k, strength});
             bool changed = unavailable && current != state->profiles.end() && room < current->second.device_bytes;
             changed = changed || room >= state->next_upgrade;
             // Fresh processes own recovered work. Renew their independently
@@ -1894,7 +1905,7 @@ struct WorkerService::Impl
         next_gpu_probe = begin + gpu_probe_delay;
         gpu_probe_delay = std::min(gpu_probe_delay*2, std::chrono::seconds(60));
         { std::lock_guard lock(admission_mutex); if (admission != pool::WorkerAdmission::Accepting) return; }
-        auto const initial = gpu_profiles.find(18);
+        auto const initial = gpu_profiles.find({18, 2});
         auto const device_room = config.capacity.gpu_bytes - std::min(config.capacity.gpu_bytes, unconfirmed_gpu_frees.device);
         if (!distinct_gpu || !device_room) return;
         auto cancel = cancellation({});
@@ -1937,14 +1948,17 @@ struct WorkerService::Impl
             auto recovered = std::make_shared<Recovery>();
             recovered->cause = state->cause; recovered->gpu_bytes = std::min(device_room,r.safe_gpu_bytes);
             recovered->next_upgrade = r.next_upgrade;
-            for (unsigned k=18; k<=28; k+=2) {
-                auto const& profile = r.profiles[(k-18)/2];
-                recovered->minimum_owning[(k-18)/2] = profile.minimum_owning;
-                if (!profile.device || !profile.borrowed || !profile.owning || profile.tier[sizeof(profile.tier)-1]) continue;
-                recovered->profiles.emplace(k,GpuProducerPreflight{profile.tier,profile.borrowed,profile.owning,
-                    profile.device,gpu_identity.physical_identity});
-            }
-            require(recovered->gpu_bytes && recovered->profiles.contains(18), "fresh GPU has no admitted generation profile");
+            for (unsigned k = 18; k <= 28; k += 2)
+                for (unsigned strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
+                {
+                    auto const index = worker_gpu::profile_index(k, strength);
+                    auto const& profile = r.profiles[index];
+                    recovered->minimum_owning[index] = profile.minimum_owning;
+                    if (!profile.device || !profile.borrowed || !profile.owning || profile.tier[sizeof(profile.tier)-1]) continue;
+                    recovered->profiles.emplace(GpuShape{k, strength}, GpuProducerPreflight{profile.tier,profile.borrowed,profile.owning,
+                        profile.device,gpu_identity.physical_identity});
+                }
+            require(recovered->gpu_bytes && recovered->profiles.contains({18, 2}), "fresh GPU has no admitted generation profile");
             { std::lock_guard lock(admission_mutex); if (admission != pool::WorkerAdmission::Accepting) return; }
             // The isolated executor needs a different host grant even if the
             // same total GPU and host capacity is available after its canary.
@@ -2315,7 +2329,7 @@ struct WorkerService::Impl
             std::optional<GpuProducer::BorrowedFragments> borrowed;
             std::vector<std::unique_ptr<worker_gpu::Mapping>> mappings;
             if (use_gpu && admitted_context) {
-                auto const at = admitted_context->profiles.find(k);
+                auto const at = admitted_context->profiles.find({k, strength});
                 if (at == admitted_context->profiles.end()) throw GenerationCapacityChanged("GPU generation profile changed");
                 auto const host = child_host_bytes(at->second,k,strength);
                 uint64_t const bytes = grant ? std::min(grant->gpu_bytes, admitted_context->gpu_bytes) : admitted_context->gpu_bytes;
@@ -2337,7 +2351,7 @@ struct WorkerService::Impl
                     gpu_retained = budget->acquire(GpuProducer::runtime_host_allowance_bytes(), false, cancel, true);
                 auto const live = refresh_native_gpu(false);
                 auto const allowed = grant ? std::min(live, grant->gpu_bytes) : live;
-                auto const* selected = native_tier(k, allowed);
+                auto const* selected = native_tier({k, strength}, allowed);
                 if (!selected) throw GenerationCapacityChanged("GPU tier no longer fits available device memory");
                 if (!gpu || gpu_k != k || gpu_strength != strength || gpu_threads != threads || gpu->tier() != selected->tier || !gpu->apply_device_budget(allowed))
                 {
@@ -2349,7 +2363,7 @@ struct WorkerService::Impl
                     if (unconfirmed_gpu_frees.host || unconfirmed_gpu_frees.device)
                         throw worker_gpu::DeviceLost("GPU driver could not confirm allocation cleanup");
                     auto const room = std::min(allowed, native_headroom(0));
-                    selected = native_tier(k, room);
+                    selected = native_tier({k, strength}, room);
                     if (!selected) throw GenerationCapacityChanged("GPU tier no longer fits available device memory");
                     auto const need = add(add(selected->borrowed_host_bytes, multiply(raw_bytes, retained_members - 1)),
                         add(indexes, config.max_task_bytes));
@@ -2698,7 +2712,7 @@ struct WorkerService::Impl
                 if (use_gpu && !offered_gpu_bytes())
                 {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-                    if (gpu_enabled && (gpu_recovery.load() || gpu_profiles.contains(k)))
+                    if (gpu_enabled && (gpu_recovery.load() || gpu_profiles.contains({k, strength})))
                         throw GenerationCapacityChanged("GPU generation is temporarily unavailable");
 #endif
                     throw pool::UnsupportedResources("GPU generation is unavailable");
@@ -2892,8 +2906,7 @@ struct WorkerService::Impl
         value.generation_threads = std::min(config.generation_threads, std::max(1u, value.capacity.cpu_threads));
         value.codec_limits = {config.max_window_chunks, config.max_task_bytes};
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-        for (auto const& [k, profile] : gpu_profiles)
-            if (profile.tier == "pool") value.independent_k_mask |= 1u << k;
+        value.independent_k_mask = independent_k_mask;
 #endif
         if (gpu_enabled) value.capabilities |= pool::capability(pool::Kind::GenerateGpu);
         auto const pressure = resource_sampler.farming_pressure();
@@ -3184,7 +3197,7 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (auto state = impl_->gpu_recovery.load(); state && !state->gpu_bytes)
     { result.gpu_recovery = state->cause; return result; }
-    if (impl_->gpu_enabled && (!result.capacity.gpu_bytes || !impl_->gpu_profile(k)))
+    if (impl_->gpu_enabled && (!result.capacity.gpu_bytes || !impl_->gpu_profile(k, strength)))
     {
         result.demand.host_bytes = impl_->minimum_gpu_host_bytes(k,strength,members,result.standing_host_bytes - impl_->service_baseline);
         result.gpu_headroom_limited = result.demand.host_bytes != 0;

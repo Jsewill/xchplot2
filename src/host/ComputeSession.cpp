@@ -415,10 +415,14 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         auto const bytes = group_grow::worker_cpu_task_bytes(k, strength, 1, args.window + args.pool_frame_bytes, 1);
         if (!args.automatic_devices.empty() && args.pool_offer_ram >= group_grow::WorkerService::controller_bytes &&
             bytes <= args.pool_offer_ram - group_grow::WorkerService::controller_bytes) return;
-        // An unpooled job with automatic resources can give its full RAM budget
-        // to the native producer when splitting it between NUMA lanes cannot fit.
-        require(!args.pool_broker.empty() || native,
+        // The native producer can use the whole job budget. A reserved fill can
+        // also use native CPU generation when that budget fits its RAM offer.
+        bool const native_cpu = requested_limits && args.directory_farm && args.pool_broker.empty() &&
+            args.plotting_worker_identity && !args.automatic_devices.empty() &&
+            (!args.pool_offer_ram_limit || args.max_ram <= args.pool_offer_ram_limit);
+        require(!args.pool_broker.empty() || native || native_cpu,
             "local generation cannot fit a member within --offer-ram and --max-host-ram");
+        if (native_cpu) args.backend = "cpu";
         args.automatic_devices.clear(); args.local_compute = false;
         args.pool_offer_ram = args.pool_offer_cpus = args.pool_offer_vram = 0;
     };
@@ -462,7 +466,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
     }
     auto identity = pool::load_pool(args.pool_directory.empty() ? pool::pool_directory() :
         std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
-    if (!identity || (!reviewed && args.pool_broker.empty() && !has_plotting_source(*identity)))
+    if (!identity)
     {
         require(args.pool_broker.empty(), "shared compute needs saved pool membership; use compute create or compute plotting add-pool");
         require(args.automatic_local_compute, "--compute-local off requires a selected plotting pool; use compute create or compute plotting add-pool");
@@ -471,6 +475,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
     }
     if (args.automatic_local_compute)
     {
+        args.plotting_worker_identity = std::make_shared<PlottingWorkerIdentity>(*identity);
         defaults = identity->defaults;
         if (defaults.backend != "auto")
         {
@@ -480,6 +485,12 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         }
         requested_limits = requested_limits || defaults.cpus || defaults.host_bytes || defaults.gpu_bytes ||
             defaults.slots || defaults.backend != "auto";
+    }
+    if (!reviewed && args.pool_broker.empty() && !has_plotting_source(*identity))
+    {
+        require(args.automatic_local_compute, "--compute-local off requires a selected plotting pool; use compute create or compute plotting add-pool");
+        standalone();
+        return;
     }
     if (!use_saved_pool || (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args)))
     {
@@ -863,6 +874,23 @@ bool selected_plotting_worker_available(GroupOptions const& args, std::set<std::
     return false;
 }
 
+PlottingWorkerIdentity::PlottingWorkerIdentity(pool::PoolIdentity const& primary)
+    : certificate(primary.tls.cert_file), directory_(primary.directory), stamp_(pool::worker_handoff_stamp(directory_)) {}
+bool PlottingWorkerIdentity::handoff_requested()
+{
+    std::lock_guard lock(mutex_);
+    auto const now = std::chrono::steady_clock::now();
+    if (now >= next_check_)
+    {
+        // A waiting standalone worker refreshes its process-lock timestamp.
+        // Creating the file for an ordinary service command is not a request.
+        auto const stamp = pool::worker_handoff_stamp(directory_);
+        if (stamp && stamp_ && *stamp != *stamp_) handoff_until_ = now + std::chrono::seconds(2);
+        stamp_ = stamp; next_check_ = now + std::chrono::milliseconds(250);
+    }
+    return now < handoff_until_;
+}
+
 struct ComputeSession::Impl
 {
     pool::PoolIdentity identity;
@@ -879,12 +907,12 @@ struct ComputeSession::Impl
     std::shared_ptr<group_grow::WorkerService> worker;
     uint64_t owned_worker_bytes = 0;
     mutable std::mutex mutex;
-    std::optional<std::filesystem::file_time_type> handoff_stamp = pool::worker_handoff_stamp(identity);
-    std::chrono::steady_clock::time_point handoff_until{};
+    std::shared_ptr<PlottingWorkerIdentity> plotting_worker_identity;
     std::condition_variable changed;
-    bool offering = false, verbose = false;
+    bool offering = false, closing = false, verbose = false;
     explicit Impl(GroupOptions& args) : identity(required_pool(
-        std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())))), verbose(args.verbose)
+        std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())))),
+        plotting_worker_identity(args.plotting_worker_identity), verbose(args.verbose)
     {
         require(!args.protected_resources || bool(args.compute_admit_session), "protected compute session has no reviewed service admission");
         if (args.compute_admit_session) args.compute_admit_session();
@@ -943,10 +971,14 @@ struct ComputeSession::Impl
     }
     ~Impl()
     {
-        stopping.store(true); changed.notify_all();
+        { std::lock_guard lock(mutex); closing = true; }
+        changed.notify_all();
         if (worker_thread.joinable()) worker_thread.join();
+        // The broker must still renew leases and receive completions while
+        // the embedded worker is draining for a waiting standalone worker.
         worker_advertisement.reset(); worker.reset(); discovery.reset();
         { std::lock_guard lock(mutex); owned_worker_bytes = 0; }
+        stopping.store(true);
         if (broker_thread.joinable()) broker_thread.join();
     }
     bool start_worker(group_grow::WorkerConfig config)
@@ -978,15 +1010,31 @@ struct ComputeSession::Impl
     {
         if (offering) return;
         prepare_automatic_offer(identity, config, [browse = discovery] { return browse ? browse->brokers() : std::vector<pool::Endpoint>{}; });
-        start_worker(config); offering = true;
-        worker_thread = std::thread([this, config = std::move(config)]
+        // A reviewed migration owns its pre-admitted reservation outside this service.
+        auto handoff = config.identity_reservation ? nullptr : plotting_worker_identity;
+        if (!handoff || !handoff->handoff_requested()) start_worker(config);
+        offering = true;
+        worker_thread = std::thread([this, config = std::move(config), handoff = std::move(handoff)]
         {
             std::unique_lock lock(mutex);
-            while (!changed.wait_for(lock, std::chrono::seconds(1), [this] { return stopping.load(); }))
+            while (!changed.wait_for(lock, std::chrono::seconds(1), [this] { return closing; }))
             {
-                if (worker) continue;
                 lock.unlock();
-                try { start_worker(config); }
+                try
+                {
+                    if (handoff && handoff->handoff_requested())
+                    {
+                        std::shared_ptr<group_grow::WorkerService> retiring;
+                        { std::lock_guard state(mutex); retiring = std::move(worker); }
+                        if (retiring)
+                        {
+                            worker_advertisement.reset();
+                            retiring->drain_and_stop(); retiring.reset();
+                            std::lock_guard state(mutex); owned_worker_bytes = 0;
+                        }
+                    }
+                    else if (!worker) start_worker(config);
+                }
                 catch (std::exception const& error)
                 { std::cerr << "[compute] Local compute unavailable: " << error.what() << '\n'; }
                 lock.lock();
@@ -999,18 +1047,6 @@ ComputeSession::~ComputeSession() = default;
 void ComputeSession::offer_local(group_grow::WorkerConfig config) { impl_->offer(std::move(config)); }
 std::shared_ptr<group_grow::WorkerService> ComputeSession::local_worker() const
 { std::lock_guard lock(impl_->mutex); return impl_->worker; }
-bool ComputeSession::worker_handoff_requested() const
-{
-    std::lock_guard lock(impl_->mutex);
-    auto const stamp = pool::worker_handoff_stamp(impl_->identity);
-    auto const now = std::chrono::steady_clock::now();
-    // A waiting worker refreshes its own process-lock timestamp. Creating
-    // the file for an ordinary service command is not a handoff request.
-    if (stamp && impl_->handoff_stamp && *stamp != *impl_->handoff_stamp)
-        impl_->handoff_until = now + std::chrono::seconds(2);
-    impl_->handoff_stamp = stamp;
-    return now < impl_->handoff_until;
-}
 std::vector<pool::OwnerBrokerRoute> ComputeSession::owner_brokers() const { return impl_->owner_routes(); }
 std::unique_ptr<PoolPairings> ComputeSession::pairing_authority() const
 {

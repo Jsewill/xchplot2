@@ -61,7 +61,8 @@ Repeat the same `plot` command with `-r`/`--resume` (or `--skip-existing`) to
 recover its saved job, including when no `--seed` was supplied. If several
 saved jobs match, select one with `--manifest FILE`. The original keys,
 plot parameters, count, and output directory must match; devices and memory
-settings can change. A fixed `--seed` still reconstructs the same identities.
+settings can change. Without a seed, a named resume manifest must exist.
+A fixed `--seed` can reconstruct the same identities if the manifest is missing.
 An ordinary run without `--resume` starts a new job.
 
 Alternatively, resume directly from the saved manifest without repeating
@@ -230,7 +231,10 @@ for a temporary member consumed by the group assembler. `group_id_hex` is
 rows with a tenth field, the member count. This explicit format prevents older
 binaries from silently treating a grouped job as single-member output. Grouped
 rows start at index zero; `batch` selects grouped construction for that format.
-Grouped, ordinary single-member and raw jobs require separate manifests.
+Use a separate manifest for grouped rows when also plotting ordinary
+single-member or raw rows. A manifest can use different supported k-sizes
+and strengths.
+The Chia PoS 2.0 network uses k=28.
 Legacy manifests with a testnet boolean and per-plot ID are rejected.
 Memo and path fields accept double quotes, with backslash escapes
 for quotes and backslashes. `out_name` must be a filename, not a path;
@@ -238,6 +242,18 @@ relative `out_dir` paths resolve from the working directory. Blank lines
 and `#` comments are ignored. Invalid rows are rejected before plotting.
 Prefer the automatically saved manifest for recovery; see
 [Security](SECURITY.md) before sharing manifests containing private keys.
+
+An earlier GPU batch implementation could write fragments using a previous
+row's k-size or strength while recording the requested values in the header.
+If you used a mixed grouped GPU manifest with that version, run
+`xchplot2 verify FILE --full` on every completed output and check for a
+positive full-proof count. Affected files can pass the ordinary quality
+check. Resume can also accept their headers or publish an already assembled
+checkpoint. To recover a failed, interrupted, or uncertain row, copy it
+into a manifest and change only its output directory to a fresh, empty
+directory outside the harvester's plot directories. Run `xchplot2 batch`
+on the new manifest and verify the result with `--full` before replacing
+the old file.
 
 ## Grouped plotting and drive filling
 
@@ -267,11 +283,14 @@ By default, the selected devices share three quarters of the RAM remaining
 after any automatic broker/session reservation. Lower saved offer limits
 and explicit CPU, RAM, VRAM and slot caps also apply. Receiving, construction
 and optional remote encoding use the remaining budget. Local generation
-accounts for active tasks, retained buffers and GPU recovery. If you run
-`compute join` on the plotting machine during a pooled fill, the fill finishes
-its active local tasks and releases the devices to the worker. When that
-worker serves a selected pool, it can also take work from the fill.
-After `compute leave`, the fill can resume direct local generation.
+accounts for active tasks, retained buffers and GPU recovery. An enrolled
+automatic fill keeps the machine's offer limits and worker reservation when
+it falls back to local generation or has no selected plotting pool. If you
+run `compute join` on that machine, the fill finishes its active local tasks
+and releases the devices to the worker. An embedded worker started with
+`--compute-listen` also finishes accepted tasks before handing off. When
+the standalone worker serves a selected pool, it can take work from the fill.
+After `compute leave`, the fill can resume its local offer.
 Repeat an explicit device selection when resuming a saved job.
 
 Single local CPU/GPU selection and `--backend auto` retain automatic shared
@@ -393,6 +412,11 @@ including names beginning with `-` or `@`:
 xchplot2 plan --paths-from destinations.txt
 printf '%s\0' /disk-*/plots | xchplot2 plan --paths0-from -
 ```
+
+JSON reports and saved profiles represent UTF-8 paths as strings. On POSIX,
+a path containing invalid UTF-8 is represented as `{"bytes_hex":"..."}`.
+The hex covers the entire native path. For example, the UTF-8 name `ÿ`
+is a string. A name consisting of the single byte `0xff` is `{"bytes_hex":"ff"}`.
 
 To build the layout, supply the farmer public key and one pool destination.
 The plot seed is generated automatically; `-S "$SEED"` remains available for
@@ -695,6 +719,9 @@ a separate recovery job. Upgrade before losing a drive when possible.
 acquiring construction locks. New jobs use each drive's durable progress record,
 including its observation time and last writer state. `--watch` repeats the
 report; `--inspect` also scans outputs and checks construction metadata.
+`status PLAN` checks that destination metadata belongs to the reviewed job.
+For a fresh preview created and executed by older releases, use
+`status --manifest FILE` if the preview cannot identify its running job.
 `plan --status DIR` and `fill --status DIR` remain supported. Reports include
 completed files and members, pending construction, remaining allowance,
 unavailable destinations and a next action. Available filesystem space is
@@ -789,6 +816,22 @@ Use `plot` to create a new named job, or `fill` to manage a directory layout.
 On Linux, in-place growth requires private data extents. Use
 `cp --reflink=never` when making a copy to grow on a filesystem that supports
 reflinks.
+
+If Chia's harvester loaded the file before growth, check the `group_size`
+for its filename with `chia rpc harvester get_plots`. The hardfork-testnet
+harvester caches the prover by path. A refresh can retain the old member
+count, and a restart can reload the same prover from disk.
+
+- For a completed standalone group, rename it to a previously unused
+  `.gplot` basename in the same plot directory, then run
+  `chia rpc harvester refresh_plots`.
+- For a filename tracked by a saved plot or batch job, keep the original
+  name. Stop the harvester, move `cache/plot_manager_v2.dat` aside under
+  that harvester's Chia root if present, and restart it. Allow time for the
+  harvester to reopen its plots and rebuild its cache.
+
+After the refresh and plot sync finish, confirm the new `group_size` in
+`chia rpc harvester get_plots` and `chia rpc farmer get_harvesters`.
 
 ### Construction and recovery
 
@@ -1316,7 +1359,8 @@ A fresh replot scan includes directories from the selected reader configurations
 and adds explicit destinations, path-list files and `--discover-drives` results.
 Recursive inventory and fresh replot scans accept up to 128 inventory roots.
 They traverse subdirectories on the root's filesystem. Supply mounted child
-filesystems as separate roots.
+filesystems as separate roots. Each mounted child is scanned under its own
+root regardless of the order supplied. An unlisted child mount stops the scan.
 `--discover-farm` enables configuration discovery for ordinary `plan`/`fill` or
 `plan --inventory`; `--no-discover-farm` limits a replot scan to supplied roots.
 Use `--farm-config /path/to/config.yaml /other/reader/root` to include several
@@ -1327,7 +1371,9 @@ it does not configure services or enroll other machines.
 
 Paths are normalized and deduplicated. `--exclude-destination /keep-a /keep-b`
 accepts several exclusions at once, including descendants and filesystem
-aliases. Excluded locations receive no output, scratch or source deletion.
+aliases. On Linux, this includes bind mounts of the excluded directory or a
+subdirectory and mounted filesystems below the exclusion. Excluded locations
+receive no output, scratch or source deletion.
 Their inventoried plots still count toward the active farm's resource demand.
 If automatic resume discovers an ordinary job with an excluded destination
 or a saved scratch grant on an excluded path, `plan` and `fill` stop before
@@ -2404,8 +2450,12 @@ run locally can start or continue that way when the pool cannot supply usable
 work within those limits. After a worker outage, it continues checking for
 workers that can handle the remaining groups. A fill started with an enrolled
 pool keeps its original plot identity through a fallback. With no selected
-pools it keeps its full local construction budget. On a routed network, supply
+pools the full job budget is available for local generation and construction.
+On a routed network, supply
 `compute plotting add-pool --broker HOST:PORT`.
+When `compute plotting add-pool` or `compute join` selects a saved enrollment,
+a new direct broker address must authenticate for that pool before the command
+saves it. An unchanged saved address can be reused while the broker is offline.
 Use `--invitation FILE` for private enrollment. To withdraw a source, use
 `compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
 original worker. The credentials and plotter identity are retained. An explicit
@@ -3201,11 +3251,9 @@ that the worker did not record one; the requested tier is not an assertion
 about the pipeline actually used. `workers_unmeasured` retains the human
 report's lower-bound warning. The second pass is labeled `tmpfs` on Linux,
 `ramdisk` on Windows, or `compute+cache` when it used the output directory.
-Human output and progress go to stderr. The JSON preserves valid UTF-8. Invalid
-filesystem bytes are represented individually as `\u00XX` escapes. Compare
-runs under similar device
-load: concurrent GPU use can change results, and this report does not diagnose
-why a rate changed.
+Human output and progress go to stderr. The output directory follows the
+[JSON path encoding](#grouped-plotting-and-drive-filling). Compare runs under
+similar device load because concurrent GPU use can change the measured rate.
 
 ## Memory requirements
 

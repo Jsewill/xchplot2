@@ -89,4 +89,12 @@ inline uint64_t worker_peak(unsigned k, unsigned threads = 0, unsigned strength 
     return member_peak(k, threads, strength) + (uint64_t{128} << 20);
 }
 
+// Each observation is available host memory plus process RSS. The part of
+// the initial observation outside the physical grant stays reserved.
+inline uint64_t live_worker_budget(uint64_t physical, uint64_t ceiling, uint64_t initial, uint64_t current)
+{
+    uint64_t const reserved = initial - physical;
+    return std::min(ceiling, current - std::min(current, reserved));
+}
+
 } // namespace pos2gpu::cpu

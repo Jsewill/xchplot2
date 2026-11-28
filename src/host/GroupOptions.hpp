@@ -16,6 +16,7 @@ namespace group_grow { struct FarmingProfile; struct WorkerConfig; struct Worker
 
 namespace pos2gpu {
 class ComputeSession;
+class PlottingWorkerIdentity;
 struct GroupLocalDevice
 {
     int device = 0;
@@ -29,6 +30,7 @@ struct GroupComputeOptions
     std::string compute_mode = "auto", pool_directory, pool_server_name, pool_session_owner;
     bool automatic_compute = false, automatic_local_compute = true, pool_owner_explicit = false;
     std::shared_ptr<ComputeSession> compute_session;
+    std::shared_ptr<PlottingWorkerIdentity> plotting_worker_identity;
     std::shared_ptr<group_grow::WorkerIdentityReservation> compute_worker_reservation;
     std::function<void()> compute_admit_session;
     std::function<void(group_grow::WorkerConfig const&)> compute_admit_worker;

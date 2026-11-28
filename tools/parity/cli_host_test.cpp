@@ -357,7 +357,8 @@ int main(int argc, char** argv)
     auto const invalid_utf8 = dir / std::string("byte-\xff");
     std::filesystem::create_directory(invalid_utf8);
     auto const [bytes_code, bytes_report] = capture({"bench", "--config", config.string(), "--out", invalid_utf8.string(), "--json"});
-    assert(bytes_code == 0 && bytes_report.find("byte-\\u00ff") != std::string::npos);
+    assert(bytes_code == 0 && bytes_report.find(R"("output_directory":{"bytes_hex":")") != std::string::npos &&
+        bytes_report.find("627974652dff\"}") != std::string::npos);
 #endif
 
     assert(pos2gpu::plot_runtime_options().check_vram == true);
@@ -540,6 +541,8 @@ int main(int argc, char** argv)
     auto const seeded_entries = last_entries;
     seeded.push_back("--resume");
     assert(capture(seeded).first == 0 && last_entries == seeded_entries);
+    assert(std::filesystem::remove(dir / "seeded.tsv"));
+    assert(capture(seeded).first == 0 && pos2gpu::parse_manifest((dir / "seeded.tsv").string()) == seeded_entries);
     // A fixed seed shares group keys across collections, but their files and
     // default job manifests must remain distinct.
     auto seeded_collection = args;

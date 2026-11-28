@@ -146,6 +146,7 @@ class JsonReader
     std::string_view text_;
     size_t position_ = 0, nodes_ = 0;
     uint64_t memory_limit_, memory_used_, node_limit_;
+    bool native_bytes_ = false;
     void whitespace()
     { while (position_ < text_.size() && (text_[position_] == ' ' || text_[position_] == '\n' || text_[position_] == '\r' || text_[position_] == '\t')) ++position_; }
     char take()
@@ -221,6 +222,24 @@ class JsonReader
             }
         }
     }
+    static void decode_native_text(Json& object)
+    {
+        if (object.fields.size() != 1 || object.fields.begin()->first != "bytes_hex") return;
+        auto& encoded = object.fields.begin()->second;
+        profile_require(encoded.kind == Json::string && encoded.scalar.size() % 2 == 0, "invalid bytes_hex text");
+        auto bytes = std::move(encoded.scalar);
+        for (size_t i = 0; i < bytes.size(); i += 2)
+        {
+            unsigned byte = 0;
+            auto const end = bytes.data() + i + 2;
+            auto const parsed = std::from_chars(bytes.data() + i, end, byte, 16);
+            profile_require(parsed.ec == std::errc{} && parsed.ptr == end, "invalid bytes_hex text");
+            bytes[i / 2] = static_cast<char>(byte);
+        }
+        bytes.resize(bytes.size() / 2);
+        profile_require(!pos2gpu::valid_utf8(bytes), "use a JSON string for UTF-8 text");
+        object = Json{Json::string, std::move(bytes), {}, {}};
+    }
     Json value(unsigned depth)
     {
         profile_require(depth <= 32 && ++nodes_ <= node_limit_, "farming profile JSON exceeds its structure limit");
@@ -239,7 +258,10 @@ class JsonReader
                 whitespace(); auto key = string(); profile_require(consume(':'), "missing farming profile JSON colon");
                 auto child = value(depth + 1);
                 profile_require(result.fields.emplace(std::move(key), std::move(child)).second, "duplicate farming profile JSON key");
-                if (consume('}')) return result;
+                if (consume('}')) {
+                    if (native_bytes_) decode_native_text(result);
+                    return result;
+                }
             } while (consume(','));
             throw std::runtime_error("invalid farming profile JSON object");
         }
@@ -284,6 +306,9 @@ public:
     }
     Json read()
     { auto result = value(0); whitespace(); profile_require(position_ == text_.size(), "trailing farming profile JSON data"); return result; }
+    // xchplot2 documents can encode native byte strings. External RPC uses its own JSON schema.
+    Json read_native()
+    { native_bytes_ = true; return read(); }
 };
 inline std::string read_text(std::istream& in, uint64_t limit)
 {
@@ -315,7 +340,7 @@ inline bool boolean(Json const& value)
 { profile_require(value.kind == Json::boolean, "expected farming profile boolean"); return value.scalar == "true"; }
 inline void quote(std::ostream& out, std::string const& value)
 {
-    pos2gpu::write_json_string(out, value);
+    pos2gpu::write_json_text(out, value);
 }
 inline void validate(FarmingConfig const& config)
 { farming_detail::validate(config, {}); }
@@ -415,12 +440,12 @@ inline FarmingProfile parse_farming_profile(Json const& document)
 inline FarmingProfile read_farming_profile(std::istream& in, uint64_t max_memory_bytes = profile_detail::parsing_memory_bytes)
 {
     using namespace profile_detail;
-    return parse_farming_profile(JsonReader(read_text(in, std::min<uint64_t>(profile_bytes, max_memory_bytes / 4)), max_memory_bytes).read());
+    return parse_farming_profile(JsonReader(read_text(in, std::min<uint64_t>(profile_bytes, max_memory_bytes / 4)), max_memory_bytes).read_native());
 }
 inline std::optional<FarmingProfile> read_replot_farming_profile(std::istream& in, uint64_t max_memory_bytes = profile_detail::parsing_memory_bytes)
 {
     using namespace profile_detail;
-    auto const document = JsonReader(read_text(in, std::min<uint64_t>(profile_bytes, max_memory_bytes / 4)), max_memory_bytes).read();
+    auto const document = JsonReader(read_text(in, std::min<uint64_t>(profile_bytes, max_memory_bytes / 4)), max_memory_bytes).read_native();
     // Resource-only migration inputs do not claim an ordinary reader profile.
     // Their resource policy is validated separately by the migration planner.
     auto const* kind = field(document, "kind");

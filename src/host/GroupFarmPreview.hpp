@@ -86,6 +86,13 @@ struct FarmingPreviewFile
     stream_state::Stamp stamp;
     std::string digest;
 };
+inline std::string const& farming_preview_job_id(FarmingPreviewFile const& file)
+{
+    auto const& id = file.preview.state.job_id;
+    // Fresh previews from older builds carry a zero placeholder. When
+    // starting one now, bind its execution to the checked preview body.
+    return file.preview.source_digest.empty() && id.find_first_not_of('0') == std::string::npos ? file.digest : id;
+}
 inline FarmingPreviewFile load_farming_preview(std::filesystem::path const& path, uint64_t memory_limit,
     FarmingStateLoad mode = FarmingStateLoad::recovery)
 {

@@ -374,6 +374,8 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             auto member = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector, tui) :
                 pool::join_pool(file, directory, pool::JoinMode::AddPool, initial);
             auto defaults = configured_compute_defaults(member.defaults, settings);
+            if (!defaults.broker.empty() && defaults.broker != member.defaults.broker)
+                verify_compute_broker(member, defaults.broker);
             if (defaults != member.defaults) pool::configure_pool(member, defaults);
             pool::set_plotting_source(identity ? *identity : member, member, true);
             std::cout << "Using pool " << member.pool_id << " for plotting on this machine.\n";

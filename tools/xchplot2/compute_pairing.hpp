@@ -10,6 +10,7 @@ group_grow::pool::ComputeDefaults configured_compute_defaults(group_grow::pool::
     std::vector<std::pair<std::string, std::string>> const&);
 int manage_compute_service(std::filesystem::path const&, std::string const& role, std::string const& action, ComputeOutputOptions const&);
 void validate_compute_pool_selector(std::string_view);
+void verify_compute_broker(group_grow::pool::PoolIdentity const&, std::string const& route);
 std::vector<group_grow::pool::PoolIdentity> saved_compute_pools(std::filesystem::path const&);
 group_grow::pool::PoolIdentity selected_worker_pool(group_grow::pool::PoolIdentity const&, std::string const& selector);
 group_grow::pool::PoolChoice pick_compute_pool(group_grow::pool::ComputeDiscovery*,

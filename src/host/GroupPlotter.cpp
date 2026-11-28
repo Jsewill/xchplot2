@@ -196,6 +196,20 @@ std::shared_ptr<group_grow::WorkProgress> progress_activity(std::weak_ptr<Progre
 }
 std::string progress_waits(uint32_t mask);
 #ifdef XCHPLOT2_GROUP_COMMANDS
+std::shared_ptr<group_grow::WorkerIdentityReservation> reserve_plotting_worker(Arguments const& args)
+{
+    bool waiting = false;
+    for (;;)
+    {
+        check_cancel(args);
+        if (!args.plotting_worker_identity->handoff_requested())
+            try { return group_grow::WorkerService::reserve_identity(args.plotting_worker_identity->certificate); }
+            catch (group_grow::WorkerAlreadyRunning const&) {}
+        if (!waiting && !args.quiet) std::cerr << "[compute] Waiting for this machine's current compute reservation.\n";
+        waiting = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+}
 class DashboardPoolBrowser
 {
     std::jthread enrollment_;
@@ -865,6 +879,7 @@ public:
     std::vector<Device> devices;
     std::shared_ptr<group_grow::WorkerIdentityReservation> identity_reservation;
     std::function<bool()> worker_handoff_requested;
+    bool job_owns_reservation = false;
     std::function<void(int, group_grow::WorkerLocalOffer const&)> gpu_health_changed;
     void refresh(Device& lane, uint8_t k, uint8_t strength, unsigned members)
     {
@@ -1053,16 +1068,20 @@ public:
 
     std::unique_ptr<group_grow::WorkerLocalGrant> acquire(Shape shape, group_grow::WorkerCancellation const& cancel, bool wait)
     {
-        while (!try_start())
-        {
-            if (!wait) return {};
-            cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        std::unique_lock lock(mutex_);
         for (;;)
         {
             cancel.check();
-            if (!published_) return {};
+            if (!try_start())
+            {
+                if (!wait) return {};
+                std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue;
+            }
+            std::unique_lock lock(mutex_);
+            if (!published_)
+            {
+                if (!wait || !worker_handoff_requested) return {};
+                released_.wait_until(lock, std::min(cancel.deadline, Clock::now() + std::chrono::milliseconds(50))); continue;
+            }
             for (auto& lane : devices) refresh(lane, shape.k, shape.strength, shape.members);
             auto const now = Clock::now();
             auto const choice = choose(shape, now, available_host_bytes().value_or(host_bytes));
@@ -1102,7 +1121,11 @@ private:
         }
         if (lending_)
         {
-            if (!started_) return false;
+            if (!started_)
+            {
+                if (job_owns_reservation) throw group_grow::WorkerAlreadyRunning();
+                return false;
+            }
             std::vector<Device> retiring;
             {
                 std::lock_guard state(mutex_);
@@ -1115,6 +1138,7 @@ private:
             // machine identity only after all retained buffers are gone.
             for (auto& lane : retiring) lane.service->stop();
             retiring.clear(); identity_reservation.reset(); started_ = false;
+            if (job_owns_reservation) throw group_grow::WorkerAlreadyRunning();
             return false;
         }
         if (started_) return true;
@@ -1378,8 +1402,9 @@ struct Backend
             private_schedule = std::make_shared<PrivateLocalSchedule>(
                 unsigned(args.pool_offer_cpus), args.pool_offer_ram, unsigned(args.pool_offer_slots));
 #ifdef XCHPLOT2_GROUP_COMMANDS
-            if (args.compute_session) private_schedule->worker_handoff_requested =
-                [session=args.compute_session] { return session->worker_handoff_requested(); };
+            if (args.plotting_worker_identity)
+                private_schedule->worker_handoff_requested = [machine=args.plotting_worker_identity] { return machine->handoff_requested(); };
+            private_schedule->job_owns_reservation = bool(args.compute_worker_reservation);
 #endif
         }
         client.acquire_private_generation = [schedule=private_schedule](uint8_t k, uint8_t strength, unsigned members,
@@ -1415,11 +1440,16 @@ struct Backend
         base.max_task_bytes = sum(args.window, args.pool_frame_bytes);
         base.task_timeout_ms = unsigned(args.pool_timeout_ms);
         base.reserve_gpu_probe = [owner=schedule.get()](uint64_t bytes) { return owner->reserve_probe(bytes); };
+        auto certificate = args.pool_cert;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        if (args.plotting_worker_identity) certificate = args.plotting_worker_identity->certificate;
+#endif
         schedule->start_devices([owner=schedule.get(), base=std::move(base), devices=args.generation_devices(),
-            certificate=args.pool_cert, automatic=args.local_devices.empty(), quiet=args.quiet, vram=args.pool_offer_vram,
+            certificate=std::move(certificate), reserved=args.compute_worker_reservation,
+            automatic=args.local_devices.empty(), quiet=args.quiet, vram=args.pool_offer_vram,
             k=uint8_t(identity.params.get_k()), strength=uint8_t(identity.params.get_strength())]
         {
-            auto reservation = certificate.empty() ? nullptr : group_grow::WorkerService::reserve_identity(certificate);
+            auto reservation = reserved || certificate.empty() ? reserved : group_grow::WorkerService::reserve_identity(certificate);
             std::vector<PrivateLocalSchedule::Device> lanes;
             lanes.reserve(devices.size());
             uint64_t standing = 0, minimum_task = 0, remaining_vram = vram;
@@ -1801,7 +1831,37 @@ struct Backend
     group_grow::GenerationHistory generation_history;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     std::unique_ptr<group_grow::GpuProducer> gpu;
+    std::optional<std::pair<int, int>> gpu_shape;
 #endif
+
+    bool different_gpu_shape(Identity const& identity) const
+    {
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        return gpu_shape && *gpu_shape != std::pair<int, int>{identity.params.get_k(), identity.params.get_strength()};
+#else
+        (void)identity;
+        return false;
+#endif
+    }
+
+    void release_gpu_shape(Identity const& identity)
+    {
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        if (different_gpu_shape(identity))
+        {
+            if (gpu)
+            {
+                gpu->release_host_output();
+                gpu.reset();
+                fallback_retained = group_grow::GpuProducer::runtime_host_allowance_bytes();
+            }
+            gpu_shape.reset();
+            mode = "idle"; tier.clear(); fallback.clear();
+        }
+#else
+        (void)identity;
+#endif
+    }
 
     static void report_compact_cpu(uint16_t index, group_grow::CpuTime const& cpu, bool profile)
     {
@@ -1832,6 +1892,13 @@ struct Backend
 
     void initialize(Arguments const& args, Identity const& identity, uint64_t fixed, bool fixture, bool input = false)
     {
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        // Native GPU buffers can outlive a member. Retire the whole backend at
+        // the next admission before another process starts its worker.
+        if (args.compute_worker_reservation && !has_compute(args) && args.plotting_worker_identity &&
+            args.plotting_worker_identity->handoff_requested()) throw group_grow::WorkerAlreadyRunning();
+#endif
+        release_gpu_shape(identity);
         if (mode != "idle")
         {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -1854,6 +1921,7 @@ struct Backend
         // CPU fallback path as well.
         try
         {
+            gpu_shape.emplace(identity.params.get_k(), identity.params.get_strength());
             group_grow::GpuProducerOptions options;
             options.device_id = args.gpu_device_id();
             if (options.device_id < 0) options.device_id = pos2gpu::default_gpu_device();
@@ -1893,7 +1961,9 @@ struct Backend
     }
     unsigned cpu_threads(Arguments const& args) const
     {
-        auto const threads = cpu_scheduler ? cpu_scheduler->workers() : unsigned(args.workers);
+        auto threads = cpu_scheduler ? cpu_scheduler->workers() : unsigned(args.workers);
+        if (args.plotting_worker_identity && !has_compute(args) && args.pool_offer_cpu_limit)
+            threads = unsigned(std::min<uint64_t>(threads, args.pool_offer_cpu_limit));
         return args.producer_cpu_affinity.empty() ? threads : std::min(threads, unsigned(args.producer_cpu_affinity.size()));
     }
     uint64_t generation_peak(Identity const& identity, Arguments const& args, bool borrow = false) const
@@ -1996,7 +2066,10 @@ struct Backend
         require(mode == "cpu", "member producer was not initialized");
         unsigned const threads = cpu_threads(args);
         require(threads, "CPU producer has no plotting CPU allowance");
-        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), threads, [&] { check_cancel(args); });
+        // The native producer normally owns the full CPU gate for one member.
+        // Keep that admission when a saved offer gives it fewer working threads.
+        auto const grant = cpu_scheduler && args.plotting_worker_identity && args.pool_offer_cpu_limit ? cpu_scheduler->workers() : threads;
+        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), grant, [&] { check_cancel(args); });
 #ifdef XCHPLOT2_GROUP_COMMANDS
         std::optional<pos2gpu::ScopedThreadAffinity> affinity;
         if (!args.producer_cpu_affinity.empty())
@@ -3420,7 +3493,7 @@ struct PublishedRetirements
 std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
     fs::path const& path, Output& output, uint64_t memory_limit, RetiredPublicationResolver const& published = {},
     std::optional<bool> metadata_layout = {}, std::span<group_grow::ConstructionPathBinding const> path_bindings = {},
-    std::span<fs::path const> excluded_destinations = {})
+    group_grow::FarmingPathExclusions const& exclusions = group_grow::FarmingPathExclusions{})
 {
     output.auxiliary = output.auxiliary_allocated = output.retired = output.retired_allocated = output.reservation = 0;
     std::optional<group_grow::ExternalEngine::Inspection> active;
@@ -3458,8 +3531,8 @@ std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
                 file_io::path_text(entry.path()), *alias, memory_limit - held, path_bindings);
         else saved = group_grow::ExternalEngine::inspect_retired(file_io::path_text(path), file_io::path_text(entry.path()), memory_limit - held, path_bindings);
         if (!saved) continue;
-        if (!excluded_destinations.empty()) for (auto const& grant : saved->scratch)
-            require(!group_grow::farming_path_excluded(file_io::native_path(grant.directory), excluded_destinations),
+        if (!exclusions.empty()) for (auto const& grant : saved->scratch)
+            require(!exclusions.contains(file_io::native_path(grant.directory)),
                 "excluded destination owns scratch for a saved farming output: " + grant.directory);
         uint64_t const charge = std::max(saved->metadata_reserved_bytes, saved->metadata_occupied_bytes);
         output.auxiliary = sum(output.auxiliary, charge);
@@ -5318,7 +5391,7 @@ bool prepare_successor(GroupSuccessor& next, Arguments const& args, Backend& bac
     std::shared_ptr<group_grow::CodecScheduler> const& cpu_scheduler = {}, uint64_t receive_task_bytes = 0,
     std::vector<group_grow::ConstructionPathBinding> const& bindings = {}, long double receive_rate = 0)
 {
-    if (!workers || !next.maximum || !next.capacity ||
+    if (!workers || !next.maximum || !next.capacity || backend.different_gpu_shape(next.requested) ||
         (args.construction != "auto" && args.construction != "external") ||
         !group_prefetch_enabled(args, backend)) return false;
     file_io::Stat target{};
@@ -6464,6 +6537,10 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         backend->single_publications.publish(metrics.members, group_grow::elapsed_ns(publication_start), comparable_publication);
 #endif
     progress.finish();
+    if (newly_published && args.command == "grow" && !args.quiet && !args.json)
+        std::cerr << "[grow] If Chia already loaded this file, check its group_size with chia rpc harvester get_plots. "
+            "If stale, stop the harvester, move its cache/plot_manager_v2.dat aside, and restart it. "
+            "For a standalone file, you can also rename it to an unused .gplot basename and run chia rpc harvester refresh_plots.\n";
     metrics.scratch_released = engine.scratch_cleanup_complete;
     metrics.scratch_peak_bytes = engine.peak_scratch_bytes;
     static_cast<group_grow::Stats&>(metrics) = engine.stats();
@@ -6651,7 +6728,7 @@ void print_metrics(Arguments const& args, Metrics const& metrics, Backend const&
         auto const p=args.dashboard_job->progress();
         std::cout << ",\"construction_choice_reason\":";
         if (metrics.construction_selected.empty()) std::cout << "null";
-        else pos2gpu::write_json_string(std::cout, group_grow::construction_reason(metrics.construction_choice.reason));
+        else pos2gpu::write_json_text(std::cout, group_grow::construction_reason(metrics.construction_choice.reason));
         if (metrics.construction_choice.prior_samples)
             std::cout << ",\"construction_prior_samples\":" << metrics.construction_choice.prior_samples
                 << ",\"construction_prior_oldest_utc_seconds\":" << metrics.construction_choice.prior_oldest_utc;
@@ -6667,7 +6744,7 @@ void print_metrics(Arguments const& args, Metrics const& metrics, Backend const&
         { std::cout << ",\"completion_forecast\":"; prediction->json(std::cout); }
     }
     std::cout << ",\"devices_requested\":";
-    pos2gpu::write_json_string(std::cout, args.devices);
+    pos2gpu::write_json_text(std::cout, args.devices);
     std::cout << ",\"controller_wait_seconds\":{";
     for (size_t i = 0; i < controller_wait_names.size(); ++i)
     {
@@ -6732,7 +6809,7 @@ void print_metrics(Arguments const& args, Metrics const& metrics, Backend const&
                       << ",\"pool_codec_input_bytes\":" << remote.input_bytes.load()
                       << ",\"pool_codec_output_bytes\":" << remote.output_bytes.load();
             std::cout << ",\"pool_codec_last_failure\":";
-            pos2gpu::write_json_string(std::cout, backend.pool_remote->last_failure());
+            pos2gpu::write_json_text(std::cout, backend.pool_remote->last_failure());
         }
         if (backend.pool_client)
         {
@@ -9196,12 +9273,12 @@ FarmingJob farming_arguments(Arguments& args)
             if (saved.version >= 8 && saved.capacity_fill) job.policy_changed = true;
         }
         rebind_farming_directories(job, requested);
-        if (!args.excluded_destinations.empty()) for (size_t i = 0; i < job.directories.size(); ++i)
+        group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
+        if (!exclusions.empty()) for (size_t i = 0; i < job.directories.size(); ++i)
         {
             auto const& directory = job.directories[i];
             auto const original = file_io::native_path(saved.directories[i].directory);
-            require(!group_grow::farming_path_excluded(directory, args.excluded_destinations) &&
-                (directory == original || !group_grow::farming_path_excluded(original, args.excluded_destinations)),
+            require(!exclusions.contains(directory) && (directory == original || !exclusions.contains(original)),
                 "excluded destination belongs to the saved farming job: " + file_io::path_text(directory));
         }
         if (!metadata_layout)
@@ -9781,6 +9858,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     std::vector<std::unique_ptr<DirectoryLock>> held_locks = {})
 {
     auto run = std::make_unique<FarmingRun>();
+    group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
     require(!job.saved || !job.policy_changed || group_grow::farming_member_count(*job.saved),
         "retired farming job has no policy writer; plan a new ordinary job for future allocation");
     if (job.saved) run->state = *job.saved;
@@ -9921,7 +9999,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             output_auxiliary(group_output_path(directories[i], lane.outputs[ordinal]), lane.outputs[ordinal], args.max_ram - run->metadata,
                 [&](fs::path const& original, fs::path const& requested) -> std::optional<group_grow::ExternalEngine::PublishedTarget>
                 { return job.saved ? retired_farming_publication(*job.saved, original, keys, requested, nullptr, legacy_metadata, directories) : std::nullopt; },
-                legacy_metadata, run->construction_bindings(i), args.excluded_destinations);
+                legacy_metadata, run->construction_bindings(i), exclusions);
             allocated[devices[i].filesystem] = sum(allocated[devices[i].filesystem],
                 sum(lane.outputs[ordinal].allocated, lane.outputs[ordinal].auxiliary_allocated));
         }
@@ -9957,9 +10035,13 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         run->state.config = farming_configuration(args);
         group_grow::set_farming_state_profile(run->state, farming_profile(args, run->state.config));
         run->state.fingerprint = keys ? farming_fingerprint(*keys) : std::string(64, '0');
-        std::array<uint8_t, 32> id{};
-        if (!args.plan_only) pos2gpu::read_random_bytes(id.data(), id.size());
-        run->state.job_id = group_tools::hex(id);
+        if (job.preview) run->state.job_id = group_grow::farming_preview_job_id(*job.preview);
+        else
+        {
+            std::array<uint8_t, 32> id{};
+            if (!args.plan_only || !args.save_plan.empty()) pos2gpu::read_random_bytes(id.data(), id.size());
+            run->state.job_id = group_tools::hex(id);
+        }
         run->state.seed = args.seed.value_or(std::string(64, '0'));
         run->state.seed_owner = args.seed_owner.value_or(args.pool_broker.empty() ? "" : args.pool_owner);
         run->state.farmer = keys ? group_tools::hex(keys->farmer) : std::string(96, '0');
@@ -10629,7 +10711,7 @@ void save_farming_review(Arguments const& args, FarmingJob const& job, FarmingRu
 }
 std::string json_string(std::string_view value)
 {
-    std::ostringstream out; pos2gpu::write_json_string(out, value); return out.str();
+    std::ostringstream out; pos2gpu::write_json_text(out, value); return out.str();
 }
 using FarmingUpdateMailbox = group_grow::FarmingUpdateMailbox;
 void farming_update_arguments(Arguments& args, group_grow::FarmingUpdate const& update, fs::path const& manifest,
@@ -10897,7 +10979,7 @@ void replot_destination_coverage(Arguments const& args, group_grow::farm::FarmIn
         require(retained < limits.memory_bytes / 2, "destination coverage index exceeds its bounded memory grant");
         require(catalog.emplace(path, index).second, "destination inventory contains duplicate path aliases");
     }
-    std::array<fs::path, 1> const roots{root_path}; auto observed = scan_farm_inventory(roots, limits);
+    std::array<fs::path, 1> const roots{root_path}; auto observed = scan_farm_inventory(roots, limits, inventory.roots);
     require(sum(retained, farm_inventory_memory(observed)) < limits.memory_bytes,
         "destination coverage scan exceeds its bounded memory grant");
     std::set<size_t> checked_roots;
@@ -10975,7 +11057,7 @@ std::optional<group_grow::farm::Profile> replot_setup_resources(Arguments const&
     using namespace group_grow; using namespace group_grow::farm; using namespace group_grow::profile_detail;
     if (args.farming_profile_path.empty()) return {};
     auto file = replot_text_file(args.farming_profile_path);
-    auto const document = JsonReader(read_text(file, std::min(profile_byte_limit, args.max_ram / 64)), args.max_ram / 16).read();
+    auto const document = JsonReader(read_text(file, std::min(profile_byte_limit, args.max_ram / 64)), args.max_ram / 16).read_native();
     if (field(document, "farm_resources") || (field(document, "schema") && field(document, "resources") && field(document, "workloads")))
     {
         auto profile = parse_profile(document);
@@ -11112,7 +11194,7 @@ group_grow::farm::FarmInventory inspect_farm_inventory(Arguments const& args)
     {
         auto file = replot_text_file(args.farming_profile_path);
         auto const object = group_grow::profile_detail::JsonReader(group_grow::profile_detail::read_text(file,
-            std::min(profile_byte_limit, args.max_ram / 64)), args.max_ram / 16).read();
+            std::min(profile_byte_limit, args.max_ram / 64)), args.max_ram / 16).read_native();
         if (group_grow::profile_detail::field(object, "farming_profile"))
         {
             auto profile_file = replot_text_file(args.farming_profile_path);
@@ -12261,11 +12343,12 @@ ReplotInputs make_replot_review(Arguments const& args)
     require(retained_selection < args.max_ram / 2,
         "migration source selection and retained inventory exceed --max-host-ram");
     std::vector<uint64_t> candidates; candidates.reserve(result.inventory.plots.size()); auto const source_roots = replot_source_roots(args, result.inventory);
+    FarmingPathExclusions const exclusions(args.excluded_destinations);
     for (size_t index = 0; index < result.inventory.plots.size(); ++index)
     {
         auto const& plot = result.inventory.plots[index];
         auto const path = file_io::native_path(result.inventory.roots.at(plot.root).path) / file_io::native_path(plot.relative_path);
-        if (source_roots.at(plot.root) && replot_source_candidate(plot) && !farming_path_excluded(path, args.excluded_destinations))
+        if (source_roots.at(plot.root) && replot_source_candidate(plot) && !exclusions.contains(path))
             candidates.push_back(index);
     }
     require(!candidates.empty(), "selected inventory roots have no supported PoS1 retirement candidates");
@@ -14031,29 +14114,47 @@ int print_farming_status_once(Arguments args)
     if (!args.from_plan.empty())
     {
         auto const preview = group_grow::load_farming_preview(args.from_plan, args.max_ram);
-        bool available = true;
+        expected_job = group_grow::farming_preview_job_id(preview);
+        bool available = true, other_job = false;
+        struct Member { std::string const& directory; bool available; char const* status; char const* reason; };
+        std::vector<Member> members;
         for (auto const& d : preview.preview.state.directories)
         {
             auto const directory = file_io::native_path(d.directory);
             if (!fs::is_directory(directory) || group_grow::farming_directory_identity(directory) != d.directory_identity)
-            { available = false; continue; }
-            auto const path = group_grow::farming_metadata_path(directory, "grow-farm.plan");
-            if (fs::exists(path) || fs::exists(file_io::native_path(file_io::path_text(path) + ".next")))
-            { args.target = directory; break; }
+            { available = false; members.push_back({d.directory, false, "unavailable", "saved destination is missing or replaced"}); continue; }
+            auto const metadata = group_grow::farming_metadata_path(directory, "grow-farm.plan");
+            bool matching = false, different = false;
+            for (auto const& path : {metadata, file_io::native_path(file_io::path_text(metadata) + ".next")})
+            {
+                if (!fs::exists(path)) continue;
+                if (group_grow::load_farming_state(path, args.max_ram).job_id == expected_job) matching = true;
+                else different = true;
+            }
+            if (matching) args.target = directory;
+            other_job = other_job || different;
+            if (different) members.push_back({d.directory, true, "different-job", "destination metadata belongs to a different job identity"});
+            else if (matching) members.push_back({d.directory, true, "matching-job", "saved job identity matches this preview"});
+            else members.push_back({d.directory, true, preview.preview.source_digest.empty() ? "not-started" : "unavailable",
+                "no saved member metadata was found"});
         }
-        if (args.target.empty())
+        if (args.target.empty() || other_job)
         {
-            bool const unstarted = available && preview.preview.source_digest.empty();
+            bool const unstarted = available && !other_job && preview.preview.source_digest.empty();
             auto const status = unstarted ? "not-started" : "unavailable";
-            auto const next = unstarted ? "fill PLAN" : "mount a saved destination and restore its job metadata before resuming";
-            StatusDiagnosis diagnosis{status, unstarted ? "no started farm metadata was found" : "saved member metadata is unavailable",
+            auto const next = other_job ? "inspect the intended job with status --manifest FILE" :
+                unstarted ? "fill PLAN" : "mount a saved destination and restore its job metadata before resuming";
+            StatusDiagnosis diagnosis{status, other_job ? "destination metadata belongs to a different job identity than this preview" :
+                unstarted ? "no started farm metadata was found" : "saved member metadata is unavailable",
                 "the saved preview's farm", "saved preview and current destination identity observations",
                 "coordinator, construction and live compute availability", next, !unstarted};
             auto compute_args = args; compute_args.max_ram = args.max_ram / 8;
             auto compute = inspect_status_compute(compute_args, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.status_timeout_ms));
             if (args.dashboard)
             {
-                args.dashboard->observe(status_dashboard(diagnosis,compute));
+                auto frame = status_dashboard(diagnosis,compute);
+                for (auto const& member : members) frame.add(group_grow::DashboardFrame::overview, member.directory, member.reason);
+                args.dashboard->observe(frame);
                 if (!args.json) return unstarted && compute.complete ? 0 : 2;
             }
             if (args.json) std::cout << "{\"farming_status\":true,\"read_only\":true,\"inspection_complete\":"
@@ -14062,10 +14163,17 @@ int print_farming_status_once(Arguments args)
             print_status_diagnosis(std::cout, diagnosis, args.json);
             if (args.json) std::cout << ",\"compute\":";
             print_status_compute(std::cout, compute, args.json);
-            if (args.json) std::cout << "}\n";
+            if (args.json) std::cout << ",\"destinations\":[";
+            for (auto const& member : members)
+            {
+                if (args.json) std::cout << (&member == members.data() ? "" : ",") << "{\"directory\":" << json_string(member.directory)
+                    << ",\"available\":" << (member.available ? "true" : "false") << ",\"status\":" << json_string(member.status)
+                    << ",\"reason\":" << json_string(member.reason) << '}';
+                else std::cout << member.directory << "  " << member.status << "  " << member.reason << '\n';
+            }
+            if (args.json) std::cout << "]}\n";
             return unstarted && compute.complete ? 0 : 2;
         }
-        if (!preview.preview.source_digest.empty()) expected_job = preview.preview.state.job_id;
         args.from_plan.clear();
     }
     auto job = farming_arguments(args);
@@ -16493,6 +16601,14 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             }
             return blocked(reason);
         };
+        // Keep one GPU allocation on the generation thread. Let all consumers
+        // of the current shape (including borrowed raw output) retire before
+        // pricing a different shape or replacing the producer.
+        if (backend->different_gpu_shape(d.requested))
+        {
+            if (active) return admission_blocked(ControllerWait::generation_order);
+            backend->release_gpu_shape(d.requested);
+        }
         require(!farm || !farm->scratch_grants_frozen || args.construction != "external" || d.scratch || d.guard,
             "fresh temporary scratch requires every outstanding farming writer grant to be accounted for; "
             "restore the saved members or use --construction auto for ordinary in-file construction");
@@ -18310,7 +18426,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             return other->writer == d.writer && other->ready.valid() && other->pending &&
                 ((ram_rollover && other.get() == &d) || other->pending->packing());
         });
-        if (packing == destinations.end()) return false;
+        if (packing == destinations.end() || backend->different_gpu_shape(identity)) return false;
         if (std::any_of(destinations.begin(), destinations.end(), [](auto const& other)
             { return other->pending && other->pending->lease.active(); })) return false;
         auto const done = [&]
@@ -20598,7 +20714,7 @@ void apply_replot_local_bindings(Arguments& args, group_grow::ReplotLocalBinding
     if (local.policy_digest == policy_digest) args.replot_local_destination_temp = local.destination_temp;
     if (!local.compute_settings.empty())
     {
-        auto const document = group_grow::profile_detail::JsonReader(local.compute_settings, args.max_ram / 8).read();
+        auto const document = group_grow::profile_detail::JsonReader(local.compute_settings, args.max_ram / 8).read_native();
         if (pos2gpu::apply_group_compute_settings(args, document)) pos2gpu::configure_group_compute(args);
     }
 }
@@ -20673,6 +20789,8 @@ std::string status_service_issue(std::string_view reason, bool deadline)
     // retain a concrete next step without publishing child exception text.
     if (deadline || reason.find("deadline") != reason.npos || reason.find("timeout") != reason.npos)
         return "reader/service probe exhausted the overall live inspection budget";
+    if (reason == group_grow::farm::adapter_detail::process_memory_shortage)
+        return group_grow::farm::adapter_detail::process_memory_shortage;
     if (reason.find("config") != reason.npos) return "selected reader configuration changed or is unavailable";
     for (auto const* role : {"harvester", "farmer", "full_node", "solver"})
         if (reason.find(std::string("native ") + role + " RPC") != reason.npos)
@@ -20705,8 +20823,13 @@ StatusServiceObservation inspect_status_replot_services(Arguments const& supplie
     auto issue = [&](std::string const& reason)
     {
         result.complete = false; result.diagnosis.blocking = true;
-        if (result.diagnosis.condition.empty()) result.diagnosis.condition = reason;
-        result.diagnosis.next = "restore the selected installed reader, configuration and farming services, then retry status --live; use --revalidate if the reviewed reader or service binding intentionally changed";
+        if (result.diagnosis.condition.empty())
+        {
+            result.diagnosis.condition = reason;
+            result.diagnosis.next = reason == adapter_detail::process_memory_shortage ?
+                "increase --max-host-ram and retry status --live" :
+                "restore the selected installed reader, configuration and farming services, then retry status --live; use --revalidate if the reviewed reader or service binding intentionally changed";
+        }
     };
     try
     {
@@ -24826,6 +24949,9 @@ int run_farming(Arguments args)
             }
             if (execution.automatic_compute && work)
                 execution.compute_session = std::make_shared<pos2gpu::ComputeSession>(execution);
+            else if (work && execution.plotting_worker_identity && execution.pool_broker.empty())
+                // Reserve native and private producers before starting any member deadlines.
+                execution.compute_worker_reservation = reserve_plotting_worker(execution);
 #endif
             using group_grow::farm::LocalFarmingService;
             std::unique_ptr<LocalFarmingService> monitor;
@@ -24867,6 +24993,13 @@ int run_farming(Arguments args)
         }
         catch (Interrupted const&)
         { if (!noticed->load() || (cancelled && cancelled())) throw; interrupted = true; }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        catch (group_grow::WorkerAlreadyRunning const&)
+        {
+            if (!execution.compute_worker_reservation || !execution.plotting_worker_identity) throw;
+            interrupted = true;
+        }
+#endif
         catch (std::exception const& error)
         {
             if (try_other_compute)
@@ -24927,7 +25060,7 @@ int run_farming(Arguments args)
         // Keep a connected coordinator in charge while a queued update is
         // published or refused. Reuse locks only for the same complete set of lanes.
         if (!missing && farm->bound_directories == bindings) held_locks = std::move(farm->locks);
-        execution.compute_session.reset(); farm.reset();
+        execution.compute_session.reset(); execution.compute_worker_reservation.reset(); farm.reset();
         auto current_bindings = farming_runtime_bindings(*watched, bindings, discovery_scopes, cancelled);
         check_cancel(args);
         auto now = available(*watched, current_bindings);
@@ -25149,8 +25282,9 @@ void discover_farm_destinations(Arguments& args)
         for (auto const& path : found.selected) add(path);
     }
     args.inventory_roots = roots;
-    std::erase_if(roots, [&](auto const& path) { return farming_path_excluded(path, args.excluded_destinations); });
-    std::erase_if(args.temporary, [&](auto const& path) { return farming_path_excluded(path, args.excluded_destinations); });
+    FarmingPathExclusions const exclusions(args.excluded_destinations);
+    std::erase_if(roots, [&](auto const& path) { return exclusions.contains(path); });
+    std::erase_if(args.temporary, [&](auto const& path) { return exclusions.contains(path); });
     require(!roots.empty() || (args.inventory && !args.inventory_roots.empty()),
         !configured && args.excluded_destinations.empty() ?
             "no eligible drives found; inspect plan --verbose or provide destination directories" :
@@ -25211,17 +25345,18 @@ int run(Arguments const& supplied)
                 require(std::any_of(saved.review.farm.directories.begin(), saved.review.farm.directories.end(), [&](auto const& directory)
                 { return group_grow::farming_directory_identity(selected) == directory.directory_identity; }),
                     "supplied directories do not all belong to the saved migration job");
+            group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
             for (auto const& directory : saved.review.farm.directories)
-                require(!group_grow::farming_path_excluded(file_io::native_path(directory.directory), args.excluded_destinations),
+                require(!exclusions.contains(file_io::native_path(directory.directory)),
                     "a saved migration destination is excluded; resume its original selection or revalidate the job");
             for (auto const& path : saved.review.scratch_directories)
-                require(!group_grow::farming_path_excluded(file_io::native_path(path), args.excluded_destinations),
+                require(!exclusions.contains(file_io::native_path(path)),
                     "saved migration scratch is excluded; resume its original selection or revalidate the job");
             for (auto index : saved.review.sources)
             {
                 auto const& plot = saved.inventory.plots.at(size_t(index));
-                require(!group_grow::farming_path_excluded(file_io::native_path(saved.inventory.roots.at(plot.root).path) /
-                    file_io::native_path(plot.relative_path), args.excluded_destinations),
+                require(!exclusions.contains(file_io::native_path(saved.inventory.roots.at(plot.root).path) /
+                    file_io::native_path(plot.relative_path)),
                     "a saved migration source is excluded; resume its original selection or revalidate the job");
             }
             args.target.clear(); args.destinations.clear(); args.replot = false; break;

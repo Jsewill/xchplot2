@@ -5,6 +5,7 @@
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeSession.hpp"
 #include "host/ComputeWorker.hpp"
+#include "host/Json.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iostream>
@@ -28,14 +29,7 @@ unsigned number(std::string_view value, std::string const& option)
 }
 void string(std::string_view value)
 {
-    std::cout << '"';
-    for (unsigned char c : value)
-    {
-        if (c == '"' || c == '\\') std::cout << '\\' << c;
-        else if (c < 32) std::cout << "\\u00" << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
-        else std::cout << c;
-    }
-    std::cout << '"';
+    pos2gpu::write_json_text(std::cout, value);
 }
 void resources(pool::Resources const& value)
 {

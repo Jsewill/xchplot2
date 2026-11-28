@@ -1294,7 +1294,7 @@ inline ResourcePreparation prepare_resource_declarations(Profile const& profile)
 inline void write_resource_preparation_json(std::ostream& out, ResourcePreparation const& value)
 {
     validate_resource_preparation(value);
-    auto quote = [&](std::string const& text) { pos2gpu::write_json_string(out, text); };
+    auto quote = [&](std::string const& text) { pos2gpu::write_json_text(out, text); };
     out << "{\"assessment_required\":true,\"facts\":["; bool comma = false;
     for (auto const& fact : value.facts)
     {
@@ -1358,7 +1358,7 @@ inline void write_demands(std::ostream& out, std::vector<Demand> const& demands)
     out << '['; bool comma = false;
     for (auto const& d : demands)
     {
-        if (comma) out << ','; comma = true; out << "{\"resource\":"; pos2gpu::write_json_string(out, d.resource);
+        if (comma) out << ','; comma = true; out << "{\"resource\":"; pos2gpu::write_json_text(out, d.resource);
         out << ",\"resident_units\":" << d.resident_units << ",\"transient_units\":" << d.transient_units
             << ",\"reserved_units\":" << d.reserved_units << ",\"required_units\":" << d.required_units
             << ",\"work_us\":" << d.work_us << ",\"blocking_us\":" << d.blocking_us
@@ -1447,7 +1447,7 @@ inline NativeEnvelope parse_native(profile_detail::Json const& object)
 }
 inline void write_native(std::ostream& out, NativeEnvelope const& n)
 {
-    auto quote = [&](std::string const& s) { pos2gpu::write_json_string(out, s); };
+    auto quote = [&](std::string const& s) { pos2gpu::write_json_text(out, s); };
     out << "{\"bounded\":" << (n.bounded ? "true" : "false") << ",\"scope_complete\":" << (n.scope_complete ? "true" : "false")
         << ",\"covers_future_filter\":" << (n.covers_future_filter ? "true" : "false")
         << ",\"phase_totals_include_controller\":" << (n.phase_totals_include_controller ? "true" : "false")
@@ -1456,7 +1456,7 @@ inline void write_native(std::ostream& out, NativeEnvelope const& n)
     if (!n.service_hosts.empty())
     {
         out << ",\"service_hosts\":{"; bool comma = false;
-        for (auto const& [role, host] : n.service_hosts) { if (comma) out << ','; comma = true; quote(role); out << ':'; quote(host); }
+        for (auto const& [role, host] : n.service_hosts) { if (comma) out << ','; comma = true; pos2gpu::write_json_key(out, role); quote(host); }
         out << '}';
     }
     out << ",\"gpu_compute_resource\":"; quote(n.gpu_compute_resource); out << ",\"gpu_memory_resource\":"; quote(n.gpu_memory_resource);
@@ -1571,7 +1571,7 @@ inline Profile read_profile(std::istream& input, uint64_t max_memory_bytes = pro
 {
     resource_detail::require(max_memory_bytes >= 4096, "mixed farm profile parsing grant is too small");
     auto const text = profile_detail::read_text(input, std::min(profile_byte_limit, max_memory_bytes / 8));
-    auto const object = profile_detail::JsonReader(text, max_memory_bytes / 2).read();
+    auto const object = profile_detail::JsonReader(text, max_memory_bytes / 2).read_native();
     auto result = parse_profile(object);
     resource_detail::require(profile_memory(result) <= max_memory_bytes / 4, "mixed farm profile exceeds its retained memory grant");
     return result;
@@ -1865,7 +1865,7 @@ inline std::vector<RankedVictim> rank_victims(Profile const& profile, Stage cons
 inline void write_profile_json(std::ostream& out, Profile const& profile)
 {
     resource_detail::validate(profile);
-    auto quote = [&](std::string const& s) { pos2gpu::write_json_string(out, s); };
+    auto quote = [&](std::string const& s) { pos2gpu::write_json_text(out, s); };
     out << "{\"schema\":" << (profile.adaptive ? adaptive_resource_schema : resource_schema);
     if (profile.adaptive) out << ",\"policy\":\"adaptive\"";
     out << ",\"source\":"; quote(profile.source);
@@ -1916,7 +1916,7 @@ inline void write_profile_json(std::ostream& out, Profile const& profile)
 }
 inline void write_assessment_json(std::ostream& out, Assessment const& result)
 {
-    auto quote = [&](std::string const& s) { pos2gpu::write_json_string(out, s); };
+    auto quote = [&](std::string const& s) { pos2gpu::write_json_text(out, s); };
     out << "{\"feasible\":" << (result.feasible ? "true" : "false")
         << ",\"assessment\":\"" << (result.adaptive ? "adaptive-allocation-limits" : "conditional-declared-envelopes")
         << "\",\"foreign_queues_controlled\":false,\"gpu_preemption_guaranteed\":false"
@@ -1936,7 +1936,7 @@ inline void write_assessment_json(std::ostream& out, Assessment const& result)
             << ",\"serialized_work_us\":" << m.serialized_work_us << ",\"blocking_us\":" << m.blocking_us << ",\"drain_us\":" << m.drain_us
             << ",\"period_us\":" << m.period_us << ",\"deadline_us\":" << m.deadline_us << ",\"worst_stages\":{";
         bool stage_comma = false;
-        for (auto const& [field, stage] : m.worst_stages) { if (stage_comma) out << ','; stage_comma = true; quote(field); out << ':'; quote(stage); }
+        for (auto const& [field, stage] : m.worst_stages) { if (stage_comma) out << ','; stage_comma = true; pos2gpu::write_json_key(out, field); quote(stage); }
         out << "}}";
     }
     out << "]}";

@@ -80,7 +80,7 @@ inline void write_group_compute_settings(std::ostream& out, GroupOptions const& 
     for (auto const& [key, value] : args.compute_settings)
     {
         if (comma) out << ','; comma = true;
-        write_json_string(out, key); out << ':'; write_json_string(out, value);
+        write_json_key(out, key); write_json_text(out, value);
     }
     out << "}}";
 }

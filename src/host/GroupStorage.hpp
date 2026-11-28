@@ -770,26 +770,11 @@ struct FarmingDestinationDiscovery
     std::vector<std::pair<std::filesystem::path, std::string>> skipped;
 };
 
-inline bool farming_path_excluded(std::filesystem::path const& path,
-    std::span<std::filesystem::path const> exclusions)
+template<typename Visit>
+inline void visit_farming_mounts(std::istream& mounts, Visit visit)
 {
-    auto const absolute = std::filesystem::absolute(path).lexically_normal();
-    auto const canonical = std::filesystem::weakly_canonical(absolute);
-    for (auto const& excluded : exclusions)
-        if (farming_mount_within(absolute, std::filesystem::absolute(excluded).lexically_normal()) ||
-            farming_mount_within(canonical, std::filesystem::weakly_canonical(excluded))) return true;
-    return false;
-}
-
-inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& mounts,
-    std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr)
-{
-    std::vector<std::filesystem::path> paths;
-    for (std::string line; std::getline(mounts, line);)
+    auto decode = [](std::string const& mount)
     {
-        std::istringstream row(line);
-        std::string id, parent, device, root, mount, options;
-        if (!(row >> id >> parent >> device >> root >> mount >> options)) continue;
         std::string decoded;
         for (size_t i = 0; i < mount.size(); ++i)
         {
@@ -802,13 +787,143 @@ inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& moun
             }
             else decoded.push_back(mount[i]);
         }
-        auto path = file_io::native_path(decoded);
-        if (options == "rw" || options.starts_with("rw,")) paths.push_back(std::move(path));
-        else if (skipped) skipped->emplace_back(std::move(path), "read-only mount");
+        return file_io::native_path(decoded);
+    };
+    for (std::string line; std::getline(mounts, line);)
+    {
+        std::istringstream row(line);
+        uint64_t id, parent; std::string device, root, mount, options;
+        require(bool(row >> id >> parent >> device >> root >> mount >> options), "cannot parse mounted filesystem list");
+        visit(id, parent, device, decode(root), decode(mount), options);
     }
     require(!mounts.bad(), "cannot read mounted filesystem list");
+}
+inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& mounts,
+    std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr)
+{
+    std::vector<std::filesystem::path> paths;
+    visit_farming_mounts(mounts, [&](auto, auto, auto const&, auto const&, auto path, auto const& options)
+    {
+        if (options == "rw" || options.starts_with("rw,")) paths.push_back(std::move(path));
+        else if (skipped) skipped->emplace_back(std::move(path), "read-only mount");
+    });
     return paths;
 }
+
+class FarmingPathExclusions
+{
+    using Path = std::filesystem::path;
+    std::vector<Path> paths_;
+#ifdef __linux__
+    // mountinfo gives each bind mount its root *inside* the filesystem.
+    // A subtree can be bound without any of its excluded ancestors appearing
+    // in the visible name. Compare those filesystem-relative directories.
+    struct Mount { uint64_t parent; std::string device; Path root, point; };
+    std::map<uint64_t, Mount> mounts_;
+    using Location = std::pair<std::string, Path>;
+    std::set<Location> protected_;
+    static Location location(Mount const& mount, Path const& path)
+    {
+        require(farming_mount_within(path, mount.point), "farm mount changed while checking exclusions");
+        auto const suffix = path.lexically_relative(mount.point);
+        auto root = suffix == "." ? mount.root : mount.root / suffix;
+        if (root != root.root_path() && root.filename().empty()) root = root.parent_path();
+        return {mount.device, std::move(root)};
+    }
+    Location location(Path const& path) const
+    {
+        auto parent = path;
+        for (;; parent = parent.parent_path())
+        {
+            int fd = ::open(parent.c_str(), O_PATH | O_CLOEXEC);
+            if (fd >= 0)
+            {
+                struct Close { int fd; ~Close() { ::close(fd); } } close{fd};
+                std::ifstream info("/proc/self/fdinfo/" + std::to_string(fd));
+                for (std::string field; info >> field;)
+                {
+                    if (field == "mnt_id:")
+                    {
+                        uint64_t id; require(bool(info >> id) && mounts_.contains(id), "farm mount changed while checking exclusions");
+                        return location(mounts_.at(id), path);
+                    }
+                    info.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+                }
+                throw std::runtime_error("cannot identify farm mount while checking exclusions");
+            }
+            require((errno == ENOENT || errno == ENOTDIR) && parent != parent.root_path(), "cannot inspect path for farm exclusions");
+        }
+    }
+    bool protects(Location where) const
+    {
+        for (;; where.second = where.second.parent_path())
+        {
+            if (protected_.contains(where)) return true;
+            if (where.second == where.second.root_path()) return false;
+        }
+    }
+#endif
+public:
+    explicit FarmingPathExclusions(std::span<Path const> exclusions = {})
+    {
+        if (exclusions.empty()) return;
+#ifdef __linux__
+        std::ifstream mounts("/proc/self/mountinfo");
+        require(mounts.is_open(), "cannot open mounted filesystem list for farm exclusions");
+        visit_farming_mounts(mounts, [&](auto id, auto parent, auto const& device, auto root, auto point, auto const&)
+            { mounts_.emplace(id, Mount{parent, device, std::move(root), std::move(point)}); });
+#endif
+        for (auto const& excluded : exclusions)
+        {
+            auto const absolute = std::filesystem::absolute(excluded).lexically_normal();
+            auto const canonical = std::filesystem::weakly_canonical(absolute);
+            paths_.push_back(absolute);
+            if (canonical != absolute) paths_.push_back(canonical);
+#ifdef __linux__
+            protected_.insert(location(canonical));
+#endif
+        }
+#ifdef __linux__
+        // Include child filesystems mounted inside a protected tree, even
+        // when reached by a bind mount elsewhere in the namespace.
+        size_t before;
+        do
+        {
+            before = protected_.size();
+            for (auto const& [id, mount] : mounts_)
+            {
+                auto parent = mounts_.find(mount.parent);
+                if (parent != mounts_.end() && farming_mount_within(mount.point, parent->second.point) &&
+                    protects(location(parent->second, mount.point))) protected_.emplace(mount.device, mount.root);
+            }
+        } while (before != protected_.size());
+#endif
+    }
+    bool empty() const { return paths_.empty(); }
+    bool contains(Path const& path) const
+    {
+        if (empty()) return false;
+        auto const absolute = std::filesystem::absolute(path).lexically_normal();
+        auto const canonical = std::filesystem::weakly_canonical(absolute);
+        for (auto const& excluded : paths_)
+            if (farming_mount_within(absolute, excluded) || farming_mount_within(canonical, excluded)) return true;
+#ifdef __linux__
+        return protects(location(canonical));
+#else
+        for (auto parent = canonical;; parent = parent.parent_path())
+        {
+            for (auto const& excluded : paths_)
+            {
+                std::error_code error;
+                if (std::filesystem::equivalent(parent, excluded, error)) return true;
+                require(!error || error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory,
+                    "cannot inspect path for farm exclusions");
+            }
+            if (parent == parent.root_path()) return false;
+        }
+#endif
+    }
+};
 
 inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem::path const& under = {})
 {

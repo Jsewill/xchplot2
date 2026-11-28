@@ -627,6 +627,7 @@ inline RetirementConfig retirement_config(std::string_view contents, uint64_t li
     try { return RetirementConfigReader(contents, limit).read(); }
     catch (std::exception const&) { return {}; }
 }
+inline constexpr char process_memory_shortage[] = "native farm adapter memory grant is too small for its private process and response parser";
 class Session
 {
     HarvesterAdapterOptions options_;
@@ -643,7 +644,7 @@ public:
         : options_(options), until_(calibration_process::deadline(options.limits.timeout_ms)), root_(options.root), config_(root_, "config/config.yaml")
     {
         inventory_detail::validate_limits(options.limits);
-        require(options.limits.memory_bytes >= 32 * 1024 * 1024, "native farm adapter private process/parse grant is too small");
+        require(options.limits.memory_bytes >= 32 * 1024 * 1024, process_memory_shortage);
         require(options.root.is_absolute() && options.executable.is_absolute(), "native farm adapter requires explicit absolute executable and Chia root");
         config_stamp_ = inventory_detail::stamp(inventory_detail::stat(config_.handle));
         require(config_stamp_.bytes <= std::min<uint64_t>(1024 * 1024, options.limits.memory_bytes / 32), "native farm adapter config exceeds its byte bound");
@@ -917,6 +918,23 @@ inline long double service_time(Json const& object, char const* field, bool posi
     require((positive ? value > 0 : value >= 0) && value <= now, "target service timestamp is missing, invalid or in the future");
     return value;
 }
+inline long double completed_receiver_sync(Json const& row, bool summary, char const* pending)
+{
+    auto const& syncing = inventory_detail::required_field(row, "syncing");
+    require(syncing.kind == Json::null || syncing.kind == Json::object, "target farmer returned an invalid receiver synchronization state");
+    auto const& last = inventory_detail::required_field(row, "last_sync_time");
+    if (last.kind == Json::null)
+    {
+        // Chia creates an empty receiver before it starts the initial sync.
+        auto const& plots = inventory_detail::required_field(row, "plots");
+        require(summary ? profile_detail::integer(plots) == 0 : plots.kind == Json::array && plots.items.empty(),
+            "target farmer reports plots without a completed receiver synchronization");
+        throw FarmServiceUnavailable(pending);
+    }
+    auto const generation = service_time(row, "last_sync_time", true);
+    require_service_available(syncing.kind == Json::null, pending);
+    return generation;
+}
 inline std::string loopback_peer(std::string_view host)
 {
     if (host == "127.0.0.1" || host == "::ffff:127.0.0.1") return "127.0.0.1";
@@ -1046,8 +1064,7 @@ class TargetServices
                 "target farmer receiver differs from its matched live harvester connection"); found = &row;
         }
         require_service_available(found, "target farmer has no synchronized receiver for the connected selected harvester");
-        require_service_available(inventory_detail::required_field(*found, "syncing").kind == Json::null, "target farmer harvester synchronization is still in progress");
-        (void)service_time(*found, "last_sync_time", true); return *found;
+        return *found;
     }
 public:
     std::string pool_mode;
@@ -1092,7 +1109,7 @@ public:
         pool_route();
         harvesters_ = session.rpc(summary_only ? AdapterOperation::farmer_harvesters_summary : AdapterOperation::farmer_harvesters);
         receiver_ = &receiver(harvesters_);
-        generation_ = service_time(*receiver_, "last_sync_time", true);
+        generation_ = completed_receiver_sync(*receiver_, summary_only, "target farmer has not completed synchronization with the selected harvester");
         auto const& rows = inventory_detail::required_field(harvesters_, "harvesters");
         for (auto const& row : rows.items)
         {
@@ -1102,9 +1119,7 @@ public:
             else
             { require(plots.kind == Json::array && plots.items.size() <= options.limits.max_files, "target farmer plot view exceeds its bound"); files = plots.items.size(); }
             if (&row == receiver_) continue;
-            require_service_available(inventory_detail::required_field(row, "syncing").kind == Json::null,
-                "another harvester synchronization is incomplete; even an empty partial view has unknown workload");
-            (void)service_time(row, "last_sync_time", true);
+            auto const generation = completed_receiver_sync(row, summary_only, "another harvester has not completed synchronization and its workload is unknown");
             if (!files) continue;
             auto const& connection = inventory_detail::required_field(row, "connection");
             OtherHarvesterObservation other;
@@ -1119,7 +1134,7 @@ public:
                 other.members += members;
             }
             require(other_generations_.emplace(other.node_id, ReceiverGeneration{other.peer_host,
-                inventory_detail::integer(connection, "port"), other.files, service_time(row, "last_sync_time", true)}).second,
+                inventory_detail::integer(connection, "port"), other.files, generation}).second,
                 "target farmer reports duplicate harvester receivers");
             other_harvesters.push_back(std::move(other));
         }
@@ -1136,21 +1151,20 @@ public:
         {
             auto summary = session_.rpc(AdapterOperation::farmer_harvesters_summary);
             auto const& selected = receiver(summary);
-            require_service_available(service_time(selected, "last_sync_time", true) == generation_, "target farmer synchronization generation changed during the readiness snapshot");
+            require_service_available(completed_receiver_sync(selected, true, "target farmer has not completed synchronization with the selected harvester") == generation_,
+                "target farmer synchronization generation changed during the readiness snapshot");
             size_t observed = 0;
             for (auto const& row : inventory_detail::required_field(summary, "harvesters").items)
             {
                 if (&row == &selected) continue;
-                require_service_available(inventory_detail::required_field(row, "syncing").kind == Json::null,
-                    "another harvester began synchronization during readiness observation; its workload is unknown");
-                (void)service_time(row, "last_sync_time", true);
+                auto const generation = completed_receiver_sync(row, true, "another harvester has not completed synchronization and its workload is unknown");
                 auto const files = inventory_detail::integer(row, "plots"); if (!files) continue;
                 auto const& connection = inventory_detail::required_field(row, "connection");
                 auto const id = hex_string(inventory_detail::required_field(connection, "node_id"), 32);
                 auto found = other_generations_.find(id);
                 require(found != other_generations_.end() && found->second.files == files &&
                     found->second.host == inventory_detail::string(connection, "host") && found->second.port == inventory_detail::integer(connection, "port") &&
-                    found->second.generation == service_time(row, "last_sync_time", true),
+                    found->second.generation == generation,
                     "another harvester's observed workload changed during readiness observation");
                 ++observed;
             }
@@ -1627,14 +1641,14 @@ inline FarmAdapterTable parse_farm_adapters(profile_detail::Json const& document
 inline FarmAdapterTable read_farm_adapters(std::istream& in, InventoryLimits const& limits = {})
 {
     inventory_detail::validate_limits(limits); auto text = profile_detail::read_text(in, std::min(limits.max_output_bytes, limits.memory_bytes / 16));
-    auto parsed = profile_detail::JsonReader(text, limits.memory_bytes / 2).read(); return parse_farm_adapters(parsed, limits);
+    auto parsed = profile_detail::JsonReader(text, limits.memory_bytes / 2).read_native(); return parse_farm_adapters(parsed, limits);
 }
 // Local profile export only. Public inventories and migration reviews retain
 // reader provenance but never serialize executable/configuration authority.
 inline void write_farm_adapters_json(std::ostream& out, FarmAdapterTable const& table)
 {
     inventory_detail::require(!table.routes.empty() && table.routes.size() <= 64, "invalid local farm adapter export scope");
-    auto quote = [&](std::string const& text) { pos2gpu::write_json_string(out, text); };
+    auto quote = [&](std::string const& text) { pos2gpu::write_json_text(out, text); };
     out << "{\"schema\":1,\"target_route\":"; quote(table.target_route); out << ",\"routes\":["; bool comma = false;
     for (auto const& route : table.routes)
     {
@@ -1652,7 +1666,7 @@ inline void write_farm_adapters_json(std::ostream& out, FarmAdapterTable const& 
             out << ",\"services\":{"; bool service_comma = false;
             for (auto const& [role, binding] : options.services)
             {
-                if (service_comma) out << ','; service_comma = true; quote(role); out << ":{\"root\":"; quote(file_io::path_text(binding.root));
+                if (service_comma) out << ','; service_comma = true; pos2gpu::write_json_key(out, role); out << "{\"root\":"; quote(file_io::path_text(binding.root));
                 out << ",\"rpc_host\":"; quote(binding.rpc_host); out << ",\"host\":"; quote(binding.host);
                 if (!binding.node_id.empty()) { out << ",\"node_id\":"; quote(binding.node_id); }
                 if (!binding.farmer_node_id.empty()) { out << ",\"farmer_node_id\":"; quote(binding.farmer_node_id); }

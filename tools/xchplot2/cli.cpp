@@ -874,13 +874,13 @@ BenchMeasurement analyze_bench_run(
 }
 
 // JSON is opt-in on stdout; the human report remains on stderr.
-using pos2gpu::write_json_string;
+using pos2gpu::write_json_text;
 
 void write_bench_json_pass(std::ostream& out, BenchMeasurement const& m,
                            std::string const& label)
 {
     out << "{\"label\":";
-    write_json_string(out, label);
+    write_json_text(out, label);
     out << ",\"wall_seconds\":" << m.result.total_wall_seconds
         << ",\"plots_written\":" << m.result.plots_written
         << ",\"s_per_plot\":" << m.s_per_plot
@@ -902,9 +902,9 @@ void write_bench_json_pass(std::ostream& out, BenchMeasurement const& m,
         auto const& w = m.stats.workers[i];
         if (i) out << ',';
         out << "{\"device\":";
-        write_json_string(out, labels[i]);
+        write_json_text(out, labels[i]);
         out << ",\"pipeline\":";
-        write_json_string(out, m.result.workers[i].pipeline);
+        write_json_text(out, m.result.workers[i].pipeline);
         out << ",\"plots_total\":" << w.plots_total
             << ",\"warmup_dropped\":" << w.warmup_dropped
             << ",\"past_window\":" << w.past_window
@@ -2013,18 +2013,18 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 report.precision(std::numeric_limits<double>::max_digits10);
                 report << "{\"version\":";
 #ifdef XCHPLOT2_VERSION
-                write_json_string(report, XCHPLOT2_VERSION);
+                write_json_text(report, XCHPLOT2_VERSION);
 #else
-                write_json_string(report, "unknown");
+                write_json_text(report, "unknown");
 #endif
                 report << ",\"k\":" << k << ",\"strength\":" << strength
                        << ",\"testnet\":" << (testnet ? "true" : "false")
                        << ",\"warmup_per_worker\":" << warmup
                        << ",\"num\":" << measured << ",\"queue_plots\":" << plot_count
                        << ",\"output_directory\":";
-                write_json_string(report, out_dir);
+                write_json_text(report, out_dir);
                 report << ",\"requested_tier\":";
-                write_json_string(report, opts.streaming_tier.empty() ? "auto" : opts.streaming_tier);
+                write_json_text(report, opts.streaming_tier.empty() ? "auto" : opts.streaming_tier);
                 report << ",\"max_host_ram_bytes\":";
                 if (opts.has_max_host_ram) report << opts.max_host_ram;
                 else report << "null";
@@ -2769,7 +2769,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (!manifest_path.empty())
                 pos2gpu::check_group_output_path(std::filesystem::absolute(manifest_path).lexically_normal());
 #endif
-            std::filesystem::create_directories(out_dir);
             std::filesystem::path job_path = manifest_path;
             std::vector<pos2gpu::BatchEntry> entries;
             auto memo_prefix = pool_key;
@@ -2792,11 +2791,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             // A seed already reconstructs the job exactly. Random jobs must
             // recover their saved identities before any new keys are made.
             if (skip_existing && !have_base_seed) {
-                if (!job_path.empty() && std::filesystem::exists(job_path)) {
+                if (!job_path.empty()) {
                     entries = pos2gpu::parse_manifest(job_path.string());
                     if (!matches_request(entries))
                         throw std::invalid_argument("manifest does not match the requested keys, plot parameters, or output directory");
-                } else if (job_path.empty()) {
+                } else if (std::filesystem::exists(out_dir)) {
                     bool found_job = false;
                     for (auto const& file : std::filesystem::directory_iterator(out_dir)) {
                         auto const name = file.path().filename().string();
@@ -2815,6 +2814,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             bool const recovered = !entries.empty();
             if (recovered) check_saved_plot_keys(entries);
+            std::filesystem::create_directories(out_dir);
             entries.reserve(static_cast<size_t>(num));
             for (int i = 0; !recovered && i < num; ++i) {
                 uint8_t seed[32];

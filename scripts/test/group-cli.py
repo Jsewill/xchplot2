@@ -559,6 +559,8 @@ def check_farm_guided_plans(run, command, verify, root):
         directory.rmdir()
         held.rename(directory)
     run("fill", review, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, *runtime, "--quiet")
+    reviewed_status = json.loads(run("status", review, "--inspect", "--json").stdout)
+    assert reviewed_status["inspection_complete"] and reviewed_status["destinations"][0]["completed_members"] == 3
     paths = sorted(directory.glob("*.gplot"))
     assert [header(path)[3] for path in paths] == [2, 1]
     hashes = {path: digest(path) for path in paths}
@@ -976,12 +978,24 @@ def check_farm_updates(run, command, verify, root):
     directory.mkdir()
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    unused = root / "other reviewed destination"
+    unused.mkdir()
+    unstarted = root / "two unstarted destinations.plan"
+    run("plan", directory, unused, "-k", 18, "--group-members", 2, "--max-total-members", 2,
+        "--max-groups", 1, "--capacity-bytes", "32M", "--save-plan", unstarted)
+    assert json.loads(run("status", unstarted, "--json").stdout)["status"] == "not-started"
     run("fill", directory, *runtime, "-k", 18, "--group-members", 2,
         "--max-groups", 1, "--max-total-members", 2, "--capacity-bytes", "32M", "--headroom-bytes", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet")
     original = next(directory.glob("*.gplot"))
     original_hash = digest(original)
     before = snapshot(directory)
+    for selector in (("status", unstarted), ("plan", "--status", "--from-plan", unstarted)):
+        unrelated = json.loads(run(*selector, "--inspect", "--json", code=2).stdout)
+        assert not unrelated["inspection_complete"] and unrelated["status"] == "unavailable"
+        assert "different job" in unrelated["diagnosis"]["condition"] and not list(unused.iterdir())
+        assert {item["directory"]: item["status"] for item in unrelated["destinations"]} == {
+            str(directory): "different-job", str(unused): "not-started"}
     status = json.loads(run("status", directory, "--json").stdout)
     assert status["read_only"] and status["inspection_complete"] and status["update_status"] == "none"
     assert status["inspection_kind"] == "saved-progress" and status["live_writer_health_checked"]
@@ -1648,12 +1662,15 @@ def check(binary, root, reference=None, suite="all"):
     assert (snapshot(preview), snapshot(preview_peer)) == before, "preview created or changed files"
     if os.name != "nt":
         native = root / os.fsdecode(b"native-byte-\xff")
+        unicode_name = root / "native-byte-ÿ"
         native.mkdir()
-        native_options = [native, *options[2:]]
-        native_plan = run("plan", *native_options, "--json").stdout
-        native_fill = run("fill", *native_options, "--plan-only", "--json").stdout
-        assert json.loads(native_plan) == json.loads(native_fill)
-        assert "native-byte-\\u00ff" in native_plan and not list(native.iterdir())
+        unicode_name.mkdir()
+        native_options = [native, unicode_name, *options[2:]]
+        native_plan = json.loads(run("plan", *native_options, "--json").stdout)
+        assert native_plan == json.loads(run("fill", *native_options, "--plan-only", "--json").stdout)
+        directories = [d["directory"] for d in native_plan["destinations"]]
+        assert str(unicode_name) in directories and {"bytes_hex": os.fsencode(native).hex()} in directories
+        assert not any(native.iterdir()) and not any(unicode_name.iterdir())
     for subcommand in [("plan",), ("fill", "--plan-only")]:
         refused = json.loads(run(*subcommand, *options, "--farming-deadline-ms", 1, "--json", code=2).stdout)
         assert not refused["feasible"] and (snapshot(preview), snapshot(preview_peer)) == before
@@ -2185,12 +2202,14 @@ def check(binary, root, reference=None, suite="all"):
     assert not grouped_one.exists() and Path(str(grouped_one) + ".partial").is_file()
     concise_grow = run("grow", grouped_one, "--max-members", 3, *construction)
     assert "[grow] 3 members" in concise_grow.stderr
+    assert "group_size" in concise_grow.stderr and "chia rpc harvester refresh_plots" in concise_grow.stderr
     assert "members assembled" not in concise_grow.stderr and "Buffers:" not in concise_grow.stderr
     assert header(grouped_one)[3] == 3
     verify(grouped_one)
     grown = digest(grouped_one)
     detailed_grow = run("grow", grouped_one, "--max-members", 3, *construction, "-v", "--no-progress")
     assert "Backend:" in detailed_grow.stderr and "Buffers:" in detailed_grow.stderr
+    assert "chia rpc harvester refresh_plots" not in detailed_grow.stderr
     assert "members assembled" not in detailed_grow.stderr
     assert digest(grouped_one) == grown
     run("grow", root / "missing.gplot", "--max-members", 2, *construction, code=2)
@@ -2632,6 +2651,68 @@ def check(binary, root, reference=None, suite="all"):
         check_farm(run, command, verify, root)
 
 
+def replot_command(binary, name, *args):
+    options = list(map(str, args))
+    # Standalone inventory and live status both start the Python RPC reader.
+    # Construction has its own reviewed grants and default-limit scenarios.
+    if ("--inventory" in options or "--live" in options) and "-M" not in options and "--max-host-ram" not in options:
+        options.extend(["-M", "2G"])
+    return [str(binary), name, "--config", os.devnull, *options]
+
+
+def check_mount_boundaries(binary, directory, options):
+    # Called in a private Linux mount namespace. The reviewed source and all
+    # mountpoints belong to this test's temporary fixture.
+    def run(*args, code=0):
+        result = subprocess.run(replot_command(binary, "plan", *args, "--json"),
+                                capture_output=True, text=True, timeout=180)
+        assert result.returncode == code, (args, result.stdout, result.stderr)
+        return result
+
+    farm = directory / "old and new plots"
+    output = directory / "mount output"
+    alias = directory / "mounted source alias"
+    child = farm / "mounted child"
+    descendant = child / "protected subdirectory"
+    for path in (output, alias, child):
+        path.mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4m", "tmpfs", child], check=True)
+    descendant.mkdir()
+    marker = descendant / "keep"
+    marker.touch()
+    adapter = ["--chia-root", directory / "reader", "--chia-executable", directory / "chia-fixture"]
+    capture = ["--inventory", *adapter]
+    assert "separate explicit roots" in run(*capture, farm, code=2).stderr
+    unknown = run(farm, "--replot", directory / "inventory.plan", "--harvester", directory / "mixed farm.json",
+                  *adapter, *options, code=2)
+    assert "separate explicit roots" in unknown.stderr
+    inventory = directory / "mounted child.inventory"
+    for roots in ((child, farm), (farm, child)):
+        catalog = json.loads(run(*capture, *roots).stdout)
+        assert catalog["network"]["available"]
+        assert {(Path(catalog["roots"][p["root"]]["path"]), p["relative_path"]) for p in catalog["plots"]} == {
+            (farm, "legacy.plot"), (child, "protected subdirectory/keep")}
+    marker.unlink()
+    run(*capture, farm, child, "--save-plan", inventory)
+
+    # An alias of the only retirement candidate's parent must also exclude
+    # the candidate under its original spelling, without removing inventory.
+    subprocess.run(["mount", "--bind", farm, alias], check=True)
+    excluded = run(output, "--replot", inventory, "--harvester", directory / "mixed farm.json",
+                   *adapter, *options, "--exclude-destination", alias, code=2)
+    assert "no supported PoS1 retirement candidates" in excluded.stderr
+    # The destination coverage recheck must delegate the child even though
+    # this replot invocation selects only the parent as an output directory.
+    covered = run(farm, "--replot", inventory, "--harvester", directory / "mixed farm.json",
+                  *adapter, *options, "--replot-exclude-root", farm, code=2)
+    assert "no supported PoS1 retirement candidates" in covered.stderr
+    subprocess.run(["umount", alias], check=True)
+    subprocess.run(["mount", "--bind", descendant, alias], check=True)
+    kept = json.loads(run(alias, output, "-k", "18", "--max-total-members", "1", "--capacity-bytes", "32M",
+                          "--exclude-destination", farm).stdout)
+    assert [item["directory"] for item in kept["destinations"]] == [str(output)]
+
+
 def check_replot(binary, root, reference=None):
     # Protocol fixtures exercise our gates and recovery, not third-party
     # harvester qualification or measured coexistence on a real farm.
@@ -2640,7 +2721,7 @@ def check_replot(binary, root, reference=None):
     counter = 0
 
     def command(*args):
-        return [str(binary), str(args[0]), "--config", os.devnull, *map(str, args[1:])]
+        return replot_command(binary, *args)
 
     def run(*args, code=0, point=None):
         nonlocal counter
@@ -2810,6 +2891,14 @@ def check_replot(binary, root, reference=None):
     # A fresh job needs no hand-written resource graph. Public preview remains
     # read-only; automatic limits do not promote foreign costs to known bounds.
     automatic = directory / "automatic fill"
+    if shutil.which("unshare") and shutil.which("mount") and shutil.which("umount"):
+        namespace = ["unshare", "--user", "--map-root-user", "--mount"]
+        if subprocess.run([*namespace, "true"], capture_output=True).returncode == 0:
+            subprocess.run([*namespace, sys.executable, __file__, "--mount-fixture", binary, directory, *map(str, options)],
+                           check=True)
+            # The mount vanished on namespace exit. Return the source tree
+            # to its initial state for the rest of the migration scenarios.
+            (farm / "mounted child").rmdir()
     automatic.mkdir()
     (automatic / "legacy.plot").write_bytes(legacy)
     automatic_reader = directory / "automatic reader"
@@ -3532,6 +3621,7 @@ def check_replot(binary, root, reference=None):
         unavailable = json.loads(run(*live_status_options, "--json", code=2).stdout)
         assert unavailable["read_only"] and not unavailable["inspection_complete"] and unavailable["diagnosis"]["blocking"]
         assert role in unavailable["blocking_reason"] and unavailable["services"]["diagnosis"]["status"] == "unavailable"
+        assert "--max-host-ram" not in unavailable["services"]["diagnosis"]["next_safe_action"]
         assert unavailable["compute"]["diagnosis"]["status"] == "disabled" and migration_snapshot() == before_status
     flags()
     live_status = json.loads(run(*live_status_options, "--json").stdout)
@@ -3540,6 +3630,9 @@ def check_replot(binary, root, reference=None):
     assert "farming confirmation policy" in live_status["services"]["diagnosis"]["unknowns"]
     human_status = run(*live_status_options).stdout
     assert live_status["diagnosis"]["condition"] in human_status and live_status["diagnosis"]["next_safe_action"] in human_status
+    limited = json.loads(run(*live_status_options, "-M", "192M", "--json", code=2).stdout)
+    assert not limited["inspection_complete"] and "memory grant is too small" in limited["services"]["diagnosis"]["condition"]
+    assert "--max-host-ram" in limited["services"]["diagnosis"]["next_safe_action"] and migration_snapshot() == before_status
     flags(rpc_delay_seconds=5)
     began = time.monotonic()
     timed_out = json.loads(run(*status_options, "--live", "--compute", "off", "--timeout-ms", 100, "--json", code=2).stdout)
@@ -4222,7 +4315,6 @@ def check_replot(binary, root, reference=None):
                                       *resource_adapter, *options,
                                       "--replot-verification", "strict", "--save-plan", resource_review, "--json").stdout)
     assert reviewed_resource["feasible"] and reviewed_resource["reclaim_before_bytes"] == resource_credit and snapshot(resource_farm) == before
-    import shutil
     assert shutil.disk_usage(resource_farm).free > ram + 256 * mib, "resource-only fixture unexpectedly depends on disk pressure"
     resource_final = Path(reviewed_resource["batches"][0]["path"])
     run("fill", resource_review, "--harvester", resource_file, *resource_adapter, *options, *keys,
@@ -5033,7 +5125,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--replot-rpc-fixture"]:
+    if sys.argv[1:2] == ["--mount-fixture"]:
+        check_mount_boundaries(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
+    elif sys.argv[1:2] == ["--replot-rpc-fixture"]:
         replot_rpc_fixture(sys.argv[2:])
     else:
         main()

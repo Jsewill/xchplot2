@@ -162,6 +162,39 @@ def tier_caps(info, physical_mib=0, *, archive_correctness=False):
     return caps
 
 
+def mixed_group_batch(binary, baseline, work, ram_flags, run, verify):
+    first = (baseline["k"], baseline["strength"], baseline["group_id"])
+    rows = [first, (baseline["k"], 3, "cd" * 32)]
+    if baseline["k"] == 18:
+        rows.append((20, 3, "ef" * 32))
+    manifest = work / "mixed-groups.tsv"
+    manifest.write_text("".join(
+        f"{k} {strength} 0 0 gplot-v2-grouped {group_id} {baseline['memo']} . mixed-k{k}-s{strength}.gplot 1\n"
+        for k, strength, group_id in rows))
+    run(f"group-mixed-k{baseline['k']}",
+        [binary, "batch", manifest, "--compute", "off", "--devices", "gpu0",
+         "--workers", "2", "--construction", "incremental", "--member-storage", "compact",
+         "--no-progress", "--config", os.devnull, *ram_flags], cwd=work)
+    results = []
+    for k, strength, group_id in rows:
+        case = f"group-mixed-k{k}-s{strength}"
+        plot = work / f"mixed-k{k}-s{strength}.gplot"
+        if (k, strength, group_id) == first:
+            with plot.open("rb") as source:
+                matches = hashlib.file_digest(source, "sha256").hexdigest() == baseline["reference_sha256"]
+        else:
+            reference = work / "mixed-reference.gplot"
+            run(case + "-reference", [binary, "test", k, group_id, strength, 0, 0, "-m", baseline["memo"],
+                                      "-o", work, "-N", reference.name, "--config", os.devnull])
+            matches = filecmp.cmp(reference, plot, shallow=False)
+            reference.unlink()
+        if not matches:
+            raise RuntimeError(f"{case}: grouped output differs from its single-row CPU reference")
+        results.append(dict(k=k, strength=strength, full_proofs_validated=verify(case + "-proofs", plot)))
+        plot.unlink()
+    return dict(rows=results)
+
+
 def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
     if "pinned" not in info:
         return dict(status="skipped", reason="grouped construction requires the SYCL build")
@@ -432,6 +465,8 @@ def main():
                     reference.unlink()
                     vector["status"] = "passed"
                 summary.pop("vector")
+                if "pinned" in info and args.suite in ("quick", "correctness"):
+                    summary["mixed_groups"] = mixed_group_batch(binary, summary["vectors"][0], work, ram_flags, run, verify)
                 if args.suite == "correctness":
                     summary["group_handoff"] = grouped_handoff(
                         binary, probe, args, info, env, work, logs, run, verify)

@@ -432,6 +432,12 @@ plots; explicit spill cases still use `min`. This limits modelled pinned and
 anonymous allocations, not total RSS. A container limit can separately bound
 total memory use.
 
+On `main`, the `quick` and `correctness` suites also run a single grouped
+manifest with strength 2 and strength 3 rows. Each output must match its
+CPU reference byte for byte and return full proofs. The quick fixture
+changes from k=18 to k=20 in the same manifest. The correctness fixture
+uses the production k=28 for both strengths.
+
 Use `--scratch /path/to/disk` to select another existing directory. RAM-backed
 filesystems such as tmpfs cannot validate disk spilling and are rejected by
 the plotter.
