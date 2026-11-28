@@ -15,6 +15,7 @@ template<class Function> void rejects(Function action, char const* message)
 struct Directory
 {
     fs::path path;
+    std::vector<fs::path> nested;
     Directory()
     {
         std::random_device random;
@@ -26,7 +27,11 @@ struct Directory
         }
         throw std::runtime_error("cannot create unique metadata test directory");
     }
-    ~Directory() { std::error_code error; fs::remove_all(path, error); }
+    ~Directory()
+    {
+        for (auto it = nested.rbegin(); it != nested.rend(); ++it) file_io::remove_directory(*it);
+        std::error_code error; fs::remove_all(path, error);
+    }
 };
 void record(fs::path const& path)
 { std::ofstream file(path); file << "unchanged legacy bytes\n"; check(bool(file), "cannot write metadata test record"); }
@@ -40,8 +45,15 @@ int main() try
         farming_metadata_namespace(fresh / ".xchplot2" / "replot-absent" / "nested") &&
         !farming_metadata_namespace(fresh / ".xchplot2-other"), "reserved destination namespace classification differs");
     check(!fs::exists(fresh / ".xchplot2"), "namespace classification created an absent directory");
+    for (auto const& name : {std::string(".xchplot2"), ".xchplot2-replot-" + job, ".xchplot2-retire-" + job})
+    {
+        rejects([&] { require_unmanaged_group_output(fresh / name); }, "standalone writer claimed a reserved directory name");
+        check(!fs::exists(fresh / name), "rejected standalone filename created bookkeeping");
+    }
+    require_unmanaged_group_output(fresh / ".xchplot2-other");
 #ifdef _WIN32
     check(farming_metadata_namespace(fresh / ".XCHPLOT2" / "nested"), "reserved namespace ignored Windows case equivalence");
+    rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2. "); }, "standalone filename ignored Windows name equivalence");
 #endif
     {
         FarmingMetadataDirectory metadata(fresh);
@@ -144,12 +156,19 @@ int main() try
     }
 #endif
     auto long_path = fixture.path;
-    for (unsigned depth = 0; depth < 8; ++depth) long_path /= std::string(80, 'p');
-    fs::create_directories(long_path);
+#ifdef _WIN32
+    auto const dos = fs::absolute(long_path).make_preferred().native();
+    if (!dos.starts_with(L"\\\\?\\")) long_path = fs::path(L"\\\\?\\" + dos);
+#endif
+    for (unsigned depth = 0; depth < 8; ++depth) {
+        long_path /= std::string(80, 'p');
+        check(!file_io::make_directory(long_path), "cannot create long metadata fixture directory");
+        fixture.nested.push_back(long_path);
+    }
     {
         FarmingReplotDirectory metadata(long_path, job, false);
         check(farming_metadata_memory_bound(long_path, job) > farming_metadata_memory_bound(fixture.path, job) &&
-            !fs::exists(long_path / ".xchplot2"), "long-path metadata memory or read-only behavior changed");
+            !farm_metadata_detail::present(long_path / ".xchplot2"), "long-path metadata memory or read-only behavior changed");
     }
     std::cout << "private farm metadata, legacy layouts and native directory pins passed\n";
     return 0;

@@ -13483,6 +13483,12 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
         product(args.assessment_plans.size(), sizeof(FarmingJointAssessment::Source) * 2 + 256))));
     result.sources.reserve(args.assessment_plans.size());
     uint64_t files = 0;
+    size_t rows = 0;
+    auto file_count = [](FarmingState const& state, FarmingDirectory const& directory) -> uint64_t
+    {
+        return state.version >= 7 ? farming_grants(state, directory).size() :
+            std::max(farming_layout_files(directory), uint64_t(directory.extents.size()));
+    };
     for (auto const& path : args.assessment_plans)
     {
         FarmingJointAssessment::Source source;
@@ -13502,7 +13508,6 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
         auto const parsing = std::min(grant, sum(product(retained, 2), product(source.saved.stamp.bytes, 16)));
         memory.peak = std::max(memory.peak, sum(memory.used, parsing));
         auto const& state = source.saved.preview.state;
-        farming_detail::validate(state.config, {});
         if (result.sources.empty()) result.config = state.config;
         else
         {
@@ -13526,8 +13531,10 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
         for (auto const& directory : state.directories)
         {
             auto const& layout = directory.layout;
-            uint64_t const count = state.version >= 7 ? directory.extents.size() :
-                std::max(farming_layout_files(directory), uint64_t(directory.extents.size()));
+            farming_detail::validate(state.config, {directory.storage});
+            rows += directory.cohorts.size() + 1;
+            require(rows <= 4096, "joint farming cohort assessment exceeds its work bound");
+            uint64_t const count = file_count(state, directory);
             require(count <= farming_detail::maximum_files - files, "joint assessment exceeds its file work bound");
             files += count;
             if (layout.files)
@@ -13547,18 +13554,13 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
     // Match ordinary farming's per-destination metadata allowance, including
     // native topology discovery, paths and physical-resource bookkeeping.
     memory.add(sum(product(result.destinations, mib + sizeof(Lane) + sizeof(StorageDevice) +
-        sizeof(FarmingDestination) + sizeof(FarmingDrivePlan) + sizeof(std::vector<uint16_t>) + 128),
-        product(files, sizeof(uint16_t))));
+        sizeof(std::vector<uint16_t>) + 128), product(files, sizeof(uint16_t))));
     std::vector<Lane> lanes; lanes.reserve(size_t(result.destinations));
     std::vector<StorageDevice> devices; devices.reserve(size_t(result.destinations));
-    std::vector<FarmingDestination> destinations; destinations.reserve(size_t(result.destinations));
-    std::vector<FarmingDrivePlan> layouts; layouts.reserve(size_t(result.destinations));
     std::vector<std::vector<uint16_t>> members; members.reserve(size_t(result.destinations));
-    uint64_t next_schedule = 0;
     for (size_t job = 0; job < result.sources.size(); ++job)
     {
         auto& source = result.sources[job]; auto const& state = source.saved.preview.state;
-        size_t const begin = lanes.size();
         for (size_t directory = 0; directory < state.directories.size(); ++directory)
         {
             auto const& saved = state.directories[directory];
@@ -13577,19 +13579,13 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
             devices.push_back(available ? storage_device(path) : StorageDevice{saved.filesystem, {}});
             if (!available) ++result.offline_destinations;
             lanes.push_back({job, directory, std::move(path)});
-            destinations.push_back(saved.storage); layouts.push_back(saved.layout);
-            // Each job owns an independent family namespace. Preserve its
-            // saved schedule's lane order, ranks and interleave unchanged.
-            auto const previous = std::find_if(lanes.begin() + begin, lanes.end() - 1, [&](auto const& lane)
-            { return state.directories[lane.directory].layout.schedule == saved.layout.schedule; });
-            layouts.back().schedule = previous == lanes.end() - 1 ? next_schedule++ : layouts[size_t(previous - lanes.begin())].schedule;
-            uint64_t const count = state.version >= 7 ? saved.extents.size() :
-                std::max(farming_layout_files(saved), uint64_t(saved.extents.size()));
+            auto const& grants = farming_grants(state, saved);
+            uint64_t const count = file_count(state, saved);
             members.emplace_back(); auto& extent = members.back(); extent.reserve(size_t(count));
             for (uint64_t ordinal = 0; ordinal < count; ++ordinal)
             {
                 uint16_t membership = state.version < 7 && ordinal < saved.layout.files ? saved.layout.file_members(ordinal) : 0;
-                if (ordinal < saved.extents.size()) membership = std::max(membership, saved.extents[size_t(ordinal)]);
+                if (ordinal < grants.size()) membership = std::max(membership, grants[size_t(ordinal)]);
                 extent.push_back(membership); source.members = sum(source.members, membership);
             }
             source.files = sum(source.files, count);
@@ -13600,39 +13596,56 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
         for (size_t previous = 0; previous < lane; ++previous)
         {
             if (lanes[lane].job != lanes[previous].job) continue;
-            auto const& directories = result.sources[lanes[lane].job].saved.preview.state.directories;
-            if (directories[lanes[lane].directory].resource != directories[lanes[previous].directory].resource) continue;
+            auto const& state = result.sources[lanes[lane].job].saved.preview.state;
+            if (!state.conservative_storage_topology &&
+                state.directories[lanes[lane].directory].resource != state.directories[lanes[previous].directory].resource) continue;
             auto const from = physical[lane], to = physical[previous];
-            for (auto& resource : physical) if (resource == from) resource = to;
+            if (from != to) std::replace(physical.begin(), physical.end(), from, to);
         }
     for (size_t lane = 0; lane < physical.size(); ++lane)
-    {
-        destinations[lane].resource = physical[lane];
         if (std::find(physical.begin(), physical.begin() + lane, physical[lane]) == physical.begin() + lane) ++result.resources;
-    }
     for (size_t job = 0; job < result.sources.size(); ++job)
         require(stream_state::stamp(args.assessment_plans[job]) == result.sources[job].saved.stamp,
             "joint farming summary changed while assessing");
-    if (std::any_of(result.sources.begin(), result.sources.end(), [](auto const& source) { return source.saved.preview.state.version >= 7; }))
+    memory.add(sum(product(rows, sizeof(FarmingConfig) + sizeof(FarmingDrivePlan) + sizeof(FarmingDestination) +
+        sizeof(std::vector<uint16_t>) + sizeof(FarmingConfig const*) + 128), product(files, sizeof(uint16_t))));
+    memory.add(product(result.sources.size(), sizeof(FarmingConfig)));
+    std::vector<FarmingConfig> job_envelopes(result.sources.size()), configs; configs.reserve(rows);
+    std::vector<FarmingConfig const*> legacy_costs; legacy_costs.reserve(rows);
+    std::vector<FarmingDrivePlan> layouts; layouts.reserve(rows);
+    std::vector<FarmingDestination> destinations; destinations.reserve(rows);
+    std::vector<std::vector<uint16_t>> extents; extents.reserve(rows);
+    size_t first_lane = 0;
+    uint64_t next_schedule = 0;
+    bool current_model = false;
+    for (size_t job = 0; job < result.sources.size(); ++job)
     {
-        FarmingState combined; combined.version = 7; combined.config = result.config;
-        std::map<std::pair<size_t, uint64_t>, uint64_t> schedules;
-        auto remap = [&](size_t job, uint64_t schedule)
-        { auto [at, inserted] = schedules.emplace(std::pair{job, schedule}, schedules.size()); return at->second; };
-        for (size_t lane = 0; lane < lanes.size(); ++lane)
+        auto const& state = result.sources[job].saved.preview.state;
+        current_model = current_model || state.version >= 8;
+        // Keep each job's schedule order (and hence the ordinary assessment's
+        // summation order) while separating independent jobs on a shared disk.
+        size_t const first_layout = layouts.size();
+        std::map<uint64_t, uint64_t> schedules;
+        auto const grants = std::span(members).subspan(first_lane, state.directories.size());
+        job_envelopes[job] = farming_assessment_cohorts(state, grants, [&](size_t lane, FarmingCohort const& cohort, auto files)
         {
-            auto const job = lanes[lane].job;
-            auto d = result.sources[job].saved.preview.state.directories[lanes[lane].directory];
-            d.storage.resource = physical[lane]; d.layout.schedule = remap(job, d.layout.schedule);
-            for (auto& cohort : d.cohorts) cohort.layout.schedule = remap(job, cohort.layout.schedule);
-            combined.directories.push_back(std::move(d));
-        }
-        memory.add(sum(farming_extent_memory(combined), product(combined.directories.capacity(), sizeof(FarmingDirectory))));
-        result.assessment = farming_assess_state(combined, members, memory.limit - memory.used);
+            configs.push_back(cohort.config);
+            legacy_costs.push_back(state.version < 8 ? &job_envelopes[job] : nullptr);
+            schedules.try_emplace(cohort.layout.schedule);
+            layouts.push_back(cohort.layout);
+            destinations.push_back(state.directories[lane].storage); destinations.back().resource = physical[first_lane + lane];
+            extents.emplace_back(files.begin(), files.end());
+        });
+        for (auto& schedule : schedules) schedule.second = next_schedule++;
+        for (size_t row = first_layout; row < layouts.size(); ++row)
+            layouts[row].schedule = schedules.at(layouts[row].schedule);
+        first_lane += state.directories.size();
     }
-    else result.assessment = farming_assess(result.config, destinations, layouts, members, memory.limit - memory.used);
-    result.planning_memory_bytes = std::max(memory.peak, sum(memory.used, result.assessment.planning_memory_bytes));
-    require(result.planning_memory_bytes <= args.max_ram, "joint farming assessment exceeds --max-host-ram");
+    // All-legacy summaries keep their uniform calculation when their job-wide
+    // envelopes match. Different costs use the shared cohort calculation.
+    result.assessment = farming_detail::assess(current_model ? result.config : job_envelopes.front(), destinations, layouts,
+        &extents, memory, nullptr, configs, true, legacy_costs);
+    result.planning_memory_bytes = memory.peak;
     for (size_t job = 0; job < result.sources.size(); ++job)
         require(stream_state::stamp(args.assessment_plans[job]) == result.sources[job].saved.stamp,
             "joint farming summary changed while assessing");

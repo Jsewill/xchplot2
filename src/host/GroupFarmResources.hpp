@@ -2532,13 +2532,14 @@ class LocalPressureSampler
     uint64_t recovery_generation_ = 0;
     std::optional<uint64_t> own_anon_;
     std::optional<uint64_t> child_anon_;
-    uint64_t cpu_processors_ = 0;
+    uint64_t cpu_processors_ = 0, host_capacity_ = 0;
 public:
     explicit LocalPressureSampler(std::string host, uint64_t epoch = 1) : host_(std::move(host)), epoch_(epoch)
     { resource_detail::text(host_, true); resource_detail::require(epoch_, "local telemetry epoch must be positive"); }
     std::optional<uint64_t> own_anon_bytes() const { return own_anon_; }
     std::optional<uint64_t> child_anon_bytes() const { return child_anon_; }
     uint64_t cpu_processors() const { return cpu_processors_; }
+    uint64_t host_capacity() const { return host_capacity_; }
     Telemetry sample(Profile const& profile, Clock::time_point now = Clock::now(), uint64_t active_cpu_lanes = 0,
         SupervisedProcess const* proof = nullptr, bool observe_parent_memory = false)
     {
@@ -2557,7 +2558,8 @@ public:
         auto const private_before = active || observe_parent_memory ? private_working_set() : std::optional<uint64_t>{};
         auto const child_before = proof ? private_working_set(proof->handle) : std::optional<uint64_t>{};
         MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
-        if (GlobalMemoryStatusEx(&memory)) available = memory.ullAvailPhys;
+        if (GlobalMemoryStatusEx(&memory)) { available = memory.ullAvailPhys; host_capacity_ = memory.ullTotalPhys; }
+        else host_capacity_ = 0;
         if (active || observe_parent_memory)
         {
             auto const private_after = private_working_set();
@@ -2605,7 +2607,8 @@ public:
         auto const anon_before = active || observe_parent_memory ? kib_field("/proc/self/status", "RssAnon:") : std::optional<uint64_t>{};
         auto const child_path = proof ? "/proc/" + std::to_string(proof->pid) + "/status" : std::string{};
         auto const child_before = proof ? kib_field(child_path, "RssAnon:") : std::optional<uint64_t>{};
-        available = profile_detail::available_memory();
+        auto const memory = profile_detail::memory_bound();
+        available = memory.available; host_capacity_ = memory.capacity;
         if (active || observe_parent_memory)
         {
             auto const anon_after = kib_field("/proc/self/status", "RssAnon:");

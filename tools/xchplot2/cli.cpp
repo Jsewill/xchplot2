@@ -74,7 +74,7 @@ bool read_runtime_option(int& index, int argc, char** argv)
     } catch (std::exception const& error) { std::cerr << "Error: " << error.what() << '\n'; return false; }
 }
 
-int run_parity_test(std::string const& path, std::FILE* log)
+int run_parity_test(std::filesystem::path const& path, std::FILE* log)
 {
 #ifdef _WIN32
     int saved_out = _dup(1), saved_err = _dup(2);
@@ -85,8 +85,11 @@ int run_parity_test(std::string const& path, std::FILE* log)
     }
     std::fflush(nullptr);
     bool const redirected = _dup2(_fileno(log), 1) == 0 && _dup2(_fileno(log), 2) == 0;
-    char const* args[] = {"parity-test", nullptr};
-    auto const rc = redirected ? _spawnv(_P_WAIT, path.c_str(), args) : -1;
+    // The CRT joins the arguments into a command line. Quote argv[0] so
+    // tests can locate their executable even when its directory has spaces.
+    auto const program = L"\"" + path.native() + L"\"";
+    wchar_t const* args[] = {program.c_str(), nullptr};
+    auto const rc = redirected ? _wspawnv(_P_WAIT, path.c_str(), args) : -1;
     _dup2(saved_out, 1); _dup2(saved_err, 2);
     _close(saved_out); _close(saved_err);
     return rc < 0 ? 127 : static_cast<int>(rc);
@@ -416,6 +419,28 @@ bool command_help(char const* prog, std::string_view command, std::string_view o
     if (option == "--help" || option == "-h") { print_command_help(prog, command); return true; }
     if (option == "--help-all") { print_usage(prog, std::cout); return true; }
     return false;
+}
+
+bool has_command_help(std::string_view command)
+{
+    return command == "plot" || command == "batch" || command == "bench" || command == "test" ||
+        command == "verify" || command == "devices" || command == "parity-check";
+}
+
+bool known_config_section(std::string_view section)
+{
+    if (!section.starts_with("compute."))
+        return section == "defaults" || section == "compute" || section == "completions" ||
+            has_command_help(section) || pos2gpu::is_group_command(section);
+
+    section.remove_prefix(std::string_view("compute.").size());
+    static constexpr std::string_view compute_scopes[] = {
+        "create", "invite", "join", "leave", "plotting", "plotting.add-pool", "plotting.remove-pool",
+        "discover", "approve", "deny", "configure", "firewall", "status", "pause", "drain", "resume",
+        "service", "members", "revoke", "renew-request", "renew-sign", "renew-import",
+        "policy-export", "policy-import", "broker", "worker"
+    };
+    return std::find(std::begin(compute_scopes), std::end(compute_scopes), section) != std::end(compute_scopes);
 }
 
 bool parse_hex_bytes(std::string const& s, std::vector<uint8_t>& out)
@@ -1278,14 +1303,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     }
     if (argc > 2) {
         std::string_view const command = argv[1];
-        if ((command == "plot" || command == "batch" || command == "bench" || command == "test" ||
-             command == "verify" || command == "devices" || command == "parity-check") &&
-            command_help(argv[0], command, argv[2])) return 0;
+        if (has_command_help(command) && command_help(argv[0], command, argv[2])) return 0;
     }
 
     // Layer 1: TOML-subset config from `--config PATH` or
     // `~/.config/xchplot2/config.toml`. Schema:
-    //   [defaults]              keys applied to every subcommand
+    //   pre-header / [defaults] keys applied to every subcommand, in that order
     //   [batch] / [plot] / ...  per-subcommand overrides
     // Each key/value becomes a CLI flag and is injected into argv
     // BETWEEN the user's positional args and their flags so the
@@ -1339,20 +1362,23 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     if (private_worker || help_at(1) || help_at(first_option)) {
         config_path.clear();
     } else if (config_path.empty()) {
-#ifdef _WIN32
-        if (char const* data = std::getenv("APPDATA")) {
-            auto const default_path = std::filesystem::path(data) / "xchplot2/config.toml";
-            if (std::filesystem::exists(default_path)) config_path = default_path.string();
-        }
-#else
         std::filesystem::path base;
+#ifdef _WIN32
+        if (auto const* data = std::getenv("APPDATA"); data && *data) base = data;
+#else
         if (auto const* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) base = xdg;
         else if (auto const* home = std::getenv("HOME"); home && *home) base = std::filesystem::path(home) / ".config";
-        if (!base.empty()) {
-            auto path = base / "xchplot2/config.toml";
-            if (std::ifstream{path}) config_path = path.string();
-        }
 #endif
+        if (!base.empty()) {
+            auto const path = base / "xchplot2" / "config.toml";
+            std::error_code error;
+            auto const status = std::filesystem::symlink_status(path, error);
+            if (error && error != std::errc::no_such_file_or_directory) {
+                std::cerr << "Error: checking " << path << ": " << error.message() << "\n";
+                return 1;
+            }
+            if (std::filesystem::exists(status)) config_path = path.string();
+        }
     }
     std::vector<std::string> expanded;
     try {
@@ -1366,12 +1392,15 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         pos2gpu::ConfigFile cfg;
         try {
             cfg = pos2gpu::ConfigFile::load(config_path);
+            for (auto const& section : cfg.all_sections())
+                if (!known_config_section(section))
+                    throw std::invalid_argument(config_path + ": unknown configuration section [" + section +
+                        "]; use [defaults] or a command section such as [fill]");
         } catch (std::exception const& ex) {
-            std::cerr << "Error: parsing " << config_path << ": "
-                      << ex.what() << "\n";
+            std::cerr << "Error: " << ex.what() << "\n";
             return 1;
         }
-        std::vector<std::string> sections{"defaults"};
+        std::vector<std::string> sections{"", "defaults"};
         if (expanded.size() >= 2) sections.push_back(expanded[1]);
         bool pool_command = false, enrollment = false, picker = false, explicit_selector = false;
         auto selects_pool = [&](std::string_view flag) {
@@ -1408,7 +1437,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 return cfg.get_bool(section, key) == (flag == "tui");
             return selects_pool(flag);
         };
-        std::string selector_section;
+        std::optional<std::string> selector_section;
         if (pool_command && !explicit_selector)
             for (auto const& section : sections)
                 for (auto const& entry : cfg.section_view(section))
@@ -1433,9 +1462,13 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     "--extend", "--update", "--cancel-update", "--policy-only", "--upgrade-job", "--status", "--watch", "--inspect", "--live", "--revalidate", "--allow-missing", "--metadata-only", "--assess-jobs", "--calibrate", "--inventory"
                 };
                 std::string const bool_flag = flag.starts_with("--no-") ? "--" + flag.substr(5) : flag;
-                auto const as_bool = std::find(std::begin(bool_flags), std::end(bool_flags), bool_flag)
-                    != std::end(bool_flags) ? cfg.get_bool(name, k) : std::nullopt;
-                if (as_bool) {
+                if (std::find(std::begin(bool_flags), std::end(bool_flags), bool_flag) != std::end(bool_flags)) {
+                    auto const as_bool = cfg.get_bool(name, k);
+                    if (!as_bool) {
+                        std::cerr << "Error: " << config_path << ": " << (name.empty() ? "top-level" : "[" + name + "]")
+                                  << ' ' << k << " requires a boolean value\n";
+                        return 1;
+                    }
                     if (*as_bool) {
                         config_tokens.push_back(flag);
                     } else if (flag.size() > 2 && flag.substr(0, 2) == "--") {
@@ -2280,6 +2313,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (verbose) std::cerr << "[verify] " << plotfile << ": running " << trials
                       << " random challenges\n";
             auto res = pos2gpu::verify_plot_file(plotfile, trials, full);
+            if (res.trials != trials) {
+                std::cerr << "[verify] interrupted after " << res.trials << " of " << trials << " trials\n";
+                return 4;
+            }
             if (!quiet) std::cerr << "[verify] " << res.trials << " trials, "
                       << res.challenges_with_proof << " with >=1 quality chain, "
                       << res.proofs_found << " quality chains total\n";
@@ -2373,7 +2410,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::unique_ptr<std::FILE, decltype(close_log)> log(std::tmpfile(), close_log);
             if (!log) { std::perror("parity log"); return 1; }
             auto const t0 = std::chrono::steady_clock::now();
-            int const rc = run_parity_test(test.string(), log.get());
+            int const rc = run_parity_test(test, log.get());
             auto const ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t0).count();
             if (rc == 0) {
@@ -2624,30 +2661,22 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
 
         if (!check_plot_parameters(k, strength)) return 1;
-        group_requested = group_requested || requests_group_executor(group_options);
-#ifdef XCHPLOT2_GROUP_COMMANDS
-        try {
-            std::string compute = "auto"; std::filesystem::path compute_directory;
-            for (size_t i = 0; i + 1 < group_options.size(); i += 2) {
-                if (group_options[i] == "--compute") compute = group_options[i + 1];
-                if (group_options[i] == "--compute-directory")
-                    compute_directory = std::filesystem::path(reinterpret_cast<char8_t const*>(group_options[i + 1].c_str()));
-            }
-            if (compute != "auto" && compute != "off") throw std::invalid_argument("--compute requires auto or off");
-            if (!group_requested && compute != "off") group_requested = pos2gpu::saved_compute_available(compute_directory);
-        } catch (std::exception const& error) { std::cerr << "compute: " << error.what() << '\n'; return 1; }
-#endif
+        bool const grouped_manifest_requested = group_requested;
+        bool const group_executor_requested = requests_group_executor(group_options);
+        group_requested = grouped_manifest_requested || group_executor_requested;
+        std::string compute = "auto", requested_owner;
+        std::filesystem::path compute_directory;
+        for (size_t i = 0; i + 1 < group_options.size(); i += 2) {
+            if (group_options[i] == "--compute") compute = group_options[i + 1];
+            if (group_options[i] == "--compute-owner-id") requested_owner = group_options[i + 1];
+            if (group_options[i] == "--compute-directory")
+                compute_directory = std::filesystem::path(reinterpret_cast<char8_t const*>(group_options[i + 1].c_str()));
+        }
+        if (compute != "auto" && compute != "off") {
+            std::cerr << "compute: --compute requires auto or off\n"; return 1;
+        }
         if (group_members < 1 || group_members > 65535) {
             std::cerr << "Error: --group-members must be in [1, 65535]; use fill for automatic group sizing\n";
-            return 1;
-        }
-        if (group_requested && !single_member_tuning.empty()) {
-            std::cerr << "Error: " << single_member_tuning << " requires single-member plotting\n";
-            return 1;
-        }
-        if (group_requested && !group_commands_available()) return 1;
-        if (!group_requested && plot_streaming_tier == "pool") {
-            std::cerr << "Error: an explicit pool tier requires --group-members; ordinary plotting selects it automatically\n";
             return 1;
         }
         if (plot_quiet && verbose) {
@@ -2758,76 +2787,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             opts.tui = plot_tui;
             opts.progress          = plot_tui || resolve_progress(plot_progress_tri, plot_quiet);
 
-            pos2gpu::GroupOptions parsed_group_options;
-            std::optional<std::array<uint8_t, 32>> legacy_seed;
-            if (group_requested) {
-                group_options = group_arguments(group_options);
-#ifdef XCHPLOT2_GROUP_COMMANDS
-                parsed_group_options = pos2gpu::group_batch_options(opts, group_options);
-                parsed_group_options.command_started = command_started;
-                auto const owner = parsed_group_options.seed_owner.value_or(
-                    parsed_group_options.pool_broker.empty() ? "" : parsed_group_options.pool_owner);
-                if (have_base_seed && !owner.empty()) {
-                    if (skip_existing && !parsed_group_options.pool_owner_explicit &&
-                        (parsed_group_options.seed_owner || parsed_group_options.automatic_compute))
-                        legacy_seed = base_seed;
-                    base_seed = pos2gpu::compute_owner_seed(base_seed, owner);
-                }
-#endif
-            }
             out_dir = std::filesystem::absolute(out_dir).lexically_normal().string();
 #ifdef XCHPLOT2_GROUP_COMMANDS
             pos2gpu::check_group_output_directory(out_dir);
             if (!manifest_path.empty())
                 pos2gpu::check_group_output_path(std::filesystem::absolute(manifest_path).lexically_normal());
 #endif
-            std::filesystem::path job_path = manifest_path;
-            std::vector<pos2gpu::BatchEntry> entries;
-            auto memo_prefix = pool_key;
-            memo_prefix.insert(memo_prefix.end(), farmer_pk.begin(), farmer_pk.end());
-            auto matches_request = [&](std::vector<pos2gpu::BatchEntry> const& job) {
-                if (job.size() != static_cast<std::size_t>(num)) return false;
-                for (std::size_t i = 0; i < job.size(); ++i) {
-                    auto const& e = job[i];
-                    if (e.k != k || e.strength != strength || e.testnet != testnet ||
-                        e.raw || e.plot_index != 0 || e.grouped != group_requested || e.group_members != group_members ||
-                        e.collection != collection ||
-                        std::filesystem::weakly_canonical(e.out_dir) !=
-                            std::filesystem::weakly_canonical(out_dir) ||
-                        e.memo.size() != memo_prefix.size() + 32 ||
-                        !std::equal(memo_prefix.begin(), memo_prefix.end(), e.memo.begin()))
-                        return false;
-                }
-                return true;
-            };
-            // A seed already reconstructs the job exactly. Random jobs must
-            // recover their saved identities before any new keys are made.
-            if (skip_existing && !have_base_seed) {
-                if (!job_path.empty()) {
-                    entries = pos2gpu::parse_manifest(job_path.string());
-                    if (!matches_request(entries))
-                        throw std::invalid_argument("manifest does not match the requested keys, plot parameters, or output directory");
-                } else if (std::filesystem::exists(out_dir)) {
-                    bool found_job = false;
-                    for (auto const& file : std::filesystem::directory_iterator(out_dir)) {
-                        auto const name = file.path().filename().string();
-                        if (!name.starts_with("xchplot2-job-") || !name.ends_with(".tsv")) continue;
-                        found_job = true;
-                        auto candidate = pos2gpu::parse_manifest(file.path().string());
-                        if (!matches_request(candidate)) continue;
-                        if (!entries.empty())
-                            throw std::invalid_argument("multiple matching jobs; select --manifest FILE or run batch FILE --resume");
-                        entries = std::move(candidate);
-                        job_path = file.path();
-                    }
-                    if (found_job && entries.empty())
-                        throw std::invalid_argument("no saved job matches this request; use the original plot parameters or start a new job without --resume");
-                }
-            }
-            bool const recovered = !entries.empty();
-            if (recovered) check_saved_plot_keys(entries);
-            std::filesystem::create_directories(out_dir);
-            entries.reserve(static_cast<size_t>(num));
             auto derive_entry = [&](int i, std::array<uint8_t, 32> const& base) {
                 uint8_t seed[32];
                 if (have_base_seed) {
@@ -2864,26 +2829,111 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 e.out_name   = plot_id_to_filename(k, e.plot_id);
                 return e;
             };
-            auto default_manifest = [&](pos2gpu::BatchEntry const& first) {
-                return std::filesystem::path(out_dir) /
-                    ("xchplot2-job-" + bytes_to_hex(first.plot_id)
-                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
-                     + (group_requested ? "-m" + std::to_string(group_members) : "")
-                     + (testnet ? "-testnet" : "") + ".tsv");
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            std::string enrollment_owner;
+            std::optional<bool> has_plotting_pool;
+            auto enrolled = [&] {
+                if (!has_plotting_pool)
+                    has_plotting_pool = pos2gpu::saved_compute_available(compute_directory, &enrollment_owner);
+                return *has_plotting_pool;
             };
-            // Earlier grouped jobs started without a plotting source used the
-            // original seed. Adopt that namespace only for an existing manifest.
-            // Publication below verifies every derived entry against it.
-            if (legacy_seed && (job_path.empty() || std::filesystem::exists(job_path))) {
-                if (job_path.empty()) {
-                    if (!std::filesystem::exists(default_manifest(derive_entry(0, base_seed))) &&
-                        std::filesystem::exists(default_manifest(derive_entry(0, *legacy_seed))))
-                        base_seed = *legacy_seed;
-                } else {
-                    auto const saved = pos2gpu::parse_manifest(job_path.string());
-                    if (!saved.empty() && saved.front() == derive_entry(0, *legacy_seed)) base_seed = *legacy_seed;
+#endif
+            auto memo_prefix = pool_key;
+            memo_prefix.insert(memo_prefix.end(), farmer_pk.begin(), farmer_pk.end());
+            auto const destination = std::filesystem::weakly_canonical(out_dir);
+            bool unknown_seed_owner = false;
+            auto matches_request = [&](std::vector<pos2gpu::BatchEntry> const& job, std::string const& saved_owner) {
+                if (job.size() != static_cast<size_t>(num) || (grouped_manifest_requested && !job.front().grouped)) return false;
+                for (auto const& e : job) {
+                    if (e.k != k || e.strength != strength || e.testnet != testnet || e.raw || e.plot_index != 0 ||
+                        e.grouped != job.front().grouped || e.group_members != group_members || e.collection != collection ||
+                        std::filesystem::weakly_canonical(e.out_dir) != destination || e.memo.size() != memo_prefix.size() + 32 ||
+                        !std::equal(memo_prefix.begin(), memo_prefix.end(), e.memo.begin())) return false;
+                }
+                if (!have_base_seed) return true;
+                auto matches_seed = [&](std::array<uint8_t, 32> const& seed) {
+                    for (size_t i = 0; i < job.size(); ++i) {
+                        auto const expected = derive_entry(int(i), seed);
+                        if (!i && expected.group_id != job[i].group_id) return false;
+                        if (expected.group_id != job[i].group_id || expected.memo != job[i].memo || expected.out_name != job[i].out_name)
+                            throw std::invalid_argument("saved entries do not match the requested seed; restore the original job manifest");
+                    }
+                    return true;
+                };
+                if (saved_owner.empty() && (!job.front().grouped || requested_owner.empty() || compute == "off") && matches_seed(base_seed))
+                    return true;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                if (!job.front().grouped || (!saved_owner.empty() && !requested_owner.empty() && requested_owner != saved_owner))
+                    return false;
+                auto owner = saved_owner.empty() ? requested_owner : saved_owner;
+                if (owner.empty()) { enrolled(); owner = enrollment_owner; }
+                if (!owner.empty() && matches_seed(pos2gpu::compute_owner_seed(base_seed, owner))) return true;
+                // Older grouped manifests did not record their storage owner.
+                // A changed enrollment cannot distinguish one from a different seed.
+                if (saved_owner.empty() && requested_owner.empty()) unknown_seed_owner = true;
+#endif
+                return false;
+            };
+            std::filesystem::path job_path = manifest_path;
+            std::vector<pos2gpu::BatchEntry> entries;
+            std::string seed_owner;
+            if (skip_existing) {
+                if (!job_path.empty() && (!have_base_seed || std::filesystem::exists(job_path))) {
+                    entries = pos2gpu::parse_manifest(job_path.string(), nullptr, &seed_owner);
+                    if (!matches_request(entries, seed_owner))
+                        throw std::invalid_argument("manifest does not match the requested keys, seed, plot parameters, or output directory");
+                } else if (job_path.empty() && std::filesystem::exists(out_dir)) {
+                    bool found_job = false;
+                    for (auto const& file : std::filesystem::directory_iterator(out_dir)) {
+                        auto const name = file.path().filename().string();
+                        if (!name.starts_with("xchplot2-job-") || !name.ends_with(".tsv")) continue;
+                        found_job = true;
+                        std::string owner;
+                        auto candidate = pos2gpu::parse_manifest(file.path().string(), nullptr, &owner);
+                        if (!matches_request(candidate, owner)) continue;
+                        if (!entries.empty())
+                            throw std::invalid_argument("multiple matching jobs; select --manifest FILE or run batch FILE --resume");
+                        entries = std::move(candidate);
+                        job_path = file.path();
+                        seed_owner = std::move(owner);
+                    }
+                    if (entries.empty() && (unknown_seed_owner || (found_job && !have_base_seed)))
+                        throw std::invalid_argument("no saved job matches this request; use the original plot parameters, run batch FILE --resume, or start a new job without --resume");
                 }
             }
+            bool const recovered = !entries.empty();
+            if (recovered) {
+                if (!have_base_seed) check_saved_plot_keys(entries);
+                group_requested = entries.front().grouped;
+                if (!group_requested && group_executor_requested)
+                    throw std::invalid_argument("group construction options require a grouped manifest created with plot --group-members");
+            }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            else if (!group_requested && compute != "off") group_requested = enrolled();
+#endif
+            if (group_requested && !single_member_tuning.empty()) {
+                std::cerr << "Error: " << single_member_tuning << " requires single-member plotting\n";
+                return 1;
+            }
+            if (group_requested && !group_commands_available()) return 1;
+            if (!group_requested && plot_streaming_tier == "pool") {
+                std::cerr << "Error: an explicit pool tier requires --group-members; ordinary plotting selects it automatically\n";
+                return 1;
+            }
+            pos2gpu::GroupOptions parsed_group_options;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            if (group_requested) {
+                parsed_group_options = pos2gpu::group_batch_options(opts, group_arguments(group_options));
+                parsed_group_options.command_started = command_started;
+                if (have_base_seed && !recovered) {
+                    seed_owner = parsed_group_options.seed_owner.value_or(
+                        parsed_group_options.pool_broker.empty() ? "" : parsed_group_options.pool_owner);
+                    if (!seed_owner.empty()) base_seed = pos2gpu::compute_owner_seed(base_seed, seed_owner);
+                }
+            }
+#endif
+            std::filesystem::create_directories(out_dir);
+            entries.reserve(static_cast<size_t>(num));
             for (int i = 0; !recovered && i < num; ++i) {
                 entries.push_back(derive_entry(i, base_seed));
                 if (verbose) {
@@ -2891,8 +2941,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                               << " " << entries.back().out_name << "\n";
                 }
             }
-            if (job_path.empty()) job_path = default_manifest(entries.front());
-            pos2gpu::write_manifest(job_path.string(), entries);
+            if (job_path.empty())
+                job_path = std::filesystem::path(out_dir) / ("xchplot2-job-" + bytes_to_hex(entries.front().plot_id)
+                    + "-k" + std::to_string(k) + "-n" + std::to_string(num)
+                    + (group_requested ? "-m" + std::to_string(group_members) : "") + (testnet ? "-testnet" : "") + ".tsv");
+            pos2gpu::write_manifest(job_path.string(), entries, seed_owner);
             if (!plot_quiet)
                 std::cerr << "[plot] " << (recovered ? "resuming" : "saved")
                           << " job: " << job_path.string()

@@ -46,18 +46,23 @@ namespace group_grow::pool
 namespace
 {
 constexpr std::string_view pairing_protocol = "xchplot2-pair/1";
-bool pairing_selected(SSL* ssl)
+constexpr std::string_view worker_protocol = "xchplot2-work/1";
+constexpr std::string_view timed_generation_protocol = "xchplot2-generation-time/1";
+bool protocol_selected(SSL* ssl, std::string_view name)
 {
     unsigned char const* selected = nullptr; unsigned size = 0;
     SSL_get0_alpn_selected(ssl, &selected, &size);
-    return size == pairing_protocol.size() && std::equal(pairing_protocol.begin(), pairing_protocol.end(), selected);
+    return size == name.size() && std::equal(name.begin(), name.end(), selected);
 }
-constexpr auto timed_generation_protocol = []
+constexpr auto worker_protocols = []
 {
-    constexpr std::string_view name = "xchplot2-generation-time/1";
-    std::array<unsigned char, 1 + name.size()> list{};
-    list.front() = static_cast<unsigned char>(name.size());
-    std::copy(name.begin(), name.end(), list.begin() + 1);
+    std::array<unsigned char, 2 + worker_protocol.size() + timed_generation_protocol.size()> list{};
+    auto at = list.begin();
+    for (auto name : {worker_protocol, timed_generation_protocol})
+    {
+        *at++ = static_cast<unsigned char>(name.size());
+        at = std::copy(name.begin(), name.end(), at);
+    }
     return list;
 }();
 void require(bool condition, char const* message)
@@ -127,6 +132,7 @@ void check_deadline(Deadline until)
 using Addresses = std::shared_ptr<addrinfo>;
 Addresses resolve_endpoint(Endpoint const& endpoint, Deadline until)
 {
+    check_deadline(until);
     auto const numeric = numeric_host(endpoint.host);
     auto lookup = [host = endpoint.host, port = endpoint.port, numeric]
     {
@@ -186,14 +192,14 @@ bool wait_fd(SocketHandle fd, short events, Deadline until, bool optional = fals
 {
     for (;;)
     {
-        auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now()).count();
+        auto const left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now()).count();
         if (left <= 0)
         {
             if (optional) return false;
             throw TransientTransport("network operation timed out");
         }
         PollFd item{fd, events, 0};
-        int const result = poll_sockets(&item, 1, int(std::min<int64_t>(left + 1, INT_MAX)));
+        int const result = poll_sockets(&item, 1, int(std::min<int64_t>(left, INT_MAX)));
         if (result < 0 && interrupted(socket_error())) continue;
         transport_require(result >= 0, "network poll failed");
         if (!result) continue;
@@ -428,7 +434,7 @@ Context context(TlsOptions const& options, bool server, bool applicant = false)
     }
     if (server && options.pairing_listener)
     {
-        require(!options.membership_directory.empty() && !options.generation_timing, "pairing requires an enrolled broker listener");
+        require(!options.membership_directory.empty() && !options.worker_task_timeout_ms, "pairing requires an enrolled broker listener");
         require(SSL_CTX_set_num_tickets(result.get(), 0) == 1, "cannot disable pairing session tickets");
         SSL_CTX_set_alpn_select_cb(result.get(), [](SSL* ssl, unsigned char const** out, unsigned char* length,
             unsigned char const* offered, unsigned size, void*) -> int
@@ -439,20 +445,20 @@ Context context(TlsOptions const& options, bool server, bool applicant = false)
             *out = offered + 1; *length = offered[0]; return SSL_TLSEXT_ERR_OK;
         }, nullptr);
     }
-    else if (options.generation_timing)
+    else if (options.worker_task_timeout_ms)
     {
         if (server) SSL_CTX_set_alpn_select_cb(result.get(),
             [](SSL*, unsigned char const** out, unsigned char* length, unsigned char const* offered,
                unsigned int size, void*)
             {
                 unsigned char* selected = nullptr;
-                if (SSL_select_next_proto(&selected, length, timed_generation_protocol.data(),
-                    timed_generation_protocol.size(), offered, size) != OPENSSL_NPN_NEGOTIATED)
+                if (SSL_select_next_proto(&selected, length, worker_protocols.data(),
+                    worker_protocols.size(), offered, size) != OPENSSL_NPN_NEGOTIATED)
                     return SSL_TLSEXT_ERR_NOACK;
                 *out = selected; return SSL_TLSEXT_ERR_OK;
             }, nullptr);
-        else require(SSL_CTX_set_alpn_protos(result.get(), timed_generation_protocol.data(),
-            timed_generation_protocol.size()) == 0, "cannot offer timed generation protocol");
+        else require(SSL_CTX_set_alpn_protos(result.get(), worker_protocols.data(),
+            worker_protocols.size()) == 0, "cannot offer worker protocols");
     }
     require(SSL_CTX_load_verify_locations(result.get(), options.ca_file.c_str(), nullptr) == 1,
             "cannot load network TLS CA");
@@ -713,13 +719,24 @@ struct Channel::Impl
         // An old local policy may reject a peer that has just rotated. Defer
         // membership checks only during this bounded signed-policy exchange.
         bool const exchange = !options.membership_directory.empty() && !options.read_only_membership;
-        Writer offer(5); offer.u32(0x47504d34); offer.u8(exchange);
-        std::array<uint8_t, 5> remote{};
+        bool const limits = protocol_selected(ssl, worker_protocol);
+        Writer offer(13); offer.u32(0x47504d34); offer.u8(exchange);
+        if (limits) { offer.u32(options.max_frame_bytes); offer.u32(options.worker_task_timeout_ms); }
+        std::array<uint8_t, 13> storage{};
+        auto remote = std::span(storage).first(offer.data().size());
         auto send_offer = [&] { transfer({const_cast<uint8_t*>(offer.data().data()), offer.data().size()}, true, until); };
         if (server) { transfer(remote, false, until); send_offer(); }
         else { send_offer(); transfer(remote, false, until); }
         Reader input(remote); require(input.u32() == 0x47504d34, "incompatible network membership protocol");
-        auto saved = input.u8(); require(saved <= 1, "invalid network membership capability"); input.finish();
+        auto saved = input.u8(); require(saved <= 1, "invalid network membership capability");
+        if (limits)
+        {
+            auto const frame = input.u32(), timeout = input.u32();
+            require(frame >= 4096 && timeout, "invalid worker transport limits");
+            options.max_frame_bytes = std::min(options.max_frame_bytes, frame);
+            options.worker_task_timeout_ms = std::min(options.worker_task_timeout_ms, timeout);
+        }
+        input.finish();
         policy_exchange = saved && exchange;
         if (policy_exchange)
         {
@@ -805,7 +822,7 @@ Channel Channel::connect_impl(Endpoint const& endpoint, TlsOptions const& option
     impl->peer = fingerprint(peer.get());
     if (applicant)
     {
-        require(pairing_selected(impl->ssl), "broker does not offer pairing; use an invitation or enable pairing on the broker");
+        require(protocol_selected(impl->ssl, pairing_protocol), "broker does not offer pairing; use an invitation or enable pairing on the broker");
         auto chain = SSL_get0_verified_chain(impl->ssl); require(chain && sk_X509_num(chain) >= 2, "pairing broker has no verified pool authority");
         auto ca = sk_X509_value(chain, sk_X509_num(chain) - 1); impl->pairing_pool = fingerprint(ca);
         require(expected_peer.empty() || expected_peer == impl->pairing_pool, "pairing broker belongs to a different pool");
@@ -976,13 +993,9 @@ static std::string socket_local_address(SocketHandle fd)
 std::string Channel::local_address() const
 { return impl_ ? socket_local_address(impl_->fd) : std::string{}; }
 bool Channel::generation_timing() const
-{
-    unsigned char const* selected = nullptr; unsigned size = 0;
-    if (!impl_) return false;
-    SSL_get0_alpn_selected(impl_->ssl, &selected, &size);
-    return size == timed_generation_protocol.front() &&
-        std::equal(timed_generation_protocol.begin() + 1, timed_generation_protocol.end(), selected);
-}
+{ return impl_ && (protocol_selected(impl_->ssl, worker_protocol) || protocol_selected(impl_->ssl, timed_generation_protocol)); }
+uint32_t Channel::worker_task_timeout_ms() const
+{ require(bool(impl_), "network channel is closed"); return impl_->options.worker_task_timeout_ms; }
 bool Channel::pairing() const { return impl_ && impl_->pairing; }
 std::string const& Channel::pairing_pool() const { return impl_->pairing_pool; }
 std::string const& Channel::pairing_authority() const { return impl_->pairing_ca; }
@@ -1083,7 +1096,7 @@ Channel Listener::accept(unsigned poll_ms)
     channel->ssl = SSL_new(channel->context.get());
     require(channel->ssl, "cannot initialize accepted TLS connection"); set_socket(channel->ssl, channel->fd);
     auto const until = operation_deadline(impl_->options); handshake(channel->ssl, true, until);
-    if (impl_->options.pairing_listener && pairing_selected(channel->ssl))
+    if (impl_->options.pairing_listener && protocol_selected(channel->ssl, pairing_protocol))
     {
         channel->pairing = true; channel->options.max_frame_bytes = pairing_reply_limit;
         return Channel(std::move(channel));
@@ -1136,16 +1149,13 @@ Endpoint parse_endpoint(std::string const& value)
     require(!host.empty() && port, "endpoint requires host and nonzero port");
     return {std::move(host), uint16_t(port)};
 }
-std::string local_address(Endpoint const& endpoint, uint32_t* physical_interface)
+std::string local_address(Endpoint const& endpoint, Deadline until, uint32_t* physical_interface)
 {
     initialize_sockets();
-    addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM;
-    addrinfo* addresses = nullptr;
-    require(::getaddrinfo(endpoint.host.c_str(), std::to_string(endpoint.port).c_str(), &hints, &addresses) == 0,
-            "cannot resolve broker route");
-    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> cleanup(addresses, freeaddrinfo);
-    for (auto item = addresses; item; item = item->ai_next)
+    auto addresses = resolve_endpoint(endpoint, until);
+    for (auto item = addresses.get(); item; item = item->ai_next)
     {
+        check_deadline(until);
 #ifdef _WIN32
         Socket socket{::socket(item->ai_family, SOCK_DGRAM, 0)};
         if (socket.value != invalid_socket && !::SetHandleInformation(reinterpret_cast<HANDLE>(socket.value), HANDLE_FLAG_INHERIT, 0)) continue;

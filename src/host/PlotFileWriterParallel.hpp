@@ -99,7 +99,8 @@ struct VerifyResult {
 };
 
 // Samples quality chains. With full=true, solve and validate a full proof for
-// every returned chain; a chain without a valid full proof throws.
+// every returned chain; a chain without a valid full proof throws. Cancellation
+// returns the results of the fully verified trials so far.
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full = false);
 
 // Check a complete ordinary v2 group's header, payload bounds and canonical

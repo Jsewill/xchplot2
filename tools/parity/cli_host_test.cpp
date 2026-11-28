@@ -101,7 +101,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
 void prepare_group_compute(GroupOptions&, bool) {}
 void change_dashboard_plotting_pool(std::filesystem::path const&, std::string const&, bool,
     std::stop_token, std::function<void(std::string)> const&) {}
-bool saved_compute_available(std::filesystem::path const&) { return false; }
+bool saved_compute_available(std::filesystem::path const&, std::string*) { return false; }
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed, std::string_view owner)
 { auto result = seed; for (size_t i = 0; i < owner.size(); ++i) result[i % result.size()] ^= uint8_t(owner[i]); return result; }
 int run_group(GroupOptions const& options)
@@ -163,8 +163,9 @@ int pos2_keygen_derive_subseed(uint8_t const* seed, uint64_t index, uint8_t* out
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
-    if (std::string(argv[0]) == "parity-test") {
-        put(std::getenv("XCHPLOT2_TEST_MARKER"), "executed");
+    auto const executable = std::filesystem::absolute(argv[0]);
+    if (executable.filename() == "quote'_test.exe") {
+        put(executable.parent_path().parent_path() / "executed", "executed");
         return 17;
     }
 #else
@@ -194,6 +195,56 @@ int main(int argc, char** argv)
     assert(cli({"batch", manifest.string(), "--config", (dir / "absent.toml").string()}) == 1);
     assert(cli({"batch", manifest.string(), "--config", dir.string()}) == 1);
     assert(cli({"batch", manifest.string(), "--config", ""}) == 1);
+    {
+        auto const settings = dir / "settings";
+        auto const automatic = settings / "xchplot2" / "config.toml";
+        std::filesystem::create_directories(automatic.parent_path());
+#ifdef _WIN32
+        auto const variable = "APPDATA";
+        auto set_base = [&](char const* base) { _putenv_s(variable, base ? base : ""); };
+#else
+        auto const variable = "XDG_CONFIG_HOME";
+        auto set_base = [&](char const* base) { if (base) ::setenv(variable, base, 1); else ::unsetenv(variable); };
+#endif
+        auto const* original = std::getenv(variable);
+        auto const saved = original ? std::optional<std::string>(original) : std::nullopt;
+        set_base(settings.string().c_str());
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 100);
+        put(automatic, "[verify]\ntrials = 2\n");
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 2);
+        put(automatic, "trials=3\nfull=true\n");
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 3 && verified_full);
+        put(automatic, "trials=3\nfull=true\n[defaults]\ntrials=4\n[verify]\nfull=false\n");
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 4 && !verified_full);
+        assert(cli({"verify", "test.gplot", "--trials", "5", "--full"}) == 0 && verified_trials == 5 && verified_full);
+        put(automatic, "[verify\n");
+        assert(cli({"verify", "test.gplot"}) == 1);
+        put(automatic, "[verify]\nfull = perhaps\n");
+        assert(cli({"verify", "test.gplot"}) == 1);
+        for (auto const* malformed : {"[verify]]\ntrials = 7\n", "[verify]\ntrials =\n",
+                                      "[verify]\ntrials = 2\ntrials = 7\n", "[verify]\ntrials = [2, 7]\n"}) {
+            put(automatic, malformed);
+            assert(cli({"verify", "test.gplot"}) == 1);
+        }
+        // Syntax errors in another valid section still identify the offending line.
+        for (auto const* malformed : {"out\"=plots", "out[0]=plots", "out name=plots", "out=broken\"tail",
+                                      "out='plots'", "out=[missing", "out=extra]", "out={open",
+                                      "out==plots", "out=two tokens"}) {
+            put(automatic, std::string("[plot]\n") + malformed + '\n');
+            std::string errors;
+            assert(capture({"verify", "test.gplot"}, &errors).first == 1);
+            assert(errors.find(automatic.string() + ":2:") != errors.npos);
+        }
+        put(automatic, "[verify]\ntrials = 2\n");
+#ifndef _WIN32
+        std::filesystem::permissions(automatic, std::filesystem::perms::none);
+        if (!std::ifstream{automatic}) assert(cli({"verify", "test.gplot"}) == 1);
+        std::filesystem::remove(automatic);
+        std::filesystem::create_symlink(dir / "missing-target", automatic);
+        assert(cli({"verify", "test.gplot"}) == 1);
+#endif
+        set_base(saved ? saved->c_str() : nullptr);
+    }
     put(config, "");
     assert(cli({"batch", dir.string(), "--config", config.string()}) == 2);
     auto empty_manifest = dir / "empty.tsv";
@@ -391,8 +442,7 @@ int main(int argc, char** argv)
     auto const marker = dir / "executed";
 #ifdef _WIN32
     auto const failing = tests / "quote'_test.exe";
-    std::filesystem::copy_file(argv[0], failing);
-    _putenv_s("XCHPLOT2_TEST_MARKER", marker.string().c_str());
+    std::filesystem::copy_file(executable, failing);
 #else
     auto const failing = tests / "quote'\"_test";
     put(failing, "#!/bin/sh\nprintf executed > '" + marker.string() + "'\nexit 17\n");
@@ -605,7 +655,15 @@ int main(int argc, char** argv)
     assert(grow_help_code == 0 && grow_help.find("always enabled") != std::string::npos);
     assert(grow_help.find("--paths-from") == std::string::npos && grow_help.find("--manifest") == std::string::npos);
     assert(grow_help.find("--farming-") == std::string::npos && grow_help.find("--extend") == std::string::npos);
-    put(config, "[fill]\nplan-only=true\njson=true\nmax-host-ram=\"512M\"\n");
+    for (auto const* section : {"fiil", "compute.jion", "compute.plotting.add-pools"}) {
+        put(config, std::string("[") + section + "]\nplan-only=true\n");
+        int const before = group_calls;
+        std::string errors;
+        assert(capture({"fill", dir.string(), "--config", config.string()}, &errors).first == 1);
+        assert(group_calls == before && errors.find(config.string()) != errors.npos &&
+               errors.find("unknown configuration section [" + std::string(section) + "]") != errors.npos);
+    }
+    put(config, "plan-only=true\n[fill]\njson=true\nmax-host-ram=\"512M\"\n");
     assert(cli({"fill", dir.string(), "--config", config.string(), "--devices", "cpu"}) == 0);
     assert(last_group_options.plan_only && last_group_options.json && last_group_options.backend == "cpu");
     assert(last_group_options.max_ram == 512ull * 1024 * 1024);
@@ -944,13 +1002,16 @@ int main(int argc, char** argv)
     put(config, "[compute.join]\nbackground=true\n");
     assert(cli({"compute", "join", "--config", config.string(), "--no-background"}) == 0);
     assert((last_compute == std::vector<std::string>{"join", "--background", "--no-background"}));
-    put(config, "[compute]\npool=aaaabbbb\n[compute.plotting.remove-pool]\npool=bbbbcccc\n");
+    put(config, "pool=0000aaaa\n[defaults]\npool=1111aaaa\n[compute]\npool=aaaabbbb\n"
+                "[compute.plotting]\npool=2222cccc\n[compute.plotting.remove-pool]\npool=bbbbcccc\n");
     assert(cli({"compute", "plotting", "remove-pool", "--config", config.string()}) == 0);
     assert((last_compute == std::vector<std::string>{"plotting", "remove-pool", "--pool", "bbbbcccc"}));
     put(argfile, "--pool dddd0000");
     assert(cli({"compute", "plotting", "remove-pool", "@" + argfile.string(), "--config", config.string()}) == 0);
     assert((last_compute == std::vector<std::string>{"plotting", "remove-pool", "--pool", "dddd0000"}));
-    put(config, "[compute.join]\nbroker=127.0.0.1:18444\n");
+    put(config, "broker=[::1]:18444\n");
+    assert(cli({"compute", "join", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--broker", "[::1]:18444"}));
     assert(cli({"compute", "join", "--tui", "--config", config.string()}) == 0);
     assert((last_compute == std::vector<std::string>{"join", "--tui"}));
     put(config, "[compute.plotting.add-pool]\nno-tui=false\n");
@@ -964,7 +1025,10 @@ int main(int argc, char** argv)
     put(config, "[compute.plotting.add-pool]\njoin-policy=\"approve\"\n");
     assert(cli({"compute", "plotting", "add-pool", "abcd", "--config", config.string(), "--join-policy", "open"}) == 0);
     assert((last_compute == std::vector<std::string>{"plotting", "add-pool", "abcd", "--join-policy", "approve", "--join-policy", "open"}));
-    put(config, "[defaults]\nquiet=true\n[compute.worker]\nrole=\"broker\"\n");
+    put(config, "[compute.join]\ndirectory=C:\\pools\\node[1]\ninvitation=\"My pool #1\"\n");
+    assert(cli({"compute", "join", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--directory", "C:\\pools\\node[1]", "--invitation", "My pool #1"}));
+    put(config, "[defaults]\nquiet=true\n[compute.worker]\nrole=\"broker\"\n[fiil]\nplan-only=true\n");
     assert(cli({"compute", "worker", "--directory", dir.string(), "--config", config.string()}) == 0);
     assert((last_compute == std::vector<std::string>{"worker", "--directory", dir.string()}));
     put(config, "");

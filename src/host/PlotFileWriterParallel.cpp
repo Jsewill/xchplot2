@@ -12,6 +12,7 @@
 
 #include "host/PlotParameters.hpp"
 #include "host/PlotFileWriterParallel.hpp"
+#include "host/Cancel.hpp"
 #include "host/CpuTables.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/BoundedProofSampling.hpp"
@@ -241,7 +242,7 @@ bool read_raw_identity(Read const& read, BatchEntry const* expected, uint8_t& k,
         group == expected->collection && memo == expected->memo);
 }
 
-bool valid_raw_structure(std::string const& filename, BatchEntry const* expected)
+bool valid_raw_structure(std::string const& filename, BatchEntry const* expected, bool interruptible = false)
 {
     std::error_code ec;
     auto const path = group_grow::file_io::native_path(filename);
@@ -263,6 +264,7 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
     if (!read(offsets.data(), offsets.size() * sizeof(uint64_t))) return false;
     uint64_t end = header_end;
     for (auto offset : offsets) {
+        if (interruptible && cancel_requested()) return false;
         if (offset != end || offset > size || size - offset < sizeof(uint64_t)) return false;
         in.seekg(static_cast<std::streamoff>(offset));
         uint64_t length = 0;
@@ -660,9 +662,11 @@ size_t write_plot_file_parallel(
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full)
 {
     VerifyResult res;
-    if (n_trials == 0) return res;
+    if (n_trials == 0 || cancel_requested()) return res;
     bool const grouped = valid_group_structure(filename, nullptr);
-    if (!grouped && !valid_raw_structure(filename, nullptr))
+    bool const valid_structure = grouped || valid_raw_structure(filename, nullptr, true);
+    if (cancel_requested()) return res;
+    if (!valid_structure)
         throw std::runtime_error("Invalid, obsolete, or truncated plot header/chunk layout: " + filename);
     std::unique_ptr<GroupProver> group;
     std::unique_ptr<Prover> raw;
@@ -678,6 +682,7 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
     std::mt19937_64 gen(rd());
     std::uniform_int_distribution<uint64_t> dist;
     for (size_t i = 0; i < n_trials; ++i) {
+        if (cancel_requested()) return res;
         std::array<uint8_t, 32> challenge{};
         for (size_t j = 0; j < 32; j += 8) {
             uint64_t const v = dist(gen);
@@ -686,9 +691,9 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
         std::vector<PlotQualityChains> qualities;
         if (grouped) qualities = group->prove(challenge);
         else qualities.push_back({raw->prove(challenge), raw->getPlotProofParams().get_plot_index()});
-        ++res.trials;
         size_t count = 0;
         for (auto const& member : qualities) {
+            if (cancel_requested()) return res;
             count += member.quality_chains.size();
             if (!full || member.quality_chains.empty()) continue;
             auto const params = group_params.get_plot_params_for_index(member.plot_index);
@@ -696,19 +701,22 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
             ProofFragmentCodec codec(params);
             ProofValidator validator(group_params, member.plot_index);
             for (auto const& chain : member.quality_chains) {
+                if (cancel_requested()) return res;
                 std::array<uint32_t, TOTAL_T1_PAIRS_IN_PROOF> x_bits{};
                 size_t index = 0;
                 for (auto fragment : chain.chain_links)
                     for (auto x : codec.get_x_bits_from_proof_fragment(fragment)) x_bits.at(index++) = x;
                 bool valid = false;
                 for (auto const& proof : solver.solve(x_bits)) {
+                    if (cancel_requested()) return res;
                     auto const links = validator.validate_full_proof(proof, challenge);
                     if (links && *links == chain.chain_links) { valid = true; break; }
                 }
                 if (!valid) throw std::runtime_error("Quality chain has no valid full proof");
-                ++res.full_proofs_validated;
             }
         }
+        ++res.trials;
+        if (full) res.full_proofs_validated += count;
         res.proofs_found += count;
         if (count) ++res.challenges_with_proof;
     }

@@ -6043,6 +6043,50 @@ void farming_joint_forecasts(fs::path const& root)
     auto const groups_b = fixture("group-size-b", 'a', config, 3);
     require(farming_joint_assessment(options({groups_a, groups_b})).assessment.feasible,
         "joint assessment rejected compatible saved group-size or objective choices");
+
+    config.group_members_override = 0; config.max_eligible_families_per_resource = 2;
+    auto const grant_path = fixture("granted", 'b', config), peer_path = fixture("grant-peer", 'c', config);
+    auto granted = load_farming_preview(grant_path, 64 * mib).preview;
+    granted.state.version = 9; granted.state.policy_revision = granted.state.revision;
+    auto& lane = granted.state.directories.front(); lane.grant_config = config; lane.grant_extents = {2, 1};
+    save(grant_path, granted);
+    fs::rename(base / "granted", base / "granted-offline");
+    auto const delegated = farming_joint_assessment(options({grant_path, peer_path}));
+    require(farming_joint_assessment(options({grant_path})).assessment.feasible && !delegated.assessment.feasible &&
+        delegated.offline_destinations == 1 && delegated.resources == 1 && delegated.sources[0].files == 2 &&
+        delegated.sources[0].members == 3 && delegated.assessment.max_eligible_families_per_resource == 3,
+        "joint assessment freed an offline job's delegated terminal members or future file");
+
+    config.max_eligible_families_per_resource = 8; config.chain_seconds_per_member = 0.25L;
+    auto cohorts = [&](std::string const& name, char id, unsigned version, uint16_t next_members, long double old_cost)
+    {
+        auto const path = fixture(name, id, config, next_members);
+        auto preview = load_farming_preview(path, 64 * mib).preview;
+        auto& state = preview.state; state.version = version; state.policy_revision = state.revision;
+        auto& d = state.directories.front();
+        auto old = farming_cohort(state, d, 0); old.config.k = 28; old.config.chain_seconds_per_member = old_cost;
+        old.layout.collection_bits = uint8_t(std::min({8u, farming_filter_bits(old.config), farming_filter_bits(old.config, true)}));
+        d.cohorts = {old}; d.layout_first = d.policy_files = 1; d.layout.schedule = 1; d.extents = {1, next_members};
+        if (version >= 9) { d.grant_config = config; d.grant_extents = d.extents; }
+        auto const ordinary = farming_assess_state(state, {d.extents}, 64 * mib);
+        require(ordinary.feasible, "infeasible mixed-cost job fixture");
+        static_cast<FarmingAssessment&>(state.estimate) = ordinary; save(path, preview);
+        auto single = farming_joint_assessment(options({path})).assessment;
+        require(single.feasible && single.response_bound_seconds == ordinary.response_bound_seconds &&
+            single.reader_memory_bytes == ordinary.reader_memory_bytes && single.dynamic_work_seconds_per_sp == ordinary.dynamic_work_seconds_per_sp,
+            "single-summary assessment changed the source model's historical or current cohort costs");
+        return std::pair{path, ordinary};
+    };
+    auto [current, current_cost] = cohorts("current-cohorts", 'd', 9, 4, 3);
+    auto [previous, previous_cost] = cohorts("previous-cohorts", 'e', 8, 4, 3);
+    auto [legacy, legacy_cost] = cohorts("legacy-cohorts", 'f', 7, 1, 1.5L);
+    auto mixed = farming_joint_assessment(options({legacy, current})).assessment;
+    auto reversed = farming_joint_assessment(options({current, legacy})).assessment;
+    require(mixed.feasible && reversed.feasible && mixed.reader_memory_bytes == reversed.reader_memory_bytes &&
+        std::abs(mixed.dynamic_work_seconds_per_sp - (current_cost.dynamic_work_seconds_per_sp + legacy_cost.dynamic_work_seconds_per_sp)) < 1e-12L &&
+        mixed.dynamic_work_seconds_per_sp == reversed.dynamic_work_seconds_per_sp &&
+        !farming_joint_assessment(options({previous, current})).assessment.feasible,
+        "mixed summaries lost a legacy envelope, inflated current cohort costs, or duplicated harvester capacity");
     auto limited = options({a}); limited.max_ram = 3 * mib;
     require(farming_joint_assessment(limited).planning_memory_bytes <= limited.max_ram,
         "single joint source exceeded its bounded parser/model grant");

@@ -6,6 +6,7 @@
 #include "host/Json.hpp"
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <climits>
@@ -153,10 +154,10 @@ class JsonReader
     { profile_require(position_ < text_.size(), "truncated farming profile JSON"); return text_[position_++]; }
     bool consume(char value)
     { whitespace(); if (position_ == text_.size() || text_[position_] != value) return false; ++position_; return true; }
-    unsigned hex()
+    unsigned hex(unsigned digits = 4)
     {
         unsigned value = 0;
-        for (unsigned i = 0; i < 4; ++i)
+        for (unsigned i = 0; i < digits; ++i)
         {
             char const c = take(); unsigned digit;
             if (c >= '0' && c <= '9') digit = unsigned(c - '0');
@@ -174,7 +175,7 @@ class JsonReader
         else if (value < 0x10000) { out += char(0xe0 | (value >> 12)); out += char(0x80 | ((value >> 6) & 63)); out += char(0x80 | (value & 63)); }
         else { out += char(0xf0 | (value >> 18)); out += char(0x80 | ((value >> 12) & 63)); out += char(0x80 | ((value >> 6) & 63)); out += char(0x80 | (value & 63)); }
     }
-    std::string string()
+    std::string string(bool yaml = false)
     {
         profile_require(take() == '"', "expected farming profile JSON string"); std::string result;
         for (;;)
@@ -195,7 +196,8 @@ class JsonReader
                 profile_require(value >= minimum && value <= 0x10ffff && (value < 0xd800 || value > 0xdfff), "invalid farming profile JSON UTF-8");
                 utf8(result, value); continue;
             }
-            switch (take())
+            char const escape = take();
+            switch (escape)
             {
             case '"': result += '"'; break;
             case '\\': result += '\\'; break;
@@ -210,6 +212,7 @@ class JsonReader
                 unsigned value = hex();
                 if (value >= 0xd800 && value <= 0xdbff)
                 {
+                    profile_require(!yaml, "invalid YAML code point");
                     profile_require(take() == '\\' && take() == 'u', "missing farming profile JSON surrogate");
                     unsigned const low = hex();
                     profile_require(low >= 0xdc00 && low <= 0xdfff, "invalid farming profile JSON surrogate");
@@ -218,7 +221,28 @@ class JsonReader
                 else profile_require(value < 0xdc00 || value > 0xdfff, "invalid farming profile JSON surrogate");
                 utf8(result, value); break;
             }
-            default: throw std::runtime_error("invalid farming profile JSON escape");
+            default:
+            {
+                profile_require(yaml, "invalid farming profile JSON escape");
+                unsigned value;
+                switch (escape)
+                {
+                case 'x': value = hex(2); break;
+                case 'U': value = hex(8); break;
+                case '0': value = 0; break;
+                case 'a': value = 7; break;
+                case 'v': value = 11; break;
+                case 'e': value = 27; break;
+                case ' ': value = 32; break;
+                case 'N': value = 0x85; break;
+                case '_': value = 0xa0; break;
+                case 'L': value = 0x2028; break;
+                case 'P': value = 0x2029; break;
+                default: throw std::runtime_error("unsupported YAML escape");
+                }
+                profile_require(value <= 0x10ffff && (value < 0xd800 || value > 0xdfff), "invalid YAML code point");
+                utf8(result, value); break;
+            }
             }
         }
     }
@@ -309,6 +333,13 @@ public:
     // xchplot2 documents can encode native byte strings. External RPC uses its own JSON schema.
     Json read_native()
     { native_bytes_ = true; return read(); }
+    // Chia's YAML emitter also uses Latin-1, full Unicode and named escapes.
+    std::string yaml_string()
+    {
+        auto result = string(true);
+        profile_require(position_ == text_.size(), "unexpected text after quoted YAML scalar");
+        return result;
+    }
 };
 inline std::string read_text(std::istream& in, uint64_t limit)
 {
@@ -938,12 +969,61 @@ inline std::filesystem::path chia_root(std::filesystem::path supplied)
     else if (home && value.starts_with("~/")) supplied = std::filesystem::path(home) / value.substr(2);
     return supplied.empty() ? supplied : std::filesystem::absolute(supplied).lexically_normal();
 }
-inline void inventory(Json const& object, FarmingProfile& profile)
+inline Json const& required_field(Json const& object, char const* key)
+{
+    auto const* value = field(object, key);
+    if (!value) throw std::runtime_error(std::string("missing inventory field: ") + key);
+    return *value;
+}
+inline std::string hex_string(Json const& value, size_t bytes)
+{
+    auto id = text(value); if (id.starts_with("0x")) id.erase(0, 2);
+    std::transform(id.begin(), id.end(), id.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    profile_require(id.size() == bytes * 2 && id.find_first_not_of("0123456789abcdef") == id.npos,
+        "native farm adapter returned an invalid public identifier");
+    return id;
+}
+// Current Chia exposes separate V1 and V2 fields in both get_plots and the
+// farmer's completed receiver view. Older readers use the packed size/ID pair.
+inline void normalize_native_plots(Json& plots, size_t limit = SIZE_MAX)
+{
+    profile_require(plots.kind == Json::array && plots.items.size() <= limit, "native plot registry exceeds its bound");
+    for (auto& row : plots.items)
+    {
+        auto const* group_id = field(row, "group_plot_id");
+        auto const* strength = field(row, "strength");
+        if (!group_id && !strength) continue;
+        auto const& size = required_field(row, "size");
+        auto const& id = required_field(row, "plot_id");
+        auto const& compression = required_field(row, "compression_level");
+        auto const& collection = required_field(row, "meta_group");
+        auto const& members = required_field(row, "group_size");
+        profile_require(group_id && strength, "native plot registry lacks explicit V1/V2 identity fields");
+        if (strength->kind == Json::null)
+        {
+            profile_require(group_id->kind == Json::null && collection.kind == Json::null && members.kind == Json::null &&
+                integer(size) < 0x80 && integer(compression) <= 255,
+                "native V1 registry fields disagree");
+            (void)hex_string(id, 32);
+            continue;
+        }
+        auto const level = integer(*strength), count = integer(members);
+        profile_require(id.kind == Json::null && size.kind == Json::null && compression.kind == Json::null &&
+            level < 0x80 && count && count <= 65535 && integer(collection) <= 255,
+            "native V2 registry fields disagree");
+        (void)hex_string(*group_id, 32);
+        row.fields.at("plot_id") = std::move(row.fields.at("group_plot_id"));
+        auto& packed = row.fields.at("size"); packed.kind = Json::number; packed.scalar = std::to_string(0x80 | level);
+        row.fields.erase("compression_level");
+    }
+}
+inline void inventory(Json object, FarmingProfile& profile)
 {
     auto const* success = field(object, "success"); profile_require(success && boolean(*success), "Chia inventory RPC was unsuccessful");
-    auto const* plots = field(object, "plots"); profile_require(plots && plots->kind == Json::array, "missing Chia plot inventory");
+    auto plots = object.fields.find("plots"); profile_require(plots != object.fields.end(), "missing Chia plot inventory");
+    normalize_native_plots(plots->second);
     uint64_t v1 = 0, v2 = 0, members = 0;
-    for (auto const& plot : plots->items)
+    for (auto const& plot : plots->second.items)
     {
         auto const* size = field(plot, "size"); profile_require(size, "missing Chia inventory plot size"); auto const encoded = integer(*size);
         profile_require(encoded <= 255, "invalid Chia inventory plot size");

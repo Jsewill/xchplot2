@@ -283,10 +283,11 @@ static bool has_plotting_source(pool::PoolIdentity const& primary)
     auto const additional = pool::additional_plotting_pools(primary.directory, issues);
     return std::any_of(additional.begin(), additional.end(), active);
 }
-bool saved_compute_available(std::filesystem::path const& directory)
+bool saved_compute_available(std::filesystem::path const& directory, std::string* storage_owner)
 {
     auto const path = directory.empty() ? pool::pool_directory() : directory;
     auto primary = pool::load_pool(path);
+    if (storage_owner) *storage_owner = primary ? primary->node_id : "";
     return primary && has_plotting_source(*primary);
 }
 bool pinned_compute_broker(GroupOptions const& args)

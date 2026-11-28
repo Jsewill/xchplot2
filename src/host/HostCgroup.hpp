@@ -3,13 +3,18 @@
 #ifdef __linux__
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -99,7 +104,9 @@ void visit_cgroup_ancestors(std::string const& controller, Visit visit)
     visit_cgroup_ancestors(controller, memberships, mounts, visit);
 }
 
-inline unsigned cgroup_cpu_lanes(std::filesystem::path const& directory, bool unified, unsigned inherited)
+struct CgroupCpuQuota { uint64_t quota_us, period_us; };
+
+inline std::optional<CgroupCpuQuota> cgroup_cpu_quota(std::filesystem::path const& directory, bool unified)
 {
     std::optional<uint64_t> quota, period;
     if (unified)
@@ -113,11 +120,134 @@ inline unsigned cgroup_cpu_lanes(std::filesystem::path const& directory, bool un
         quota = cgroup_counter(directory / "cpu.cfs_quota_us");
         period = cgroup_counter(directory / "cpu.cfs_period_us");
     }
-    if (!quota || !period || !*quota || !*period) return inherited;
+    if (!quota || !period || !*quota || !*period) return {};
+    return CgroupCpuQuota{*quota, *period};
+}
+
+inline unsigned cgroup_cpu_lanes(std::filesystem::path const& directory, bool unified, unsigned inherited)
+{
+    auto const quota = cgroup_cpu_quota(directory, unified);
+    if (!quota) return inherited;
     // Offers and thread budgets are whole lanes. A sub-CPU allocation can
     // still make progress on one throttled lane.
-    return unsigned(std::min<uint64_t>(inherited, std::max<uint64_t>(1, *quota / *period)));
+    return unsigned(std::min<uint64_t>(inherited, std::max<uint64_t>(1, quota->quota_us / quota->period_us)));
 }
+
+struct CgroupCpuCounters
+{
+    std::optional<uint64_t> usage_ns, throttled_periods;
+};
+inline CgroupCpuCounters cgroup_cpu_counters(std::filesystem::path const& directory, bool unified)
+{
+    CgroupCpuCounters counts;
+    if (!unified) counts.usage_ns = cgroup_counter(directory / "cpuacct.usage");
+    std::ifstream stats(directory / "cpu.stat");
+    std::string name; uint64_t value;
+    while (stats >> name >> value)
+    {
+        if (name == "usage_usec" && value <= UINT64_MAX / 1000) counts.usage_ns = value * 1000;
+        if (name == "nr_throttled") counts.throttled_periods = value;
+    }
+    return counts;
+}
+
+// CPU quotas apply to all descendants, even those running outside this
+// process's affinity mask. Evaluate each finite ancestor independently.
+struct CgroupCpuWindow
+{
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point at{}, seen{};
+    CgroupCpuQuota quota{};
+    CgroupCpuCounters counts;
+    std::optional<uint64_t> own_after;
+    unsigned active = 0, lanes = 0, busy_permille = 1000;
+
+    void observe(Clock::time_point now, CgroupCpuQuota limit, CgroupCpuCounters current,
+        std::optional<uint64_t> own_before, std::optional<uint64_t> own_end, unsigned active_now)
+    {
+        seen = now;
+        auto const elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - at).count();
+        bool const continuous = quota.quota_us == limit.quota_us && quota.period_us == limit.period_us &&
+            elapsed_ns > 0 && elapsed_ns <= 5000000000LL;
+        if (continuous && uint64_t(elapsed_ns) / 1000 < std::max<uint64_t>(50000, limit.period_us)) return;
+        lanes = 0; busy_permille = 1000;
+        auto const rate = static_cast<long double>(limit.quota_us) / limit.period_us;
+        auto const whole = unsigned(std::clamp(rate, 1.0L, static_cast<long double>(UINT32_MAX)));
+        if (continuous && counts.usage_ns && current.usage_ns && *current.usage_ns >= *counts.usage_ns)
+        {
+            auto const used = *current.usage_ns - *counts.usage_ns;
+            auto own = own_before && own_after && *own_before >= *own_after ? *own_before - *own_after : 0;
+            auto const own_lanes = std::min(active, active_now);
+            auto const credit = std::min(static_cast<long double>(std::min(used, own)), own_lanes * static_cast<long double>(elapsed_ns));
+            auto const foreign = (used - credit) / elapsed_ns;
+            busy_permille = unsigned(std::ceil(std::clamp(foreign / rate, 0.0L, 1.0L) * 1000));
+            // A whole lane tolerates the same 10% background activity as the
+            // idle policy. For a fractional quota the one lane runs throttled.
+            auto const free_lanes = std::max(0.0L, rate - foreign) / std::min(1.0L, rate);
+            lanes = unsigned(std::min(static_cast<long double>(whole), free_lanes + 0.1L));
+        }
+        else if (continuous && !current.usage_ns && !counts.usage_ns && current.throttled_periods &&
+                 counts.throttled_periods && *current.throttled_periods == *counts.throttled_periods)
+        {
+            // A separate v1 cpuacct hierarchy cannot establish this group's
+            // usage. An unthrottled interval supports probing one lane.
+            lanes = 1;
+        }
+        quota = limit; counts = current; at = now; own_after = own_end; active = active_now;
+    }
+};
+
+class CgroupCpuPressure
+{
+    std::map<std::filesystem::path, CgroupCpuWindow> windows_;
+    static bool process_shares_membership()
+    {
+        // Legacy and threaded controllers can put each thread in a different
+        // group. Credit the process clock only when every thread shares the
+        // sampler's membership. Other controllers may make this conservative.
+        auto membership = [](std::filesystem::path const& path) {
+            std::ifstream input(path);
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        };
+        auto const scope = membership("/proc/thread-self/cgroup");
+        if (scope.empty()) return false;
+        std::error_code error;
+        std::filesystem::directory_iterator it("/proc/self/task", error), end;
+        for (; !error && it != end; it.increment(error))
+            if (membership(it->path() / "cgroup") != scope) return false;
+        return !error;
+    }
+public:
+    void tighten(unsigned& lanes, uint64_t& busy_permille, unsigned active)
+    {
+        auto const now = CgroupCpuWindow::Clock::now();
+        std::optional<bool> shared_membership;
+        auto own_time = []() -> std::optional<uint64_t> {
+            timespec value{};
+            if (::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &value) != 0) return {};
+            return uint64_t(value.tv_sec) * 1000000000 + uint64_t(value.tv_nsec);
+        };
+        visit_cgroup_ancestors("cpu", [&](auto const& directory, bool unified) {
+            auto const quota = cgroup_cpu_quota(directory, unified);
+            if (!quota) return;
+            std::string type;
+            bool credit = active;
+            if (active && !(unified && std::ifstream(directory / "cgroup.type") >> type && type == "domain"))
+            {
+                if (!shared_membership) shared_membership = process_shares_membership();
+                credit = *shared_membership;
+            }
+            auto const before = credit ? own_time() : std::nullopt;
+            auto const counters = cgroup_cpu_counters(directory, unified);
+            auto const after = credit ? own_time() : std::nullopt;
+            auto& window = windows_[directory];
+            window.observe(now, *quota, counters, before, after, active);
+            lanes = std::min(lanes, window.lanes);
+            busy_permille = std::max<uint64_t>(busy_permille, window.busy_permille);
+        });
+        std::erase_if(windows_, [&](auto const& item) { return item.second.seen != now; });
+    }
+};
 #endif
 
 inline unsigned cgroup_cpu_limit(unsigned lanes)

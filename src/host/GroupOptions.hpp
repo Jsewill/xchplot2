@@ -152,7 +152,7 @@ struct GroupOptions : GroupComputeOptions
 };
 
 // Resolve saved plotting sources and local offers before validating the job budget.
-bool saved_compute_available(std::filesystem::path const& directory = {});
+bool saved_compute_available(std::filesystem::path const& directory = {}, std::string* storage_owner = nullptr);
 void prepare_group_compute(GroupOptions&, bool use_saved_pool = true);
 void configure_group_compute(GroupOptions&, bool use_saved_pool = true);
 void configure_group_reader_options(GroupOptions&, bool migration);

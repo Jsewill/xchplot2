@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 def main(cancel_signal):
@@ -83,6 +84,23 @@ def main(cancel_signal):
                 assert job.read_bytes() == saved
                 run([binary, "verify", failed, "--full", "--trials", "100", "--config", os.devnull])
                 print(f"{label} publication failure: correct status, partial cleanup, recovery, and full proofs")
+                for sample in ([], ["--full"]):
+                    verifier = subprocess.Popen([binary, "verify", failed, *sample, "--trials", "1000000", "--verbose",
+                        "--config", os.devnull], stderr=subprocess.PIPE, stdout=log, text=True, encoding="utf-8",
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0)
+                    started = queue.Queue()
+                    threading.Thread(target=lambda: started.put(verifier.stderr.readline()), daemon=True).start()
+                    try:
+                        assert "random challenges" in started.get(timeout=30)
+                        time.sleep(0.25)
+                        verifier.send_signal(cancel_signal)
+                        detail = verifier.communicate(timeout=30)[1]
+                        assert verifier.returncode == 4 and "[verify] interrupted" in detail and "[verify] OK" not in detail, detail
+                    finally:
+                        if verifier.poll() is None:
+                            verifier.kill()
+                            verifier.wait()
+                print(f"{label} verification: first signal stopped quality and full proof trials")
 
                 pool_pk = out / "pool public key"
                 result = run([binary, "plot", "--config", os.devnull, "-k", "18", "-n", "2",
@@ -206,6 +224,25 @@ def main(cancel_signal):
                     assert "skipping plot 0:" in resumed.stderr and "skipping plot 2:" in resumed.stderr
                     assert "plot 1 done:" in resumed.stderr
                     assert "plot 3/3 done (100.0%, 2 skipped," in resumed.stderr
+
+                    for label_order, sizes in (("middle", (18, 22, 18)), ("first", (22, 22, 18)), ("last", (18, 18, 22))):
+                        files = [work / f"{label_order}-{i}.gplot" for i in range(len(sizes))]
+                        mixed.write_text("".join(f'{k} 2 0 0 gplot-v2 {"ab" * 32} {memo} '
+                            f'{json.dumps(str(work), ensure_ascii=False)} {path.name}\n' for k, path in zip(sizes, files)),
+                            encoding="utf-8")
+                        args = [binary, "batch", str(mixed), "--config", os.devnull, "--devices", "cpu",
+                                "--cpu-workers", "1", "--max-host-ram", "165M", "--progress"]
+                        assert run(args, check=False).returncode == 2
+                        assert [path.exists() for path in files] == [i < sizes.index(22) for i in range(len(files))]
+                        continued = subprocess.run([*args, "--resume", "--continue-on-error"], capture_output=True,
+                            text=True, encoding="utf-8", timeout=180)
+                        assert continued.returncode == 3 and f"failed {sizes.count(22)}" in continued.stderr, continued
+                        for i, (k, path) in enumerate(zip(sizes, files)):
+                            if k == 22:
+                                assert f"plot {i} FAILED ({path.name})" in continued.stderr and not path.exists()
+                            else:
+                                assert filecmp.cmp(path, mixed_paths[0], shallow=False)
+                    print(f"{label} mixed CPU admission: refused rows retained their indices and runnable rows completed")
 
                 if windows:
                     bench = out / "benchmark é"

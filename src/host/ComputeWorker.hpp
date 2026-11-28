@@ -236,7 +236,7 @@ struct WorkerConfig
     pool::Resources capacity;
     std::string backend = "cpu", tier = "auto";
     int device = -1; // Automatic GPU selection unless an ordinal was supplied.
-    bool gpu_capacity_measured = false, idle_only = false;
+    bool automatic_host_ram = false, gpu_capacity_measured = false, idle_only = false;
     // Optional CPU/NUMA selection. CPU generation restores the caller's mask
     // after scoped pinning; GPU runtime/codec threads keep their own policy.
     std::vector<int> cpu_affinity;

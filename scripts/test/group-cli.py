@@ -170,7 +170,7 @@ def replot_rpc_fixture(args):
         if endpoint == "get_plots":
             if fixture.get("native_arrival"):
                 plots.append({"filename": fixture["native_arrival"], "plot_id": "9f" * 32})
-            result = {"plots": plots}
+            result = {"plots": plots, "failed_to_open_filenames": [], "not_found_filenames": []}
         else:
             if fixture.get("farmer_unloaded"):
                 plots = [plot for plot in plots if plot["size"] < 0x80]
@@ -1482,6 +1482,63 @@ def check_farm(run, command, verify, root):
     check_farm_returning_drives(run, command, verify, root)
 
 
+def check_plot_membership_recovery(run, root, keys):
+    enrollment = root / "resume enrollment"
+    plain = ["plot", "-k", 18, *keys, "--devices", "cpu", "-M", "512M", "--compute-directory", enrollment, "--quiet"]
+    originals = []
+    for name, seed in (("unseeded", []), ("seeded", ["-S", SEED])):
+        directory = root / ("ordinary " + name)
+        args = [*plain, "-o", directory, *seed]
+        output = Path(run(*args).stdout.strip())
+        manifest, = directory.glob("*.tsv")
+        originals.append((args, output, manifest))
+    run("compute", "create", "--directory", enrollment, "--no-start", "--discovery", "off")
+    for args, output, manifest in originals:
+        before = snapshot(output.parent)
+        for selection in ([], ["--manifest", manifest, "--cpu-workers", 1]):
+            assert Path(run(*args, "--resume", *selection).stdout.strip()) == output
+            assert snapshot(output.parent) == before
+        refused = run(*args, "--resume", "--workers", 1, code=2)
+        assert "require a grouped manifest" in refused.stderr and snapshot(output.parent) == before
+        expected, saved = digest(output), manifest.read_bytes()
+        output.unlink()
+        assert Path(run(*args, "--resume").stdout.strip()) == output
+        assert digest(output) == expected and manifest.read_bytes() == saved
+
+    args, ordinary, original_job = originals[-1]
+    membership = json.loads(run("compute", "status", "--directory", enrollment, "--json").stdout)
+    run("compute", "plotting", "remove-pool", membership["pool_id"], "--directory", enrollment)
+    scoped = Path(run(*args, "--group-members", 1).stdout.strip())
+    assert scoped != ordinary
+    scoped_job, = set(scoped.parent.glob("*.tsv")) - {original_job}
+    before = snapshot(scoped.parent)
+    assert "multiple matching jobs" in run(*args, "--resume", code=2).stderr
+    assert snapshot(scoped.parent) == before
+    for output, job in ((ordinary, original_job), (scoped, scoped_job)):
+        assert Path(run(*args, "--manifest", job, "--resume").stdout.strip()) == output
+        assert snapshot(scoped.parent) == before
+
+    # Use the supplied seed after changing both executor and enrollment.
+    another = ["--compute", "off", "--compute-directory", root / "absent enrollment"]
+    expected = digest(scoped)
+    scoped.unlink()
+    assert Path(run(*args, *another, "--manifest", scoped_job, "--resume").stdout.strip()) == scoped
+    assert digest(scoped) == expected
+    before = snapshot(scoped.parent)
+    run(*args, *another, "-S", "bb" * 32, "--manifest", scoped_job, "--resume", code=2)
+    assert snapshot(scoped.parent) == before
+
+    # Older scoped jobs have no owner comment. The original setup or the
+    # manifest itself can establish their identities when running locally.
+    saved = scoped_job.read_text(encoding="utf-8")
+    scoped_job.write_text("".join(line for line in saved.splitlines(keepends=True)
+                                  if not line.startswith("# xchplot2 seed-owner-hex ")), encoding="utf-8")
+    assert Path(run(*args, "--compute", "off", "--manifest", scoped_job, "--resume").stdout.strip()) == scoped
+    assert Path(run(*plain, "-o", scoped.parent, *another, "--manifest", scoped_job, "--resume").stdout.strip()) == scoped
+    assert digest(scoped) == expected
+    print("PASS saved plot identity across enrollment, storage owners and executors", flush=True)
+
+
 def check(binary, root, reference=None, suite="all"):
     counter = 0
 
@@ -2025,12 +2082,23 @@ def check(binary, root, reference=None, suite="all"):
     assert not ordinary_result.stderr
     assert digest(grouped_one) == digest(ordinary_one)
     ordinary_job, = single.glob("xchplot2-job-*.tsv")
+    blocked_output = root / "reserved manifest output"
+    refused = run("plot", "-k", 18, *keys, "-o", blocked_output, "--manifest", blocked_output / ".xchplot2",
+                  "--devices", "cpu", "--compute", "off", code=2)
+    assert "reserved .xchplot2" in refused.stderr and not blocked_output.exists()
+    blocked_job = root / "reserved batch output.tsv"
+    for fmt, members in (("gplot-v2", ""), ("raw-v2", ""), ("gplot-v2-grouped", " 1")):
+        blocked_job.write_text("".join(f'18 2 0 0 {fmt} {"ab" * 32} "" {json.dumps(str(blocked_output), ensure_ascii=False)} '
+                                       f'"{name}"{members}\n' for name in ("available.gplot", ".xchplot2")), encoding="utf-8")
+        refused = run("batch", blocked_job, "--devices", "cpu", "--compute", "off", "-M", "512M", code=2)
+        assert "reserved .xchplot2" in refused.stderr and not blocked_output.exists()
     unused_pool = root / "unused compute state"
     run("batch", ordinary_job, "--resume", "--devices", "cpu", "--compute", "off",
         "--compute-directory", unused_pool, "--quiet")
     assert not unused_pool.exists() and digest(ordinary_one) == digest(grouped_one)
     invalid = run("batch", ordinary_job, "--compute", "invalid", code=2)
     assert "--compute requires auto or off" in invalid.stderr
+    check_plot_membership_recovery(run, root, keys)
     ordinary = ["--devices", "cpu", "--cpu-workers", 1, "--compute", "off", "--quiet"]
     run("grow", ordinary_one, "--max-members", 2, *construction, point="publication-hidden", code=86)
     pending = snapshot(single)
@@ -2738,6 +2806,11 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
     def flags(**values):
         (reader / "fixture.json").write_text(json.dumps({"roots": list(map(str, (parent, child, output))), **values}), encoding="utf-8")
     flags()
+    detected_file = area / "observed profile.json"
+    run("plan", "--harvester", "local", *adapter, "--save-profile", detected_file, "--quiet")
+    detected = json.loads(detected_file.read_text(encoding="utf-8"))
+    assert detected["inventory_available"] and detected["inventory_v1_files"] == 1
+    assert detected["inventory_v2_files"] == 1 and detected["inventory_v2_members"] == 2
     inventory = area / "saved.inventory"
     for roots in ((parent, child), (child, parent), ("--discover-farm", parent)):
         catalog = json.loads(run("plan", "--inventory", *roots, *adapter, "--json").stdout)
@@ -3119,18 +3192,19 @@ def check_replot(binary, root, reference=None):
     # The normal fill command owns inventory, private preparation and resume.
     # Configuration discovery is additive; exclusions still count as active
     # farm scope but never receive output, temporary files or source deletion.
-    direct = directory / "direct fill"
-    excluded = directory / "excluded farm"
+    direct = directory / "direct fill O'Brien[2026]"
+    excluded = directory / "excluded café 🌱"
     direct.mkdir()
     excluded.mkdir()
     (direct / "legacy.plot").write_bytes(legacy)
     (excluded / "keep.txt").write_text("excluded directory remains unchanged", encoding="utf-8")
     extra_config = directory / "other farmer.yaml"
-    extra_config.write_text("harvester:\n  plot_directories:\n  - " + json.dumps(str(direct)) + "\n  - " +
-                            json.dumps(str(excluded)) + "\n", encoding="utf-8")
+    escaped = json.dumps(str(excluded), ensure_ascii=False).replace("é", r"\xE9").replace("🌱", r"\U0001F331")
+    extra_config.write_text(f"harvester:\n  plot_directories:\n  - {direct}\n  - {escaped}\n", encoding="utf-8")
     flags(roots=[str(farm), str(direct), str(excluded)])
     direct_profile = json.loads(json.dumps(profile))
-    direct_catalog = json.loads(run("plan", "--inventory", farm, direct, excluded, *adapter, "--json").stdout)
+    direct_catalog = json.loads(run("plan", "--inventory", farm, "--farm-config", extra_config, *adapter, "--json").stdout)
+    assert {Path(entry["path"]) for entry in direct_catalog["roots"]} == {farm, direct, excluded}
     direct_profile["farm_resources"]["workloads"] = [
         {**resources["workloads"][0], "id": workload["id"], "plot_count": workload["plot_count"]}
         for workload in direct_catalog["farm_resources"]["workloads"]]

@@ -43,9 +43,8 @@ public:
 
     // Returns the value for `[section] key = ...`. `std::nullopt` if
     // either the section or the key is absent. Section "" is the
-    // pre-header (top-of-file) keys, conventionally "[defaults]" by
-    // user convention but stored here as "" if literally before any
-    // `[section]` header.
+    // pre-header (top-of-file) keys. The CLI applies them before
+    // explicit `[defaults]` entries.
     std::optional<std::string> get(std::string const& section,
                                    std::string const& key) const;
 

@@ -200,20 +200,11 @@ inline bool valid_farming_policy_revision(FarmingState const& before, FarmingSta
     }
     return true;
 }
-inline FarmingAssessment farming_assess_state(FarmingState const& state,
-    std::vector<std::vector<uint16_t>> const& members, uint64_t memory_limit, FarmingAdjustments* adjustments = nullptr)
+template<class AddCohort>
+inline FarmingConfig farming_assessment_cohorts(FarmingState const& state,
+    std::span<std::vector<uint16_t> const> members, AddCohort add)
 {
     require(members.size() == state.directories.size(), "farming assessment destination count differs");
-    farming_detail::PlanningMemory memory{memory_limit};
-    size_t rows = state.directories.size();
-    for (auto const& d : state.directories) rows += d.cohorts.size();
-    require(rows <= 4096, "farming cohort assessment exceeds its work bound");
-    memory.add(rows * (sizeof(FarmingConfig) + sizeof(FarmingDrivePlan) + sizeof(FarmingDestination) + sizeof(std::vector<uint16_t>)) * 2);
-    for (auto const& lane : members) memory.add(lane.size() * sizeof(uint16_t));
-    std::vector<FarmingConfig> configs; configs.reserve(rows);
-    std::vector<FarmingDrivePlan> layouts; layouts.reserve(rows);
-    std::vector<FarmingDestination> destinations; destinations.reserve(rows);
-    std::vector<std::vector<uint16_t>> extents; extents.reserve(rows);
     auto envelope = state.config;
     envelope.filter_bits = uint8_t(farming_filter_bits(state.config));
     envelope.future_filter_bits = uint8_t(farming_filter_bits(state.config, true));
@@ -241,12 +232,31 @@ inline FarmingAssessment farming_assess_state(FarmingState const& state,
                 envelope.compressed_index_bytes_per_entry = std::max(envelope.compressed_index_bytes_per_entry, cohort.config.compressed_index_bytes_per_entry);
                 envelope.lookup_memory_per_member = std::max(envelope.lookup_memory_per_member, cohort.config.lookup_memory_per_member);
             }
-            configs.push_back(cohort.config); layouts.push_back(cohort.layout); destinations.push_back(d.storage);
-            if (state.version >= 9 && state.conservative_storage_topology) destinations.back().resource = 0;
-            extents.emplace_back(members[lane].begin() + first, members[lane].begin() + last);
+            add(lane, cohort, std::span(members[lane]).subspan(size_t(first), size_t(last - first)));
         }
     }
     farming_detail::validate(envelope, {});
+    return envelope;
+}
+inline FarmingAssessment farming_assess_state(FarmingState const& state,
+    std::vector<std::vector<uint16_t>> const& members, uint64_t memory_limit, FarmingAdjustments* adjustments = nullptr)
+{
+    farming_detail::PlanningMemory memory{memory_limit};
+    size_t rows = state.directories.size();
+    for (auto const& d : state.directories) rows += d.cohorts.size();
+    require(rows <= 4096, "farming cohort assessment exceeds its work bound");
+    memory.add(rows * (sizeof(FarmingConfig) + sizeof(FarmingDrivePlan) + sizeof(FarmingDestination) + sizeof(std::vector<uint16_t>)) * 2);
+    for (auto const& lane : members) memory.add(lane.size() * sizeof(uint16_t));
+    std::vector<FarmingConfig> configs; configs.reserve(rows);
+    std::vector<FarmingDrivePlan> layouts; layouts.reserve(rows);
+    std::vector<FarmingDestination> destinations; destinations.reserve(rows);
+    std::vector<std::vector<uint16_t>> extents; extents.reserve(rows);
+    auto const envelope = farming_assessment_cohorts(state, members, [&](size_t lane, FarmingCohort const& cohort, auto files)
+    {
+        configs.push_back(cohort.config); layouts.push_back(cohort.layout); destinations.push_back(state.directories[lane].storage);
+        if (state.version >= 9 && state.conservative_storage_topology) destinations.back().resource = 0;
+        extents.emplace_back(files.begin(), files.end());
+    });
     if (adjustments)
     {
         *adjustments = farming_adjustments(envelope, destinations, layouts, extents, memory.limit - memory.used, configs, state.version >= 8);

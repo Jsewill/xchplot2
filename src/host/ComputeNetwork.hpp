@@ -47,9 +47,9 @@ struct TlsOptions
     // Diagnostic probes enforce saved membership without learning/persisting
     // peer policies. No policy exchange is negotiated on these channels.
     bool read_only_membership = false;
-    // Opt in on direct generation channels. Older peers keep the original
-    // empty result terminator when TLS does not negotiate the timed protocol.
-    bool generation_timing = false;
+    // Direct task channels negotiate the smaller frame and execution limits.
+    // Broker, diagnostic and enrollment channels use zero.
+    uint32_t worker_task_timeout_ms = 0;
     // Only an enrolled broker listener may negotiate the isolated enrollment protocol.
     bool pairing_listener = false;
 };
@@ -160,6 +160,7 @@ public:
     uint32_t ingress_interface() const noexcept;
     std::string local_address() const;
     bool generation_timing() const;
+    uint32_t worker_task_timeout_ms() const;
     std::string const& peer_node_id() const;
     explicit operator bool() const noexcept { return bool(impl_); }
     uint32_t max_frame_bytes() const;
@@ -199,5 +200,6 @@ std::string certificate_node_id(std::string const& cert_file);
 std::string endpoint_text(Endpoint const&);
 Endpoint parse_endpoint(std::string const&);
 // Address of the local interface used to reach this peer; sends no data.
-std::string local_address(Endpoint const&, uint32_t* physical_interface = nullptr);
+std::string local_address(Endpoint const&, std::chrono::steady_clock::time_point deadline,
+                          uint32_t* physical_interface = nullptr);
 } // namespace group_grow::pool

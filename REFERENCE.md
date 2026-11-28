@@ -60,9 +60,11 @@ with owner-only permissions on Linux and protected owner-only ACLs on Windows.
 Repeat the same `plot` command with `-r`/`--resume` (or `--skip-existing`) to
 recover its saved job, including when no `--seed` was supplied. If several
 saved jobs match, select one with `--manifest FILE`. The original keys,
-plot parameters, count, and output directory must match; devices and memory
-settings can change. Without a seed, a named resume manifest must exist.
-A fixed `--seed` can reconstruct the same identities if the manifest is missing.
+plot parameters, count, and output directory must match. The saved job selects
+its plotting engine even if the machine's compute enrollment has changed.
+Devices and memory settings can change. Without a seed, a named resume
+manifest must exist. A fixed `--seed` can reconstruct missing manifests
+when used with the original storage owner and plotting options.
 An ordinary run without `--resume` starts a new job.
 
 Alternatively, resume directly from the saved manifest without repeating
@@ -491,9 +493,12 @@ xchplot2 plan --assess-jobs job-a.plan job-b.plan --json
 ```
 
 Refreshing requires all of that job's destinations and a recovered revision.
-The summary retains its initial forecast and admitted member extents, including
-expansions. Joint assessment includes those full promises even for offline
-destinations. It shares the declared CPU, lookup-worker, cache and reader-memory
+Joint assessment counts every saved file and member grant, including expansion
+that a disconnected writer can still use. Older summaries contribute their
+saved extents and forecasts according to their plan format. Current jobs retain
+the service costs of each plot cohort. Jobs saved with the older cost model
+retain their own worst-case service costs across their cohorts.
+The assessment shares the declared CPU, lookup-worker, cache and reader-memory
 budgets, keeps independent jobs' identity families independent, and combines
 known storage sharing conservatively. Duplicate jobs and destination aliases
 are rejected. Harvester service inputs, plot parameters and collection constraints
@@ -1154,11 +1159,13 @@ provenance on resume.
 
 The JSON report's `farming_profile` can be imported either on its own or inside
 the full report. It carries harvester inputs, hostname, observation time and
-count-only loaded-plot snapshots; it imports no destination assignments or
-plot keys. Snapshots do not establish refresh completion or the cost of
-unmanaged plots. The assessment covers this job only, even when other plots
-were detected. Reserve an allowance for outside work and qualify the intended
-reader before relying on the estimate.
+loaded-plot counts. Destination assignments and plot keys stay with the job.
+Each loaded PoS2 group contributes one file to
+`inventory_v2_files` and its reported group size to `inventory_v2_members`.
+Loaded PoS1 files appear in `inventory_v1_files`. Snapshots do not establish
+refresh completion or the cost of unmanaged plots. The assessment covers this
+job only, even when other plots were detected. Reserve an allowance for outside
+work and qualify the intended reader before relying on the estimate.
 
 To sample the pinned group reader on explicit ordinary plots, run calibration on
 the intended reader machine and save its observations with an editable profile:
@@ -2548,8 +2555,9 @@ recovers, a fresh process periodically checks whether larger ones can run.
 
 A standalone worker adapts to its available CPUs and host RAM, with one
 task slot and automatic CPU/GPU selection. Saved or explicit limits remain
-caps. On Linux, changing the worker's cgroup CPU quota updates the CPU
-capacity it offers for new work while the service is running. For example,
+caps. On Linux, the worker adjusts new offers when its cgroup CPU quota or
+RAM limit changes. CPU offers also account for other processes sharing a
+quota on the worker or its parent cgroup. For example,
 with `--offer-cpus 2`, raising a one-CPU quota to four CPUs lets an idle
 worker offer two. The worker rechecks available VRAM between assignments
 and while idle.
@@ -2788,10 +2796,11 @@ The saved setup is in `$XDG_CONFIG_HOME/xchplot2/compute`, falling back to
 `compute ... --directory DIR` or plotting's
 `--compute-directory DIR` selects another setup. Preserve it for recovery:
 the stable node identity scopes fixed seeds, so the same supplied seed on two
-enrolled plotting machines creates different plot identities. Private saved
-manifests can be resumed directly with `batch` without re-deriving keys.
-Old ordinary manifests continue to use their original engine; use
-`plot --compute off --resume` when resuming one after enrollment.
+enrolled plotting machines creates different plot identities. New scoped
+plot manifests record their storage owner so `plot --resume` can check a
+supplied seed after changing compute setups. To recover an older scoped
+manifest after losing its setup, use `batch FILE --resume` or omit `--seed`
+and select the original file with `plot --resume --manifest FILE`.
 
 ### Overrides and interruption
 
@@ -2814,7 +2823,9 @@ renewal. An enrolled peer still applies its own policy to direct connections.
 `--compute-owner-id ID` overrides an enrolled machine's storage-owner
 namespace and uses that same ID on every selected broker for
 `--owner-share ID:WEIGHT`. Use a distinct explicit ID for each concurrent
-job. By default, automatic jobs get temporary broker owners. New grouped
+job. Finishing the job releases its owner slot. If a named owner disconnects,
+a full broker can reuse its slot after its work and lease interval have ended.
+By default, automatic jobs get temporary broker owners. New grouped
 `plot` and `fill` jobs retain the enrolled machine's key namespace even
 when it has removed its last plotting pool. Resuming a saved job preserves
 its original plot identities.
@@ -2823,6 +2834,7 @@ its original plot identities.
 controls the optional encoding partition (`0` disables it), and
 `--compute-timeout-ms N` / `--compute-socket-timeout-ms N` bound task and socket
 waits. The defaults are one hour per task and 30 seconds per socket operation.
+The worker's `--task-timeout-ms` also bounds execution and transfer.
 If a task expires during admission, a short control deadline lets the worker
 receive the broker's acknowledgement and release the slot. The original
 deadline still bounds execution.
@@ -2838,7 +2850,10 @@ can retry the same member or batch once on another available executor. If
 that retry has no available executor, the error names the failing worker
 and instance. The original task deadline still applies.
 
-`--compute-frame-bytes SIZE` bounds each transport frame. Local offer overrides
+`--compute-frame-bytes SIZE` bounds each task data frame. The owner and
+worker negotiate the smaller frame size and task timeout before sending work.
+With an older peer, match the frame sizes. Older workers also require the
+owner's task timeout to fit their configured limit. Local offer overrides
 are `--offer-cpus`, `--offer-ram`, `--offer-vram`,
 `--offer-slots`, and `--offer-backend`. `compute join --help`
 lists standalone task, thread, window and transport limits.
@@ -2983,17 +2998,26 @@ is available. Keep plot manifests for recovery of existing output identities.
 
 `--config FILE` loads a configuration file. Without it, xchplot2 looks for
 `$XDG_CONFIG_HOME/xchplot2/config.toml`, falling back to
-`$HOME/.config/xchplot2/config.toml` (Windows: `%APPDATA%\xchplot2\config.toml`).
+`$HOME/.config/xchplot2/config.toml` (on Windows, `%APPDATA%\xchplot2\config.toml`).
+If that file is absent, commands use their built-in defaults. An existing
+configuration must be readable and valid. A file named with `--config`
+must also exist. Configuration errors stop the command before work starts.
 The supported syntax is a small TOML
-subset: named sections and scalar `key = value` entries, with double-quoted
-strings and `#` or `;` comments. Arrays, nested tables, and multiline strings
-are unsupported.
+subset with named sections, scalar `key = value` entries, double-quoted
+strings, and `#` or `;` comments. Specify each key once per section.
+Double-quote values that contain spaces or literal delimiters. Paths and
+addresses such as `/mnt/plots` and `[::1]:18444` work unquoted.
+Inside quotes, use `\\` for a backslash and `\"` for a double quote.
+Arrays, nested tables, and multiline strings are unsupported.
 
-Use long option names without `--`. `[defaults]` applies to every command;
-a section such as `[plot]`, `[fill]` or `[bench]` overrides those defaults.
-Compute service sections use `[compute.broker]` and `[compute.join]`. Explicit
-command-line flags override the same options from the file. Put options
-that only apply to one command in that command's section:
+Use long option names without `--`. Keys before the first section apply
+to every command. Entries in `[defaults]` override those keys. A command
+section such as `[plot]`, `[fill]`, or `[bench]` overrides the defaults.
+Use `[compute]` for shared compute options, `[compute.join]` or
+`[compute.broker]` for a specific compute command, and
+`[compute.plotting.add-pool]` or `[compute.plotting.remove-pool]` for a
+plotting action. Explicit command-line options take precedence. An unknown
+section stops the command even when a different section applies.
 
 ```toml
 [plot]
@@ -3455,6 +3479,8 @@ challenges (default 100). `--full` also reconstructs and cryptographically
 validates a full proof for every returned chain, failing if any cannot be
 validated. Both modes fail on an empty sample. Sampling does not validate
 every part of a plot; use byte comparison with a CPU reference for parity.
+Ctrl-C stops sampling at a challenge or proof boundary and reports the
+number of completed trials. An interrupted verification exits with status 4.
 
 ### Parity checks
 

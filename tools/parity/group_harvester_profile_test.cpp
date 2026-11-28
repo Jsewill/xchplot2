@@ -84,6 +84,42 @@ void memory_bound_tests()
     check(cpus(8, false) == 3, "an unlimited v1 child hid its parent CPU quota");
     write(root / "cpu.cfs_period_us", "0");
     check(cpus(8, false) == 8, "an invalid quota period changed CPU capacity");
+    profile_detail::CgroupCpuWindow cpu;
+    auto const start = std::chrono::steady_clock::now();
+    auto observe = [&](int ms, unsigned quota, uint64_t used, std::optional<uint64_t> own, unsigned active) {
+        cpu.observe(start + std::chrono::milliseconds(ms), {quota, 100000}, {used, {}}, own, own, active);
+    };
+    observe(0, 100000, 0, {}, 0);
+    observe(100, 100000, 100000000, {}, 0);
+    check(!cpu.lanes && cpu.busy_permille == 1000, "another process consuming the quota left an available CPU");
+    observe(200, 100000, 101000000, {}, 0);
+    check(cpu.lanes == 1 && cpu.busy_permille == 10, "service overhead hid an idle CPU");
+    observe(300, 200000, 102000000, 0, 1);
+    check(!cpu.lanes, "new quota reused usage from a different limit");
+    observe(400, 200000, 302000000, 100000000, 1);
+    check(cpu.lanes == 1 && cpu.busy_permille == 500, "active worker CPU credit concealed competing work");
+    observe(500, 50000, 302000000, {}, 0);
+    observe(600, 50000, 302000000, {}, 0);
+    check(cpu.lanes == 1, "idle fractional quota lost its one throttled lane");
+    observe(700, 50000, 352000000, {}, 0);
+    check(!cpu.lanes, "saturated fractional quota granted another lane");
+    write(root / "cpu.stat", "usage_usec 1000\nnr_periods 10\nnr_throttled 2\n");
+    check(profile_detail::cgroup_cpu_counters(root, true).usage_ns == 1000000, "v2 CPU usage units changed");
+    write(root / "cpuacct.usage", "12345");
+    write(root / "cpu.stat", "nr_periods 10\nnr_throttled 2\nthrottled_time 15\n");
+    auto const counters = profile_detail::cgroup_cpu_counters(root, false);
+    check(counters.usage_ns == 12345 && counters.throttled_periods == 2, "v1 CPU accounting counters were lost");
+    profile_detail::CgroupCpuWindow separate_accounting;
+    auto sample_throttling = [&](int ms, uint64_t throttled) {
+        separate_accounting.observe(start + std::chrono::milliseconds(ms), {200000, 100000},
+            {{}, throttled}, {}, {}, 0);
+    };
+    sample_throttling(0, 2);
+    sample_throttling(100, 2);
+    check(separate_accounting.lanes == 1 && separate_accounting.busy_permille == 1000,
+        "an unthrottled v1 group without usage accounting may probe one lane but cannot establish idle");
+    sample_throttling(200, 3);
+    check(!separate_accounting.lanes, "a throttled v1 group without usage accounting offered CPU");
     // A subtree bind may retain its host root while membership names a path
     // in the cgroup namespace. Only the mount containing this thread applies.
     write(root / "child/cgroup.threads", std::to_string(::syscall(SYS_gettid)));
@@ -156,6 +192,7 @@ void json_tests()
         prefix + ",\"reader\":\"future-reader\"}", prefix + ",\"memory_bytes\":0}",
         prefix + ",\"deadline_seconds\":1e9999}", prefix + ",\"deadline_seconds\":-2}",
         prefix + ",\"source\":\"\\ud800\"}", prefix + ",\"source\":\"\\udc00\"}",
+        prefix + R"(,"source":"caf\xE9"})", prefix + R"(,"source":"\U0001F331"})",
         prefix + R"(,"source":{"bytes_hex":"f"}})", prefix + R"(,"source":{"bytes_hex":"fg"}})",
         prefix + R"(,"source":{"bytes_hex":"c3bf"}})", prefix + R"(,"source":{"bytes_hex":1}})",
         prefix + ",\"source\":\"\xc0\xaf\"}", prefix + ",\"source\":\"\xed\xa0\x80\"}",
@@ -306,6 +343,19 @@ void process_tests(fs::path const& executable)
     check(detected.inventory_available && detected.inventory_v1_files == 1 && detected.inventory_v2_files == 2 &&
         detected.inventory_v2_members == 32 && detected.inventory_failed_files == 1 && detected.inventory_no_key_files == 1,
         "actual subprocess RPC inventory was not counted");
+    std::string const id(64, 'a');
+    auto const current = "{\"success\":true,\"plots\":[{\"size\":32,\"plot_id\":\"" + id +
+        "\",\"compression_level\":0,\"group_plot_id\":null,\"strength\":null,\"group_size\":null,\"meta_group\":null},"
+        "{\"size\":null,\"plot_id\":null,\"compression_level\":null,\"group_plot_id\":\"0x" + id +
+        "\",\"strength\":2,\"group_size\":25,\"meta_group\":3}],\"failed_to_open_filenames\":[\"private/path\"],\"not_found_filenames\":[\"no-key\"]}";
+    write(root / "rpc.json", current); detected = detect_farming_profile(options);
+    check(detected.inventory_available && detected.inventory_v1_files == 1 && detected.inventory_v2_files == 1 &&
+        detected.inventory_v2_members == 25 && detected.inventory_failed_files == 1 && detected.inventory_no_key_files == 1,
+        "current Chia snapshot lost a loaded file or counted its V2 members as separate files");
+    auto conflict = current; conflict.replace(conflict.find("\"size\":null"), 11, "\"size\":130");
+    write(root / "rpc.json", conflict);
+    check(!detect_farming_profile(options).inventory_available, "conflicting explicit Chia registry fields supplied a partial count");
+    write(root / "rpc.json", current);
     check(detected.config.lookup_workers == 30 && detected.config.reader == FarmingReader::stateless &&
         detected.config.memory_bytes == FarmingConfig{}.memory_bytes && !detected.captured_at.empty() &&
         detected.chia_version == "fixture-development" && !detected.host_name.empty(), "detection confused observed and assumed inputs");

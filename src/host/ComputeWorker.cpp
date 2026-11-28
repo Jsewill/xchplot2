@@ -68,6 +68,7 @@ pool::GenerationOutput generation_output(Operation operation)
 enum class DataKind : uint8_t { Prelude = 1, Boundaries = 2, Words = 3, Contributions = 4, Encoded = 5, FreshManifest = 6 };
 constexpr uint8_t status_with_gpu_recovery = 4; // optional read-only V8 control
 enum class WorkerError : uint8_t { Permanent = 0, Unsupported = 1, Transport = 2, Stale = 3 };
+constexpr char task_deadline_expired[] = "worker task deadline expired";
 bool phase_timing()
 {
     return pos2gpu::plot_runtime_options().phase_timing;
@@ -225,6 +226,7 @@ WorkerError error_kind(std::exception const& error)
     if (code == WorkerError::Transport) throw pool::TransientTransport("compute worker: " + message);
     if (code == WorkerError::Stale) throw pool::StaleLease("compute worker: " + message);
     require(code == WorkerError::Permanent, "invalid compute worker error code");
+    if (message == task_deadline_expired) throw WorkerTaskTimeout("compute worker: " + message);
     // Released workers report this GPU integrity guard through the permanent
     // error frame. No candidate output from that attempt can be accepted.
     if (gpu && message.starts_with("T1 match produced 0 entries "))
@@ -304,6 +306,9 @@ class ResourceSampler
     uint64_t owned_host_bytes_ = 0, locked_output_bytes_ = 0;
     uint32_t active_cpu_ = 0;
     std::optional<uint64_t> cpu_busy_;
+#ifdef __linux__
+    profile_detail::CgroupCpuPressure cgroup_cpu_;
+#endif
     std::optional<HardwareTelemetry> gpu_telemetry_;
     std::string gpu_activity_id_;
     std::optional<Clock::time_point> quiet_since_, idle_sample_;
@@ -353,10 +358,14 @@ public:
             if (resource.resource == "cpu" && resource.cpu_busy_known)
             {
                 cpu_busy_ = resource.cpu_busy_permille;
-                auto const idle_lanes = uint32_t(sampler_.cpu_processors() * (1000 - resource.cpu_busy_permille) / 1000);
-                available_.cpu_threads = profile_detail::cgroup_cpu_limit(idle_lanes);
+                available_.cpu_threads = uint32_t(sampler_.cpu_processors() * (1000 - resource.cpu_busy_permille) / 1000);
             }
         }
+#ifdef __linux__
+        uint64_t busy = cpu_busy_.value_or(1000);
+        cgroup_cpu_.tighten(available_.cpu_threads, busy, active_cpu);
+        if (cpu_busy_) cpu_busy_ = busy;
+#endif
         sampled_ = now; active_cpu_ = active_cpu; return available_;
     }
     bool idle(uint32_t active_cpu, bool check_gpu)
@@ -380,6 +389,8 @@ public:
     }
     uint64_t owned_host_bytes()
     { std::lock_guard lock(mutex_); return owned_host_bytes_; }
+    uint64_t host_capacity()
+    { std::lock_guard lock(mutex_); return sampler_.host_capacity(); }
     void locked_output(uint64_t bytes)
     {
         std::lock_guard lock(mutex_);
@@ -458,17 +469,19 @@ public:
             changed_.wait_for(lock, std::chrono::milliseconds(50));
         }
     }
-    uint64_t task_capacity(uint64_t* standing = nullptr) const
+    uint64_t task_capacity(uint64_t* standing = nullptr, std::optional<uint64_t> live_limit = {})
     {
         std::lock_guard lock(mutex_);
-        auto const remaining = remaining_locked(baseline_);
-        if (standing) *standing = capacity_ - remaining;
-        return std::min(remaining, add(used_ - baseline_, available_locked()));
+        if (live_limit) capacity_ = *live_limit;
+        if (standing) *standing = add(baseline_, unconfirmed_host_);
+        // Shrinking a live limit stops new allocations. Existing leases
+        // still belong to their tasks until they release or shrink them.
+        return add(used_ - baseline_, available_locked());
     }
     std::pair<uint64_t, unsigned> active() const
     { std::lock_guard lock(mutex_); return {used_ - baseline_, slots_}; }
     uint64_t baseline() const
-    { std::lock_guard lock(mutex_); return capacity_ - remaining_locked(baseline_); }
+    { std::lock_guard lock(mutex_); return add(baseline_, unconfirmed_host_); }
     // A driver free that threw may still own the pages. Keep them charged
     // independently of the generation lease that is about to unwind.
     void hold_unconfirmed_host(uint64_t bytes)
@@ -484,7 +497,7 @@ private:
     std::function<uint64_t()> available_;
     std::function<uint64_t()> owned_resident_;
     uint64_t remaining_locked(uint64_t charged) const
-    { auto const room = capacity_ - charged; return room - std::min(room, unconfirmed_host_); }
+    { auto const room = capacity_ - std::min(capacity_, charged); return room - std::min(room, unconfirmed_host_); }
     uint64_t available_locked() const
     {
         auto const remaining = remaining_locked(used_);
@@ -641,8 +654,9 @@ uint64_t chunk_work(uint8_t k, OwnedChunk const& chunk)
 }
 
 void send_blob(pool::Channel& channel, pool::Message type, std::span<uint8_t const> bytes,
-               uint32_t frame_bytes, WorkerCancellation const& cancel)
+               WorkerCancellation const& cancel)
 {
+    auto const frame_bytes = channel.max_frame_bytes();
     while (!bytes.empty())
     {
         cancel.check(); auto const part = bytes.first(std::min<size_t>(bytes.size(), frame_bytes));
@@ -690,7 +704,7 @@ void WorkerCancellation::check() const
     if ((stop && stop->load(std::memory_order_acquire)) ||
         (upstream_stop && upstream_stop->load(std::memory_order_acquire))) throw TaskCancelled("worker task cancelled");
     if (service_stop && service_stop->load(std::memory_order_acquire)) throw WorkerServiceStopped();
-    if (Clock::now() >= deadline) throw WorkerTaskTimeout("worker task deadline expired");
+    if (Clock::now() >= deadline) throw WorkerTaskTimeout(task_deadline_expired);
 }
 uint64_t worker_service_baseline_bytes(WorkerConfig const& config)
 {
@@ -922,6 +936,7 @@ void default_worker_resources(WorkerConfig& config)
     if (!config.capacity.host_bytes)
     {
         config.capacity.host_bytes = profile_detail::physical_memory();
+        config.automatic_host_ram = true;
         require(config.capacity.host_bytes, "cannot determine worker RAM; set --offer-ram");
     }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -1029,7 +1044,7 @@ struct WorkerService::Impl
     std::vector<std::thread> accept_threads;
     std::thread heartbeat_thread, gpu_thread;
     std::vector<std::thread> dispatch_threads;
-    struct PendingWork { pool::Channel channel; pool::Frame frame; };
+    struct PendingWork { pool::Channel channel; pool::Frame frame; Clock::time_point received; };
     std::deque<PendingWork> pending_work;
     std::mutex dispatch_mutex;
     std::condition_variable dispatch_ready;
@@ -1165,7 +1180,6 @@ struct WorkerService::Impl
 #endif
         }
         physical.host = profile_detail::host_name();
-        physical.total_host_bytes = profile_detail::physical_memory();
         physical.partition = config.capacity;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (gpu_enabled)
@@ -1278,10 +1292,14 @@ struct WorkerService::Impl
     private:
         Impl& owner_;
     };
-    pool::WorkerHardware hardware() const
+    pool::WorkerHardware hardware(uint64_t advertised_task_bytes) const
     {
-        auto value = physical; value.logical_cpus = profile_detail::affinity_cpus(); value.available_host_bytes = profile_detail::available_memory();
+        auto value = physical; value.logical_cpus = profile_detail::affinity_cpus();
+        auto const memory = profile_detail::memory_bound();
+        value.total_host_bytes = memory.capacity; value.available_host_bytes = memory.available;
         value.standing_host_bytes = budget->baseline();
+        if (config.automatic_host_ram)
+            value.partition.host_bytes = std::max(memory.capacity, add(value.standing_host_bytes, advertised_task_bytes));
         auto const now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (now > 0) value.observed_at_unix_ms = uint64_t(now);
         return value;
@@ -1304,7 +1322,7 @@ struct WorkerService::Impl
         { std::lock_guard lock(brokers_mutex); value.known_brokers = brokers.size(); value.deferred_brokers = deferred_brokers;
           for (auto const& broker : brokers) value.healthy_brokers += broker->healthy; }
         value.broker_limit = config.max_brokers; value.broker_transport_bytes = broker_transport_bytes;
-        value.broker_saturated = value.deferred_brokers != 0; value.hardware = hardware(); return value;
+        value.broker_saturated = value.deferred_brokers != 0; value.hardware = hardware(value.capacity.host_bytes); return value;
     }
     WorkerStatus control(WorkerControl operation)
     {
@@ -1353,7 +1371,9 @@ struct WorkerService::Impl
         capacity.cpu_threads = std::min(capacity.cpu_threads, std::max(active, available.cpu_threads));
         // A positive unavailable partition carries no useful generation
         // profile; existing active leases remain represented until release.
-        capacity.host_bytes = std::max(uint64_t(1), budget->task_capacity(standing));
+        std::optional<uint64_t> limit;
+        if (config.automatic_host_ram) limit = config.available_resources ? profile_detail::physical_memory() : resource_sampler.host_capacity();
+        capacity.host_bytes = std::max(uint64_t(1), budget->task_capacity(standing, limit));
         return capacity;
     }
     pool::CapacityUpdate capacity_update(std::optional<uint64_t> registered_revision = {}, bool force = false)
@@ -1518,13 +1538,14 @@ struct WorkerService::Impl
                 uint64_t revision;
                 { std::lock_guard lock(brokers_mutex); address = broker->endpoint; advertised_endpoint = broker->advertised_endpoint;
                   revision = broker->revision; alternate_source = broker->alternate_source; }
-                auto client = broker->client.with_deadline(Clock::now() + std::chrono::milliseconds(config.broker_refresh_ms));
+                auto const until = Clock::now() + std::chrono::milliseconds(config.broker_refresh_ms);
+                auto client = broker->client.with_deadline(until);
                 auto value = offer();
                 bool const routed = value.endpoint.host == "0.0.0.0" || value.endpoint.host == "::";
                 std::string source;
                 if (routed)
                 {
-                    source = pool::local_address(address);
+                    source = pool::local_address(address, until);
                     // Simultaneous aliases can return in a different order than the
                     // broker accepted them. Keep its working endpoint on this source.
                     if (source == alternate_source) value.endpoint = advertised_endpoint;
@@ -2632,18 +2653,19 @@ struct WorkerService::Impl
                 require(same_identity, "worker control requires this machine's identity");
                 value = control(WorkerControl(operation));
             }
-            pool::Writer out(config.tls.max_frame_bytes); write_worker_status(out, value);
+            pool::Writer out(channel.max_frame_bytes()); write_worker_status(out, value);
             if (operation == status_with_gpu_recovery) out.string(value.gpu_recovery);
             channel.send(pool::Message::Reply, out.data());
         }
         catch (std::exception const& error)
         {
-            try { pool::Writer out(config.tls.max_frame_bytes); out.u8(uint8_t(error_kind(error))); out.string(error.what());
+            try { pool::Writer out(channel.max_frame_bytes()); out.u8(uint8_t(error_kind(error))); out.string(error.what());
                 channel.send(pool::Message::Error, out.data()); } catch (...) {}
         }
     }
-    void handle(pool::Channel channel, pool::Frame frame)
+    void handle(PendingWork work)
     {
+        auto& [channel, frame, received] = work;
         std::optional<pool::Lease> lease;
         std::optional<pool::BrokerClient> broker;
         uint64_t registered_revision = 0;
@@ -2654,7 +2676,8 @@ struct WorkerService::Impl
         std::mutex output_mutex;
         bool keepalive_enabled = false;
         std::optional<Acceptance> accepted;
-        bool const timed = channel.generation_timing();
+        auto const frame_bytes = channel.max_frame_bytes();
+        bool timed = false;
         Clock::duration sending{}, processing{};
         auto send = [&](pool::Message type, std::span<uint8_t const> bytes)
         {
@@ -2675,9 +2698,11 @@ struct WorkerService::Impl
             require(frame.type == pool::Message::Work, "worker expected leased task");
             pool::Reader in(frame.payload); lease = pool::read_lease(in);
             require(lease->worker_instance == instance && lease->task.compatibility == worker_compatibility(lease->task.kind), "worker lease targets another executor or codec");
+            timed = lease->task.kind != pool::Kind::Pack && channel.generation_timing();
             auto const task_timeout = in.u32();
-            require(task_timeout && task_timeout <= config.task_timeout_ms, "worker task timeout exceeds configured limit");
-            WorkerCancellation cancel{&cancelled, Clock::now() + std::chrono::milliseconds(task_timeout), &stopping};
+            require(task_timeout, "worker task timeout must be positive");
+            auto const duration = std::chrono::milliseconds(std::min(task_timeout, channel.worker_task_timeout_ms()));
+            WorkerCancellation cancel{&cancelled, received + duration, &stopping};
             channel.set_deadline(cancel.deadline);
             broker = control_for(*lease, &registered_revision);
             auto active = broker->with_deadline(cancel.deadline);
@@ -2724,15 +2749,15 @@ struct WorkerService::Impl
                     output_started = true;
                     if (!tile.boundaries.empty())
                     {
-                        pool::Writer prelude(config.tls.max_frame_bytes);
+                        pool::Writer prelude(frame_bytes);
                         { CpuWork compute(offered_cpu, scheduler.get(), cancel); prelude.u8(uint8_t(DataKind::Prelude)); prelude.u64(total);
                           prelude.u64(tile.validation.checked_count); prelude.u32(tile.validation.flags); prelude.u64(tile.boundaries.size()); }
                         cancel.check(); send(pool::Message::Data, prelude.data());
                         auto boundaries = tile.boundaries;
                         while (!boundaries.empty())
                         {
-                            pool::Writer out(config.tls.max_frame_bytes);
-                            auto const part = boundaries.first(std::min<size_t>(boundaries.size(), (config.tls.max_frame_bytes - 16) / 4));
+                            pool::Writer out(frame_bytes);
+                            auto const part = boundaries.first(std::min<size_t>(boundaries.size(), (frame_bytes - 16) / 4));
                             { CpuWork compute(offered_cpu, scheduler.get(), cancel); out.u8(uint8_t(DataKind::Boundaries));
                               out.u32(uint32_t(part.size())); for (auto value : part) out.u32(value); }
                             cancel.check(); send(pool::Message::Data, out.data()); boundaries = boundaries.subspan(part.size());
@@ -2741,14 +2766,14 @@ struct WorkerService::Impl
                     auto words = tile.words;
                     while (!words.empty())
                     {
-                        pool::Writer out(config.tls.max_frame_bytes);
-                        auto const part = words.first(std::min<size_t>(words.size(), (config.tls.max_frame_bytes - 16) / 8));
+                        pool::Writer out(frame_bytes);
+                        auto const part = words.first(std::min<size_t>(words.size(), (frame_bytes - 16) / 8));
                         { CpuWork compute(offered_cpu, scheduler.get(), cancel); out.u8(uint8_t(DataKind::Words));
                           out.u32(uint32_t(part.size())); out.words(part); }
                         cancel.check(); send(pool::Message::Data, out.data()); words = words.subspan(part.size());
                     }
                 };
-                pool::Writer output(config.tls.max_frame_bytes), outgoing(config.tls.max_frame_bytes);
+                pool::Writer output(frame_bytes), outgoing(frame_bytes);
                 output.u8(uint8_t(DataKind::Contributions));
                 bool first_flush = true;
                 auto send_contributions = [&](pool::Writer const& frame)
@@ -2787,8 +2812,8 @@ struct WorkerService::Impl
                     std::optional<CpuWork> compute;
                     for (auto size : sizes)
                     {
-                        require(size + 32 <= config.tls.max_frame_bytes, "worker contribution exceeds transport frame");
-                        if (output.data().size() + size + 14 > config.tls.max_frame_bytes)
+                        require(size + 32 <= frame_bytes, "worker contribution exceeds transport frame");
+                        if (output.data().size() + size + 14 > frame_bytes)
                         { compute.reset(); flush(); }
                         if (!compute) compute.emplace(offered_cpu, scheduler.get(), cancel);
                         output.u64(first++); output.u16(members); output.bytes(bytes.first(size_t(size)));
@@ -2797,7 +2822,7 @@ struct WorkerService::Impl
                 };
                 auto manifest = [&](uint64_t payload, uint64_t largest, std::array<uint8_t, 32> const& digest)
                 {
-                    pool::Writer out(config.tls.max_frame_bytes);
+                    pool::Writer out(frame_bytes);
                     out.u8(uint8_t(DataKind::FreshManifest)); out.u64(payload); out.u64(largest); out.bytes(digest);
                     cancel.check(); output_started = true; send(pool::Message::Data, out.data());
                 };
@@ -2828,15 +2853,15 @@ struct WorkerService::Impl
                 { std::lock_guard lock(output_mutex); keepalive_enabled = true; }
                 encode(k, payload, maximum, [&](size_t index, std::span<uint8_t const> encoded)
                 {
-                    pool::Writer header(config.tls.max_frame_bytes);
+                    pool::Writer header(frame_bytes);
                     { CpuWork compute(offered_cpu, scheduler.get(), cancel); header.u32(uint32_t(index)); header.u64(encoded.size()); }
                     output_started = true;
                     cancel.check(); send(pool::Message::Result, header.data());
                     uint64_t offset = 0;
                     while (!encoded.empty())
                     {
-                        pool::Writer out(config.tls.max_frame_bytes);
-                        auto const part = encoded.first(std::min<size_t>(encoded.size(), config.tls.max_frame_bytes - 32));
+                        pool::Writer out(frame_bytes);
+                        auto const part = encoded.first(std::min<size_t>(encoded.size(), frame_bytes - 32));
                         { CpuWork compute(offered_cpu, scheduler.get(), cancel); out.u8(uint8_t(DataKind::Encoded));
                           out.u32(uint32_t(index)); out.u64(offset); out.bytes(part); }
                         cancel.check(); send(pool::Message::Data, out.data());
@@ -2846,8 +2871,8 @@ struct WorkerService::Impl
             }
             else throw std::runtime_error("unknown worker operation");
             cancel.check();
-            pool::Writer end(config.tls.max_frame_bytes);
-            if (timed && operation != Operation::Encode)
+            pool::Writer end(frame_bytes);
+            if (timed)
             {
                 end.u64(std::chrono::duration_cast<std::chrono::nanoseconds>(processing).count());
                 end.u64(std::chrono::duration_cast<std::chrono::nanoseconds>(sending).count());
@@ -2875,7 +2900,7 @@ struct WorkerService::Impl
             }
             try
             {
-                pool::Writer out(config.tls.max_frame_bytes); out.u8(uint8_t(kind)); out.string(message);
+                pool::Writer out(frame_bytes); out.u8(uint8_t(kind)); out.string(message);
                 std::lock_guard lock(output_mutex); keepalive_enabled = false; channel.send(pool::Message::Error, out.data());
             }
             catch (...) {}
@@ -2913,7 +2938,7 @@ struct WorkerService::Impl
         if (gpu_enabled) value.capabilities |= pool::capability(pool::Kind::GenerateGpu);
         auto const pressure = resource_sampler.farming_pressure();
         { std::lock_guard lock(admission_mutex); value.admission = effective_admission(pressure, waiting_for_idle(), value.capacity.cpu_threads != 0); }
-        value.min_k = 18; value.max_k = 28; value.hardware = hardware(); return value;
+        value.min_k = 18; value.max_k = 28; value.hardware = hardware(value.capacity.host_bytes); return value;
     }
     void start()
     {
@@ -2922,7 +2947,7 @@ struct WorkerService::Impl
         if (!config.identity_reservation) config.identity_reservation = WorkerService::reserve_identity(config.tls.cert_file);
         require(config.identity_reservation->identity == pool::certificate_identity(config.tls.cert_file),
             "compute identity reservation belongs to another certificate");
-        auto listener_tls = config.tls; listener_tls.generation_timing = true;
+        auto listener_tls = config.tls; listener_tls.worker_task_timeout_ms = config.task_timeout_ms;
         listener = std::make_unique<pool::Listener>(config.listen, listener_tls, config.capacity.slots);
         try { refresh_brokers(); }
         catch (...) { /* A local executor stays usable while the broker restarts. */ }
@@ -2951,7 +2976,7 @@ struct WorkerService::Impl
                       dispatch_ready.wait(lock, [&] { return stopping.load() || !pending_work.empty(); });
                       if (stopping.load()) break;
                       work = std::move(pending_work.front()); pending_work.pop_front(); }
-                    handle(std::move(work.channel), std::move(work.frame));
+                    handle(std::move(work));
                 }
             });
         for (unsigned i = 0; i < 2; ++i) dispatch_threads.emplace_back([this]
@@ -2966,7 +2991,7 @@ struct WorkerService::Impl
                 {
                     std::lock_guard lock(dispatch_mutex);
                     full = pending_work.size() >= config.capacity.slots;
-                    if (!full) pending_work.push_back({std::move(channel), std::move(frame)});
+                    if (!full) pending_work.push_back({std::move(channel), std::move(frame), Clock::now()});
                 }
                 if (full)
                 {
@@ -2974,7 +2999,7 @@ struct WorkerService::Impl
                     // verified refusal before closing a potentially unread upload.
                     try { pool::Reader input(frame.payload); report_refusal(pool::read_lease(input), channel.peer_identity(), Clock::time_point::max()); }
                     catch (...) { /* Malformed or stale requests cannot release a grant. */ }
-                    pool::Writer out(config.tls.max_frame_bytes); out.u8(uint8_t(WorkerError::Transport)); out.string("worker admission queue is full");
+                    pool::Writer out(channel.max_frame_bytes()); out.u8(uint8_t(WorkerError::Transport)); out.string("worker admission queue is full");
                     channel.send(pool::Message::Error, out.data()); continue;
                 }
                 dispatch_ready.notify_one();
@@ -4293,8 +4318,17 @@ struct WorkerClient::Impl
     WorkerClientConfig config;
     struct Session
     {
+        pool::BrokerClient broker;
+        std::chrono::milliseconds close_timeout;
         pool::OwnerSession owner;
         std::string retry_id, broker_identity;
+        Session(pool::BrokerClient const& client, pool::TlsOptions const& tls) :
+            broker(client), close_timeout(control_grace(tls)) {}
+        ~Session()
+        {
+            if (!owner.token.empty()) try { broker.with_deadline(Clock::now() + close_timeout).close_owner(owner); }
+            catch (...) { /* The broker can reclaim an abandoned owner. */ }
+        }
     };
     struct EnrollmentOwners
     {
@@ -4326,11 +4360,6 @@ struct WorkerClient::Impl
             std::shared_ptr<EnrollmentOwners> owners = {}) :
             route(std::move(value)), broker(shared ? shared->for_peer(route.endpoint, route.tls) : pool::BrokerClient(route.endpoint, route.tls)),
             owner_id(std::move(id)), ephemeral(automatic), enrollment(owners ? std::move(owners) : std::make_shared<EnrollmentOwners>()) {}
-        ~Authority()
-        {
-            if (ephemeral && session) try { worker_detail::cleanup_control(broker, route.tls).close_owner(session->owner); }
-            catch (...) { /* An abandoned automatic session expires at the broker. */ }
-        }
     };
     std::shared_ptr<Authority> primary;
     std::vector<std::shared_ptr<Authority>> authorities;
@@ -4535,7 +4564,6 @@ struct WorkerClient::Impl
         auto& binding = authority.session;
         if (!binding || (refresh && session.token == binding->owner.token))
         {
-            std::shared_ptr<Session> fenced;
             auto& known = authority.enrollment->sessions;
             if (config.owner_brokers && !authority.ephemeral)
             {
@@ -4549,19 +4577,20 @@ struct WorkerClient::Impl
                     if (auto existing = entry.lock(); existing && existing->broker_identity == broker_identity &&
                         (epoch.empty() ? control.matches_epoch(existing->owner.epoch, broker_identity) : existing->owner.epoch == epoch))
                     {
-                        if (refresh && existing == binding) { fenced = std::move(existing); break; }
+                        if (refresh && existing == binding) break;
                         binding = std::move(existing); session = binding->owner; return;
                     }
             }
-            auto opened = std::make_shared<Session>(); opened->retry_id = pool::random_token();
-            opened->owner = control.open_owner(authority.owner_id, authority.ephemeral, &opened->broker_identity);
-            if (fenced && fenced->broker_identity == opened->broker_identity && fenced->owner.epoch == opened->owner.epoch)
-                *fenced = std::move(*opened); // All aliases of the stale token move to the same replacement.
-            else
+            auto retry_id = pool::random_token(); std::string broker_identity;
+            auto owner = control.open_owner(authority.owner_id, authority.ephemeral, &broker_identity);
+            if (!binding || binding->broker_identity != broker_identity || binding->owner.epoch != owner.epoch)
             {
-                binding = std::move(opened);
+                binding = std::make_shared<Session>(authority.broker, authority.route.tls);
                 if (config.owner_brokers && !authority.ephemeral) known.push_back(binding);
             }
+            // Every alias of a fenced session switches to the same replacement.
+            binding->broker = authority.broker; binding->owner = std::move(owner);
+            binding->broker_identity = std::move(broker_identity); binding->retry_id = std::move(retry_id);
             if (!config.owner_brokers) task_states.reset();
         }
         session = binding->owner;
@@ -4616,7 +4645,7 @@ struct WorkerClient::Impl
             if (!held) return {};
             auto& peer = *held->peer; auto control = peer.broker.with_deadline(cancel.deadline);
             { auto lock = sequence_lock(peer, cancel); prepare_session_locked(peer, control, session, false); }
-            auto const best = bind_generation_paths(peer, control, session) ? control.finite_packed_route(session, shape) : std::nullopt;
+            auto const best = bind_generation_paths(peer, control, session, cancel.deadline) ? control.finite_packed_route(session, shape) : std::nullopt;
             if (best)
                 for (auto const& route : roster.routes)
                     if (route.identity == best->first) return WorkerPackedRoute{route, best->second};
@@ -4624,7 +4653,7 @@ struct WorkerClient::Impl
         catch (std::exception const&) {} // Advisory placement does not own the real lease.
         return {};
     }
-    bool bind_generation_paths(Authority& peer, pool::BrokerClient& control, pool::OwnerSession const& session)
+    bool bind_generation_paths(Authority& peer, pool::BrokerClient& control, pool::OwnerSession const& session, Clock::time_point deadline)
     {
         if (!config.generation_path) return true;
         try
@@ -4637,7 +4666,7 @@ struct WorkerClient::Impl
                     try
                     {
                         uint32_t adapter = 0;
-                        auto const local = pool::local_address(route.endpoint, &adapter);
+                        auto const local = pool::local_address(route.endpoint, deadline, &adapter);
                         paths.emplace_back(route.identity, config.generation_path(route, local, adapter));
                     }
                     catch (...) {} // A missing route can still take ordinary leases.
@@ -4876,7 +4905,7 @@ struct WorkerClient::Impl
     };
     std::unique_ptr<Connection> connect(pool::Kind kind, uint8_t k, uint8_t strength, uint64_t work_units,
                                       uint64_t host_bytes, Operation operation, WorkerTaskIdentity identity,
-                                      WorkerCancellation cancel, WorkerTaskOptions const& options = {},
+                                      WorkerCancellation& cancel, WorkerTaskOptions const& options = {},
                                       uint32_t chunk_count = 0, uint64_t max_output_bytes = 0, bool independent = false,
                                       std::unique_ptr<WorkerLocalGrant>* private_grant = nullptr,
                                       FailedGpuGeneration const* failed_gpu = nullptr)
@@ -4934,7 +4963,7 @@ struct WorkerClient::Impl
         auto acquire = [&]
         {
             auto horizon = options.other_work_until;
-            if (horizon != Clock::time_point{} && horizon <= Clock::now() && !bind_generation_paths(*held->peer, control, session))
+            if (horizon != Clock::time_point{} && horizon <= Clock::now() && !bind_generation_paths(*held->peer, control, session, cancel.deadline))
                 horizon = {};
             return control.acquire(session, task, horizon);
         };
@@ -5113,9 +5142,12 @@ struct WorkerClient::Impl
         catch (...) { connection->declined = true; throw; }
         if (connection->local_direct) return connection;
         auto tls = held->peer->route.tls; tls.deadline = std::min(tls.deadline, cancel.deadline);
-        tls.generation_timing = kind != pool::Kind::Pack;
+        tls.worker_task_timeout_ms = remaining_timeout(cancel);
         auto const start_connect = Clock::now();
         connection->channel = pool::Channel::connect(lease->endpoint, tls, lease->worker_identity);
+        cancel.deadline = std::min(cancel.deadline, Clock::now() + std::chrono::milliseconds(connection->channel.worker_task_timeout_ms()));
+        connection->channel.set_deadline(cancel.deadline);
+        connection->control = connection->control.with_deadline(cancel.deadline);
         {
             auto const ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start_connect).count());
             if (kind != pool::Kind::Pack)
@@ -5143,6 +5175,7 @@ struct WorkerClient::Impl
                   WorkerCancellation cancel, WorkerTaskIdentity identity,
                   WorkerContributionWindowSink const& contribution_window, WorkerFreshManifest const& manifest, bool independent,
                   WorkerTaskOptions const& options, FailedGpuGeneration const* failed_gpu)
+    try
     {
         cancel = cancellation(cancel); auto const count_bound = fragment_count_bound(k, strength);
         require(!ids.empty() && ids.size() <= pool::max_generation_batch_members &&
@@ -5232,7 +5265,8 @@ struct WorkerClient::Impl
             cancel.check(); connection->delivered(ids); return false;
         }
         auto compute = cpu_lease(cancel);
-        pool::Writer request(config.tls.max_frame_bytes); pool::write_lease(request, connection->lease);
+        auto const frame_bytes = connection->channel.max_frame_bytes();
+        pool::Writer request(frame_bytes); pool::write_lease(request, connection->lease);
         request.u32(remaining_timeout(cancel));
         request.u8(uint8_t(operation)); request.u8(k); request.u8(strength); request.u16(uint16_t(ids.size()));
         for (auto const& id : ids) request.bytes(id); connection->input_bytes = request.data().size();
@@ -5400,7 +5434,7 @@ struct WorkerClient::Impl
                     size_t count = 0;
                     do
                     {
-                        auto const ordinal = input.u64(); auto const members = input.u16(); auto const bytes = input.bytes(config.tls.max_frame_bytes);
+                        auto const ordinal = input.u64(); auto const members = input.u16(); auto const bytes = input.bytes(frame_bytes);
                         check_contribution(ordinal, members, bytes);
                         chunks[count++] = bytes;
                     } while (contribution_window && input.remaining() && count < chunks.size() &&
@@ -5420,6 +5454,7 @@ struct WorkerClient::Impl
             connection->generation.receiver_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - received).count();
         }
     }
+    catch (pool::TransientTransport const&) { cancel.check(); throw; }
     bool generate(uint8_t k, uint8_t strength, std::span<std::array<uint8_t, 32> const> ids,
                   WorkerPackedSink const& packed_sink, WorkerContributionSink const& contribution_sink,
                   WorkerCancellation cancel, WorkerTaskIdentity identity,
@@ -5696,6 +5731,7 @@ void WorkerClient::contributions_local(uint8_t k, uint8_t strength,
 std::vector<std::vector<uint8_t>> WorkerClient::encode(uint8_t k, std::span<WorkerChunkInput const> chunks,
     uint64_t maximum, WorkerCancellation cancel, WorkerTaskIdentity identity, WorkerEncodedValidator const& validator,
     WorkerTaskOptions const& options)
+try
 {
     require(!impl_->config.local_only, "local-only compute client does not support remote encoding");
     cancel = impl_->cancellation(cancel); (void)parameters(k, 2);
@@ -5734,12 +5770,13 @@ std::vector<std::vector<uint8_t>> WorkerClient::encode(uint8_t k, std::span<Work
         if (validator) { compute = impl_->cpu_lease(cancel); validator(output); compute.reset(); }
         cancel.check(); connection->delivered(); return output;
     }
-    pool::Writer request(impl_->config.tls.max_frame_bytes); pool::write_lease(request, connection->lease);
+    auto const frame_bytes = connection->channel.max_frame_bytes();
+    pool::Writer request(frame_bytes); pool::write_lease(request, connection->lease);
     request.u32(impl_->remaining_timeout(cancel));
     request.u8(uint8_t(Operation::Encode)); request.u8(k); request.u8(2); request.u64(payload.data().size()); request.u64(maximum);
     connection->input_bytes = add(request.data().size(), payload.data().size());
     connection->channel.send(pool::Message::Work, request.data());
-    send_blob(connection->channel, pool::Message::Data, payload.data(), impl_->config.tls.max_frame_bytes, cancel);
+    send_blob(connection->channel, pool::Message::Data, payload.data(), cancel);
     std::vector<std::vector<uint8_t>> output(chunks.size());
     std::vector<size_t> written(chunks.size(), 0);
     uint64_t size = 0; size_t current = 0, announced = 0;
@@ -5769,13 +5806,14 @@ std::vector<std::vector<uint8_t>> WorkerClient::encode(uint8_t k, std::span<Work
             ++announced; compute.reset(); continue;
         }
         pool::Reader input(frame.payload); require(DataKind(input.u8()) == DataKind::Encoded, "unexpected compute codec output");
-        auto const index = input.u32(); auto const offset = input.u64(); auto const bytes = input.bytes(impl_->config.tls.max_frame_bytes); input.finish();
+        auto const index = input.u32(); auto const offset = input.u64(); auto const bytes = input.bytes(frame_bytes); input.finish();
         require(index < announced && (index == current || (index == current + 1 && written[current] == output[current].size())) &&
             offset == written[index] && !bytes.empty() && bytes.size() <= output[index].size() - written[index], "invalid compute encoded block order");
         current = index; std::copy(bytes.begin(), bytes.end(), output[index].begin() + written[index]); written[index] += bytes.size();
         compute.reset();
     }
 }
+catch (pool::TransientTransport const&) { cancel.check(); throw; }
 WorkerStats WorkerClient::stats() const
 {
     return {impl_->input_bytes.load(), impl_->output_bytes.load(), impl_->generations.load(),
@@ -5816,7 +5854,7 @@ std::shared_ptr<WorkerPublication> WorkerClient::publication_route(uint8_t k, ui
         auto const confirmed = control.publication_route(session, task); auto const& r = capacity.roster->routes.front();
         if (!confirmed || confirmed->identity != r.identity || confirmed->instance != r.instance || confirmed->endpoint != r.endpoint ||
             !pool::numeric_host(r.endpoint.host)) return {};
-        uint32_t adapter = 0; auto const local = pool::local_address(r.endpoint, &adapter);
+        uint32_t adapter = 0; auto const local = pool::local_address(r.endpoint, cancel.deadline, &adapter);
         // Same-host sockets have no physical ingress. A pair of identical,
         // canonical numeric loopback addresses is still an exact local path.
         bool const loopback = local == r.endpoint.host && (local == "127.0.0.1" || local == "::1");

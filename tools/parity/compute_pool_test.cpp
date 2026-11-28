@@ -189,7 +189,8 @@ void transport(TlsOptions server_tls, TlsOptions const& client_tls, TlsOptions c
     });
     auto channel = Channel::connect(listener.endpoint(), client_tls, identity);
     uint32_t ingress = UINT32_MAX;
-    require(local_address(listener.endpoint(), &ingress) == channel.local_address() && ingress == channel.ingress_interface(),
+    require(local_address(listener.endpoint(), std::chrono::steady_clock::now() + std::chrono::seconds(1), &ingress) ==
+            channel.local_address() && ingress == channel.ingress_interface(),
         "the route forecast did not match the authenticated loopback socket");
     Writer message; message.string("direct result");
     channel.send(Message::Data, message.data()); auto frame = channel.receive();
@@ -198,13 +199,18 @@ void transport(TlsOptions server_tls, TlsOptions const& client_tls, TlsOptions c
     for (auto [server_offers, client_offers] : {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}})
     {
         auto server = server_tls, client = client_tls;
-        server.generation_timing = server_offers; client.generation_timing = client_offers;
+        server.worker_task_timeout_ms = server_offers ? 1000 : 0;
+        client.worker_task_timeout_ms = client_offers ? 2000 : 0;
+        client.max_frame_bytes = 4096;
         Listener peer({"127.0.0.1", 0}, server);
         auto accepted = std::async(std::launch::async, [&]
-        { auto incoming = peer.accept(1000); require(bool(incoming), "missing timing peer"); return incoming.generation_timing(); });
+        { return peer.accept(1000); });
         auto connection = Channel::connect(peer.endpoint(), client, identity);
-        require(connection.generation_timing() == (server_offers && client_offers) &&
-            accepted.get() == connection.generation_timing(), "generation timing was not negotiated by both peers");
+        auto incoming = accepted.get(); bool const negotiated = server_offers && client_offers;
+        require(incoming && incoming.generation_timing() == negotiated && connection.generation_timing() == negotiated &&
+            incoming.max_frame_bytes() == (negotiated ? client.max_frame_bytes : server.max_frame_bytes) &&
+            connection.worker_task_timeout_ms() == (negotiated ? server.worker_task_timeout_ms : client.worker_task_timeout_ms),
+            "worker timing and task limits did not follow mutual protocol negotiation");
     }
     auto closed_peer = std::async(std::launch::async, [&] { auto incoming = listener.accept(1000); incoming.close(); });
     auto broken = Channel::connect(listener.endpoint(), client_tls, identity); closed_peer.get();
@@ -265,7 +271,8 @@ void task_deadlines(TlsOptions server_tls, TlsOptions client_tls)
     {
         using Clock = std::chrono::steady_clock;
         auto const start = Clock::now();
-        for (auto host : {"slow-resolver-a", "slow-resolver-a", "slow-resolver-b", "slow-resolver-c", "slow-resolver-d", "slow-resolver-e"})
+        transient_rejects([&] { (void)local_address({"slow-resolver-a", 1}, Clock::now() + std::chrono::milliseconds(50)); });
+        for (auto host : {"slow-resolver-a", "slow-resolver-b", "slow-resolver-c", "slow-resolver-d", "slow-resolver-e"})
         {
             auto bounded = client_tls; bounded.deadline = Clock::now() + std::chrono::milliseconds(50);
             transient_rejects([&] { (void)Channel::connect({host, 1}, bounded); });
@@ -1958,6 +1965,7 @@ void brief_idle_preserves_debt(BrokerOptions options, TlsOptions const& first_tl
     {
         auto request = task("steady-" + std::to_string(sequence), sequence); auto grant = steady.acquire(steady_owner, request);
         require(grant && worker.begin(*grant, grant->owner_identity), "brief idle erased batch service debt");
+        if (sequence == 3) { batch.close_owner(batch_owner); batch_owner = batch.open_owner("batch"); }
         require(!batch.acquire(batch_owner, returning), "batch owner evaded its member charge by becoming idle"); worker.finish(*grant);
     }
     for (uint64_t sequence = 6; sequence <= 9; ++sequence) steady.cancel(steady_owner, "steady-" + std::to_string(sequence), 1);
@@ -2210,6 +2218,21 @@ void automatic_lifecycle(BrokerOptions options, TlsOptions const& owner_tls, Tls
     auto persistent = owner.open_owner("persistent");
     std::this_thread::sleep_for(std::chrono::milliseconds(650));
     (void)owner.generation_hint(persistent, task("hint"));
+    rejects([&] { (void)owner.open_owner("new-job"); });
+    auto busy = owner.acquire(persistent, task("running"));
+    require(busy && worker.begin(*busy, busy->owner_identity), "named owner never started its task");
+    for (int i = 0; i < 3; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        worker.renew(*busy);
+    }
+    rejects([&] { (void)owner.open_owner("new-job"); });
+    worker.finish(*busy);
+    rejects([&] { (void)owner.open_owner("new-job"); }); // Delivery can still arrive.
+    std::this_thread::sleep_for(std::chrono::milliseconds(650));
+    auto replacement = owner.open_owner("new-job");
+    rejects([&] { owner.close_owner(persistent); });
+    (void)owner.generation_hint(replacement, task("hint"));
 }
 void restart(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
 {

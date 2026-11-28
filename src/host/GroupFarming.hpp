@@ -409,9 +409,19 @@ inline bool same_service(FarmingConfig const& a, FarmingConfig const& b)
         a.compressed_index_bytes_per_entry == b.compressed_index_bytes_per_entry &&
         a.lookup_memory_per_member == b.lookup_memory_per_member;
 }
+// A legacy job can share a harvester with current jobs. Its single saved
+// cost envelope applies only to that job, while its actual file parameters
+// still determine valid group shapes and collection identities.
+struct CohortServices
+{
+    std::span<FarmingConfig const> configs;
+    std::span<FarmingConfig const* const> legacy;
+    bool individual(size_t lane) const { return legacy.empty() || !legacy[lane]; }
+    FarmingConfig const& cost(size_t lane) const { return individual(lane) ? configs[lane] : *legacy[lane]; }
+};
 inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector<FarmingDestination> const& destinations,
     std::vector<FarmingDrivePlan> const& layouts, std::vector<std::vector<uint16_t>> const* extents,
-    PlanningMemory& memory, AssessmentTopology const* prepared, std::span<FarmingConfig const> configs)
+    PlanningMemory& memory, AssessmentTopology const* prepared, CohortServices services)
 {
     struct CohortEvent { uint64_t family, schedule; uint32_t resource, lane; uint16_t members; bool end; };
     struct Active { uint32_t lane; uint16_t members; uint64_t count; };
@@ -430,7 +440,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     long double indexes = 0;
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
-        validate(configs[lane], {});
+        validate(services.configs[lane], {});
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
         if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots)
         {
@@ -438,7 +448,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
             expanded_files += count; add(event_count, count * 2);
         }
         else add(event_count, 4);
-        indexes += count * std::ldexp(8.0L, configs[lane].k - 6);
+        indexes += count * std::ldexp(8.0L, services.cost(lane).k - 6);
     }
     PlanningReservation allocation(memory, 64 * 1024 + event_count *
         (sizeof(CohortEvent) + sizeof(Demand) + sizeof(Active)) + destinations.size() * 1024);
@@ -454,7 +464,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     unsigned const reads = warm ? 4 : 6;
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
-        auto const& plan = layouts[lane]; auto const& parameters = configs[lane];
+        auto const& plan = layouts[lane]; auto const& parameters = services.configs[lane];
         unsigned const collection_bits = std::min({8u, filter(parameters, false), filter(parameters, true)});
         farming_require(plan.resource_rank == prepared->ranks[lane] && plan.resource_lanes == prepared->lanes[lane] &&
             plan.collection_slots && plan.collection_slots <= (1u << collection_bits) && plan.collection_bits == collection_bits &&
@@ -462,17 +472,19 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
             (!parameters.collection_slots_override || plan.collection_slots == parameters.collection_slots_override),
             "farming assessment layout aliases resource/collection identities");
         auto const& first = layouts[prepared->first[lane]];
-        auto const& identity = configs[prepared->first[lane]];
-        farming_require(identity.k == parameters.k && identity.strength == parameters.strength,
+        auto const& identity = services.configs[prepared->first[lane]];
+        farming_require(!services.individual(lane) || (identity.k == parameters.k && identity.strength == parameters.strength),
             "farming identity schedule combines incompatible plot parameters");
-        farming_require(first.collection_slots == plan.collection_slots && first.collection_bits == plan.collection_bits && first.collection_base == plan.collection_base,
+        farming_require(first.collection_slots == plan.collection_slots && (!services.individual(lane) ||
+            (first.collection_bits == plan.collection_bits && first.collection_base == plan.collection_base)),
             "farming resource lanes use incompatible family schedules");
         auto const resource = prepared->physical.resource[lane];
         auto& item = work[lane];
-        long double const entries = std::ldexp(1.0L, parameters.k - 6);
-        item.expanded = entries * 8; item.compressed = entries * parameters.compressed_index_bytes_per_entry;
-        item.index_cpu = warm ? 0 : entries * parameters.index_seconds_per_entry;
-        item.chunk_per_member = 4 * 64 * (parameters.k + 1.45L) / 8;
+        auto const& cost = services.cost(lane);
+        long double const entries = std::ldexp(1.0L, cost.k - 6);
+        item.expanded = entries * 8; item.compressed = entries * cost.compressed_index_bytes_per_entry;
+        item.index_cpu = warm ? 0 : entries * cost.index_seconds_per_entry;
+        item.chunk_per_member = 4 * 64 * (cost.k + 1.45L) / 8;
         item.files = extents ? (*extents)[lane].size() : plan.files;
         add(resources[resource].files, item.files);
         auto interval = [&](uint64_t begin_file, uint64_t end_file, uint16_t members)
@@ -533,7 +545,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
             Demand demand{events[position].family - family, resource};
             for (auto const& entry : active)
             {
-                auto const& item = work[entry.lane]; auto const& parameters = configs[entry.lane];
+                auto const& item = work[entry.lane]; auto const& parameters = services.cost(entry.lane);
                 long double const chain = entry.members * parameters.chain_seconds_per_member;
                 long double const chunks = entry.members * item.chunk_per_member;
                 long double const index = warm ? 0 : item.compressed, header = warm ? 0 : 306;
@@ -587,7 +599,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
         std::numeric_limits<long double>::infinity());
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
-        auto const& item = work[lane]; auto const& parameters = configs[lane];
+        auto const& item = work[lane]; auto const& parameters = services.cost(lane);
         auto const& storage = resources[prepared->physical.resource[lane]].storage;
         long double const eligibility = std::ldexp(1.0L, -int(std::min(filter(parameters, false), filter(parameters, true))));
         long double const index = warm ? 0 : item.compressed, header = warm ? 0 : 306;
@@ -614,14 +626,18 @@ struct Event { uint64_t family, schedule; uint32_t resource; uint16_t members; b
 inline FarmingAssessment assess(FarmingConfig const& config, std::vector<FarmingDestination> const& destinations,
     std::vector<FarmingDrivePlan> const& layouts, std::vector<std::vector<uint16_t>> const* extents,
     PlanningMemory& memory, AssessmentTopology const* prepared = nullptr,
-    std::span<FarmingConfig const> cohort_configs = {}, bool cohort_costs = true)
+    std::span<FarmingConfig const> cohort_configs = {}, bool cohort_costs = true,
+    std::span<FarmingConfig const* const> legacy_services = {})
 {
     farming_require(layouts.size() == destinations.size() && (!extents || extents->size() == layouts.size()),
         "farming assessment lane count differs");
     farming_require(cohort_configs.empty() || cohort_configs.size() == layouts.size(), "farming cohort count differs");
-    if (cohort_costs && !cohort_configs.empty() && std::any_of(cohort_configs.begin(), cohort_configs.end(),
-        [&](FarmingConfig const& cohort) { return !same_service(config, cohort); }))
-        return assess_cohorts(config, destinations, layouts, extents, memory, prepared, cohort_configs);
+    farming_require(legacy_services.empty() || legacy_services.size() == cohort_configs.size(), "legacy farming service count differs");
+    CohortServices services{cohort_configs, legacy_services};
+    if (cohort_costs)
+        for (size_t lane = 0; lane < cohort_configs.size(); ++lane)
+            if (!same_service(config, services.cost(lane)))
+                return assess_cohorts(config, destinations, layouts, extents, memory, prepared, services);
     uint64_t event_count = 0, files = 0, expanded_files = 0;
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
@@ -652,13 +668,14 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
             (!parameters.collection_slots_override || plan.collection_slots == parameters.collection_slots_override),
             "farming assessment layout aliases resource/collection identities");
         auto const& first = layouts[prepared->first[lane]];
-        if (cohort_costs && !cohort_configs.empty())
+        bool const individual = cohort_costs && !cohort_configs.empty() && services.individual(lane);
+        if (individual)
         {
             auto const& identity = cohort_configs[prepared->first[lane]];
             farming_require(identity.k == parameters.k && identity.strength == parameters.strength,
                 "farming identity schedule combines incompatible plot parameters");
         }
-        farming_require(first.collection_slots == plan.collection_slots && (!cohort_costs || cohort_configs.empty() ||
+        farming_require(first.collection_slots == plan.collection_slots && (!individual ||
             (first.collection_bits == plan.collection_bits && first.collection_base == plan.collection_base)),
             "farming resource lanes use incompatible family schedules");
         auto const resource_index = prepared->physical.resource[lane];

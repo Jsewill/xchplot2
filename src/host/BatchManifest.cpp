@@ -65,6 +65,7 @@ void validate_batch_entry(BatchEntry const& e)
 namespace {
 
 constexpr char plot_job_header[] = "# xchplot2 PoS2 1.0 job manifest; contains private plot keys";
+constexpr std::string_view seed_owner_prefix = "# xchplot2 seed-owner-hex ";
 
 void check_manifest_output(std::filesystem::path const& manifest, BatchEntry const& entry)
 {
@@ -81,7 +82,7 @@ void check_manifest_output(std::filesystem::path const& manifest, BatchEntry con
             "; choose separate filenames for the manifest and plot");
 }
 
-bool parse_hex(std::string const& s, std::vector<uint8_t>& out)
+bool parse_hex(std::string_view s, std::vector<uint8_t>& out)
 {
     if (s.size() % 2) return false;
     auto val = [](char c) -> int {
@@ -110,9 +111,10 @@ bool parse_hex_array32(std::string const& s, std::array<uint8_t, 32>& out)
 
 } // namespace
 
-std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job)
+std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job, std::string* seed_owner)
 {
     if (saved_plot_job) *saved_plot_job = false;
+    if (seed_owner) seed_owner->clear();
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open manifest: " + path);
     auto const manifest = std::filesystem::weakly_canonical(std::filesystem::absolute(path));
@@ -125,9 +127,15 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
         auto const first = line.find_first_not_of(" \t\r\n");
         if (first == std::string::npos) continue;
         if (line[first] == '#') {
-            if (saved_plot_job && out.empty() &&
-                std::string_view(line).substr(first, line.find_last_not_of(" \t\r") - first + 1) == plot_job_header)
-                *saved_plot_job = true;
+            auto const comment = std::string_view(line).substr(first, line.find_last_not_of(" \t\r") - first + 1);
+            if (saved_plot_job && out.empty() && comment == plot_job_header) *saved_plot_job = true;
+            if (seed_owner && out.empty() && comment.starts_with(seed_owner_prefix)) {
+                auto const encoded = comment.substr(seed_owner_prefix.size());
+                std::vector<uint8_t> owner;
+                if (!seed_owner->empty() || encoded.size() > 256 || !parse_hex(encoded, owner) || owner.empty())
+                    throw std::invalid_argument("invalid seed owner in job manifest: " + path);
+                seed_owner->assign(owner.begin(), owner.end());
+            }
             continue;
         }
         std::istringstream is(line);
@@ -171,9 +179,10 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
     return out;
 }
 
-void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries)
+void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries, std::string const& seed_owner)
 {
     if (entries.empty()) throw std::invalid_argument("cannot save an empty plot job");
+    if (seed_owner.size() > 128) throw std::invalid_argument("invalid seed owner in job manifest");
     auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(path));
     auto hex = [](std::span<uint8_t const> bytes) {
         std::string text;
@@ -186,6 +195,8 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     std::ostringstream data;
     auto const manifest = std::filesystem::weakly_canonical(std::filesystem::absolute(path));
     data << plot_job_header << '\n';
+    if (!seed_owner.empty())
+        data << seed_owner_prefix << hex({reinterpret_cast<uint8_t const*>(seed_owner.data()), seed_owner.size()}) << '\n';
     for (auto const& e : entries) {
         validate_batch_entry(e);
         check_manifest_output(manifest, e);
@@ -199,6 +210,7 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         if (e.grouped) data << ' ' << e.group_members;
         data << '\n';
     }
+    if (std::filesystem::is_regular_file(manifest) && parse_manifest(path) == entries) return;
     auto const text = data.str();
     // Follow the plot writer's exclusive temporary-file + durability barrier.
     // Publication must not replace a concurrently saved job.

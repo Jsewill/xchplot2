@@ -487,8 +487,7 @@ inline void write_identity(std::ostream& out, InventoryFileIdentity const& id)
     out << '}';
 }
 using Json = profile_detail::Json;
-inline Json const& required_field(Json const& object, char const* key)
-{ auto const* value = profile_detail::field(object, key); require(value, std::string("missing inventory field: ") + key); return *value; }
+using profile_detail::required_field;
 inline std::string string(Json const& object, char const* key) { return profile_detail::text(required_field(object, key)); }
 inline uint64_t integer(Json const& object, char const* key) { return profile_detail::integer(required_field(object, key)); }
 inline bool boolean(Json const& object, char const* key) { return profile_detail::boolean(required_field(object, key)); }

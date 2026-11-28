@@ -260,10 +260,11 @@ inline std::optional<std::string> migration_publication_job(std::filesystem::pat
     if (parsed && !parsed->job.empty()) return parsed->job;
     return {};
 }
-inline bool require_unmanaged_group_directory(std::filesystem::path const& directory, bool farm_name = false)
+inline bool require_unmanaged_group_directory(std::filesystem::path const& directory, bool farm_name = false,
+    std::filesystem::path const& output = {})
 {
     using namespace farm_metadata_detail;
-    require(!farming_metadata_namespace(directory, true),
+    require(!farming_metadata_namespace(output.empty() ? directory : output, true),
         "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 recovery namespace; use fill with its saved job");
     auto const root = std::filesystem::weakly_canonical(directory);
     // Ordinary writers also run on volumes without grouped recovery support.
@@ -285,7 +286,7 @@ inline bool require_unmanaged_group_output(std::filesystem::path const& path)
     farm_metadata_detail::require(!migration_publication_job(file_io::native_path(name)),
         "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
     return require_unmanaged_group_directory(std::filesystem::absolute(path).parent_path(),
-        name.starts_with("grow-group-"));
+        name.starts_with("grow-group-"), path);
 }
 inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesystem::path const& path)
 {

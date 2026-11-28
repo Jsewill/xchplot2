@@ -79,11 +79,30 @@ struct RootHandle
 #endif
     explicit RootHandle(fs::path const& input)
     {
+#ifdef _WIN32
+        // MinGW treats an extended drive prefix as a relative path during
+        // lexical normalization. Walk the DOS drive components and preserve
+        // the caller's extended spelling for every native, no-follow open.
+        auto const& name = input.native();
+        bool const extended = name.starts_with(L"\\\\?\\") && name.size() >= 7 &&
+            ((name[4] >= L'A' && name[4] <= L'Z') || (name[4] >= L'a' && name[4] <= L'z')) &&
+            name[5] == L':' && name[6] == L'\\';
+        auto const drive_path = extended ? fs::path(name.substr(4)) : input;
+        if (extended) {
+            require(name.find(L'/') == name.npos, "invalid extended farming directory separator");
+            for (auto const& part : drive_path.relative_path())
+                require(part != "." && part != "..", "invalid extended farming directory component");
+        }
+        path = fs::absolute(drive_path).lexically_normal();
+#else
         path = fs::absolute(input).lexically_normal();
+#endif
         if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
 #ifdef _WIN32
-        fs::path current = path.root_path(); ancestors.push_back(windows_open(current, true));
-        for (auto const& part : path.relative_path()) { current /= part; ancestors.push_back(windows_open(current, true)); }
+        auto native = [&](fs::path const& value) { return extended ? fs::path(L"\\\\?\\" + value.native()) : value; };
+        fs::path current = path.root_path(); ancestors.push_back(windows_open(native(current), true));
+        for (auto const& part : path.relative_path()) { current /= part; ancestors.push_back(windows_open(native(current), true)); }
+        path = native(path);
         handle = windows_open(path, true);
 #else
         handle = Handle(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));

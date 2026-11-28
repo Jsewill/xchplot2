@@ -172,12 +172,12 @@ def check(args, root):
                 "--window-bytes", 65536, "--checkpoint-bytes", MIB, "--workers", 2,
                 "--backend", "cpu"]
 
-    def network(owner):
+    def network(owner, frame_bytes=65536, task_ms=120000):
         cert, key = identities[owner]
         return ["--pool-broker", endpoint, "--pool-owner-id", owner, "--pool-ca", ca,
                 "--pool-cert", cert, "--pool-key", key, "--pool-inflight", 2,
-                "--pool-frame-bytes", 65536, "--pool-socket-timeout-ms", 1500,
-                "--pool-timeout-ms", 120000, "--pool-codec-ram", 0]
+                "--pool-frame-bytes", frame_bytes, "--pool-socket-timeout-ms", 1500,
+                "--pool-timeout-ms", task_ms, "--pool-codec-ram", 0]
 
     def targets(name):
         directory = root / name
@@ -249,9 +249,11 @@ def check(args, root):
 
         for storage in ("compact", "raw"):
             path = targets("packed-" + storage)[0]
-            value = report(run([*common(path), *network("owner-a"), "--member-storage", storage,
-                                "--construction", "incremental"]))
+            value = report(run([*common(path), *network("owner-a", frame_bytes=4096, task_ms=180000),
+                                "--member-storage", storage, "--construction", "incremental", "--pool-output", "packed"]))
             assert digest(path) == expected["owner-a"][0], value
+            assert value["pool_wire_output_bytes"] > 4096, value
+            assert value["pool_local_direct_tasks"] == value["pool_local_fallbacks"] == 0, value
             results["parity"].append({"case": "packed stream " + storage, **value})
 
         # The focused owner fixture queues one actual successor generation

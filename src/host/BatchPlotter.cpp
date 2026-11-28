@@ -84,6 +84,11 @@ struct PendingPlots {
     size_t size() const { return indices.size(); }
 };
 
+class BatchAdmissionError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // Rough per-plot upper-bound estimate for the disk preflight. The actual
 // compressed plot file is smaller (FSE over proof-fragment stubs); this
 // uncompressed ceiling is deliberately pessimistic so we only WARN when
@@ -3534,7 +3539,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
         if (device_ids.empty() && !opts.cpu_selected() && !dropped.empty()) {
             std::string msg = "no selected device passed plotting admission:";
             for (auto const& d : dropped) msg += "\n  - " + d;
-            throw std::runtime_error(msg);
+            throw BatchAdmissionError(msg);
         }
     }
     if (!host_floors.empty()) {
@@ -3775,6 +3780,14 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
 
     preflight_disk_space({entries, indices}, opts);
     std::map<int, std::vector<size_t>> worker_slots;
+    auto report_failure = [&](size_t i, std::exception const& error) {
+        std::fprintf(stderr, "[batch] plot %zu FAILED (%s): %s\n", i, entries[i].out_name.c_str(), error.what());
+        if (opts.progress) {
+            BatchProgress progress(1, entries.size(), result);
+            live_fail(progress, 0, "[batch]", opts, t_start);
+        }
+        ++result.plots_failed;
+    };
     std::span<size_t const> pending(indices);
     while (!pending.empty() && !cancel_requested()) {
         auto const& first = entries[pending.front()];
@@ -3787,14 +3800,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
             } catch (std::exception const& e) {
                 // Finish the valid prefix first. Report the occupied row when
                 // it reaches the front, in the same order as a writer failure.
-                if (!count) {
-                    std::fprintf(stderr, "[batch] plot %zu FAILED (%s): %s\n", i, entry.out_name.c_str(), e.what());
-                    if (opts.progress) {
-                        BatchProgress progress(1, entries.size(), result);
-                        live_fail(progress, 0, "[batch]", opts, t_start);
-                    }
-                    ++result.plots_failed;
-                }
+                if (!count) report_failure(i, e);
                 break;
             }
             ++count;
@@ -3806,7 +3812,19 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         }
         // Changing shape requires new buffer pools and fresh host/device admission.
         // Drain this run and its writers before claiming the next manifest entry.
-        auto part = run_batch_shape({entries, pending.first(count)}, opts, t_start, entries.size(), result);
+        BatchResult part;
+        try {
+            part = run_batch_shape({entries, pending.first(count)}, opts, t_start, entries.size(), result);
+        } catch (BatchAdmissionError const& e) {
+            if (cancel_requested()) break;
+            if (!opts.continue_on_error) throw;
+            for (auto i : pending.first(count)) {
+                if (cancel_requested()) break;
+                report_failure(i, e);
+            }
+            pending = pending.subspan(count);
+            continue;
+        }
         if (count == entries.size()) return part;
         result.plots_written += part.plots_written;
         result.plots_skipped += part.plots_skipped;
@@ -3896,13 +3914,13 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
         std::count_if(device_ids.begin(), device_ids.end(),
                       [](int id) { return is_cpu_device(id); }));
     if (opts.cpu_selected() && cpu_workers_placed == 0 && device_ids.empty()) {
-        throw std::runtime_error(
+        throw BatchAdmissionError(
             "run_batch: no CPU worker fits in host RAM and no GPU was admitted"
             " — nothing to plot on. " + gate_note);
     }
 
     if (opts.use_all_devices && device_ids.empty())
-        throw std::runtime_error("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
+        throw BatchAdmissionError("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
 
     if (opts.verbose) {
         char const* name = "work-queue";
@@ -3982,7 +4000,8 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
         catch (std::exception const& e) {
             // CPU workers may have been trimmed to fund this GPU. Until a
             // row is claimed they can be re-admitted with its budget released.
-            if (is_cpu_device(dev) || !opts.cpu_selected() || live.workers[0].work_start.load()) throw;
+            if (is_cpu_device(dev) || live.workers[0].work_start.load()) throw;
+            if (!opts.cpu_selected()) throw BatchAdmissionError(e.what());
             std::fprintf(stderr, "[batch] device dropped — %s: %s\n", device_label(dev).c_str(), e.what());
             return run_selected_cpus();
         }
@@ -4088,7 +4107,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
                 // Memory, scratch availability or device initialization may
                 // change after preflight. Setup owns no rows to retry.
                 if (!is_cpu_device(device_ids[i]) && live.workers[i].work_start.load() == 0) {
-                    admission_refusals[i] = std::current_exception();
+                    admission_refusals[i] = std::make_exception_ptr(BatchAdmissionError(e.what()));
                     std::fprintf(stderr, "[batch] device dropped — %s: %s\n", labels[i].c_str(), e.what());
                 } else {
                     per_worker_exc[i] = std::current_exception();

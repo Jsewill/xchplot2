@@ -311,10 +311,12 @@ struct BatchOptions {
 // Parse a manifest file in the format described in tools/xchplot2/main.cpp
 // (tab-separated, one plot per line). Throws std::runtime_error on bad input.
 void validate_batch_entry(BatchEntry const& entry);
-std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job = nullptr);
+std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job = nullptr,
+    std::string* seed_owner = nullptr);
 // Publish a job manifest before plotting (owner-only on POSIX). Never replaces a
 // different job; an identical existing manifest is safe to reuse.
-void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries);
+void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries,
+    std::string const& seed_owner = {});
 
 // Run the staggered pipeline. Producer/consumer share a queue of depth 1.
 // The first plot pays the full GPU+FSE cost; subsequent plots overlap.

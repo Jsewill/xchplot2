@@ -945,8 +945,14 @@ void network_deadlines()
     rejects([&] { pool::validate_tls_credentials(mismatched_key); });
     {
         pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = tls;
+        options.max_owners = 1;
         auto broker = std::make_unique<RunningBroker>(options);
         WorkerClientConfig config; config.broker = options.listen = broker->server.endpoint(); config.tls = tls;
+        for (auto name : {"first-job", "next-job"})
+        {
+            config.owner_id = name; WorkerClient named(config);
+            require(bool(named.generation_capacity(18, 2).roster), "completed named job kept the broker's only owner slot");
+        }
         config.owner_id = "idle-discovery"; WorkerClient client(config);
         require(bool(client.generation_capacity(18, 2).roster), "cold discovery did not open its owner session");
         broker.reset(); broker = std::make_unique<RunningBroker>(options);
@@ -1249,7 +1255,7 @@ void assigned_local_and_fencing()
     RunningBroker broker(options);
     auto data_tls = tls; data_tls.max_frame_bytes = 4096;
     WorkerConfig offer; offer.broker = broker.server.endpoint(); offer.listen = {"127.0.0.1", 0}; offer.tls = data_tls;
-    offer.capacity = {2, 4, uint64_t(2) << 30, 0}; offer.generation_threads = 1;
+    offer.capacity = {2, 4, uint64_t(2) << 30, 0}; offer.generation_threads = 1; offer.task_timeout_ms = 30000;
     offer.available_resources = pool_test::fixed_resources(offer.capacity);
     WorkerService service(offer); service.start();
     WorkerClientConfig config; config.broker = offer.broker; config.tls = data_tls;
@@ -1285,6 +1291,7 @@ void assigned_local_and_fencing()
         "ordinary local assignment used wire payload or omitted its observation");
     WorkerTaskObservation remote_observation;
     auto remote_config = config; remote_config.local_service = nullptr; remote_config.owner_id = "remote-observation-owner";
+    remote_config.tls = tls; // Upload to a worker with the smaller frame and task limits.
     remote_config.observe = [&](auto const& value) { remote_observation = value; };
     WorkerClient remote(remote_config); sink_ns = 0;
     remote.generate(18, 2, id, [&](auto const&, uint64_t)
@@ -1373,7 +1380,7 @@ void assigned_local_and_fencing()
     for (size_t i = 0; i < full_raw.size(); ++i)
     { full_raw[i] = {i * range + 1, i * range + 2, i * range + 3}; full_regions[i] = full_raw[i];
       full_window[i] = {i, {}, 0, {}, {&full_regions[i], 1}}; }
-    auto full_encoded = wire.encode(18, full_window, uint64_t(1) << 20, {}, {}, [&](auto output)
+    auto full_encoded = remote.encode(18, full_window, uint64_t(1) << 20, {}, {}, [&](auto output)
     {
         require(output.size() == full_window.size(), "full bounded codec window was truncated");
         for (size_t i = 0; i < output.size(); ++i)
@@ -1660,14 +1667,17 @@ void expired_cleanup()
         RunningBroker broker(options());
         WorkerConfig worker; worker.broker = broker.server.endpoint(); worker.listen = {"127.0.0.1", 0}; worker.tls = tls;
         worker.capacity = {1, 1, uint64_t(2) << 30, 0}; worker.cpu_scheduler = std::make_shared<CodecScheduler>(1);
+        worker.task_timeout_ms = 150;
         worker.available_resources = pool_test::fixed_resources(worker.capacity);
         WorkerService service(worker); service.start();
         WorkerClientConfig config; config.broker = worker.broker; config.tls = tls;
         config.owner_id = "running-cleanup-owner"; WorkerClient client(config);
         {
             CodecScheduler::Lease pressure(worker.cpu_scheduler.get());
-            auto cancel = deadline();
-            bounded_failure([&] { (void)client.encode(18, {&chunk, 1}, uint64_t(1) << 20, cancel); });
+            auto const start = Clock::now(); bool timed_out = false;
+            try { (void)client.encode(18, {&chunk, 1}, uint64_t(1) << 20); }
+            catch (WorkerTaskTimeout const&) { timed_out = true; }
+            require(timed_out && Clock::now() - start < std::chrono::seconds(1), "worker task cap did not bound remote codec admission");
         }
         pool::BrokerClient controller(worker.broker, tls); following(controller, 1);
         config.owner_id = "running-direct-cleanup-owner"; config.local_service = &service;

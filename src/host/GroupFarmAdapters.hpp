@@ -283,46 +283,8 @@ namespace adapter_detail
 {
 using inventory_detail::require;
 using Json = profile_detail::Json;
-inline std::string hex_string(Json const& value, size_t bytes)
-{
-    auto text = profile_detail::text(value); if (text.starts_with("0x")) text.erase(0, 2);
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    require(inventory_detail::hex(text, bytes), "native farm adapter returned an invalid public identifier"); return text;
-}
-// Current Chia exposes separate V1 and V2 fields in both get_plots and the
-// farmer's completed receiver view. Older readers use the packed size/ID pair.
-inline void normalize_native_plots(Json& plots, size_t limit)
-{
-    require(plots.kind == Json::array && plots.items.size() <= limit, "native plot registry exceeds its bound");
-    for (auto& row : plots.items)
-    {
-        auto const* group_id = profile_detail::field(row, "group_plot_id");
-        auto const* strength = profile_detail::field(row, "strength");
-        if (!group_id && !strength) continue;
-        auto const& size = inventory_detail::required_field(row, "size");
-        auto const& id = inventory_detail::required_field(row, "plot_id");
-        auto const& compression = inventory_detail::required_field(row, "compression_level");
-        auto const& collection = inventory_detail::required_field(row, "meta_group");
-        auto const& members = inventory_detail::required_field(row, "group_size");
-        require(group_id && strength, "native plot registry lacks explicit V1/V2 identity fields");
-        if (strength->kind == Json::null)
-        {
-            require(group_id->kind == Json::null && collection.kind == Json::null && members.kind == Json::null &&
-                profile_detail::integer(size) < 0x80 && profile_detail::integer(compression) <= 255,
-                "native V1 registry fields disagree");
-            (void)hex_string(id, 32);
-            continue;
-        }
-        auto const level = profile_detail::integer(*strength), count = profile_detail::integer(members);
-        require(id.kind == Json::null && size.kind == Json::null && compression.kind == Json::null &&
-            level < 0x80 && count && count <= 65535 && profile_detail::integer(collection) <= 255,
-            "native V2 registry fields disagree");
-        (void)hex_string(*group_id, 32);
-        row.fields.at("plot_id") = std::move(row.fields.at("group_plot_id"));
-        auto& packed = row.fields.at("size"); packed.kind = Json::number; packed.scalar = std::to_string(0x80 | level);
-        row.fields.erase("compression_level");
-    }
-}
+using profile_detail::hex_string;
+using profile_detail::normalize_native_plots;
 // Packed readers can omit these fields. Current RPCs expose both, and the
 // farmer's completed view must establish the exact size of a multi-member replacement.
 inline void require_group_metadata(Json const& row, uint8_t collection, uint16_t members, bool farmer_confirmation = false)
@@ -399,9 +361,9 @@ inline std::string implementation_identity(std::filesystem::path const& path, In
         "native farm executable changed while fingerprinting");
     std::array<uint8_t, 32> digest{}; sha256_sum(&hash, digest.data()); return group_tools::hex(digest);
 }
-// This is optional retirement compatibility, not the configuration parser
-// used to admit RPC. Accept only conventional block YAML, with bounded aliases
-// to already completed nodes. Unsupported syntax keeps the strict byte identity.
+// Directory discovery and optional retirement compatibility accept conventional
+// Chia block YAML, with bounded aliases to already completed nodes. Unsupported
+// syntax keeps retirement tied to the strict byte identity.
 struct RetirementConfig
 { std::string identity; std::vector<std::string> directories; };
 class RetirementConfigReader
@@ -412,7 +374,7 @@ class RetirementConfigReader
         std::map<std::string, std::shared_ptr<Node>> fields;
         std::vector<std::shared_ptr<Node>> items;
     };
-    struct Line { size_t indent; std::string text; };
+    struct Line { size_t indent; std::string text; bool adjacent; };
     std::vector<Line> lines_;
     std::map<std::string, std::shared_ptr<Node>> anchors_;
     size_t at_ = 0, nodes_ = 0;
@@ -421,18 +383,35 @@ class RetirementConfigReader
     { require(bytes <= limit_ - std::min(bytes_, limit_), "retirement configuration exceeds its parse grant"); bytes_ += bytes; }
     static std::string_view trim(std::string_view value) { return profile_detail::trim(value); }
     static bool sequence(std::string_view value) { return value == "-" || value.starts_with("- "); }
-    static size_t colon(std::string_view value)
+    static size_t delimiter(std::string_view value, char wanted, char& quote, size_t& escaped_end)
     {
-        char quote = 0;
+        bool start = true;
         for (size_t i = 0; i < value.size(); ++i)
         {
             char const c = value[i];
-            if (quote == '"' && c == '\\') { require(i + 1 < value.size(), "incomplete YAML escape"); ++i; continue; }
+            if (quote == '"' && c == '\\') { escaped_end = ++i + 1; continue; }
             if (quote == '\'' && c == '\'' && i + 1 < value.size() && value[i + 1] == '\'') { ++i; continue; }
-            if (quote) { if (c == quote) quote = 0; continue; }
-            if (c == '\'' || c == '"') { quote = c; continue; }
-            if (c == ':' && (i + 1 == value.size() || value[i + 1] == ' ')) return i;
+            if (quote) { if (c == quote) { quote = 0; start = false; } continue; }
+            if (c == '#' && (!i || value[i - 1] == ' ')) return wanted == '#' ? i : value.npos;
+            bool const followed_by_space = i + 1 == value.size() || value[i + 1] == ' ';
+            if (c == ':' && followed_by_space) { if (wanted == ':') return i; start = true; continue; }
+            if (start && c == '-' && followed_by_space) continue;
+            if (start && c == '&')
+            {
+                i = value.find(' ', i);
+                if (i == value.npos) return value.npos;
+                continue;
+            }
+            if (start && (c == '\'' || c == '"')) quote = c;
+            if (c != ' ') start = false;
         }
+        return value.npos;
+    }
+    static size_t colon(std::string_view value)
+    {
+        char quote = 0; size_t escaped_end = 0;
+        auto split = delimiter(value, ':', quote, escaped_end);
+        if (split != value.npos) return split;
         require(!quote, "unterminated YAML scalar"); return value.npos;
     }
     static std::string scalar(std::string_view value)
@@ -443,7 +422,7 @@ class RetirementConfigReader
         {
             require(value.size() >= 2 && value.back() == value.front(), "unsupported YAML quoted scalar");
             if (value.front() == '"')
-            { auto parsed = profile_detail::JsonReader(std::string(value), 8 * value.size() + 1024).read(); return "s" + profile_detail::text(parsed); }
+            { return "s" + profile_detail::JsonReader(value, 8 * value.size() + 1024).yaml_string(); }
             std::string result = "s";
             for (size_t i = 1; i + 1 < value.size(); ++i)
             {
@@ -455,7 +434,7 @@ class RetirementConfigReader
         for (auto text : {"true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON"}) if (value == text) return "b1";
         for (auto text : {"false", "False", "FALSE", "no", "No", "NO", "off", "Off", "OFF"}) if (value == text) return "b0";
         require(value != "-" && value != ":" && !value.starts_with("- ") &&
-            value.find_first_of("[]{}!|>\"'`@") == value.npos && value.front() != '?' && value.front() != '%' &&
+            value.find_first_of("[]{},!|>\"'`@") != 0 && value.front() != '?' && value.front() != '%' &&
             value.front() != '&' && value.front() != '*' && value.find(": ") == value.npos, "unsupported YAML scalar syntax");
         auto digits = value; bool const negative = digits.front() == '-';
         if (digits.front() == '+' || digits.front() == '-') digits.remove_prefix(1);
@@ -556,6 +535,21 @@ class RetirementConfigReader
                 { auto next = lines_[at_++].text; field(*row, next, indent + 2, depth + 1); }
                 result->items.push_back(std::move(row));
             }
+            else if (!rest.empty() && rest.find_first_of("[]{}!&*|>\"'") != 0 &&
+                at_ < lines_.size() && lines_[at_].indent > indent)
+            {
+                // PyYAML wraps a long plain path at a space. Accept only
+                // consecutive block-scalar text lines with an unambiguous fold.
+                std::string folded(rest);
+                while (at_ < lines_.size() && lines_[at_].indent > indent)
+                {
+                    auto const& line = lines_[at_++];
+                    require(line.adjacent && line.text.find_first_of("-?:[]{},!&*|>\"'") != 0 &&
+                        colon(line.text) == line.text.npos, "unsupported YAML scalar continuation");
+                    folded += ' '; folded += line.text;
+                }
+                result->items.push_back(value(folded, indent, depth));
+            }
             else result->items.push_back(value(rest, indent, depth));
             require(result->items.back()->depth < 64, "retirement configuration alias depth exceeds its bound");
             result->depth = std::max(result->depth, result->items.back()->depth + 1);
@@ -593,21 +587,36 @@ public:
         for (size_t i = 0; i < contents.size(); ++i) if (contents[i] == '\r')
             require(i + 1 < contents.size() && contents[i + 1] == '\n', "unsupported bare YAML carriage return");
         charge(contents.size()); std::istringstream input{std::string(contents)};
+        bool adjacent = false;
         for (std::string line; std::getline(input, line);)
         {
-            require(line.find('\t') == line.npos, "unsupported YAML indentation"); char quote = 0;
-            for (size_t i = 0; i < line.size(); ++i)
+            if (line.ends_with('\r')) line.pop_back();
+            auto const indent = line.find_first_not_of(' ');
+            char quote = 0; size_t begin = 0; bool comment = false;
+            for (;;)
             {
-                char const c = line[i];
-                if (quote == '"' && c == '\\') { require(i + 1 < line.size(), "incomplete YAML escape"); ++i; continue; }
-                if (quote == '\'' && c == '\'' && i + 1 < line.size() && line[i + 1] == '\'') { ++i; continue; }
-                if (quote) { if (c == quote) quote = 0; continue; }
-                if (c == '\'' || c == '"') quote = c;
-                else if (c == '#' && (!i || line[i - 1] == ' ')) { line.resize(i); break; }
+                auto const part = std::string_view(line).substr(begin);
+                require(part.find('\t') == part.npos, "unsupported YAML indentation");
+                size_t escaped_end = 0; auto const split = delimiter(part, '#', quote, escaped_end);
+                if (split != part.npos) { line.resize(begin + split); comment = true; }
+                if (!quote) break;
+                std::string next;
+                require(bool(std::getline(input, next)), "unterminated YAML quoted scalar");
+                if (next.ends_with('\r')) next.pop_back();
+                auto const first = next.find_first_not_of(' ');
+                require(first != next.npos && first > indent, "unsupported multiline YAML scalar");
+                if (escaped_end > part.size()) line.pop_back();
+                else
+                {
+                    while (line.size() > begin + escaped_end && line.ends_with(' ')) line.pop_back();
+                    line += ' ';
+                }
+                begin = line.size(); line.append(next, first);
             }
-            require(!quote, "unsupported multiline YAML scalar"); auto text = trim(line); if (text.empty()) continue;
+            auto text = trim(line); if (text.empty()) { adjacent = false; continue; }
             require(text != "---" && text != "..." && !text.starts_with('%'), "unsupported YAML directive");
-            charge(2 * line.capacity() + sizeof(Line) + 64); lines_.push_back({line.find_first_not_of(' '), std::string(text)});
+            charge(2 * line.capacity() + sizeof(Line) + 64); lines_.push_back({indent, std::string(text), adjacent});
+            adjacent = !comment;
         }
     }
     std::optional<std::string> log_filename()
@@ -636,6 +645,7 @@ public:
         for (auto const& dir : dirs->second->items)
         {
             require(dir->kind == 's' && dir->scalar.starts_with('s'), "plot directory is not text"); auto path = dir->scalar.substr(1);
+            inventory_detail::bounded_text(path);
             if (strict_paths) require(file_io::native_path(path).is_absolute() && file_io::path_text(file_io::native_path(path).lexically_normal()) == path &&
                 std::find(result.directories.begin(), result.directories.end(), path) == result.directories.end(), "plot directories are not unique normalized absolute paths");
             result.directories.push_back(std::move(path));

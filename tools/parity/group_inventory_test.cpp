@@ -1070,6 +1070,21 @@ void retirement_configuration(fs::path const& directory)
         "configuration discovery rejected paths before normalization and deduplication");
     rejects([&] { (void)adapter_detail::RetirementConfigReader(discovered, 1024 * 1024).read(); },
         "relaxed discovery changed strict retirement configuration authority");
+    // Default PyYAML safe_dump spellings, including wrapped long paths.
+    std::string const dumped = "harvester:\n  plot_directories:\n"
+        "  - \"root/caf\\xE9\"\n  - \"root/\\U0001F600\"\n  - root/O'Brien # native path\n"
+        "  - root/archive[2026]\n  - \"root/farm\\\n    \\ caf\\xE9\"\n"
+        "  - root/farm\n    archive[2026]\n  - 'root/farm\n    O''Brien #plots'\n"
+        "  - \"root/farm\\ \n    plots\"\n";
+    std::vector<std::string> names{"root/caf\xc3\xa9", "root/\xf0\x9f\x98\x80", "root/O'Brien",
+        "root/archive[2026]", "root/farm caf\xc3\xa9", "root/farm archive[2026]", "root/farm O'Brien #plots", "root/farm  plots"};
+    std::sort(names.begin(), names.end());
+    require(adapter_detail::RetirementConfigReader(dumped, 1024 * 1024).read(false).directories == names,
+        "Chia directory discovery changed a PyYAML scalar or its line folding");
+    for (auto bad : {R"("root/\xC")", R"("root/\U00110000")", R"("root/\U0000D800")", R"("root/\uD83D\uDE80")", R"("root/\0other")",
+        "[root/a, root/b]", "{a: b}", "!tag root/path", "root/farm\n\n    unexpected"})
+        rejects([&] { (void)adapter_detail::RetirementConfigReader("harvester:\n  plot_directories:\n  - " +
+            std::string(bad) + "\n", 1024 * 1024).read(false); }, "invalid YAML plot path authorized directory discovery");
     auto root = directory / "removal-config", old = directory / "removal-old", target = directory / "removal-target";
     fs::create_directories(root / "config"); fs::create_directory(old); fs::create_directory(target); write(old / "one.plot", legacy(false));
     HarvesterAdapterOptions options; options.root = root; options.executable = calibration_process::executable(); options.host = "fixture-host";
@@ -1158,6 +1173,14 @@ void retirement_configuration(fs::path const& directory)
         "\nother:\n  enabled: true\n  label: true\n  ratio: 1.5\nself_hostname: localhost\n";
     auto string_label = reordered; at = string_label.find("label: true"); string_label.replace(at, 11, "label: 'true'");
     require(fingerprint(original) == fingerprint(string_label) && fingerprint(original) != fingerprint(reordered), "canonical YAML changed a scalar type or failed alias/map ordering");
+    auto const punctuation = fingerprint(original + "label: O'Brien [plots] # comment\n");
+    require(!punctuation.empty() && punctuation == fingerprint(original + "label: 'O''Brien [plots]'\n") &&
+        punctuation != fingerprint(original + "label: O'Brien [other]\n"),
+        "plain YAML punctuation concealed a non-directory configuration change");
+    auto const unicode = fingerprint(original + "label: \"caf\\xE9 \\U0001F331\"\n");
+    require(!unicode.empty() && unicode == fingerprint(original + "label: \"caf\xc3\xa9 \xf0\x9f\x8c\xb1\"\n") &&
+        unicode != fingerprint(original + "label: \"caf\\xE9 \\U0001F332\"\n"),
+        "YAML escape normalization concealed a different Unicode scalar");
     for (auto suffix : {"bad: true\nbad: false\n", "bad: {x: 1}\n", "bad: &cycle\n  self: *cycle\n", "bad: !!str hello\n", "true: 1\n1: 2\n", "bad: 0123\n", "bad: -\n", "bad: :\n", "bad: -.inf\n"})
         require(fingerprint(original + suffix).empty(), "ambiguous, duplicate, cyclic or unsupported YAML gained retirement authority");
     auto set = original + "keys: !!set\n  public: null\n  second: null\n";

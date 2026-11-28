@@ -945,6 +945,7 @@ struct BrokerServer::Impl
         std::string owner;
         uint64_t status_id = 0;
         uint64_t assignment = 0;
+        long double owner_service = 0;
         Task requested;
         std::optional<Lease> lease;
         State state = State::Queued;
@@ -1021,11 +1022,13 @@ struct BrokerServer::Impl
             it = workers.erase(it);
         }
         std::erase_if(owners, [&](auto const& item)
-        {
-            if (!item.second.ephemeral || now - item.second.seen < std::chrono::milliseconds(options.lease_ms)) return false;
-            return std::none_of(jobs.begin(), jobs.end(), [&](auto const& job)
-            { return job.second.owner == item.first && (reserved(job.second) || job.second.state == State::Queued); });
-        });
+        { return item.second.ephemeral && idle_owner(item.first, item.second, now); });
+    }
+    bool idle_owner(std::string const& key, Owner const& owner, Clock::time_point now) const
+    {
+        return now - owner.seen >= std::chrono::milliseconds(options.lease_ms) &&
+            std::none_of(jobs.begin(), jobs.end(), [&](auto const& job)
+            { return job.second.owner == key && (reserved(job.second) || job.second.state == State::Queued); });
     }
     Owner& owner(std::string const& identity, OwnerSession const& session)
     {
@@ -1542,6 +1545,7 @@ struct BrokerServer::Impl
                     auto const share = options.owner_shares.find(owner.session.owner_id);
                     owner.service += static_cast<long double>(job.requested.kind == Kind::Pack ? 1 : job.requested.work_units) /
                         (share == options.owner_shares.end() ? 1 : share->second);
+                    job.owner_service = owner.service;
                     // Reconsider all waiting owners after every assignment.
                     break;
                 }
@@ -1759,14 +1763,29 @@ struct BrokerServer::Impl
             auto id = reader.string(256); auto ephemeral = reader.u8(); reader.finish();
             require(identifier(id, 256) && ephemeral <= 1, "invalid coordinator identity");
             auto const key = owner_key(identity, id);
-            if (!owners.contains(key)) require(owners.size() < options.max_owners, "broker owner capacity is full");
+            auto const previous = owners.find(key);
+            auto oldest = owners.end();
+            if (previous == owners.end() && owners.size() == options.max_owners)
+            {
+                // Idle named sessions can reconnect until another owner needs the slot.
+                auto const now = Clock::now();
+                for (auto it = owners.begin(); it != owners.end(); ++it)
+                    if ((oldest == owners.end() || it->second.seen < oldest->second.seen) && idle_owner(it->first, it->second, now))
+                        oldest = it;
+                require(oldest != owners.end(), "broker owner capacity is full");
+            }
             require(generation != UINT64_MAX, "broker owner generation exhausted");
             OwnerSession session{id, random_token(), epoch, ++generation};
-            auto const previous = owners.find(key);
-            auto const service = previous == owners.end() ? service_floor : std::max(previous->second.service, service_floor);
+            auto service = previous == owners.end() ? service_floor : std::max(previous->second.service, service_floor);
             for (auto& [task, job] : jobs) if (job.owner == key)
-            { job.state = reserved(job) ? State::Cancelled : State::Finished; job.touched = Clock::now(); }
-            owners[key] = Owner{identity, session, 0, service, bool(ephemeral)}; write_session(response, session); break;
+            {
+                // Returning owners retain their recent scheduling charges after closing a session.
+                service = std::max(service, job.owner_service);
+                job.state = reserved(job) ? State::Cancelled : State::Finished; job.touched = Clock::now();
+            }
+            owners[key] = Owner{identity, session, 0, service, bool(ephemeral)};
+            if (oldest != owners.end()) owners.erase(oldest);
+            write_session(response, session); break;
         }
         case Operation::CloseOwner:
         {
@@ -2037,6 +2056,8 @@ struct BrokerServer::Impl
             if (job.state != State::Finished)
             {
                 update_capacity(lease, update, job);
+                // Leave the owner its delivery window after a long-running lease.
+                if (active_owner(job)) owners.at(job.owner).seen = Clock::now();
                 if (job.state == State::Running && !job.observed && lease.task.kind != Kind::Pack)
                     job.unreported_finish = Clock::now();
             }
