@@ -1575,11 +1575,13 @@ struct WorkerService::Impl
                 auto const until = Clock::now() + std::chrono::milliseconds(config.broker_refresh_ms);
                 auto client = broker->client.with_deadline(until);
                 auto value = offer();
-                bool const routed = value.endpoint.host == "0.0.0.0" || value.endpoint.host == "::";
+                bool const named_listener = !config.advertise.port && !pool::numeric_host(value.endpoint.host);
+                bool const routed = named_listener || value.endpoint.host == "0.0.0.0" || value.endpoint.host == "::";
                 std::string source;
                 if (routed)
                 {
-                    source = pool::local_address(address, until);
+                    source = listener->route_address(address, until);
+                    if (named_listener && value.endpoint.server_name.empty()) value.endpoint.server_name = value.endpoint.host;
                     // Simultaneous aliases can return in a different order than the
                     // broker accepted them. Keep its working endpoint on this source.
                     if (source == alternate_source) value.endpoint = advertised_endpoint;
@@ -2974,15 +2976,14 @@ struct WorkerService::Impl
         { std::lock_guard lock(admission_mutex); value.admission = effective_admission(pressure, waiting_for_idle(), value.capacity.cpu_threads != 0); }
         value.min_k = 18; value.max_k = 28; value.hardware = hardware(value.capacity.host_bytes); return value;
     }
-    void start()
+    void start(std::unique_ptr<pool::Listener> prepared)
     {
         require(!started && !stopping.load(), "worker service already started or stopped");
         require(!worker_compatibility().empty(), "worker build has no compute compatibility identity");
         if (!config.identity_reservation) config.identity_reservation = WorkerService::reserve_identity(config.tls.cert_file);
         require(config.identity_reservation->identity == pool::certificate_identity(config.tls.cert_file),
             "compute identity reservation belongs to another certificate");
-        auto listener_tls = config.tls; listener_tls.worker_task_timeout_ms = config.task_timeout_ms;
-        listener = std::make_unique<pool::Listener>(config.listen, listener_tls, config.capacity.slots);
+        listener = prepared ? std::move(prepared) : WorkerService::bind_listener(config);
         try { refresh_brokers(); }
         catch (...) { /* A local executor stays usable while the broker restarts. */ }
         started = true;
@@ -3077,7 +3078,12 @@ struct WorkerService::Impl
 
 WorkerService::WorkerService(WorkerConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
 WorkerService::~WorkerService() = default;
-void WorkerService::start() { impl_->start(); }
+std::unique_ptr<pool::Listener> WorkerService::bind_listener(WorkerConfig const& config)
+{
+    auto tls = config.tls; tls.worker_task_timeout_ms = config.task_timeout_ms;
+    return std::make_unique<pool::Listener>(config.listen, tls, config.capacity.slots);
+}
+void WorkerService::start(std::unique_ptr<pool::Listener> listener) { impl_->start(std::move(listener)); }
 void WorkerService::stop() { impl_->stop(); }
 void WorkerService::drain_and_stop() { impl_->drain_and_stop(); }
 pool::Endpoint WorkerService::endpoint() const { return impl_->listener ? impl_->listener->endpoint() : impl_->config.listen; }

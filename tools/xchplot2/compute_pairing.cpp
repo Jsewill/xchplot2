@@ -209,6 +209,18 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     auto target = choose(defaults, selector, saved, tui, purpose == "worker");
     if (target.routes.empty())
         for (auto const& member : saved) if (member.pool_id == target.id) return member;
+    if (!defaults.broker.empty() && !target.routes.empty())
+    {
+        // A known pool can move its broker while enrollment is disabled.
+        // Authenticate the new route before requesting another membership.
+        for (auto const& member : saved)
+        {
+            require(!stop.stop_requested() && !cancel_requested(), "pool selection cancelled");
+            if (!member.pool_id.starts_with(selector) || (!target.id.empty() && member.pool_id != target.id)) continue;
+            try { verify_compute_broker(member, defaults.broker); return member; }
+            catch (std::exception const&) { /* Another saved pool or a new enrollment may match. */ }
+        }
+    }
     auto deadline = Clock::now() + std::chrono::minutes(5);
     auto attempt_deadline = [&] { return stop.stop_possible() ? std::min(deadline, Clock::now() + std::chrono::seconds(3)) : deadline; };
     pool::Channel channel; std::string error;

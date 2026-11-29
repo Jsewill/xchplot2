@@ -112,6 +112,8 @@ inline AdapterResult run_farm_adapter(AdapterCommand const& command, calibration
         JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_AFFINITY;
     bound.BasicLimitInformation.Affinity = affinity;
     bound.ProcessMemoryLimit = SIZE_T(limits.memory_bytes); bound.JobMemoryLimit = SIZE_T(limits.memory_bytes);
+    check(profile_detail::inherit_windows_job_memory(bound), "cannot determine inherited farm adapter memory limits");
+    result.memory_cap_bytes = std::min(bound.ProcessMemoryLimit, bound.JobMemoryLimit);
     check(::SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &bound, sizeof(bound)), "cannot cap farm adapter memory");
     SIZE_T size = 0; ::InitializeProcThreadAttributeList(nullptr, 1, 0, &size); std::vector<std::byte> storage(size);
     auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());

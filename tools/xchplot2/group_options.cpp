@@ -385,7 +385,8 @@ void pos2gpu::configure_group_reader_options(GroupOptions& result, bool migratio
 }
 pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::string_view command)
 {
-    bool const action = command == "pause" || command == "drain" || command == "resume" || command == "retire";
+    FarmOptionScope scope(command);
+    bool const action = scope.action;
     require(argc > 1 || command == "plan" || command == "status" || action, "destination required; use --help");
     GroupOptions result;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -421,27 +422,14 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     };
     // Validate inspection's narrow input scope before options such as path
     // lists or local harvester detection can read anything beyond its source.
-    bool metadata_only = false, assess_jobs = false, calibrate = false, calibration_worker = false, calibration_options = false, inventory = false, proof_worker = false, structure_worker = false, proof_options = false, proof_solves = false, replot_status = result.replot_status;
-    bool status_live = false;
+    bool calibration_options = false, proof_worker = false, structure_worker = false, proof_options = false, proof_solves = false;
     for (int i = 1; i < argc; ++i)
     {
         std::string_view const key = argv[i];
         if (key == "--") break;
-        if (key == "--metadata-only") metadata_only = true;
-        else if (key == "--no-metadata-only") metadata_only = false;
-        else if (key == "--assess-jobs") assess_jobs = true;
-        else if (key == "--no-assess-jobs") assess_jobs = false;
-        else if (key == "--inventory") inventory = true;
-        else if (key == "--no-inventory") inventory = false;
-        else if (key == "--replot" || key == "--replot-inventory") result.replot = true;
+        scope.select(key);
+        if (key == "--replot" || key == "--replot-inventory") result.replot = true;
         else if (key == "--no-replot") result.replot = false;
-        else if (key == "--status") replot_status = true;
-        else if (key == "--no-status") replot_status = command == "status";
-        else if (key == "--live") status_live = true;
-        else if (key == "--no-live") status_live = false;
-        else if (key == "--calibrate") calibrate = true;
-        else if (key == "--no-calibrate") calibrate = false;
-        if (key == "--calibration-worker") calibration_worker = true;
         if (key == "--replot-proof-worker") proof_worker = true;
         if (key == "--replot-structure-worker") structure_worker = true;
         if (key == "--replot-proof-cpus" || key == "--replot-proof-solves") proof_options = true;
@@ -449,62 +437,31 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key.starts_with("--calibration-")) calibration_options = true;
         i += int(group_option_values(key));
     }
-    require(!action || !replot_status, "farm control and status are separate commands");
-    if (replot_status || action)
-    {
+    require(!action || !scope.status, "farm control and status are separate commands");
+    if (scope.status || action)
         require(command == "plan" || command == "fill" || command == "status" || action, "farm status requires status, plan or fill");
-        for (int i = 1; i < argc; ++i)
-        {
-            std::string_view const key = argv[i]; if (key == "--") break;
-            if (!key.starts_with('-')) continue;
-            require((replot_status && (key == "--status" || key == "--no-status" || key == "--from-plan" || key == "-F" ||
-                    key == "--watch" || key == "--no-watch" || key == "--tui" || key == "--no-tui" || key == "--inspect" || key == "--no-inspect" ||
-                    key == "--live" || key == "--no-live" || key == "--timeout-ms")) ||
-                (replot_status && status_live && (key == "--compute" || key == "--compute-directory" || key == "--compute-broker" ||
-                    key == "--harvester" || key == "--farm-adapter" || key == "--chia-root" || key == "--chia-executable")) ||
-                (action && (key == "--destination" || key == "--policy-only" || key == "--no-policy-only" ||
-                    key == "--from-plan" || key == "-F")) || key == "--manifest" ||
-                key == "--max-host-ram" || key == "-M" || key == "--json" || key == "--no-json" ||
-                key == "--quiet" || key == "--no-quiet" || key == "-q" || key == "--verbose" || key == "--no-verbose" || key == "-v",
-                action ? "farm control accepts only one job selector, --destination, --policy-only and display or memory controls" :
-                    "farm status accepts a job selector, display or memory controls, and explicit --live query inputs");
-            auto const values = group_option_values(key);
-            require(i + int(values) < argc, "missing value for " + std::string(key)); i += int(values);
-        }
-    }
-    if (metadata_only || assess_jobs || calibrate || calibration_options || inventory || proof_worker || structure_worker || proof_options)
+    if (scope.inspection() || calibration_options || proof_worker || structure_worker || proof_options)
     {
         require(command == "plan", "saved metadata and joint assessment modes require plan");
-        require(unsigned(metadata_only) + unsigned(assess_jobs) + unsigned(calibrate) + unsigned(inventory) == 1,
+        require(unsigned(scope.metadata_only) + unsigned(scope.assess_jobs) + unsigned(scope.calibrate) + unsigned(scope.inventory) == 1,
             "choose one of --metadata-only, --assess-jobs, --calibrate or --inventory");
-        require(!calibration_options || calibrate, "calibration controls require --calibrate");
+        require(!calibration_options || scope.calibrate, "calibration controls require --calibrate");
         require(!(proof_worker && structure_worker), "choose one private migration verification worker");
-        require(!(proof_worker || structure_worker) || (calibrate && calibration_worker), "private migration verification requires the capped calibration worker scope");
+        require(!(proof_worker || structure_worker) || (scope.calibrate && scope.calibration_worker), "private migration verification requires the capped calibration worker scope");
         require(!proof_options || proof_worker || structure_worker, "proof controls require the private migration verification worker");
         require(!proof_solves || proof_worker, "proof solve controls require the private proof worker");
 #ifndef XCHPLOT2_GROUP_COMMANDS
-        require(!calibrate, "reader calibration requires the installed xchplot2 plan command");
+        require(!scope.calibrate, "reader calibration requires the installed xchplot2 plan command");
 #endif
+    }
+    if (scope.status || action || scope.inspection())
+    {
         for (int i = 1; i < argc; ++i)
         {
             std::string_view const key = argv[i];
             if (key == "--") break;
             if (!key.starts_with('-')) continue;
-            bool const worker_option = key == "--calibration-worker" || key == "--calibration-samples" ||
-                key == "--calibration-timeout-ms" || key == "--calibration-memory-bytes" || key == "--replot-proof-worker" || key == "--replot-structure-worker" || key == "--replot-proof-cpus" || key == "--replot-proof-solves";
-            bool const calibration_input = !calibration_worker && (key == "--save-profile" || key == "--harvester" ||
-                key == "--chia-root" || key == "--chia-executable" || key.starts_with("--farming-"));
-            require(key == "--metadata-only" || key == "--no-metadata-only" || key == "--assess-jobs" || key == "--no-assess-jobs" ||
-                key == "--calibrate" || key == "--no-calibrate" || (calibrate && (worker_option || calibration_input)) ||
-                (inventory && (key == "--inventory" || key == "--no-inventory" || key == "--save-plan" ||
-                    key == "--paths-from" || key == "--paths0-from" || key == "--harvester" || key == "--chia-root" || key == "--chia-executable" ||
-                    key == "--discover-farm" || key == "--no-discover-farm" || key == "--farm-config")) ||
-                (inventory && (key == "--resource-setting" || key == "--save-profile")) ||
-                (inventory && (key == "--farm-adapter" || key == "--farm-adapter-timeout-ms")) ||
-                (metadata_only && (key == "--from-plan" || key == "-F" || key == "--manifest")) ||
-                key == "--json" || (!calibration_worker && (key == "--max-host-ram" || key == "-M" || key == "--no-json" ||
-                key == "--quiet" || key == "--no-quiet" || key == "-q" || key == "--verbose" || key == "--no-verbose" || key == "-v")),
-                "saved metadata, joint assessment and calibration modes accept only their explicit inputs and controls");
+            if (auto const* reason = scope.restriction(key)) throw std::runtime_error(reason);
             auto const values = group_option_values(key);
             require(i + int(values) < argc, "missing value for " + std::string(key)); i += int(values);
         }

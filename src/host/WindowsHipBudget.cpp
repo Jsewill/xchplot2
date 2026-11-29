@@ -1,4 +1,5 @@
 #include "host/VramProbe.hpp"
+#include "host/HostMemory.hpp"
 #include <array>
 #include <cstring>
 #include <windows.h>
@@ -72,11 +73,10 @@ bool windows_opencl_memory(std::array<uint8_t, 8> const& raw, unsigned mask, siz
         headroom = windows_hip_worker_headroom(cap, mem->budget.budget, mem->budget.currentUsage,
                                                mem->capacity, mem->used, resident);
         if (unified) {
-            MEMORYSTATUSEX host{};
-            host.dwLength = sizeof(host);
-            if (!::GlobalMemoryStatusEx(&host)) return false;
-            uint64_t host_free = (std::min)(host.ullAvailPhys, host.ullTotalPhys);
-            host_free += (std::min)(uint64_t(resident), uint64_t(host.ullTotalPhys) - host_free);
+            auto const host = group_grow::profile_detail::memory_bound();
+            if (!host.capacity) return false;
+            uint64_t host_free = (std::min)(host.available, host.capacity);
+            host_free += (std::min)(uint64_t(resident), host.capacity - host_free);
             headroom = (std::min)(headroom, host_free);
         }
     }

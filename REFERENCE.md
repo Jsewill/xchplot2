@@ -196,9 +196,9 @@ a later plot fails. Exit status is 0 for completion, 1 for argument errors,
 2 for an exception, 3 for per-plot failures, or 4 for unfinished work.
 `-q` and `-v` are mutually exclusive.
 
-The single-member batch engine writes to an exclusively created
-`<name>.gplot.partial.XXXXXX` file, flushes its original file descriptor, and
-atomically renames it on completion. Concurrent writers use separate temporary
+The single-member batch engine writes to an exclusively created temporary file
+in the output directory, flushes its original file descriptor, and atomically
+renames it on completion. Concurrent writers use separate temporary
 files. A writer can report a conflict if another process is publishing or
 growing the same path. Resume checks the header identity, memo, chunk index,
 and file bounds. For a saved `plot` job it also derives each group ID from
@@ -255,6 +255,9 @@ Memo and path fields accept double quotes, with backslash escapes
 for quotes and backslashes. `out_name` must be a filename, not a path;
 relative `out_dir` paths resolve from the working directory. Blank lines
 and `#` comments are ignored. Invalid rows are rejected before plotting.
+Choose distinct paths for the manifest, plot files, and their working files.
+Each output reserves its `.partial` sibling. Grouped outputs also reserve
+their `.external` checkpoint directory and `.external.retired-*` siblings.
 Prefer the automatically saved manifest for recovery; see
 [Security](SECURITY.md) before sharing manifests containing private keys.
 
@@ -858,12 +861,16 @@ After the refresh and plot sync finish, confirm the new `group_size` in
 
 `-M`/`--max-host-ram SIZE` bounds modeled construction, producer, transport and
 codec buffers across the job. When omitted, planning and plotting use the
-available host RAM, including process cgroup limits on Linux. Clean, inactive
-file cache that can be reclaimed inside those limits counts toward available
-RAM. Dirty pages and pages awaiting writeback stay charged. Small groups
-allocate only the buffers they need. Set an explicit cap to leave
-more memory for other applications. The operating system, libraries and file
-cache are outside that buffer model.
+available host RAM. On Linux this includes process cgroup limits. Clean,
+inactive file cache that can be reclaimed inside those limits counts toward
+available RAM. Dirty pages and pages awaiting writeback stay charged. On
+Windows the budget includes available commit and the memory limits of the
+process and its immediate job object. xchplot2 carries those limits into
+the workers it launches. If another application starts xchplot2 inside
+nested jobs, set an explicit cap for any lower outer limit that Windows
+hides from the process. Small groups allocate only the buffers they need.
+Set an explicit cap to leave more memory for other applications. The operating
+system, libraries and file cache are outside that buffer model.
 
 `-j`/`--workers N` sets the shared plotting CPU budget for grouped construction.
 Native CPU generation and chunk compression draw from the same budget. Zero or
@@ -2404,6 +2411,9 @@ hexadecimal characters. `compute discover --tui` prints the selected pool ID.
 
 A worker can lend to one pool at a time. It shares its resource limits across
 that pool's brokers. Switching pools lets accepted work finish first.
+When replacing a live worker, `compute join --background` waits for the
+service to start its executor. If startup fails, the command restores the
+previous settings and tries to resume the previous worker.
 `compute leave` disables automatic reconnection and retains the enrollment for
 a later join. In `compute discover`, **worker default** marks the pool a
 subsequent `compute join` selects. Use `compute status` to see the saved
@@ -2497,9 +2507,10 @@ pool keeps its original plot identity through a fallback. With no selected
 pools the full job budget is available for local generation and construction.
 On a routed network, supply
 `compute plotting add-pool --broker HOST:PORT`.
-When `compute plotting add-pool` or `compute join` selects a saved enrollment,
-a new direct broker address must authenticate for that pool before the command
-saves it. An unchanged saved address can be reused while the broker is offline.
+Both this command and `compute join --broker HOST:PORT` try saved enrollments
+at a new address before requesting membership. A moved broker can keep
+pairing disabled. The command authenticates the new address before saving it.
+An unchanged saved address can be reused while the broker is offline.
 Use `--invitation FILE` for private enrollment. To withdraw a source, use
 `compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
 original worker. The credentials and plotter identity are retained. An explicit
@@ -2698,6 +2709,11 @@ older executable during an upgrade. Restart after changing saved defaults or rep
 the executable. After restarting a drained worker, run `compute resume` to
 accept new tasks; restarting alone does not clear its saved drain setting.
 
+Background brokers use the port and interfaces saved by `compute create`
+or `compute configure`. To update an older broker service definition that
+reads the user's default TOML at startup, run `compute service install --role
+broker` followed by `compute service restart --role broker`.
+
 An Intel GPU worker can remain registered after a compute-engine reset.
 If Level Zero reports `DEVICE_LOST` and subsequent jobs on that worker
 fail, restart the worker when idle to create a fresh GPU context. Confirm
@@ -2791,6 +2807,9 @@ enrollment.
 When `--listen` specifies a hostname, the listener binds the available
 local addresses for that name on the same port. Discovery advertises the
 bound routes on the selected interfaces.
+For a wildcard worker listener, registration uses a bound address on the
+interface leading to the broker, including when the two listeners use different
+address families. Use `--advertise HOST:PORT` for a separate plotting link.
 
 Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
 enabled. On each machine, `compute firewall` prints commands for its saved
@@ -3015,9 +3034,10 @@ xchplot2 compute renew-sign machine.request machine.replacement
 xchplot2 compute renew-import machine.replacement
 ```
 
-Restart the renewed machine's services to use the new credentials. Repeat the
-same command and file paths if interrupted; renewal retains the pending key
-and signed response for recovery. Certificates last at most one year and
+The authority saves the replacement before it supersedes the current
+certificate. Restart the renewed machine's services to use the new credentials.
+Repeat the same command and file paths if interrupted. Renewal retains the
+pending key and signed response for recovery. Certificates last at most one year and
 cannot outlive the pool authority. An expired leaf can be renewed while the
 saved private key and authority remain valid. The authority lasts ten years;
 its expiry or loss of its signing key requires a new pool and re-enrollment.
@@ -3050,6 +3070,10 @@ plotting action. Explicit command-line options take precedence. xchplot2 checks
 section names, option names, and option values throughout the file before
 starting a job. It checks paths, available resources, and options that depend
 on one another when it runs the selected command.
+
+Farm inspection and control commands apply the defaults their mode accepts.
+For example, `plan --metadata-only` and `plan --assess-jobs` read the saved
+harvester profile even when `[plan]` sets `harvester` for new plans.
 
 Supply `--harvester-log DIR FILE` and `--relocate OLD NEW` on the command line
 or in an argument file. Each requires two paths, and each configuration entry

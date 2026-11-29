@@ -72,6 +72,43 @@ def check_bench_interruption(binary, out, cancel_signal):
         assert set(destination.iterdir()) == {unrelated, *kept}, detail
 
 
+def check_publication_paths(binary, out, row, common):
+    work = out / "publication paths"
+    work.mkdir()
+    manifest = work / ("m" * 250)
+    batch = [binary, "batch", str(manifest), *common]
+
+    def write_rows(fmt, outputs):
+        form = row.replace("gplot-v2", fmt)
+        tail = " 1" if fmt == "gplot-v2-grouped" else ""
+        manifest.write_text("".join(f"{form} {json.dumps(str(p.parent), ensure_ascii=False)} "
+                                    f"{json.dumps(p.name)}{tail}\n" for p in outputs), encoding="utf-8")
+
+    for fmt in ("gplot-v2", "raw-v2", "gplot-v2-grouped"):
+        target = work / "group"
+        conflicts = [work / "group.partial"]
+        if fmt == "gplot-v2-grouped":
+            conflicts.extend([work / "group.external", work / "group.external" / "member",
+                              work / ("group.external.retired-" + "a" * 64)])
+        for conflict in conflicts:
+            for outputs in ((target, conflict), (conflict, target)):
+                write_rows(fmt, outputs)
+                result = subprocess.run(batch, capture_output=True, text=True, encoding="utf-8", timeout=30)
+                assert result.returncode == 2 and not result.stdout and set(work.iterdir()) == {manifest}, result
+        # The ordinary writer and raw-member writer can use a full filename
+        # component even when an appended .partial would exceed the limit.
+        if fmt != "gplot-v2-grouped":
+            long_output = work / ("p" * 250)
+            write_rows(fmt, [long_output])
+            subprocess.run(batch, check=True, capture_output=True, timeout=90)
+            stamp = long_output.stat().st_mtime_ns
+            subprocess.run([*batch, "--resume", "--max-host-ram", "1"], check=True, capture_output=True, timeout=30)
+            assert long_output.stat().st_mtime_ns == stamp and set(work.iterdir()) == {manifest, long_output}
+            subprocess.run([binary, "verify", str(long_output), "--full", "--trials", "100",
+                            "--config", os.devnull], check=True, capture_output=True, timeout=90)
+            long_output.unlink()
+
+
 def main(cancel_signal):
     windows = os.name == "nt"
     label = "Windows Ctrl-Break" if windows else signal.Signals(cancel_signal).name
@@ -203,6 +240,7 @@ def main(cancel_signal):
                     job.write_text(original, encoding="utf-8")
                     row = next(line for line in job.read_text(encoding="utf-8").splitlines()
                                if line and not line.startswith("#")).rsplit(' "', 2)[0]
+                    check_publication_paths(binary, out, row, common)
                     work = out / "batch limits"
                     work.mkdir()
                     manifest = work / "limits.tsv"

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -146,6 +147,9 @@ def check(binary, root, service_manager=False):
                              if w["node_id"] == node and w["instance"] != previous), None)
 
             instance = until(worker_instance)
+            for mode in ((), ("--background",)):
+                run("authority", "join", *mode, "--listen", broker_address, code=1)
+                assert worker_instance() == instance and status("authority")["worker_lifetime"] == "background"
             run("authority", "service", "start")
             assert until(worker_instance) == instance
             for _ in range(3):
@@ -164,6 +168,36 @@ def check(binary, root, service_manager=False):
         print("PASS native user service worker startup, control and removal", flush=True)
 
     try:
+        directories["service-settings"] = root / "broker service settings"
+        home = root / "service config"
+        environment = dict(os.environ, XDG_CONFIG_HOME=str(home), APPDATA=str(home))
+        config_dir = home / "xchplot2"
+        config_dir.mkdir(parents=True)
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            (config_dir / "config.toml").write_text(
+                f'[compute.broker]\nlisten = "127.0.0.1:{occupied.getsockname()[1]}"\n', encoding="utf-8")
+            port = pool.port()
+            run("service-settings", "create", "--no-start", "--broker-port", port, "--discovery", "off", "--interface", "lo", env=environment)
+            definition = run("service-settings", "service", "print", "--role", "broker", env=environment).stdout
+            if os.name == "nt":
+                action = ET.fromstring(definition).find(".//{*}Exec")
+                args = subprocess.list2cmdline([action.findtext("{*}Command")]) + " " + action.findtext("{*}Arguments")
+            else:
+                action = next(line.removeprefix("ExecStart=") for line in definition.splitlines() if line.startswith("ExecStart="))
+                args = [arg.replace("%%", "%").replace("$$", "$") for arg in shlex.split(action)]
+            with subprocess.Popen(args, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as service:
+                def ready():
+                    assert service.poll() is None, service.stdout.read().decode(errors="replace")
+                    with socket.socket() as probe:
+                        return probe.connect_ex(("127.0.0.1", port)) == 0
+                try:
+                    until(ready)
+                    assert status("service-settings", "--broker", f"127.0.0.1:{port}")["brokers"][0]["authenticated"]
+                finally:
+                    service.terminate()
+                    service.wait(timeout=10)
         for name in ("create", "join", "leave", "plotting", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import",
                      "discover", "approve", "deny", "status", "pause", "drain", "resume", "service", "firewall"):
             assert "Usage:" in run("authority", name, "--help").stdout
@@ -280,6 +314,21 @@ def check(binary, root, service_manager=False):
                 until(ipv6_ready)
                 distinct = status("authority", "--broker", ipv4, "--broker", ipv6)
                 assert {entry["endpoint"] for entry in distinct["brokers"]} == {ipv4, ipv6}, distinct
+                directories["routed-worker"] = root / "routed-worker"
+                run("routed-worker", "create", "--no-start", "--discovery", "off", "--join-policy", "invite")
+                invitation = root / "routed.invite"
+                run("authority", "invite", invitation, "--name", "routed worker")
+                run("routed-worker", "plotting", "add-pool", "--invitation", invitation, "--join-policy", "invite")
+                run("routed-worker", "plotting", "add-pool", "--broker", ipv4, "--discovery", "off")
+                port = pool.port()
+                routed = start("routed-worker", "join", "--broker", ipv6, "--listen", f"0.0.0.0:{port}",
+                               "--discovery", "off", "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", port=port)
+                try:
+                    record = until(lambda: next(iter(status("authority", "--broker", ipv6)["workers"]), None))
+                    assert record["endpoint"] == f"127.0.0.1:{port}", record
+                    assert status("routed-worker", "--worker", record["endpoint"])["workers"][0]["instance"] == record["instance"]
+                finally:
+                    routed.stop()
             finally:
                 second.stop()
                 first.stop()
@@ -314,7 +363,7 @@ def check(binary, root, service_manager=False):
         before = profile.read_bytes()
         for args in (("--tls-timeout-ms", 3600001), ("--max-frame-bytes", "65M", "--max-task-bytes", "128M"),
                      ("--offer-backend", "gpu", "--device", 2147483647, "--offer-vram", "2G"),
-                     ("--tier", "unknown")):
+                     ("--tier", "unknown"), ("--listen", broker_address), ("--background", "--listen", broker_address)):
             run("open-worker", "join", *args, code=1)
             assert profile.read_bytes() == before and open_worker.process.poll() is None
             assert registered_instance() == instance
@@ -1118,6 +1167,11 @@ def check(binary, root, service_manager=False):
         before = live["workers"][0]["identity"]
         request, replacement = root / "renew.request", root / "renew.response"
         run("worker", "renew-request", request)
+        before_failed_export = (directories["authority"] / "credentials.pem").read_bytes()
+        run("authority", "renew-sign", request, root / "missing-export-dir" / "renew.response", code=1)
+        assert (directories["authority"] / "credentials.pem").read_bytes() == before_failed_export
+        assert status("worker", "--worker", worker_address)["workers"][0]["identity"] == before
+        run("authority", "invite", root / "after-export-failure.invite", "--name", "new member")
         run("authority", "renew-sign", request, replacement)
         run("worker", "renew-import", replacement)
         worker.stop()
@@ -1190,8 +1244,9 @@ def check(binary, root, service_manager=False):
         fake.mkdir()
         calls = root / "manager.jsonl"
         manager = fake / "systemctl"
-        manager.write_text("#!" + sys.executable + "\nimport json, sys\nfrom pathlib import Path\n"
-                           f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        manager.write_text("#!" + sys.executable + "\nimport json, os, sys\nfrom pathlib import Path\n"
+                           f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                           "if os.getenv('FAIL_SERVICE_START') and 'enable' in sys.argv: sys.exit(1)\n")
         manager.chmod(0o700)
         environment["PATH"] = str(fake) + os.pathsep + environment["PATH"]
         printed = run("authority", "service", "print", env=environment).stdout
@@ -1221,6 +1276,43 @@ def check(binary, root, service_manager=False):
         run("authority", "service", "install", env=environment, code=1)
         assert units[0].read_text() == "[Service]\nExecStart=/bin/true\n"
         print("PASS generated user service, exact manager actions and unrelated-unit preservation", flush=True)
+        lender = start("open-worker", "join", "--listen", f"127.0.0.1:{open_worker_port}", "--offer-backend", "cpu",
+                       "--offer-cpus", 1, "--offer-ram", "512M", port=open_worker_port)
+        try:
+            previous = until(registered_instance)
+            profile = directories["open-worker"] / "profile"
+            saved = profile.read_bytes()
+            run("open-worker", "join", "--background", env=dict(environment, FAIL_SERVICE_START="1"), code=1)
+            assert profile.read_bytes() == saved
+            assert until(lambda: (instance := registered_instance()) and instance != previous)
+            assert lender.process.poll() is None
+            port = pool.port()
+            endpoint = f"127.0.0.1:{port}"
+            for occupied in (True, False):
+                previous = registered_instance()
+                offset = len(calls.read_text().splitlines())
+                join = launch("open-worker", "join", "--background", "--listen", endpoint, env=environment)
+                until(lambda: any("enable" in json.loads(line) for line in calls.read_text().splitlines()[offset:]))
+                if occupied:
+                    # The manager accepted the command. Another process takes
+                    # the port before it starts the service's executable.
+                    with socket.socket() as competitor:
+                        competitor.bind(("127.0.0.1", port))
+                        competitor.listen()
+                        child = launch("open-worker", "service", "run")
+                        assert "cannot bind" in child.finish(code=1)
+                        assert "failed during startup" in join.finish(code=1)
+                    assert profile.read_bytes() == saved and lender.process.poll() is None
+                    assert until(lambda: (instance := registered_instance()) and instance != previous)
+                else:
+                    child = launch("open-worker", "service", "run")
+                    join.finish()
+                    lender.finish()
+                    assert status("open-worker", "--worker", endpoint)["worker_lifetime"] == "background"
+                    run("open-worker", "leave", env=environment)
+                    child.finish()
+        finally:
+            lender.stop()
         run("setup-plotter", "configure", "--offer-cpus", 2, env=environment)
         assert status("setup-plotter")["defaults"]["broker"] == "auto"
         assert not list(units[0].parent.glob("*-broker-*.service"))

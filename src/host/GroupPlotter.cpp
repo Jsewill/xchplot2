@@ -9080,11 +9080,14 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         return fs::equivalent(a, b, error) && !error;
     };
 
-    for (auto const& [old, replacement] : args.relocations)
+    for (auto& [old, replacement] : args.relocations)
     {
-        auto const path = fs::canonical(replacement);
-        if (group_grow::farming_metadata_namespace(replacement)) reserved_requested.insert(path);
-        directories.push_back(path);
+        old = file_io::resolved_path(old);
+        if (old != old.root_path() && old.filename().empty()) old = old.parent_path();
+        bool const reserved = group_grow::farming_metadata_namespace(replacement);
+        replacement = fs::canonical(replacement);
+        if (reserved) reserved_requested.insert(replacement);
+        directories.push_back(replacement);
     }
     std::map<std::string, group_grow::FarmingState> revisions;
     uint64_t revisions_memory = 0;
@@ -9342,15 +9345,14 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
             auto at = std::find_if(job.directories.begin(), job.directories.end(),
                 [&](auto const& directory) { return same_directory(directory, old); });
             require(at != job.directories.end(), "--relocate source does not belong to this job: " + file_io::path_text(old));
-            auto path = fs::canonical(replacement);
             require(std::any_of(job.copies.begin(), job.copies.end(), [&](auto const& copy)
-                { return copy.stamp && same_directory(copy.path.parent_path(), group_grow::FarmingMetadataDirectory(path, job.legacy_metadata).path); }),
+                { return copy.stamp && same_directory(copy.path.parent_path(), group_grow::FarmingMetadataDirectory(replacement, job.legacy_metadata).path); }),
                 "relocated destination must contain its saved grow-farm.plan or grow-farm.plan.next");
-            require(!fs::exists(old) || fs::equivalent(old, path),
+            require(!fs::exists(old) || fs::equivalent(old, replacement),
                 "old destination is still present; take it offline before relocating its job");
             auto const index = size_t(at - job.directories.begin());
             require(job.relocated.insert(index).second, "destination relocated more than once");
-            *at = std::move(path); job.changed = true;
+            *at = replacement; job.changed = true;
             if (saved.version >= 8 && saved.capacity_fill) job.policy_changed = true;
         }
         rebind_farming_directories(job, requested);
@@ -11694,8 +11696,20 @@ std::vector<fs::path> replot_temporary(Arguments const& args, group_grow::Replot
         }
         catch (std::exception const&) { return false; }
     };
-    auto paths = args.temporary;
-    if (allow_missing_roots) std::erase_if(paths, [&](auto const& path) { return !available(path); });
+    std::vector<fs::path> paths;
+    for (auto const& path : args.temporary)
+    {
+        try
+        {
+            group_grow::farm::inventory_detail::RootHandle pin(path);
+            if (!allow_missing_roots || available(pin.path)) paths.push_back(std::move(pin.path));
+        }
+        catch (std::runtime_error const& error)
+        {
+            if (!allow_missing_roots) throw std::runtime_error("cannot inspect scratch/destination directory " +
+                file_io::path_text(path) + ": " + error.what());
+        }
+    }
     for (auto const& directory : review.farm.directories)
     {
         auto const path = file_io::native_path(directory.directory);
@@ -11935,10 +11949,13 @@ void replot_input_memory(ReplotInputs& inputs, Arguments const& args)
 ReplotInputs load_replot_review(Arguments const& args)
 {
     ReplotInputs result; auto file = group_grow::read_farming_state(args.from_plan, args.max_ram);
+    fs::path private_review;
     if (file.body.starts_with("ordinary-group-replot-job-v1\n"))
     {
-        group_grow::FarmingMetadataDirectory metadata(args.from_plan.parent_path().parent_path(), false);
-        require(metadata.path / "grow-replot.review" == args.from_plan && metadata.private_pin,
+        group_grow::farm::inventory_detail::RootHandle parent(args.from_plan.parent_path());
+        private_review = parent.path / args.from_plan.filename();
+        group_grow::FarmingMetadataDirectory metadata(parent.path.parent_path(), false);
+        require(metadata.path / "grow-replot.review" == private_review && metadata.private_pin,
             "private migration jobs must be opened through their destination's .xchplot2/grow-replot.review");
         group_grow::farm::inventory_detail::SourceHandle source(*metadata.private_pin, "grow-replot.review");
         auto const info = group_grow::farm::inventory_detail::stat(source.handle);
@@ -11978,8 +11995,8 @@ ReplotInputs load_replot_review(Arguments const& args)
     {
         require(result.job->bindings.job_id == result.review.farm.job_id &&
             (std::any_of(result.review.farm.directories.begin(), result.review.farm.directories.end(), [&](auto const& directory)
-            { return file_io::native_path(directory.directory) / ".xchplot2/grow-replot.review" == args.from_plan; }) ||
-            group_grow::replot_authority_directory(result.digest) / ".xchplot2/grow-replot.review" == args.from_plan),
+            { return file_io::native_path(directory.directory) / ".xchplot2/grow-replot.review" == private_review; }) ||
+            file_io::normalized_absolute(group_grow::replot_authority_directory(result.digest) / ".xchplot2/grow-replot.review") == private_review),
             "private migration job is outside its saved destinations");
     }
     for (auto index : result.review.sources) require(index < result.inventory.plots.size(), "replot review selects an absent inventory entry");
@@ -12341,7 +12358,7 @@ void capture_replot_owned_roots(Arguments const& args, ReplotInputs& inputs)
     std::set<std::string> supplied;
     for (auto const& path : scratch)
     {
-        auto const text = file_io::path_text(file_io::normalized_absolute(path));
+        auto const text = file_io::path_text(path);
         if (!supplied.insert(text).second) continue;
         scratch_directories.push_back(text); if (seen.insert(text).second) paths.push_back(file_io::native_path(text));
     }
@@ -12406,10 +12423,10 @@ ReplotInputs make_replot_review(Arguments const& args)
     require(directories.size() <= limits.max_roots, "too many migration destinations");
     std::vector<StorageDevice> devices; std::vector<uint64_t> alignment; std::map<std::string, uint64_t> free, reclaimable; std::map<std::string, size_t> shares;
     std::set<std::string> identities;
-    for (auto const& path : directories)
+    for (auto& path : directories)
     {
         require(!farming_metadata_namespace(path), "migration destination cannot use the reserved .xchplot2 recovery namespace");
-        inventory_detail::RootHandle root(path); auto const identity = farming_directory_identity(path);
+        inventory_detail::RootHandle root(path); path = root.path; auto const identity = farming_directory_identity(path);
         require(identities.insert(identity).second, "migration destinations contain an alias");
         replot_destination_coverage(args, result.inventory, path, metadata, &result.inventory);
         FarmingMetadataDirectory(path).require_fresh();
@@ -12799,7 +12816,7 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
     std::unique_ptr<group_grow::ScratchPool> scratch_validation;
     if (!temporary.empty()) scratch_validation = std::make_unique<group_grow::ScratchPool>(temporary, effective.headroom, effective.temporary_capacity);
     if (!inputs.review.owned_roots.empty()) for (auto const& path : temporary)
-        require(std::find(inputs.review.scratch_directories.begin(), inputs.review.scratch_directories.end(), file_io::path_text(file_io::normalized_absolute(path))) != inputs.review.scratch_directories.end(),
+        require(std::find(inputs.review.scratch_directories.begin(), inputs.review.scratch_directories.end(), file_io::path_text(path)) != inputs.review.scratch_directories.end(),
             "temporary directory is outside the captured migration review; keep the reviewed scratch scope");
     require(inputs.native_scope_error.empty(), inputs.native_scope_error);
     require(effective.construction != "external" || !temporary.empty() || inputs.allow_missing_roots,

@@ -1658,9 +1658,16 @@ def check_plot_membership_recovery(run, root, keys):
     run(*args, *another, "-S", "bb" * 32, "--manifest", scoped_job, "--resume", code=2)
     assert snapshot(scoped.parent) == before
 
+    saved = scoped_job.read_text(encoding="utf-8")
+    owner_header = next(line for line in saved.splitlines() if line.startswith("# xchplot2 seed-owner-hex "))
+    scoped_job.write_text(saved.replace(owner_header, "# xchplot2 seed-owner-hex 7374616c65"), encoding="utf-8")
+    before = snapshot(scoped.parent)
+    for recovery in ([], ["--resume"]):
+        run(*args, "--group-members", 1, "--manifest", scoped_job, *recovery, code=2)
+        assert snapshot(scoped.parent) == before
+
     # Older scoped jobs have no owner comment. The original setup or the
     # manifest itself can establish their identities when running locally.
-    saved = scoped_job.read_text(encoding="utf-8")
     scoped_job.write_text("".join(line for line in saved.splitlines(keepends=True)
                                   if not line.startswith("# xchplot2 seed-owner-hex ")), encoding="utf-8")
     assert Path(run(*args, "--compute", "off", "--manifest", scoped_job, "--resume").stdout.strip()) == scoped
@@ -1702,6 +1709,10 @@ def check_physical_plot_paths(run, root, keys):
     assert [entry["directory"] for entry in review["destinations"]] == [str(job)]
     run("fill", parent / "farm", *options, *keys, "-S", SEED, *runtime, "-j", 1, "--window-bytes", "64K")
     assert len(list(job.glob("*.gplot"))) == 1 and not (other / "farm").exists()
+    moved = expected / "moved farm"
+    job.rename(moved)
+    relocation = json.loads(run("plan", "--relocate", parent / "farm", moved, "--json").stdout)
+    assert relocation["feasible"] and relocation["destinations"][0]["directory"] == str(moved)
     if os.name == "nt":
         return
     (lexical / "file").touch()
@@ -1709,7 +1720,8 @@ def check_physical_plot_paths(run, root, keys):
     for name in ("file", "dangling", "missing"):
         invalid = lexical / name / ".." / "uncreated"
         run("plot", "-k", 18, *keys, "-S", SEED, "-o", invalid, *runtime, code=2)
-        run("plan", job, "--exclude-destination", invalid, "--json", code=2)
+        run("plan", moved, "--exclude-destination", invalid, "--json", code=2)
+        run("plan", "--relocate", lexical / name / ".." / "farm", moved, "--json", code=2)
         assert not (lexical / "uncreated").exists()
 
 
@@ -1985,7 +1997,8 @@ def check(binary, root, reference=None, suite="all"):
     assert not quiet_export.stdout and not quiet_export.stderr
     assert json.loads(tuned_profile.read_text(encoding="utf-8")) == overridden["farming_profile"]
     profile_config = root / "harvester.toml"
-    profile_config.write_text('[plan]\nharvester = ' + json.dumps(str(profile_file), ensure_ascii=False) + '\n', encoding="utf-8")
+    profile_config.write_text('[defaults]\nconstruction = "auto"\n[plan]\njson = true\nharvester = ' +
+                              json.dumps(str(profile_file), ensure_ascii=False) + '\n', encoding="utf-8")
     configured = json.loads(run("plan", *options, "--config", profile_config, "--json").stdout)
     assert configured["farming_profile"] == imported["farming_profile"]
     configured_override = json.loads(run("plan", *options, "--config", profile_config,
@@ -2064,11 +2077,17 @@ def check(binary, root, reference=None, suite="all"):
         finally:
             linked_review.unlink()
             fifo_review.unlink()
-    joint_single = json.loads(run("plan", "--assess-jobs", review, "--json").stdout)
+    joint_single = json.loads(run("plan", "--assess-jobs", review, "--config", profile_config).stdout)
     assert joint_single["joint_assessment"] and joint_single["feasible"]
     assert not joint_single["current_load_checked"] and not joint_single["execution_plan"]
     assert joint_single["assessment_scope"] == "saved-job-forecasts"
     assert joint_single["jobs"][0]["harvester_profile"]["host_name"] == reviewed_profile["host_name"]
+    mode_config = root / "inspection.toml"
+    mode_config.write_text('[plan]\nmetadata-only = true\nharvester = "unused profile"\njson = true\n', encoding="utf-8")
+    assert json.loads(run("plan", review, "--config", mode_config).stdout)["metadata_only"]
+    assert json.loads(run("plan", "--assess-jobs", review, "--config", mode_config).stdout)["joint_assessment"]
+    mode_config.write_text('[plan]\nmetadata-only = true\nstatus = true\n', encoding="utf-8")
+    assert "farm status accepts" in run("plan", review, "--config", mode_config, code=2).stderr
     assert "Saved forecasts only" in run("plan", "--assess-jobs", review).stdout
     peer = root / "joint peer"
     peer.mkdir()
@@ -2079,13 +2098,13 @@ def check(binary, root, reference=None, suite="all"):
     run("plan", "--assess-jobs", review, review, "--json", code=2)
     run("plan", "--assess-jobs", review, "--metadata-only", code=2)
     run("plan", "--assess-jobs", review, "--save-plan", root / "joint mutation.plan", code=2)
-    run("plan", "--assess-jobs", review, "--harvester", "local", code=2)
+    run("plan", "--assess-jobs", review, "--harvester", "local", "--config", profile_config, code=2)
     run("fill", "--assess-jobs", review, code=2)
     assert not (root / "joint mutation.plan").exists() and not list(peer.iterdir())
     offline_review = root / "review b offline"
     review_b.rename(offline_review)
     try:
-        metadata = json.loads(run("plan", "--metadata-only", review, "--json").stdout)
+        metadata = json.loads(run("plan", "--metadata-only", review, "--config", profile_config).stdout)
         assert metadata["metadata_only"] and not metadata["live_readiness_checked"]
         assert metadata["checkpoint_compatibility"] == "not-inspected" and metadata["plan_compatible"]
         assert metadata["farming_profile"] == reviewed_profile
@@ -2096,7 +2115,7 @@ def check(binary, root, reference=None, suite="all"):
         assert offline_joint["jobs"][0]["members"] == joint_single["jobs"][0]["members"]
         for override in (["--save-plan", root / "metadata mutation.plan"], ["--harvester", "local"],
                          ["--farming-cores", 1], ["--extend"]):
-            run("plan", "--metadata-only", review, *override, code=2)
+            run("plan", "--metadata-only", review, *override, "--config", profile_config, code=2)
         run("fill", "--metadata-only", review, code=2)
         run("plan", "--metadata-only", code=2)
         assert review.read_bytes() == saved_review and not (root / "metadata mutation.plan").exists()
@@ -2114,6 +2133,8 @@ def check(binary, root, reference=None, suite="all"):
     reviewed_paths = [Path(line) for line in recovered_review.stdout.splitlines()]
     assert len(reviewed_paths) == 4 and all(sum(header(p)[3] for p in reviewed_paths if p.parent == d) == 3
                                             for d in (review_a, review_b))
+    assert json.loads(run("plan", "--status", "--inspect", review_a, "--config", profile_config).stdout)["inspection_complete"]
+    run("plan", "--status", "--inspect", review_a, "--harvester", profile_file, "--config", profile_config, code=2)
     frozen_profile = json.loads(run("plan", review_a, "--json").stdout)["farming_profile"]
     assert frozen_profile == reviewed["farming_profile"]
     completed = snapshot(review_a, observations=False), snapshot(review_b, observations=False)
@@ -2832,7 +2853,8 @@ def check(binary, root, reference=None, suite="all"):
     run(*resume, b, code=2)
     before = tuple(snapshot(directory) for directory in (relocated, b, c))
     relocation_review = farm / "relocation.plan"
-    moving = json.loads(run("plan", "--relocate", a, relocated, "--save-plan", relocation_review, "--json").stdout)
+    moving = json.loads(run("plan", "--relocate", "." + os.sep + a.name + os.sep, relocated.name,
+                            "--save-plan", relocation_review, "--json", cwd=farm).stdout)
     assert moving["feasible"] and moving["destinations"][0]["directory"] == str(relocated)
     assert tuple(snapshot(directory) for directory in (relocated, b, c)) == before
     moved = run("fill", "--from-plan", relocation_review, "--compute", "off", "-d", "cpu", "-M", "512M", "--quiet")
@@ -2853,7 +2875,7 @@ def check(binary, root, reference=None, suite="all"):
     # A copied destination changes native identity. Its control intent and
     # stopped owner must survive interruption while the approved move commits.
     for index, point in enumerate(("farm-control-published", "farm-owner-handoff-heartbeat")):
-        run("pause", relocated, "--destination", relocated, "--quiet")
+        run("pause", relocated, "--destination", relocated, "--quiet", "--config", profile_config)
         copied = farm / ("copied native destination " + str(index))
         source = farm / ("offline copy source " + str(index))
         if os.name == "nt":
@@ -3448,9 +3470,16 @@ def check_replot(binary, root, reference=None):
     prepared_hash = digest(prepared)
     status = json.loads(run("status", direct, "--json").stdout)
     assert status["durable_phase"] == "no-journal-found" and digest(prepared) == prepared_hash
+    dotted = str(direct) + "/./.xchplot2/../.xchplot2/./grow-replot.review"
+    assert json.loads(run("status", "--from-plan", dotted, "--json").stdout)["durable_phase"] == status["durable_phase"]
+    copied = directory / "other job" / ".xchplot2"
+    copied.mkdir(mode=0o700, parents=True)
+    shutil.copy2(prepared, copied / prepared.name)
+    assert "outside its saved destinations" in run("status", "--from-plan", copied / prepared.name, "--json", code=2).stderr
     flags(roots=[str(farm), str(direct), str(excluded)], farmer_unloaded=True)
     direct_alias = directory / "direct alias"
     direct_alias.symlink_to(direct, target_is_directory=True)
+    run("status", "--from-plan", direct_alias / ".xchplot2" / prepared.name, "--json", code=2)
     waiting_log = directory / "direct waiting.log"
     with waiting_log.open("w", encoding="utf-8") as output:
         waiting = subprocess.Popen(command("fill", direct_alias, "--compute", "off", "--json"), stdout=output, stderr=output)
@@ -3831,9 +3860,17 @@ def check_replot(binary, root, reference=None):
     assert not bad_temp_review.exists() and snapshot(farm) == guarded
     temporary_review = directory / "valid temporary.plan"
     valid = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", temporary_file,
-                           *adapter, *options, "--temp-dir", valid_temp, "--reclaim-before-bytes", 1,
+                           *adapter, *options, "--temp-dir", str(valid_temp) + "/.", "--reclaim-before-bytes", 1,
                            "--save-plan", temporary_review, "--json").stdout)
     assert valid["feasible"] and valid["native_request"]["scratch_resources"] == disks
+    assert json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
+                          "--temp-dir", str(valid_temp) + "/", "--json").stdout)["feasible"]
+    (valid_temp / "child").mkdir()
+    linked_scratch = directory / "linked temporary"
+    linked_scratch.symlink_to(valid_temp / "child", target_is_directory=True)
+    refused = json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
+                             "--temp-dir", linked_scratch / "..", "--json", code=2).stdout)
+    assert any("cannot inspect scratch/destination directory" in reason for reason in refused["infeasibility_reasons"])
     imported = json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
                               "--temp-dir", invalid_temp, "--json", code=2).stdout)
     assert any("cannot inspect scratch/destination directory" in reason for reason in imported["infeasibility_reasons"])

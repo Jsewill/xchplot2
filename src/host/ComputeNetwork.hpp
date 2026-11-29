@@ -205,6 +205,8 @@ public:
     Endpoint endpoint() const;
     // Numeric addresses and the common port for successful binds.
     std::vector<Endpoint> bound_endpoints() const;
+    // Select a bound, permitted address on the interface used to reach a peer.
+    std::string route_address(Endpoint const& peer, std::chrono::steady_clock::time_point deadline) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

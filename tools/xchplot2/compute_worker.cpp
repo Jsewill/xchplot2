@@ -119,6 +119,7 @@ pool::ComputeDefaults worker_defaults(pool::ComputeDefaults const& saved, Settin
 struct WorkerOptions
 {
     group_grow::WorkerConfig config;
+    std::unique_ptr<pool::Listener> listener;
     Settings offers;
     std::optional<std::vector<std::string>> interfaces;
     fs::path chia_root;
@@ -225,7 +226,8 @@ void prepare_worker(WorkerOptions& options, pool::ComputeDefaults const* machine
 }
 
 int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
-    pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr)
+    pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr,
+    std::function<void()> const& ready = {})
 {
     auto& config = options.config;
     bool const discover = bool(config.discover_brokers);
@@ -270,13 +272,14 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     if (output.details())
         std::cerr << "Worker limits: " << capacity.slots << " slots, " << capacity.gpu_bytes << " GPU bytes; backend "
             << config.backend << ", generation threads " << config.generation_threads << ", broker limit " << config.max_brokers << '\n';
-    group_grow::WorkerService worker(std::move(config)); worker.start();
+    group_grow::WorkerService worker(std::move(config)); worker.start(std::move(options.listener));
     capacity = worker.status().capacity;
     if (identity && discover)
     {
         announcement.role = "worker"; announcement.listeners = worker.bound_endpoints();
         advertisement = std::make_unique<pool::ComputeDiscovery>(std::move(announcement));
     }
+    if (ready) ready();
     if (!output.quiet) std::cout << "Worker listening on port " << worker.endpoint().port << ": "
         << capacity.cpu_threads << " CPU threads, " << capacity.host_bytes / (uint64_t(1) << 20)
         << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM.\n" << std::flush;
@@ -382,6 +385,43 @@ void stop_lending(pool::PoolIdentity& primary)
     stopped_defaults.worker_lifetime = Lifetime::Stopped;
     pool::configure_pool(primary, stopped_defaults); primary.defaults = std::move(stopped_defaults);
 }
+pool::Endpoint saved_listener(pool::ComputeDefaults const& defaults)
+{
+    auto const& arguments = defaults.worker_arguments;
+    for (size_t i = 0; i + 1 < arguments.size(); i += 2)
+        if (arguments[i] == "--listen") return pool::parse_endpoint(arguments[i + 1]);
+    return {"::", defaults.worker_port};
+}
+bool current_worker_at(pool::PoolIdentity const& primary, pool::Endpoint endpoint)
+{
+    auto member = pool::saved_worker_pool(primary);
+    auto tls = member.tls; tls.read_only_membership = true; tls.timeout_ms = 1000;
+    endpoint.server_name = member.server_name;
+    auto owns = [&](std::string const& host)
+    {
+        auto peer = endpoint; peer.host = host;
+        try { return group_grow::WorkerService::remote_status(peer, tls).node_id == member.node_id; }
+        catch (std::exception const&) { return false; }
+    };
+    if (endpoint.host == "::") return owns("::1") || owns("127.0.0.1");
+    return owns(endpoint.host == "0.0.0.0" ? "127.0.0.1" : endpoint.host);
+}
+std::unique_ptr<pool::Listener> replacement_listener(pool::PoolIdentity const& primary, group_grow::WorkerConfig const& config)
+{
+    auto const previous = saved_listener(primary.defaults);
+    auto const& wanted = config.listen;
+    // Wildcards and hostnames can cover several sockets on the old port.
+    // Wait for all of them before binding a replacement on that port.
+    if (wanted.port && wanted.port == previous.port &&
+        (wanted.host == previous.host || wanted.host == "::" || wanted.host == "0.0.0.0" || !pool::numeric_host(wanted.host))) return {};
+    try { return group_grow::WorkerService::bind_listener(config); }
+    catch (...)
+    {
+        // The configured port may have changed since the running worker started.
+        if (!wanted.port || !current_worker_at(primary, wanted)) throw;
+        return {};
+    }
+}
 int leave_pool(JoinOptions const& options)
 {
     auto primary = pool::load_pool(options.directory);
@@ -418,10 +458,31 @@ int service_worker(JoinOptions const& options)
     primary = pool::load_pool(options.directory);
     require(bool(primary), "worker enrollment changed");
     if (primary->defaults.worker_lifetime != Lifetime::Legacy && primary->defaults.worker_lifetime != Lifetime::Background) return 0;
+    pool::WorkerServiceStart startup(*primary, pool::WorkerServiceStart::Role::Service);
     auto member = pool::saved_worker_pool(*primary);
     auto launch = worker_options(primary->defaults.worker_arguments);
     prepare_worker(launch, &primary->defaults, &member, member.defaults.broker);
-    return offer_worker(std::move(launch), options.output, &*primary, &member);
+    return offer_worker(std::move(launch), options.output, &*primary, &member, [&] { startup.ready(); });
+}
+int install_worker(pool::PoolIdentity const& primary, ComputeOutputOptions const& output, bool wait_for_start)
+{
+    std::optional<pool::WorkerServiceStart> startup;
+    if (wait_for_start) startup.emplace(primary, pool::WorkerServiceStart::Role::Controller);
+    int const result = pos2gpu::manage_compute_service(primary.directory, "worker", "install", output);
+    if (result || !startup) return result;
+    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    do
+    {
+        if (auto started = startup->result())
+        {
+            if (*started) return 0;
+            std::cerr << "The background worker failed during startup. Check the worker service log.\n";
+            return 1;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    } while (!worker_stopped() && std::chrono::steady_clock::now() < until);
+    std::cerr << "The background worker did not confirm startup. Check the worker service log.\n";
+    return 1;
 }
 int join_pool(JoinOptions options, bool restore_service_options = false)
 {
@@ -516,41 +577,93 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         if (!options.output.quiet) std::cout << "Already lending to pool " << member.pool_id << " in the foreground.\n";
         return 0;
     }
-    if (changed)
+    bool const replacing = changed && !running;
+    auto const original = primary->defaults, member_defaults = member.defaults;
+    bool departed = false, installing = false;
+    auto restore = [&]
     {
-        // Publish the departure before waiting. The worker closes admission
-        // locally and holds its process lock through lease completion and shutdown.
-        stop_lending(*primary);
-        if (!running)
+        departed = false;
+        launch.listener.reset();
+        if (installing)
         {
-            if (!options.output.quiet) std::cout << "Finishing accepted tasks before changing the worker.\n" << std::flush;
-            running = pool::lock_running_worker(*primary, true);
+            stop_lending(*primary);
+            auto const action = previous == Lifetime::Foreground ? "remove" : "stop";
+            if (pos2gpu::manage_compute_service(options.directory, "worker", action, options.output))
+                std::cerr << "Could not stop the failed worker service through its manager.\n";
         }
-        if (options.background || previous == Lifetime::Background || previous == Lifetime::Legacy)
+        if (member.pool_id != primary->pool_id && member.defaults != member_defaults)
+            pool::configure_pool(member, member_defaults);
+        pool::configure_pool(*primary, original); primary->defaults = original;
+        if (previous == Lifetime::Background || previous == Lifetime::Legacy)
         {
-            auto result = pos2gpu::manage_compute_service(options.directory, "worker", options.background ? "stop" : "remove", options.output);
-            if (result) return result;
+            running.reset();
+            if (install_worker(*primary, options.output, true))
+                std::cerr << "Previous worker settings restored. Retry compute service start to resume lending.\n";
         }
-        if (new_route && member.pool_id != primary->pool_id)
-        {
-            auto defaults = member.defaults; defaults.broker = route;
-            pool::configure_pool(member, defaults); member.defaults = std::move(defaults);
-        }
-        pool::configure_pool(*primary, local); primary->defaults = std::move(local);
-        if (primary->pool_id == member.pool_id) member = *primary;
-    }
-    if (options.background)
+    };
+    try
     {
-        running.reset();
-        auto const result = pos2gpu::manage_compute_service(options.directory, "worker", "install", options.output);
-        if (result) std::cerr << "Worker settings are saved. Retry compute join --background to start the service.\n";
-        else if (!options.output.quiet) std::cout << "Background worker configured for pool " << member.pool_id << ". Use compute status to check registration.\n";
-        return result;
+        if (changed)
+        {
+            if (replacing) launch.listener = replacement_listener(*primary, launch.config);
+            stop_lending(*primary); departed = replacing;
+            if (!running)
+            {
+                if (!options.output.quiet) std::cout << "Finishing accepted tasks before changing the worker.\n" << std::flush;
+                running = pool::lock_running_worker(*primary, true);
+            }
+            if (replacing && !launch.listener) launch.listener = group_grow::WorkerService::bind_listener(launch.config);
+            if (options.background || previous == Lifetime::Background || previous == Lifetime::Legacy)
+            {
+                auto result = pos2gpu::manage_compute_service(options.directory, "worker", options.background ? "stop" : "remove", options.output);
+                if (result) { if (departed) restore(); return result; }
+            }
+            if (new_route && member.pool_id != primary->pool_id)
+            {
+                auto before = member; member.defaults.broker = route;
+                pool::configure_pool(before, member.defaults);
+            }
+            auto before = *primary; primary->defaults = std::move(local);
+            pool::configure_pool(before, primary->defaults);
+            if (primary->pool_id == member.pool_id) member = *primary;
+        }
+        if (options.background)
+        {
+            launch.listener.reset(); running.reset(); installing = true;
+            auto const result = install_worker(*primary, options.output, departed);
+            if (result && departed) restore();
+            else if (result) std::cerr << "Worker settings are saved. Retry compute join --background to start the service.\n";
+            else if (!options.output.quiet) std::cout << "Background worker configured for pool " << member.pool_id << ". Use compute status to check registration.\n";
+            return result;
+        }
+        if (!departed) command.reset();
+        for (;;)
+        {
+            if (!options.output.quiet) std::cout << "Lending to pool " << member.pool_id << " until Ctrl-C or compute leave.\n" << std::flush;
+            offer_worker(std::move(launch), options.output, &*primary, &member, [&] { departed = false; command.reset(); });
+            if (departed) { restore(); return 0; }
+            if (worker_stopped() || pool::worker_selection_current(*primary)) break;
+            // Let the replacing command finish. If its startup failed and it
+            // restored this selection, this foreground process can serve again.
+            running.reset();
+            command = pool::lock_worker_command(*primary);
+            if (!pool::worker_selection_current(*primary)) return 0;
+            running = pool::lock_running_worker(*primary, false);
+            if (!running) return 0;
+            primary = pool::load_pool(options.directory);
+            require(bool(primary), "worker enrollment changed");
+            member = pool::saved_worker_pool(*primary);
+            launch = worker_options(primary->defaults.worker_arguments);
+            prepare_worker(launch, &primary->defaults, &member, member.defaults.broker);
+            command.reset();
+        }
     }
-    command.reset();
-    if (!options.output.quiet) std::cout << "Lending to pool " << member.pool_id << " until Ctrl-C or compute leave.\n" << std::flush;
-    try { offer_worker(std::move(launch), options.output, &*primary, &member); }
-    catch (...) { pool::finish_foreground_worker(*primary); throw; }
+    catch (...)
+    {
+        if (departed) restore();
+        else if (running && !command && !options.background) pool::finish_foreground_worker(*primary);
+        throw;
+    }
     pool::finish_foreground_worker(*primary);
     return 0;
 }

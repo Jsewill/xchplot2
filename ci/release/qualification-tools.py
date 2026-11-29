@@ -27,10 +27,9 @@ def package(build, output):
     index = (build / "CTestTestfile.cmake").read_text(encoding="utf-8")
     index = index.replace(build.as_posix() + "/", "${CMAKE_CURRENT_LIST_DIR}/").encode("utf-8")
     suffix = ".exe" if os.name == "nt" else ""
-    checksum, = (build / "dist").glob("*.sha256")
     with tarfile.open(output, "w:gz", compresslevel=1, dereference=True) as archive:
         archive.add(build / "BUILDINFO.txt", arcname="BUILDINFO.txt")
-        archive.add(checksum, arcname="candidate.sha256")
+        archive.add(build / "candidate.sha256", arcname="candidate.sha256")
         for name in ("gpu_ci_info", "hellosycl"):
             path = Path("tools/sanity") / (name + suffix)
             archive.add(build / path, arcname=path.as_posix())

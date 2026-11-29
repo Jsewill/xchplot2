@@ -10,6 +10,7 @@
 #include "host/VramBudget.hpp"
 #include "host/PoolSizing.hpp"
 #include "gpu/SyclBackend.hpp"
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -53,6 +54,14 @@ void failed_native_frees()
     retire_worker_twophase_scratch(q);
     release_twophase_scratch(q); // The queue owner can still run after worker teardown.
     assert(retained.device == 408 && sycl::allocations.empty() && twophase_map().find(&q) == twophase_map().end());
+    {
+        ShardBufferPool pool(&q);
+        auto const before = retained.device;
+        sycl::fail_free = pool.ensure_bytes("shard", 16);
+        try { pool.ensure_bytes("shard", 32); assert(false); } catch (sycl::exception const&) {}
+        assert(!pool.total_bytes() && retained.device == before + 16);
+        assert(pool.ensure_bytes("shard", 32));
+    }
 
     try {
         HostPinnedPool pool;
@@ -70,6 +79,23 @@ void failed_native_frees()
 
 void shard_pool_failures()
 {
+    struct Shard { sycl::queue* queue; };
+    unsigned waits[2]{};
+    sycl::queue first{&waits[0]}, second{&waits[1]};
+    std::array<Shard, 2> shards{{{&first}, {&second}}};
+    for (auto failure : {sycl::allocation_failure::null, sycl::allocation_failure::exception}) {
+        try {
+            auto keys = pos2gpu::allocate_shard_usm<uint32_t>(16, first, "keys");
+            auto bounce = pos2gpu::allocate_shard_usm<uint64_t>(32, second, "host buffer", true);
+            pos2gpu::DrainShardQueuesOnError guard(shards);
+            sycl::fail_allocation = failure;
+            auto scratch = pos2gpu::allocate_shard_usm<void>(64, second, "scratch");
+            assert(false);
+        } catch (std::runtime_error const&) {}
+        sycl::fail_allocation = sycl::allocation_failure::none;
+        assert(waits[0] == 1 && waits[1] == 1 && sycl::allocations.empty());
+        waits[0] = waits[1] = 0;
+    }
     sycl::queue q;
     for (int kind : {0, 1, 2}) {
         for (int failure : {0, 1, 2}) {

@@ -4,6 +4,8 @@
 #include "gpu/SyclDeviceList.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/Cancel.hpp"
+#include "host/GroupFile.hpp"
+#include "host/WindowsFile.hpp"
 #include "host/GroupPlotter.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "pos2_keygen.h"
@@ -25,6 +27,31 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
+#endif
+#ifdef CLI_TEST_WRAP_DIRECTORY_SYNC
+#include <sys/stat.h>
+enum class DirectoryFailure { none, sync, close };
+static DirectoryFailure directory_failure = DirectoryFailure::none;
+static struct stat manifest_directory{};
+static thread_local int synced_directory = -1;
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd)
+{
+    struct stat info{};
+    if (directory_failure != DirectoryFailure::none && !::fstat(fd, &info) &&
+        info.st_dev == manifest_directory.st_dev && info.st_ino == manifest_directory.st_ino) {
+        if (directory_failure == DirectoryFailure::sync) { errno = EIO; return -1; }
+        synced_directory = fd;
+    }
+    return __real_fsync(fd);
+}
+extern "C" int __real_close(int);
+extern "C" int __wrap_close(int fd)
+{
+    int const result = __real_close(fd);
+    if (fd == synced_directory && fd >= 0) { synced_directory = -1; errno = EIO; return -1; }
+    return result;
+}
 #endif
 
 extern "C" int xchplot2_main(int, char**);
@@ -505,10 +532,24 @@ int main(int argc, char** argv)
             return false;
         };
         assert(refuses_alias() && !std::filesystem::exists(saved));
+        second.out_name = first.out_name + ".partial";
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        std::swap(first, second);
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        std::swap(first, second);
+        second.out_name = first.out_name;
 #ifdef _WIN32
         second.out_dir = first.out_dir;
         second.out_name = "SAMPLE.GPLOT";
         assert(refuses_alias() && !std::filesystem::exists(saved));
+        auto const long_dir = dir / std::wstring(195, L'w');
+        std::filesystem::create_directory(pos2gpu::private_storage_path(long_dir, true));
+        first.out_dir = group_grow::file_io::path_text(long_dir);
+        second.out_dir = group_grow::file_io::path_text(std::filesystem::path(L"\\\\?\\" + long_dir.native()));
+        first.out_name = group_grow::file_io::path_text(std::filesystem::path(L"Groupe-É"));
+        second.out_name = group_grow::file_io::path_text(std::filesystem::path(L"groupe-é.PARTIAL"));
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        assert(std::filesystem::remove(pos2gpu::private_storage_path(long_dir)));
 #else
         auto const physical = dir / "physical", link = dir / "link";
         if (!std::filesystem::exists(link)) {
@@ -530,6 +571,10 @@ int main(int argc, char** argv)
     pos2gpu::write_manifest(saved.string(), {entry});
     assert(pos2gpu::parse_manifest(saved.string()) == std::vector{entry});
 #ifdef _WIN32
+    std::filesystem::path const unc(L"\\\\server\\share\\plots"), native_unc(L"\\\\?\\UNC\\server\\share\\plots");
+    assert(group_grow::file_io::normalized_absolute(unc).native() == unc.native() &&
+        group_grow::file_io::normalized_absolute(native_unc).native() == native_unc.native() &&
+        pos2gpu::windows_dos_path(native_unc).native() == unc.native());
     PSID owner = nullptr;
     PACL acl = nullptr;
     PSECURITY_DESCRIPTOR security = nullptr;
@@ -582,6 +627,37 @@ int main(int argc, char** argv)
     first.join();
     assert(first_won != second_won);
     assert(pos2gpu::parse_manifest(race.string()) == std::vector{first_won ? entry : different});
+    {
+        auto scoped = entry;
+        scoped.grouped = true;
+        auto const owner_job = (dir / "owner.tsv").string();
+        auto save_owner = [&](std::string const& owner) {
+            try { pos2gpu::write_manifest(owner_job, {scoped}, owner); return true; }
+            catch (std::exception const&) { return false; }
+        };
+        bool left = false;
+        std::thread competing([&] { left = save_owner("left"); });
+        bool const right = save_owner("right");
+        competing.join();
+        std::string winner;
+        assert(left != right && pos2gpu::parse_manifest(owner_job, nullptr, &winner) == std::vector{scoped});
+        assert(winner == (left ? "left" : "right") && save_owner(winner) && !save_owner("") && !save_owner(left ? "right" : "left"));
+        auto const long_job = dir / std::string(250, 'm');
+        pos2gpu::write_manifest(group_grow::file_io::path_text(long_job), {scoped}, winner);
+        assert(pos2gpu::parse_manifest(group_grow::file_io::path_text(long_job), nullptr, &winner) == std::vector{scoped});
+        assert(std::filesystem::remove(pos2gpu::private_storage_path(long_job)));
+    }
+    for (bool grouped : {false, true}) {
+        auto output = entry;
+        output.grouped = grouped;
+        output.out_dir = dir.string();
+        output.out_name = "custom group";
+        auto const job = dir / (output.out_name + ".partial");
+        bool conflict = false;
+        try { pos2gpu::write_manifest(job.string(), {output}); }
+        catch (std::invalid_argument const&) { conflict = true; }
+        assert(conflict && !std::filesystem::exists(job));
+    }
     different.out_dir += '\n';
     refused = false;
     try { pos2gpu::write_manifest((dir / "bad.tsv").string(), {different}); }
@@ -592,6 +668,33 @@ int main(int argc, char** argv)
     std::vector<std::string> args = {"plot", "--config", config.string(), "-k", "18", "-n", "3",
         "-f", std::string(96, 'a'), "--pool-ph", std::string(64, 'b'), "-o", plots.string(),
         "-d", "cpu", "-M", "256M", "-t", dir.string(), "--quiet", "--no-progress", "--continue-on-error"};
+#ifdef CLI_TEST_WRAP_DIRECTORY_SYNC
+    assert(!::stat(dir.c_str(), &manifest_directory));
+    for (auto failure : {DirectoryFailure::sync, DirectoryFailure::close}) {
+        std::string const operation = failure == DirectoryFailure::sync ? "sync" : "close";
+        auto const unpublished = dir / ("directory-" + operation);
+        auto const saved_job = dir / ("durable-" + operation + ".tsv");
+        auto command = args;
+        command.insert(command.end(), {"-o", unpublished.string(), "--manifest", saved_job.string()});
+        directory_failure = failure;
+        for (bool resume : {false, true}) {
+            if (resume) command.emplace_back("--resume");
+            std::string error;
+            auto const [status, paths] = capture(command, &error);
+            assert(status == 2 && paths.empty() && error.find(operation + " job manifest directory") != error.npos);
+            assert(std::filesystem::is_empty(unpublished) && std::filesystem::is_regular_file(saved_job));
+        }
+        auto const alias_dir = dir / ("alias-" + operation);
+        std::filesystem::create_directory(alias_dir);
+        auto const alias = alias_dir / "linked.tsv";
+        std::filesystem::create_symlink(saved_job, alias);
+        auto through_link = command;
+        std::replace(through_link.begin(), through_link.end(), saved_job.string(), alias.string());
+        assert(capture(through_link).first == 2 && std::filesystem::is_empty(unpublished));
+        directory_failure = DirectoryFailure::none;
+        assert(capture(command).first == 0 && !std::filesystem::is_empty(unpublished));
+    }
+#endif
     auto const interrupted_directory = dir / "interrupted preparation";
     auto interrupted = args;
     interrupted.insert(interrupted.end(), {"-o", interrupted_directory.string()});

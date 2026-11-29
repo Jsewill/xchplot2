@@ -12,12 +12,14 @@
 
 #include "host/PlotParameters.hpp"
 #include "host/PlotFileWriterParallel.hpp"
+#include "host/PlotOutputTemp.hpp"
 #include "host/Cancel.hpp"
 #include "host/CpuTables.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/BoundedProofSampling.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/GroupFarmMetadata.hpp"
+#include "host/GroupPublication.hpp"
 
 #include "gpu/AsyncErrorLog.hpp"
 
@@ -66,6 +68,11 @@
 namespace pos2gpu {
 
 namespace {
+
+std::filesystem::path plot_storage_path(std::string const& filename)
+{
+    return private_storage_path(group_grow::file_io::native_path(filename));
+}
 
 // Process-global worker pool for plot-file FSE compression.
 //
@@ -243,7 +250,7 @@ bool read_raw_identity(Read const& read, BatchEntry const* expected, uint8_t& k,
 bool valid_raw_structure(std::string const& filename, BatchEntry const* expected, bool interruptible = false)
 {
     std::error_code ec;
-    auto const path = group_grow::file_io::native_path(filename);
+    auto const path = plot_storage_path(filename);
     uint64_t const size = std::filesystem::file_size(path, ec);
     if (ec || size < 51) return false;
     std::ifstream in(path, std::ios::binary);
@@ -512,39 +519,13 @@ size_t write_plot_file_parallel(
     // Exclusive temporary file in the destination directory. Keep its open
     // descriptor through the durability barrier; never reopen a pathname.
     std::vector<char> iobuf(size_t{4} << 20);
-    std::string partial = filename + ".partial.XXXXXX";
-#ifdef _WIN32
-    int const fd = create_private_temp(partial);
-#else
-    int const fd = ::mkstemp(partial.data());
-#endif
-    if (fd < 0) throw std::runtime_error("Failed to create temporary file for " + filename);
-    struct PartialGuard {
-        std::string const& path;
-        std::FILE* out = nullptr;
-        bool committed = false;
-        ~PartialGuard() {
-            if (out) std::fclose(out);
-            if (!committed) {
-                std::error_code ec;
-                std::filesystem::remove(path, ec);
-            }
-        }
-    } guard{partial};
-#ifdef _WIN32
-    guard.out = ::_fdopen(fd, "wb");
-    if (!guard.out) ::_close(fd);
-#else
-    guard.out = ::fdopen(fd, "wb");
-    if (!guard.out) ::close(fd);
-#endif
-    if (!guard.out) throw std::runtime_error("Failed to open stream for " + partial);
-    if (std::setvbuf(guard.out, iobuf.data(), _IOFBF, iobuf.size()) != 0)
-        throw std::runtime_error("Failed to buffer " + partial);
+    PlotOutputTemp temporary(group_grow::file_io::native_path(filename));
+    if (std::setvbuf(temporary.file, iobuf.data(), _IOFBF, iobuf.size()) != 0)
+        throw std::runtime_error("Failed to buffer " + temporary.path);
     size_t bytes_written = 0;
     auto write = [&](void const* data, size_t bytes) {
-        if (bytes && std::fwrite(data, 1, bytes, guard.out) != bytes)
-            throw std::runtime_error("Failed to write " + partial);
+        if (bytes && std::fwrite(data, 1, bytes, temporary.file) != bytes)
+            throw std::runtime_error("Failed to write " + temporary.path);
         bytes_written += bytes;
     };
     uint8_t const strength = uint8_t(entry.strength);
@@ -587,16 +568,7 @@ size_t write_plot_file_parallel(
         auto const bytes = group_index.asBytes();
         write(bytes.data(), bytes.size());
     }
-    if (std::fflush(guard.out) != 0)
-        throw std::runtime_error("Failed to flush " + partial);
-#ifdef _WIN32
-    if (::_commit(fd) != 0)
-#else
-    if (::fsync(fd) != 0)
-#endif
-        throw std::runtime_error("Failed to sync " + partial);
-    if (std::fclose(std::exchange(guard.out, nullptr)) != 0)
-        throw std::runtime_error("Failed to close " + partial);
+    temporary.sync_and_close();
 
     // Serialize ordinary replacements in this process. Grow and other
     // processes use the native file lock, including across final -> .partial.
@@ -609,9 +581,10 @@ size_t write_plot_file_parallel(
     io::Stat held{}, current{};
     auto const target = open_plot_destination(filename, entry, true, held);
     io::Stat pending{};
-    if (!io::inspect_link(filename + ".partial", &pending, use))
+    if (!io::inspect_link(group_grow::publication::partial(filename), &pending, use))
         require(!io::is_regular(pending.st_mode), "Group construction is pending; resume its owning job: " + filename);
-    else require(errno == ENOENT, "Cannot inspect pending group construction: " + filename);
+    // A valid ordinary filename may leave no room for a group checkpoint.
+    else require(errno == ENOENT || errno == ENAMETOOLONG, "Cannot inspect pending group construction: " + filename);
     // An output that appeared after an absent-target check must be inspected
     // before it can be replaced. Leave the competing publication intact.
     if (target.fd >= 0) require(!io::inspect_link(filename, &current, use) && io::same_file(held, current) &&
@@ -620,9 +593,9 @@ size_t write_plot_file_parallel(
         "Plot destination changed before publication: " + filename);
     check_gpu_output();
     if (check_cancelled) check_cancelled();
-    if (io::rename_file(partial, filename, target.fd >= 0))
+    if (io::rename_file(temporary.path, filename, target.fd >= 0))
         throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
-    guard.committed = true;
+    temporary.renamed = true;
     publish_lock.unlock();
     fsync_parent_dir_best_effort(filename);
     return bytes_written;
@@ -640,8 +613,9 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
         throw std::runtime_error("Invalid, obsolete, or truncated plot header/chunk layout: " + filename);
     std::unique_ptr<GroupProver> group;
     std::unique_ptr<Prover> raw;
-    if (grouped) group = std::make_unique<GroupProver>(filename);
-    else raw = std::make_unique<Prover>(filename);
+    auto const storage = group_grow::file_io::path_text(plot_storage_path(filename));
+    if (grouped) group = std::make_unique<GroupProver>(storage);
+    else raw = std::make_unique<Prover>(storage);
     auto const group_params = grouped
         ? PlotGroupParams(group->getPlotGroup().getInfo().group_id,
             group->getPlotGroup().getInfo().k, group->getPlotGroup().getInfo().strength,
@@ -755,7 +729,8 @@ CanonicalGroupIndex read_canonical_group_index(std::string const& filename, uint
     if (check_cancelled) check_cancelled();
     CanonicalGroupIndex index; auto& header = index.header; auto& offsets = index.offsets;
     constexpr uint64_t fixed_bytes = 1024 * 1024;
-    std::ifstream input(std::filesystem::path(reinterpret_cast<char8_t const*>(filename.c_str())), std::ios::binary);
+    auto const path = plot_storage_path(filename);
+    std::ifstream input(path, std::ios::binary);
     input.exceptions(std::ios::failbit | std::ios::badbit);
     input.read(reinterpret_cast<char*>(&header), sizeof(header));
     require(header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION && header.group_size,
@@ -770,7 +745,7 @@ CanonicalGroupIndex read_canonical_group_index(std::string const& filename, uint
             "group identity differs from the manifest");
     }
     uint64_t const begin = sizeof(header) + header.memo_length;
-    auto const size = std::filesystem::file_size(std::filesystem::path(reinterpret_cast<char8_t const*>(filename.c_str())));
+    auto const size = std::filesystem::file_size(path);
 
     index.chunks = PlotGroupFile::getChunkCountForK(header.k);
     require(header.chunk_index_offset >= begin && header.chunk_index_offset < size &&
@@ -836,7 +811,7 @@ VerifyResult verify_plot_file_bounded(std::string const& filename, BoundedVerify
         if (calibration_add(1024 * 1024, calibration_add(index_memory, sets_memory)) > memory_bytes)
             throw std::runtime_error("group reader buffers exceed the worker memory cap");
     }
-    GroupProver group(filename);
+    GroupProver group(group_grow::file_io::path_text(plot_storage_path(filename)));
     auto const& info = group.getPlotGroup().getInfo();
     PlotGroupParams const params(info.group_id, info.k, info.strength, info.meta_group);
     std::random_device entropy;
@@ -895,7 +870,9 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
         calibration_product(header.group_size, sizeof(std::vector<ProofFragment>))));
     room(calibration_add(fixed_bytes, calibration_add(index_memory, sets_memory)));
     std::vector<uint8_t> transfer(65536);
-    std::ifstream storage(std::filesystem::path(reinterpret_cast<char8_t const*>(filename.c_str())), std::ios::binary);
+    auto const path = plot_storage_path(filename);
+    auto const storage_name = group_grow::file_io::path_text(path);
+    std::ifstream storage(path, std::ios::binary);
     storage.exceptions(std::ios::failbit | std::ios::badbit);
     std::mt19937_64 fresh_random(0), retained_random(1);
     auto next_challenge = [](std::mt19937_64& random)
@@ -929,7 +906,7 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
         check();
         auto const challenge = next_challenge(fresh_random);
         std::unique_ptr<GroupProver> prover;
-        auto const open_ns = calibration_measure(result.fresh_open, [&] { prover = std::make_unique<GroupProver>(filename); });
+        auto const open_ns = calibration_measure(result.fresh_open, [&] { prover = std::make_unique<GroupProver>(storage_name); });
         result.fresh_open.logical_requested_bytes = calibration_add(result.fresh_open.logical_requested_bytes, sizeof(header));
         auto const params = prover->getPlotGroup().getGroupProofParams();
         auto const selected = ChallengeSetSelector::selectChallengeSets(params, challenge);
@@ -988,8 +965,9 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
 
 std::vector<uint64_t> read_plot_file_fragments(std::string const& filename)
 {
+    auto const storage = group_grow::file_io::path_text(plot_storage_path(filename));
     if (valid_group_structure(filename, nullptr)) {
-        auto group = PlotGroupFile::open(filename);
+        auto group = PlotGroupFile::open(storage);
         if (group.getInfo().group_size != 1)
             throw std::invalid_argument("flat fragment reads require a single-plot group");
         auto data = group.readProofsInRange({0, (1ull << (2 * group.getInfo().k)) - 1});
@@ -997,7 +975,7 @@ std::vector<uint64_t> read_plot_file_fragments(std::string const& filename)
     }
     if (!valid_raw_structure(filename, nullptr))
         throw std::runtime_error("Invalid raw plot layout: " + filename);
-    PlotFile::PlotFileContents contents = PlotFile::readAllChunkedData(filename);
+    PlotFile::PlotFileContents contents = PlotFile::readAllChunkedData(storage);
     std::vector<uint64_t> flat;
     size_t total = 0;
     for (auto const& chunk : contents.data.proof_fragments_chunks) total += chunk.size();

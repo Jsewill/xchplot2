@@ -532,7 +532,7 @@ Renewal decode_renewal(std::span<uint8_t const> encoded, X509* ca, std::string c
     require(active_member(result.policy, node, fingerprint(result.identity.cert.get())), "replacement certificate is not active in its signed policy");
     return result;
 }
-void export_private(fs::path const& destination, std::span<uint8_t const> value)
+void export_private(fs::path const& destination, std::span<uint8_t const> value, bool* published = nullptr)
 {
     auto const temporary = destination.parent_path() / (".partial." + random_token());
     try
@@ -542,6 +542,9 @@ void export_private(fs::path const& destination, std::span<uint8_t const> value)
         pos2gpu::move_private_path(temporary, destination, false);
 #else
         require(!::link(temporary.c_str(), destination.c_str()), "pool export destination already exists or cannot be published");
+#endif
+        if (published) *published = true;
+#ifndef _WIN32
         remove_file(temporary, false);
         sync_directory(destination.has_parent_path() ? destination.parent_path() : fs::path("."));
 #endif
@@ -734,10 +737,10 @@ Invitation decode_invitation(std::span<uint8_t const> encoded, std::string_view 
     input.finish(); return result;
 }
 }
-static bool invitation_journal_path(fs::path const& invitation, fs::path const& journal)
+static bool journal_path(fs::path const& destination, fs::path const& journal)
 {
 #ifdef _WIN32
-    auto const target = pos2gpu::full_windows_path(invitation);
+    auto const target = pos2gpu::full_windows_path(destination);
     auto const name = target.filename().native(), reserved = journal.filename().native();
     if (::CompareStringOrdinal(name.c_str(), -1, reserved.c_str(), -1, TRUE) != CSTR_EQUAL) return false;
     auto const parent = target.parent_path(), issuer = journal.parent_path();
@@ -745,7 +748,7 @@ static bool invitation_journal_path(fs::path const& invitation, fs::path const& 
     if (!fs::equivalent(private_storage_path(parent), private_storage_path(issuer), error))
     {
         if (error && error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory)
-            throw fs::filesystem_error("compare invitation directory", parent, issuer, error);
+            throw fs::filesystem_error("compare issuance directory", parent, issuer, error);
         return false;
     }
     if (name == reserved) return true;
@@ -757,16 +760,78 @@ static bool invitation_journal_path(fs::path const& invitation, fs::path const& 
     auto const status = ::GetLastError();
     if (status == ERROR_INVALID_PARAMETER || status == ERROR_NOT_SUPPORTED || status == ERROR_INVALID_FUNCTION)
         return false; // The existing-file identity comparison below also covers these volumes.
-    throw fs::filesystem_error("inspect invitation directory case sensitivity", issuer, {static_cast<int>(status), std::system_category()});
+    throw fs::filesystem_error("inspect issuance directory case sensitivity", issuer, {static_cast<int>(status), std::system_category()});
 #else
-    return fs::weakly_canonical(invitation) == fs::weakly_canonical(journal);
+    return fs::weakly_canonical(destination) == fs::weakly_canonical(journal);
 #endif
+}
+static void check_issuance_destination(fs::path const& directory, fs::path const& destination)
+{
+    for (auto name : {"invitation.pending", "renewal.pending"})
+        require(!journal_path(destination, directory / name), "export destination overlaps a membership issuance journal");
+}
+static void clear_issuance(fs::path const& journal)
+{
+    remove_file(journal, false);
+#ifndef _WIN32
+    sync_directory(journal.parent_path());
+#endif
+}
+static void begin_issuance(fs::path const& journal, std::span<uint8_t const> record)
+{
+    bool published = false;
+    try { export_private(journal, record, &published); }
+    catch (...)
+    {
+        if (published) clear_issuance(journal); // The export has not started.
+        throw;
+    }
+}
+static void finish_issuance(PoolIdentity const& pool, X509* ca, Policy const& policy,
+    fs::path const& journal, fs::path const& destination, std::span<uint8_t const> response, bool fresh)
+{
+    auto const current = saved_policy(pool.directory, ca);
+    require((current.generation < UINT64_MAX && policy.generation == current.generation + 1) ||
+        policy.encoded == current.encoded, "pending issuance conflicts with current policy");
+    bool const existing = !fresh && storage_exists(destination);
+    if (existing)
+    {
+        require(!fs::equivalent(private_storage_path(destination), private_storage_path(journal)),
+            "export destination overlaps the issuance journal");
+        require(std::ranges::equal(bytes(read_private(destination)), response), "export destination contains different data");
+#ifndef _WIN32
+        sync_directory(destination.has_parent_path() ? destination.parent_path() : fs::path("."));
+#endif
+    }
+    else
+    {
+        bool published = false;
+        try { export_private(destination, response, &published); }
+        catch (...)
+        {
+            // A competing destination never received this response. Keep the
+            // journal only for recovery of a prior or uncertain publication.
+            if (fresh && !published) clear_issuance(journal);
+            throw;
+        }
+    }
+    if (policy.encoded != current.encoded)
+    {
+        try { save_credentials(pool.directory, saved_identity(pool.directory), policy); }
+        catch (...)
+        {
+            if (!existing && saved_policy(pool.directory, ca).encoded == current.encoded &&
+                std::ranges::equal(bytes(read_private(destination, true)), response)) remove_file(destination, false);
+            throw;
+        }
+    }
+    clear_issuance(journal);
 }
 void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::string const& name)
 {
     validate_name(name); PoolLock lock(pool.directory); auto ca = authority_identity(pool);
     auto const journal = pool.directory / "invitation.pending";
-    require(!invitation_journal_path(invitation, journal), "invitation destination overlaps the issuance journal");
+    check_issuance_destination(pool.directory, invitation);
     auto saved = read_private(journal, true);
     bool const fresh = saved.empty();
     Policy policy;
@@ -793,7 +858,7 @@ void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::stri
         output.string(pem(ca.cert.get())); output.string(pem(identity.cert.get())); output.string(pem(identity.key.get()));
         output.bytes(policy.encoded);
         saved.assign(reinterpret_cast<char const*>(output.data().data()), output.data().size());
-        export_private(journal, bytes(saved));
+        begin_issuance(journal, bytes(saved));
     }
     else
     {
@@ -805,41 +870,7 @@ void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::stri
         policy = std::move(pending.policy);
     }
 
-    auto const current = saved_policy(pool.directory, ca.cert.get());
-    require((current.generation < UINT64_MAX && policy.generation == current.generation + 1) ||
-        policy.encoded == current.encoded, "pending invitation conflicts with current policy");
-    bool const existing = storage_exists(invitation);
-    if (existing && fs::equivalent(private_storage_path(invitation), private_storage_path(journal)))
-    {
-        if (fresh) remove_file(journal, false);
-        throw std::runtime_error("invitation destination overlaps the issuance journal");
-    }
-    if (existing && !fresh)
-        require(read_private(invitation) == saved, "invitation destination contains different data");
-    else try { export_private(invitation, bytes(saved)); }
-    catch (...)
-    {
-        // An unpublished new invitation has no membership to recover. Keep the
-        // response after an uncertain publication so a retry reuses the same key.
-        if (fresh && !storage_exists(invitation)) remove_file(journal, false);
-        throw;
-    }
-    if (policy.encoded != current.encoded)
-    {
-        try { save_credentials(pool.directory, saved_identity(pool.directory), policy); }
-        catch (...)
-        {
-            // A denied credential replacement must not leave a newly issued
-            // export. Its private journal can finish the same issuance on retry.
-            if (!existing && saved_policy(pool.directory, ca.cert.get()).encoded == current.encoded &&
-                read_private(invitation, true) == saved) remove_file(invitation, false);
-            throw;
-        }
-    }
-    remove_file(journal, false);
-#ifndef _WIN32
-    sync_directory(pool.directory);
-#endif
+    finish_issuance(pool, ca.cert.get(), policy, journal, invitation, bytes(saved), fresh);
 }
 static PoolIdentity install_member(fs::path const& directory, JoinMode mode, ComputeDefaults const& initial,
     std::string const& name, std::string const& node, std::string const& ca_text, Identity const& identity, Policy const& policy)
@@ -1164,17 +1195,19 @@ bool load_bundled_tls_identity(TlsOptions const& options, SSL_CTX* context)
         "cannot load matching network TLS certificate and key");
     return true;
 }
-static void write_profile(PoolIdentity const& pool, ComputeDefaults const& defaults)
+static void replace_private(fs::path const& path, std::string const& encoded)
 {
-    auto encoded = profile(pool.name, pool.node_id, defaults);
-    auto temporary = pool.directory / ("profile.partial." + random_token());
+    auto temporary = path;
+    temporary += ".partial." + random_token();
     try
     {
         write_private(temporary, encoded);
-        replace_file(temporary, pool.directory / "profile");
+        replace_file(temporary, path);
     }
     catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
 }
+static void write_profile(PoolIdentity const& pool, ComputeDefaults const& defaults)
+{ replace_private(pool.directory / "profile", profile(pool.name, pool.node_id, defaults)); }
 void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
 {
     PoolLock lock(pool.directory);
@@ -1249,6 +1282,48 @@ std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait
     auto lock = std::make_shared<PoolLock>(primary.directory, "worker-running.lock", wait);
     return lock->held ? lock : nullptr;
 }
+WorkerServiceStart::WorkerServiceStart(PoolIdentity const& primary, Role role) :
+    path_(primary.directory / "worker-startup"), role_(role)
+{
+    PoolLock lock(primary.directory);
+    if (role == Role::Controller)
+    {
+        attempt_ = random_token();
+        replace_private(path_, attempt_);
+    }
+    else
+    {
+        auto record = read_private(path_, true);
+        if (record.size() == 64 && record.find_first_not_of("0123456789abcdef") == record.npos)
+            attempt_ = std::move(record);
+    }
+}
+void WorkerServiceStart::report(bool started)
+{
+    if (attempt_.empty()) return;
+    PoolLock lock(path_.parent_path());
+    if (read_private(path_, true) == attempt_) replace_private(path_, attempt_ + (started ? " ready" : " failed"));
+    attempt_.clear();
+}
+void WorkerServiceStart::ready() { report(true); }
+std::optional<bool> WorkerServiceStart::result() const
+{
+    auto record = read_private(path_, true);
+    if (record == attempt_) return {};
+    if (record == attempt_ + " ready") return true;
+    require(record == attempt_ + " failed", "worker startup request changed");
+    return false;
+}
+WorkerServiceStart::~WorkerServiceStart()
+{
+    try
+    {
+        if (role_ == Role::Service) { report(false); return; }
+        PoolLock lock(path_.parent_path());
+        if (read_private(path_, true).starts_with(attempt_)) remove_file(path_);
+    }
+    catch (...) {} // A later controller replaces a receipt left by an interrupted handoff.
+}
 void request_worker_handoff(PoolIdentity const& primary)
 { fs::last_write_time(private_storage_path(primary.directory / "worker-running.lock"), fs::file_time_type::clock::now()); }
 std::optional<fs::file_time_type> worker_handoff_stamp(fs::path const& directory)
@@ -1283,13 +1358,7 @@ void save_worker_intent(PoolIdentity const& pool, WorkerIntent intent)
         "worker control enrollment changed");
     auto const value = intent == WorkerIntent::Active ? "active" : intent == WorkerIntent::Paused ? "paused" : "draining";
     auto const encoded = "xchplot2-compute-control-1\n" + pool.pool_id + '\n' + pool.node_id + '\n' + value + '\n';
-    auto const temporary = pool.directory / ("worker-control.partial." + random_token());
-    try
-    {
-        write_private(temporary, encoded);
-        replace_file(temporary, pool.directory / "worker-control");
-    }
-    catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
+    replace_private(pool.directory / "worker-control", encoded);
 }
 std::vector<PoolMember> pool_members(PoolIdentity const& pool)
 {
@@ -1414,6 +1483,7 @@ void sign_pool_renewal(PoolIdentity const& pool, fs::path const& request, fs::pa
     require(public_key && EVP_PKEY_is_a(public_key.get(), "EC") && EVP_PKEY_get_bits(public_key.get()) == 256, "invalid replacement pool public key");
     PoolLock lock(pool.directory); auto authority = authority_identity(pool); validate_identity(authority.cert.get(), old, node, true);
     auto journal = pool.directory / "renewal.pending";
+    check_issuance_destination(pool.directory, replacement);
     if (storage_exists(journal))
     {
         auto pending = read_private(journal); Reader record(bytes(pending));
@@ -1422,17 +1492,7 @@ void sign_pool_renewal(PoolIdentity const& pool, fs::path const& request, fs::pa
         auto recovery = decode_renewal(response, authority.cert.get(), pool.pool_id, node);
         require(recovery.request == digest(bytes(encoded)) && EVP_PKEY_eq(recovery.identity.key.get(), public_key.get()) == 1,
             "pending replacement does not match its renewal request");
-        auto const& next_policy = recovery.policy;
-        auto current = saved_policy(pool.directory, authority.cert.get());
-        require(next_policy.generation >= current.generation && (next_policy.generation != current.generation || next_policy.encoded == current.encoded),
-            "pending renewal policy conflicts with current policy");
-        auto local = saved_identity(pool.directory); save_credentials(pool.directory, local, next_policy);
-        if (storage_exists(replacement)) require(std::ranges::equal(bytes(read_private(replacement)), response), "replacement destination contains different data");
-        else export_private(replacement, response);
-        remove_file(journal, false);
-#ifndef _WIN32
-        sync_directory(pool.directory);
-#endif
+        finish_issuance(pool, authority.cert.get(), recovery.policy, journal, replacement, response, false);
         return;
     }
     auto policy = authority_policy(pool, authority);
@@ -1452,13 +1512,8 @@ void sign_pool_renewal(PoolIdentity const& pool, fs::path const& request, fs::pa
     Writer output(policy_limit); output.string("xchplot2-compute-renewal-2"); output.string(pool.pool_id); output.string(node); output.string(digest(bytes(encoded)));
     output.string(pem(next.cert.get())); output.bytes(policy.encoded);
     auto response = signed_data(output.data(), authority.key.get()); Writer record;
-    record.bytes(bytes(encoded)); record.bytes(response); export_private(journal, record.data());
-    auto local = saved_identity(pool.directory); save_credentials(pool.directory, local, policy);
-    export_private(replacement, response);
-    remove_file(journal, false);
-#ifndef _WIN32
-    sync_directory(pool.directory);
-#endif
+    record.bytes(bytes(encoded)); record.bytes(response); begin_issuance(journal, record.data());
+    finish_issuance(pool, authority.cert.get(), policy, journal, replacement, response, true);
 }
 void import_pool_renewal(PoolIdentity const& pool, fs::path const& replacement)
 {

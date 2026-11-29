@@ -149,6 +149,7 @@ public:
         job.value = ::CreateJobObjectW(nullptr, nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        check(profile_detail::inherit_windows_job_memory(limits), "cannot determine inherited GPU worker memory limits");
         check(job.value && ::SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)),
               "cannot contain GPU worker process");
         SIZE_T size = 0; ::InitializeProcThreadAttributeList(nullptr, 2, 0, &size);

@@ -5,17 +5,18 @@
 // SortDistributed.cpp doesn't drift from Sort.cuh's behavior as the
 // distributed sort grows in Phase 2.1+.
 //
-// Doesn't exercise N>1 — that path throws today and needs multi-GPU
-// hardware to validate, which lands in a separate parity test once
-// Phase 2.1 implements it.
+// Logical shards on the same device also exercise host and peer transfers,
+// including a retry after a receiver rejects its assigned bucket.
 
 #include "gpu/Sort.cuh"
 #include "gpu/SortDistributed.hpp"
 #include "gpu/SyclBackend.hpp"
+#include "host/MultiGpuShardBufferPool.hpp"
 
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -227,14 +228,15 @@ bool run_keys(uint32_t seed, uint64_t count)
 // would produce. Validates correctness of the host-pinned bounce
 // algorithm on hardware accessible to a 1-GPU dev box; real multi-
 // physical-GPU runs are downstream once a multi-GPU rig is reachable.
-bool run_pairs_n2(uint32_t seed, uint64_t total)
+bool run_pairs_n2(uint32_t seed, uint64_t total, pos2gpu::DistributedSortTransport transport)
 {
     auto& q = pos2gpu::sycl_backend::queue();
+    auto peer = pos2gpu::sycl_backend::make_queue(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
 
     std::mt19937_64 rng(seed);
     std::vector<uint32_t> h_keys(total), h_vals(total);
     for (uint64_t i = 0; i < total; ++i) {
-        h_keys[i] = static_cast<uint32_t>(i);
+        h_keys[i] = transport == pos2gpu::DistributedSortTransport::Peer ? (uint32_t(i) | (uint32_t(i & 1) << 31)) : uint32_t(i);
         h_vals[i] = static_cast<uint32_t>(i);
     }
     std::shuffle(h_keys.begin(), h_keys.end(), rng);
@@ -310,7 +312,7 @@ bool run_pairs_n2(uint32_t seed, uint64_t total)
         shards[0].out_capacity = total;
         shards[0].out_count = 0;
 
-        shards[1].queue = &q;
+        shards[1].queue = peer.get();
         shards[1].keys_in = d_keys_in_1;
         shards[1].vals_in = d_vals_in_1;
         shards[1].count = c1;
@@ -326,7 +328,7 @@ bool run_pairs_n2(uint32_t seed, uint64_t total)
             ? sycl::malloc_device(scratch_bytes, q) : nullptr;
         pos2gpu::launch_sort_pairs_u32_u32_distributed(
             d_scratch ? d_scratch : reinterpret_cast<void*>(uintptr_t{1}),
-            scratch_bytes, shards, 0, 32);
+            scratch_bytes, shards, 0, 32, transport);
         q.wait();
 
         // Pull each shard's bucket-range output back to host and
@@ -374,13 +376,15 @@ bool run_pairs_n2(uint32_t seed, uint64_t total)
 }
 
 // Same shape but for u64 keys (no values).
-bool run_keys_n2(uint32_t seed, uint64_t total)
+bool run_keys_n2(uint32_t seed, uint64_t total, pos2gpu::DistributedSortTransport transport)
 {
     auto& q = pos2gpu::sycl_backend::queue();
+    auto peer = pos2gpu::sycl_backend::make_queue(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
 
     std::mt19937_64 rng(seed);
     std::vector<uint64_t> h_keys(total);
-    for (uint64_t i = 0; i < total; ++i) h_keys[i] = i * 37u + 1u;
+    for (uint64_t i = 0; i < total; ++i)
+        h_keys[i] = transport == pos2gpu::DistributedSortTransport::Peer ? (i | ((i & 1) << 63)) : i * 37u + 1u;
     std::shuffle(h_keys.begin(), h_keys.end(), rng);
 
     std::vector<uint64_t> ref_keys(total);
@@ -423,7 +427,7 @@ bool run_keys_n2(uint32_t seed, uint64_t total)
         shards[0].keys_in = d_in_0; shards[0].count = c0;
         shards[0].keys_out = d_out_0; shards[0].out_capacity = total;
         shards[0].out_count = 0;
-        shards[1].queue = &q;
+        shards[1].queue = peer.get();
         shards[1].keys_in = d_in_1; shards[1].count = c1;
         shards[1].keys_out = d_out_1; shards[1].out_capacity = total;
         shards[1].out_count = 0;
@@ -435,7 +439,7 @@ bool run_keys_n2(uint32_t seed, uint64_t total)
             ? sycl::malloc_device(scratch_bytes, q) : nullptr;
         pos2gpu::launch_sort_keys_u64_distributed(
             d_scratch ? d_scratch : reinterpret_cast<void*>(uintptr_t{1}),
-            scratch_bytes, shards, 0, 64);
+            scratch_bytes, shards, 0, 64, transport);
         q.wait();
 
         std::vector<uint64_t> s0(shards[0].out_count), s1(shards[1].out_count);
@@ -463,6 +467,65 @@ bool run_keys_n2(uint32_t seed, uint64_t total)
     return ok;
 }
 
+bool run_wide_retry(pos2gpu::DistributedSortTransport transport, bool xbits)
+{
+    using namespace pos2gpu;
+    auto& q = sycl_backend::queue();
+    auto peer = sycl_backend::make_queue(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
+    std::array<sycl::queue*, 2> queues{&q, peer.get()};
+    std::array<ShardBufferPool, 2> data{ShardBufferPool(&q), ShardBufferPool(peer.get())};
+    ShardBufferPool cache(&q);
+    std::vector<DistributedSortPairsU32U64U32Shard> triple;
+    std::vector<DistributedSortPairsU32U64Shard> pairs;
+    constexpr uint32_t high = 1u << 31;
+    std::array<std::array<uint32_t, 4>, 2> keys{{{high + 4, 2, high + 1, 3}, {4, high + 3, 1, high + 2}}};
+    auto meta = [](uint32_t key) { return (uint64_t{1} << 40) + key; };
+    for (size_t i = 0; i < queues.size(); ++i) {
+        auto& s = triple.emplace_back();
+        s.queue = queues[i]; s.count = keys[i].size();
+        s.pool = i == 0 ? &cache : nullptr;
+        s.keys_in = data[i].ensure<uint32_t>("keys in", s.count); s.keys_out = data[i].ensure<uint32_t>("keys out", s.count);
+        s.vals_a_in = data[i].ensure<uint64_t>("meta in", s.count); s.vals_a_out = data[i].ensure<uint64_t>("meta out", s.count);
+        s.vals_b_in = data[i].ensure<uint32_t>("bits in", s.count); s.vals_b_out = data[i].ensure<uint32_t>("bits out", s.count);
+        pairs.push_back({s.queue, s.keys_in, s.vals_a_in, s.count, s.keys_out, s.vals_a_out, 0, 0, s.pool});
+    }
+    for (bool reject : {true, false}) {
+        for (size_t i = 0; i < queues.size(); ++i) {
+            auto& s = triple[i];
+            std::array<uint64_t, 4> values; std::array<uint32_t, 4> bits;
+            for (size_t j = 0; j < keys[i].size(); ++j) { values[j] = meta(keys[i][j]); bits[j] = ~keys[i][j]; }
+            s.queue->memcpy(s.keys_in, keys[i].data(), sizeof(keys[i]));
+            s.queue->memcpy(s.vals_a_in, values.data(), sizeof(values));
+            s.queue->memcpy(s.vals_b_in, bits.data(), sizeof(bits));
+            s.queue->wait();
+            s.out_capacity = pairs[i].out_capacity = reject && i == 1 ? 0 : keys[i].size();
+        }
+        size_t bytes = 0;
+        auto* execute = reinterpret_cast<void*>(uintptr_t{1});
+        try {
+            if (xbits) launch_sort_pairs_u32_u64u32_distributed(execute, bytes, triple, 0, 32, transport);
+            else launch_sort_pairs_u32_u64_distributed(execute, bytes, pairs, 0, 32, transport);
+            if (reject) return false;
+        } catch (std::runtime_error const& error) {
+            if (!reject || std::string_view(error.what()).find("out_capacity") == std::string_view::npos) throw;
+        }
+    }
+    for (size_t i = 0; i < queues.size(); ++i) {
+        auto const& s = triple[i];
+        std::array<uint32_t, 4> sorted, bits; std::array<uint64_t, 4> values;
+        if ((xbits ? s.out_count : pairs[i].out_count) != sorted.size()) return false;
+        s.queue->memcpy(sorted.data(), s.keys_out, sizeof(sorted));
+        s.queue->memcpy(values.data(), s.vals_a_out, sizeof(values));
+        if (xbits) s.queue->memcpy(bits.data(), s.vals_b_out, sizeof(bits));
+        s.queue->wait();
+        for (size_t j = 0; j < sorted.size(); ++j) {
+            uint32_t const expected = (i ? high : 0) + uint32_t(j) + 1;
+            if (sorted[j] != expected || values[j] != meta(expected) || (xbits && bits[j] != ~expected)) return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -475,15 +538,19 @@ int main()
             all_ok = run_keys (seed, count) && all_ok;
         }
     }
-    // N=2 distributed (2 virtual shards on the same physical device on
-    // single-GPU dev boxes) — validates the host-pinned bounce
-    // algorithm without needing real multi-GPU hardware. Real multi-
-    // physical-GPU validation lands once a multi-GPU rig is reachable.
+    using Transport = pos2gpu::DistributedSortTransport;
     for (uint32_t seed : {7u, 31u}) {
         for (uint64_t total : {16ull, 16384ull, 262144ull, 1048576ull}) {
-            all_ok = run_pairs_n2(seed, total) && all_ok;
-            all_ok = run_keys_n2 (seed, total) && all_ok;
+            all_ok = run_pairs_n2(seed, total, Transport::HostBounce) && all_ok;
+            all_ok = run_keys_n2 (seed, total, Transport::HostBounce) && all_ok;
         }
+    }
+    all_ok = run_pairs_n2(31u, 16384, Transport::Peer) && all_ok;
+    all_ok = run_keys_n2(31u, 16384, Transport::Peer) && all_ok;
+    for (auto transport : {Transport::HostBounce, Transport::Peer}) for (bool xbits : {false, true}) {
+        bool const ok = run_wide_retry(transport, xbits);
+        std::printf("%s wide receiver retry peer=%d xbits=%d\n", ok ? "PASS" : "FAIL", transport == Transport::Peer, xbits);
+        all_ok = ok && all_ok;
     }
     return all_ok ? 0 : 1;
 }

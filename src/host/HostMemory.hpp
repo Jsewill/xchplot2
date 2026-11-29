@@ -11,11 +11,62 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace group_grow::profile_detail
 {
 struct HostMemoryBound { uint64_t capacity = 0, available = 0; };
+#ifdef _WIN32
+struct WindowsJobMemory
+{
+    uint64_t process_limit = 0, job_limit = 0, job_available = 0;
+};
+inline std::optional<WindowsJobMemory> windows_job_memory()
+{
+    WindowsJobMemory limits;
+    auto const process = ::GetCurrentProcess();
+    BOOL in_job = FALSE;
+    if (!::IsProcessInJob(process, nullptr, &in_job)) return {};
+    if (!in_job) return limits;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION job{};
+    if (!::QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &job, sizeof(job), nullptr)) return {};
+    if (job.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) limits.process_limit = job.ProcessMemoryLimit;
+    if (job.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY)
+    {
+        limits.job_limit = job.JobMemoryLimit;
+        // AvailableCommit includes all processes charged to this job.
+        APP_MEMORY_INFORMATION app{};
+        if (::GetProcessInformation(process, ProcessAppMemoryInfo, &app, sizeof(app)))
+            limits.job_available = std::min(limits.job_limit, uint64_t(app.AvailableCommit));
+    }
+    return limits;
+}
+
+// Windows reports only the immediate job. Carry observable restrictions into
+// each supervisor job we create before the child sizes its own allocations.
+inline bool inherit_windows_job_memory(JOBOBJECT_EXTENDED_LIMIT_INFORMATION& child, uint64_t existing_commit = 0)
+{
+    auto const parent = windows_job_memory();
+    if (!parent) return false;
+    auto& flags = child.BasicLimitInformation.LimitFlags;
+    if (parent->process_limit)
+    {
+        child.ProcessMemoryLimit = flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            ? std::min(child.ProcessMemoryLimit, SIZE_T(parent->process_limit)) : SIZE_T(parent->process_limit);
+        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    }
+    if (parent->job_limit)
+    {
+        auto const room = parent->job_available + std::min(existing_commit, parent->job_limit - parent->job_available);
+        if (!room) return false;
+        child.JobMemoryLimit = flags & JOB_OBJECT_LIMIT_JOB_MEMORY
+            ? std::min(child.JobMemoryLimit, SIZE_T(room)) : SIZE_T(room);
+        flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+    }
+    return true;
+}
+#endif
 #ifdef __linux__
 inline uint64_t clean_inactive_file(std::filesystem::path const& directory, bool unified)
 {
@@ -59,7 +110,27 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
     HostMemoryBound result;
 #ifdef _WIN32
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
-    if (::GlobalMemoryStatusEx(&memory)) result = {memory.ullTotalPhys, memory.ullAvailPhys};
+    if (!::GlobalMemoryStatusEx(&memory)) return result;
+    result = {memory.ullTotalPhys, memory.ullAvailPhys};
+    if (!process_limits) return result;
+    result.capacity = std::min(result.capacity, uint64_t(memory.ullTotalPageFile));
+    result.available = std::min({result.capacity, result.available, uint64_t(memory.ullAvailPageFile),
+        uint64_t(memory.ullAvailVirtual)});
+
+    auto const job = windows_job_memory();
+    if (!job) return {};
+    if (job->job_limit)
+    {
+        result.capacity = std::min(result.capacity, job->job_limit);
+        result.available = std::min(result.available, job->job_available);
+    }
+    if (job->process_limit)
+    {
+        result.capacity = std::min(result.capacity, job->process_limit);
+        PROCESS_MEMORY_COUNTERS_EX usage{};
+        result.available = ::K32GetProcessMemoryInfo(::GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage), sizeof(usage))
+            ? std::min(result.available, job->process_limit - std::min(job->process_limit, uint64_t(usage.PrivateUsage))) : 0;
+    }
 #elif defined(__linux__)
     std::ifstream in("/proc/meminfo"); std::string key, unit; uint64_t value;
     while (in >> key >> value >> unit)

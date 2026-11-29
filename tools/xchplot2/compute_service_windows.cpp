@@ -233,8 +233,7 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
         L"<StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
         L"<RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure></Settings>\n"
         L"<Actions Context=\"User\"><Exec><Command>" + xml(executable()) + L"</Command><Arguments>" +
-        xml((role == "worker" ? L"compute service run --directory " : L"compute broker --directory ") + enrollment +
-            (role == "worker" ? L" --config NUL" : L"")) +
+        xml((role == "worker" ? L"compute service run --directory " : L"compute broker --directory ") + enrollment + L" --config NUL") +
         L"</Arguments></Exec></Actions>\n</Task>\n";
     if (command == "print") { std::cout << utf8(definition); return 0; }
     ComApartment apartment;

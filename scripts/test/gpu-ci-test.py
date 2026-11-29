@@ -92,14 +92,14 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     archive = root / "fixture.zip"
     entry = ci["executable"](Path("fixture/bin/xchplot2"))
     with zipfile.ZipFile(archive, "w") as package:
-        package.writestr("fixture/BUILDINFO.txt", buildinfo)
         package.writestr(entry.as_posix(), "public fixture executable")
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     checksum = Path(str(archive) + ".sha256")
     checksum.write_text(f"{digest}  {archive.name}\n")
-    (build / "dist").mkdir()
+    inventory_checksum = hashlib.sha256((build / "BUILDINFO.txt").read_bytes()).hexdigest() + "  BUILDINFO.txt\n"
+    candidate = build / "candidate.sha256"
     rejects(ci["archive_binary"], archive, build, root / "unbound-build")
-    (build / "dist" / checksum.name).write_bytes(checksum.read_bytes())
+    candidate.write_text(checksum.read_text() + inventory_checksum)
     work = root / "extracted"
     work.mkdir()
     binary, metadata = ci["archive_binary"](archive, build, work)
@@ -118,11 +118,11 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     linux_digest = hashlib.sha256(linux_archive.read_bytes()).hexdigest()
     linux_checksum = Path(str(linux_archive) + ".sha256")
     linux_checksum.write_text(f"{linux_digest}  {linux_archive.name}\n")
-    (build / "dist" / linux_checksum.name).write_bytes(linux_checksum.read_bytes())
+    candidate.write_text(linux_checksum.read_text() + inventory_checksum)
     linux_binary, linux_metadata = ci["archive_binary"](linux_archive, build, root / "linux")
     assert linux_binary == root / "linux" / entry
     assert linux_metadata["sha256"] == linux_digest
-    (build / "candidate.sha256").write_bytes(checksum.read_bytes())
+    candidate.write_text(checksum.read_text() + inventory_checksum)
     rejects(ci["archive_binary"], linux_archive, build, root / "different-candidate")
     _, matched = ci["archive_binary"](archive, build, root / "same-candidate")
     assert matched["sha256"] == digest

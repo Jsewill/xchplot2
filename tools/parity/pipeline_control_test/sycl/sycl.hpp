@@ -11,7 +11,10 @@ struct device {
     std::uint64_t memory = 8ULL << 30;
     template<class T> std::uint64_t get_info() const { return memory; }
 };
-struct queue { void wait() {} };
+struct queue {
+    unsigned* waits = nullptr;
+    void wait() { if (waits) ++*waits; }
+};
 enum class errc { runtime, memory_allocation };
 inline errc make_error_code(errc code) { return code; }
 struct exception : std::runtime_error {

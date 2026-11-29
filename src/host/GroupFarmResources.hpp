@@ -2557,9 +2557,9 @@ public:
 #ifdef _WIN32
         auto const private_before = active || observe_parent_memory ? private_working_set() : std::optional<uint64_t>{};
         auto const child_before = proof ? private_working_set(proof->handle) : std::optional<uint64_t>{};
-        MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
-        if (GlobalMemoryStatusEx(&memory)) { available = memory.ullAvailPhys; host_capacity_ = memory.ullTotalPhys; }
-        else host_capacity_ = 0;
+        auto const memory = profile_detail::memory_bound();
+        host_capacity_ = memory.capacity;
+        if (host_capacity_) available = memory.available;
         if (active || observe_parent_memory)
         {
             auto const private_after = private_working_set();

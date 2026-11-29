@@ -256,13 +256,12 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
 def archive_binary(archive, build, work):
     package, digest = extract_archive(archive, work)
     candidate = build / "candidate.sha256"
-    if not candidate.is_file():
-        candidate = build / "dist" / (archive.name + ".sha256")
-    if not candidate.is_file() or candidate.read_text().split() != [digest, archive.name]:
+    records = [line.split(maxsplit=1) for line in candidate.read_text().splitlines()] if candidate.is_file() else []
+    if len(records) != 2 or records[0] != [digest, archive.name]:
         raise ValueError("Archive does not match the qualification build's candidate checksum")
-    buildinfo = (package / "BUILDINFO.txt").read_bytes()
-    if not buildinfo or (build / "BUILDINFO.txt").read_bytes() != buildinfo:
-        raise ValueError("Archive BUILDINFO.txt does not match the inventory/parity build")
+    buildinfo = (build / "BUILDINFO.txt").read_bytes()
+    if not buildinfo or records[1] != [hashlib.sha256(buildinfo).hexdigest(), "BUILDINFO.txt"]:
+        raise ValueError("BUILDINFO.txt does not match the qualification build's inventory checksum")
     binary = executable(package / "bin/xchplot2")
     if not binary.is_file():
         raise ValueError(f"Archive has no {binary.name} executable for this platform")

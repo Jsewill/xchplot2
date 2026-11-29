@@ -36,8 +36,7 @@
 #include "gpu/PipelineKernels.cuh"
 #include "gpu/Sort.cuh"
 #include "gpu/SortDistributedPeer.hpp"  // peer-path scatter kernels (Phase 2.4b)
-#include "host/GpuBufferPool.hpp"            // host_pinned_reserve_check
-#include "host/MultiGpuShardBufferPool.hpp"  // optional pinned-bounce pool
+#include "host/MultiGpuShardBufferPool.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -108,39 +107,25 @@ std::size_t bucket_of_u64(std::uint64_t key, std::size_t N,
     return (value * static_cast<std::uint64_t>(N)) >> bits;
 }
 
-// Allocate sycl::malloc_host on a sentinel queue. Any queue works
-// (pinned host memory is process-wide, not queue-scoped) — pick the
-// first shard's so we don't take an extra queue handle.
-template <class T>
-T* pinned_alloc(std::size_t n, sycl::queue& q)
-{
-    host_pinned_reserve_check(n * sizeof(T), "distributed sort pinned bounce");
-    return sycl::malloc_host<T>(n, q);
-}
+// Peer staging lasts for one transfer phase. Host bounce and local sort
+// buffers use the caller's cache when present and the same checked pool
+// with call lifetime otherwise.
+template<class Shard>
+struct SortBuffers {
+    explicit SortBuffers(std::vector<Shard> const& shards)
+        : shards(shards), temporary(shards.size())
+    {
+        for (std::size_t i = 0; i < shards.size(); ++i) temporary[i].attach(shards[i].queue);
+    }
 
-// Acquire a pinned host buffer of capacity n elements of type T. When
-// `pool` is non-null the buffer comes from the pool's per-label slot
-// (page-locking is paid once and amortised across plots + across the
-// three distributed-sort phases per plot). Without a pool the buffer
-// is freshly malloc_host'd on `alloc_q` and the caller must call
-// pinned_release to free it.
-template <class T>
-T* pinned_acquire(ShardBufferPool* pool, char const* label,
-                  std::size_t n, sycl::queue& alloc_q)
-{
-    std::size_t const safe_n = n == 0 ? 1 : n;
-    if (pool) return pool->ensure_host<T>(label, safe_n);
-    return pinned_alloc<T>(safe_n, alloc_q);
-}
+    ShardBufferPool& reusable(std::size_t i)
+    {
+        return shards[i].pool ? *shards[i].pool : temporary[i];
+    }
 
-// Release a buffer obtained via pinned_acquire. No-op if pooled (the
-// pool retains ownership).
-template <class T>
-void pinned_release(ShardBufferPool* pool, T* ptr, sycl::queue& alloc_q)
-{
-    if (pool || !ptr) return;
-    sycl::free(ptr, alloc_q);
-}
+    std::vector<Shard> const& shards;
+    std::vector<ShardBufferPool> temporary;
+};
 
 } // namespace
 
@@ -204,6 +189,7 @@ void launch_sort_pairs_u32_u32_distributed(
     }
 
     std::size_t const N = shards.size();
+    SortBuffers buffers(shards);
 
     if (transport == DistributedSortTransport::Peer) {
         // -----------------------------------------------------------
@@ -230,15 +216,17 @@ void launch_sort_pairs_u32_u32_distributed(
         std::vector<std::uint32_t*> d_st_vals  (N, nullptr);
         std::vector<std::vector<std::uint32_t>> h_counts (N, std::vector<std::uint32_t>(N, 0));
         std::vector<std::vector<std::uint32_t>> h_offsets(N, std::vector<std::uint32_t>(N, 0));
+        DrainShardQueuesOnError drain(shards);
 
         for (std::size_t s = 0; s < N; ++s) {
             sycl::queue& q = *shards[s].queue;
             std::size_t const c = static_cast<std::size_t>(shards[s].count);
-            d_count  [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_offsets[s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_cur    [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_st_keys[s] = sycl::malloc_device<std::uint32_t>(c == 0 ? 1 : c, q);
-            d_st_vals[s] = sycl::malloc_device<std::uint32_t>(c == 0 ? 1 : c, q);
+            auto& pool = buffers.temporary[s];
+            d_count[s] = pool.ensure<std::uint32_t>("peer_counts", N);
+            d_offsets[s] = pool.ensure<std::uint32_t>("peer_offsets", N);
+            d_cur[s] = pool.ensure<std::uint32_t>("peer_cursors", N);
+            d_st_keys[s] = pool.ensure<std::uint32_t>("peer_keys", c == 0 ? 1 : c);
+            d_st_vals[s] = pool.ensure<std::uint32_t>("peer_values", c == 0 ? 1 : c);
             q.memset(d_count[s], 0, N * sizeof(std::uint32_t)).wait();
             q.memset(d_cur  [s], 0, N * sizeof(std::uint32_t)).wait();
         }
@@ -252,8 +240,8 @@ void launch_sort_pairs_u32_u32_distributed(
 
         // D2H counts, host prefix-scan -> offsets.
         for (std::size_t s = 0; s < N; ++s) {
-            shards[s].queue->memcpy(h_counts[s].data(), d_count[s],
-                                    N * sizeof(std::uint32_t)).wait();
+            shards[s].queue->memcpy(h_counts[s].data(), d_count[s], N * sizeof(std::uint32_t));
+            shards[s].queue->wait();
             std::uint32_t const total = exclusive_scan_u32(
                 h_counts[s].data(), h_offsets[s].data(), N);
             (void)total;
@@ -270,7 +258,8 @@ void launch_sort_pairs_u32_u32_distributed(
                 d_st_keys[s], d_st_vals[s], *shards[s].queue);
         }
 
-        // Compute receive counts.
+        // Receivers overwrite the input arrays and read every source's staging.
+        for (auto const& shard : shards) shard.queue->wait();
         std::vector<std::uint64_t> recv_count(N, 0);
         for (std::size_t d = 0; d < N; ++d) {
             for (std::size_t s = 0; s < N; ++s) {
@@ -311,14 +300,7 @@ void launch_sort_pairs_u32_u32_distributed(
         }
 
         // Free source-side staging.
-        for (std::size_t s = 0; s < N; ++s) {
-            sycl::queue& q = *shards[s].queue;
-            sycl::free(d_count  [s], q);
-            sycl::free(d_offsets[s], q);
-            sycl::free(d_cur    [s], q);
-            sycl::free(d_st_keys[s], q);
-            sycl::free(d_st_vals[s], q);
-        }
+        for (auto& pool : buffers.temporary) pool.clear();
 
         // Per-receiver: local sort.
         for (std::size_t d = 0; d < N; ++d) {
@@ -330,8 +312,7 @@ void launch_sort_pairs_u32_u32_distributed(
             launch_sort_pairs_u32_u32(
                 nullptr, scratch_bytes, nullptr, nullptr, nullptr, nullptr,
                 cd, begin_bit, end_bit, *sd.queue);
-            void* scratch = scratch_bytes
-                ? sycl::malloc_device(scratch_bytes, *sd.queue) : nullptr;
+            void* scratch = buffers.temporary[d].ensure_bytes("ds_sort_scratch", scratch_bytes);
 
             launch_sort_pairs_u32_u32(
                 scratch ? scratch : reinterpret_cast<void*>(std::uintptr_t{1}),
@@ -339,7 +320,7 @@ void launch_sort_pairs_u32_u32_distributed(
                 sd.keys_in, sd.keys_out, sd.vals_in, sd.vals_out,
                 cd, begin_bit, end_bit, *sd.queue);
             sd.queue->wait();
-            if (scratch) sycl::free(scratch, *sd.queue);
+            buffers.temporary[d].clear();
         }
         return;
     }
@@ -349,19 +330,15 @@ void launch_sort_pairs_u32_u32_distributed(
     // -----------------------------------------------------------------
 
     // Step 1: D2H every source shard's inputs into per-source pinned
-    // host buffers. Use shards[0]'s queue as the alloc context for the
-    // unpooled fallback. Pinned-host slots are routed through each
-    // shard's pool (when present) so the page-locked range is reused
-    // across the three distributed-sort calls per plot.
-    sycl::queue& alloc_q = *shards[0].queue;
+    // host buffers. A shard with a cache can reuse its pinned slots
+    // across all distributed sorts in the plot.
+    DrainShardQueuesOnError drain(shards);
     std::vector<std::uint32_t*> host_keys(N, nullptr);
     std::vector<std::uint32_t*> host_vals(N, nullptr);
     for (std::size_t s = 0; s < N; ++s) {
         std::size_t const c = static_cast<std::size_t>(shards[s].count);
-        host_keys[s] = pinned_acquire<std::uint32_t>(
-            shards[s].pool, "ds_host_keys", c, alloc_q);
-        host_vals[s] = pinned_acquire<std::uint32_t>(
-            shards[s].pool, "ds_host_vals_a", c, alloc_q);
+        host_keys[s] = buffers.reusable(s).ensure_host<std::uint32_t>("ds_host_keys", c ? c : 1);
+        host_vals[s] = buffers.reusable(s).ensure_host<std::uint32_t>("ds_host_vals_a", c ? c : 1);
         if (c > 0) {
             shards[s].queue->memcpy(host_keys[s], shards[s].keys_in,
                                     c * sizeof(std::uint32_t));
@@ -385,7 +362,7 @@ void launch_sort_pairs_u32_u32_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -419,30 +396,26 @@ void launch_sort_pairs_u32_u32_distributed(
     std::vector<std::uint32_t*> recv_vals(N, nullptr);
     for (std::size_t d = 0; d < N; ++d) {
         std::size_t const c = recv_count[d] == 0 ? 1 : recv_count[d];
-        recv_keys[d] = pinned_acquire<std::uint32_t>(
-            shards[d].pool, "ds_recv_keys", c, alloc_q);
-        recv_vals[d] = pinned_acquire<std::uint32_t>(
-            shards[d].pool, "ds_recv_vals_a", c, alloc_q);
+        recv_keys[d] = buffers.reusable(d).ensure_host<std::uint32_t>("ds_recv_keys", c);
+        recv_vals[d] = buffers.reusable(d).ensure_host<std::uint32_t>("ds_recv_vals_a", c);
     }
 
     // Scatter walk — parallel by source. Threads write to disjoint
     // [dest_offset[s][d], dest_offset[s][d] + counts_src_dst[s][d])
     // slices of recv_*[d], so no atomics needed.
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
-                std::vector<std::size_t> local_pos(N, 0);
                 for (std::size_t i = 0; i < c; ++i) {
                     std::uint32_t const k = host_keys[s][i];
                     std::uint32_t const v = host_vals[s][i];
                     std::size_t const d = bucket_of_u32(k, N, begin_bit, end_bit);
-                    std::size_t const idx = dest_offset[s][d] + local_pos[d];
+                    std::size_t const idx = dest_offset[s][d]++;
                     recv_keys[d][idx] = k;
                     recv_vals[d][idx] = v;
-                    ++local_pos[d];
                 }
             });
         }
@@ -450,9 +423,9 @@ void launch_sort_pairs_u32_u32_distributed(
     }
 
     // Free source pinned buffers — no-op when pooled (pool retains).
-    for (std::size_t s = 0; s < N; ++s) {
-        pinned_release(shards[s].pool, host_keys[s], alloc_q);
-        pinned_release(shards[s].pool, host_vals[s], alloc_q);
+    for (auto& pool : buffers.temporary) {
+        pool.clear_host_slot("ds_host_keys");
+        pool.clear_host_slot("ds_host_vals_a");
     }
 
     // ---- Steps 3 & 4 (parallelised across receivers) -----------------
@@ -484,20 +457,11 @@ void launch_sort_pairs_u32_u32_distributed(
             cd, begin_bit, end_bit, *sd.queue);
     }
 
-    // Per-receiver sort scratch — pooled when the receiver attached a
-    // pool, else fresh malloc that is freed below.
+    // Reuse receiver sort scratch when a cache is attached.
     std::vector<void*> sort_scratch(N, nullptr);
-    std::vector<bool>  scratch_pooled(N, false);
     for (std::size_t d = 0; d < N; ++d) {
         if (recv_count[d] == 0 || scratch_bytes[d] == 0) continue;
-        if (shards[d].pool) {
-            sort_scratch[d] = shards[d].pool->ensure_bytes(
-                "ds_sort_scratch", scratch_bytes[d]);
-            scratch_pooled[d] = true;
-        } else {
-            sort_scratch[d] = sycl::malloc_device(
-                scratch_bytes[d], *shards[d].queue);
-        }
+        sort_scratch[d] = buffers.reusable(d).ensure_bytes("ds_sort_scratch", scratch_bytes[d]);
     }
 
     // Parallel H2D submit + global drain.
@@ -532,19 +496,6 @@ void launch_sort_pairs_u32_u32_distributed(
     for (std::size_t d = 0; d < N; ++d) {
         if (recv_count[d] > 0) shards[d].queue->wait();
     }
-
-    // Free non-pooled sort scratch.
-    for (std::size_t d = 0; d < N; ++d) {
-        if (sort_scratch[d] && !scratch_pooled[d]) {
-            sycl::free(sort_scratch[d], *shards[d].queue);
-        }
-    }
-
-    // Free recv pinned buffers — no-op when pooled.
-    for (std::size_t d = 0; d < N; ++d) {
-        pinned_release(shards[d].pool, recv_keys[d], alloc_q);
-        pinned_release(shards[d].pool, recv_vals[d], alloc_q);
-    }
 }
 
 void launch_sort_keys_u64_distributed(
@@ -578,6 +529,7 @@ void launch_sort_keys_u64_distributed(
     }
 
     std::size_t const N = shards.size();
+    SortBuffers buffers(shards);
 
     if (transport == DistributedSortTransport::Peer) {
         // Peer-copy path mirrors the u32_u32 variant; only the key
@@ -590,14 +542,16 @@ void launch_sort_keys_u64_distributed(
         std::vector<std::uint64_t*> d_st_keys (N, nullptr);
         std::vector<std::vector<std::uint32_t>> h_counts (N, std::vector<std::uint32_t>(N, 0));
         std::vector<std::vector<std::uint32_t>> h_offsets(N, std::vector<std::uint32_t>(N, 0));
+        DrainShardQueuesOnError drain(shards);
 
         for (std::size_t s = 0; s < N; ++s) {
             sycl::queue& q = *shards[s].queue;
             std::size_t const c = static_cast<std::size_t>(shards[s].count);
-            d_count  [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_offsets[s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_cur    [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_st_keys[s] = sycl::malloc_device<std::uint64_t>(c == 0 ? 1 : c, q);
+            auto& pool = buffers.temporary[s];
+            d_count[s] = pool.ensure<std::uint32_t>("peer_counts", N);
+            d_offsets[s] = pool.ensure<std::uint32_t>("peer_offsets", N);
+            d_cur[s] = pool.ensure<std::uint32_t>("peer_cursors", N);
+            d_st_keys[s] = pool.ensure<std::uint64_t>("peer_keys", c == 0 ? 1 : c);
             q.memset(d_count[s], 0, N * sizeof(std::uint32_t)).wait();
             q.memset(d_cur  [s], 0, N * sizeof(std::uint32_t)).wait();
         }
@@ -609,8 +563,8 @@ void launch_sort_keys_u64_distributed(
         }
 
         for (std::size_t s = 0; s < N; ++s) {
-            shards[s].queue->memcpy(h_counts[s].data(), d_count[s],
-                                    N * sizeof(std::uint32_t)).wait();
+            shards[s].queue->memcpy(h_counts[s].data(), d_count[s], N * sizeof(std::uint32_t));
+            shards[s].queue->wait();
             (void)exclusive_scan_u32(h_counts[s].data(), h_offsets[s].data(), N);
             shards[s].queue->memcpy(d_offsets[s], h_offsets[s].data(),
                                     N * sizeof(std::uint32_t)).wait();
@@ -624,6 +578,8 @@ void launch_sort_keys_u64_distributed(
                 *shards[s].queue);
         }
 
+        // Receivers overwrite the input arrays and read every source's staging.
+        for (auto const& shard : shards) shard.queue->wait();
         std::vector<std::uint64_t> recv_count(N, 0);
         for (std::size_t d = 0; d < N; ++d) {
             for (std::size_t s = 0; s < N; ++s) recv_count[d] += h_counts[s][d];
@@ -654,13 +610,7 @@ void launch_sort_keys_u64_distributed(
             sd.queue->wait();
         }
 
-        for (std::size_t s = 0; s < N; ++s) {
-            sycl::queue& q = *shards[s].queue;
-            sycl::free(d_count  [s], q);
-            sycl::free(d_offsets[s], q);
-            sycl::free(d_cur    [s], q);
-            sycl::free(d_st_keys[s], q);
-        }
+        for (auto& pool : buffers.temporary) pool.clear();
 
         for (std::size_t d = 0; d < N; ++d) {
             DistributedSortKeysU64Shard& sd = shards[d];
@@ -671,26 +621,24 @@ void launch_sort_keys_u64_distributed(
             launch_sort_keys_u64(
                 nullptr, scratch_bytes, nullptr, nullptr,
                 cd, begin_bit, end_bit, *sd.queue);
-            void* scratch = scratch_bytes
-                ? sycl::malloc_device(scratch_bytes, *sd.queue) : nullptr;
+            void* scratch = buffers.temporary[d].ensure_bytes("ds_sort_scratch", scratch_bytes);
             launch_sort_keys_u64(
                 scratch ? scratch : reinterpret_cast<void*>(std::uintptr_t{1}),
                 scratch_bytes,
                 sd.keys_in, sd.keys_out,
                 cd, begin_bit, end_bit, *sd.queue);
             sd.queue->wait();
-            if (scratch) sycl::free(scratch, *sd.queue);
+            buffers.temporary[d].clear();
         }
         return;
     }
 
-    sycl::queue& alloc_q = *shards[0].queue;
+    DrainShardQueuesOnError drain(shards);
 
     std::vector<std::uint64_t*> host_keys(N, nullptr);
     for (std::size_t s = 0; s < N; ++s) {
         std::size_t const c = static_cast<std::size_t>(shards[s].count);
-        host_keys[s] = pinned_acquire<std::uint64_t>(
-            shards[s].pool, "ds_host_keys", c, alloc_q);
+        host_keys[s] = buffers.reusable(s).ensure_host<std::uint64_t>("ds_host_keys", c ? c : 1);
         if (c > 0) {
             shards[s].queue->memcpy(host_keys[s], shards[s].keys_in,
                                     c * sizeof(std::uint64_t));
@@ -703,7 +651,7 @@ void launch_sort_keys_u64_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -734,30 +682,27 @@ void launch_sort_keys_u64_distributed(
     std::vector<std::uint64_t*> recv_keys(N, nullptr);
     for (std::size_t d = 0; d < N; ++d) {
         std::size_t const c = recv_count[d] == 0 ? 1 : recv_count[d];
-        recv_keys[d] = pinned_acquire<std::uint64_t>(
-            shards[d].pool, "ds_recv_keys", c, alloc_q);
+        recv_keys[d] = buffers.reusable(d).ensure_host<std::uint64_t>("ds_recv_keys", c);
     }
 
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
-                std::vector<std::size_t> local_pos(N, 0);
                 for (std::size_t i = 0; i < c; ++i) {
                     std::uint64_t const k = host_keys[s][i];
                     std::size_t const d = bucket_of_u64(k, N, begin_bit, end_bit);
-                    recv_keys[d][dest_offset[s][d] + local_pos[d]] = k;
-                    ++local_pos[d];
+                    recv_keys[d][dest_offset[s][d]++] = k;
                 }
             });
         }
         for (auto& t : threads) t.join();
     }
 
-    for (std::size_t s = 0; s < N; ++s) {
-        pinned_release(shards[s].pool, host_keys[s], alloc_q);
+    for (auto& pool : buffers.temporary) {
+        pool.clear_host_slot("ds_host_keys");
     }
 
     // Steps 3 & 4 — parallelised across receivers.
@@ -780,17 +725,9 @@ void launch_sort_keys_u64_distributed(
     }
 
     std::vector<void*> sort_scratch(N, nullptr);
-    std::vector<bool>  scratch_pooled(N, false);
     for (std::size_t d = 0; d < N; ++d) {
         if (recv_count[d] == 0 || scratch_bytes[d] == 0) continue;
-        if (shards[d].pool) {
-            sort_scratch[d] = shards[d].pool->ensure_bytes(
-                "ds_sort_scratch", scratch_bytes[d]);
-            scratch_pooled[d] = true;
-        } else {
-            sort_scratch[d] = sycl::malloc_device(
-                scratch_bytes[d], *shards[d].queue);
-        }
+        sort_scratch[d] = buffers.reusable(d).ensure_bytes("ds_sort_scratch", scratch_bytes[d]);
     }
 
     std::vector<sycl::event> h2d_keys(N);
@@ -818,15 +755,6 @@ void launch_sort_keys_u64_distributed(
     }
     for (std::size_t d = 0; d < N; ++d) {
         if (recv_count[d] > 0) shards[d].queue->wait();
-    }
-
-    for (std::size_t d = 0; d < N; ++d) {
-        if (sort_scratch[d] && !scratch_pooled[d]) {
-            sycl::free(sort_scratch[d], *shards[d].queue);
-        }
-    }
-    for (std::size_t d = 0; d < N; ++d) {
-        pinned_release(shards[d].pool, recv_keys[d], alloc_q);
     }
 }
 
@@ -922,6 +850,7 @@ void launch_sort_pairs_u32_u64_distributed(
     }
 
     std::size_t const N = shards.size();
+    SortBuffers buffers(shards);
 
     if (transport == DistributedSortTransport::Peer) {
         std::uint32_t const Nu = static_cast<std::uint32_t>(N);
@@ -933,15 +862,17 @@ void launch_sort_pairs_u32_u64_distributed(
         std::vector<std::uint64_t*> d_st_vals (N, nullptr);
         std::vector<std::vector<std::uint32_t>> h_counts (N, std::vector<std::uint32_t>(N, 0));
         std::vector<std::vector<std::uint32_t>> h_offsets(N, std::vector<std::uint32_t>(N, 0));
+        DrainShardQueuesOnError drain(shards);
 
         for (std::size_t s = 0; s < N; ++s) {
             sycl::queue& q = *shards[s].queue;
             std::size_t const c = static_cast<std::size_t>(shards[s].count);
-            d_count  [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_offsets[s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_cur    [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_st_keys[s] = sycl::malloc_device<std::uint32_t>(c == 0 ? 1 : c, q);
-            d_st_vals[s] = sycl::malloc_device<std::uint64_t>(c == 0 ? 1 : c, q);
+            auto& pool = buffers.temporary[s];
+            d_count[s] = pool.ensure<std::uint32_t>("peer_counts", N);
+            d_offsets[s] = pool.ensure<std::uint32_t>("peer_offsets", N);
+            d_cur[s] = pool.ensure<std::uint32_t>("peer_cursors", N);
+            d_st_keys[s] = pool.ensure<std::uint32_t>("peer_keys", c == 0 ? 1 : c);
+            d_st_vals[s] = pool.ensure<std::uint64_t>("peer_values", c == 0 ? 1 : c);
             q.memset(d_count[s], 0, N * sizeof(std::uint32_t)).wait();
             q.memset(d_cur  [s], 0, N * sizeof(std::uint32_t)).wait();
         }
@@ -953,8 +884,8 @@ void launch_sort_pairs_u32_u64_distributed(
         }
 
         for (std::size_t s = 0; s < N; ++s) {
-            shards[s].queue->memcpy(h_counts[s].data(), d_count[s],
-                                    N * sizeof(std::uint32_t)).wait();
+            shards[s].queue->memcpy(h_counts[s].data(), d_count[s], N * sizeof(std::uint32_t));
+            shards[s].queue->wait();
             (void)exclusive_scan_u32(h_counts[s].data(), h_offsets[s].data(), N);
             shards[s].queue->memcpy(d_offsets[s], h_offsets[s].data(),
                                     N * sizeof(std::uint32_t)).wait();
@@ -968,6 +899,8 @@ void launch_sort_pairs_u32_u64_distributed(
                 d_st_keys[s], d_st_vals[s], *shards[s].queue);
         }
 
+        // Receivers overwrite the input arrays and read every source's staging.
+        for (auto const& shard : shards) shard.queue->wait();
         std::vector<std::uint64_t> recv_count(N, 0);
         for (std::size_t d = 0; d < N; ++d) {
             for (std::size_t s = 0; s < N; ++s) recv_count[d] += h_counts[s][d];
@@ -1002,14 +935,7 @@ void launch_sort_pairs_u32_u64_distributed(
             sd.queue->wait();
         }
 
-        for (std::size_t s = 0; s < N; ++s) {
-            sycl::queue& q = *shards[s].queue;
-            sycl::free(d_count  [s], q);
-            sycl::free(d_offsets[s], q);
-            sycl::free(d_cur    [s], q);
-            sycl::free(d_st_keys[s], q);
-            sycl::free(d_st_vals[s], q);
-        }
+        for (auto& pool : buffers.temporary) pool.clear();
 
         // Per-receiver: identity-index sort + 64-bit gather (mirrors
         // local_sort_pairs_u32_u64 but called inline so we don't need
@@ -1023,24 +949,21 @@ void launch_sort_pairs_u32_u64_distributed(
             launch_sort_pairs_u32_u32(
                 nullptr, scratch_bytes, nullptr, nullptr, nullptr, nullptr,
                 cd, begin_bit, end_bit, *sd.queue);
-            void* scratch = scratch_bytes
-                ? sycl::malloc_device(scratch_bytes, *sd.queue) : nullptr;
-            auto* d_idx_in  = sycl::malloc_device<std::uint32_t>(cd, *sd.queue);
-            auto* d_idx_out = sycl::malloc_device<std::uint32_t>(cd, *sd.queue);
+            void* scratch = buffers.temporary[d].ensure_bytes("ds_sort_scratch", scratch_bytes);
+            auto* d_idx_in = buffers.temporary[d].ensure<std::uint32_t>("ds_idx_in", cd);
+            auto* d_idx_out = buffers.temporary[d].ensure<std::uint32_t>("ds_idx_out", cd);
 
             local_sort_pairs_u32_u64(
                 sd.keys_in, sd.keys_out, sd.vals_in, sd.vals_out,
                 d_idx_in, d_idx_out, scratch, scratch_bytes,
                 cd, begin_bit, end_bit, *sd.queue);
             sd.queue->wait();
-            if (scratch) sycl::free(scratch, *sd.queue);
-            sycl::free(d_idx_in,  *sd.queue);
-            sycl::free(d_idx_out, *sd.queue);
+            buffers.temporary[d].clear();
         }
         return;
     }
 
-    sycl::queue& alloc_q = *shards[0].queue;
+    DrainShardQueuesOnError drain(shards);
 
     // Step 1: D2H every source shard's inputs into per-source pinned host
     // buffers. Same protocol as the u32/u32 distributed sort, with u64
@@ -1049,10 +972,8 @@ void launch_sort_pairs_u32_u64_distributed(
     std::vector<std::uint64_t*> host_vals(N, nullptr);
     for (std::size_t s = 0; s < N; ++s) {
         std::size_t const c = static_cast<std::size_t>(shards[s].count);
-        host_keys[s] = pinned_acquire<std::uint32_t>(
-            shards[s].pool, "ds_host_keys", c, alloc_q);
-        host_vals[s] = pinned_acquire<std::uint64_t>(
-            shards[s].pool, "ds_host_vals_a", c, alloc_q);
+        host_keys[s] = buffers.reusable(s).ensure_host<std::uint32_t>("ds_host_keys", c ? c : 1);
+        host_vals[s] = buffers.reusable(s).ensure_host<std::uint64_t>("ds_host_vals_a", c ? c : 1);
         if (c == 0) continue;
         shards[s].queue->memcpy(host_keys[s], shards[s].keys_in,
                                 c * sizeof(std::uint32_t));
@@ -1067,7 +988,7 @@ void launch_sort_pairs_u32_u64_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -1099,36 +1020,32 @@ void launch_sort_pairs_u32_u64_distributed(
     std::vector<std::uint64_t*> recv_vals(N, nullptr);
     for (std::size_t d = 0; d < N; ++d) {
         std::size_t const c = recv_count[d] == 0 ? 1 : recv_count[d];
-        recv_keys[d] = pinned_acquire<std::uint32_t>(
-            shards[d].pool, "ds_recv_keys", c, alloc_q);
-        recv_vals[d] = pinned_acquire<std::uint64_t>(
-            shards[d].pool, "ds_recv_vals_a", c, alloc_q);
+        recv_keys[d] = buffers.reusable(d).ensure_host<std::uint32_t>("ds_recv_keys", c);
+        recv_vals[d] = buffers.reusable(d).ensure_host<std::uint64_t>("ds_recv_vals_a", c);
     }
 
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
-                std::vector<std::size_t> local_pos(N, 0);
                 for (std::size_t i = 0; i < c; ++i) {
                     std::uint32_t const k = host_keys[s][i];
                     std::uint64_t const v = host_vals[s][i];
                     std::size_t const d = bucket_of_u32(k, N, begin_bit, end_bit);
-                    std::size_t const idx = dest_offset[s][d] + local_pos[d];
+                    std::size_t const idx = dest_offset[s][d]++;
                     recv_keys[d][idx] = k;
                     recv_vals[d][idx] = v;
-                    ++local_pos[d];
                 }
             });
         }
         for (auto& t : threads) t.join();
     }
 
-    for (std::size_t s = 0; s < N; ++s) {
-        pinned_release(shards[s].pool, host_keys[s], alloc_q);
-        pinned_release(shards[s].pool, host_vals[s], alloc_q);
+    for (auto& pool : buffers.temporary) {
+        pool.clear_host_slot("ds_host_keys");
+        pool.clear_host_slot("ds_host_vals_a");
     }
 
     // Step 3 & 4 — parallelised across receivers (capacity check + scratch
@@ -1156,34 +1073,15 @@ void launch_sort_pairs_u32_u64_distributed(
     }
 
     std::vector<void*>          sort_scratch(N, nullptr);
-    std::vector<bool>           scratch_pooled(N, false);
     std::vector<std::uint32_t*> d_idx_in (N, nullptr);
     std::vector<std::uint32_t*> d_idx_out(N, nullptr);
-    std::vector<bool>           idx_pooled(N, false);
     for (std::size_t d = 0; d < N; ++d) {
         std::size_t const cd = recv_count[d];
         if (cd == 0) continue;
-        if (shards[d].pool) {
-            if (scratch_bytes[d]) {
-                sort_scratch[d] = shards[d].pool->ensure_bytes(
-                    "ds_sort_scratch", scratch_bytes[d]);
-                scratch_pooled[d] = true;
-            }
-            d_idx_in [d] = shards[d].pool->ensure<std::uint32_t>(
-                "ds_idx_in",  cd);
-            d_idx_out[d] = shards[d].pool->ensure<std::uint32_t>(
-                "ds_idx_out", cd);
-            idx_pooled[d] = true;
-        } else {
-            if (scratch_bytes[d]) {
-                sort_scratch[d] = sycl::malloc_device(
-                    scratch_bytes[d], *shards[d].queue);
-            }
-            d_idx_in [d] = sycl::malloc_device<std::uint32_t>(
-                cd, *shards[d].queue);
-            d_idx_out[d] = sycl::malloc_device<std::uint32_t>(
-                cd, *shards[d].queue);
-        }
+        auto& pool = buffers.reusable(d);
+        sort_scratch[d] = pool.ensure_bytes("ds_sort_scratch", scratch_bytes[d]);
+        d_idx_in[d] = pool.ensure<std::uint32_t>("ds_idx_in", cd);
+        d_idx_out[d] = pool.ensure<std::uint32_t>("ds_idx_out", cd);
     }
 
     std::vector<sycl::event> h2d_keys(N), h2d_vals(N);
@@ -1214,20 +1112,6 @@ void launch_sort_pairs_u32_u64_distributed(
     }
     for (std::size_t d = 0; d < N; ++d) {
         if (recv_count[d] > 0) shards[d].queue->wait();
-    }
-
-    for (std::size_t d = 0; d < N; ++d) {
-        if (sort_scratch[d] && !scratch_pooled[d]) {
-            sycl::free(sort_scratch[d], *shards[d].queue);
-        }
-        if (!idx_pooled[d]) {
-            if (d_idx_in [d]) sycl::free(d_idx_in [d], *shards[d].queue);
-            if (d_idx_out[d]) sycl::free(d_idx_out[d], *shards[d].queue);
-        }
-    }
-    for (std::size_t d = 0; d < N; ++d) {
-        pinned_release(shards[d].pool, recv_keys[d], alloc_q);
-        pinned_release(shards[d].pool, recv_vals[d], alloc_q);
     }
 }
 
@@ -1318,6 +1202,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
     }
 
     std::size_t const N = shards.size();
+    SortBuffers buffers(shards);
 
     if (transport == DistributedSortTransport::Peer) {
         std::uint32_t const Nu = static_cast<std::uint32_t>(N);
@@ -1330,16 +1215,18 @@ void launch_sort_pairs_u32_u64u32_distributed(
         std::vector<std::uint32_t*> d_st_vb   (N, nullptr);
         std::vector<std::vector<std::uint32_t>> h_counts (N, std::vector<std::uint32_t>(N, 0));
         std::vector<std::vector<std::uint32_t>> h_offsets(N, std::vector<std::uint32_t>(N, 0));
+        DrainShardQueuesOnError drain(shards);
 
         for (std::size_t s = 0; s < N; ++s) {
             sycl::queue& q = *shards[s].queue;
             std::size_t const c = static_cast<std::size_t>(shards[s].count);
-            d_count  [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_offsets[s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_cur    [s] = sycl::malloc_device<std::uint32_t>(N, q);
-            d_st_keys[s] = sycl::malloc_device<std::uint32_t>(c == 0 ? 1 : c, q);
-            d_st_va  [s] = sycl::malloc_device<std::uint64_t>(c == 0 ? 1 : c, q);
-            d_st_vb  [s] = sycl::malloc_device<std::uint32_t>(c == 0 ? 1 : c, q);
+            auto& pool = buffers.temporary[s];
+            d_count[s] = pool.ensure<std::uint32_t>("peer_counts", N);
+            d_offsets[s] = pool.ensure<std::uint32_t>("peer_offsets", N);
+            d_cur[s] = pool.ensure<std::uint32_t>("peer_cursors", N);
+            d_st_keys[s] = pool.ensure<std::uint32_t>("peer_keys", c == 0 ? 1 : c);
+            d_st_va[s] = pool.ensure<std::uint64_t>("peer_values_a", c == 0 ? 1 : c);
+            d_st_vb[s] = pool.ensure<std::uint32_t>("peer_values_b", c == 0 ? 1 : c);
             q.memset(d_count[s], 0, N * sizeof(std::uint32_t)).wait();
             q.memset(d_cur  [s], 0, N * sizeof(std::uint32_t)).wait();
         }
@@ -1351,8 +1238,8 @@ void launch_sort_pairs_u32_u64u32_distributed(
         }
 
         for (std::size_t s = 0; s < N; ++s) {
-            shards[s].queue->memcpy(h_counts[s].data(), d_count[s],
-                                    N * sizeof(std::uint32_t)).wait();
+            shards[s].queue->memcpy(h_counts[s].data(), d_count[s], N * sizeof(std::uint32_t));
+            shards[s].queue->wait();
             (void)exclusive_scan_u32(h_counts[s].data(), h_offsets[s].data(), N);
             shards[s].queue->memcpy(d_offsets[s], h_offsets[s].data(),
                                     N * sizeof(std::uint32_t)).wait();
@@ -1366,6 +1253,8 @@ void launch_sort_pairs_u32_u64u32_distributed(
                 d_st_keys[s], d_st_va[s], d_st_vb[s], *shards[s].queue);
         }
 
+        // Receivers overwrite the input arrays and read every source's staging.
+        for (auto const& shard : shards) shard.queue->wait();
         std::vector<std::uint64_t> recv_count(N, 0);
         for (std::size_t d = 0; d < N; ++d) {
             for (std::size_t s = 0; s < N; ++s) recv_count[d] += h_counts[s][d];
@@ -1404,15 +1293,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
             sd.queue->wait();
         }
 
-        for (std::size_t s = 0; s < N; ++s) {
-            sycl::queue& q = *shards[s].queue;
-            sycl::free(d_count  [s], q);
-            sycl::free(d_offsets[s], q);
-            sycl::free(d_cur    [s], q);
-            sycl::free(d_st_keys[s], q);
-            sycl::free(d_st_va  [s], q);
-            sycl::free(d_st_vb  [s], q);
-        }
+        for (auto& pool : buffers.temporary) pool.clear();
 
         for (std::size_t d = 0; d < N; ++d) {
             DistributedSortPairsU32U64U32Shard& sd = shards[d];
@@ -1423,10 +1304,9 @@ void launch_sort_pairs_u32_u64u32_distributed(
             launch_sort_pairs_u32_u32(
                 nullptr, scratch_bytes, nullptr, nullptr, nullptr, nullptr,
                 cd, begin_bit, end_bit, *sd.queue);
-            void* scratch = scratch_bytes
-                ? sycl::malloc_device(scratch_bytes, *sd.queue) : nullptr;
-            auto* d_idx_in  = sycl::malloc_device<std::uint32_t>(cd, *sd.queue);
-            auto* d_idx_out = sycl::malloc_device<std::uint32_t>(cd, *sd.queue);
+            void* scratch = buffers.temporary[d].ensure_bytes("ds_sort_scratch", scratch_bytes);
+            auto* d_idx_in = buffers.temporary[d].ensure<std::uint32_t>("ds_idx_in", cd);
+            auto* d_idx_out = buffers.temporary[d].ensure<std::uint32_t>("ds_idx_out", cd);
 
             local_sort_pairs_u32_u64u32(
                 sd.keys_in,   sd.keys_out,
@@ -1435,14 +1315,12 @@ void launch_sort_pairs_u32_u64u32_distributed(
                 d_idx_in, d_idx_out, scratch, scratch_bytes,
                 cd, begin_bit, end_bit, *sd.queue);
             sd.queue->wait();
-            if (scratch) sycl::free(scratch, *sd.queue);
-            sycl::free(d_idx_in,  *sd.queue);
-            sycl::free(d_idx_out, *sd.queue);
+            buffers.temporary[d].clear();
         }
         return;
     }
 
-    sycl::queue& alloc_q = *shards[0].queue;
+    DrainShardQueuesOnError drain(shards);
 
     // Step 1: D2H every source shard's three input streams into pinned
     // host buffers.
@@ -1451,12 +1329,9 @@ void launch_sort_pairs_u32_u64u32_distributed(
     std::vector<std::uint32_t*> host_vb   (N, nullptr);
     for (std::size_t s = 0; s < N; ++s) {
         std::size_t const c = static_cast<std::size_t>(shards[s].count);
-        host_keys[s] = pinned_acquire<std::uint32_t>(
-            shards[s].pool, "ds_host_keys", c, alloc_q);
-        host_va  [s] = pinned_acquire<std::uint64_t>(
-            shards[s].pool, "ds_host_vals_a",   c, alloc_q);
-        host_vb  [s] = pinned_acquire<std::uint32_t>(
-            shards[s].pool, "ds_host_vals_b",   c, alloc_q);
+        host_keys[s] = buffers.reusable(s).ensure_host<std::uint32_t>("ds_host_keys", c ? c : 1);
+        host_va  [s] = buffers.reusable(s).ensure_host<std::uint64_t>("ds_host_vals_a", c ? c : 1);
+        host_vb  [s] = buffers.reusable(s).ensure_host<std::uint32_t>("ds_host_vals_b", c ? c : 1);
         if (c == 0) continue;
         shards[s].queue->memcpy(host_keys[s], shards[s].keys_in,
                                 c * sizeof(std::uint32_t));
@@ -1471,7 +1346,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -1504,41 +1379,36 @@ void launch_sort_pairs_u32_u64u32_distributed(
     std::vector<std::uint32_t*> recv_vb  (N, nullptr);
     for (std::size_t d = 0; d < N; ++d) {
         std::size_t const c = recv_count[d] == 0 ? 1 : recv_count[d];
-        recv_keys[d] = pinned_acquire<std::uint32_t>(
-            shards[d].pool, "ds_recv_keys", c, alloc_q);
-        recv_va  [d] = pinned_acquire<std::uint64_t>(
-            shards[d].pool, "ds_recv_vals_a",   c, alloc_q);
-        recv_vb  [d] = pinned_acquire<std::uint32_t>(
-            shards[d].pool, "ds_recv_vals_b",   c, alloc_q);
+        recv_keys[d] = buffers.reusable(d).ensure_host<std::uint32_t>("ds_recv_keys", c);
+        recv_va  [d] = buffers.reusable(d).ensure_host<std::uint64_t>("ds_recv_vals_a", c);
+        recv_vb  [d] = buffers.reusable(d).ensure_host<std::uint32_t>("ds_recv_vals_b", c);
     }
 
     {
-        std::vector<std::thread> threads;
+        std::vector<std::jthread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
-                std::vector<std::size_t> local_pos(N, 0);
                 for (std::size_t i = 0; i < c; ++i) {
                     std::uint32_t const k  = host_keys[s][i];
                     std::uint64_t const va = host_va  [s][i];
                     std::uint32_t const vb = host_vb  [s][i];
                     std::size_t const d = bucket_of_u32(k, N, begin_bit, end_bit);
-                    std::size_t const idx = dest_offset[s][d] + local_pos[d];
+                    std::size_t const idx = dest_offset[s][d]++;
                     recv_keys[d][idx] = k;
                     recv_va  [d][idx] = va;
                     recv_vb  [d][idx] = vb;
-                    ++local_pos[d];
                 }
             });
         }
         for (auto& t : threads) t.join();
     }
 
-    for (std::size_t s = 0; s < N; ++s) {
-        pinned_release(shards[s].pool, host_keys[s], alloc_q);
-        pinned_release(shards[s].pool, host_va  [s], alloc_q);
-        pinned_release(shards[s].pool, host_vb  [s], alloc_q);
+    for (auto& pool : buffers.temporary) {
+        pool.clear_host_slot("ds_host_keys");
+        pool.clear_host_slot("ds_host_vals_a");
+        pool.clear_host_slot("ds_host_vals_b");
     }
 
     // Step 3 & 4 — parallelised across receivers.
@@ -1564,34 +1434,15 @@ void launch_sort_pairs_u32_u64u32_distributed(
     }
 
     std::vector<void*>          sort_scratch(N, nullptr);
-    std::vector<bool>           scratch_pooled(N, false);
     std::vector<std::uint32_t*> d_idx_in (N, nullptr);
     std::vector<std::uint32_t*> d_idx_out(N, nullptr);
-    std::vector<bool>           idx_pooled(N, false);
     for (std::size_t d = 0; d < N; ++d) {
         std::size_t const cd = recv_count[d];
         if (cd == 0) continue;
-        if (shards[d].pool) {
-            if (scratch_bytes[d]) {
-                sort_scratch[d] = shards[d].pool->ensure_bytes(
-                    "ds_sort_scratch", scratch_bytes[d]);
-                scratch_pooled[d] = true;
-            }
-            d_idx_in [d] = shards[d].pool->ensure<std::uint32_t>(
-                "ds_idx_in",  cd);
-            d_idx_out[d] = shards[d].pool->ensure<std::uint32_t>(
-                "ds_idx_out", cd);
-            idx_pooled[d] = true;
-        } else {
-            if (scratch_bytes[d]) {
-                sort_scratch[d] = sycl::malloc_device(
-                    scratch_bytes[d], *shards[d].queue);
-            }
-            d_idx_in [d] = sycl::malloc_device<std::uint32_t>(
-                cd, *shards[d].queue);
-            d_idx_out[d] = sycl::malloc_device<std::uint32_t>(
-                cd, *shards[d].queue);
-        }
+        auto& pool = buffers.reusable(d);
+        sort_scratch[d] = pool.ensure_bytes("ds_sort_scratch", scratch_bytes[d]);
+        d_idx_in[d] = pool.ensure<std::uint32_t>("ds_idx_in", cd);
+        d_idx_out[d] = pool.ensure<std::uint32_t>("ds_idx_out", cd);
     }
 
     std::vector<sycl::event> h2d_keys(N), h2d_va(N), h2d_vb(N);
@@ -1627,21 +1478,6 @@ void launch_sort_pairs_u32_u64u32_distributed(
     }
     for (std::size_t d = 0; d < N; ++d) {
         if (recv_count[d] > 0) shards[d].queue->wait();
-    }
-
-    for (std::size_t d = 0; d < N; ++d) {
-        if (sort_scratch[d] && !scratch_pooled[d]) {
-            sycl::free(sort_scratch[d], *shards[d].queue);
-        }
-        if (!idx_pooled[d]) {
-            if (d_idx_in [d]) sycl::free(d_idx_in [d], *shards[d].queue);
-            if (d_idx_out[d]) sycl::free(d_idx_out[d], *shards[d].queue);
-        }
-    }
-    for (std::size_t d = 0; d < N; ++d) {
-        pinned_release(shards[d].pool, recv_keys[d], alloc_q);
-        pinned_release(shards[d].pool, recv_va  [d], alloc_q);
-        pinned_release(shards[d].pool, recv_vb  [d], alloc_q);
     }
 }
 

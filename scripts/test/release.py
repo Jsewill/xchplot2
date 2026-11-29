@@ -81,7 +81,9 @@ def main():
         work = pathlib.Path(temporary)
         package, _ = extract_archive(args.archive, work)
         arm64 = platform.machine().lower() in ("aarch64", "arm64")
-        for name in ("BUILDINFO.txt", "README.txt", "licenses/LICENSE", "licenses/rust.txt",
+        for internal in ("BUILDINFO.txt", "candidate.sha256"):
+            assert not (package / internal).exists(), f"Public archive includes qualification file {internal}"
+        for name in ("README.txt", "licenses/LICENSE", "licenses/rust.txt",
                      "licenses/pos2-chip.txt", "licenses/fse.txt", "licenses/aes.txt",
                      "licenses/adaptivecpp.txt", "licenses/adaptivecpp-third-party.txt",
                      "licenses/adaptivecpp-cuda-llvm20.txt",

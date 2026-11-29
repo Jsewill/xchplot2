@@ -27,6 +27,13 @@
 
 namespace pos2gpu {
 
+inline bool windows_namespace_path(std::filesystem::path const& path)
+{
+    auto const& name = path.native();
+    auto separator = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    return (name.size() >= 2 && separator(name[0]) && separator(name[1])) || name.starts_with(L"\\??\\");
+}
+
 inline std::filesystem::path full_windows_path(std::filesystem::path const& path)
 {
     auto const& name = path.native();
@@ -57,6 +64,49 @@ inline std::filesystem::path private_storage_path(std::filesystem::path const& p
     if (name.empty() || name.starts_with(L"\\\\?\\") || name.starts_with(L"\\\\.\\") || name.starts_with(L"\\??\\")) return full;
     if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
     return L"\\\\?\\" + name;
+}
+
+inline std::filesystem::path windows_dos_path(std::filesystem::path const& path)
+{
+    auto const& name = path.native();
+    if (name.starts_with(L"\\\\?\\UNC\\")) return L"\\\\" + name.substr(8);
+    if (name.starts_with(L"\\\\?\\") && name.size() >= 7 && name[5] == L':' && name[6] == L'\\')
+        return name.substr(4);
+    return path;
+}
+
+inline std::filesystem::path weakly_canonical_storage_path(std::filesystem::path const& normalized)
+{
+    if (!windows_namespace_path(private_storage_path(normalized)))
+        return std::filesystem::weakly_canonical(normalized);
+    // MinGW's weakly_canonical can pass an absent verbatim path to canonical.
+    // Resolve its deepest existing ancestor through the native handle, then
+    // append the missing components without interpreting the device prefix.
+    std::vector<std::filesystem::path> missing;
+    auto existing = normalized;
+    for (;;) {
+        HANDLE file = ::CreateFileW(private_storage_path(existing).c_str(), 0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } close{file};
+            std::wstring name(32768, L'\0');
+            auto const size = ::GetFinalPathNameByHandleW(file, name.data(), DWORD(name.size()), VOLUME_NAME_DOS);
+            if (!size || size >= name.size()) throw std::filesystem::filesystem_error("resolve storage path", existing,
+                {int(size ? ERROR_FILENAME_EXCED_RANGE : ::GetLastError()), std::system_category()});
+            name.resize(size);
+            std::filesystem::path result(name);
+            if (!normalized.native().starts_with(L"\\\\?\\")) result = windows_dos_path(result);
+            for (auto i = missing.rbegin(); i != missing.rend(); ++i) result /= *i;
+            return result;
+        }
+        auto const error = ::GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            throw std::filesystem::filesystem_error("resolve storage path", existing, {int(error), std::system_category()});
+        auto const parent = existing.parent_path();
+        if (parent == existing) return normalized;
+        missing.push_back(existing.filename());
+        existing = parent;
+    }
 }
 
 template<class F> void for_each_private_entry(std::filesystem::path const& directory, F visit)

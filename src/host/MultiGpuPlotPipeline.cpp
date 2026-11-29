@@ -64,7 +64,6 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -73,109 +72,13 @@ namespace pos2gpu {
 
 namespace {
 
-// Move-only RAII for sycl::malloc_device / malloc_host allocations.
-// Holds (queue*, ptr); frees in dtor unless release() was called.
-// Used to keep per-phase intermediate scratch from leaking when a
-// downstream launch throws mid-loop.
+// Owned and pooled buffers use the same view. A pooled view has no
+// allocation queue in its deleter and leaves the buffer in its pool.
 template <class T>
-struct SyclDevicePtr {
-    sycl::queue* q = nullptr;
-    T* p = nullptr;
-
-    SyclDevicePtr() = default;
-    SyclDevicePtr(sycl::queue* q_, T* p_) : q(q_), p(p_) {}
-    SyclDevicePtr(SyclDevicePtr const&) = delete;
-    SyclDevicePtr& operator=(SyclDevicePtr const&) = delete;
-    SyclDevicePtr(SyclDevicePtr&& o) noexcept : q(o.q), p(o.p) { o.p = nullptr; }
-    SyclDevicePtr& operator=(SyclDevicePtr&& o) noexcept {
-        if (this != &o) { reset(); q = o.q; p = o.p; o.p = nullptr; }
-        return *this;
-    }
-    ~SyclDevicePtr() { reset(); }
-
-    void reset() noexcept {
-        if (p && q) { sycl::free(p, *q); p = nullptr; }
-    }
-    T* release() noexcept { T* tmp = p; p = nullptr; return tmp; }
-    T* get() const noexcept { return p; }
-};
-
-template <class T>
-SyclDevicePtr<T> sycl_alloc_device_owned(std::size_t n, sycl::queue& q)
+ShardUsm<T> pool_or_alloc(ShardBufferPool* pool, char const* label, std::uint64_t n, sycl::queue& q)
 {
-    return SyclDevicePtr<T>(&q, sycl::malloc_device<T>(n, q));
-}
-
-// Untyped variant — distributed sort scratch + match-prepare temp
-// arrive as void* so we can't directly use SyclDevicePtr<void>
-// (sycl::free on void* still needs a queue). Functionally identical.
-struct SyclDeviceVoid {
-    sycl::queue* q = nullptr;
-    void* p = nullptr;
-
-    SyclDeviceVoid() = default;
-    SyclDeviceVoid(sycl::queue* q_, void* p_) : q(q_), p(p_) {}
-    SyclDeviceVoid(SyclDeviceVoid const&) = delete;
-    SyclDeviceVoid& operator=(SyclDeviceVoid const&) = delete;
-    SyclDeviceVoid(SyclDeviceVoid&& o) noexcept : q(o.q), p(o.p) { o.p = nullptr; }
-    SyclDeviceVoid& operator=(SyclDeviceVoid&& o) noexcept {
-        if (this != &o) { reset(); q = o.q; p = o.p; o.p = nullptr; }
-        return *this;
-    }
-    ~SyclDeviceVoid() { reset(); }
-
-    void reset() noexcept {
-        if (p && q) { sycl::free(p, *q); p = nullptr; }
-    }
-    void* get() const noexcept { return p; }
-};
-
-// Pinned host: same lifetime story but allocated via malloc_host.
-template <class T>
-struct SyclHostPtr {
-    sycl::queue* q = nullptr;
-    T* p = nullptr;
-
-    SyclHostPtr() = default;
-    SyclHostPtr(sycl::queue* q_, T* p_) : q(q_), p(p_) {}
-    SyclHostPtr(SyclHostPtr const&) = delete;
-    SyclHostPtr& operator=(SyclHostPtr const&) = delete;
-    SyclHostPtr(SyclHostPtr&& o) noexcept : q(o.q), p(o.p) { o.p = nullptr; }
-    SyclHostPtr& operator=(SyclHostPtr&& o) noexcept {
-        if (this != &o) { reset(); q = o.q; p = o.p; o.p = nullptr; }
-        return *this;
-    }
-    ~SyclHostPtr() { reset(); }
-
-    void reset() noexcept {
-        if (p && q) { sycl::free(p, *q); p = nullptr; }
-    }
-    T* get() const noexcept { return p; }
-};
-
-template <class T>
-SyclHostPtr<T> sycl_alloc_host_owned(std::size_t n, sycl::queue& q)
-{
-    host_pinned_reserve_check(n * sizeof(T), "shard pinned host");
-    return SyclHostPtr<T>(&q, sycl::malloc_host<T>(n, q));
-}
-
-// Pool-or-malloc helper. When the shard has a buffer pool attached
-// (run_batch_sharded sets one up per shard at batch start), the large
-// per-phase allocations are routed through the pool so consecutive
-// plots reuse the buffers — same VRAM footprint, no per-plot malloc
-// cost. The returned SyclDevicePtr is non-owning when from the pool
-// (q == nullptr makes reset()/dtor a no-op); the pool's destructor
-// frees on its own schedule.
-template <class T>
-SyclDevicePtr<T> pool_or_alloc(
-    ShardBufferPool* pool, std::string_view label,
-    std::uint64_t n, sycl::queue& q)
-{
-    if (pool) {
-        return SyclDevicePtr<T>(nullptr, pool->ensure<T>(label, n));
-    }
-    return sycl_alloc_device_owned<T>(n, q);
+    if (pool) return ShardUsm<T>(pool->ensure<T>(label, n));
+    return allocate_shard_usm<T>(n, q, label);
 }
 
 // Partition `num_buckets` across the shards proportional to their
@@ -308,61 +211,17 @@ MultiGpuPlotPipeline::MultiGpuPlotPipeline(
                 + std::to_string(i) + " has null queue pointer.");
         }
     }
-    xs_phase_d_xs_.assign(shards_.size(), nullptr);
+    xs_phase_d_xs_.resize(shards_.size());
     xs_phase_count_.assign(shards_.size(), 0);
-    t1_phase_d_mi_.assign(shards_.size(), nullptr);
-    t1_phase_d_meta_.assign(shards_.size(), nullptr);
+    t1_phase_d_mi_.resize(shards_.size());
+    t1_phase_d_meta_.resize(shards_.size());
     t1_phase_count_.assign(shards_.size(), 0);
-    t2_phase_d_mi_.assign(shards_.size(), nullptr);
-    t2_phase_d_meta_.assign(shards_.size(), nullptr);
-    t2_phase_d_xbits_.assign(shards_.size(), nullptr);
+    t2_phase_d_mi_.resize(shards_.size());
+    t2_phase_d_meta_.resize(shards_.size());
+    t2_phase_d_xbits_.resize(shards_.size());
     t2_phase_count_.assign(shards_.size(), 0);
-    t3_phase_d_frags_.assign(shards_.size(), nullptr);
+    t3_phase_d_frags_.resize(shards_.size());
     t3_phase_count_.assign(shards_.size(), 0);
-}
-
-MultiGpuPlotPipeline::~MultiGpuPlotPipeline()
-{
-    free_phase_outputs();
-}
-
-void MultiGpuPlotPipeline::free_phase_outputs()
-{
-    for (std::size_t k = 0; k < shards_.size(); ++k) {
-        if (xs_phase_d_xs_[k]) {
-            sycl::free(xs_phase_d_xs_[k], *shards_[k].queue);
-            xs_phase_d_xs_[k] = nullptr;
-        }
-        if (t1_phase_d_mi_[k]) {
-            sycl::free(t1_phase_d_mi_[k], *shards_[k].queue);
-            t1_phase_d_mi_[k] = nullptr;
-        }
-        if (t1_phase_d_meta_[k]) {
-            sycl::free(t1_phase_d_meta_[k], *shards_[k].queue);
-            t1_phase_d_meta_[k] = nullptr;
-        }
-        if (t2_phase_d_mi_[k]) {
-            sycl::free(t2_phase_d_mi_[k], *shards_[k].queue);
-            t2_phase_d_mi_[k] = nullptr;
-        }
-        if (t2_phase_d_meta_[k]) {
-            sycl::free(t2_phase_d_meta_[k], *shards_[k].queue);
-            t2_phase_d_meta_[k] = nullptr;
-        }
-        if (t2_phase_d_xbits_[k]) {
-            sycl::free(t2_phase_d_xbits_[k], *shards_[k].queue);
-            t2_phase_d_xbits_[k] = nullptr;
-        }
-        if (t3_phase_d_frags_[k]) {
-            sycl::free(t3_phase_d_frags_[k], *shards_[k].queue);
-            t3_phase_d_frags_[k] = nullptr;
-        }
-    }
-    if (h_fragments_) {
-        sycl::free(h_fragments_, *shards_[0].queue);
-        h_fragments_     = nullptr;
-        fragments_count_ = 0;
-    }
 }
 
 void MultiGpuPlotPipeline::run()
@@ -370,8 +229,22 @@ void MultiGpuPlotPipeline::run()
     run_through(Phase::Fragment);
 }
 
-void MultiGpuPlotPipeline::run_through(Phase phase)
+void MultiGpuPlotPipeline::clear_outputs() noexcept
 {
+    for (std::size_t s = 0; s < shards_.size(); ++s) {
+        xs_phase_d_xs_[s].reset();
+        t1_phase_d_mi_[s].reset(); t1_phase_d_meta_[s].reset();
+        t2_phase_d_mi_[s].reset(); t2_phase_d_meta_[s].reset(); t2_phase_d_xbits_[s].reset();
+        t3_phase_d_frags_[s].reset();
+        xs_phase_count_[s] = t1_phase_count_[s] = t2_phase_count_[s] = t3_phase_count_[s] = 0;
+    }
+    h_fragments_.reset();
+    fragments_count_ = 0;
+}
+
+void MultiGpuPlotPipeline::run_through(Phase phase) try
+{
+    clear_outputs();
     ActiveGpuOutput active("*");
     // Phase-wall timing — --phase-timing on mirrors GpuPipeline's
     // single-GPU breakdown so users can compare sharded vs single
@@ -449,6 +322,15 @@ void MultiGpuPlotPipeline::run_through(Phase phase)
     report();
     subphase_records_ = nullptr;
 }
+catch (...)
+{
+    subphase_records_ = nullptr;
+    for (auto const& shard : shards_) try { sycl_backend::finish_queue(*shard.queue); } catch (...) {}
+    clear_outputs();
+    // A failed phase can leave a large replica cached past its scheduled release.
+    for (auto const& shard : shards_) if (shard.pool) shard.pool->clear();
+    throw;
+}
 
 void MultiGpuPlotPipeline::run_xs_phase_impl()
 {
@@ -462,10 +344,10 @@ void MultiGpuPlotPipeline::run_xs_phase_impl()
     // the position range [k*total_xs/N, (k+1)*total_xs/N). Outputs
     // land in per-shard u32 keys/vals scratch on the shard's device.
     auto const t_xs_gen = sub_begin();
-    std::vector<std::uint32_t*> d_keys_in (N, nullptr);
-    std::vector<std::uint32_t*> d_vals_in (N, nullptr);
-    std::vector<std::uint32_t*> d_keys_out(N, nullptr);
-    std::vector<std::uint32_t*> d_vals_out(N, nullptr);
+    std::vector<ShardUsm<std::uint32_t>> d_keys_in (N);
+    std::vector<ShardUsm<std::uint32_t>> d_vals_in (N);
+    std::vector<ShardUsm<std::uint32_t>> d_keys_out(N);
+    std::vector<ShardUsm<std::uint32_t>> d_vals_out(N);
     std::vector<std::uint64_t>  shard_in_count(N, 0);
 
     // Per-shard scratch capacity. The d_keys_in/d_vals_in (and matching
@@ -493,6 +375,7 @@ void MultiGpuPlotPipeline::run_xs_phase_impl()
     std::uint64_t const out_cap_share = (total_xs + N - 1) / N;
     std::uint64_t const out_cap       = out_cap_share + out_cap_share / 4 + 1024;
 
+    DrainShardQueuesOnError xs_guard(shards_);
     auto const xs_partition = compute_position_partition(shards_, total_xs);
     std::vector<std::uint64_t> shard_caps(N, 0);
 
@@ -506,14 +389,14 @@ void MultiGpuPlotPipeline::run_xs_phase_impl()
         shard_caps[s] = std::max(out_cap, in_cap_with_slack);
 
         sycl::queue& q = *shards_[s].queue;
-        d_keys_in [s] = sycl::malloc_device<std::uint32_t>(shard_caps[s], q);
-        d_vals_in [s] = sycl::malloc_device<std::uint32_t>(shard_caps[s], q);
-        d_keys_out[s] = sycl::malloc_device<std::uint32_t>(shard_caps[s], q);
-        d_vals_out[s] = sycl::malloc_device<std::uint32_t>(shard_caps[s], q);
+        d_keys_in [s] = allocate_shard_usm<std::uint32_t>(shard_caps[s], q, "Xs sort buffer");
+        d_vals_in [s] = allocate_shard_usm<std::uint32_t>(shard_caps[s], q, "Xs sort buffer");
+        d_keys_out[s] = allocate_shard_usm<std::uint32_t>(shard_caps[s], q, "Xs sort buffer");
+        d_vals_out[s] = allocate_shard_usm<std::uint32_t>(shard_caps[s], q, "Xs sort buffer");
 
         if (c > 0) {
             launch_xs_gen_range(
-                xs_keys, d_keys_in[s], d_vals_in[s],
+                xs_keys, d_keys_in[s].get(), d_vals_in[s].get(),
                 pos_begin, pos_end, k, xs_xor_const, q);
         }
     }
@@ -528,11 +411,11 @@ void MultiGpuPlotPipeline::run_xs_phase_impl()
     std::vector<DistributedSortPairsShard> sort_shards(N);
     for (std::size_t s = 0; s < N; ++s) {
         sort_shards[s].queue        = shards_[s].queue;
-        sort_shards[s].keys_in      = d_keys_in[s];
-        sort_shards[s].vals_in      = d_vals_in[s];
+        sort_shards[s].keys_in      = d_keys_in[s].get();
+        sort_shards[s].vals_in      = d_vals_in[s].get();
         sort_shards[s].count        = shard_in_count[s];
-        sort_shards[s].keys_out     = d_keys_out[s];
-        sort_shards[s].vals_out     = d_vals_out[s];
+        sort_shards[s].keys_out     = d_keys_out[s].get();
+        sort_shards[s].vals_out     = d_vals_out[s].get();
         sort_shards[s].out_capacity = shard_caps[s];
         sort_shards[s].out_count    = 0;
         sort_shards[s].pool         = shards_[s].pool;
@@ -540,13 +423,12 @@ void MultiGpuPlotPipeline::run_xs_phase_impl()
     std::size_t scratch_bytes = 0;
     launch_sort_pairs_u32_u32_distributed(
         nullptr, scratch_bytes, sort_shards, /*begin_bit=*/0, /*end_bit=*/k, transport());
-    void* d_scratch = scratch_bytes
-        ? sycl::malloc_device(scratch_bytes, *shards_[0].queue)
-        : nullptr;
+    auto d_scratch = allocate_shard_usm<void>(scratch_bytes, *shards_[0].queue, "distributed sort scratch");
+    DrainShardQueuesOnError sort_guard(shards_);
     launch_sort_pairs_u32_u32_distributed(
-        d_scratch ? d_scratch : reinterpret_cast<void*>(std::uintptr_t{1}),
+        d_scratch ? d_scratch.get() : reinterpret_cast<void*>(std::uintptr_t{1}),
         scratch_bytes, sort_shards, /*begin_bit=*/0, /*end_bit=*/k, transport());
-    if (d_scratch) sycl::free(d_scratch, *shards_[0].queue);
+    if (d_scratch) { shards_[0].queue->wait(); d_scratch.reset(); }
     sub_end("xs.sort", t_xs_sort);
 
     // Step 3 — per-shard launch_xs_pack into a packed XsCandidateGpu
@@ -560,24 +442,14 @@ void MultiGpuPlotPipeline::run_xs_phase_impl()
         if (c == 0) {
             xs_phase_d_xs_[s] = nullptr;
         } else {
-            xs_phase_d_xs_[s] = sycl::malloc_device<XsCandidateGpu>(c, q);
+            xs_phase_d_xs_[s] = allocate_shard_usm<XsCandidateGpu>(c, q, "packed Xs");
             launch_xs_pack(
                 sort_shards[s].keys_out, sort_shards[s].vals_out,
-                xs_phase_d_xs_[s], c, q);
+                xs_phase_d_xs_[s].get(), c, q);
         }
     }
     for (std::size_t s = 0; s < N; ++s) shards_[s].queue->wait();
     sub_end("xs.pack", t_xs_pack);
-
-    // Free intermediate u32 keys/vals — only the packed XsCandidateGpu
-    // output survives into Phase 2.3.
-    for (std::size_t s = 0; s < N; ++s) {
-        sycl::queue& q = *shards_[s].queue;
-        sycl::free(d_keys_in [s], q);
-        sycl::free(d_vals_in [s], q);
-        sycl::free(d_keys_out[s], q);
-        sycl::free(d_vals_out[s], q);
-    }
 
     // Sanity: total post-sort count must equal total_xs (no items
     // lost in the bucket scatter).
@@ -654,7 +526,7 @@ void MultiGpuPlotPipeline::run_t1_phase()
 
     // Allocate destination buffers (one full-Xs replica per shard) up
     // front so we can stream into them in parallel below.
-    std::vector<SyclDevicePtr<XsCandidateGpu>> d_full_xs(N);
+    std::vector<ShardUsm<XsCandidateGpu>> d_full_xs(N);
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
         d_full_xs[s] = pool_or_alloc<XsCandidateGpu>(
@@ -670,6 +542,7 @@ void MultiGpuPlotPipeline::run_t1_phase()
         // backend resolves cross-device pointers via cudaMemcpyPeerAsync;
         // single-context (e.g. all-shards-on-one-device parity tests)
         // collapses to a same-device copy. Skips the host bounce entirely.
+        DrainShardQueuesOnError transfer_guard(shards_);
         std::vector<sycl::event> evts;
         evts.reserve(N * N);
         for (std::size_t r = 0; r < N; ++r) {
@@ -678,7 +551,7 @@ void MultiGpuPlotPipeline::run_t1_phase()
                 std::uint64_t const c = xs_phase_count_[s];
                 if (c == 0) continue;
                 evts.push_back(q.memcpy(
-                    d_full_xs[r].get() + shard_off[s], xs_phase_d_xs_[s],
+                    d_full_xs[r].get() + shard_off[s], xs_phase_d_xs_[s].get(),
                     sizeof(XsCandidateGpu) * c));
             }
         }
@@ -698,22 +571,22 @@ void MultiGpuPlotPipeline::run_t1_phase()
         // so consecutive plots (and the next match phase) reuse the
         // page-locked range.
         XsCandidateGpu* h_full_ptr = nullptr;
-        SyclHostPtr<XsCandidateGpu> h_full_owned;
+        ShardUsm<XsCandidateGpu> h_full_owned;
         if (shards_[0].pool) {
             h_full_ptr = shards_[0].pool->ensure_host<XsCandidateGpu>(
                 "h_bounce_xs", total_xs);
         } else {
-            h_full_owned = sycl_alloc_host_owned<XsCandidateGpu>(
-                total_xs, alloc_q);
+            h_full_owned = allocate_shard_usm<XsCandidateGpu>(total_xs, alloc_q, "shard pinned host", true);
             h_full_ptr = h_full_owned.get();
         }
 
+        DrainShardQueuesOnError transfer_guard(shards_);
         std::vector<sycl::event> d2h(N);
         for (std::size_t s = 0; s < N; ++s) {
             std::uint64_t const c = xs_phase_count_[s];
             if (c == 0) continue;
             d2h[s] = shards_[s].queue->memcpy(
-                h_full_ptr + shard_off[s], xs_phase_d_xs_[s],
+                h_full_ptr + shard_off[s], xs_phase_d_xs_[s].get(),
                 sizeof(XsCandidateGpu) * c);
         }
 
@@ -739,10 +612,7 @@ void MultiGpuPlotPipeline::run_t1_phase()
     // d_full_xs holds the same data on every shard. Free them now to
     // recover memory before T1 staging allocations.
     for (std::size_t s = 0; s < N; ++s) {
-        if (xs_phase_d_xs_[s]) {
-            sycl::free(xs_phase_d_xs_[s], *shards_[s].queue);
-            xs_phase_d_xs_[s] = nullptr;
-        }
+        xs_phase_d_xs_[s].reset();
     }
 
     sub_end("t1.replicate", t_t1_replicate);
@@ -786,22 +656,23 @@ void MultiGpuPlotPipeline::run_t1_phase()
         t1_cap[s] = std::max(match_cap, t1_uniform_share);
     }
 
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t1_meta_unsorted(N);
-    std::vector<SyclDevicePtr<std::uint32_t>> d_t1_mi_unsorted  (N);
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t1_count        (N);
-    std::vector<SyclDeviceVoid>               d_t1_temp         (N);
+    std::vector<ShardUsm<std::uint64_t>> d_t1_meta_unsorted(N);
+    std::vector<ShardUsm<std::uint32_t>> d_t1_mi_unsorted  (N);
+    std::vector<ShardUsm<std::uint64_t>> d_t1_count        (N);
+    std::vector<ShardUsm<void>>               d_t1_temp         (N);
+    DrainShardQueuesOnError match_guard(shards_);
 
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
-        d_t1_meta_unsorted[s] = sycl_alloc_device_owned<std::uint64_t>(t1_cap[s], q);
-        d_t1_mi_unsorted  [s] = sycl_alloc_device_owned<std::uint32_t>(t1_cap[s], q);
-        d_t1_count        [s] = sycl_alloc_device_owned<std::uint64_t>(1, q);
+        d_t1_meta_unsorted[s] = allocate_shard_usm<std::uint64_t>(t1_cap[s], q, "shard match buffer");
+        d_t1_mi_unsorted  [s] = allocate_shard_usm<std::uint32_t>(t1_cap[s], q, "shard match buffer");
+        d_t1_count        [s] = allocate_shard_usm<std::uint64_t>(1, q, "shard match buffer");
 
         std::size_t tb = 0;
         launch_t1_match_prepare(entry_.plot_id.data(), t1p,
             d_full_xs[s].get(), total_xs,
             d_t1_count[s].get(), nullptr, &tb, q);
-        d_t1_temp[s] = SyclDeviceVoid(&q, sycl::malloc_device(tb, q));
+        d_t1_temp[s] = allocate_shard_usm<void>(tb, q, "shard match scratch");
         launch_t1_match_prepare(entry_.plot_id.data(), t1p,
             d_full_xs[s].get(), total_xs,
             d_t1_count[s].get(), d_t1_temp[s].get(), &tb, q);
@@ -821,6 +692,7 @@ void MultiGpuPlotPipeline::run_t1_phase()
     // Pull the N shard counts in one batch — submit all then drain.
     std::vector<std::uint64_t> shard_count(N, 0);
     {
+        DrainShardQueuesOnError count_guard(shards_);
         std::vector<sycl::event> cnt_evts(N);
         for (std::size_t s = 0; s < N; ++s) {
             cnt_evts[s] = shards_[s].queue->memcpy(
@@ -863,12 +735,12 @@ void MultiGpuPlotPipeline::run_t1_phase()
 
     std::uint64_t const t1_per_shard_share = (t1_total + N - 1) / N;
     std::uint64_t const sort_cap = t1_per_shard_share + t1_per_shard_share / 4 + 1024;
-    std::vector<SyclDevicePtr<std::uint32_t>> d_t1_mi_sorted  (N);
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t1_meta_sorted(N);
+    std::vector<ShardUsm<std::uint32_t>> d_t1_mi_sorted  (N);
+    std::vector<ShardUsm<std::uint64_t>> d_t1_meta_sorted(N);
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
-        d_t1_mi_sorted  [s] = sycl_alloc_device_owned<std::uint32_t>(sort_cap, q);
-        d_t1_meta_sorted[s] = sycl_alloc_device_owned<std::uint64_t>(sort_cap, q);
+        d_t1_mi_sorted  [s] = allocate_shard_usm<std::uint32_t>(sort_cap, q, "shard match buffer");
+        d_t1_meta_sorted[s] = allocate_shard_usm<std::uint64_t>(sort_cap, q, "shard match buffer");
     }
 
     std::vector<DistributedSortPairsU32U64Shard> sort_shards(N);
@@ -887,15 +759,12 @@ void MultiGpuPlotPipeline::run_t1_phase()
     std::size_t scratch_bytes = 0;
     launch_sort_pairs_u32_u64_distributed(
         nullptr, scratch_bytes, sort_shards, /*begin_bit=*/0, /*end_bit=*/k, transport());
-    SyclDeviceVoid d_scratch;
-    if (scratch_bytes) {
-        d_scratch = SyclDeviceVoid(shards_[0].queue,
-            sycl::malloc_device(scratch_bytes, *shards_[0].queue));
-    }
+    auto d_scratch = allocate_shard_usm<void>(scratch_bytes, *shards_[0].queue, "distributed sort scratch");
+    DrainShardQueuesOnError sort_guard(shards_);
     launch_sort_pairs_u32_u64_distributed(
-        d_scratch.get() ? d_scratch.get() : reinterpret_cast<void*>(std::uintptr_t{1}),
+        d_scratch ? d_scratch.get() : reinterpret_cast<void*>(std::uintptr_t{1}),
         scratch_bytes, sort_shards, /*begin_bit=*/0, /*end_bit=*/k, transport());
-    d_scratch.reset();
+    if (d_scratch) { shards_[0].queue->wait(); d_scratch.reset(); }
 
     // Early-free the unsorted scratch — the distributed sort already
     // wrote the result into d_t1_*_sorted.
@@ -905,10 +774,10 @@ void MultiGpuPlotPipeline::run_t1_phase()
     }
 
     // Hand off ownership of the sorted buffers to the phase-output
-    // member vectors (managed by free_phase_outputs from now on).
+    // member vectors.
     for (std::size_t s = 0; s < N; ++s) {
-        t1_phase_d_mi_  [s] = d_t1_mi_sorted  [s].release();
-        t1_phase_d_meta_[s] = d_t1_meta_sorted[s].release();
+        t1_phase_d_mi_  [s] = std::move(d_t1_mi_sorted  [s]);
+        t1_phase_d_meta_[s] = std::move(d_t1_meta_sorted[s]);
         t1_phase_count_ [s] = sort_shards[s].out_count;
     }
     sub_end("t1.sort", t_t1_sort);
@@ -983,8 +852,8 @@ void MultiGpuPlotPipeline::run_t2_phase()
         }
     }
 
-    std::vector<SyclDevicePtr<std::uint32_t>> d_full_mi  (N);
-    std::vector<SyclDevicePtr<std::uint64_t>> d_full_meta(N);
+    std::vector<ShardUsm<std::uint32_t>> d_full_mi  (N);
+    std::vector<ShardUsm<std::uint64_t>> d_full_meta(N);
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
         d_full_mi  [s] = pool_or_alloc<std::uint32_t>(
@@ -997,6 +866,7 @@ void MultiGpuPlotPipeline::run_t2_phase()
 
     if (opts_.prefer_peer_copy) {
         // Peer-copy: per receiver, fan-in N D2D memcpys per stream.
+        DrainShardQueuesOnError transfer_guard(shards_);
         std::vector<sycl::event> evts;
         evts.reserve(N * N * 2);
         for (std::size_t r = 0; r < N; ++r) {
@@ -1005,10 +875,10 @@ void MultiGpuPlotPipeline::run_t2_phase()
                 std::uint64_t const c = t1_phase_count_[s];
                 if (c == 0) continue;
                 evts.push_back(q.memcpy(
-                    d_full_mi  [r].get() + shard_off[s], t1_phase_d_mi_[s],
+                    d_full_mi  [r].get() + shard_off[s], t1_phase_d_mi_[s].get(),
                     c * sizeof(std::uint32_t)));
                 evts.push_back(q.memcpy(
-                    d_full_meta[r].get() + shard_off[s], t1_phase_d_meta_[s],
+                    d_full_meta[r].get() + shard_off[s], t1_phase_d_meta_[s].get(),
                     c * sizeof(std::uint64_t)));
             }
         }
@@ -1016,32 +886,33 @@ void MultiGpuPlotPipeline::run_t2_phase()
     } else {
         std::uint32_t* h_mi   = nullptr;
         std::uint64_t* h_meta = nullptr;
-        SyclHostPtr<std::uint32_t> h_mi_owned;
-        SyclHostPtr<std::uint64_t> h_meta_owned;
+        ShardUsm<std::uint32_t> h_mi_owned;
+        ShardUsm<std::uint64_t> h_meta_owned;
         if (shards_[0].pool) {
             h_mi   = shards_[0].pool->ensure_host<std::uint32_t>(
                 "h_bounce_mi",   t1_total);
             h_meta = shards_[0].pool->ensure_host<std::uint64_t>(
                 "h_bounce_meta", t1_total);
         } else {
-            h_mi_owned   = sycl_alloc_host_owned<std::uint32_t>(t1_total, alloc_q);
-            h_meta_owned = sycl_alloc_host_owned<std::uint64_t>(t1_total, alloc_q);
+            h_mi_owned   = allocate_shard_usm<std::uint32_t>(t1_total, alloc_q, "shard pinned host", true);
+            h_meta_owned = allocate_shard_usm<std::uint64_t>(t1_total, alloc_q, "shard pinned host", true);
             h_mi   = h_mi_owned.get();
             h_meta = h_meta_owned.get();
         }
 
         // D2H — submit per-source pulls concurrently. No drain;
         // per-(receiver, source) H2Ds below chain on each d2h_*[s].
+        DrainShardQueuesOnError transfer_guard(shards_);
         std::vector<sycl::event> d2h_mi(N);
         std::vector<sycl::event> d2h_meta(N);
         for (std::size_t s = 0; s < N; ++s) {
             std::uint64_t const c = t1_phase_count_[s];
             if (c == 0) continue;
             d2h_mi  [s] = shards_[s].queue->memcpy(
-                h_mi   + shard_off[s], t1_phase_d_mi_[s],
+                h_mi   + shard_off[s], t1_phase_d_mi_[s].get(),
                 c * sizeof(std::uint32_t));
             d2h_meta[s] = shards_[s].queue->memcpy(
-                h_meta + shard_off[s], t1_phase_d_meta_[s],
+                h_meta + shard_off[s], t1_phase_d_meta_[s].get(),
                 c * sizeof(std::uint64_t));
         }
 
@@ -1075,14 +946,8 @@ void MultiGpuPlotPipeline::run_t2_phase()
 
     // The bucket-partitioned T1 outputs are no longer needed.
     for (std::size_t s = 0; s < N; ++s) {
-        if (t1_phase_d_mi_[s]) {
-            sycl::free(t1_phase_d_mi_[s], *shards_[s].queue);
-            t1_phase_d_mi_[s] = nullptr;
-        }
-        if (t1_phase_d_meta_[s]) {
-            sycl::free(t1_phase_d_meta_[s], *shards_[s].queue);
-            t1_phase_d_meta_[s] = nullptr;
-        }
+        t1_phase_d_mi_[s].reset();
+        t1_phase_d_meta_[s].reset();
     }
 
     sub_end("t2.replicate", t_t2_replicate);
@@ -1109,24 +974,25 @@ void MultiGpuPlotPipeline::run_t2_phase()
         t2_cap[s] = std::max(match_cap, t2_uniform_share);
     }
 
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t2_meta_unsorted (N);
-    std::vector<SyclDevicePtr<std::uint32_t>> d_t2_mi_unsorted   (N);
-    std::vector<SyclDevicePtr<std::uint32_t>> d_t2_xbits_unsorted(N);
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t2_count         (N);
-    std::vector<SyclDeviceVoid>               d_t2_temp          (N);
+    std::vector<ShardUsm<std::uint64_t>> d_t2_meta_unsorted (N);
+    std::vector<ShardUsm<std::uint32_t>> d_t2_mi_unsorted   (N);
+    std::vector<ShardUsm<std::uint32_t>> d_t2_xbits_unsorted(N);
+    std::vector<ShardUsm<std::uint64_t>> d_t2_count         (N);
+    std::vector<ShardUsm<void>>               d_t2_temp          (N);
+    DrainShardQueuesOnError match_guard(shards_);
 
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
-        d_t2_meta_unsorted [s] = sycl_alloc_device_owned<std::uint64_t>(t2_cap[s], q);
-        d_t2_mi_unsorted   [s] = sycl_alloc_device_owned<std::uint32_t>(t2_cap[s], q);
-        d_t2_xbits_unsorted[s] = sycl_alloc_device_owned<std::uint32_t>(t2_cap[s], q);
-        d_t2_count         [s] = sycl_alloc_device_owned<std::uint64_t>(1, q);
+        d_t2_meta_unsorted [s] = allocate_shard_usm<std::uint64_t>(t2_cap[s], q, "shard match buffer");
+        d_t2_mi_unsorted   [s] = allocate_shard_usm<std::uint32_t>(t2_cap[s], q, "shard match buffer");
+        d_t2_xbits_unsorted[s] = allocate_shard_usm<std::uint32_t>(t2_cap[s], q, "shard match buffer");
+        d_t2_count         [s] = allocate_shard_usm<std::uint64_t>(1, q, "shard match buffer");
 
         std::size_t tb = 0;
         launch_t2_match_prepare(entry_.plot_id.data(), t2p,
             d_full_mi[s].get(), t1_total,
             d_t2_count[s].get(), nullptr, &tb, q);
-        d_t2_temp[s] = SyclDeviceVoid(&q, sycl::malloc_device(tb, q));
+        d_t2_temp[s] = allocate_shard_usm<void>(tb, q, "shard match scratch");
         launch_t2_match_prepare(entry_.plot_id.data(), t2p,
             d_full_mi[s].get(), t1_total,
             d_t2_count[s].get(), d_t2_temp[s].get(), &tb, q);
@@ -1145,6 +1011,7 @@ void MultiGpuPlotPipeline::run_t2_phase()
 
     std::vector<std::uint64_t> shard_count(N, 0);
     {
+        DrainShardQueuesOnError count_guard(shards_);
         std::vector<sycl::event> cnt_evts(N);
         for (std::size_t s = 0; s < N; ++s) {
             cnt_evts[s] = shards_[s].queue->memcpy(
@@ -1185,14 +1052,14 @@ void MultiGpuPlotPipeline::run_t2_phase()
 
     std::uint64_t const t2_per_shard_share = (t2_total + N - 1) / N;
     std::uint64_t const sort_cap = t2_per_shard_share + t2_per_shard_share / 4 + 1024;
-    std::vector<SyclDevicePtr<std::uint32_t>> d_t2_mi_sorted   (N);
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t2_meta_sorted (N);
-    std::vector<SyclDevicePtr<std::uint32_t>> d_t2_xbits_sorted(N);
+    std::vector<ShardUsm<std::uint32_t>> d_t2_mi_sorted   (N);
+    std::vector<ShardUsm<std::uint64_t>> d_t2_meta_sorted (N);
+    std::vector<ShardUsm<std::uint32_t>> d_t2_xbits_sorted(N);
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
-        d_t2_mi_sorted   [s] = sycl_alloc_device_owned<std::uint32_t>(sort_cap, q);
-        d_t2_meta_sorted [s] = sycl_alloc_device_owned<std::uint64_t>(sort_cap, q);
-        d_t2_xbits_sorted[s] = sycl_alloc_device_owned<std::uint32_t>(sort_cap, q);
+        d_t2_mi_sorted   [s] = allocate_shard_usm<std::uint32_t>(sort_cap, q, "shard match buffer");
+        d_t2_meta_sorted [s] = allocate_shard_usm<std::uint64_t>(sort_cap, q, "shard match buffer");
+        d_t2_xbits_sorted[s] = allocate_shard_usm<std::uint32_t>(sort_cap, q, "shard match buffer");
     }
 
     std::vector<DistributedSortPairsU32U64U32Shard> sort_shards(N);
@@ -1213,15 +1080,12 @@ void MultiGpuPlotPipeline::run_t2_phase()
     std::size_t scratch_bytes = 0;
     launch_sort_pairs_u32_u64u32_distributed(
         nullptr, scratch_bytes, sort_shards, /*begin_bit=*/0, /*end_bit=*/k, transport());
-    SyclDeviceVoid d_scratch;
-    if (scratch_bytes) {
-        d_scratch = SyclDeviceVoid(shards_[0].queue,
-            sycl::malloc_device(scratch_bytes, *shards_[0].queue));
-    }
+    auto d_scratch = allocate_shard_usm<void>(scratch_bytes, *shards_[0].queue, "distributed sort scratch");
+    DrainShardQueuesOnError sort_guard(shards_);
     launch_sort_pairs_u32_u64u32_distributed(
-        d_scratch.get() ? d_scratch.get() : reinterpret_cast<void*>(std::uintptr_t{1}),
+        d_scratch ? d_scratch.get() : reinterpret_cast<void*>(std::uintptr_t{1}),
         scratch_bytes, sort_shards, /*begin_bit=*/0, /*end_bit=*/k, transport());
-    d_scratch.reset();
+    if (d_scratch) { shards_[0].queue->wait(); d_scratch.reset(); }
 
     for (std::size_t s = 0; s < N; ++s) {
         d_t2_mi_unsorted   [s].reset();
@@ -1230,9 +1094,9 @@ void MultiGpuPlotPipeline::run_t2_phase()
     }
 
     for (std::size_t s = 0; s < N; ++s) {
-        t2_phase_d_mi_   [s] = d_t2_mi_sorted   [s].release();
-        t2_phase_d_meta_ [s] = d_t2_meta_sorted [s].release();
-        t2_phase_d_xbits_[s] = d_t2_xbits_sorted[s].release();
+        t2_phase_d_mi_   [s] = std::move(d_t2_mi_sorted   [s]);
+        t2_phase_d_meta_ [s] = std::move(d_t2_meta_sorted [s]);
+        t2_phase_d_xbits_[s] = std::move(d_t2_xbits_sorted[s]);
         t2_phase_count_  [s] = sort_shards[s].out_count;
     }
     sub_end("t2.sort", t_t2_sort);
@@ -1304,9 +1168,9 @@ void MultiGpuPlotPipeline::run_t3_phase()
         }
     }
 
-    std::vector<SyclDevicePtr<std::uint32_t>> d_full_mi   (N);
-    std::vector<SyclDevicePtr<std::uint64_t>> d_full_meta (N);
-    std::vector<SyclDevicePtr<std::uint32_t>> d_full_xbits(N);
+    std::vector<ShardUsm<std::uint32_t>> d_full_mi   (N);
+    std::vector<ShardUsm<std::uint64_t>> d_full_meta (N);
+    std::vector<ShardUsm<std::uint32_t>> d_full_xbits(N);
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
         d_full_mi   [s] = pool_or_alloc<std::uint32_t>(
@@ -1320,6 +1184,7 @@ void MultiGpuPlotPipeline::run_t3_phase()
     sycl::queue& alloc_q = *shards_[0].queue;
 
     if (opts_.prefer_peer_copy) {
+        DrainShardQueuesOnError transfer_guard(shards_);
         std::vector<sycl::event> evts;
         evts.reserve(N * N * 3);
         for (std::size_t r = 0; r < N; ++r) {
@@ -1328,13 +1193,13 @@ void MultiGpuPlotPipeline::run_t3_phase()
                 std::uint64_t const c = t2_phase_count_[s];
                 if (c == 0) continue;
                 evts.push_back(q.memcpy(
-                    d_full_mi   [r].get() + shard_off[s], t2_phase_d_mi_[s],
+                    d_full_mi   [r].get() + shard_off[s], t2_phase_d_mi_[s].get(),
                     c * sizeof(std::uint32_t)));
                 evts.push_back(q.memcpy(
-                    d_full_meta [r].get() + shard_off[s], t2_phase_d_meta_[s],
+                    d_full_meta [r].get() + shard_off[s], t2_phase_d_meta_[s].get(),
                     c * sizeof(std::uint64_t)));
                 evts.push_back(q.memcpy(
-                    d_full_xbits[r].get() + shard_off[s], t2_phase_d_xbits_[s],
+                    d_full_xbits[r].get() + shard_off[s], t2_phase_d_xbits_[s].get(),
                     c * sizeof(std::uint32_t)));
             }
         }
@@ -1343,9 +1208,9 @@ void MultiGpuPlotPipeline::run_t3_phase()
         std::uint32_t* h_mi    = nullptr;
         std::uint64_t* h_meta  = nullptr;
         std::uint32_t* h_xbits = nullptr;
-        SyclHostPtr<std::uint32_t> h_mi_owned;
-        SyclHostPtr<std::uint64_t> h_meta_owned;
-        SyclHostPtr<std::uint32_t> h_xbits_owned;
+        ShardUsm<std::uint32_t> h_mi_owned;
+        ShardUsm<std::uint64_t> h_meta_owned;
+        ShardUsm<std::uint32_t> h_xbits_owned;
         if (shards_[0].pool) {
             h_mi    = shards_[0].pool->ensure_host<std::uint32_t>(
                 "h_bounce_mi",    t2_total);
@@ -1354,9 +1219,9 @@ void MultiGpuPlotPipeline::run_t3_phase()
             h_xbits = shards_[0].pool->ensure_host<std::uint32_t>(
                 "h_bounce_xbits", t2_total);
         } else {
-            h_mi_owned    = sycl_alloc_host_owned<std::uint32_t>(t2_total, alloc_q);
-            h_meta_owned  = sycl_alloc_host_owned<std::uint64_t>(t2_total, alloc_q);
-            h_xbits_owned = sycl_alloc_host_owned<std::uint32_t>(t2_total, alloc_q);
+            h_mi_owned    = allocate_shard_usm<std::uint32_t>(t2_total, alloc_q, "shard pinned host", true);
+            h_meta_owned  = allocate_shard_usm<std::uint64_t>(t2_total, alloc_q, "shard pinned host", true);
+            h_xbits_owned = allocate_shard_usm<std::uint32_t>(t2_total, alloc_q, "shard pinned host", true);
             h_mi    = h_mi_owned.get();
             h_meta  = h_meta_owned.get();
             h_xbits = h_xbits_owned.get();
@@ -1364,6 +1229,7 @@ void MultiGpuPlotPipeline::run_t3_phase()
 
         // D2H — submit per-source pulls concurrently. No drain;
         // per-(receiver, source) H2Ds below chain on each d2h_*[s].
+        DrainShardQueuesOnError transfer_guard(shards_);
         std::vector<sycl::event> d2h_mi(N);
         std::vector<sycl::event> d2h_meta(N);
         std::vector<sycl::event> d2h_xbits(N);
@@ -1371,13 +1237,13 @@ void MultiGpuPlotPipeline::run_t3_phase()
             std::uint64_t const c = t2_phase_count_[s];
             if (c == 0) continue;
             d2h_mi   [s] = shards_[s].queue->memcpy(
-                h_mi    + shard_off[s], t2_phase_d_mi_[s],
+                h_mi    + shard_off[s], t2_phase_d_mi_[s].get(),
                 c * sizeof(std::uint32_t));
             d2h_meta [s] = shards_[s].queue->memcpy(
-                h_meta  + shard_off[s], t2_phase_d_meta_[s],
+                h_meta  + shard_off[s], t2_phase_d_meta_[s].get(),
                 c * sizeof(std::uint64_t));
             d2h_xbits[s] = shards_[s].queue->memcpy(
-                h_xbits + shard_off[s], t2_phase_d_xbits_[s],
+                h_xbits + shard_off[s], t2_phase_d_xbits_[s].get(),
                 c * sizeof(std::uint32_t));
         }
 
@@ -1413,18 +1279,9 @@ void MultiGpuPlotPipeline::run_t3_phase()
 
     // The bucket-partitioned T2 outputs are no longer needed.
     for (std::size_t s = 0; s < N; ++s) {
-        if (t2_phase_d_mi_[s]) {
-            sycl::free(t2_phase_d_mi_[s], *shards_[s].queue);
-            t2_phase_d_mi_[s] = nullptr;
-        }
-        if (t2_phase_d_meta_[s]) {
-            sycl::free(t2_phase_d_meta_[s], *shards_[s].queue);
-            t2_phase_d_meta_[s] = nullptr;
-        }
-        if (t2_phase_d_xbits_[s]) {
-            sycl::free(t2_phase_d_xbits_[s], *shards_[s].queue);
-            t2_phase_d_xbits_[s] = nullptr;
-        }
+        t2_phase_d_mi_[s].reset();
+        t2_phase_d_meta_[s].reset();
+        t2_phase_d_xbits_[s].reset();
     }
 
     sub_end("t3.replicate", t_t3_replicate);
@@ -1450,20 +1307,21 @@ void MultiGpuPlotPipeline::run_t3_phase()
         t3_cap[s] = std::max(match_cap, t3_uniform_share);
     }
 
-    std::vector<SyclDevicePtr<T3PairingGpu>>  d_t3_unsorted(N);
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t3_count   (N);
-    std::vector<SyclDeviceVoid>               d_t3_temp    (N);
+    std::vector<ShardUsm<T3PairingGpu>>  d_t3_unsorted(N);
+    std::vector<ShardUsm<std::uint64_t>> d_t3_count   (N);
+    std::vector<ShardUsm<void>>               d_t3_temp    (N);
+    DrainShardQueuesOnError match_guard(shards_);
 
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
-        d_t3_unsorted[s] = sycl_alloc_device_owned<T3PairingGpu>(t3_cap[s], q);
-        d_t3_count   [s] = sycl_alloc_device_owned<std::uint64_t>(1, q);
+        d_t3_unsorted[s] = allocate_shard_usm<T3PairingGpu>(t3_cap[s], q, "shard match buffer");
+        d_t3_count   [s] = allocate_shard_usm<std::uint64_t>(1, q, "shard match buffer");
 
         std::size_t tb = 0;
         launch_t3_match_prepare(entry_.plot_id.data(), t3p,
             d_full_mi[s].get(), t2_total,
             d_t3_count[s].get(), nullptr, &tb, q);
-        d_t3_temp[s] = SyclDeviceVoid(&q, sycl::malloc_device(tb, q));
+        d_t3_temp[s] = allocate_shard_usm<void>(tb, q, "shard match scratch");
         launch_t3_match_prepare(entry_.plot_id.data(), t3p,
             d_full_mi[s].get(), t2_total,
             d_t3_count[s].get(), d_t3_temp[s].get(), &tb, q);
@@ -1482,6 +1340,7 @@ void MultiGpuPlotPipeline::run_t3_phase()
 
     std::vector<std::uint64_t> shard_count(N, 0);
     {
+        DrainShardQueuesOnError count_guard(shards_);
         std::vector<sycl::event> cnt_evts(N);
         for (std::size_t s = 0; s < N; ++s) {
             cnt_evts[s] = shards_[s].queue->memcpy(
@@ -1532,10 +1391,10 @@ void MultiGpuPlotPipeline::run_t3_phase()
     // pathological inputs.
     std::uint64_t const per_shard_share = (t3_total + N - 1) / N;
     std::uint64_t const sort_cap = per_shard_share + per_shard_share / 4 + 1024;
-    std::vector<SyclDevicePtr<std::uint64_t>> d_t3_frags_sorted(N);
+    std::vector<ShardUsm<std::uint64_t>> d_t3_frags_sorted(N);
     for (std::size_t s = 0; s < N; ++s) {
         sycl::queue& q = *shards_[s].queue;
-        d_t3_frags_sorted[s] = sycl_alloc_device_owned<std::uint64_t>(sort_cap, q);
+        d_t3_frags_sorted[s] = allocate_shard_usm<std::uint64_t>(sort_cap, q, "shard match buffer");
     }
 
     std::vector<DistributedSortKeysU64Shard> sort_shards(N);
@@ -1555,22 +1414,19 @@ void MultiGpuPlotPipeline::run_t3_phase()
     launch_sort_keys_u64_distributed(
         nullptr, scratch_bytes, sort_shards,
         /*begin_bit=*/0, /*end_bit=*/t3_end_bit, transport());
-    SyclDeviceVoid d_scratch;
-    if (scratch_bytes) {
-        d_scratch = SyclDeviceVoid(shards_[0].queue,
-            sycl::malloc_device(scratch_bytes, *shards_[0].queue));
-    }
+    auto d_scratch = allocate_shard_usm<void>(scratch_bytes, *shards_[0].queue, "distributed sort scratch");
+    DrainShardQueuesOnError sort_guard(shards_);
     launch_sort_keys_u64_distributed(
-        d_scratch.get() ? d_scratch.get() : reinterpret_cast<void*>(std::uintptr_t{1}),
+        d_scratch ? d_scratch.get() : reinterpret_cast<void*>(std::uintptr_t{1}),
         scratch_bytes, sort_shards,
         /*begin_bit=*/0, /*end_bit=*/t3_end_bit, transport());
-    d_scratch.reset();
+    if (d_scratch) { shards_[0].queue->wait(); d_scratch.reset(); }
 
     // Free unsorted T3 (sort already wrote into d_t3_frags_sorted).
     for (std::size_t s = 0; s < N; ++s) d_t3_unsorted[s].reset();
 
     for (std::size_t s = 0; s < N; ++s) {
-        t3_phase_d_frags_[s] = d_t3_frags_sorted[s].release();
+        t3_phase_d_frags_[s] = std::move(d_t3_frags_sorted[s]);
         t3_phase_count_  [s] = sort_shards[s].out_count;
     }
     sub_end("t3.sort", t_t3_sort);
@@ -1618,11 +1474,6 @@ void MultiGpuPlotPipeline::run_fragment_phase()
     std::uint64_t total = 0;
     for (auto c : t3_phase_count_) total += c;
 
-    if (h_fragments_) {
-        sycl::free(h_fragments_, alloc_q);
-        h_fragments_     = nullptr;
-        fragments_count_ = 0;
-    }
     auto finish = [&] {
         for (auto const& shard : shards_) sycl_backend::finish_queue(*shard.queue);
         check_gpu_output();
@@ -1630,8 +1481,7 @@ void MultiGpuPlotPipeline::run_fragment_phase()
     if (total == 0) { finish(); return; }
 
     auto const t_frag_alloc = sub_begin();
-    host_pinned_reserve_check(total * sizeof(std::uint64_t), "h_fragments");
-    h_fragments_ = sycl::malloc_host<std::uint64_t>(total, alloc_q);
+    h_fragments_ = allocate_shard_usm<std::uint64_t>(total, alloc_q, "h_fragments", true);
     sub_end("fragment.host_alloc", t_frag_alloc);
 
     // Submit all per-shard D2H copies concurrently into the right host
@@ -1650,7 +1500,7 @@ void MultiGpuPlotPipeline::run_fragment_phase()
     try {
         for (std::size_t s = 0; s < N; ++s) {
             std::uint64_t const c = t3_phase_count_[s];
-            if (c) shards_[s].queue->memcpy(h_fragments_ + shard_off[s], t3_phase_d_frags_[s],
+            if (c) shards_[s].queue->memcpy(h_fragments_.get() + shard_off[s], t3_phase_d_frags_[s].get(),
                                             c * sizeof(std::uint64_t));
         }
         finish();
@@ -1664,10 +1514,7 @@ void MultiGpuPlotPipeline::run_fragment_phase()
 
     // Per-shard device fragments are no longer needed.
     for (std::size_t s = 0; s < N; ++s) {
-        if (t3_phase_d_frags_[s]) {
-            sycl::free(t3_phase_d_frags_[s], *shards_[s].queue);
-            t3_phase_d_frags_[s] = nullptr;
-        }
+        t3_phase_d_frags_[s].reset();
     }
 }
 

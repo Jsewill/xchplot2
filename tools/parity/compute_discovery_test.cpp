@@ -132,6 +132,8 @@ int main()
                     Listener wildcard({"::", port}, tls);
                     if (wildcard.bound_endpoints() != std::vector<Endpoint>{{busy_ipv6 ? "0.0.0.0" : "::", port}})
                         throw std::runtime_error("wildcard listener lost an available family or reported an occupied family");
+                    auto const local = wildcard.route_address(blocker.endpoint(), std::chrono::steady_clock::now() + std::chrono::seconds(1));
+                    if (local != other->host) throw std::runtime_error("worker route used the occupied address family");
                     auto accept = std::async(std::launch::async, [&] { return wildcard.accept(1500); });
                     auto peer = Channel::connect({other->host, port, other->server_name}, tls);
                     if (!accept.get()) throw std::runtime_error("single-family wildcard rejected its available route");

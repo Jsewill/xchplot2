@@ -317,7 +317,8 @@ public:
     ~WorkerService();
     WorkerService(WorkerService const&) = delete;
     WorkerService& operator=(WorkerService const&) = delete;
-    void start();
+    static std::unique_ptr<pool::Listener> bind_listener(WorkerConfig const&);
+    void start(std::unique_ptr<pool::Listener> listener = {});
     void stop();
     // Close admission and retain broker registrations until every accepted lease finishes.
     void drain_and_stop();

@@ -2,9 +2,10 @@
 #include "host/BatchPlotter.hpp"
 #include "host/Cancel.hpp"
 #include "host/PlotFileWriterParallel.hpp"
+#include "host/PlotOutputTemp.hpp"
 #include "host/GroupFarmMetadata.hpp"
+#include "host/GroupPublication.hpp"
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
@@ -23,9 +24,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <fcntl.h>
-#include <io.h>
-#include <sys/stat.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -36,7 +34,7 @@ namespace pos2gpu {
 void validate_batch_output_name(std::string const& name)
 {
     if (name.empty() || name == "." || name == ".." ||
-        name.find_first_of("/\\") != std::string::npos || std::filesystem::path(name).has_root_path())
+        name.find_first_of("/\\") != std::string::npos || group_grow::file_io::native_path(name).has_root_path())
         throw std::invalid_argument("output name must be a filename within the output directory");
 #ifdef _WIN32
     if (name.find_first_of("<>:\"|?*") != std::string::npos || name.back() == '.' || name.back() == ' ')
@@ -70,12 +68,19 @@ void validate_batch_entry(BatchEntry const& e)
 namespace {
 
 constexpr char plot_job_header[] = "# xchplot2 PoS2 1.0 job manifest; contains private plot keys";
-constexpr std::string_view seed_owner_prefix = "# xchplot2 seed-owner-hex ";
+constexpr std::string_view seed_owner_header = "# xchplot2 seed-owner-hex";
 
-std::filesystem::path canonical_output(BatchEntry const& entry)
+namespace fs = std::filesystem;
+namespace io = group_grow::file_io;
+
+fs::path resolved_batch_path(fs::path const& path)
 {
-    using group_grow::file_io::native_path;
-    return group_grow::file_io::resolved_path(native_path(entry.out_dir) / native_path(entry.out_name)).make_preferred();
+#ifdef _WIN32
+    // Compare drive and UNC names consistently across the verbatim boundary.
+    return windows_dos_path(io::resolved_path(path).make_preferred());
+#else
+    return io::resolved_path(path);
+#endif
 }
 
 int compare_output_paths(std::filesystem::path const& a, std::filesystem::path const& b)
@@ -87,13 +92,47 @@ int compare_output_paths(std::filesystem::path const& a, std::filesystem::path c
 #endif
 }
 
-void check_manifest_output(std::filesystem::path const& manifest, BatchEntry const& entry)
+void check_batch_paths(std::vector<BatchEntry> const& entries, fs::path const& manifest = {})
 {
-    auto const output = canonical_output(entry);
-    std::error_code ec;
-    if (compare_output_paths(output, manifest) == 0 || std::filesystem::equivalent(output, manifest, ec))
-        throw std::invalid_argument("plot output and job manifest share a path: " + output.string() +
-            "; choose separate filenames for the manifest and plot");
+    auto less = [](auto const& a, auto const& b) { return compare_output_paths(a, b) < 0; };
+    std::set<fs::path, decltype(less)> occupied, directories;
+    std::vector<fs::path> retired_prefixes;
+    auto add_parents = [&](fs::path path) {
+        while (!path.empty() && directories.insert(path).second) path = path.parent_path();
+    };
+    auto reserve = [&](fs::path const& path) {
+        std::error_code ec;
+        if (!manifest.empty() && (!compare_output_paths(path, manifest) ||
+            fs::equivalent(private_storage_path(path), private_storage_path(manifest), ec)))
+            throw std::invalid_argument("plot output and job manifest share a path: " + io::path_text(path));
+        if (!occupied.insert(path).second)
+            throw std::invalid_argument("duplicate batch output or working path: " + io::path_text(path));
+    };
+    for (auto const& entry : entries) {
+        check_plot_cancelled();
+        auto const directory = resolved_batch_path(io::native_path(entry.out_dir));
+        auto const named = (directory / io::native_path(entry.out_name)).make_preferred();
+        auto const output = resolved_batch_path(named);
+        add_parents(directory);
+        reserve(named);
+        if (compare_output_paths(named, output)) reserve(output);
+        // Ordinary writers also check this sibling before replacing a plot.
+        reserve(io::native_path(group_grow::publication::partial(named)));
+        if (entry.grouped) {
+            reserve(directory / io::native_path(entry.out_name + ".external"));
+            retired_prefixes.push_back(directory / io::native_path(entry.out_name + ".external.retired-"));
+        }
+    }
+    if (!manifest.empty()) { occupied.insert(manifest); add_parents(manifest.parent_path()); }
+    for (auto const& directory : directories)
+        if (!occupied.insert(directory).second)
+            throw std::invalid_argument("batch output or working path is also a required directory: " + io::path_text(directory));
+    // External recovery enumerates every sibling beginning with this prefix.
+    for (auto const& prefix : retired_prefixes) {
+        auto const at = occupied.lower_bound(prefix);
+        if (at != occupied.end() && !compare_output_paths(at->native().substr(0, prefix.native().size()), prefix))
+            throw std::invalid_argument("batch output overlaps a retired group checkpoint: " + io::path_text(*at));
+    }
 }
 
 bool parse_hex(std::string_view s, std::vector<uint8_t>& out)
@@ -127,26 +166,21 @@ bool parse_hex_array32(std::string const& s, std::array<uint8_t, 32>& out)
 
 void check_unique_batch_outputs(std::vector<BatchEntry> const& entries)
 {
-    auto less = [](auto const& a, auto const& b) { return compare_output_paths(a, b) < 0; };
-    std::set<std::filesystem::path, decltype(less)> outputs;
-    for (auto const& entry : entries) {
-        check_plot_cancelled();
-        auto output = canonical_output(entry);
-        if (!outputs.insert(output).second)
-            throw std::invalid_argument("duplicate batch output: " + output.string());
-    }
+    check_batch_paths(entries);
 }
 
 std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job, std::string* seed_owner)
 {
     if (saved_plot_job) *saved_plot_job = false;
     if (seed_owner) seed_owner->clear();
-    std::ifstream in(path);
+    auto const name = io::native_path(path);
+    std::ifstream in(private_storage_path(name));
     if (!in) throw std::runtime_error("cannot open manifest: " + path);
-    auto const manifest = group_grow::file_io::resolved_path(group_grow::file_io::native_path(path));
+    auto const manifest = resolved_batch_path(name);
 
     std::vector<BatchEntry> out;
     std::string line;
+    std::string owner;
     size_t line_no = 0;
     while (std::getline(in, line)) {
         check_plot_cancelled();
@@ -156,12 +190,14 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
         if (line[first] == '#') {
             auto const comment = std::string_view(line).substr(first, line.find_last_not_of(" \t\r") - first + 1);
             if (saved_plot_job && out.empty() && comment == plot_job_header) *saved_plot_job = true;
-            if (seed_owner && out.empty() && comment.starts_with(seed_owner_prefix)) {
-                auto const encoded = comment.substr(seed_owner_prefix.size());
-                std::vector<uint8_t> owner;
-                if (!seed_owner->empty() || encoded.size() > 256 || !parse_hex(encoded, owner) || owner.empty())
+            if (comment.starts_with(seed_owner_header) &&
+                (comment.size() == seed_owner_header.size() || comment[seed_owner_header.size()] == ' ')) {
+                auto encoded = comment.substr(seed_owner_header.size());
+                if (!encoded.empty()) encoded.remove_prefix(1);
+                std::vector<uint8_t> bytes;
+                if (!out.empty() || !owner.empty() || encoded.size() > 256 || !parse_hex(encoded, bytes) || bytes.empty())
                     throw std::invalid_argument("invalid seed owner in job manifest: " + path);
-                seed_owner->assign(owner.begin(), owner.end());
+                owner.assign(bytes.begin(), bytes.end());
             }
             continue;
         }
@@ -195,7 +231,7 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
                                      ": memo invalid hex or > 255 bytes");
         }
         e.plot_id = plot_id_for_group(e.group_id, uint16_t(e.plot_index), uint8_t(e.collection));
-        try { validate_batch_entry(e); check_manifest_output(manifest, e); }
+        try { validate_batch_entry(e); }
         catch (std::exception const& ex) {
             throw std::invalid_argument("manifest line " + std::to_string(line_no) + ": " + ex.what());
         }
@@ -203,7 +239,8 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
     }
     if (in.bad() || !in.eof()) throw std::runtime_error("cannot read manifest: " + path);
     if (out.empty()) throw std::invalid_argument("manifest contains no plot entries: " + path);
-    check_unique_batch_outputs(out);
+    check_batch_paths(out, manifest);
+    if (seed_owner) *seed_owner = std::move(owner);
     return out;
 }
 
@@ -211,8 +248,8 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
 {
     if (entries.empty()) throw std::invalid_argument("cannot save an empty plot job");
     if (seed_owner.size() > 128) throw std::invalid_argument("invalid seed owner in job manifest");
-    check_unique_batch_outputs(entries);
-    auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(path));
+    auto const name = io::native_path(path);
+    auto const directory_lock = group_grow::lock_unmanaged_group_output(name);
     auto hex = [](std::span<uint8_t const> bytes) {
         std::string text;
         for (auto b : bytes) {
@@ -222,14 +259,13 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         return text;
     };
     std::ostringstream data;
-    auto const manifest = group_grow::file_io::resolved_path(group_grow::file_io::native_path(path));
+    auto const manifest = resolved_batch_path(name);
     data << plot_job_header << '\n';
     if (!seed_owner.empty())
-        data << seed_owner_prefix << hex({reinterpret_cast<uint8_t const*>(seed_owner.data()), seed_owner.size()}) << '\n';
+        data << seed_owner_header << ' ' << hex({reinterpret_cast<uint8_t const*>(seed_owner.data()), seed_owner.size()}) << '\n';
     for (auto const& e : entries) {
         check_plot_cancelled();
         validate_batch_entry(e);
-        check_manifest_output(manifest, e);
         if (e.out_dir.find_first_of("\r\n") != std::string::npos ||
             e.out_name.find_first_of("\r\n") != std::string::npos)
             throw std::invalid_argument("manifest paths cannot contain line breaks");
@@ -240,65 +276,52 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         if (e.grouped) data << ' ' << e.group_members;
         data << '\n';
     }
-    if (std::filesystem::is_regular_file(manifest) && parse_manifest(path) == entries) return;
-    auto const text = data.str();
-    // Follow the plot writer's exclusive temporary-file + durability barrier.
-    // Publication must not replace a concurrently saved job.
-    std::string partial = path + ".partial.XXXXXX";
+    check_batch_paths(entries, manifest);
+    auto const storage = private_storage_path(name);
+    bool existing = fs::is_regular_file(storage);
+    if (!existing) {
+        PlotOutputTemp temporary(name);
+        auto const text = data.str();
+        if (std::fwrite(text.data(), 1, text.size(), temporary.file) != text.size())
+            throw std::runtime_error("cannot write manifest: " + path);
+        temporary.sync_and_close();
+        check_plot_cancelled();
+        std::error_code ec;
 #ifdef _WIN32
-    int const fd = create_private_temp(partial);
+        try { move_private_path(io::native_path(temporary.path), name, false); temporary.renamed = true; }
+        catch (fs::filesystem_error const& error) { ec = error.code(); }
+#elif defined(__linux__) || defined(__APPLE__)
+        if (io::rename_file(temporary.path, path, false)) ec = {errno, std::generic_category()};
+        else temporary.renamed = true;
 #else
-    int const fd = ::mkstemp(partial.data());
+        fs::create_hard_link(io::native_path(temporary.path), name, ec);
 #endif
-    if (fd < 0) throw std::runtime_error("cannot create manifest: " + path);
-    struct Cleanup {
-        std::string const& path;
-        std::FILE* file;
-        ~Cleanup() {
-            if (file) std::fclose(file);
-            std::error_code ec;
-            std::filesystem::remove(path, ec);
-        }
-    } cleanup{partial, nullptr};
-#ifdef _WIN32
-    cleanup.file = ::_fdopen(fd, "wb");
-    if (!cleanup.file) ::_close(fd);
-#else
-    cleanup.file = ::fdopen(fd, "wb");
-    if (!cleanup.file) ::close(fd);
-#endif
-    if (!cleanup.file || std::fwrite(text.data(), 1, text.size(), cleanup.file) != text.size()
-        || std::fflush(cleanup.file) != 0)
-        throw std::runtime_error("cannot write manifest: " + path);
-#ifdef _WIN32
-    if (::_commit(fd) != 0)
-#else
-    if (::fsync(fd) != 0)
-#endif
-        throw std::runtime_error("cannot sync manifest: " + path);
-    if (std::fclose(std::exchange(cleanup.file, nullptr)) != 0)
-        throw std::runtime_error("cannot close manifest: " + path);
-    check_plot_cancelled();
-    std::error_code ec;
-#ifdef _WIN32
-    if (!::MoveFileExW(std::filesystem::path(partial).c_str(),
-                       std::filesystem::path(path).c_str(), MOVEFILE_WRITE_THROUGH))
-        ec = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
-#elif defined(__linux__)
-    if (::renameat2(AT_FDCWD, partial.c_str(), AT_FDCWD, path.c_str(), RENAME_NOREPLACE) != 0)
-        ec = std::error_code(errno, std::generic_category());
-#else
-    std::filesystem::create_hard_link(partial, path, ec);
-#endif
-    if (ec && (ec != std::errc::file_exists || parse_manifest(path) != entries)) {
-        throw std::runtime_error("cannot publish manifest " + path + ": " + ec.message()
-                                 + "; use --resume or choose another --manifest path");
+        if (ec && ec != std::errc::file_exists) throw fs::filesystem_error("publish job manifest", name, ec);
+        existing = bool(ec);
+    }
+    if (existing) {
+        bool saved_job = false;
+        std::string saved_owner;
+        if (!fs::is_regular_file(storage) || parse_manifest(path, &saved_job, &saved_owner) != entries ||
+            !saved_job || saved_owner != seed_owner)
+            throw std::runtime_error("existing manifest does not match this plot job: " + path +
+                "; use --resume or choose another --manifest path");
     }
 #ifndef _WIN32
-    auto dir = std::filesystem::path(path).parent_path();
-    if (dir.empty()) dir = ".";
-    int const parent = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-    if (parent >= 0) { ::fsync(parent); ::close(parent); }
+    // An earlier publication may have left a visible manifest after its
+    // directory sync failed. Confirm the name even when reusing that job.
+    auto const dir = name.has_parent_path() ? name.parent_path() : fs::path(".");
+    auto sync_directory = [](fs::path const& directory) {
+        int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) throw fs::filesystem_error("open job manifest directory", directory, {errno, std::generic_category()});
+        group_grow::farm::inventory_detail::Handle parent(fd);
+        if (::fsync(fd)) throw fs::filesystem_error("sync job manifest directory", directory, {errno, std::generic_category()});
+        if (::close(std::exchange(parent.fd, -1)))
+            throw fs::filesystem_error("close job manifest directory", directory, {errno, std::generic_category()});
+    };
+    sync_directory(dir);
+    if (existing && fs::is_symlink(name) && !fs::equivalent(dir, manifest.parent_path()))
+        sync_directory(manifest.parent_path());
 #endif
 }
 

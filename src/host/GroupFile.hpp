@@ -58,6 +58,11 @@ inline std::string path_text(fs::path const& path)
 // directories. Resolve only the anchor, including for drive-relative names.
 inline fs::path absolute_path(fs::path const& path)
 {
+#ifdef _WIN32
+    // MinGW can parse the leading separators of a UNC or verbatim path as
+    // drive-relative. Preserve its native anchor.
+    if (pos2gpu::windows_namespace_path(path)) return path;
+#endif
     if (path.is_absolute()) return path;
     if (path.empty()) return fs::absolute(path);
     return fs::absolute(path.root_path() / ".").lexically_normal() / path.relative_path();
@@ -67,6 +72,9 @@ inline fs::path absolute_path(fs::path const& path)
 inline fs::path normalized_absolute(fs::path const& path)
 {
     auto const absolute = absolute_path(path);
+#ifdef _WIN32
+    if (pos2gpu::windows_namespace_path(absolute)) return pos2gpu::full_windows_path(absolute);
+#endif
     if (std::find(absolute.begin(), absolute.end(), "..") == absolute.end()) return absolute.lexically_normal();
     auto result = absolute.root_path();
     for (auto const& component : absolute.relative_path())
@@ -76,7 +84,14 @@ inline fs::path normalized_absolute(fs::path const& path)
     }
     return result.lexically_normal();
 }
-inline fs::path resolved_path(fs::path const& path) { return fs::weakly_canonical(normalized_absolute(path)); }
+inline fs::path resolved_path(fs::path const& path)
+{
+#ifdef _WIN32
+    return pos2gpu::weakly_canonical_storage_path(normalized_absolute(path));
+#else
+    return fs::weakly_canonical(normalized_absolute(path));
+#endif
+}
 #ifdef _WIN32
 inline fs::path native_path(wchar_t const* path) { return fs::path(path); }
 using Offset = int64_t;
@@ -103,6 +118,7 @@ inline int failed(DWORD error = ::GetLastError())
     switch (error)
     {
     case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
+    case ERROR_FILENAME_EXCED_RANGE: errno = ENAMETOOLONG; break;
     case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: errno = EEXIST; break;
     case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL: errno = ENOSPC; break;
     case ERROR_ACCESS_DENIED: case ERROR_PRIVILEGE_NOT_HELD: errno = EACCES; break;
@@ -177,7 +193,7 @@ inline int inspect_handle(HANDLE file, Stat* out, FileUse use = FileUse::group)
 inline int inspect_fd(int fd, Stat* out, FileUse use = FileUse::group) { return inspect_handle(handle(fd), out, use); }
 template <typename Path> inline int inspect_link(Path const& path, Stat* out, FileUse use = FileUse::group)
 {
-    HANDLE file = ::CreateFileW(native_path(path).c_str(), FILE_READ_ATTRIBUTES,
+    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path)).c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (file == INVALID_HANDLE_VALUE) return failed();
@@ -221,7 +237,7 @@ template <typename Path> inline int open_file(Path const& path, int flags, unsig
             Stat parent{}; if (inspect_link(name.parent_path().empty() ? fs::path(L".") : name.parent_path(), &parent, use)) return -1;
             file = pos2gpu::create_private_file_handle(name, access, flags & exclusive ? CREATE_NEW : OPEN_ALWAYS, attributes);
         }
-        else file = ::CreateFileW(name.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        else file = ::CreateFileW(pos2gpu::private_storage_path(name).c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, attributes, nullptr);
     }
     catch (std::system_error const& error) { return failed(DWORD(error.code().value())); }

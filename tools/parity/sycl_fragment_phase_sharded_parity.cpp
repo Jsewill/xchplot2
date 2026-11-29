@@ -16,6 +16,7 @@
 #include "gpu/SyclBackend.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/MultiGpuPlotPipeline.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 
 #include "sycl_sharded_reference.hpp"
 
@@ -29,6 +30,34 @@
 #include <vector>
 
 namespace {
+
+bool retry_after_failed_sort()
+{
+    using namespace pos2gpu;
+    BatchEntry entry{}; entry.k = 18; entry.strength = 2;
+    BatchOptions opts{}; opts.shard_plot = true;
+    auto& q = sycl_backend::queue();
+    ShardBufferPool first(&q), second(&q);
+    std::vector<MultiGpuShardContext> shards{{&q, 0, 1, &first}, {&q, 0, 1, &second}};
+    auto& reserve = plot_runtime_options().reserve_ram;
+    auto previous = std::exchange(reserve, UINT64_MAX);
+    bool denied = false;
+    MultiGpuPlotPipeline retry(entry, opts, shards);
+    try {
+        retry.run();
+    } catch (std::runtime_error const& error) {
+        denied = std::string_view(error.what()).find("pinned host allocation") != std::string_view::npos;
+    }
+    reserve = previous;
+    if (!denied || first.total_bytes() || second.total_bytes() || !retry.fragments().empty() ||
+        retry.xs_phase_d_xs(0) || retry.xs_phase_count(0)) return false;
+    retry.run();
+    auto ref = parity::single_gpu_fragments(entry);
+    std::vector<uint64_t> result(retry.fragments().begin(), retry.fragments().end());
+    std::sort(ref.begin(), ref.end());
+    std::sort(result.begin(), result.end());
+    return !ref.empty() && result == ref;
+}
 
 std::vector<std::uint64_t> sharded_fragments(
     pos2gpu::BatchEntry const& entry,
@@ -94,7 +123,7 @@ bool run_one(int k, bool testnet, std::uint8_t plot_id_seed,
 
 int main()
 {
-    bool all_ok = true;
+    bool all_ok = retry_after_failed_sort();
     // HostBounce + uniform weights — Phase 2.3d coverage.
     for (int k : {18, 20, 22}) {
         for (bool testnet : {false}) {

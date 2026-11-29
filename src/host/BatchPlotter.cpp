@@ -5,6 +5,7 @@
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmMetadata.hpp"
+#include "host/WindowsFile.hpp"
 #include "host/CpuPlotter.hpp"
 #include "host/CpuPlotMemory.hpp"
 #include "host/GpuBufferPool.hpp"
@@ -69,6 +70,12 @@ namespace pos2gpu {
 
 namespace {
 
+namespace io = group_grow::file_io;
+std::string output_filename(BatchEntry const& entry)
+{
+    return io::path_text(io::native_path(entry.out_dir) / io::native_path(entry.out_name));
+}
+
 struct WorkItem {
     BatchEntry        entry;
     GpuPipelineResult result;
@@ -122,8 +129,9 @@ void preflight_disk_space(PendingPlots entries,
     constexpr double GB = 1.0 / (1024.0 * 1024.0 * 1024.0);
     for (auto const& [dir, tally] : per_dir) {
         std::error_code ec;
-        std::filesystem::create_directories(dir, ec);  // space() needs it to exist
-        auto const info = std::filesystem::space(dir, ec);
+        auto const directory = private_storage_path(io::native_path(dir), true);
+        std::filesystem::create_directories(directory, ec);  // space() needs it to exist
+        auto const info = std::filesystem::space(directory, ec);
         if (ec) {
             if (opts.verbose) {
                 std::fprintf(stderr,
@@ -1547,13 +1555,12 @@ BatchResult run_batch_slice(PendingPlots entries,
             auto const index = entries.indices[i];
             live_claim(live, worker_id);
             if (opts.skip_existing) {
-                auto out_path = std::filesystem::path(entries[i].out_dir)
-                                / entries[i].out_name;
-                if (plot_file_matches(out_path.string(), entries[i])) {
+                auto const out_path = output_filename(entries[i]);
+                if (plot_file_matches(out_path, entries[i])) {
                     if (opts.verbose) {
                         std::fprintf(stderr,
                             "%s skipping plot %zu: %s (already exists)\n",
-                            log_prefix.c_str(), index, out_path.string().c_str());
+                            log_prefix.c_str(), index, out_path.c_str());
                     }
                     ++res.plots_skipped;
                     if (opts.on_plot_ready) opts.on_plot_ready(entries[i]);
@@ -2335,15 +2342,15 @@ BatchResult run_batch_slice(PendingPlots entries,
         try {
             WorkItem item;
             while (chan.pop(item)) {
-                auto full_path = std::filesystem::path(item.entry.out_dir) / item.entry.out_name;
+                auto const full_path = output_filename(item.entry);
                 try {
-                    std::filesystem::create_directories(item.entry.out_dir);
+                    std::filesystem::create_directories(private_storage_path(io::native_path(item.entry.out_dir), true));
 
                     // Fragments are borrowed from the pool's pinned slot; the
                     // producer is synchronised via the depth-1 channel so that
                     // slot won't be reused until we're done here.
                     std::uint64_t const plot_bytes = write_plot_file_parallel(
-                        full_path.string(),
+                        full_path,
                         item.result.fragments(),
                         item.entry);
 
@@ -2355,7 +2362,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                     if (verbose) {
                         std::fprintf(stderr, "%s consumer wrote plot %zu: %s\n",
                                      log_prefix.c_str(),
-                                     item.index, full_path.string().c_str());
+                                     item.index, full_path.c_str());
                     }
                     if (opts.progress) {
                         emit_progress_line(
@@ -2369,7 +2376,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                     std::fprintf(stderr,
                         "%s plot %zu FAILED (write %s): %s\n",
                         log_prefix.c_str(),
-                        item.index, full_path.string().c_str(), e.what());
+                        item.index, full_path.c_str(), e.what());
                     if (!opts.continue_on_error) {
                         stop_consumer();
                         return;
@@ -2433,14 +2440,13 @@ BatchResult run_batch_slice(PendingPlots entries,
             live_claim(live, worker_id);
 
             if (opts.skip_existing) {
-                auto out_path = std::filesystem::path(entries[i].out_dir)
-                                / entries[i].out_name;
-                if (plot_file_matches(out_path.string(), entries[i])) {
+                auto const out_path = output_filename(entries[i]);
+                if (plot_file_matches(out_path, entries[i])) {
                     if (verbose) {
                         std::fprintf(stderr,
                             "%s skipping plot %zu: %s (already exists)\n",
                             log_prefix.c_str(),
-                            index, out_path.string().c_str());
+                            index, out_path.c_str());
                     }
                     ++res.plots_skipped;
                     if (opts.on_plot_ready) opts.on_plot_ready(entries[i]);
@@ -2719,7 +2725,7 @@ BatchResult run_batch_sharded(PendingPlots entries,
     // sees the back-pressure path in practice.
     struct WriteJob {
         std::unique_ptr<MultiGpuPlotPipeline> pipeline;
-        std::filesystem::path                 full_path;
+        std::string                           full_path;
         BatchEntry                            entry;
         size_t                                index;
     };
@@ -2752,7 +2758,7 @@ BatchResult run_batch_sharded(PendingPlots entries,
             }
             try {
                 std::uint64_t const plot_bytes = write_plot_file_parallel(
-                    job.full_path.string(),
+                    job.full_path,
                     job.pipeline->fragments(),
                     job.entry);
                 ++plots_written_consumer;
@@ -2802,8 +2808,8 @@ BatchResult run_batch_sharded(PendingPlots entries,
         try {
             // Resolve target path before running so an out_dir failure
             // surfaces before the (~minutes) plot work.
-            auto full_path = std::filesystem::path(entry.out_dir) / entry.out_name;
-            std::filesystem::create_directories(entry.out_dir);
+            auto full_path = output_filename(entry);
+            std::filesystem::create_directories(private_storage_path(io::native_path(entry.out_dir), true));
 
             auto pipeline = std::make_unique<MultiGpuPlotPipeline>(
                 entry, opts, shard_ctx);
@@ -2960,13 +2966,12 @@ BatchResult run_batch_pipeline_plot(PendingPlots entries,
 
             auto const& entry = entries[static_cast<std::size_t>(job.idx)];
             try {
-                auto full_path = std::filesystem::path(entry.out_dir)
-                                 / entry.out_name;
-                std::filesystem::create_directories(entry.out_dir);
+                auto const full_path = output_filename(entry);
+                std::filesystem::create_directories(private_storage_path(io::native_path(entry.out_dir), true));
 
                 auto frags = job.result.fragments();
                 std::uint64_t const plot_bytes = write_plot_file_parallel(
-                    full_path.string(),
+                    full_path,
                     frags,
                     entry, /*thread_count=*/0);
                 ++plots_written_ct;
@@ -2983,7 +2988,7 @@ BatchResult run_batch_pipeline_plot(PendingPlots entries,
                 if (opts.verbose) {
                     std::fprintf(stderr,
                         "[pipeline-plot] wrote %s (%llu fragments)\n",
-                        full_path.string().c_str(),
+                        full_path.c_str(),
                         static_cast<unsigned long long>(frags.size()));
                 }
             } catch (std::exception const& e) {
@@ -3710,8 +3715,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         validate_batch_entry(entry);
         if (entry.grouped)
             throw std::invalid_argument("grouped manifests require the group construction runner");
-        auto const path = std::filesystem::path(entry.out_dir) / entry.out_name;
-        group_grow::require_unmanaged_group_output(path);
+        group_grow::require_unmanaged_group_output(io::native_path(output_filename(entry)));
     }
 
     auto const t_start = std::chrono::steady_clock::now();
@@ -3722,12 +3726,12 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         BatchProgress audit(1, entries.size(), result);
         for (size_t i = 0; i < entries.size() && !cancel_requested(); ++i) {
             auto const& entry = entries[i];
-            auto const path = std::filesystem::path(entry.out_dir) / entry.out_name;
-            if (!opts.skip_existing || !plot_file_matches(path.string(), entry)) {
+            auto const path = output_filename(entry);
+            if (!opts.skip_existing || !plot_file_matches(path, entry)) {
                 indices.push_back(i);
                 continue;
             }
-            if (opts.verbose) std::fprintf(stderr, "[batch] skipping plot %zu: %s (already exists)\n", i, path.string().c_str());
+            if (opts.verbose) std::fprintf(stderr, "[batch] skipping plot %zu: %s (already exists)\n", i, path.c_str());
             ++result.plots_skipped;
             if (opts.on_plot_ready) opts.on_plot_ready(entry);
             auto const done = live_skip(audit, 0);
@@ -3767,7 +3771,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
             auto const& entry = entries[i];
             if (entry.k != first.k || entry.strength != first.strength) break;
             try {
-                check_plot_destination((std::filesystem::path(entry.out_dir) / entry.out_name).string(), entry);
+                check_plot_destination(output_filename(entry), entry);
             } catch (std::exception const& e) {
                 // Finish the valid prefix first. Report the occupied row when
                 // it reaches the front, in the same order as a writer failure.

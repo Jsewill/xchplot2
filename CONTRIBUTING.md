@@ -659,9 +659,9 @@ python scripts/test/gpu-ci.py build/release-windows --backend opencl --suite cor
     --archive D:/releases/ARCHIVE.zip --scratch D:/plot-test --logs D:/qualification
 ```
 
-The archive must match its adjacent `.sha256` and the original build's
-`dist/ARCHIVE.sha256` or retained `candidate.sha256`. Its `BUILDINFO.txt`
-must also match before the inventory or tests run. Use the inventory and
+The archive must match its adjacent `.sha256`. The original build or retained
+qualification tools also provide `candidate.sha256`, which identifies both the
+archive and its private `BUILDINFO.txt` inventory. Use the inventory and
 parity tools from the build that produced the archive. Full binary-release
 jobs retain a separate `qualification-PLATFORM-ARCH` Actions artifact. Extract its tarball to a
 directory on disk and pass that directory as the build argument. It contains
@@ -674,7 +674,7 @@ and record memory qualification separately. Run the `vram` and `physical` suites
 on isolated supported GPUs as described above for memory limits and spill variants.
 The `--binary` option remains
 available for an already extracted executable, but does not record archive
-identity or enforce the matching `BUILDINFO.txt` check.
+identity or verify the qualification inventory.
 
 The single-GPU suites exercise both pipeline roles on one adapter. On a host
 with two supported GPUs, identify their distinct physical IDs with

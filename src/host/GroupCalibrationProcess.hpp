@@ -218,6 +218,8 @@ inline MemoryCap install_memory_cap(uint64_t bytes)
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
     limits.ProcessMemoryLimit = SIZE_T(bytes);
+    check(profile_detail::inherit_windows_job_memory(limits, usage.PrivateUsage),
+        "cannot determine inherited calibration memory limits");
     check(::SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
         ::AssignProcessToJobObject(job.value, ::GetCurrentProcess()), "cannot enforce calibration process-memory cap");
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION actual{}; BOOL member = FALSE;
@@ -227,7 +229,10 @@ inline MemoryCap install_memory_cap(uint64_t bytes)
         actual.ProcessMemoryLimit && usage.PrivateUsage <= actual.ProcessMemoryLimit, "cannot verify calibration process-memory cap");
     // Cap-only jobs remain associated until process exit after their last handle
     // closes. Kill-on-close belongs to the supervising parent's separate job.
-    return {"windows-process-commit", bytes, uint64_t(actual.ProcessMemoryLimit), uint64_t(usage.PrivateUsage)};
+    auto const enforced = actual.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY
+        ? std::min(actual.ProcessMemoryLimit, actual.JobMemoryLimit) : actual.ProcessMemoryLimit;
+    check(usage.PrivateUsage <= enforced, "inherited calibration memory cap is below startup commitment");
+    return {"windows-process-commit", bytes, uint64_t(enforced), uint64_t(usage.PrivateUsage)};
 #elif defined(__linux__)
     unsigned long long pages = 0;
     {
@@ -367,6 +372,7 @@ inline std::string run_worker(std::filesystem::path const& plot, uint64_t sample
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION bound{};
     bound.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     bound.ProcessMemoryLimit = SIZE_T(limits.memory_bytes);
+    check(profile_detail::inherit_windows_job_memory(bound), "cannot determine inherited calibration supervisor limits");
     check(::SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &bound, sizeof(bound)),
         "cannot configure calibration supervisor cap");
     SIZE_T attribute_bytes = 0;

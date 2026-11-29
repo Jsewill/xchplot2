@@ -137,7 +137,7 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
         auto const executable = fs::canonical("/proc/self/exe");
         auto const contents = marker + "\n[Unit]\nDescription=xchplot2 shared compute " + role +
             "\n\n[Service]\nType=exec\nExecStart=" + quoted(executable.string()) + (role == "worker" ? " compute service run" : " compute broker") +
-            " --directory " + quoted(fs::canonical(directory).string()) + (role == "worker" ? " --config /dev/null" : "") +
+            " --directory " + quoted(fs::canonical(directory).string()) + " --config /dev/null" +
             "\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=45\nUMask=0077\n\n[Install]\nWantedBy=default.target\n";
         if (command == "print") { std::cout << contents; return 0; }
         check_unit(path, marker, true); publish_unit(path, contents);

@@ -89,8 +89,50 @@ void scoped_cpu_fixture()
     rejected([] { process::ScopedCpuCap unsupported(1); });
 #endif
 }
+int launch_direct(std::string const& mode);
 int direct(std::string const& mode)
 {
+#ifdef _WIN32
+    if (mode == "--direct-shared-job-child")
+    {
+        auto const job = group_grow::profile_detail::windows_job_memory();
+        check(job && job->job_limit > allowance / 8 &&
+            job->job_available <= job->job_limit - allowance / 8,
+            "worker ignored memory committed by another process in its job");
+        return 0;
+    }
+    if (mode == "--direct-job-memory")
+    {
+        process::NativeHandle job(::CreateJobObjectW(nullptr, nullptr));
+        auto const limit = budget();
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = SIZE_T(limit);
+        check(job.value && ::SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
+            ::AssignProcessToJobObject(job.value, ::GetCurrentProcess()), "cannot create shared job commitment fixture");
+        using namespace group_grow;
+        auto const before = profile_detail::memory_bound();
+        check(before.capacity <= limit && before.available > allowance / 8, "shared job capacity or headroom unavailable");
+        auto* pages = ::VirtualAlloc(nullptr, allowance / 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        check(pages, "cannot charge fixture pages to job");
+        auto const after = profile_detail::memory_bound();
+        check(after.available <= before.available - allowance / 8, "unfaulted job commit did not reduce available RAM");
+        check(launch_direct("--direct-shared-job-child") == 0, "shared-job child observed excess headroom");
+        farm::Profile profile; auto const host = profile_detail::host_name();
+        farm::Resource ram; ram.kind = farm::ResourceKind::host_memory; ram.host = host; ram.id = "memory";
+        profile.resources.push_back(ram); farm::LocalPressureSampler sampler(host);
+        auto const sample = sampler.sample(profile);
+        check(sampler.host_capacity() <= limit && sample.resources.size() == 1 &&
+            sample.resources[0].available_known && sample.resources[0].available_units <= limit - allowance / 8,
+            "farm pressure ignored shared job commitment");
+        auto const cap = process::install_memory_cap(limit * 2);
+        auto const nested = profile_detail::memory_bound();
+        check(cap.enforced_bytes <= limit && nested.capacity <= limit && nested.available <= limit - allowance / 8,
+            "a nested calibration worker lost the enclosing job's memory limit");
+        check(::VirtualFree(pages, 0, MEM_RELEASE), "cannot release fixture commitment");
+        return 0;
+    }
+#endif
     if (mode == "--direct-priority-unavailable")
     {
 #if defined(__linux__) && defined(SYS_ioprio_get) && defined(SYS_ioprio_set)
@@ -260,6 +302,9 @@ int direct(std::string const& mode)
     if (mode == "--direct-cap")
     {
 #ifdef _WIN32
+        auto const bound = group_grow::profile_detail::memory_bound();
+        check(bound.capacity && bound.capacity <= cap.enforced_bytes && bound.available <= cap.enforced_bytes - cap.baseline_bytes,
+            "planner ignored the enforced process commitment limit");
         auto memory = ::VirtualAlloc(nullptr, SIZE_T(cap.enforced_bytes), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         check(!memory, "allocation escaped the calibration commitment cap");
 #endif
@@ -595,6 +640,9 @@ int main(int argc, char** argv) try
     bounded = limits; bounded.cancelled = [] { return true; };
     rejected([&] { (void)process::run_worker(input, 1, bounded); });
     check(launch_direct("--direct-cap") == 0, "direct hidden process memory cap failed");
+#ifdef _WIN32
+    check(launch_direct("--direct-job-memory") == 0, "shared Windows job memory-cap fixture failed");
+#endif
     check(launch_direct("--direct-timeout") == 4 && launch_direct("--direct-cancel") == 4,
         "direct hidden invocation bypassed timeout/cancellation watchdog");
     check(handles() == before, "calibration process cleanup leaked handles or descriptors");

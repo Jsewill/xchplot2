@@ -241,6 +241,34 @@ struct Socket
     ~Socket() { if (value != invalid_socket) close_socket(value); }
     SocketHandle release() { auto const result = value; value = invalid_socket; return result; }
 };
+template<class Inspect> bool visit_interface_addresses(Inspect inspect)
+{
+#ifdef _WIN32
+    ULONG bytes = 16384; std::vector<uint8_t> storage(bytes); ULONG result = ERROR_BUFFER_OVERFLOW;
+    for (unsigned attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt)
+    {
+        if (bytes > 1048576) return false;
+        storage.resize(bytes);
+        result = ::GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()), &bytes);
+    }
+    if (result != NO_ERROR) return false;
+    for (auto item = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()); item; item = item->Next)
+    {
+        for (auto address = item->FirstUnicastAddress; address; address = address->Next)
+            if (inspect(*item, address->Address.lpSockaddr)) return true;
+    }
+#else
+    ifaddrs* interfaces = nullptr;
+    if (::getifaddrs(&interfaces)) return false;
+    std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> cleanup(interfaces, freeifaddrs);
+    for (auto item = interfaces; item; item = item->ifa_next)
+    {
+        if (inspect(*item, item->ifa_addr)) return true;
+    }
+#endif
+    return false;
+}
 template<class Match> bool socket_interface(SocketHandle fd, Match match, bool* local_peer = nullptr)
 {
     sockaddr_storage local{}; AddressSize size = sizeof(local);
@@ -279,58 +307,36 @@ template<class Match> bool socket_interface(SocketHandle fd, Match match, bool* 
         if (local_peer && same_address(peer, address, item)) { *local_peer = true; return true; }
         return same_address(local, address, item) && match(item, local.ss_family);
     };
-#ifdef _WIN32
-    ULONG bytes = 16384; std::vector<uint8_t> storage(bytes); ULONG result = ERROR_BUFFER_OVERFLOW;
-    for (unsigned attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt)
-    {
-        if (bytes > 1048576) return false;
-        storage.resize(bytes);
-        result = ::GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()), &bytes);
-    }
-    if (result != NO_ERROR) return false;
-    for (auto item = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data()); item; item = item->Next)
-    {
-        for (auto address = item->FirstUnicastAddress; address; address = address->Next)
-            if (inspect(*item, address->Address.lpSockaddr)) return true;
-    }
-#else
-    ifaddrs* interfaces = nullptr;
-    if (::getifaddrs(&interfaces)) return false;
-    std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> cleanup(interfaces, freeifaddrs);
-    for (auto item = interfaces; item; item = item->ifa_next)
-    {
-        if (inspect(*item, item->ifa_addr)) return true;
-    }
-#endif
-    return false;
+    return visit_interface_addresses(inspect);
 }
-bool allowed_interface(SocketHandle fd, TlsOptions const& options)
+bool allowed_interface_address(auto const& item, int family, TlsOptions const& options)
 {
     auto const& names = options.listen_interfaces;
     if (names.empty() && !options.listen_lan) return true;
-    return socket_interface(fd, [&](auto const& item, int family)
-    {
 #ifdef _WIN32
-        std::string friendly;
-        if (item.FriendlyName)
-        {
-            auto size = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, item.FriendlyName, -1, nullptr, 0, nullptr, nullptr);
-            if (size > 0 && size <= 1024)
-            { friendly.resize(size_t(size)); ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, item.FriendlyName, -1, friendly.data(), size, nullptr, nullptr); friendly.pop_back(); }
-        }
-        bool const lan = options.listen_lan && item.OperStatus == IfOperStatusUp && !(item.Flags & IP_ADAPTER_NO_MULTICAST) &&
-            item.IfType != IF_TYPE_SOFTWARE_LOOPBACK && item.IfType != IF_TYPE_PPP && item.IfType != IF_TYPE_TUNNEL;
-        auto index = std::to_string(family == AF_INET6 ? item.Ipv6IfIndex : item.IfIndex);
-        return lan || std::any_of(names.begin(), names.end(), [&](auto const& name)
-        { return name == item.AdapterName || name == friendly || name == index || (name == "lo" && item.IfType == IF_TYPE_SOFTWARE_LOOPBACK); });
+    std::string friendly;
+    if (item.FriendlyName)
+    {
+        auto size = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, item.FriendlyName, -1, nullptr, 0, nullptr, nullptr);
+        if (size > 0 && size <= 1024)
+        { friendly.resize(size_t(size)); ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, item.FriendlyName, -1, friendly.data(), size, nullptr, nullptr); friendly.pop_back(); }
+    }
+    bool const lan = options.listen_lan && item.OperStatus == IfOperStatusUp && !(item.Flags & IP_ADAPTER_NO_MULTICAST) &&
+        item.IfType != IF_TYPE_SOFTWARE_LOOPBACK && item.IfType != IF_TYPE_PPP && item.IfType != IF_TYPE_TUNNEL;
+    auto index = std::to_string(family == AF_INET6 ? item.Ipv6IfIndex : item.IfIndex);
+    return lan || std::any_of(names.begin(), names.end(), [&](auto const& name)
+    { return name == item.AdapterName || name == friendly || name == index || (name == "lo" && item.IfType == IF_TYPE_SOFTWARE_LOOPBACK); });
 #else
-        (void)family;
-        bool const lan = options.listen_lan && (item.ifa_flags & IFF_UP) &&
-            (item.ifa_flags & IFF_MULTICAST) && !(item.ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT));
-        return lan || std::find(names.begin(), names.end(), item.ifa_name) != names.end();
+    (void)family;
+    bool const lan = options.listen_lan && (item.ifa_flags & IFF_UP) &&
+        (item.ifa_flags & IFF_MULTICAST) && !(item.ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT));
+    return lan || std::find(names.begin(), names.end(), item.ifa_name) != names.end();
 #endif
-    });
+}
+bool allowed_interface(SocketHandle fd, TlsOptions const& options)
+{
+    return (options.listen_interfaces.empty() && !options.listen_lan) || socket_interface(fd,
+        [&](auto const& item, int family) { return allowed_interface_address(item, family, options); });
 }
 // OpenSSL's default socket BIO writes can raise SIGPIPE on Linux. Use the
 // socket flag here so the library does not change the process signal policy.
@@ -1005,11 +1011,9 @@ uint32_t Channel::ingress_interface() const noexcept
 static std::string socket_local_address(SocketHandle fd)
 {
     sockaddr_storage address{}; AddressSize length = sizeof(address);
-    std::array<char, NI_MAXHOST> host{};
-    if (!::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) &&
-        !::getnameinfo(reinterpret_cast<sockaddr*>(&address), length, host.data(), host.size(), nullptr, 0, NI_NUMERICHOST))
-        return host.data();
-    return {};
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length)) return {};
+    auto const scope = address.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6 const&>(address).sin6_scope_id : 0;
+    return numeric_address(address, scope);
 }
 std::string Channel::local_address() const
 { return impl_ ? socket_local_address(impl_->fd) : std::string{}; }
@@ -1189,7 +1193,7 @@ bool numeric_host(std::string const& value)
 }
 std::string endpoint_text(Endpoint const& endpoint)
 { return (endpoint.host.find(':') == endpoint.host.npos ? endpoint.host : '[' + endpoint.host + ']') + ':' + std::to_string(endpoint.port); }
-std::string local_address(Endpoint const& endpoint, Deadline until, uint32_t* physical_interface)
+template<class Select> static std::string local_route(Endpoint const& endpoint, Deadline until, Select select)
 {
     initialize_sockets();
     auto addresses = resolve_endpoint(endpoint, until);
@@ -1203,13 +1207,59 @@ std::string local_address(Endpoint const& endpoint, Deadline until, uint32_t* ph
         Socket socket{::socket(item->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0)};
 #endif
         if (socket.value == invalid_socket || ::connect(socket.value, item->ai_addr, item->ai_addrlen)) continue;
-        auto local = socket_local_address(socket.value);
-        if (!local.empty())
-        {
-            if (physical_interface) *physical_interface = socket_ingress(socket.value);
-            return local;
-        }
+        auto local = select(socket.value);
+        if (!local.empty()) return local;
     }
     throw TransientTransport("cannot determine local route to broker");
+}
+std::string local_address(Endpoint const& endpoint, Deadline until, uint32_t* physical_interface)
+{
+    return local_route(endpoint, until, [&](SocketHandle socket)
+    {
+        if (physical_interface) *physical_interface = socket_ingress(socket);
+        return socket_local_address(socket);
+    });
+}
+std::string Listener::route_address(Endpoint const& peer, Deadline until) const
+{
+    return local_route(peer, until, [&](SocketHandle socket)
+    {
+        auto bound = [&](std::string const& host)
+        {
+            auto wildcard = host.find(':') == host.npos ? "0.0.0.0" : "::";
+            return std::any_of(impl_->bound.begin(), impl_->bound.end(),
+                [&](auto const& endpoint) { return endpoint.host == host || endpoint.host == wildcard; });
+        };
+        auto source = socket_local_address(socket);
+        if (!source.empty() && bound(source) && allowed_interface(socket, impl_->options)) return source;
+        // The control connection and the data listener can use different
+        // families. Only advertise another address belonging to the same link.
+        auto name = [](auto const& item)
+        {
+#ifdef _WIN32
+            return item.AdapterName;
+#else
+            return item.ifa_name;
+#endif
+        };
+        std::string outgoing, address;
+        if (!socket_interface(socket, [&](auto const& item, int) { outgoing = name(item); return true; })) return address;
+        visit_interface_addresses([&](auto const& item, sockaddr const* ip)
+        {
+            if (!ip || outgoing != name(item) || (ip->sa_family != AF_INET && ip->sa_family != AF_INET6) ||
+                !allowed_interface_address(item, ip->sa_family, impl_->options)) return false;
+            sockaddr_storage local{};
+            std::memcpy(&local, ip, ip->sa_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
+#ifdef _WIN32
+            unsigned index = item.Ipv6IfIndex;
+#else
+            unsigned index = ::if_nametoindex(item.ifa_name);
+#endif
+            auto host = numeric_address(local, index);
+            if (host.empty() || !bound(host)) return false;
+            address = std::move(host); return true;
+        });
+        return address;
+    });
 }
 } // namespace group_grow::pool

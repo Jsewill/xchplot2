@@ -63,6 +63,23 @@ void save_worker_intent(PoolIdentity const&, WorkerIntent);
 // The running lock is released by the OS on process exit, including after a crash.
 std::shared_ptr<void> lock_worker_command(PoolIdentity const& primary);
 std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait);
+// A live handoff must know whether the manager's new process started its executor.
+class WorkerServiceStart
+{
+public:
+    enum class Role { Controller, Service };
+    WorkerServiceStart(PoolIdentity const&, Role);
+    WorkerServiceStart(WorkerServiceStart const&) = delete;
+    WorkerServiceStart& operator=(WorkerServiceStart const&) = delete;
+    ~WorkerServiceStart();
+    std::optional<bool> result() const;
+    void ready();
+private:
+    void report(bool started);
+    std::filesystem::path path_;
+    std::string attempt_;
+    Role role_;
+};
 // Signal a waiting worker without competing for the join/leave process lock.
 void request_worker_handoff(PoolIdentity const& primary);
 std::optional<std::filesystem::file_time_type> worker_handoff_stamp(std::filesystem::path const& directory);

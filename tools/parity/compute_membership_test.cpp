@@ -11,6 +11,37 @@
 #include <sys/stat.h>
 #endif
 
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+static std::filesystem::path competing_export, uncertain_export;
+static bool fail_directory_sync = false;
+extern "C" int __real_link(char const*, char const*);
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_link(char const* from, char const* to)
+{
+    if (competing_export == to)
+    {
+        std::ofstream(to) << "competing writer";
+        competing_export.clear();
+    }
+    int const result = __real_link(from, to);
+    if (!result && uncertain_export == to)
+    {
+        fail_directory_sync = true;
+        uncertain_export.clear();
+    }
+    return result;
+}
+extern "C" int __wrap_fsync(int fd)
+{
+    struct stat info{};
+    if (fail_directory_sync && !::fstat(fd, &info) && S_ISDIR(info.st_mode))
+    {
+        fail_directory_sync = false; errno = EIO; return -1;
+    }
+    return __real_fsync(fd);
+}
+#endif
+
 using namespace group_grow::pool;
 using pool_test::require;
 namespace
@@ -123,24 +154,57 @@ void lifecycle()
     write(root / "occupied", "unchanged"); auto old_policy = pool_policy(authority.tls.membership_directory);
     rejects([&] { sign_pool_renewal(authority, root / "first.request", root / "occupied"); });
     require(pool_policy(authority.tls.membership_directory) == old_policy && read(root / "occupied") == "unchanged", "failed renewal changed policy or destination");
+    auto const signing = authority.directory / "renewal.pending";
+    for (auto const& destination : {root / "missing" / "first.renewal", signing, authority.directory / "invitation.pending"})
+    {
+        rejects([&] { sign_pool_renewal(authority, root / "first.request", destination); });
+        require(pool_policy(authority.tls.membership_directory) == old_policy && !std::filesystem::exists(signing),
+            "failed renewal export superseded credentials or blocked further issuance");
+        check_pool_peer(authority.tls.membership_directory, first.node_id, before);
+    }
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    auto const occupied = root / "competing.renewal";
+    competing_export = occupied;
+    rejects([&] { sign_pool_renewal(authority, root / "first.request", occupied); });
+    require(read(occupied) == "competing writer" && !std::filesystem::exists(signing) &&
+        pool_policy(authority.tls.membership_directory) == old_policy, "a racing export changed membership or blocked issuance");
+#endif
+    invite_pool(authority, root / "after-failure.invite", "after failure");
     auto before_signing = read(authority.tls.cert_file);
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    uncertain_export = root / "first.renewal";
+    rejects([&] { sign_pool_renewal(authority, root / "first.request", root / "first.renewal"); });
+    auto const uncertain_response = read(root / "first.renewal");
+    require(!uncertain_response.empty() && std::filesystem::exists(signing) && read(authority.tls.cert_file) == before_signing,
+        "an uncertain publication lost the response or superseded the working certificate");
+#endif
     sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
     auto signed_replacement = read(root / "first.renewal");
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    require(signed_replacement == uncertain_response, "retry changed an already visible replacement");
+#endif
     auto committed_policy = pool_policy(authority.tls.membership_directory);
     sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
     require(read(root / "first.renewal") == signed_replacement && pool_policy(authority.tls.membership_directory) == committed_policy,
         "completed renewal replay reissued credentials or changed signed policy");
-    // Restore the pre-commit bundle beside a durable signing journal, as if
-    // the authority exited after preparing the response and before commit.
     Writer journal; auto original_request = read(root / "first.request");
     journal.bytes({reinterpret_cast<uint8_t const*>(original_request.data()), original_request.size()});
     journal.bytes({reinterpret_cast<uint8_t const*>(signed_replacement.data()), signed_replacement.size()});
-    write(authority.directory / "renewal.pending", {reinterpret_cast<char const*>(journal.data().data()), journal.data().size()});
-    write(authority.tls.cert_file, before_signing); std::filesystem::remove(root / "first.renewal");
-    rejects([&] { invite_pool(authority, root / "blocked.invite", "blocked"); });
-    sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
-    require(read(root / "first.renewal") == signed_replacement && !std::filesystem::exists(authority.directory / "renewal.pending"),
-        "interrupted renewal signing did not recover its original response");
+    auto const after_signing = read(authority.tls.cert_file);
+    // Include an old signer that committed its policy before exporting.
+    for (bool committed : {false, true}) for (bool exported : {false, true})
+    {
+        write(signing, {reinterpret_cast<char const*>(journal.data().data()), journal.data().size()});
+        write(authority.tls.cert_file, committed ? after_signing : before_signing);
+        if (!exported) std::filesystem::remove(root / "first.renewal");
+        rejects([&] { invite_pool(authority, root / "blocked.invite", "blocked"); });
+        rejects([&] { sign_pool_renewal(authority, root / "first.request", root / "occupied"); });
+        require(read(authority.tls.cert_file) == (committed ? after_signing : before_signing),
+            "failed retry changed the committed policy");
+        sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
+        require(read(root / "first.renewal") == signed_replacement && !std::filesystem::exists(signing) &&
+            read(authority.tls.cert_file) == after_signing, "interrupted renewal did not recover its original response and policy");
+    }
     rejects([&] { check_pool_peer(authority.tls.membership_directory, first.node_id, before); });
     rejects([&] { import_pool_renewal(second, root / "first.renewal"); });
     invite_pool(authority, root / "unrelated.invite", "unrelated");
