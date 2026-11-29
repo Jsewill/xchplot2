@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -7,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <utility>
@@ -15,6 +17,28 @@
 namespace group_grow { struct FarmingProfile; struct WorkerConfig; struct WorkerTaskAdmission; struct ProgressRegistry; class DiskIoGovernor; struct WorkerIdentityReservation; class DashboardTerminal; class DashboardJob; }
 
 namespace pos2gpu {
+inline std::vector<std::string> farming_alternative_names(std::string const& requested)
+{
+    std::vector<std::string> result;
+    size_t first = 0;
+    while (first < requested.size())
+    {
+        auto const comma = requested.find(',', first);
+        auto name = requested.substr(first, comma == std::string::npos ? std::string::npos : comma - first);
+        bool const known = name == "capacity" || name == "memory" || name == "eligible-groups" ||
+            name == "deadline" || name == "cpu-cores" || name == "lookup-workers";
+        if (!known || std::find(result.begin(), result.end(), name) != result.end())
+            throw std::invalid_argument("--alternative requires distinct assessed resource names, or capacity alone");
+        result.push_back(std::move(name));
+        if (comma == std::string::npos) break;
+        first = comma + 1;
+        if (first == requested.size()) throw std::invalid_argument("--alternative has an empty name");
+    }
+    if (result.empty() || (result.size() > 1 && std::find(result.begin(), result.end(), "capacity") != result.end()))
+        throw std::invalid_argument("capacity must be selected alone; resource alternatives can be comma-separated");
+    return result;
+}
+
 class ComputeSession;
 class PlottingWorkerIdentity;
 struct GroupLocalDevice

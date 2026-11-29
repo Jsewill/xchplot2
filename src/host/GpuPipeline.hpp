@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "gpu/AsyncErrorLog.hpp"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -28,6 +30,7 @@
 namespace pos2gpu {
 
 struct GpuBufferPool;
+enum class StreamingTier;
 class  HostPinnedPool;
 
 struct GpuPipelineConfig {
@@ -118,6 +121,7 @@ struct GpuFragmentSink {
             auto const size = remaining < pinned_window.size() ? remaining : pinned_window.size();
             auto const tile = pinned_window.first(size);
             transfer(tile, offset);
+            check_gpu_output();
             consume(context, tile, count);
             offset += size;
         }
@@ -162,6 +166,7 @@ struct GpuFragmentSink {
             for (;;)
             {
                 pending->wait_and_throw();
+                check_gpu_output();
                 pending.reset();
                 offset += current.size();
                 auto next = offset < count ? tile_at(slot ^ 1, offset) : std::span<uint64_t>{};
@@ -267,6 +272,7 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
 // demand for that buffer (one-shot `test` mode). A fully-populated
 // StreamingPinnedScratch saves all 6 sycl::malloc_host calls per plot.
 struct StreamingPinnedScratch {
+    void set_tier(StreamingTier tier);
     uint64_t* h_meta         = nullptr;
     uint32_t* h_keys_merged  = nullptr;
     uint32_t* h_t2_xbits     = nullptr;

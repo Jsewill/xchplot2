@@ -12,6 +12,7 @@
 #include "host/BatchPlotter.hpp"
 #include "host/CpuPlotMemory.hpp"
 #include "host/GroupFile.hpp"
+#include "gpu/AsyncErrorLog.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -140,6 +142,21 @@ bool file_safety(bool raw)
     catch (std::invalid_argument const&) {}
     if (std::filesystem::exists(path)) return false;
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);
+    // A failed D2H may leave all of the previous member's valid fragments
+    // in a pinned slot. Compression and the resume header both accept them.
+    auto stale = entry;
+    stale.group_id = derive_group_id(2);
+    stale.plot_id = pos2gpu::plot_id_for_group(stale.group_id, stale.plot_index, stale.collection);
+    bool rejected_copy = false;
+    std::thread failed_gpu([&] {
+        pos2gpu::record_async_error("injected final device copy failure");
+        try { pos2gpu::write_plot_file_parallel(path.string(), fragments, stale); }
+        catch (std::runtime_error const& e) {
+            rejected_copy = std::string_view(e.what()).find("injected final device copy failure") != std::string_view::npos;
+        }
+    });
+    failed_gpu.join();
+    if (!rejected_copy || std::filesystem::exists(path) || pos2gpu::plot_file_matches(path.string(), stale)) return false;
     auto expected = fragments;
     if (!raw) expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
     auto write = [&] { pos2gpu::write_plot_file_parallel(path.string(), fragments, entry); };

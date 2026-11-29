@@ -1,4 +1,4 @@
-// AsyncErrorLog.hpp — process-wide tally of asynchronous backend errors.
+// AsyncErrorLog.hpp — worker diagnostics for asynchronous backend errors.
 //
 // Deliberately free of any SYCL include so non-GPU code (the plot writer, in
 // particular) can ask "did the device fault during this run?" without taking a
@@ -23,6 +23,8 @@
 #include <initializer_list>
 #include <vector>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -32,14 +34,15 @@ struct AsyncErrorLog {
     std::atomic<unsigned> count{0};
     std::mutex            mu;
     std::string           first, device_loss;   // guarded by mu
+    bool                  allocation_only = true; // guarded by mu
     std::string_view      loss_backend;         // native backend of device_loss, guarded by mu
     std::string           backend;              // immutable while registered
     std::atomic<bool>     generating{false};
     std::function<void()> wake;
 };
 
-// A compute lane owns its diagnostics across its queue and output threads.
-// Ordinary plotters continue to share the process-wide error record.
+// A worker's queues can invoke their handlers on another thread. Capture
+// the generating worker's record and bind it while handling those errors.
 inline std::shared_ptr<AsyncErrorLog>& scoped_async_errors()
 {
     thread_local std::shared_ptr<AsyncErrorLog> value;
@@ -69,6 +72,14 @@ inline std::string_view lost_gpu_backend(std::string_view error) noexcept
 }
 inline bool is_gpu_device_loss(std::string_view message) noexcept { return !lost_gpu_backend(message).empty(); }
 
+inline bool is_gpu_allocation_error(std::string_view message) noexcept
+{
+    for (auto marker : {"OUT_OF_DEVICE_MEMORY", "OUT_OF_HOST_MEMORY", "OUT_OF_MEMORY", "OutOfMemory",
+                        "MemoryAllocation", "ze:1879048195)", "ze:1879048194)", "CUDA:2)", "HIP:2)"})
+        if (message.find(marker) != message.npos) return true;
+    return false;
+}
+
 struct WorkerErrorRegistration
 {
     static auto& registry()
@@ -80,26 +91,65 @@ struct WorkerErrorRegistration
     AsyncErrorLog& log;
     WorkerErrorRegistration(AsyncErrorLog& entry, std::string backend, std::function<void()> wake) : log(entry)
     {
-        log.backend = std::move(backend); log.wake = std::move(wake);
-        auto& list = registry(); std::lock_guard lock(list.mutex); list.workers.push_back(&log);
+        auto& list = registry(); std::lock_guard lock(list.mutex);
+        log.backend = std::move(backend); log.wake = std::move(wake); list.workers.push_back(&log);
     }
     ~WorkerErrorRegistration()
     {
-        auto& list = registry(); std::lock_guard lock(list.mutex); std::erase(list.workers, &log); log.wake = {};
+        auto& list = registry(); std::lock_guard lock(list.mutex); std::erase(list.workers, &log);
+        log.wake = {}; log.backend.clear();
     }
     WorkerErrorRegistration(WorkerErrorRegistration const&) = delete;
     WorkerErrorRegistration& operator=(WorkerErrorRegistration const&) = delete;
 };
 
-inline AsyncErrorLog& async_errors()
+inline std::shared_ptr<AsyncErrorLog>& worker_error_log()
 {
-    static AsyncErrorLog log;
-    return scoped_async_errors() ? *scoped_async_errors() : log;
+    thread_local std::shared_ptr<AsyncErrorLog> local;
+    return scoped_async_errors() ? scoped_async_errors() : local;
+}
+
+inline std::shared_ptr<AsyncErrorLog> capture_async_errors()
+{
+    auto& log = worker_error_log();
+    if (!log) log = std::make_shared<AsyncErrorLog>();
+    return log;
+}
+
+inline AsyncErrorLog& async_errors() { return *capture_async_errors(); }
+
+// Compute workers already register their queues for device-loss recovery.
+// Ordinary generation registers for the interval in which its output could
+// be affected. A sharded plot can own queues from several backends.
+struct ActiveGpuOutput {
+    AsyncErrorLog& log = async_errors();
+    std::optional<WorkerErrorRegistration> registration;
+    explicit ActiveGpuOutput(std::string_view backend)
+    {
+        if (log.backend.empty()) {
+            registration.emplace(log, std::string(backend), nullptr);
+            log.generating.store(true);
+        }
+    }
+    ~ActiveGpuOutput() { if (registration) log.generating.store(false); }
+};
+
+inline std::string_view queue_error_backend(std::string_view message) noexcept
+{
+    auto has = [&](std::initializer_list<char const*> names) {
+        for (auto name : names) if (message.find(name) != message.npos) return true;
+        return false;
+    };
+    if (has({"CUDA:", "cuda_", "cudaError", "CUDA_ERROR_"})) return "cuda";
+    if (has({"HIP:", "hip_", "hipError"})) return "hip";
+    if (has({"ze:", "ze_", "ZE_RESULT_"})) return "level_zero";
+    if (has({"ocl:", "ocl_", "CL_OUT_OF_"})) return "opencl";
+    return {};
 }
 
 // Record one async backend error. noexcept: diagnostics must never be the
 // thing that kills a run.
-inline void record_async_error(char const* what) noexcept
+inline void record_async_error(char const* what, std::string_view queue_backend = {}) noexcept
 {
     try {
         auto& reported = async_errors();
@@ -107,6 +157,8 @@ inline void record_async_error(char const* what) noexcept
         auto record = [&](AsyncErrorLog& log) {
             {
                 std::lock_guard lock(log.mu);
+                log.count.fetch_add(1, std::memory_order_relaxed);
+                log.allocation_only &= what && is_gpu_allocation_error(what);
                 if (log.first.empty() && what) log.first = what;
                 if (log.device_loss.empty() && !backend.empty())
                 {
@@ -114,30 +166,35 @@ inline void record_async_error(char const* what) noexcept
                     auto const message = std::string_view(what);
                     log.device_loss = message.substr(message.size() > 240 ? message.size() - 240 : 0);
                 }
-                log.count.fetch_add(1, std::memory_order_relaxed);
             }
             if (!backend.empty() && log.wake) log.wake();
         };
-        if (backend.empty()) { record(reported); return; }
+        if (backend.empty() && queue_backend.empty()) { record(reported); return; }
         // AdaptiveCpp pops a process-wide async list into the queue that happens
         // to wait first. A native error names its backend, not necessarily that
         // queue's device. Fence all in-flight lanes of that backend when ambiguous.
         auto& list = WorkerErrorRegistration::registry(); std::lock_guard lock(list.mutex);
+        auto const source = backend.empty() && what ? queue_error_backend(what) : backend;
+        auto matches = [&](AsyncErrorLog const& log) {
+            return source.empty() || log.backend == source || log.backend == "*";
+        };
         bool any = false, reporting_lane = false;
-        for (auto* log : list.workers) if (log->backend == backend && log->generating.load()) {
+        for (auto* log : list.workers) if (matches(*log) && log->generating.load()) {
             record(*log); any = true; reporting_lane |= log == &reported;
         }
-        if (!reporting_lane && reported.backend == backend) { record(reported); any = true; }
-        if (!any) for (auto* log : list.workers) if (log->backend == backend) { record(*log); any = true; }
-        if (reported.backend.empty()) record(reported);
-        else if (!any) { ScopedAsyncErrors fallback(nullptr); record(async_errors()); }
+        if (!reporting_lane && !reported.backend.empty() && matches(reported)) { record(reported); any = true; }
+        if (!any && !backend.empty())
+            for (auto* log : list.workers) if (matches(*log)) { record(*log); any = true; }
+        if (reported.backend.empty() && (queue_backend.empty() || source.empty() || source == queue_backend))
+            record(reported);
     } catch (...) {
     }
 }
 
 inline unsigned async_error_count() noexcept
 {
-    return async_errors().count.load(std::memory_order_relaxed);
+    auto const& log = worker_error_log();
+    return log ? log->count.load(std::memory_order_relaxed) : 0;
 }
 
 inline std::string async_device_loss(std::string_view backend = {})
@@ -152,11 +209,9 @@ inline void clear_worker_allocation_error()
 {
     auto& log = async_errors();
     std::lock_guard lock(log.mu);
-    if (!log.device_loss.empty()) return;
-    for (auto marker : {"OUT_OF_DEVICE_MEMORY", "OUT_OF_HOST_MEMORY", "OUT_OF_MEMORY", "OutOfMemory",
-                        "MemoryAllocation", "ze:1879048195)", "ze:1879048194)", "CUDA:2)", "HIP:2)"})
-        if (log.first.find(marker) != std::string::npos)
-        { log.first.clear(); log.count.store(0, std::memory_order_relaxed); return; }
+    if (!log.allocation_only || !log.device_loss.empty()) return;
+    log.first.clear();
+    log.count.store(0, std::memory_order_relaxed);
 }
 
 inline std::string first_async_error()
@@ -168,6 +223,12 @@ inline std::string first_async_error()
     } catch (...) {
         return {};
     }
+}
+
+inline void check_gpu_output()
+{
+    if (async_error_count())
+        throw std::runtime_error("GPU output reported an asynchronous backend error: " + first_async_error());
 }
 
 }  // namespace pos2gpu

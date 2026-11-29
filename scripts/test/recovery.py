@@ -16,6 +16,44 @@ import threading
 import time
 
 
+def check_bench_interruption(binary, out, cancel_signal):
+    for keep, pass_number in ((False, 1), (True, 1), (True, 2)):
+        destination = out / f"bench é-{keep}-{pass_number}"
+        destination.mkdir()
+        unrelated = destination / "unrelated.gplot"
+        unrelated.write_bytes(b"preserve")
+        path = out / "bench.log"
+        count = 8
+        args = [binary, "bench", "--config", os.devnull, "-k", "20", "-n", str(count), "--warmup", "0",
+                "--devices", "cpu", "--cpu-workers", "1", "-M", "min", "--verbose", "--no-progress", "--compute-only", "--json",
+                "-o", str(destination)]
+        if keep:
+            args.append("--keep")
+        with path.open("w", encoding="utf-8") as log:
+            process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+            try:
+                deadline = time.monotonic() + 90
+                while path.read_text(encoding="utf-8", errors="replace").count(" plot 0 done: ") < pass_number:
+                    assert process.poll() is None and time.monotonic() < deadline, path.read_text(encoding="utf-8")
+                    time.sleep(0.01)
+                process.send_signal(cancel_signal)
+                stdout, _ = process.communicate(timeout=180)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        detail = path.read_text(encoding="utf-8")
+        assert process.returncode == 4 and not stdout and "[bench] interrupted after " in detail, detail
+        assert "[bench] FAILED" not in detail and unrelated.read_bytes() == b"preserve", detail
+        completed = [line.rsplit(" done: ", 1)[1] for line in detail.splitlines() if " done: bench-" in line]
+        assert (pass_number - 1) * count < len(completed) < pass_number * count, completed
+        expected = completed[:count] if pass_number == 2 and "compute+cache uses" not in detail else completed
+        kept = [Path(line.removeprefix("[bench] kept ")) for line in detail.splitlines() if line.startswith("[bench] kept ")]
+        assert set(kept) == {destination / name for name in expected if keep}, detail
+        assert set(destination.iterdir()) == {unrelated, *kept}, detail
+
+
 def main(cancel_signal):
     windows = os.name == "nt"
     label = "Windows Ctrl-Break" if windows else signal.Signals(cancel_signal).name
@@ -101,6 +139,8 @@ def main(cancel_signal):
                             verifier.kill()
                             verifier.wait()
                 print(f"{label} verification: first signal stopped quality and full proof trials")
+                check_bench_interruption(binary, out, cancel_signal)
+                print(f"{label} benchmark: incomplete passes cleaned up and reported retained plots")
 
                 pool_pk = out / "pool public key"
                 result = run([binary, "plot", "--config", os.devnull, "-k", "18", "-n", "2",

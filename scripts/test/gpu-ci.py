@@ -465,6 +465,20 @@ def main():
                     reference.unlink()
                     vector["status"] = "passed"
                 summary.pop("vector")
+                if args.suite == "correctness" and "pinned" in info:
+                    # k22 fits Tiny but exceeds the default streaming tier at this cap.
+                    # A small shape also keeps the one-shot host allocations bounded.
+                    base = [binary, "test", 22, vectors[0]["group_id"], 2, 0, 0, "-m", "",
+                            "-o", work, "--config", os.devnull]
+                    reference, plot = work / "standalone-reference.gplot", work / "standalone-capped.gplot"
+                    run("standalone-reference", [*base, "-N", reference.name])
+                    run("standalone-capped", [*base, "--gpu-all", "--max-vram", "190M", "-N", plot.name])
+                    summary["stage"] = "standalone-capped-parity"
+                    if not filecmp.cmp(reference, plot, shallow=False):
+                        raise RuntimeError("capped standalone GPU output differs from the CPU reference")
+                    summary["standalone_full_proofs_validated"] = verify("standalone-capped-proofs", plot)
+                    reference.unlink()
+                    plot.unlink()
                 if "pinned" in info and args.suite in ("quick", "correctness", "vram"):
                     summary["mixed_groups"] = mixed_group_batch(binary, summary["vectors"][0], work, ram_flags, run, verify)
                 if args.suite == "correctness":

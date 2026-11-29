@@ -11,6 +11,7 @@
                                   // `devices` subcommand below. Plain
                                   // types only; the SYCL include lives
                                   // in SyclDeviceList.cpp (acpp-built).
+#include "config_options.hpp"
 #include "device_options.hpp"
 #include "runtime_options.hpp"
 #include "size_options.hpp"
@@ -821,16 +822,11 @@ struct BenchMeasurement {
 // and drop that many plots off the front of the merged timeline, which is only
 // the same thing when every worker runs at the same speed. On a GPU+CPU rig it
 // dropped the GPU's first two plots and kept the CPU's cold-start one.
-BenchMeasurement analyze_bench_run(
-    pos2gpu::BatchResult const& res,
-    std::vector<std::filesystem::path> const& paths,
-    std::size_t warmup_per_worker)
+void analyze_bench_run(BenchMeasurement& out, std::size_t warmup_per_worker)
 {
-    BenchMeasurement out;
-    out.result = res;
-    out.paths = paths;
-    out.plot_sizes.reserve(paths.size());
-    for (auto const& p : paths) {
+    auto const& res = out.result;
+    out.plot_sizes.reserve(out.paths.size());
+    for (auto const& p : out.paths) {
         out.plot_sizes.push_back(
             static_cast<std::uint64_t>(std::filesystem::file_size(p)));
     }
@@ -879,11 +875,9 @@ BenchMeasurement analyze_bench_run(
     out.gib_per_plot = static_cast<double>(size_sum) /
         (kGiBBytes * static_cast<double>(out.plot_sizes.size()));
 
-    // plot_sizes is in entry order, not completion order, so the sizes
-    // of the measured plots specifically can't be identified. Use the
-    // mean size across the run instead — on-disk size at fixed k is
-    // near-constant, and this keeps the rate consistent with the
-    // s/plot and GiB/plot figures printed alongside it.
+    // Publication callbacks identify each file, while the measurement window
+    // uses each worker's timestamps. Use the mean size of all published
+    // plots at this k for both GiB/plot and the throughput estimate.
     double const mean_plot_bytes =
         static_cast<double>(size_sum) / double(out.plot_sizes.size());
 
@@ -895,8 +889,6 @@ BenchMeasurement analyze_bench_run(
     out.rate_tib_s = out.s_per_plot > 0.0
         ? (mean_plot_bytes / kTibBytes) / out.s_per_plot
         : 0.0;
-
-    return out;
 }
 
 // JSON is opt-in on stdout; the human report remains on stderr.
@@ -1071,7 +1063,7 @@ std::vector<pos2gpu::BatchEntry> build_bench_entries(
 {
     std::vector<pos2gpu::BatchEntry> entries;
     entries.reserve(static_cast<std::size_t>(count));
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < count && !pos2gpu::cancel_requested(); ++i) {
         pos2gpu::BatchEntry e;
         e.k = k;
         e.strength = strength;
@@ -1087,30 +1079,36 @@ std::vector<pos2gpu::BatchEntry> build_bench_entries(
     return entries;
 }
 
-void cleanup_bench_files(std::vector<std::filesystem::path> const& paths)
+std::size_t finish_bench_files(std::vector<std::filesystem::path>& paths, bool keep)
 {
+    std::size_t removed = 0;
     for (auto const& p : paths) {
         std::error_code ec;
-        std::filesystem::remove(p, ec);
+        if (!keep) std::filesystem::remove(p, ec);
+        else if (std::filesystem::exists(p, ec))
+            std::fprintf(stderr, "[bench] kept %s\n", p.string().c_str());
+        else ++removed;
     }
+    paths.clear();
+    return removed;
 }
 
-BenchMeasurement run_bench_pass(
-    int k, int strength, bool testnet, int count,
+bool run_bench_pass(
+    BenchMeasurement& pass, int k, int strength, bool testnet, int count,
     std::string const& out_dir,
     pos2gpu::BatchOptions const& opts,
-    std::size_t warmup_plots,
-    bool keep)
+    std::size_t warmup_plots)
 {
     auto entries = build_bench_entries(k, strength, testnet, count, out_dir);
-    std::vector<std::filesystem::path> paths;
-    paths.reserve(entries.size());
-    for (auto const& e : entries) {
-        paths.push_back(std::filesystem::path(e.out_dir) / e.out_name);
-    }
     pos2gpu::BatchOptions run_opts = opts;
     run_opts.skip_existing = false;
     run_opts.continue_on_error = false;
+    pass.paths.reserve(entries.size());
+    std::mutex paths_mutex;
+    run_opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
+        std::lock_guard lock(paths_mutex);
+        pass.paths.push_back(std::filesystem::path(entry.out_dir) / entry.out_name);
+    };
     // A benchmark is exactly where a VRAM regression should be caught, so the
     // watchdog's check is fatal here by default: if a tier's real peak exceeds
     // what its model promised, the run fails instead of quietly publishing a
@@ -1119,18 +1117,15 @@ BenchMeasurement run_bench_pass(
         pos2gpu::resolve_batch_strategy(opts) == pos2gpu::BatchStrategy::WorkQueue)
         pos2gpu::plot_runtime_options().check_vram = true;
 
-    try {
-        auto const res = pos2gpu::run_batch(entries, run_opts);
-        if (res.plots_failed > 0 || res.plots_written == 0) {
+    pass.result = pos2gpu::run_batch(entries, run_opts);
+    if (pass.result.plots_failed || pass.result.plots_written != static_cast<std::size_t>(count)) {
+        if (pass.result.plots_failed || !pos2gpu::cancel_requested())
             throw std::runtime_error("bench plotting pass failed");
-        }
-        return analyze_bench_run(res, paths, warmup_plots);
-    } catch (...) {
-        // Don't leave partial bench output behind on failure (the files
-        // are unfarmable junk; --keep only applies to successful runs).
-        if (!keep) cleanup_bench_files(paths);
-        throw;
+        std::cerr << "[bench] interrupted after " << pass.result.plots_written << " of " << count << " plots\n";
+        return false;
     }
+    analyze_bench_run(pass, warmup_plots);
+    return true;
 }
 
 // Expand `@argfile` tokens in argv. The convention is: any argv
@@ -1290,10 +1285,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #endif
     pos2gpu::plot_runtime_options() = {};
     pos2gpu::install_cancel_signal_handlers();
-    if (argc > 1 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-V")) {
-        std::cout << "xchplot2 " << XCHPLOT2_VERSION << " (" << XCHPLOT2_REVISION << ")\n";
-        return 0;
-    }
     // Direct help must remain available when a saved config needs repair.
     // Inspect only the first option here; command parsers handle later options
     // without mistaking their values or literal filenames for help requests.
@@ -1340,6 +1331,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (argv_stripped.size() == 2) group = pos2gpu::is_group_command(a);
         }
         strip_argc = static_cast<int>(argv_stripped.size());
+    }
+    if (strip_argc > 1 && (std::string_view(argv_stripped[1]) == "--version" || std::string_view(argv_stripped[1]) == "-V")) {
+        std::cout << "xchplot2 " << XCHPLOT2_VERSION << " (" << XCHPLOT2_REVISION << ")\n";
+        return 0;
     }
     auto help_at = [&](int i) {
         if (i >= strip_argc) return false;
@@ -1389,13 +1384,25 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     }
     std::vector<std::string> config_tokens;
     if (!config_path.empty()) {
-        pos2gpu::ConfigFile cfg;
+        std::map<std::string, std::vector<pos2gpu::config_detail::Argument>> configured;
         try {
-            cfg = pos2gpu::ConfigFile::load(config_path);
+            auto cfg = pos2gpu::ConfigFile::load(config_path);
             for (auto const& section : cfg.all_sections())
                 if (!known_config_section(section))
                     throw std::invalid_argument(config_path + ": unknown configuration section [" + section +
                         "]; use [defaults] or a command section such as [fill]");
+            auto read_section = [&](std::string const& section) {
+                for (auto const& [key, value] : cfg.section_view(section)) {
+                    try {
+                        configured[section].push_back(pos2gpu::config_detail::argument(cfg, section, key, value));
+                    } catch (std::exception const& error) {
+                        throw std::invalid_argument(config_path + ": " + (section.empty() ? "top-level" : "[" + section + "]") +
+                            " " + key + ": " + error.what());
+                    }
+                }
+            };
+            read_section("");
+            for (auto const& section : cfg.all_sections()) read_section(section);
         } catch (std::exception const& ex) {
             std::cerr << "Error: " << ex.what() << "\n";
             return 1;
@@ -1430,58 +1437,20 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     position += pos2gpu::group_option_values(key);
             }
         }
-        auto pool_selector = [&](std::string const& section, std::string const& key) {
-            std::string_view flag(key);
-            if (flag.starts_with("--")) flag.remove_prefix(2);
-            if (picker && (flag == "tui" || flag == "no-tui"))
-                return cfg.get_bool(section, key) == (flag == "tui");
-            return selects_pool(flag);
+        auto pool_selector = [&](pos2gpu::config_detail::Argument const& argument) {
+            return (picker && argument.flag == "--tui") || selects_pool(std::string_view(argument.flag).substr(2));
         };
         std::optional<std::string> selector_section;
         if (pool_command && !explicit_selector)
             for (auto const& section : sections)
-                for (auto const& entry : cfg.section_view(section))
-                    if (pool_selector(section, entry.first)) selector_section = section;
-        // A target chosen at a higher priority replaces the lower-priority pool ID,
-        // enrollment route, invitation or picker. Status and configure use --broker
-        // independently to query or update the selected pool.
-        for (auto const& name : sections) {
-            for (auto const& [k, v] : cfg.section_view(name)) {
-                if (pool_command && name != selector_section && pool_selector(name, k)) continue;
-                std::string const flag =
-                    (k.size() > 0 && k[0] == '-') ? k : ("--" + k);
-                // Values such as devices="0", trials=1 and cpu-workers=off
-                // are arguments. Coerce only options that actually take a bool.
-                static constexpr std::string_view bool_flags[] = {
-                    "--verbose", "-v", "--quiet", "-q", "--tui", "--no-tui", "--progress",
-                    "--testnet", "-T", "--skip-existing", "--resume", "-r",
-                    "--continue-on-error", "--cpu", "--raw", "--profile", "--gpu-all", "--shard-plot",
-                    "--pipeline-plot", "--host-bounce", "--auto-spill",
-                    "--no-auto-spill", "--keep", "--compute-only", "--full", "--json", "--plan-only",
-                    "--replot", "--discover-farm", "--background", "--start",
-                    "--extend", "--update", "--cancel-update", "--policy-only", "--upgrade-job", "--status", "--watch", "--inspect", "--live", "--revalidate", "--allow-missing", "--metadata-only", "--assess-jobs", "--calibrate", "--inventory"
-                };
-                std::string const bool_flag = flag.starts_with("--no-") ? "--" + flag.substr(5) : flag;
-                if (std::find(std::begin(bool_flags), std::end(bool_flags), bool_flag) != std::end(bool_flags)) {
-                    auto const as_bool = cfg.get_bool(name, k);
-                    if (!as_bool) {
-                        std::cerr << "Error: " << config_path << ": " << (name.empty() ? "top-level" : "[" + name + "]")
-                                  << ' ' << k << " requires a boolean value\n";
-                        return 1;
-                    }
-                    if (*as_bool) {
-                        config_tokens.push_back(flag);
-                    } else if (flag.size() > 2 && flag.substr(0, 2) == "--") {
-                        // false → --no-XXX so the CLI can re-enable
-                        // via --XXX (last-wins). Short flags don't
-                        // have a canonical negation form; skip them.
-                        config_tokens.push_back(flag.starts_with("--no-")
-                            ? "--" + flag.substr(5) : "--no-" + flag.substr(2));
-                    }
-                    continue;
-                }
-                config_tokens.push_back(flag);
-                config_tokens.push_back(v);
+                for (auto const& argument : configured[section])
+                    if (pool_selector(argument)) selector_section = section;
+        // A higher-priority pool selection replaces the earlier ID, invitation or picker.
+        for (auto const& section : sections) {
+            for (auto const& argument : configured[section]) {
+                if (pool_command && section != selector_section && pool_selector(argument)) continue;
+                config_tokens.push_back(argument.flag);
+                if (argument.value) config_tokens.push_back(*argument.value);
             }
         }
     }
@@ -1817,11 +1786,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         int const plot_count = (warmup + measured) * static_cast<int>(worker_count);
 
-        // Hoisted out of the try so the catch can still sweep them: once a pass
-        // SUCCEEDS its plots are on disk, and run_bench_pass only removes the
-        // output of the pass that threw. A --compute-only run whose second pass
-        // died therefore returned straight out of the catch and abandoned the
-        // first pass's entire set — 10-30 GiB at k=28.
+        // A later interruption or failure must also account for completed
+        // plots from the current pass and any earlier pass.
         BenchMeasurement e2e{};
         BenchMeasurement compute{};
         std::string      tmpfs_scratch;  // per-run dir to remove, if we made one
@@ -1831,10 +1797,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         // load-bearing: the disk-fill estimate must not be reduced by the bench's
         // own just-written output.
         auto sweep = [&] {
-            if (!keep) {
-                cleanup_bench_files(e2e.paths);
-                cleanup_bench_files(compute.paths);
-            }
             // The tmpfs scratch goes even under --keep. Those plots are a second
             // copy of the same synthetic set, written to RAM only so the pass
             // could be timed without a disk; "keeping" them means pinning 10-30
@@ -1844,6 +1806,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 std::error_code ec;
                 std::filesystem::remove_all(tmpfs_scratch, ec);
             }
+            finish_bench_files(e2e.paths, keep);
+            auto const dropped = finish_bench_files(compute.paths, keep);
+            if (dropped && !tmpfs_scratch.empty())
+                std::fprintf(stderr, "[bench] note: %zu compute-only plot(s) not kept — they "
+                    "were written to RAM and would have held it until reboot\n", dropped);
         };
 
         try {
@@ -1869,9 +1836,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 }
             }
 
-            e2e = run_bench_pass(
-                k, strength, testnet, plot_count, out_dir, opts,
-                warmup_per_worker, keep);
+            if (!run_bench_pass(e2e, k, strength, testnet, plot_count, out_dir, opts, warmup_per_worker)) {
+                sweep();
+                return 4;
+            }
 
             std::size_t const ran = e2e.stats.workers.size();
             if (ran > 1) {
@@ -1970,9 +1938,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         compute_opts.all_gpus_tier.clear();
                     }
                 }
-                compute = run_bench_pass(
-                    k, strength, testnet, plot_count, compute_dir, compute_opts,
-                    warmup_per_worker, keep);
+                if (!run_bench_pass(compute, k, strength, testnet, plot_count, compute_dir, compute_opts, warmup_per_worker)) {
+                    sweep();
+                    return 4;
+                }
                 print_bench_measurement("compute-only", compute, k, opts.verbose,
                                         compute_label.c_str());
 
@@ -2010,28 +1979,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             // Delete before measuring free space so the fill estimate
             // isn't reduced by the bench's own just-written output.
             sweep();
-            if (keep) {
-                for (auto const& p : e2e.paths) {
-                    std::fprintf(stderr, "[bench] kept %s\n", p.string().c_str());
-                }
-                // ...but only the ones sweep() actually left behind: the
-                // compute-only set is gone if it lived in the tmpfs scratch.
-                std::size_t dropped = 0;
-                for (auto const& p : compute.paths) {
-                    std::error_code ec;
-                    if (std::filesystem::exists(p, ec)) {
-                        std::fprintf(stderr, "[bench] kept %s\n", p.string().c_str());
-                    } else {
-                        ++dropped;
-                    }
-                }
-                if (dropped > 0) {
-                    std::fprintf(stderr,
-                        "[bench] note: %zu compute-only plot(s) not kept — they "
-                        "were written to RAM and would have held it "
-                        "until reboot\n", dropped);
-                }
-            }
 
             double const fill_bytes = (target_size_tib > 0.0)
                 ? target_size_tib * kTibBytes
@@ -2155,38 +2102,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 }
             }
             else if (a == "--pipeline-stage-tiers" && i + 1 < argc) {
-                std::string const spec = argv[++i];
-                auto parse_tier = [](std::string const& t)
-                    -> std::optional<pos2gpu::PipelineStageTier> {
-                    if (t == "tiny" || t == "Tiny")
-                        return pos2gpu::PipelineStageTier::Tiny;
-                    if (t == "minimal" || t == "Minimal" || t == "min")
-                        return pos2gpu::PipelineStageTier::Minimal;
-                    return std::nullopt;
-                };
-                std::vector<pos2gpu::PipelineStageTier> tiers;
-                std::size_t pos = 0;
-                while (pos <= spec.size()) {
-                    auto colon = spec.find(':', pos);
-                    auto end = (colon == std::string::npos) ? spec.size() : colon;
-                    auto tok = spec.substr(pos, end - pos);
-                    auto t = parse_tier(tok);
-                    if (!t) {
-                        std::cerr << "Error: --pipeline-stage-tiers tiers must be "
-                                     "'tiny' or 'minimal' (got '" << tok << "')\n";
-                        return 1;
-                    }
-                    tiers.push_back(*t);
-                    if (colon == std::string::npos) break;
-                    pos = colon + 1;
-                }
-                if (tiers.size() != 2 && tiers.size() != 3) {
-                    std::cerr << "Error: --pipeline-stage-tiers expects "
-                                 "'STAGE1:STAGE2' or 'STAGE1:STAGE2:STAGE3' "
-                                 "(got " << tiers.size() << " stages)\n";
-                    return 1;
-                }
-                opts.pipeline_tiers = std::move(tiers);
+                try { opts.pipeline_tiers = pos2gpu::parse_pipeline_tiers(argv[++i]); }
+                catch (std::invalid_argument const& error) { std::cerr << "Error: " << error.what() << '\n'; return 1; }
             }
             else if (a == "--host-bounce")                 opts.prefer_peer_copy = false;
             else if (a == "--no-host-bounce") opts.prefer_peer_copy = true;
@@ -2568,38 +2485,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 }
             }
             else if  (a == "--pipeline-stage-tiers" && need(1)) {
-                std::string const spec = argv[++i];
-                auto parse_tier = [](std::string const& t)
-                    -> std::optional<pos2gpu::PipelineStageTier> {
-                    if (t == "tiny" || t == "Tiny")
-                        return pos2gpu::PipelineStageTier::Tiny;
-                    if (t == "minimal" || t == "Minimal" || t == "min")
-                        return pos2gpu::PipelineStageTier::Minimal;
-                    return std::nullopt;
-                };
-                std::vector<pos2gpu::PipelineStageTier> tiers;
-                std::size_t pos = 0;
-                while (pos <= spec.size()) {
-                    auto colon = spec.find(':', pos);
-                    auto end = (colon == std::string::npos) ? spec.size() : colon;
-                    auto tok = spec.substr(pos, end - pos);
-                    auto t = parse_tier(tok);
-                    if (!t) {
-                        std::cerr << "Error: --pipeline-stage-tiers tiers must be "
-                                     "'tiny' or 'minimal' (got '" << tok << "')\n";
-                        return 1;
-                    }
-                    tiers.push_back(*t);
-                    if (colon == std::string::npos) break;
-                    pos = colon + 1;
-                }
-                if (tiers.size() != 2 && tiers.size() != 3) {
-                    std::cerr << "Error: --pipeline-stage-tiers expects "
-                                 "'STAGE1:STAGE2' or 'STAGE1:STAGE2:STAGE3' "
-                                 "(got " << tiers.size() << " stages)\n";
-                    return 1;
-                }
-                plot_pipeline_tiers = std::move(tiers);
+                try { plot_pipeline_tiers = pos2gpu::parse_pipeline_tiers(argv[++i]); }
+                catch (std::invalid_argument const& error) { std::cerr << "Error: " << error.what() << '\n'; return 1; }
             }
             else if  (a == "--host-bounce")             plot_prefer_peer_copy = false;
             else if (a == "--no-host-bounce") plot_prefer_peer_copy = true;

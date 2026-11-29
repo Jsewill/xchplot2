@@ -104,7 +104,7 @@ struct TimedCopyEvent
     {
         {
             AddWallTime const timing(wall.transfer_wait_ns, wall.enabled);
-            event.wait_and_throw();
+            pos2gpu::sycl_backend::finish_copy(event);
         }
         if (profile_event)
         {
@@ -199,7 +199,7 @@ struct GpuProducer::Impl
     detail::OutputHandoff handoff;
     std::string selected;
     std::unique_ptr<pos2gpu::GpuBufferPool> pool;
-    std::unique_ptr<sycl::queue> copy_queue;
+    pos2gpu::sycl_backend::QueuePtr copy_queue;
     uint64_t* device_output = nullptr;
     uint64_t* device_packed = nullptr;
     uint64_t packed_scratch_words = 0;
@@ -262,13 +262,13 @@ struct GpuProducer::Impl
                         // Construct the optional queue before allocating its
                         // slot, so queue failure has no device allocation to
                         // unwind. Both failures leave the serial pool usable.
-                        std::unique_ptr<sycl::queue> candidate_queue;
+                        pos2gpu::sycl_backend::QueuePtr candidate_queue;
                         if (profile)
                         {
                             try
                             {
-                                candidate_queue = std::make_unique<sycl::queue>(queue->get_context(),
-                                    queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(),
+                                candidate_queue = pos2gpu::sycl_backend::make_queue(queue->get_context(),
+                                    queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(queue->get_device()),
                                     sycl::property_list{sycl::property::queue::in_order{},
                                                         sycl::property::queue::enable_profiling{}});
                                 copy_event_profiling = true;
@@ -276,8 +276,8 @@ struct GpuProducer::Impl
                             catch (sycl::exception const&) {}
                         }
                         if (!candidate_queue)
-                            candidate_queue = std::make_unique<sycl::queue>(queue->get_context(),
-                                queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(),
+                            candidate_queue = pos2gpu::sycl_backend::make_queue(queue->get_context(),
+                                queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(queue->get_device()),
                                 sycl::property::queue::in_order{});
                         auto* candidate_output = sycl::malloc_device<uint64_t>(capacity, *queue);
                         if (candidate_output)
@@ -359,13 +359,13 @@ struct GpuProducer::Impl
         cleanup("GPU output", [&] { handoff.finish(); });
         // Borrowed and tiled pipelines can fail at a host-side check before
         // their last wait. Surface pending driver errors before releasing USM.
-        cleanup("GPU generation queue", [&] { queue->wait_and_throw(); });
+        cleanup("GPU generation queue", [&] { pos2gpu::sycl_backend::finish_queue(*queue); });
         if (device_output)
         {
             // A completed wait can still report an asynchronous error. Attempt
             // every remaining wait/free independently instead of leaking all
             // later resources after the first error.
-            cleanup("GPU copy queue", [&] { copy_queue->wait_and_throw(); });
+            cleanup("GPU copy queue", [&] { pos2gpu::sycl_backend::finish_queue(*copy_queue); });
             pos2gpu::release_gpu_memory("GPU device output", capacity * sizeof(uint64_t), &pos2gpu::GpuCleanupCharges::device,
                 [&] { sycl::free(device_output, *queue); });
             if (device_packed)
@@ -383,7 +383,7 @@ struct GpuProducer::Impl
 
     void check_backend_result() const
     {
-        queue->throw_asynchronous();
+        pos2gpu::sycl_backend::deliver_async_errors(*queue);
         if (pos2gpu::async_error_count())
             throw std::runtime_error("GPU member generation reported an asynchronous backend error: " +
                                      pos2gpu::first_async_error());
@@ -476,7 +476,7 @@ struct GpuProducer::Impl
     void release(PinnedU64& buffer)
     {
         if (!buffer) return;
-        queue->wait_and_throw();
+        pos2gpu::sycl_backend::finish_queue(*queue);
         auto* owned = buffer.release();
         pos2gpu::checked_gpu_free(buffer.get_deleter().bytes, &pos2gpu::GpuCleanupCharges::host,
             [&] { pos2gpu::streaming_free_pinned_uint64(owned); });
@@ -855,7 +855,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         impl_->check_backend_result();
         if (!result.fragments().empty() || result.t3_count > impl_->capacity)
             throw std::logic_error("GPU producer device output returned invalid fragment storage or count");
-        auto pending = impl_->handoff.launch([impl = impl_.get(), count = result.t3_count, member = wall.member, scope = pos2gpu::scoped_async_errors(),
+        auto pending = impl_->handoff.launch([impl = impl_.get(), count = result.t3_count, member = wall.member, scope = pos2gpu::capture_async_errors(),
                                       consume = std::move(consume), consume_packed = std::move(consume_packed)]() mutable
         {
             pos2gpu::ScopedAsyncErrors bind(scope);
@@ -876,6 +876,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                         layout.metadata_words * sizeof(uint64_t)), wall, impl->copy_event_profiling};
                     wall.bytes += layout.metadata_words * sizeof(uint64_t);
                     metadata.wait_and_throw();
+                    pos2gpu::check_gpu_output();
                     PackedMemberValidation validation;
                     auto const* summaries = reinterpret_cast<PackedMemberValidation const*>(
                         impl->transfer.get() + layout.boundary_words);
@@ -926,7 +927,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                         auto event = queue.memcpy(tile.data(), impl->device_packed, tile.size_bytes());
                         wall.bytes += tile.size_bytes();
                         return TimedCopyEvent{std::move(event), wall, impl->copy_event_profiling};
-                    }, [&] { queue.wait_and_throw(); });
+                    }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
                     if (pos2gpu::async_error_count())
                         throw std::runtime_error("GPU compact output reported an asynchronous backend error: " +
                                                  pos2gpu::first_async_error());
@@ -935,7 +936,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                 }
                 catch (...)
                 {
-                    try { queue.wait_and_throw(); } catch (...) {}
+                    try { pos2gpu::sycl_backend::finish_queue(queue); } catch (...) {}
                     throw;
                 }
             }
@@ -960,7 +961,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                 auto event = queue.memcpy(tile.data(), impl->device_output + offset, tile.size_bytes());
                 wall.bytes += tile.size_bytes();
                 return TimedCopyEvent{std::move(event), wall, impl->copy_event_profiling};
-            }, [&] { queue.wait_and_throw(); });
+            }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
             // The production handler records asynchronous errors rather than
             // throwing from the callback. Never publish completion after one.
             if (pos2gpu::async_error_count())
@@ -977,9 +978,9 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         // A failed next generation may coexist with the prior consumer. Wait
         // both queues and that consumer before exposing the failure or reuse.
         // Preserve the original generation/callback error if cleanup also fails.
-        try { impl_->queue->wait_and_throw(); } catch (...) {}
+        try { pos2gpu::sycl_backend::finish_queue(*impl_->queue); } catch (...) {}
         try { impl_->handoff.finish(); } catch (...) {}
-        try { impl_->copy_queue->wait_and_throw(); } catch (...) {}
+        try { pos2gpu::sycl_backend::finish_queue(*impl_->copy_queue); } catch (...) {}
         throw;
     }
 }

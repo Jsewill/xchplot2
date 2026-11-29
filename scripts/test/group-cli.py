@@ -261,7 +261,7 @@ def rewrite_plan(record, *, producer=None, legacy=False, model=None, schema=None
     body = record[:-65]
     assert record[-65:] == hashlib.sha256(body).hexdigest().encode() + b"\n"
     rows = farming_plan_rows(body)
-    version = re.fullmatch(rb"ordinary-group-farming-v([6789])\n", rows[0])
+    version = re.fullmatch(rb"ordinary-group-farming-v([6789]|10)\n", rows[0])
     assert version, rows[0]
     version = int(version[1])
     assert not legacy or schema is None, "choose one fixture schema"
@@ -274,6 +274,12 @@ def rewrite_plan(record, *, producer=None, legacy=False, model=None, schema=None
     metadata = rows[8].split()
     assert len(metadata) == 2 and metadata[1] in (b"0", b"1")
     config = 10 + (5 if metadata[1] == b"1" else 0)
+    if version >= 10 and target < 10:
+        scratch = config + 5 + int(rows[config + 4])
+        roots = int(shlex.split(rows[scratch].decode())[2])
+        del rows[scratch:scratch + 1 + roots]
+        rows[0] = b"ordinary-group-farming-v9\n"
+        version = 9
     if version >= 9 and target < 9:
         owner = rows[config + 3].split()
         assert len(owner) == 3 and owner[1:] == [b"0", b"0"], "v9 topology/scratch policy has no older representation"
@@ -503,6 +509,38 @@ def check_farm_guided_plans(run, command, verify, root):
         if command_prefix != ["fill"]:
             assert json.loads(run(*options, "--temp-dir", root).stdout)["farming_plan"]
         assert not any(directory.iterdir())
+    scratch_job, scratch = root / "scratch-restricted farm", root / "separate scratch"
+    scratch_job.mkdir()
+    scratch.mkdir()
+    scratch_review = root / "scratch-restricted.plan"
+    external = [*runtime, "--construction", "external", "--batch-members", 1]
+    roots = [scratch, scratch]
+    if os.name != "nt":
+        alias = root / "scratch alias"
+        alias.symlink_to(scratch, target_is_directory=True)
+        roots.append(alias)
+    run("plan", scratch_job, *limits, "--group-members", 3, "--max-groups", 1, *external, "--temp-dirs", *roots, "--temp-capacity-bytes", "64M",
+        "--save-plan", scratch_review)
+    run("fill", scratch_review, *external, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="farm-plan-published", code=86)
+    excluded, empty_review = root / "excluded scratch offer", root / "no scratch.plan"
+    excluded.mkdir()
+    run("plan", scratch_job, *runtime, "--temp-dir", excluded, "--exclude-destination", excluded, "--save-plan", empty_review)
+    assert br'\"off\" 67108864 0' in empty_review.read_bytes().splitlines()
+    offline = root / "original scratch"
+    scratch.rename(offline)
+    scratch.mkdir()
+    try:
+        assert "scratch directory was replaced" in run("fill", "-r", scratch_job, *external, code=2).stderr
+        assert "scratch directory was replaced" in run("fill", "-r", scratch_job, *external, "--temp-dir", scratch, code=2).stderr
+        assert not any(scratch.iterdir()) and not list(scratch_job.glob("*.gplot*"))
+    finally:
+        scratch.rmdir()
+        offline.rename(scratch)
+    run("fill", "-r", scratch_job, *external, point="external-run-after-checkpoint", code=86)
+    assert list(scratch.rglob("run-*")) and not list(scratch_job.rglob("run-*"))
+    run("fill", scratch_job, *external)
+    verify(next(scratch_job.glob("*.gplot")))
     constrained = [*limits, "--farming-memory-bytes", 1]
     before = snapshot(directory)
     baseline = json.loads(run("plan", directory, *constrained, "--json", code=2).stdout)
@@ -642,7 +680,7 @@ def check_farm_guided_plans(run, command, verify, root):
     assert snapshot(directory) == before and SEED not in older_review.read_text(encoding="utf-8")
     run("fill", older_review, *runtime, "--quiet")
     applied_upgrade = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
-    assert applied_upgrade["schema_version"] == 9 and applied_upgrade["update_reserved_bytes"] and applied_upgrade["owner_reserved_bytes"]
+    assert applied_upgrade["schema_version"] == 10 and applied_upgrade["update_reserved_bytes"] and applied_upgrade["owner_reserved_bytes"]
     assert SEED in manifest.read_text(encoding="utf-8") and manifest.stat().st_nlink == 1
     if os.name != "nt":
         assert manifest.stat().st_mode & 0o777 == 0o600
@@ -806,6 +844,17 @@ def check_farm_membership_lifecycle(run, command, verify, root):
             assert retained["allocation_grant_members"] == removed["allocation_grant_members"]
             assert private_record(absent, "grow-farm.plan").read_bytes() == old_replica
         assert previous_revision > detached_revision
+        detached_review = root / "detached member.plan"
+        run("plan", survivor, "--save-plan", detached_review)
+        member.mkdir()
+        foreign = member / "grow-farm.plan"
+        foreign.write_bytes(b"foreign bookkeeping at a detached mountpoint")
+        try:
+            run("fill", detached_review, *runtime, "--quiet")
+            assert list(member.iterdir()) == [foreign] and foreign.read_bytes() == b"foreign bookkeeping at a detached mountpoint"
+        finally:
+            foreign.unlink()
+            member.rmdir()
     finally:
         absent.rename(member)
     run("fill", survivor, *runtime, "--quiet")
@@ -1361,6 +1410,8 @@ def check_farm_returning_drives(run, command, verify, root):
         logs = ["--harvester-log", first, directory / "first reader.log",
                 "--harvester-log", second, directory / "second reader.log"]
         placeholder = dynamic or os.name == "nt"
+        foreign = first / "grow-farm.plan"
+        foreign_plan = private_record(separate, "grow-farm.plan").read_bytes()
         create = ["fill", first, second, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
                   "-k", 18, "--group-members", 4, "--max-groups", 2, "--max-total-members", 8,
                   "--farming-max-eligible-groups", 8, "--capacity-bytes", "64M", "--leave-free", 0, *runtime, *logs]
@@ -1369,6 +1420,7 @@ def check_farm_returning_drives(run, command, verify, root):
             first.rename(offline)
             if placeholder:
                 first.mkdir()
+                foreign.write_bytes(foreign_plan)
             create = ["fill", second, *runtime, *logs]
         log = directory / "coordinator.log"
         with log.open("w", encoding="utf-8") as output:
@@ -1390,6 +1442,7 @@ def check_farm_returning_drives(run, command, verify, root):
                     assert stopped_pid == process.pid and os.WIFSTOPPED(stopped_status)
                     first.rename(offline)
                     first.mkdir()
+                    foreign.write_bytes(foreign_plan)
                     process.send_signal(signal.SIGCONT)
                     stopped = False
                 old_plan = private_record(offline, "grow-farm.plan").read_bytes()
@@ -1404,11 +1457,12 @@ def check_farm_returning_drives(run, command, verify, root):
                 assert private_record(offline, "grow-farm.plan").read_bytes() == old_plan
                 assert private_record(second, "grow-farm.plan").read_bytes() == old_plan, "offline progress rewrote the global policy"
                 if placeholder:
-                    assert not list(first.iterdir()), "replacement mountpoint was modified"
+                    assert list(first.iterdir()) == [foreign] and foreign.read_bytes() == foreign_plan
                 else:
                     assert not first.exists(), "missing mountpoint was recreated"
                 assert [header(path)[3] for path in sorted(second.glob("*.gplot"))] == [4, 4]
                 if placeholder:
+                    foreign.unlink()
                     first.rmdir()
                 offline.rename(first)
                 assert process.wait(timeout=180) == 0, log.read_text(encoding="utf-8")
@@ -1578,6 +1632,20 @@ def check(binary, root, reference=None, suite="all"):
     forecast_cache = root / "forecast cache"
     forecast_env = {("LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"): str(forecast_cache)}
     forecast_args = ["--compute", "off", *construction, "-k", 18, "--group-members", 1, "--json"]
+    config_preview = root / "config preview"
+    config_preview.mkdir()
+    settings = root / "preview.toml"
+    preview = ["fill", config_preview, "--plan-only", *keys, "--max-groups", 1,
+               "--max-total-members", 1, *forecast_args, "--config", settings]
+    settings.write_text("", encoding="utf-8")
+    run(*preview)
+    assert not list(config_preview.iterdir())
+    for malformed, reason in ((f"[fill]\nharvester-log={json.dumps(str(config_preview), ensure_ascii=False)}", "two separate paths"),
+                              ("[fill]\nrelocate=old\nplan-only=true", "two separate paths"),
+                              ("[verify]\nfull=possibly", "boolean"), ("[plot]\ngroupp-members=1", "unknown configuration option")):
+        settings.write_text(malformed, encoding="utf-8")
+        result = run(*preview, code=1)
+        assert str(settings) in result.stderr and reason in result.stderr and not list(config_preview.iterdir()), result
     def forecast_rows(*args):
         return [json.loads(line) for line in run(*args, environment=forecast_env).stdout.splitlines() if line.startswith("{")]
     for attempt in range(3):
@@ -2538,6 +2606,12 @@ def check(binary, root, reference=None, suite="all"):
     b.mkdir()
     run(*resume, a, code=2)
     assert not list(b.iterdir())
+    foreign = b / "grow-farm.plan"
+    foreign.write_bytes(b"another job at the missing drive's mountpoint")
+    replaced = snapshot(b)
+    run(*resume, "--allow-missing", a, code=4)
+    assert snapshot(b) == replaced and snapshot(a, observations=False) == available_before
+    foreign.unlink()
     b.rmdir()
     offline.rename(b)
     assert set(run(*resume, a).stdout.splitlines()) == set(map(str, farm_paths))
@@ -3132,7 +3206,8 @@ def check_replot(binary, root, reference=None):
     automatic_reader = directory / "automatic reader"
     (automatic_reader / "config").mkdir(parents=True)
     (automatic_reader / "config/config.yaml").write_text(
-        "self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n  - " +
+        "self_hostname: localhost\nfull_node:\n  exempt_peer_networks: [\"fe80::/10\", 2606:4700:4700::64/128]\n"
+        "harvester:\n  farmer_peers:\n  - host: 2001:db8::1\n    port: 8447\n  num_threads: 1\n  plot_directories:\n  - " +
         json.dumps(str(automatic)) + "\n  logging:\n    log_filename: log/debug.log\n", encoding="utf-8")
     (automatic_reader / "fixture.json").write_text(json.dumps({"roots": [str(automatic)]}), encoding="utf-8")
     (automatic_reader / "log").mkdir()
@@ -3313,7 +3388,16 @@ def check_replot(binary, root, reference=None):
     parked = queue_dirs[0].with_name("queue left offline")
     queue_dirs[0].rename(parked)
     queue_flags(farmer_unloaded=True)
-    for point in ("replot-queue-admitted", "replot-queue-verified", "replot-queue-publication-renamed", "replot-queue-published"):
+    queue_dirs[0].mkdir()
+    foreign = queue_dirs[0] / "grow-replot.plan"
+    foreign.write_bytes(b"foreign legacy metadata")
+    unavailable = json.loads(run("status", queue_review, "--json", code=2).stdout)
+    assert unavailable["controller_authority"]["available"] and not unavailable["replicas"][0]["available"]
+    run(*queue_execute, point="replot-queue-admitted", code=86)
+    assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
+    foreign.unlink()
+    queue_dirs[0].rmdir()
+    for point in ("replot-queue-verified", "replot-queue-publication-renamed", "replot-queue-published"):
         run(*queue_execute, point=point, code=86)
         assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
     queue_log = directory / "queue waiting.log"

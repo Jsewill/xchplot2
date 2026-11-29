@@ -91,11 +91,11 @@ struct FarmingMetadataDirectory
     std::filesystem::path root, path;
     bool legacy = false, recorded = false;
     std::unique_ptr<farm::inventory_detail::RootHandle> root_pin, private_pin;
-    explicit FarmingMetadataDirectory(std::filesystem::path directory, std::optional<bool> selected = {}) :
+    explicit FarmingMetadataDirectory(std::filesystem::path directory, std::optional<bool> selected = {}, bool available = true) :
         root(std::move(directory)), path(root / ".xchplot2")
     {
         using namespace farm_metadata_detail;
-        if (!present(root)) { legacy = selected.value_or(false); if (legacy) path = root; return; }
+        if (!available || !present(root)) { legacy = selected.value_or(false); if (legacy) path = root; return; }
         root_pin = std::make_unique<farm::inventory_detail::RootHandle>(root);
         if (present(path))
         {

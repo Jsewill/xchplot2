@@ -175,7 +175,7 @@ def progress_record(path):
 def observation_binding(metadata, binding, source_revision=None):
     manifest = metadata / "grow-farm.plan"
     rows = farming_fixtures()["farming_plan_rows"](farming_copy(manifest)[:-65])
-    assert rows[0] in (b"ordinary-group-farming-v8\n", b"ordinary-group-farming-v9\n"), manifest
+    assert rows[0] in (b"ordinary-group-farming-v8\n", b"ordinary-group-farming-v9\n", b"ordinary-group-farming-v10\n"), manifest
     job = shlex.split(rows[5].decode())
     assert binding[:2] == (job[0], shlex.split(rows[4].decode())[0]), manifest
     if source_revision is not None:
@@ -464,7 +464,7 @@ def compatible_builds(original, replacement, root, maximum_ram):
     records = [farming_copy(path) for path in manifests]
     producers = [json.loads(record.splitlines()[1]) for record in records]
     assert producers[0] != producers[1], "compatibility fixture requires different source build identities"
-    schemas = tuple(f"ordinary-group-farming-v{version}\n".encode() for version in (6, 7, 8, 9))
+    schemas = tuple(f"ordinary-group-farming-v{version}\n".encode() for version in (6, 7, 8, 9, 10))
     assert all(record.startswith(schemas) for record in records)
 
     def stable_snapshot():
@@ -1025,7 +1025,7 @@ def check(args, root):
         run(recovery_command, 86, "farm-plan-published:2")
         published = [farming_record(directory, "grow-farm.plan") for directory in interrupted]
         originals = [farming_copy(path) for path in published]
-        assert all(record.startswith(b"ordinary-group-farming-v9\n") and record == originals[0] for record in originals)
+        assert all(record.startswith(b"ordinary-group-farming-v10\n") and record == originals[0] for record in originals)
         continuation = [*recovery_command, "--resume"]
         committed = {}
         if point in ("farm-progress-renamed", "farm-progress-published"):
@@ -1060,13 +1060,13 @@ def check(args, root):
             journal = progress_record(farming_record(directory, "grow-farm.progress"))
             assert journal["version"] == 2 and int(journal["summary"][3]) == sum(counts[lane])
             for ordinal, path in enumerate(outputs(directory)):
-                results["parity"].append({"point": point, "schema": 9, "lane": lane, "file": ordinal,
+                results["parity"].append({"point": point, "schema": 10, "lane": lane, "file": ordinal,
                     **canonical(args, path, references / f"local-{point}-{lane}-{ordinal}")})
         before = snapshot(interrupted, observations=False)
         idle = run(continuation)
         assert metrics(idle)["generated_members"] == 0 and snapshot(interrupted, observations=False) == before
-        results["recovery"].append({"point": point, "schema": 9, "members": metrics(recovered)["members"]})
-    print("PASS independent v9 journal/native interruption recovery, bounded observations and ordinary parity", flush=True)
+        results["recovery"].append({"point": point, "schema": 10, "members": metrics(recovered)["members"]})
+    print("PASS independent journal/native interruption recovery, bounded observations and ordinary parity", flush=True)
     return results
 
 

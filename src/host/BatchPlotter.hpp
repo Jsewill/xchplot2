@@ -311,6 +311,8 @@ struct BatchOptions {
 // Parse a manifest file in the format described in tools/xchplot2/main.cpp
 // (tab-separated, one plot per line). Throws std::runtime_error on bad input.
 void validate_batch_entry(BatchEntry const& entry);
+void validate_batch_output_name(std::string const& name);
+void check_unique_batch_outputs(std::vector<BatchEntry> const& entries);
 std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job = nullptr,
     std::string* seed_owner = nullptr);
 // Publish a job manifest before plotting (owner-only on POSIX). Never replaces a

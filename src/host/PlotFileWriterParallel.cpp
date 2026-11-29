@@ -19,9 +19,7 @@
 #include "host/BatchPlotter.hpp"
 #include "host/GroupFarmMetadata.hpp"
 
-#include "gpu/AsyncErrorLog.hpp"   // async_error_count / first_async_error
-#include "gpu/DeviceIds.hpp"       // kCpuDeviceId
-#include "host/GpuBufferPool.hpp"  // device_memory_probe
+#include "gpu/AsyncErrorLog.hpp"
 
 #include "plot/ChunkCompression.hpp"
 #include "plot/PlotData.hpp"
@@ -444,6 +442,7 @@ size_t write_plot_file_parallel(
     unsigned thread_count)
 {
     validate_batch_entry(entry);
+    check_gpu_output();
     auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(filename));
     uint8_t const k = static_cast<uint8_t>(entry.k);
     auto const& memo = entry.memo;
@@ -504,44 +503,7 @@ size_t write_plot_file_parallel(
                 }
             }));
         }
-        // If the device faulted during this run, a compression failure here is
-        // a SYMPTOM, not the fault. ChunkCompressor rejects a gap it cannot
-        // encode in one byte and says so in terms of fragment deltas, which
-        // reads like a plot-format problem; what it actually means is that the
-        // fragments it was handed have holes in them, because the kernels that
-        // should have filled those holes never ran. Say that here, where we
-        // know both halves, instead of leaving a raw invalid_argument about
-        // stub bits to be interpreted by someone who cannot see the device.
-        try {
-            wait_all_rethrow_first(tasks);
-        } catch (std::exception const& e) {
-            unsigned const n = async_error_count();
-            if (n == 0) throw;
-
-            std::size_t host_free = 0, host_total = 0;
-            std::string mem;
-            if (device_memory_probe(kCpuDeviceId, host_free, host_total)) {
-                char buf[160];
-                std::snprintf(buf, sizeof(buf),
-                    " Host memory at failure: %.2f GiB available of %.2f GiB.",
-                    host_free  / double(1ULL << 30),
-                    host_total / double(1ULL << 30));
-                mem = buf;
-            }
-            throw std::runtime_error(
-                std::string("plot compression failed after ") +
-                std::to_string(n) + " asynchronous backend error(s): " +
-                e.what() +
-                "\n  The proof fragments have gaps far larger than the format "
-                "allows, which means the GPU delivered incomplete output — not "
-                "that the plot format is wrong. Treat the backend errors as the "
-                "root cause; this is downstream of them."
-                "\n  First backend error: " + first_async_error() + mem +
-                "\n  A Level Zero DEVICE_LOST (0x70000001) followed by a storm "
-                "of OUT_OF_DEVICE_MEMORY (0x70000003) is one fault, not many: "
-                "the first killed the context and the rest are it answering "
-                "every later call. Check dmesg for xe/i915 reset lines.");
-        }
+        wait_all_rethrow_first(tasks);
     }
 
     // Exclusive temporary file in the destination directory. Keep its open
@@ -650,6 +612,7 @@ size_t write_plot_file_parallel(
         held.st_size == current.st_size && held.st_mtim.tv_sec == current.st_mtim.tv_sec &&
         held.st_mtim.tv_nsec == current.st_mtim.tv_nsec,
         "Plot destination changed before publication: " + filename);
+    check_gpu_output();
     if (io::rename_file(partial, filename, target.fd >= 0))
         throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
     guard.committed = true;

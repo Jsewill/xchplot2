@@ -187,6 +187,40 @@ int main(int argc, char** argv)
         catch (std::runtime_error const&) { threw = true; }
         assert(threw && calls == 0);
         free_vram = 8ULL << 30;
+
+        // A manifest submits each contiguous shape separately. Reject only
+        // the middle run, before a stage can claim or publish any of its rows.
+        for (int resource = 0; resource < 4; ++resource) {
+            std::vector<int> completed, failed;
+            int start = 0;
+            for (int k : {18, 22, 18}) {
+                bool const middle = k == 22;
+                free_vram = resource == 0 ? (186ULL << 20) : (8ULL << 30);
+                deny_host_reserve = middle && resource == 1;
+                sycl::fail_allocation = !middle ? sycl::allocation_failure::none :
+                    resource == 2 ? sycl::allocation_failure::null :
+                    resource == 3 ? sycl::allocation_failure::exception : sycl::allocation_failure::none;
+                GpuPipelineConfig cfg; cfg.k = k;
+                std::vector<GpuPipelineConfig> shape(middle ? 2 : 1, cfg);
+                run_pipeline_parallel_batch(shape, devices, 1,
+                    std::vector<PipelineStageTier>(devices.size(), PipelineStageTier::Minimal),
+                    [&](int i, auto result) {
+                        assert(result.fragments_storage == std::vector<uint64_t>{42});
+                        completed.push_back(start + i);
+                    }, {}, nullptr, [&](int i, std::exception const&) { failed.push_back(start + i); });
+                start += int(shape.size());
+            }
+            assert((completed == std::vector<int>{0, 3}) && (failed == std::vector<int>{1, 2}));
+        }
+        sycl::fail_allocation = sycl::allocation_failure::device_loss;
+        threw = false;
+        try {
+            run_pipeline_parallel_batch(configs, devices, 1, {}, {}, {}, nullptr,
+                [](int, std::exception const&) { assert(false && "device loss reported as row admission"); });
+        } catch (sycl::exception const& e) { threw = is_gpu_device_loss(e.what()); }
+        assert(threw);
+        sycl::fail_allocation = sycl::allocation_failure::none;
+        free_vram = 8ULL << 30;
     }
     device_boundary = peer_copy;
     for (auto first : {PipelineStageTier::Tiny, PipelineStageTier::Minimal}) {

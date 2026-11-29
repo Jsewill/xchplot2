@@ -53,6 +53,16 @@ struct TlsOptions
     // Only an enrolled broker listener may negotiate the isolated enrollment protocol.
     bool pairing_listener = false;
 };
+inline constexpr uint32_t max_socket_timeout_ms = 3600000;
+inline constexpr uint32_t max_network_frame_bytes = 67108864;
+inline constexpr uint32_t min_worker_frame_bytes = 4096;
+inline void validate_transport_limits(uint64_t timeout_ms, uint64_t frame_bytes)
+{
+    if (!timeout_ms || timeout_ms > max_socket_timeout_ms)
+        throw std::runtime_error("network socket timeout must be between 1 and 3600000 milliseconds");
+    if (!frame_bytes || frame_bytes > max_network_frame_bytes)
+        throw std::runtime_error("network frame limit must be between 1 and 67108864 bytes");
+}
 // A plotting owner selects the endpoint and its enrollment together. Multiple
 // addresses within a pool can describe alternate routes to the same broker.
 struct OwnerBrokerRoute
@@ -198,7 +208,24 @@ std::string certificate_identity(std::string const& cert_file);
 void validate_tls_credentials(TlsOptions const&);
 std::string certificate_node_id(std::string const& cert_file);
 std::string endpoint_text(Endpoint const&);
-Endpoint parse_endpoint(std::string const&);
+inline Endpoint parse_endpoint(std::string const& value)
+{
+    auto require = [](bool ok, char const* message) { if (!ok) throw std::runtime_error(message); };
+    size_t delimiter = value.rfind(':');
+    require(delimiter != std::string::npos && delimiter && delimiter + 1 < value.size() && value.size() - delimiter - 1 <= 5, "endpoint must be HOST:PORT");
+    std::string host = value.substr(0, delimiter);
+    if (host.front() == '[')
+    { require(host.back() == ']', "invalid bracketed endpoint"); host = host.substr(1, host.size() - 2); }
+    else require(host.find(':') == std::string::npos, "IPv6 endpoint must use brackets");
+    uint32_t port = 0;
+    for (size_t i = delimiter + 1; i < value.size(); ++i)
+    {
+        require(value[i] >= '0' && value[i] <= '9', "invalid endpoint port");
+        port = port * 10 + uint32_t(value[i] - '0'); require(port <= UINT16_MAX, "endpoint port out of range");
+    }
+    require(!host.empty() && port, "endpoint requires host and nonzero port");
+    return {std::move(host), uint16_t(port)};
+}
 // Address of the local interface used to reach this peer; sends no data.
 std::string local_address(Endpoint const&, std::chrono::steady_clock::time_point deadline,
                           uint32_t* physical_interface = nullptr);

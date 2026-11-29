@@ -915,6 +915,29 @@ void fitted_broker_budget()
         "automatic broker transport fitting consumed supported execution memory");
 }
 
+void transport_limits()
+{
+    auto worker = config();
+    worker.max_task_bytes = uint64_t(128) << 20;
+    WorkerClientConfig owner; owner.owner_id = "transport-limits";
+    struct Case { unsigned timeout, frame; bool accepted; };
+    for (auto [timeout, frame, accepted] : {Case{1, 4096, true}, Case{3600000, 64u << 20, true},
+        Case{0, 4096, false}, Case{3600001, 4096, false}, Case{1, 4095, false}, Case{1, (64u << 20) + 1, false}})
+    {
+        worker.tls.timeout_ms = timeout; worker.tls.max_frame_bytes = frame; owner.tls = worker.tls;
+        if (accepted)
+        {
+            validate_worker_config(worker);
+            WorkerClient client(owner);
+        }
+        else
+        {
+            rejects([&] { validate_worker_config(worker); });
+            rejects([&] { WorkerClient refused(owner); });
+        }
+    }
+}
+
 void retained_budget()
 {
     Budget budget(100, 4, 10);
@@ -1068,7 +1091,7 @@ int main(int argc, char** argv)
         catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
     }
 #endif
-    try { scoped_threads(); packed_word_validation(); budget(); fitted_broker_budget(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
+    try { scoped_threads(); packed_word_validation(); budget(); fitted_broker_budget(); transport_limits(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
         else if (argc == 2 && std::string_view(argv[1]) == "--network")
         { pool_test::Directory directory; auto ca = pool_test::issue(directory.path, "worker-ca");
           auto identity = pool_test::issue(directory.path, "worker-host", &ca);

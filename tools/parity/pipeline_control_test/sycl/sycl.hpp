@@ -9,15 +9,24 @@ namespace sycl {
 namespace info::device { struct global_mem_size {}; }
 struct device { template<class T> std::uint64_t get_info() const {return 8ULL<<30;} };
 struct queue { void wait() {} };
-struct exception : std::runtime_error {using std::runtime_error::runtime_error;};
-enum class allocation_failure { none, null, exception };
+enum class errc { runtime, memory_allocation };
+inline errc make_error_code(errc code) { return code; }
+struct exception : std::runtime_error {
+    using std::runtime_error::runtime_error;
+    errc type = errc::runtime;
+    errc code() const { return type; }
+};
+enum class allocation_failure { none, null, exception, device_loss };
 inline allocation_failure fail_allocation = allocation_failure::none;
 inline std::mutex allocation_mutex;
 inline std::map<void*, bool> allocations;
 inline void* fail_free = nullptr;
 inline void* allocate(std::size_t n, bool device)
 {
-    if (fail_allocation == allocation_failure::exception) throw exception("injected allocation failure");
+    if (fail_allocation == allocation_failure::exception) {
+        exception failure("injected allocation failure"); failure.type = errc::memory_allocation; throw failure;
+    }
+    if (fail_allocation == allocation_failure::device_loss) throw exception("CUDA_ERROR_ILLEGAL_ADDRESS");
     if (fail_allocation == allocation_failure::null) return nullptr;
     auto* p = std::malloc(n);
     if (p) {

@@ -44,17 +44,6 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
 
     auto full_path = std::filesystem::path(output_dir) / filename;
 
-    // Memo: caller-supplied bytes if present (real farmable plots), else
-    // a 112-byte stub (test plots only — harvester will reject).
-    std::vector<uint8_t> memo_bytes;
-    if (!opts.memo.empty()) {
-        memo_bytes = opts.memo;
-    } else {
-        memo_bytes.assign(32 + 48 + 32, 0);
-    }
-    if (memo_bytes.size() > 255) {
-        throw std::runtime_error("memo too long (max 255 bytes; PlotFile uses uint8 length)");
-    }
     BatchEntry entry;
     entry.k = opts.k;
     entry.strength = opts.strength;
@@ -63,7 +52,7 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
     entry.raw = opts.raw;
     entry.group_id = opts.group_id;
     entry.plot_id = opts.plot_id;
-    entry.memo = std::move(memo_bytes);
+    entry.memo = opts.memo;
     entry.out_dir = output_dir;
     entry.out_name = filename;
     validate_batch_entry(entry);

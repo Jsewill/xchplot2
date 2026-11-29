@@ -67,6 +67,10 @@ struct DeferredTransfers
         size_t index;
         void wait_and_throw() const
         {
+            if (index == owner.async_failure) {
+                pos2gpu::record_async_error("deferred output copy failed");
+                return;
+            }
             owner.complete(index);
             if (index == owner.fail_wait) throw std::runtime_error("event failed");
         }
@@ -76,6 +80,7 @@ struct DeferredTransfers
     std::vector<uint64_t> received;
     size_t callbacks = 0, drains = 0;
     size_t fail_submit = SIZE_MAX, fail_wait = SIZE_MAX, fail_consume = SIZE_MAX;
+    size_t async_failure = SIZE_MAX;
     bool overlap_observed = false, fail_drain = false;
 
     explicit DeferredTransfers(std::span<uint64_t const> values) : source(values) {}
@@ -141,6 +146,21 @@ struct DeferredTransfers
 
 void overlapped_output(std::span<uint64_t const> source)
 {
+    // AdaptiveCpp can deliver a CUDA copy failure to the thread waiting on
+    // another backend. Only the in-flight CUDA output is suspect here.
+    {
+        auto cuda = std::make_shared<pos2gpu::AsyncErrorLog>();
+        auto ze = std::make_shared<pos2gpu::AsyncErrorLog>();
+        pos2gpu::ScopedAsyncErrors producer(cuda);
+        pos2gpu::ActiveGpuOutput generating("cuda");
+        {
+            pos2gpu::ScopedAsyncErrors waiter(ze);
+            pos2gpu::ActiveGpuOutput independent("level_zero");
+            pos2gpu::record_async_error("cuda_queue: final copy failed (error code = CUDA:1)", "level_zero");
+            pos2gpu::check_gpu_output();
+        }
+        rejects([] { pos2gpu::check_gpu_output(); });
+    }
     std::array<uint64_t, 6> window{};
     auto run = [](std::span<uint64_t> allocation, DeferredTransfers& transfers)
     {
@@ -168,6 +188,14 @@ void overlapped_output(std::span<uint64_t const> source)
     run(window, empty);
     require(empty.callbacks == 1 && empty.copies.empty() && !empty.drains,
             "empty overlapped output submitted a transfer");
+
+    for (auto size : {size_t{1}, window.size()}) {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        DeferredTransfers failed{source};
+        failed.async_failure = 0;
+        rejects([&] { run(std::span(window).first(size), failed); });
+        require(!failed.callbacks && failed.drains == 1, "recorded copy failure handed off a stale window");
+    }
 
     for (auto failure : {"consumer", "submission", "event"})
     {

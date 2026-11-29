@@ -153,13 +153,6 @@ std::optional<CapacityUpdate> read_update(Reader& reader)
     if (profiles) result.generation_profiles = read_profiles(reader);
     return result;
 }
-bool identifier(std::string const& value, size_t limit)
-{
-    if (value.empty() || value.size() > limit) return false;
-    return std::all_of(value.begin(), value.end(), [](unsigned char c)
-    { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-        c == '.' || c == '_' || c == '-' || c == ':'; });
-}
 bool fits(Resources const& value, Resources const& capacity)
 {
     return value.cpu_threads <= capacity.cpu_threads && value.slots <= capacity.slots &&

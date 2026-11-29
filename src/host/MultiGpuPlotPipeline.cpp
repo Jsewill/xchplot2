@@ -43,6 +43,7 @@
 #include "host/MultiGpuPlotPipeline.hpp"
 
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/SyclBackend.hpp"
 #include "gpu/Sort.cuh"
 #include "gpu/SortDistributed.hpp"
 #include "gpu/T1Kernel.cuh"
@@ -371,6 +372,7 @@ void MultiGpuPlotPipeline::run()
 
 void MultiGpuPlotPipeline::run_through(Phase phase)
 {
+    ActiveGpuOutput active("*");
     // Phase-wall timing — --phase-timing on mirrors GpuPipeline's
     // single-GPU breakdown so users can compare sharded vs single
     // costs side by side. Each begin/end waits on every shard queue
@@ -1621,7 +1623,11 @@ void MultiGpuPlotPipeline::run_fragment_phase()
         h_fragments_     = nullptr;
         fragments_count_ = 0;
     }
-    if (total == 0) return;
+    auto finish = [&] {
+        for (auto const& shard : shards_) sycl_backend::finish_queue(*shard.queue);
+        check_gpu_output();
+    };
+    if (total == 0) { finish(); return; }
 
     auto const t_frag_alloc = sub_begin();
     host_pinned_reserve_check(total * sizeof(std::uint64_t), "h_fragments");
@@ -1641,16 +1647,17 @@ void MultiGpuPlotPipeline::run_fragment_phase()
             off += t3_phase_count_[s];
         }
     }
-    std::vector<sycl::event> evts(N);
-    for (std::size_t s = 0; s < N; ++s) {
-        std::uint64_t const c = t3_phase_count_[s];
-        if (c == 0) continue;
-        evts[s] = shards_[s].queue->memcpy(
-            h_fragments_ + shard_off[s], t3_phase_d_frags_[s],
-            c * sizeof(std::uint64_t));
-    }
-    for (std::size_t s = 0; s < N; ++s) {
-        if (t3_phase_count_[s] > 0) evts[s].wait();
+    try {
+        for (std::size_t s = 0; s < N; ++s) {
+            std::uint64_t const c = t3_phase_count_[s];
+            if (c) shards_[s].queue->memcpy(h_fragments_ + shard_off[s], t3_phase_d_frags_[s],
+                                            c * sizeof(std::uint64_t));
+        }
+        finish();
+    } catch (...) {
+        // A later shard can fail after an earlier copy was submitted.
+        for (auto const& shard : shards_) try { sycl_backend::finish_queue(*shard.queue); } catch (...) {}
+        throw;
     }
     fragments_count_ = total;
     sub_end("fragment.d2h", t_frag_d2h);

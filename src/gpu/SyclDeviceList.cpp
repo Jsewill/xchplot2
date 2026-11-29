@@ -308,29 +308,13 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
 #ifdef _WIN32
         info.activity_luid = activity_luid(d);
 #endif
-        info.is_cuda_backend = false;
-        switch (d.get_backend()) {
-            case sycl::backend::cuda:
-                info.backend = "cuda";
-                info.is_cuda_backend = true;
-                break;
-            case sycl::backend::hip:
-                info.backend = "hip";
-                break;
-            case sycl::backend::level_zero:
-                info.backend = "level_zero";
-                break;
-            case sycl::backend::ocl: {
-                info.backend = "opencl";
-                if (auto reason = sycl_backend::opencl_plotting_error(d)) info.plotting_error = reason;
+        info.backend = sycl_backend::backend_name(d.get_backend());
+        info.is_cuda_backend = d.get_backend() == sycl::backend::cuda;
+        if (d.get_backend() == sycl::backend::ocl) {
+            if (auto reason = sycl_backend::opencl_plotting_error(d)) info.plotting_error = reason;
 #if __has_include(<CL/cl.h>)
-                info.host_unified_memory = opencl_device(d).unified;
+            info.host_unified_memory = opencl_device(d).unified;
 #endif
-                break;
-            }
-            default:
-                info.backend = "?";
-                break;
         }
         out.push_back(std::move(info));
     }

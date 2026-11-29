@@ -385,11 +385,17 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
                 budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
                 assert set(budgets) == {"1G", "min"}
             mixed_shapes = [(18, 2), (18, 3), (20, 3)] if suite == "quick" else [(28, 2), (28, 3)]
-            assert sum(command[0] == "test" for command in calls) == len(vectors) + len(mixed_shapes) - 1
+            standalone = [call for call in calls if call[0] == "test" and "--gpu-all" in call]
+            assert len(standalone) == int(suite == "correctness")
+            if standalone:
+                assert standalone[0][1] == "22" and standalone[0][standalone[0].index("--max-vram") + 1] == "190M"
+                assert standalone[0][standalone[0].index("-m") + 1] == ""
+                assert summary["standalone_full_proofs_validated"] == 2
+            assert sum(command[0] == "test" for command in calls) == len(vectors) + len(mixed_shapes) - 1 + 2 * len(standalone)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = 9 * len(vectors)  # Five tiers, four with a spill case.
             assert sum(command[0] == "batch" for command in calls) == tier_runs + 2 + (3 if group_ran else 0)
-            assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + int(group_ran)
+            assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + int(group_ran) + len(standalone)
             assert summary["mixed_groups"]["rows"] == [dict(k=k, strength=s, full_proofs_validated=2)
                                                        for k, s in mixed_shapes]
             if suite == "correctness":

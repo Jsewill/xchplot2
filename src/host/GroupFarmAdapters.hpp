@@ -385,7 +385,7 @@ class RetirementConfigReader
     static bool sequence(std::string_view value) { return value == "-" || value.starts_with("- "); }
     static size_t delimiter(std::string_view value, char wanted, char& quote, size_t& escaped_end)
     {
-        bool start = true;
+        bool start = true, flow = false;
         for (size_t i = 0; i < value.size(); ++i)
         {
             char const c = value[i];
@@ -395,6 +395,9 @@ class RetirementConfigReader
             if (c == '#' && (!i || value[i - 1] == ' ')) return wanted == '#' ? i : value.npos;
             bool const followed_by_space = i + 1 == value.size() || value[i + 1] == ' ';
             if (c == ':' && followed_by_space) { if (wanted == ':') return i; start = true; continue; }
+            if (start && c == '[') { flow = true; continue; }
+            if (flow && c == ',') { start = true; continue; }
+            if (flow && c == ']') flow = false;
             if (start && c == '-' && followed_by_space) continue;
             if (start && c == '&')
             {
@@ -467,7 +470,19 @@ class RetirementConfigReader
                     std::ostringstream out; out << 'f' << std::hexfloat << number; return out.str();
                 }
             }
-            require(digits.find_first_of("_:-") == digits.npos && !digits.starts_with("0x") && !digits.starts_with("0X") &&
+            // PyYAML can resolve colon-separated numbers as base-60 values.
+            // A non-decimal component, a CIDR suffix or a component outside
+            // the resolver's 0..59 range makes an IPv6 address plain text.
+            auto components = digits.substr(0, digits.find('.'));
+            auto colon = components.find(':');
+            bool base60 = colon != components.npos && digits.find_first_not_of("0123456789:.") == digits.npos;
+            while (base60 && colon != components.npos)
+            {
+                components.remove_prefix(colon + 1); colon = components.find(':');
+                auto part = components.substr(0, colon);
+                base60 = part.size() == 1 || (part.size() == 2 && part.front() <= '5');
+            }
+            require(!base60 && digits.find_first_of("_-") == digits.npos && !digits.starts_with("0x") && !digits.starts_with("0X") &&
                 !digits.starts_with("0o") && !digits.starts_with("0O") && !digits.starts_with("0b") && !digits.starts_with("0B"),
                 "ambiguous YAML numeric scalar");
         }
@@ -478,6 +493,39 @@ class RetirementConfigReader
     }
     std::shared_ptr<Node> node(char kind)
     { require(++nodes_ <= 16384, "retirement configuration exceeds its node bound"); charge(sizeof(Node) + 256); auto result = std::make_shared<Node>(); result->kind = kind; return result; }
+    std::shared_ptr<Node> scalar_list(std::string_view text)
+    {
+        require(text.ends_with(']'), "unsupported YAML flow sequence");
+        auto list = node('l'); text = trim(text.substr(1, text.size() - 2));
+        while (!text.empty())
+        {
+            size_t end = 0;
+            if (text.front() == '"' || text.front() == '\'')
+            {
+                auto const quote = text.front(); end = 1;
+                while (end < text.size())
+                {
+                    auto const c = text[end++];
+                    if (quote == '"' && c == '\\' && end < text.size()) { ++end; continue; }
+                    if (c != quote) continue;
+                    if (quote == '\'' && end < text.size() && text[end] == quote) { ++end; continue; }
+                    break;
+                }
+            }
+            else
+            {
+                end = text.find(','); if (end == text.npos) end = text.size();
+                auto const plain = trim(text.substr(0, end));
+                require(!plain.empty() && !plain.ends_with(':') && plain.find_first_of("[]{}") == plain.npos,
+                    "unsupported YAML flow sequence member");
+            }
+            auto member = node('s'); member->scalar = scalar(text.substr(0, end));
+            charge(2 * member->scalar.capacity() + 64); list->items.push_back(std::move(member)); list->depth = 2;
+            text = trim(text.substr(end)); if (text.empty()) break;
+            require(text.front() == ',', "unsupported YAML flow sequence separator"); text = trim(text.substr(1));
+        }
+        return list;
+    }
     std::shared_ptr<Node> value(std::string_view text, size_t indent, size_t depth, bool mapping_value = false)
     {
         require(depth <= 64, "retirement configuration exceeds its depth bound"); text = trim(text); std::string anchor;
@@ -504,7 +552,7 @@ class RetirementConfigReader
         }
         else if (text.empty() && at_ < lines_.size() && (lines_[at_].indent > indent ||
             (mapping_value && lines_[at_].indent == indent && sequence(lines_[at_].text)))) result = block(lines_[at_].indent, depth + 1);
-        else if (text == "[]") result = node('l');
+        else if (text.starts_with('[')) result = scalar_list(text);
         else if (text == "{}") result = node('m');
         else { result = node('s'); result->scalar = scalar(text); charge(2 * result->scalar.capacity()); }
         if (!anchor.empty()) { charge(anchor.capacity() + 128); anchors_.emplace(std::move(anchor), result); }

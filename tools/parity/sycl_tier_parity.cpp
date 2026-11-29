@@ -33,6 +33,7 @@
 //   sycl_tier_parity [k] [strength]
 
 #include "gpu/SyclBackend.hpp"
+#include "host/GpuBufferPool.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/PoolSizing.hpp"
 
@@ -90,6 +91,28 @@ void derive_plot_id(std::array<uint8_t, 32>& out, uint8_t seed)
     for (int i = 0; i < 32; ++i) {
         out[i] = static_cast<uint8_t>(seed * 17u + i * 19u);
     }
+}
+
+bool refuses_failed_pinned_output()
+{
+    pos2gpu::GpuPipelineConfig cfg;
+    cfg.k = 18;
+    pos2gpu::GpuBufferPool pool(cfg.k, cfg.strength, false);
+    derive_plot_id(cfg.plot_id, 1);
+    if (pos2gpu::run_gpu_pipeline(cfg, pool, 0).fragments().empty()) return false;
+    derive_plot_id(cfg.plot_id, 2);
+    try {
+        pos2gpu::run_gpu_pipeline(cfg, pool, 0, [] {
+            // Inject into AdaptiveCpp's real async error list just as the next
+            // D2H acquires the previous member's slot. wait_and_throw delivers
+            // this to the production handler, which records it and returns.
+            hipsycl::rt::register_error(hipsycl::rt::make_error(__acpp_here(),
+                hipsycl::rt::error_info("injected final output copy failure")));
+        });
+    } catch (std::runtime_error const& e) {
+        return std::string_view(e.what()).find("injected final output copy failure") != std::string_view::npos;
+    }
+    return false;
 }
 
 struct Run {
@@ -224,6 +247,10 @@ int main(int argc, char** argv)
     if (!ref_name) {
         std::printf("\nFAIL: no tier completed — nothing to compare\n");
         return 1;
+    }
+    if (!refuses_failed_pinned_output()) {
+        std::printf("FAIL: a reused pooled slot survived a reported GPU output error\n");
+        ++failures;
     }
     std::printf(failures ? "\n%d FAILURE(S)\n" : "\nall tiers agree\n", failures);
     return failures ? 1 : 0;

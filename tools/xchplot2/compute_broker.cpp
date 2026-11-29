@@ -151,10 +151,10 @@ int main(int argc, char** argv) try
         std::cerr << "Broker limits: " << options.max_workers << " workers, " << options.max_owners << " owners, "
             << options.max_tasks << " task records; lease " << options.lease_ms << " ms\n";
     if ((pairing.value_or(false) || broker_policy) && !identity) throw std::runtime_error("pairing requires a saved pool enrollment");
-    if (broker_policy) group_grow::pool::configure_broker_policy(*identity, *broker_policy);
     bool const allow_pairing = identity && pairing.value_or(discover || broker_policy.has_value());
     options.tls.pairing_listener = allow_pairing;
     group_grow::pool::BrokerServer server(std::move(options)); auto const endpoint = server.endpoint();
+    if (broker_policy) group_grow::pool::configure_broker_policy(*identity, *broker_policy);
     std::shared_ptr<group_grow::pool::ComputeDiscovery> discovery;
     if (identity && discover)
     {

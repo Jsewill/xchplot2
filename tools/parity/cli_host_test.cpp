@@ -263,7 +263,31 @@ int main(int argc, char** argv)
     auto const [version_code, version] = capture({"--version", "--config", config.string()});
     assert(version_code == 0 && version.starts_with("xchplot2 ") && version.find(" (") != std::string::npos);
     assert(capture({"-V", "--config", config.string()}).second == version);
+    for (auto flag : {"-V", "--version"}) {
+        assert(capture({"--config", config.string(), flag}) == std::make_pair(0, version));
+        assert(capture({"--config", (dir / "absent.toml").string(), flag}) == std::make_pair(0, version));
+    }
     assert(batch_calls == 0 && keygen_calls == 0);
+    for (auto setting : {"[plot]\ngroupp-members=1", "[verify]\nfull=possibly", "[test]\nout-name=../other", "[bench]\nwarmup=three",
+                         "[verify]\ntrials=0", "[fill]\nconstruction=unknown", "[compute.join]\nbackground=maybe",
+                         "[compute.join]\ntls-timeout-ms=7200000", "[compute.join]\nmax-task-bytes=4095",
+                         "[plot]\ncompute-inflight=+2", "[compute.join]\nname=\"Office\tPC\"",
+                         "[compute.join]\ninterface=\"invalid\tinterface\"", "[compute.broker]\nowner-share=\"bad owner:1\"",
+                         "[compute.firewall]\nfrom=2001:db8::/129", "[compute.firewall]\nfrom=host.example",
+                         "[compute.firewall]\nzone=bad/zone", "[compute.firewall]\ninterface=LAN*",
+                         "[verify]\nconstruction=staged",
+                         "[plan]\nphase-timing=sometimes", "[defaults]\nunrecognized=true"}) {
+        put(config, setting);
+        std::string errors;
+        assert(capture({"devices", "--config", config.string()}, &errors).first == 1);
+        assert(errors.find(config.string()) != errors.npos);
+    }
+    put(config, "[verify]\ntrials=3\n[bench]\nmax-vram=256M\nmax-host-ram=MIN\n[plan]\npaths-from=absent.list\ncompute-broker=auto\n"
+                "[compute.join]\nbroker=[::1]:18444\ninterface=auto\nname=\"Office PC\"\nmax-frame-bytes=4K\nmax-task-bytes=4K\n"
+                "[compute.plotting.add-pool]\nbroker=auto\n[compute.broker]\nowner-share=node:worker-1:2\n"
+                "[compute.firewall]\nfrom=2001:db8::/32\nfirewall=windows\ninterface=\"Office LAN\"\n");
+    assert(cli({"verify", "test.gplot", "--config", config.string()}) == 0 && verified_trials == 3);
+    assert(!pos2gpu::plot_runtime_options().max_vram);
     put(config, "");
     assert(cli({"--config", config.string()}) != 0);
     assert(cli({"--unknown", "--config", config.string()}) != 0);
@@ -289,6 +313,9 @@ int main(int argc, char** argv)
     assert(capture({"verify", "--config", config.string(), "--no-verbose", "-q", "--", "--help"}, &detail).first == 0);
     assert(detail.find("random challenges") == std::string::npos && detail.find("[verify] OK") != std::string::npos);
     assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string()}) == 0 && last_test_options.verbose);
+    assert(last_test_options.memo == std::vector<uint8_t>(112, 0));
+    assert(cli({"test", "18", std::string(64, 'a'), "-m", "", "--config", config.string()}) == 0);
+    assert(last_test_options.memo.empty());
     assert(cli({"test", "18", std::string(64, 'a'), "2", "0", "0", "1", "--no-verbose", "--config", config.string()}) == 0);
     assert(!last_test_options.verbose);
     assert(cli({"test", "18", std::string(64, 'a'), "-q", "--config", config.string()}) != 0);
@@ -459,6 +486,28 @@ int main(int argc, char** argv)
     entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, 0, 0);
     entry.out_name = "plot with spaces.gplot";
     auto const saved = dir / "saved.tsv";
+    // Neither spelling has an existing first path component. Resolve both
+    // against the same working directory before comparing the manifest rows.
+    for (bool grouped : {false, true}) {
+        auto first = entry;
+        first.grouped = grouped;
+        first.out_dir = dir.filename().string() + "-uncreated";
+        assert(!std::filesystem::exists(first.out_dir));
+        first.out_name = "sample.gplot";
+        auto second = first;
+        second.out_dir = "./" + first.out_dir;
+        auto refuses_alias = [&] {
+            try { pos2gpu::write_manifest(saved.string(), {first, second}); }
+            catch (std::invalid_argument const& e) { return std::string_view(e.what()).starts_with("duplicate batch output"); }
+            return false;
+        };
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+#ifdef _WIN32
+        second.out_dir = first.out_dir;
+        second.out_name = "SAMPLE.GPLOT";
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+#endif
+    }
     pos2gpu::write_manifest(saved.string(), {entry});
     assert(pos2gpu::parse_manifest(saved.string()) == std::vector{entry});
 #ifdef _WIN32
@@ -668,6 +717,8 @@ int main(int argc, char** argv)
     assert(last_group_options.plan_only && last_group_options.json && last_group_options.backend == "cpu");
     assert(last_group_options.max_ram == 512ull * 1024 * 1024);
     assert(last_group_options.destination_temp == "on" && !last_group_options.destination_temp_set);
+    put(config, "[plan]\npool-local=off\n");
+    assert(cli({"plan", dir.string(), "--config", config.string()}) == 0 && !last_group_options.automatic_local_compute);
     put(config, "[fill]\nplan-only=true\nmax-host-ram=\"512M\"\ndestination-temp=\"off\"\n");
     assert(cli({"fill", dir.string(), "--config", config.string()}) == 0);
     assert(last_group_options.destination_temp == "off" && last_group_options.destination_temp_set);

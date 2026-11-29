@@ -75,6 +75,15 @@ struct FarmingDirectory
     std::optional<FarmingConfig> grant_config;
     bool operator==(FarmingDirectory const&) const = default;
 };
+struct FarmingScratchPolicy
+{
+    std::string destination_temp = "off";
+    uint64_t capacity = 0;
+    // Explicit roots retain their native identity independently of the media
+    // filter applied to the job's already bound destination directories.
+    std::vector<std::pair<std::string, std::string>> directories;
+    bool operator==(FarmingScratchPolicy const&) const = default;
+};
 struct FarmingState
 {
     unsigned version = 6;
@@ -95,6 +104,7 @@ struct FarmingState
     // Once scratch can be delegated outside the durable output quotas,
     // disconnected recovery must retain those possibly outstanding grants.
     bool shared_scratch_possible = false;
+    FarmingScratchPolicy scratch;
     // New storage cannot be proven separate from an unavailable retired
     // resource. Fold service costs conservatively without changing key lanes.
     bool conservative_storage_topology = false;
@@ -158,7 +168,7 @@ inline bool same_farming_assignment(FarmingState const& before, FarmingDirectory
 }
 inline bool valid_farming_policy_revision(FarmingState const& before, FarmingState const& after)
 {
-    if (after.version < 7 || after.version > 9 || after.version < before.version ||
+    if (after.version < 7 || after.version > 10 || after.version < before.version ||
         after.policy_revision != after.revision || after.policy_revision <= before.policy_revision ||
         !before.capacity_fill || !after.capacity_fill || !after.fixed_extent ||
         after.directories.size() < before.directories.size() || before.producer_build != after.producer_build ||
@@ -409,6 +419,8 @@ inline uint64_t farming_extent_memory(FarmingState const& state)
                 grow_add(d.fill_stop.capacity(), grow_add(d.membership.capacity(), d.detached_source_digest.capacity())))));
     for (auto const& [revision, digest] : state.ancestors)
         bytes = grow_add(bytes, grow_add(sizeof(std::pair<uint64_t, std::string>), digest.capacity()));
+    for (auto const& [path, identity] : state.scratch.directories)
+        bytes = grow_add(bytes, sizeof(std::pair<std::string, std::string>) + path.capacity() + identity.capacity());
     return bytes;
 }
 inline uint64_t farming_revision_margin(FarmingState const& state)
@@ -435,7 +447,7 @@ inline bool valid_farming_extent_revision(FarmingState const& before, FarmingSta
         before.control != after.control || before.request_floor != after.request_floor ||
         before.update_reserved_bytes != after.update_reserved_bytes || before.progress_reserved_bytes != after.progress_reserved_bytes ||
         before.owner_reserved_bytes != after.owner_reserved_bytes ||
-        before.shared_scratch_possible != after.shared_scratch_possible ||
+        before.shared_scratch_possible != after.shared_scratch_possible || before.scratch != after.scratch ||
         before.conservative_storage_topology != after.conservative_storage_topology) return false;
     for (size_t lane = 0; lane < before.directories.size(); ++lane)
     {
@@ -550,7 +562,7 @@ inline FarmingDestination farming_storage_read(std::istream& in, FarmingDestinat
 }
 inline std::string farming_state_text(FarmingState const& state, bool keyless = false)
 {
-    require(state.version >= 3 && state.version <= 9, "unsupported saved farming plan version");
+    require(state.version >= 3 && state.version <= 10, "unsupported saved farming plan version");
     require(state.profile_json.size() <= farming_profile_metadata_bytes,
         "saved farming profile metadata exceeds its bound");
     require(state.version < 5 || state.profile_json.empty(), "saved farming profile duplicates its configuration");
@@ -591,6 +603,11 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
         out << state.owner_reserved_bytes << ' ' << state.shared_scratch_possible << ' ' << state.conservative_storage_topology << '\n';
         out << state.ancestors.size() << '\n';
         for (auto const& [revision, digest] : state.ancestors) out << revision << ' ' << std::quoted(digest) << '\n';
+    }
+    if (state.version >= 10)
+    {
+        out << std::quoted(state.scratch.destination_temp) << ' ' << state.scratch.capacity << ' ' << state.scratch.directories.size() << '\n';
+        for (auto const& [path, identity] : state.scratch.directories) out << std::quoted(path) << ' ' << std::quoted(identity) << '\n';
     }
     auto const& e = state.estimate;
     out << e.feasible << ' ' << e.index_bytes << ' ' << e.reader_memory_bytes << ' ' << e.planning_memory_bytes << ' '
@@ -713,12 +730,13 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     std::getline(in, version); in >> std::quoted(build);
     require(version == "ordinary-group-farming-v3" || version == "ordinary-group-farming-v4" ||
         version == "ordinary-group-farming-v5" || version == "ordinary-group-farming-v6" || version == "ordinary-group-farming-v7" ||
-        version == "ordinary-group-farming-v8" || version == "ordinary-group-farming-v9",
+        version == "ordinary-group-farming-v8" || version == "ordinary-group-farming-v9" || version == "ordinary-group-farming-v10",
         "unsupported saved farming plan version");
     FarmingState state;
     state.version = version == "ordinary-group-farming-v3" ? 3 : version == "ordinary-group-farming-v4" ? 4 :
         version == "ordinary-group-farming-v5" ? 5 : version == "ordinary-group-farming-v6" ? 6 :
-        version == "ordinary-group-farming-v7" ? 7 : version == "ordinary-group-farming-v8" ? 8 : 9;
+        version == "ordinary-group-farming-v7" ? 7 : version == "ordinary-group-farming-v8" ? 8 :
+        version == "ordinary-group-farming-v9" ? 9 : 10;
     require(!build.empty() && build.size() <= 128, "invalid saved farming producer build");
     if (state.version < 6 && mode != FarmingStateLoad::metadata_only && build != GROW_IDENTITY)
         throw LegacyFarmingPlanBuildError(build);
@@ -795,6 +813,23 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
         }
         require(state.revision == 1 || (!state.ancestors.empty() && state.ancestors.back().first == state.revision - 1 &&
             state.ancestors.back().second == state.parent_digest), "saved farming ancestry omits its direct parent");
+    }
+    if (state.version >= 10)
+    {
+        auto& policy = state.scratch;
+        size_t count = 0; in >> std::quoted(policy.destination_temp) >> policy.capacity >> count;
+        require(in && (policy.destination_temp == "off" || policy.destination_temp == "on" ||
+            policy.destination_temp == "ssd" || policy.destination_temp == "hdd") && count <= 1024 &&
+            (state.shared_scratch_possible || (!count && policy.destination_temp == "off")),
+            "invalid saved farming scratch policy");
+        for (size_t i = 0; i < count; ++i)
+        {
+            std::string path, identity; in >> std::quoted(path) >> std::quoted(identity);
+            auto const native = file_io::native_path(path);
+            require(in && native.is_absolute() && native.lexically_normal() == native && path.find('\0') == path.npos &&
+                !identity.empty() && identity.size() <= 256, "invalid saved farming scratch directory");
+            policy.directories.emplace_back(std::move(path), std::move(identity));
+        }
     }
     if (state.profile_metadata) validate_reader_calibration_scope(*state.profile_metadata, state.config);
     auto& e = state.estimate;

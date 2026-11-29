@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -31,6 +32,17 @@
 
 namespace pos2gpu {
 
+void validate_batch_output_name(std::string const& name)
+{
+    if (name.empty() || name == "." || name == ".." ||
+        name.find_first_of("/\\") != std::string::npos || std::filesystem::path(name).has_root_path())
+        throw std::invalid_argument("output name must be a filename within the output directory");
+#ifdef _WIN32
+    if (name.find_first_of("<>:\"|?*") != std::string::npos || name.back() == '.' || name.back() == ' ')
+        throw std::invalid_argument("output name contains characters unsupported by Windows");
+#endif
+}
+
 void validate_batch_entry(BatchEntry const& e)
 {
     validate_plot_parameters(e.k, e.strength);
@@ -51,15 +63,7 @@ void validate_batch_entry(BatchEntry const& e)
     if (e.out_dir.empty()) throw std::invalid_argument("output directory is empty");
     if (group_grow::farming_metadata_namespace(std::filesystem::path(e.out_dir)))
         throw std::invalid_argument("output directory is in the reserved .xchplot2 recovery namespace");
-    if (e.out_name.empty() || e.out_name == "." || e.out_name == ".." ||
-        e.out_name.find_first_of("/\\") != std::string::npos ||
-        std::filesystem::path(e.out_name).has_root_path())
-        throw std::invalid_argument("output name must be a filename within the output directory");
-#ifdef _WIN32
-    if (e.out_name.find_first_of("<>:\"|?*") != std::string::npos
-        || e.out_name.back() == '.' || e.out_name.back() == ' ')
-        throw std::invalid_argument("output name contains characters unsupported by Windows");
-#endif
+    validate_batch_output_name(e.out_name);
 }
 
 namespace {
@@ -67,17 +71,28 @@ namespace {
 constexpr char plot_job_header[] = "# xchplot2 PoS2 1.0 job manifest; contains private plot keys";
 constexpr std::string_view seed_owner_prefix = "# xchplot2 seed-owner-hex ";
 
+std::filesystem::path canonical_output(BatchEntry const& entry)
+{
+    using group_grow::file_io::native_path;
+    auto path = std::filesystem::absolute(native_path(entry.out_dir) / native_path(entry.out_name));
+    if (entry.grouped) path = path.lexically_normal(); // same named target as run_group_batch
+    return std::filesystem::weakly_canonical(path).make_preferred();
+}
+
+int compare_output_paths(std::filesystem::path const& a, std::filesystem::path const& b)
+{
+#ifdef _WIN32
+    return ::CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) - CSTR_EQUAL;
+#else
+    return a.compare(b);
+#endif
+}
+
 void check_manifest_output(std::filesystem::path const& manifest, BatchEntry const& entry)
 {
-    auto const output = std::filesystem::path(entry.out_dir) / entry.out_name;
-    auto const canonical = std::filesystem::weakly_canonical(std::filesystem::absolute(output));
-#ifdef _WIN32
-    auto const same_name = ::CompareStringOrdinal(canonical.c_str(), -1, manifest.c_str(), -1, TRUE) == CSTR_EQUAL;
-#else
-    auto const same_name = canonical == manifest;
-#endif
+    auto const output = canonical_output(entry);
     std::error_code ec;
-    if (same_name || std::filesystem::equivalent(output, manifest, ec))
+    if (compare_output_paths(output, manifest) == 0 || std::filesystem::equivalent(output, manifest, ec))
         throw std::invalid_argument("plot output and job manifest share a path: " + output.string() +
             "; choose separate filenames for the manifest and plot");
 }
@@ -110,6 +125,17 @@ bool parse_hex_array32(std::string const& s, std::array<uint8_t, 32>& out)
 }
 
 } // namespace
+
+void check_unique_batch_outputs(std::vector<BatchEntry> const& entries)
+{
+    auto less = [](auto const& a, auto const& b) { return compare_output_paths(a, b) < 0; };
+    std::set<std::filesystem::path, decltype(less)> outputs;
+    for (auto const& entry : entries) {
+        auto output = canonical_output(entry);
+        if (!outputs.insert(output).second)
+            throw std::invalid_argument("duplicate batch output: " + output.string());
+    }
+}
 
 std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job, std::string* seed_owner)
 {
@@ -176,6 +202,7 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
     }
     if (in.bad() || !in.eof()) throw std::runtime_error("cannot read manifest: " + path);
     if (out.empty()) throw std::invalid_argument("manifest contains no plot entries: " + path);
+    check_unique_batch_outputs(out);
     return out;
 }
 
@@ -183,6 +210,7 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
 {
     if (entries.empty()) throw std::invalid_argument("cannot save an empty plot job");
     if (seed_owner.size() > 128) throw std::invalid_argument("invalid seed owner in job manifest");
+    check_unique_batch_outputs(entries);
     auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(path));
     auto hex = [](std::span<uint8_t const> bytes) {
         std::string text;

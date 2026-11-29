@@ -95,6 +95,11 @@ inline void* sycl_alloc_device_or_throw(size_t bytes, sycl::queue& q,
     // point where switching pipelines is possible, and stays an error — just a
     // better-typed one.
     auto fail = [&](std::string detail) -> InsufficientVramError {
+        // The driver can also enqueue this allocation error. Deliver it
+        // before trying a smaller tier, preserving any independent fault.
+        sycl_backend::finish_queue(q);
+        clear_worker_allocation_error();
+        check_gpu_output();
         InsufficientVramError e(
             std::string("sycl::malloc_device(") + what + ", " +
             fmt_alloc_bytes(bytes) + ") " + std::move(detail) +
@@ -109,6 +114,8 @@ inline void* sycl_alloc_device_or_throw(size_t bytes, sycl::queue& q,
     try {
         p = sycl::malloc_device(bytes, q);
     } catch (sycl::exception const& e) {
+        if (is_gpu_device_loss(e.what()) ||
+            (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) && !is_gpu_allocation_error(e.what()))) throw;
         throw fail(std::string("failed: ") + e.what());
     }
     if (!p) throw fail("returned null (out of device memory)");
@@ -370,7 +377,7 @@ void GpuBufferPool::release_pinned(int idx)
     std::lock_guard<std::mutex> lk(pinned_mu_[idx]);
     if (!h_pinned_t3[idx]) return;
     sycl::queue& q = sycl_backend::queue();
-    q.wait_and_throw();
+    sycl_backend::finish_queue(q);
     auto* owned = std::exchange(h_pinned_t3[idx], nullptr);
     checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { sycl::free(owned, q); });
 }
@@ -1070,6 +1077,13 @@ size_t streaming_tier_peak_bytes(int k, StreamingTier tier, int strength)
 size_t streaming_peak_bytes(int k, int strength)
 {
     return streaming_tier_peak_bytes(k, StreamingTier::Compact, strength);
+}
+
+StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free)
+{
+    for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal})
+        if (vram_fits(free, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin())) return tier;
+    return StreamingTier::Tiny;
 }
 
 size_t streaming_plain_peak_bytes(int k, int strength)

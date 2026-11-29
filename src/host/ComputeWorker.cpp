@@ -979,9 +979,10 @@ static uint64_t validated_worker_baseline(WorkerConfig const& config)
         "worker generation threads exceed offered CPUs");
     require(config.max_batch_members && config.max_batch_members <= pool::max_generation_batch_members &&
         config.max_window_chunks && config.max_task_bytes && config.max_task_bytes <= UINT32_MAX &&
-        config.task_timeout_ms && config.tls.timeout_ms,
+        config.task_timeout_ms,
         "invalid worker batch or codec window limit");
-    require(config.tls.max_frame_bytes >= 4096 && config.tls.max_frame_bytes <= config.max_task_bytes,
+    pool::validate_transport_limits(config.tls.timeout_ms, config.tls.max_frame_bytes);
+    require(config.tls.max_frame_bytes >= pool::min_worker_frame_bytes && config.tls.max_frame_bytes <= config.max_task_bytes,
         "invalid worker transport frame limit");
     require(config.backend == "cpu" || config.backend == "gpu" || config.backend == "auto", "invalid worker backend");
     require(config.max_brokers && config.max_brokers <= 4096 && config.broker_refresh_parallelism &&
@@ -4520,6 +4521,11 @@ struct WorkerClient::Impl
             "compute client requires a compatibility identity and persistent owner ID");
         require(!config.local_only || config.local_service || config.local_service_provider || config.acquire_private_generation,
             "local-only compute client requires a local executor");
+        if (!config.local_only)
+        {
+            pool::validate_transport_limits(config.tls.timeout_ms, config.tls.max_frame_bytes);
+            require(config.tls.max_frame_bytes >= pool::min_worker_frame_bytes, "invalid compute client transport frame limit");
+        }
         require(config.max_task_bytes && config.max_task_bytes <= UINT32_MAX && config.max_window_chunks &&
             config.task_timeout_ms && config.max_active_generation && config.max_active_generation <= 4096,
             "invalid compute client bounds");

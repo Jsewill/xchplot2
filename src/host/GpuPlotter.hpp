@@ -21,9 +21,9 @@ struct GpuPlotOptions {
     std::array<uint8_t, 32> plot_id{};
     std::array<uint8_t, 32> group_id{};
 
-    // Memo bytes to embed in the plot file. Empty → 112 bytes of zeros
-    // (test-only; the harvester will reject this).
-    std::vector<uint8_t> memo;
+    // Without --memo, use the historical test-only stub. An explicitly
+    // supplied memo, including an empty one, replaces these bytes.
+    std::vector<uint8_t> memo = std::vector<uint8_t>(32 + 48 + 32, 0);
 
     // If non-empty, used as the output filename (basename only — joined to
     // output_dir). Otherwise the group identity and parameters form the name.

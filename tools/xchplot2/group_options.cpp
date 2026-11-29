@@ -4,6 +4,7 @@
 #include "device_options.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupComputeSettings.hpp"
+#include "host/ComputeNetwork.hpp"
 #include "host/GroupFarmFile.hpp"
 #include "host/GroupFarmMetadata.hpp"
 #include "host/GroupPublication.hpp"
@@ -24,9 +25,6 @@
 #include <io.h>
 #else
 #include <unistd.h>
-#endif
-#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-#include "host/ComputeNetwork.hpp"
 #endif
 
 namespace {
@@ -295,6 +293,9 @@ void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
     }
 #endif
     if (result.compute_requested) return;
+    group_grow::pool::validate_transport_limits(result.pool_socket_timeout_ms, result.pool_frame_bytes);
+    require(result.pool_frame_bytes >= group_grow::pool::min_worker_frame_bytes && result.pool_frame_bytes <= 16 * mib,
+        "network compute frame limit must be between 4096 bytes and 16 MiB");
     auto const& command = result.command;
     bool const farm_command = command == "fill" || command == "plan";
     auto const combined_ram = result.max_ram;
@@ -326,10 +327,8 @@ void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
             !result.pool_ca.empty() && !result.pool_cert.empty() && !result.pool_key.empty()),
             command.empty() ? "network compute requires a stable --pool-owner-id and mutual TLS credentials" : "network compute requires a stable --compute-owner-id and mutual TLS credentials");
         require(result.fixtures.empty(), "network compute cannot use fixture inputs");
-        require(result.pool_inflight && result.pool_inflight <= 1024 && result.pool_timeout_ms &&
-            result.pool_timeout_ms <= UINT_MAX && result.pool_socket_timeout_ms && result.pool_socket_timeout_ms <= UINT_MAX &&
-            result.pool_frame_bytes >= 4096 && result.pool_frame_bytes <= 16 * mib,
-            "invalid network compute concurrency, deadline or transport window");
+        require(result.pool_inflight && result.pool_inflight <= 1024 && result.pool_timeout_ms && result.pool_timeout_ms <= UINT_MAX,
+            "invalid network compute concurrency or task deadline");
         require(result.window <= UINT32_MAX - result.pool_frame_bytes,
             "network codec source window exceeds the portable task bound");
         bool const offer = !result.pool_listen.empty() || !result.pool_advertise.empty() ||
@@ -829,22 +828,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         (!result.target.empty() || !result.manifest.empty() || !result.mounts_under.empty())),
         "--alternative and --upgrade-job require an ordinary plan with destinations or --manifest");
     require(!result.upgrade_job || result.farming_alternative.empty(), "--alternative and --upgrade-job are mutually exclusive");
-    if (!result.farming_alternative.empty())
-    {
-        std::set<std::string> names;
-        size_t first = 0;
-        do
-        {
-            auto const last = result.farming_alternative.find(',', first);
-            auto const name = result.farming_alternative.substr(first, last == std::string::npos ? last : last - first);
-            require((name == "memory" || name == "eligible-groups" || name == "deadline" || name == "cpu-cores" ||
-                name == "lookup-workers" || name == "capacity") && names.insert(name).second,
-                "--alternative requires distinct memory, eligible-groups, deadline, cpu-cores, lookup-workers or capacity names");
-            if (last == std::string::npos) break;
-            first = last + 1;
-        } while (true);
-        require(!names.contains("capacity") || names.size() == 1, "capacity must be the only --alternative choice");
-    }
+    if (!result.farming_alternative.empty()) farming_alternative_names(result.farming_alternative);
     require(result.mounts_under.empty() || (farm_command && result.from_plan.empty() && !result.inventory &&
         !result.metadata_only && !result.assess_jobs && !result.calibrate && !result.replot_status),
         "--discover-drives selects plan or fill destinations; omit saved previews and inspection modes");

@@ -1,4 +1,5 @@
 #include "host/ComputeIdentity.hpp"
+#include "host/ComputePool.hpp"
 #ifdef _WIN32
 #include "host/WindowsFile.hpp"
 #else
@@ -252,9 +253,7 @@ Identity issue(std::string const& node, Identity const* authority = nullptr, EVP
 }
 void validate_name(std::string const& name)
 {
-    require(!name.empty() && name.size() <= 64 &&
-        std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 32 && c != 127; }),
-        "pool machine name must contain 1..64 printable bytes");
+    require(printable_name(name, 64), "pool machine name must contain 1..64 printable bytes");
 }
 void validate_node(std::string const& node)
 { require(node.size() == 32 && node.find_first_not_of("0123456789abcdef") == node.npos, "invalid pool node identity"); }
@@ -273,13 +272,7 @@ void validate_defaults(ComputeDefaults const& value)
         "invalid saved compute resources");
     require(value.interfaces.size() <= 32, "too many compute network interfaces");
     for (auto const& name : value.interfaces)
-#ifdef _WIN32
-        require(!name.empty() && name.size() <= 256 && std::all_of(name.begin(), name.end(), [](unsigned char c) { return c >= 32 && c != 127; }),
-            "invalid compute network interface name");
-#else
-        require(!name.empty() && name.size() < 16 && name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") == name.npos,
-            "invalid compute network interface name");
-#endif
+        require(valid_saved_interface(name), "invalid compute network interface name");
 }
 std::string profile(std::string const& name, std::string const& node, ComputeDefaults const& defaults)
 {

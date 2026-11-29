@@ -301,6 +301,7 @@ size_t vram_safety_margin();
 // Tier floors scale with match capacity and include the strength-specific offset tables.
 enum class StreamingTier;
 size_t streaming_tier_peak_bytes(int k, StreamingTier tier, int strength = 2);
+StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free);
 size_t streaming_peak_bytes(int k, int strength = 2);
 size_t streaming_plain_peak_bytes(int k, int strength = 2);
 size_t streaming_minimal_peak_bytes(int k, int strength = 2);

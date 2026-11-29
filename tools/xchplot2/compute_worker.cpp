@@ -453,22 +453,21 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     if (!primary && options.background) enrollment.worker_port = 18445;
     enrollment = pos2gpu::configured_compute_defaults(enrollment, options.settings);
     bool const saved = primary && options.invitation.empty() && !options.tui && options.selector.empty() && route.empty();
-    if (!saved)
+    pool::PoolIdentity member;
+    if (saved) member = pool::saved_worker_pool(*primary);
+    if (!saved || broker_changed || !changes.empty() || !options.settings.empty())
     {
-        // Pairing and invitation import can install a new membership. Check
-        // the prospective worker before either operation publishes it.
+        // Check new settings before importing an enrollment or creating the
+        // worker command locks. Recheck the current profile under the lock.
         auto arguments = primary && (primary->defaults.worker_lifetime != Lifetime::Stopped || restore_service_options) ?
             primary->defaults.worker_arguments : std::vector<std::string>{};
-        update_arguments(arguments, changes, true);
+        update_arguments(arguments, changes, broker_changed || !saved);
         auto prospective = worker_options(arguments);
-        prepare_worker(prospective, &enrollment, nullptr, route);
+        prepare_worker(prospective, &enrollment, saved ? &member : nullptr, saved && !broker_changed ? member.defaults.broker : route);
     }
-    pool::PoolIdentity member;
     if (!options.invitation.empty())
         member = pool::join_pool(options.invitation, options.directory, pool::JoinMode::AddPool, enrollment, options.selector);
-    else if (saved)
-        member = pool::saved_worker_pool(*primary);
-    else
+    else if (!saved)
         member = pos2gpu::pair_compute_machine(options.directory, enrollment,
             options.name.empty() ? (primary ? primary->name : pos2gpu::compute_machine_name()) : options.name,
             "worker", options.selector, options.tui);

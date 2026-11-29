@@ -303,7 +303,7 @@ inline void validate_t1_count(uint64_t t1_count, int k, sycl::queue& q)
     if (t1_count >= min_plausible) return;
     // The counter copy has completed. An event wait alone does not dispatch
     // its asynchronous errors to the queue handler.
-    q.throw_asynchronous();
+    sycl_backend::deliver_async_errors(q);
 
     // Did the kernels run at all? A device that faulted mid-run reaches this
     // check with the same t1_count == 0 as a device that miscompiled the
@@ -349,6 +349,8 @@ namespace {
 void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
                          bool source_on_host, GpuFragmentSink const& sink)
 {
+    sycl_backend::finish_queue(q);
+    check_gpu_output();
     if (source_on_host)
     {
         sink.drain(count, [&](std::span<uint64_t> tile, uint64_t offset)
@@ -361,11 +363,14 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
     // wait only on each transfer's event while CPU consumption uses the other
     // half of the same pinned allocation. At most one D2H copy is in flight,
     // preserving the Level Zero shared-copy boundary used by spill staging.
-    q.wait_and_throw();
     sink.drain_overlapped(count, [&](std::span<uint64_t> tile, uint64_t offset)
     {
-        return q.memcpy(tile.data(), source + offset, tile.size_bytes());
-    }, [&] { q.wait_and_throw(); });
+        struct Copy {
+            sycl::event event;
+            void wait_and_throw() { sycl_backend::finish_copy(event); }
+        };
+        return Copy{q.memcpy(tile.data(), source + offset, tile.size_bytes())};
+    }, [&] { sycl_backend::finish_queue(q); });
 }
 
 GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
@@ -380,6 +385,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // Grant the T2/T3 two-phase match its VRAM budget for this queue before
     // any match runs. Nothing else bounds that allocation, and it is not
     // covered by the pool sizing — see SyclBackend.hpp.
+    ActiveGpuOutput active(sycl_backend::backend_name(q.get_device().get_backend()));
     sycl_backend::set_twophase_budget(q, cfg.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
     validate_plot_parameters(cfg.k, cfg.strength);
@@ -687,15 +693,14 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     result.t2_count = t2_count;
     result.t3_count = t3_count;
 
-    if (device_output) {
-        // The caller may submit copies on a distinct queue in this context.
-        // Establish source readiness before returning the device destination.
-        q.wait_and_throw();
-    } else if (sink) {
+    if (sink) {
         drain_fragment_sink(q, d_frags_out, t3_count, false, *sink);
     } else {
-        if (t3_count) q.memcpy(h_pinned_t3, d_frags_out, sizeof(uint64_t) * t3_count);
-        q.wait_and_throw();
+        if (!device_output && t3_count) q.memcpy(h_pinned_t3, d_frags_out, sizeof(uint64_t) * t3_count);
+        // The async handler records errors instead of throwing. A failed
+        // copy can leave a perfectly plausible previous plot in a reused slot.
+        sycl_backend::finish_queue(q);
+        check_gpu_output();
     }
     end_phase(p_d2h);
 
@@ -833,11 +838,23 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
 } // namespace
 
+void StreamingPinnedScratch::set_tier(StreamingTier tier)
+{
+    plain_mode = tier == StreamingTier::Plain;
+    pinned_mode = tier == StreamingTier::Pinned;
+    tiny_mode = tier == StreamingTier::Tiny || pinned_mode;
+    bool const tiled = tier == StreamingTier::Minimal || tiny_mode;
+    t2_tile_count = tiled ? 8 : 2;
+    gather_tile_count = tiled ? 4 : 1;
+}
+
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
 {
-
-    sycl::queue& q = sycl_backend::queue();
     StreamingPinnedScratch scratch{};
+    auto const mem = query_device_memory();
+    auto const tier = automatic_streaming_tier(cfg.k, cfg.strength, mem.free_bytes);
+    scratch.set_tier(tier);
+    scratch.twophase_budget_bytes = cfg.twophase_budget_bytes;
     return run_gpu_pipeline_streaming_impl(cfg, /*pinned_dst=*/nullptr,
                                                 /*pinned_capacity=*/0,
                                                 scratch);
@@ -892,6 +909,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // any match runs. The streaming tiers are, by definition, the ones with
     // no VRAM to spare, and the scratch is not part of any tier's peak
     // model — see SyclBackend.hpp.
+    ActiveGpuOutput active(sycl_backend::backend_name(q.get_device().get_backend()));
     sycl_backend::set_twophase_budget(q, scratch.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
     validate_plot_parameters(cfg.k, cfg.strength);
@@ -2564,6 +2582,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 "stop_after_t1_sort: T1 boundary buffers not populated "
                 "(internal pipeline error)");
         }
+        sycl_backend::finish_queue(q);
+        check_gpu_output();
         GpuPipelineResult result;
         result.t1_count = t1_count;
         result.t2_count = 0;
@@ -3779,7 +3799,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // slot visible to the second-half thread on dev_second. Without
         // this, any straggling async copy could race the receiver's
         // first H2D / read on the same buffer.
-        q.wait();
+        sycl_backend::finish_queue(q);
+        check_gpu_output();
 
         report_phases();
         if (stats.verbose) {
@@ -4665,7 +4686,6 @@ t3_match_entry:
                     " < t3_count " + std::to_string(t3_count));
             }
             q.memcpy(pinned_dst, d_frags_out, sizeof(uint64_t) * t3_count);
-            q.wait();
             result.external_fragments_ptr   = pinned_dst;
             result.external_fragments_count = t3_count;
         } else {
@@ -4678,6 +4698,10 @@ t3_match_entry:
                         sizeof(uint64_t) * t3_count);
             s_free_host(stats, h_pinned, q);
         }
+    }
+    if (!sink) {
+        sycl_backend::finish_queue(q);
+        check_gpu_output();
     }
     end_phase(p_d2h);
 

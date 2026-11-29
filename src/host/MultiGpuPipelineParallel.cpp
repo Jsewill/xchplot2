@@ -193,11 +193,27 @@ uint64_t stage_free_bytes(uint64_t live_free, uint64_t resident_peer_bytes)
     return limit ? std::min<uint64_t>(live_free, limit - std::min<uint64_t>(limit, resident_peer_bytes)) : live_free;
 }
 
+struct StageBudgetExceeded : InsufficientVramError {
+    using InsufficientVramError::InsufficientVramError;
+};
+struct StageBoundaryAllocation : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+void check_stage_budget(uint64_t free, uint64_t peak, char const* message)
+{
+    auto const margin = vram_safety_margin();
+    if (vram_fits(free, peak, margin)) return;
+    StageBudgetExceeded error(message);
+    error.required_bytes = vram_peak_with_margin(peak, margin);
+    error.free_bytes = free;
+    throw error;
+}
+
 void check_peer_buffer_budget(uint64_t boundary_bytes, uint64_t tier_peak)
 {
-    if (!vram_fits(stage_free_bytes(query_device_memory().free_bytes, 0),
-                   boundary_bytes + tier_peak, vram_safety_margin()))
-        throw InsufficientVramError("pipeline peer buffers plus tier and VRAM buffer do not fit; use --pipeline-peer-copy off or reduce depth");
+    check_stage_budget(stage_free_bytes(query_device_memory().free_bytes, 0), boundary_bytes + tier_peak,
+        "pipeline peer buffers plus tier and VRAM buffer do not fit; use --pipeline-peer-copy off or reduce depth");
 }
 
 } // namespace
@@ -440,6 +456,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     std::vector<PipelineStageStats>*      stage_stats,
     std::function<void(int, std::exception const&)> on_plot_error,
     std::function<bool()>                 stop_claiming)
+try
 {
     if (cfgs.empty()) return {};
     if (depth < 1) depth = 1;
@@ -547,48 +564,35 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     // scans the sorted T2 keys on the CPU. With peer_copy, T2 metadata and
     // xbits use consumer-device memory and cross-device D2D copies.
     // Charge each allocation to host RAM or VRAM according to its location.
-    auto alloc_u64_host = [&](std::size_t n) -> std::uint64_t* {
-        host_pinned_reserve_check(n * sizeof(std::uint64_t), "stage pinned u64");
-        return static_cast<std::uint64_t*>(
-            sycl::malloc_host(n * sizeof(std::uint64_t), alloc_q));
-    };
-    auto alloc_u64_boundary = [&](std::size_t n) -> std::uint64_t* {
-        if (!peer_copy) {
-            host_pinned_reserve_check(n * sizeof(std::uint64_t),
-                                      "stage boundary u64");
+    auto allocate = [&](size_t bytes, bool on_device, char const* name) -> void* {
+        if (!on_device) {
+            try { host_pinned_reserve_check(bytes, name); }
+            catch (std::runtime_error const& e) { throw StageBoundaryAllocation(e.what()); }
         }
-        void* p = peer_copy
-            ? sycl::malloc_device(n * sizeof(std::uint64_t), alloc_q)
-            : sycl::malloc_host(  n * sizeof(std::uint64_t), alloc_q);
-        return static_cast<std::uint64_t*>(p);
-    };
-    auto alloc_u32_boundary = [&](std::size_t n) -> std::uint32_t* {
-        if (!peer_copy) {
-            host_pinned_reserve_check(n * sizeof(std::uint32_t),
-                                      "stage boundary u32");
+        std::string detail = "out of memory";
+        try {
+            void* ptr = on_device ? sycl::malloc_device(bytes, alloc_q) : sycl::malloc_host(bytes, alloc_q);
+            if (ptr) return ptr;
+        } catch (sycl::exception const& e) {
+            if (is_gpu_device_loss(e.what()) ||
+                (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) && !is_gpu_allocation_error(e.what()))) throw;
+            detail = e.what();
         }
-        void* p = peer_copy
-            ? sycl::malloc_device(n * sizeof(std::uint32_t), alloc_q)
-            : sycl::malloc_host(  n * sizeof(std::uint32_t), alloc_q);
-        return static_cast<std::uint32_t*>(p);
+        // A null allocation can accompany an asynchronous device fault. Only
+        // an actual resource refusal is recoverable by changing plot shape.
+        sycl_backend::finish_queue(alloc_q);
+        clear_worker_allocation_error();
+        check_gpu_output();
+        throw StageBoundaryAllocation(std::string(name) + " allocation failed: " + detail);
     };
-    for (int i = 0; i < depth; ++i) {
-        bufs[i].alloc_queue       = &alloc_q;
-        bufs[i].peer_copy_active  = peer_copy;
-        bufs[i].pinned_dst    = alloc_u64_host(cap);
-        bufs[i].h_meta        = alloc_u64_host(cap);
-        bufs[i].h_t2_meta     = alloc_u64_boundary(cap);
-        bufs[i].h_t2_xbits    = alloc_u32_boundary(cap);
-        host_pinned_reserve_check(cap * sizeof(std::uint32_t), "stage boundary keys");
-        bufs[i].h_keys_merged = static_cast<std::uint32_t*>(
-            sycl::malloc_host(cap * sizeof(std::uint32_t), alloc_q));
-        if (!bufs[i].pinned_dst || !bufs[i].h_meta || !bufs[i].h_t2_meta ||
-            !bufs[i].h_t2_xbits || !bufs[i].h_keys_merged)
-        {
-            for (auto& b : bufs) free_boundary(b);
-            throw std::runtime_error(
-                "run_pipeline_parallel_batch: boundary alloc failed");
-        }
+    for (auto& buf : bufs) {
+        buf.alloc_queue = &alloc_q;
+        buf.peer_copy_active = peer_copy;
+        buf.pinned_dst = static_cast<uint64_t*>(allocate(cap * sizeof(uint64_t), false, "stage pinned output"));
+        buf.h_meta = static_cast<uint64_t*>(allocate(cap * sizeof(uint64_t), false, "stage pinned metadata"));
+        buf.h_t2_meta = static_cast<uint64_t*>(allocate(cap * sizeof(uint64_t), peer_copy, "stage boundary metadata"));
+        buf.h_t2_xbits = static_cast<uint32_t*>(allocate(cap * sizeof(uint32_t), peer_copy, "stage boundary xbits"));
+        buf.h_keys_merged = static_cast<uint32_t*>(allocate(cap * sizeof(uint32_t), false, "stage boundary keys"));
     }
 
     // Per-slot counts that downstream stages need (echoed forward).
@@ -605,7 +609,6 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     // store via unique_ptr to keep references stable.
     std::vector<std::unique_ptr<SlotChannel>> channels(N);
     for (int i = 0; i < N; ++i) channels[i] = std::make_unique<SlotChannel>();
-    for (int i = 0; i < depth; ++i) channels[0]->send(i);
 
     std::vector<PipelineParallelSplitResult> results(cfgs.size());
     std::vector<std::exception_ptr> excs(N);
@@ -646,8 +649,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
                 }
                 auto const peak = roles[s].tier == PipelineStageTier::Minimal
                     ? minimal : streaming_tiny_peak_bytes(k0, max_strength);
-                if (!vram_fits(free, peak, buffer))
-                    throw InsufficientVramError("pipeline stage tier plus VRAM buffer exceeds free memory");
+                check_stage_budget(free, peak, "pipeline stage tier plus VRAM buffer exceeds free memory");
                 roles[s].t3_sort_full_cap = s == N - 1 &&
                     roles[s].tier == PipelineStageTier::Minimal &&
                     vram_fits(free, streaming_peak_bytes(k0, max_strength), buffer);
@@ -660,9 +662,10 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
                 // Device + pool are up on THIS stage. When the last stage gets
                 // here the rig is warm; tell the caller so it can stamp its
                 // measurement epoch after setup rather than before it.
-                if (ready_count.fetch_add(1, std::memory_order_acq_rel) == N - 1
-                    && on_ready) {
-                    on_ready();
+                if (ready_count.fetch_add(1, std::memory_order_acq_rel) == N - 1) {
+                    if (on_ready) on_ready();
+                    // No row may start until every stage admits the shape.
+                    for (int i = 0; i < depth; ++i) channels[0]->send(i);
                 }
 
                 bool const is_first = (s == 0);
@@ -712,7 +715,7 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
                     try {
                         r = run_gpu_pipeline_streaming(cfgs[cfg_idx], bufs[slot].pinned_dst, cap, sc);
                     } catch (std::exception const& e) {
-                        if (!on_plot_error) throw;
+                        if (!on_plot_error || async_error_count() || is_gpu_device_loss(e.what())) throw;
                         on_plot_error(cfg_idx, e);
                         channels[0]->send(slot);
                         continue;
@@ -783,8 +786,20 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     // most wants to see where the wall went.
     if (stage_stats) *stage_stats = stats;
 
-    for (auto& e : excs) if (e) std::rethrow_exception(e);
+    std::exception_ptr admission;
+    for (auto& e : excs) if (e) {
+        try { std::rethrow_exception(e); }
+        catch (StageBudgetExceeded const&) { admission = e; }
+    }
+    if (admission) std::rethrow_exception(admission);
     return results;
+}
+catch (std::exception const& e)
+{
+    if (!on_plot_error || !(dynamic_cast<StageBudgetExceeded const*>(&e) || dynamic_cast<StageBoundaryAllocation const*>(&e))) throw;
+    for (size_t i = 0; i < cfgs.size() && !cancel_requested() && !(stop_claiming && stop_claiming()); ++i)
+        on_plot_error(static_cast<int>(i), e);
+    return std::vector<PipelineParallelSplitResult>(cfgs.size());
 }
 
 } // namespace pos2gpu

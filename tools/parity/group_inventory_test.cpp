@@ -1169,6 +1169,14 @@ void retirement_configuration(fs::path const& directory)
     require(native_case.permits(stream_state::digest(file_io::path_text(options.root)), file_io::path_text(old)), "native target ancestry lost Linux case sensitivity");
 #endif
     auto fingerprint = [&](std::string const& text) { return adapter_detail::retirement_config(text, options.limits.memory_bytes / 4).identity; };
+    auto const peers = original + "farmer_peers:\n- host: 2001:db8::1\n  port: 8447\n"
+        "exempt_peer_networks: [192.168.1.0/24, \"fe80::/10\", 2606:4700:4700::64/128, 2606:4700:4700:0:0:0:0:64]\n";
+    auto const equivalent_peers = original + "farmer_peers:\n- host: '2001:db8::1'\n  port: 8447\n"
+        "exempt_peer_networks:\n- 192.168.1.0/24\n- fe80::/10\n- '2606:4700:4700::64/128'\n- '2606:4700:4700:0:0:0:0:64'\n";
+    auto changed_peer = peers; changed_peer.replace(changed_peer.find("2001:db8::1"), 11, "2001:db8::2");
+    require(!fingerprint(peers).empty() && fingerprint(peers) == fingerprint(equivalent_peers) &&
+        fingerprint(peers) != fingerprint(changed_peer) && !adapter_detail::RetirementConfigReader(peers, 1024 * 1024).read(false).directories.empty(),
+        "Chia peer addresses or network lists changed the meaning of discovery or retirement authority");
     auto reordered = std::string("copy:\n  ratio: 1.50\n  enabled: True\n  label: \"true\"\nharvester:\n  farmer_peers:\n  - host: localhost\n    port: 8447\n  num_threads: 1\n  plot_directories:\n  - ") + [&] { std::ostringstream out; profile_detail::quote(out, file_io::path_text(target)); return out.str(); }() +
         "\nother:\n  enabled: true\n  label: true\n  ratio: 1.5\nself_hostname: localhost\n";
     auto string_label = reordered; at = string_label.find("label: true"); string_label.replace(at, 11, "label: 'true'");
@@ -1181,7 +1189,7 @@ void retirement_configuration(fs::path const& directory)
     require(!unicode.empty() && unicode == fingerprint(original + "label: \"caf\xc3\xa9 \xf0\x9f\x8c\xb1\"\n") &&
         unicode != fingerprint(original + "label: \"caf\\xE9 \\U0001F332\"\n"),
         "YAML escape normalization concealed a different Unicode scalar");
-    for (auto suffix : {"bad: true\nbad: false\n", "bad: {x: 1}\n", "bad: &cycle\n  self: *cycle\n", "bad: !!str hello\n", "true: 1\n1: 2\n", "bad: 0123\n", "bad: -\n", "bad: :\n", "bad: -.inf\n"})
+    for (auto suffix : {"bad: true\nbad: false\n", "bad: {x: 1}\n", "bad: &cycle\n  self: *cycle\n", "bad: !!str hello\n", "true: 1\n1: 2\n", "bad: 0123\n", "bad: -\n", "bad: :\n", "bad: -.inf\n", "bad: [1:20, 'safe']\n", "bad: [address: port]\n"})
         require(fingerprint(original + suffix).empty(), "ambiguous, duplicate, cyclic or unsupported YAML gained retirement authority");
     auto set = original + "keys: !!set\n  public: null\n  second: null\n";
     auto reordered_set = original + "keys: !!set\n  second:\n  'public': ~\n";

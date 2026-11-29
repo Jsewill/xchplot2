@@ -73,10 +73,10 @@ jobs:
               - 'src/host/{GroupFarming,GroupFile,GroupHarvesterProfile,GroupNativeIdentity,GroupOptions,GroupPacked,GroupPlotter,GroupPublication}.hpp'
               - 'src/host/{HostGuard,HostPinnedPool,HostRamPolicy,Json,MultiGpuPipelineParallel,MultiGpuShardBufferPool,NumaTopology,PlotFileWriterParallel,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,Spill*,TempFile,Utf8,Vram*}.hpp'
               - 'src/host/{BatchManifest,Cancel,ConfigFile,HostPinnedPool,HostRamPolicy,MultiGpuPipelineParallel,NumaTopology,TempFile}.cpp'
-              - 'src/gpu/{DeviceIds,OpenClMemory,SpillTileReader,SyclDeviceList,TwoPhaseScratch}.hpp'
+              - 'src/gpu/{AsyncErrorLog,DeviceIds,OpenClMemory,SpillTileReader,SyclDeviceList,TwoPhaseScratch}.hpp'
               - 'keygen-rs/include/**'
               - 'tools/xchplot2/{cli,group_commands,group_options}.cpp'
-              - 'tools/xchplot2/{device_options,group_commands,runtime_options,size_options}.hpp'
+              - 'tools/xchplot2/{config_options,device_options,firewall_options,group_commands,runtime_options,size_options}.hpp'
               - 'tools/parity/{bench_stats,bounded_proof_sampling,cli_host,group_calibration_process,group_compute_resources,group_farm_metadata,group_farm_resources,group_file,group_harvester_profile,host_guard,host_spill_policy,numa_topology,pipeline_control,spill_coverage,spill_engine,temp_file,vram_budget,vram_probe}_test.cpp'
               - 'tools/parity/pipeline_control_test/**'
             python:

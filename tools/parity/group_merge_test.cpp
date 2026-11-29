@@ -4605,7 +4605,14 @@ void replot_journal_protocol(fs::path const& root)
         std::vector<fs::path> directories{base / "a", base / "b"};
         for (auto const& path : directories) fs::create_directory(path);
         ReplotJournal initial; initial.review_digest = std::string(64, 'b'); initial.farm = journal.farm; initial.retirements.resize(1);
-        auto replicas = load_replot_journals(directories, initial.review_digest, 16 * mib);
+        initial.farm.directories.resize(directories.size(), initial.farm.directories.front());
+        for (size_t lane = 0; lane < directories.size(); ++lane)
+        {
+            initial.farm.directories[lane].directory = file_io::path_text(directories[lane]);
+            initial.farm.directories[lane].directory_identity = farming_directory_identity(directories[lane]);
+        }
+        ReplotReview scope; scope.farm = initial.farm;
+        auto replicas = load_replot_journals(scope, initial.review_digest, 16 * mib);
         require(!replicas.present, "fresh replot journal unexpectedly exists");
         publish_replot_journals(replicas, initial, 16 * mib, [] {});
         auto next = initial; ++next.revision; next.parent_digest = replicas.digest; next.phase = ReplotPhase::replacing;
@@ -4618,14 +4625,14 @@ void replot_journal_protocol(fs::path const& root)
         int status = 0;
         require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 86,
             "replot journal did not stop at its durability boundary");
-        auto recovered = load_replot_journals(directories, initial.review_digest, 16 * mib);
+        auto recovered = load_replot_journals(scope, initial.review_digest, 16 * mib);
         require(recovered.state.revision == next.revision && recovered.digest == stream_state::digest(replot_journal_text(next)),
             "replot journal selected an older interrupted revision");
         publish_replot_journals(recovered, recovered.state, 16 * mib, [] {});
         for (auto const& replica : recovered.replicas)
             require(replica.digest == recovered.digest && replica.published && !replica.pending,
                 "replot journal recovery did not finish every replica");
-        reject([&] { (void)load_replot_journals(directories, std::string(64, 'c'), 16 * mib); },
+        reject([&] { (void)load_replot_journals(scope, std::string(64, 'c'), 16 * mib); },
             "replot journal accepted another review's authority");
     }
 }
@@ -4960,7 +4967,7 @@ void replot_status_protocol(fs::path const& root)
         fresh_human.second.find(inventory_detail::string(fresh_diagnosis, "next_safe_action")) != std::string::npos,
         "human and JSON migration diagnostics disagree about missing private history or its safe next action");
     ReplotJournal initial; initial.review_digest = inputs.digest; initial.farm = private_farm; initial.retirements.resize(1);
-    auto journals = load_replot_journals(destinations, inputs.digest, args.max_ram);
+    auto journals = load_replot_journals(inputs.review, inputs.digest, args.max_ram);
     publish_replot_journals(journals, initial, args.max_ram, [] {});
 #ifdef XCHPLOT2_GROUP_COMMANDS
     auto const preparing = audit_replot_objects(args, inputs, journals.state, keys);
@@ -4980,7 +4987,7 @@ void replot_status_protocol(fs::path const& root)
     require(status().first, "status accepted claim intent with both native names absent");
     fs::rename(base / "held-claim", claim_name);
     auto text = replot_journal_text(pending); stage_farming_state(journals.replicas.front().path, text + stream_state::digest(text) + '\n', false);
-    auto before = load_replot_journals(destinations, inputs.digest, args.max_ram);
+    auto before = load_replot_journals(inputs.review, inputs.digest, args.max_ram);
     auto claimed = status();
     require(!claimed.first && claimed.second.find("exact-claimed-object-present") != claimed.second.npos &&
         claimed.second.find("\"replica_publication_pending\":true") != claimed.second.npos &&
@@ -7046,6 +7053,26 @@ void farming_preview_handoff(fs::path const& root)
         require(restored.destination_temp == "on" && farming_run(restored, nullptr, preview)->feasible(),
             "saved preview lost its authorized destination scratch default");
     }
+    for (std::string const media : {"off", "ssd", "hdd"})
+    {
+        auto separate = options; separate.temporary = {directory, directory / ".", directory}; separate.destination_temp = media;
+        separate.temporary_capacity = 64 * mib; separate.save_plan = directory / ("scratch-" + media + ".plan");
+        auto source = farming_arguments(separate);
+        auto plan = farming_run(separate, nullptr, source); save_farming_review(separate, source, *plan);
+        Arguments restored; restored.from_plan = separate.save_plan; restored.command = "plan"; restored.destination_temp = "on";
+        restored.directory_farm = restored.plan_only = true; restored.max_ram = options.max_ram;
+        auto preview = farming_arguments(restored);
+        require(restored.destination_temp == media && restored.temporary == std::vector<fs::path>{fs::canonical(directory)} &&
+            restored.temporary_capacity == separate.temporary_capacity && preview.scratch == plan->state.scratch &&
+            preview.scratch.directories.front().second == farming_directory_identity(directory),
+            "saved preview changed explicit scratch roots, destination media or per-filesystem capacity");
+        auto old = plan->state; old.version = 9;
+        auto body = farming_state_text(old); old = parse_farming_state(body, options.max_ram);
+        Arguments legacy; legacy.destination_temp = "on";
+        (void)farming_scratch_arguments(legacy, &old);
+        require(old.shared_scratch_possible && legacy.temporary.empty() && legacy.destination_temp == "off" &&
+            farming_state_text(old) == body, "legacy shared scratch obligation authorized fresh roots or changed its digest");
+    }
     {
         // An independent maximum-identity serialization places the metadata
         // exactly at an allocation boundary, then crosses it with one byte.
@@ -8571,7 +8598,7 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
     {
         auto current = args; current.target = root / "evolution-progress-review"; fs::create_directory(current.target);
         auto source = farming_arguments(current); auto writer = farming_run(current, &keys, source);
-        require(writer->state.version == 9, "new progress review fixture did not use independent grants");
+        require(writer->state.version >= 9, "new progress review fixture did not use independent grants");
         auto complete_file = [&](FarmingRun& run, uint64_t ordinal)
         {
             Construction output(group_path(current.target, ordinal).string(), cfg, false,
@@ -8639,7 +8666,7 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
         revised = inspect(proposed);
     }
     auto const& after = revised->state; auto const& d = after.directories.front();
-    require(revised->feasible() && after.version == 9 && d.layout_first == 2 && d.policy_files == 2 && d.cohorts.size() == 1 &&
+    require(revised->feasible() && after.version >= 9 && d.layout_first == 2 && d.policy_files == 2 && d.cohorts.size() == 1 &&
         d.extents == std::vector<uint16_t>{2, 2, 3, 3} && d.sealed_files == 1 && valid_farming_policy_revision(before, after),
         "future policy failed to preserve completed and active reservations");
     require(after.estimate.max_eligible_families_per_resource == 2 && after.estimate.index_bytes && after.estimate.cpu_utilization > 0,

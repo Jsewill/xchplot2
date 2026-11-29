@@ -400,8 +400,7 @@ Context context(TlsOptions const& options, bool server, bool applicant = false)
 {
     require(applicant || (!options.ca_file.empty() && !options.cert_file.empty() && !options.key_file.empty()),
             "network TLS requires CA, certificate, and private-key files");
-    require(options.timeout_ms && options.timeout_ms <= 3600000 && options.max_frame_bytes &&
-        options.max_frame_bytes <= 67108864, "invalid network timeout or frame limit");
+    validate_transport_limits(options.timeout_ms, options.max_frame_bytes);
     Context result(SSL_CTX_new(TLS_method()), SSL_CTX_free);
     require(bool(result), "cannot create TLS context");
     require(SSL_CTX_set_min_proto_version(result.get(), TLS1_3_VERSION) == 1,
@@ -732,7 +731,7 @@ struct Channel::Impl
         if (limits)
         {
             auto const frame = input.u32(), timeout = input.u32();
-            require(frame >= 4096 && timeout, "invalid worker transport limits");
+            require(frame >= min_worker_frame_bytes && timeout, "invalid worker transport limits");
             options.max_frame_bytes = std::min(options.max_frame_bytes, frame);
             options.worker_task_timeout_ms = std::min(options.worker_task_timeout_ms, timeout);
         }
@@ -1132,23 +1131,6 @@ bool numeric_host(std::string const& value)
 }
 std::string endpoint_text(Endpoint const& endpoint)
 { return (endpoint.host.find(':') == endpoint.host.npos ? endpoint.host : '[' + endpoint.host + ']') + ':' + std::to_string(endpoint.port); }
-Endpoint parse_endpoint(std::string const& value)
-{
-    size_t delimiter = value.rfind(':');
-    require(delimiter != std::string::npos && delimiter && delimiter + 1 < value.size() && value.size() - delimiter - 1 <= 5, "endpoint must be HOST:PORT");
-    std::string host = value.substr(0, delimiter);
-    if (host.front() == '[')
-    { require(host.back() == ']', "invalid bracketed endpoint"); host = host.substr(1, host.size() - 2); }
-    else require(host.find(':') == std::string::npos, "IPv6 endpoint must use brackets");
-    uint32_t port = 0;
-    for (size_t i = delimiter + 1; i < value.size(); ++i)
-    {
-        require(value[i] >= '0' && value[i] <= '9', "invalid endpoint port");
-        port = port * 10 + uint32_t(value[i] - '0'); require(port <= UINT16_MAX, "endpoint port out of range");
-    }
-    require(!host.empty() && port, "endpoint requires host and nonzero port");
-    return {std::move(host), uint16_t(port)};
-}
 std::string local_address(Endpoint const& endpoint, Deadline until, uint32_t* physical_interface)
 {
     initialize_sockets();

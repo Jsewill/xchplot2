@@ -1348,12 +1348,28 @@ struct ReplotJournalSet
     bool present = false, authority_missing = false;
     std::optional<ReplotJournalReplica> authority;
 };
-inline ReplotJournalSet load_replot_journals(std::span<std::filesystem::path const> directories,
+inline bool replot_root_available(farm::InventoryRoot const& root)
+{
+    try { farm::inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root); return true; }
+    catch (std::exception const&) { return false; }
+}
+inline bool replot_destination_available(ReplotReview const& review, size_t lane)
+{
+    if (!review.owned_roots.empty()) return replot_root_available(review.owned_roots.at(lane));
+    auto const& directory = review.farm.directories.at(lane); auto const path = file_io::native_path(directory.directory);
+    try { return std::filesystem::is_directory(path) && farming_directory_identity(path) == directory.directory_identity; }
+    catch (std::exception const&) { return false; }
+}
+inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
     std::string const& review_digest, uint64_t memory_limit, bool allow_missing = false)
 {
+    auto const& directories = review.farm.directories;
     require(!directories.empty() && directories.size() <= 1024, "invalid replot replica scope");
     ReplotJournalSet result;
-    bool const legacy = farming_metadata_legacy(directories);
+    std::vector<std::filesystem::path> present;
+    for (size_t lane = 0; lane < directories.size(); ++lane)
+        if (replot_destination_available(review, lane)) present.push_back(file_io::native_path(directories[lane].directory));
+    bool const legacy = farming_metadata_legacy(present);
     auto authority_root = replot_authority_directory(review_digest);
     auto authority_metadata = std::make_shared<FarmingMetadataDirectory>(authority_root, false);
     if (authority_metadata->root_pin)
@@ -1380,10 +1396,12 @@ inline ReplotJournalSet load_replot_journals(std::span<std::filesystem::path con
     bool const authoritative = result.authority.has_value();
     std::optional<ReplotJournal> previous;
     uint64_t minimum = UINT64_MAX, maximum = 0;
-    for (auto const& directory : directories)
+    for (size_t lane = 0; lane < directories.size(); ++lane)
     {
         ReplotJournalReplica replica;
-        replica.metadata = std::make_shared<FarmingMetadataDirectory>(directory, legacy);
+        auto const path = file_io::native_path(directories[lane].directory);
+        bool const matches = replot_destination_available(review, lane);
+        replica.metadata = std::make_shared<FarmingMetadataDirectory>(path, legacy, matches);
         replica.path = replica.metadata->path / "grow-replot.plan";
         replica.available = bool(replica.metadata->root_pin);
         require(replica.available || allow_missing || authoritative, "all replot destinations must be available before controller authority is established");

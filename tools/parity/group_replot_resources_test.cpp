@@ -378,7 +378,8 @@ int main() try
                 initial.farm.directories[lane].directory = file_io::path_text(drives[lane]);
                 initial.farm.directories[lane].directory_identity = farming_directory_identity(drives[lane]);
             }
-            auto replicas = load_replot_journals(drives, initial.review_digest, 64 * mib);
+            ReplotReview scope; scope.farm = initial.farm;
+            auto replicas = load_replot_journals(scope, initial.review_digest, 64 * mib);
             publish_replot_journals(replicas, initial, 64 * mib, [] {});
             auto save = [&](auto change)
             {
@@ -398,9 +399,15 @@ int main() try
             fs::rename(drives.back(), hidden); replicas.replicas.back().available = false;
             save([](auto& state) { state.retirements[0] = {ReplotRetirement::claim_intent, true}; });
             save([](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
-            auto missing = load_replot_journals(drives, initial.review_digest, 64 * mib);
+            auto missing = load_replot_journals(scope, initial.review_digest, 64 * mib);
             require(missing.authority && missing.digest == replicas.digest && !missing.replicas.back().available,
                 "unavailable drive concealed newer durable controller progress");
+            fs::create_directory(drives.back());
+            { std::ofstream foreign(drives.back() / "grow-replot.plan"); foreign << "another job"; }
+            auto replaced = load_replot_journals(scope, initial.review_digest, 64 * mib);
+            require(replaced.authority && replaced.digest == missing.digest && !replaced.replicas.back().available,
+                "foreign metadata at a saved mountpoint concealed the migration controller");
+            fs::rename(drives.back(), directory / "foreign-drive");
             // Return the drive after staging the next controller revision,
             // while the complete replica set still retains its older digest.
             auto next = next_replot_revision(replicas.state, replicas.digest,
@@ -410,7 +417,7 @@ int main() try
             {
                 if (!replicas.authority->pending && replicas.authority->digest == replicas.digest) return;
                 if (!staged) fs::rename(hidden, drives.back());
-                auto current = load_replot_journals(drives, initial.review_digest, 64 * mib);
+                auto current = load_replot_journals(scope, initial.review_digest, 64 * mib);
                 require(replot_authority_matches(replicas, current),
                     "returning drive rejected the controller's own in-progress publication");
                 if (replicas.authority->pending) staged = true; else published = true;
@@ -418,7 +425,7 @@ int main() try
             });
             require(staged && published && !replot_authority_matches(replicas, missing),
                 "controller publication skipped a returning-drive fence or accepted its old revision");
-            auto returning = load_replot_journals(drives, initial.review_digest, 64 * mib);
+            auto returning = load_replot_journals(scope, initial.review_digest, 64 * mib);
             publish_replot_journals(returning, returning.state, 64 * mib, [] {});
             require(returning.replicas.back().digest == returning.digest && replot_journals_unchanged(returning),
                 "returning stale drive did not reconcile from its native controller authority");
@@ -427,17 +434,17 @@ int main() try
             auto const fork_body = replot_journal_text(fork);
             auto const body = replot_journal_text(returning.state);
             stream_state::atomic_save(returning.authority->path, fork_body + stream_state::digest(fork_body) + '\n');
-            require(!replot_authority_matches(returning, load_replot_journals(drives, initial.review_digest, 64 * mib)),
+            require(!replot_authority_matches(returning, load_replot_journals(scope, initial.review_digest, 64 * mib)),
                 "returning drive accepted a controller revision outside its owned publication");
             stream_state::atomic_save(returning.authority->path, body + stream_state::digest(body) + '\n');
             stream_state::atomic_save(returning.replicas.back().path, fork_body + stream_state::digest(fork_body) + '\n');
-            rejects([&] { (void)load_replot_journals(drives, initial.review_digest, 64 * mib); },
+            rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },
                 "destination newer than controller authority was silently overwritten");
             stream_state::atomic_save(returning.replicas.back().path, body + stream_state::digest(body) + '\n');
             fs::rename(authority_root, directory / "lost-controller");
-            rejects([&] { (void)load_replot_journals(drives, initial.review_digest, 64 * mib); },
+            rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },
                 "missing controller authority fell back to destination-only progress");
-            require(load_replot_journals(drives, initial.review_digest, 64 * mib, true).authority_missing,
+            require(load_replot_journals(scope, initial.review_digest, 64 * mib, true).authority_missing,
                 "read-only status lost the missing controller authority diagnosis");
         }
 #endif
@@ -715,6 +722,10 @@ int main() try
     rejects([&] { replot_native_request(offered, profile, state, {}, 0, 16 * mib, supervision); }, "uncovered broker offer admitted");
     auto moved = state; moved.directories[0].directory_identity += "changed";
     rejects([&] { replot_native_request(args, profile, moved, {}, 0, 16 * mib, supervision); }, "changed destination identity accepted");
+    auto independent = supervision; independent.allow_missing_roots = true; independent.source_roots.clear();
+    auto const partial = replot_native_request(args, profile, moved, {}, 0, 16 * mib, independent);
+    require(partial.output_resources == request.output_resources && partial.source_resources == request.source_resources,
+        "an unavailable native directory changed the reviewed resource reservations");
     auto gpu_profile = profile; gpu_profile.native.backend = "gpu"; gpu_profile.native.max_gpu_bytes = 100;
     gpu_profile.native.standing_gpu_bytes = 25;
     Resource gpu; gpu.id = "gpu"; gpu.host = host; gpu.kind = ResourceKind::gpu_compute; gpu.capacity = 1; gpu.capacity_known = true;

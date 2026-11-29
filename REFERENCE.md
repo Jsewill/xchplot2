@@ -75,7 +75,9 @@ xchplot2 batch /path/to/job.tsv --resume
 ```
 
 Resume skips files only after checking their header identity, memo, chunk
-index, and file bounds. `--continue-on-error` logs per-plot failures and
+index, and file bounds. If a previous build reported a GPU error while writing
+a file, use `xchplot2 verify FILE --full` to check a sample of its proofs.
+`--continue-on-error` logs per-plot failures and
 continues; both options work in `plot` and `batch` modes. Manifest paths may
 be double-quoted to include spaces, quotes, or backslashes; line breaks in
 paths are unsupported.
@@ -906,8 +908,15 @@ or `--temp-dirs`, only those directories are offered by default.
 `--destination-temp off|on|ssd|hdd` overrides this choice; `off` excludes
 destinations, `on` permits any destination, and the media filters require known,
 uniformly matching drives. Explicit scratch directories remain available
-regardless of that policy. Saved jobs and previews retain their scratch
-restrictions. `--temp-capacity-bytes SIZE` caps scratch per filesystem.
+regardless of that policy. `--temp-capacity-bytes SIZE` caps scratch per
+filesystem. An ordinary saved plan or job restores its destination media
+policy, explicit scratch directory identities and cap when those options are
+omitted. Supplying `--temp-dir` or `--destination-temp` selects the scratch
+roots for that run. An omitted cap keeps the saved limit. To change the saved
+selection, use `fill --update` with the coordinator stopped, or review the
+change with `plan --save-plan`. Older jobs that recorded only a possible
+scratch obligation require an explicit selection for fresh scratch. Existing
+construction checkpoints retain their recorded grants.
 When you request external construction for a new job, `plan` and `fill` check
 that the scratch directories exist and that any destination used for scratch
 matches the selected media policy.
@@ -2834,6 +2843,8 @@ its original plot identities.
 controls the optional encoding partition (`0` disables it), and
 `--compute-timeout-ms N` / `--compute-socket-timeout-ms N` bound task and socket
 waits. The defaults are one hour per task and 30 seconds per socket operation.
+The socket timeout accepts 1 to 3600000 milliseconds on the owner, worker
+(`compute join --tls-timeout-ms`) and broker (`compute broker --timeout-ms`).
 The worker's `--task-timeout-ms` also bounds execution and transfer.
 If a task expires during admission, a short control deadline lets the worker
 receive the broker's acknowledgement and release the slot. The original
@@ -2850,7 +2861,9 @@ can retry the same member or batch once on another available executor. If
 that retry has no available executor, the error names the failing worker
 and instance. The original task deadline still applies.
 
-`--compute-frame-bytes SIZE` bounds each task data frame. The owner and
+`--compute-frame-bytes SIZE` bounds each task data frame. The owner accepts
+4096 bytes to 16 MiB. The worker's `--max-frame-bytes` accepts 4096 to
+67108864 bytes, up to its `--max-task-bytes` setting. The owner and
 worker negotiate the smaller frame size and task timeout before sending work.
 With an older peer, match the frame sizes. Older workers also require the
 owner's task timeout to fit their configured limit. Local offer overrides
@@ -3016,8 +3029,14 @@ section such as `[plot]`, `[fill]`, or `[bench]` overrides the defaults.
 Use `[compute]` for shared compute options, `[compute.join]` or
 `[compute.broker]` for a specific compute command, and
 `[compute.plotting.add-pool]` or `[compute.plotting.remove-pool]` for a
-plotting action. Explicit command-line options take precedence. An unknown
-section stops the command even when a different section applies.
+plotting action. Explicit command-line options take precedence. xchplot2 checks
+section names, option names, and option values throughout the file before
+starting a job. It checks paths, available resources, and options that depend
+on one another when it runs the selected command.
+
+Supply `--harvester-log DIR FILE` and `--relocate OLD NEW` on the command line
+or in an argument file. Each requires two paths, and each configuration entry
+holds one scalar value.
 
 ```toml
 [plot]
@@ -3294,8 +3313,10 @@ Otherwise it reports a `compute+cache` pass in the output directory.
 The disk-overhead estimate requires a disk first pass, a RAM second pass,
 and measurements from the same workers using the same pipelines.
 
-Bench removes its generated files by default. `--keep` retains plots in the
-output directory. Bench always removes its temporary RAM directory. Results and
+Bench removes its generated files by default. `--keep` lists and retains
+completed plots in the output directory. If interrupted before a pass
+finishes, bench reports the number of plots published in that pass and exits
+with status 4. Bench always removes its temporary RAM directory. Results and
 time-to-fill estimates are printed to stderr. See [BENCHMARKS.md](BENCHMARKS.md)
 for the project's recorded measurements and comparison methodology.
 

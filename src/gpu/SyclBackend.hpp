@@ -35,6 +35,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace pos2gpu::sycl_backend {
@@ -50,31 +51,87 @@ namespace pos2gpu::sycl_backend {
 // std::runtime_error as the primary signal.
 // Async errors are also COUNTED, not just logged — see AsyncErrorLog.hpp for
 // why. This is the only place that writes the log.
-inline void async_error_handler(sycl::exception_list exns) noexcept
+inline void async_error_handler(sycl::exception_list exns, std::string_view backend) noexcept
 {
     for (std::exception_ptr const& ep : exns) {
         try { std::rethrow_exception(ep); }
         catch (sycl::exception const& e) {
             std::fprintf(stderr, "[sycl async] %s\n", e.what());
-            record_async_error(e.what());
+            record_async_error(e.what(), backend);
         }
         catch (std::exception const& e) {
             std::fprintf(stderr, "[sycl async] %s\n", e.what());
-            record_async_error(e.what());
+            record_async_error(e.what(), backend);
         }
         catch (...) {
             std::fprintf(stderr, "[sycl async] (unknown exception type)\n");
-            record_async_error("(unknown exception type)");
+            record_async_error("(unknown exception type)", backend);
         }
     }
 }
 
-inline auto queue_error_handler()
+inline char const* backend_name(sycl::backend backend)
 {
-    return [scope = scoped_async_errors()](sycl::exception_list errors) noexcept {
+    switch (backend) {
+        case sycl::backend::cuda: return "cuda";
+        case sycl::backend::hip: return "hip";
+        case sycl::backend::level_zero: return "level_zero";
+        case sycl::backend::ocl: return "opencl";
+        case sycl::backend::omp: return "omp";
+        default: return "?";
+    }
+}
+
+inline auto queue_error_handler(sycl::device const& device)
+{
+    return [scope = capture_async_errors(), backend = backend_name(device.get_backend())](sycl::exception_list errors) noexcept {
         ScopedAsyncErrors bind(scope);
-        async_error_handler(std::move(errors));
+        async_error_handler(std::move(errors), backend);
     };
+}
+
+// AdaptiveCpp removes errors from its process-wide list before invoking the
+// queue handler. Serialize that short delivery so another completing worker
+// cannot see the list empty before its own log has received the fault.
+inline std::mutex& async_dispatch_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+// Queue destruction dispatches the same errors, including for transient
+// queues used by grouped transfers and explicit sharding.
+struct QueueDeleter {
+    void operator()(sycl::queue* q) const noexcept {
+        std::lock_guard lock(async_dispatch_mutex());
+        delete q;
+    }
+};
+using QueuePtr = std::unique_ptr<sycl::queue, QueueDeleter>;
+
+template<class... Args>
+QueuePtr make_queue(Args&&... args)
+{
+    return QueuePtr(new sycl::queue(std::forward<Args>(args)...));
+}
+
+inline void deliver_async_errors(sycl::queue& q)
+{
+    std::lock_guard lock(async_dispatch_mutex());
+    q.throw_asynchronous();
+}
+
+inline void finish_queue(sycl::queue& q)
+{
+    q.wait();
+    deliver_async_errors(q);
+}
+
+inline void finish_copy(sycl::event& event)
+{
+    event.wait();
+    std::lock_guard lock(async_dispatch_mutex());
+    event.wait_and_throw();
 }
 
 // Per-thread target device id. A worker thread sets this once at startup
@@ -204,7 +261,8 @@ void validate_kernel_dispatch(sycl::queue& q);
 inline sycl::queue& queue()
 {
     struct QueueOwner {
-        std::unordered_map<int, std::unique_ptr<sycl::queue>> queues;
+        std::unordered_map<int, QueuePtr> queues;
+        QueueOwner() { (void)capture_async_errors(); } // diagnostics outlive queue destruction on this thread
         ~QueueOwner() {
             for (auto const& [id, q] : queues) {
                 if (!q) continue;
@@ -256,7 +314,7 @@ inline sycl::queue& queue()
                     " the OpenMP backend (ACPP_TARGETS must include omp), or"
                     " run with ACPP_VISIBILITY_MASK=omp.");
             }
-            q = std::make_unique<sycl::queue>(*host_dev, queue_error_handler());
+            q = make_queue(*host_dev, queue_error_handler(*host_dev));
         } else {
             auto devices = usable_gpu_devices();
             int const chosen = id < 0 ? default_dispatch_index() : id;
@@ -269,7 +327,7 @@ inline sycl::queue& queue()
                     " usable GPU device(s))");
             }
             if (auto reason = opencl_plotting_error(devices[chosen])) throw std::runtime_error(reason);
-            q = std::make_unique<sycl::queue>(devices[chosen], queue_error_handler());
+            q = make_queue(devices[chosen], queue_error_handler(devices[chosen]));
         }
         validate_kernel_dispatch(*q);
     }

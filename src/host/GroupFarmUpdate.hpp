@@ -702,9 +702,10 @@ public:
         }
         for (auto const& [identity, root] : ordered)
         {
+            if (!std::filesystem::is_directory(root) || farming_directory_identity(root) != identity) continue;
             auto metadata = std::make_unique<FarmingMetadataDirectory>(root, legacy);
             if (!metadata->root_pin || !metadata->recorded) continue;
-            if (farming_directory_identity(root) != identity) continue;
+            require(farming_directory_identity(root) == identity, "farming update destination changed during discovery");
             if (!migration_)
             {
                 auto source = metadata->path / "grow-farm.plan";

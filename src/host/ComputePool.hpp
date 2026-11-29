@@ -8,10 +8,29 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace group_grow::pool
 {
 struct PairingRequest;
+inline bool identifier(std::string_view value, size_t limit)
+{
+    return !value.empty() && value.size() <= limit &&
+        value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") == value.npos;
+}
+inline bool printable_name(std::string_view value, size_t limit)
+{
+    return !value.empty() && value.size() <= limit &&
+        std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= 32 && c != 127; });
+}
+inline bool valid_saved_interface(std::string_view name)
+{
+#ifdef _WIN32
+    return printable_name(name, 256);
+#else
+    return identifier(name, 15);
+#endif
+}
 inline constexpr uint32_t protocol_version = 8;
 inline constexpr size_t max_retry_failures = 16;
 inline constexpr uint32_t max_generation_batch_members = 8;

@@ -1327,13 +1327,6 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
     return {};
 }
 
-StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free)
-{
-    for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal})
-        if (vram_fits(free, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin())) return tier;
-    return StreamingTier::Tiny;
-}
-
 HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier)
 {
     HostRamSpillInputs inputs;
@@ -1970,7 +1963,6 @@ BatchResult run_batch_slice(PendingPlots entries,
                 return true;
             };
 
-            bool const tier_tiny = tier == Tier::Tiny || tier == Tier::Pinned;
             if (do_spill) {
                 uint64_t const B = budget;   // 0 == "min"
 
@@ -2181,20 +2173,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             stream_scratch.twophase_budget_bytes = twophase_budget_bytes;
             declared_base_bytes = required;
 
-            stream_scratch.plain_mode  = (tier == Tier::Plain);
-            // Pinned inherits Tiny's host-park behaviour as the
-            // baseline; the streaming-partition algorithm change
-            // ships in Phase 1.3c-ii and is then gated by an
-            // additional pinned_mode flag on the scratch struct.
-            stream_scratch.tiny_mode   = tier_tiny;
-            stream_scratch.pinned_mode = (tier == Tier::Pinned);
-            // Tiny / Pinned share minimal's tile counts (gather_tile_count > 1
-            // is the trigger for the host-pinned T2 sort path that
-            // tiny extends across T3 match).
-            if (tier == Tier::Minimal || tier == Tier::Tiny || tier == Tier::Pinned) {
-                stream_scratch.t2_tile_count     = 8;
-                stream_scratch.gather_tile_count = 4;
-            }
+            stream_scratch.set_tier(tier);
 
             // Record what was actually picked, so a two-pass caller can tell
             // whether its two passes are comparable. See WorkerTimeline.
@@ -2670,7 +2649,7 @@ BatchResult run_batch_sharded(PendingPlots entries,
     // miscompiled kernel on any of the shards surfaces here, not deep
     // in the streaming pipeline.
     auto const& gpu_devs = sycl_backend::usable_gpu_devices();
-    std::vector<std::unique_ptr<sycl::queue>> shard_queue_storage;
+    std::vector<sycl_backend::QueuePtr> shard_queue_storage;
     shard_queue_storage.reserve(device_ids.size());
     std::vector<sycl::queue*> shard_queues;
     shard_queues.reserve(device_ids.size());
@@ -2695,7 +2674,7 @@ BatchResult run_batch_sharded(PendingPlots entries,
             if (!device_memory_probe(dev_id, free, total))
                 throw std::runtime_error("OpenCL plotting requires a matching free-memory counter");
         }
-        auto q = std::make_unique<sycl::queue>(device, sycl_backend::async_error_handler);
+        auto q = sycl_backend::make_queue(device, sycl_backend::queue_error_handler(device));
         sycl_backend::validate_kernel_dispatch(*q);
         shard_queues.push_back(q.get());
         shard_queue_storage.push_back(std::move(q));
@@ -3731,16 +3710,13 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         });
         return run_batch(entries,run_opts);
     }
-    std::set<std::filesystem::path> outputs;
+    check_unique_batch_outputs(entries);
     for (auto const& entry : entries) {
         validate_batch_entry(entry);
         if (entry.grouped)
             throw std::invalid_argument("grouped manifests require the group construction runner");
         auto const path = std::filesystem::path(entry.out_dir) / entry.out_name;
         group_grow::require_unmanaged_group_output(path);
-        auto const output = std::filesystem::weakly_canonical(path);
-        if (!outputs.insert(output).second)
-            throw std::invalid_argument("duplicate batch output: " + output.string());
     }
 
     auto const t_start = std::chrono::steady_clock::now();

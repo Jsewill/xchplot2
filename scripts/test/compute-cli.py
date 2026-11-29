@@ -208,6 +208,10 @@ def check(binary, root, service_manager=False):
         for setting, value in (("--broker-port", 0), ("--worker-port", 65536), ("--worker-port", 18444)):
             run("setup-plotter", "configure", setting, value, code=1)
         assert (directories["setup-plotter"] / "profile").read_bytes() == before
+        files = set(directories["setup-plotter"].iterdir())
+        run("setup-plotter", "join", "--tls-timeout-ms", 3600001, code=1)
+        assert set(directories["setup-plotter"].iterdir()) == files
+        assert (directories["setup-plotter"] / "profile").read_bytes() == before
         print("PASS source-scoped literal firewall commands, IPv6, input rejection and read-only rendering", flush=True)
         for name in ("worker", "owner"):
             invitation = root / (name + ".invite")
@@ -282,10 +286,18 @@ def check(binary, root, service_manager=False):
         policies = ("open", "approve", "code", "invite")
         saved = status("authority")["defaults"]
         assert saved["broker_policy"] == saved["join_policy"] == "open"
+        profile = directories["authority"] / "profile"
+        before = profile.read_bytes()
+        for option in ("--timeout-ms", "--idle-ms"):
+            run("authority", "broker", "--listen", f"127.0.0.1:{pool.port()}", "--broker-policy", "invite",
+                option, 3600001, code=1)
+            assert profile.read_bytes() == before
         directories["bad-offer"] = root / "bad-offer"
         run("bad-offer", "join", "--broker", broker_address, "--offer-backend", "invalid", code=1)
         assert not directories["bad-offer"].exists()
         run("bad-offer", "join", "--background", root / "worker.invite", "--offer-cpus", 1, "--generation-threads", 2, code=1)
+        assert not directories["bad-offer"].exists()
+        run("bad-offer", "join", root / "worker.invite", "--tls-timeout-ms", 3600001, "--discovery", "off", code=1)
         assert not directories["bad-offer"].exists()
         directories["open-worker"] = root / "open-worker"
         open_worker_port = pool.port()
@@ -295,7 +307,15 @@ def check(binary, root, service_manager=False):
         node = enrollment["node_id"]
         assert enrollment["worker_lifetime"] == "foreground" and not enrollment["plotting_source"], enrollment
         assert enrollment["defaults"]["worker_port"] == 0
-        until(lambda: any(w["node_id"] == node for w in status("authority")["workers"]))
+        def registered_instance():
+            return next((w["instance"] for w in status("authority")["workers"] if w["node_id"] == node), None)
+        instance = until(registered_instance)
+        profile = directories["open-worker"] / "profile"
+        before = profile.read_bytes()
+        for args in (("--tls-timeout-ms", 3600001), ("--max-frame-bytes", "65M", "--max-task-bytes", "128M")):
+            run("open-worker", "join", *args, code=1)
+            assert profile.read_bytes() == before and open_worker.process.poll() is None
+            assert registered_instance() == instance
         assert "Pairing code:" not in open_worker.log.read_text()
         run("open-worker", "leave")
         open_worker.finish()
@@ -555,6 +575,13 @@ def check(binary, root, service_manager=False):
                     "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, *selection,
                     "--compute-directory", directories[owner], *(["--compute-local", "off", "-M", "512M"] if remote_only else []),
                     "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--json", "--config", os.devnull]
+        invalid = root / "invalid-owner-transport"
+        invalid.mkdir()
+        for preview in (["--plan-only"], []):
+            for option, value, reason in (("--compute-socket-timeout-ms", 3600001, "timeout"),
+                                          ("--compute-frame-bytes", (16 << 20) + 1, "frame")):
+                refused = pool.run([*fill_command(invalid, "fill-owner"), *preview, option, value], code=2)
+                assert reason in refused.stderr and not list(invalid.iterdir()), refused
         # Observe the actual generation request from a storage owner with no usable local GPU.
         for label, selection, kind in (("all", ("--devices", "all"), "generate"), ("gpu", ("--devices", "gpu"), "generate-gpu"),
                                        ("cpu-node", ("--devices", "cpu0"), "generate-cpu"), ("default", (), "generate")):
@@ -1207,7 +1234,8 @@ def check(binary, root, service_manager=False):
         previous_calls = len(calls.read_text().splitlines())
         profile = (directories["setup-worker"] / "profile").read_bytes()
         for option, value in (("--generation-threads", 2), ("--max-frame-bytes", 1), ("--max-task-bytes", 256),
-                              ("--max-batch-members", 0), ("--tls-timeout-ms", 0), ("--offer-ram", "1M"), ("--max-brokers", 0)):
+                              ("--max-batch-members", 0), ("--tls-timeout-ms", 0), ("--tls-timeout-ms", 3600001),
+                              ("--offer-ram", "1M"), ("--max-brokers", 0)):
             run("setup-worker", "join", "--background", option, value, env=environment, code=1)
             assert (directories["setup-worker"] / "profile").read_bytes() == profile
             assert len(calls.read_text().splitlines()) == previous_calls

@@ -18,9 +18,9 @@ inline bool plot_runtime_option(std::string_view key)
         key == "--drain-slots" || key == "--spill-io-threads" || key == "--allow-ram-temp" ||
         key == "--adaptive-cpu" || key == "--host-guard" || key == "--pipeline-peer-copy" || key == "--sycl-cpu-test";
 }
-inline void set_plot_runtime_option(std::string const& key, std::string const& value)
+inline void set_plot_runtime_option(std::string const& key, std::string const& value,
+                                    PlotRuntimeOptions& o = plot_runtime_options())
 {
-    auto& o = plot_runtime_options();
     if (key == "--max-vram" || key == "--vram-margin" || key == "--reserve-ram") {
         std::uint64_t bytes;
         if (!parse_byte_size(value, bytes) || bytes > SIZE_MAX) throw std::invalid_argument(key + " requires a size such as 512M");

@@ -1,8 +1,10 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
+#include "firewall_options.hpp"
 #include "size_options.hpp"
 #include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/ComputePool.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iostream>
@@ -219,21 +221,12 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
         require(firewall == "firewalld" || firewall == "ufw" || firewall == "windows", "--firewall requires firewalld, ufw or windows");
         require(role == "broker" || role == "worker" || role == "both", "--role requires broker, worker or both");
         require(!sources.empty(), "--from requires a permitted peer address or subnet");
-        auto name = [](std::string const& value)
-        { return !value.empty() && value.size() <= 64 && value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") == value.npos; };
-        require(firewall != "firewalld" || (name(zone) && interface.empty()),
+        require(firewall != "firewalld" || (pool::identifier(zone, 64) && interface.empty()),
             "firewalld requires --zone NAME; select the zone assigned to the LAN interface");
-        require(firewall != "ufw" || (zone.empty() && (interface.empty() || name(interface))),
+        require(firewall != "ufw" || (zone.empty() && (interface.empty() || pool::identifier(interface, 64))),
             "ufw accepts --interface NAME, not --zone");
         require(firewall != "windows" || zone.empty(), "Windows Firewall uses --interface, not --zone");
-        for (auto const& source : sources)
-        {
-            auto const slash = source.find('/'); auto const host = source.substr(0, slash);
-            require(host.find('%') == host.npos && pool::numeric_host(host), "--from requires a numeric IPv4 or IPv6 address");
-            if (slash != source.npos)
-                require(number(source.substr(slash + 1), "--from prefix") <= (host.find(':') == host.npos ? 32 : 128),
-                    "--from prefix exceeds its address family");
-        }
+        for (auto const& source : sources) validate_firewall_source(source);
         auto identity = pool::load_pool(directory);
         require(bool(identity), "shared compute is not configured; use compute create or join first");
         auto const& defaults = identity->defaults;
@@ -246,9 +239,9 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
         auto interfaces = interface.empty() ? defaults.interfaces : std::vector<std::string>{interface};
         if (interfaces.empty()) interfaces.emplace_back();
         if (firewall == "ufw") for (auto const& selected : interfaces)
-            require(selected.empty() || name(selected), "saved interface cannot be rendered as a Linux firewall command");
+            require(selected.empty() || pool::identifier(selected, 64), "saved interface cannot be rendered as a Linux firewall command");
         if (firewall == "windows") for (auto const& selected : interfaces)
-            require(selected.find_first_of("\r\n*?[]`") == std::string::npos,
+            require(valid_windows_firewall_interface(selected),
                 "Windows Firewall requires an exact interface alias without wildcard characters");
         if (!output.quiet) std::cout << (firewall == "windows" ? "# Run in an elevated PowerShell on this machine.\n" :
             "# Run these commands on this machine to allow the specified peers.\n");
