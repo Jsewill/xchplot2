@@ -5,6 +5,7 @@
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmMetadata.hpp"
+#include "host/GroupPublication.hpp"
 #include "host/WindowsFile.hpp"
 #include "host/CpuPlotter.hpp"
 #include "host/CpuPlotMemory.hpp"
@@ -42,6 +43,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -74,6 +76,62 @@ namespace io = group_grow::file_io;
 std::string output_filename(BatchEntry const& entry)
 {
     return io::path_text(io::native_path(entry.out_dir) / io::native_path(entry.out_name));
+}
+
+// A finished name can survive a failed publication barrier in the running
+// filesystem. Credit the same file that passed the header and index checks.
+struct SyncedDirectory {
+    io::Stat identity{};
+    std::exception_ptr error;
+};
+using SyncedDirectories = std::map<std::filesystem::path, SyncedDirectory>;
+void confirm_existing_plot(std::string const& filename, io::Stat const& observed, bool raw, SyncedDirectories* directories = nullptr)
+{
+    auto const path = io::native_path(filename);
+    auto const use = io::FileUse::ordinary;
+    if (!raw) group_grow::publication::sync_private_parent(path);
+#ifdef _WIN32
+    (void)directories;
+    auto open = [&](int access) {
+        int const fd = io::open_file(path, access | io::close_on_exec | io::no_follow, 0600, use);
+        if (fd < 0) throw std::filesystem::filesystem_error("open published plot for sync", path, {errno, std::generic_category()});
+        group_grow::farm::inventory_detail::Handle file(fd);
+        io::Stat held{};
+        if (io::inspect_fd(fd, &held, use) || !io::same_file(observed, held))
+            throw std::runtime_error("Plot changed during resume: " + filename);
+        return file;
+    };
+    auto file = open(io::read_only);
+    // Both Windows rename paths are write-through. Local NTFS explicitly flushes
+    // rename metadata on the fallback's FILE_FLAG_WRITE_THROUGH handle.
+    // On ReFS the fallback also relies on flushing the renamed file itself.
+    if (!io::ntfs(io::handle(file.fd))) {
+        file = open(io::read_write);
+        io::sync_and_close(std::exchange(file.fd, -1), path, "published plot", use);
+    }
+#else
+    auto const parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+    io::Stat synced{};
+    if (directories) {
+        auto [item, first] = directories->try_emplace(parent);
+        if (first) {
+            try { io::sync_directory(parent, "plot publication directory", 0, &item->second.identity); }
+            catch (...) { item->second.error = std::current_exception(); }
+        }
+        if (item->second.error) std::rethrow_exception(item->second.error);
+        synced = item->second.identity;
+    }
+    else io::sync_directory(parent, "plot publication directory", 0, &synced);
+    io::Stat current_parent{};
+    if (io::inspect_path(parent, &current_parent) || !io::same_file(synced, current_parent))
+        throw std::runtime_error("Plot publication directory changed during resume: " + filename);
+#endif
+    io::Stat current{};
+    if (io::inspect_link(path, &current, use) || !io::same_file(observed, current) ||
+        observed.st_size != current.st_size || observed.st_mtim.tv_sec != current.st_mtim.tv_sec ||
+        observed.st_mtim.tv_nsec != current.st_mtim.tv_nsec || observed.st_ctim.tv_sec != current.st_ctim.tv_sec ||
+        observed.st_ctim.tv_nsec != current.st_ctim.tv_nsec)
+        throw std::runtime_error("Plot changed during resume: " + filename);
 }
 
 struct WorkItem {
@@ -1417,6 +1475,24 @@ BatchResult run_batch_slice(PendingPlots entries,
         live.rate_changed.notify_all();
     };
 
+    // Another process may publish a pending row after the initial resume
+    // scan. This new name needs its own barrier when a worker claims it.
+    auto skip_existing = [&](size_t i, BatchResult& result, std::chrono::steady_clock::time_point start) {
+        if (!opts.skip_existing) return false;
+        auto const path = output_filename(entries[i]);
+        io::Stat observed{};
+        if (!plot_file_matches(path, entries[i], &observed)) return false;
+        confirm_existing_plot(path, observed, entries[i].raw);
+        if (opts.verbose) std::fprintf(stderr, "%s skipping plot %zu: %s (already exists)\n",
+            log_prefix.c_str(), entries.indices[i], path.c_str());
+        ++result.plots_skipped;
+        if (opts.on_plot_ready) opts.on_plot_ready(entries[i]);
+        auto const done = live_skip(live, worker_id);
+        emit_progress_line(progress_prefix, opts, live, done, std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - start).count());
+        return true;
+    };
+
     // CPU workers claim from the same queue as GPUs. Each has its own table
     // allocation and shares the compression pool with the other workers.
     if (is_cpu_device(device_id) && !pos2gpu::plot_runtime_options().sycl_cpu_test) {
@@ -1554,27 +1630,8 @@ BatchResult run_batch_slice(PendingPlots entries,
             if (i >= entries.size()) break;
             auto const index = entries.indices[i];
             live_claim(live, worker_id);
-            if (opts.skip_existing) {
-                auto const out_path = output_filename(entries[i]);
-                if (plot_file_matches(out_path, entries[i])) {
-                    if (opts.verbose) {
-                        std::fprintf(stderr,
-                            "%s skipping plot %zu: %s (already exists)\n",
-                            log_prefix.c_str(), index, out_path.c_str());
-                    }
-                    ++res.plots_skipped;
-                    if (opts.on_plot_ready) opts.on_plot_ready(entries[i]);
-                    std::size_t const done_now = live_skip(live, worker_id);
-                    if (opts.progress) {
-                        emit_progress_line(
-                            progress_prefix, opts, live, done_now,
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() - t_start).count());
-                    }
-                    continue;
-                }
-            }
             try {
+                if (skip_existing(i, res, t_start)) continue;
                 std::uint64_t const plot_bytes =
                     run_one_plot_cpu(entries[i], opts);
                 ++res.plots_written;
@@ -2335,9 +2392,8 @@ BatchResult run_batch_slice(PendingPlots entries,
     // Consumer: takes finished GpuPipelineResults and writes plot files.
     // Under continue_on_error, per-plot exceptions (e.g. ENOSPC for a
     // specific plot) are logged and the loop continues rather than
-    // tearing down the batch. The .partial + rename in
-    // write_plot_file_parallel guarantees failed writes leave nothing
-    // behind at the destination.
+    // tearing down the batch. Only a complete file becomes visible, and
+    // its publication barrier must finish before we report it as written.
     std::thread consumer([&] {
         try {
             WorkItem item;
@@ -2439,55 +2495,33 @@ BatchResult run_batch_slice(PendingPlots entries,
             // wait on a plot nobody is making.
             live_claim(live, worker_id);
 
-            if (opts.skip_existing) {
-                auto const out_path = output_filename(entries[i]);
-                if (plot_file_matches(out_path, entries[i])) {
-                    if (verbose) {
-                        std::fprintf(stderr,
-                            "%s skipping plot %zu: %s (already exists)\n",
-                            log_prefix.c_str(),
-                            index, out_path.c_str());
-                    }
-                    ++res.plots_skipped;
-                    if (opts.on_plot_ready) opts.on_plot_ready(entries[i]);
-                    std::size_t const done_now = live_skip(live, worker_id);
-                    if (opts.progress) {
-                        emit_progress_line(
-                            progress_prefix, opts, live, done_now,
-                            std::chrono::duration<double>(
-                                std::chrono::steady_clock::now() - t_start).count());
-                    }
-                    continue;
-                }
-            }
-
-            auto t_plot = std::chrono::steady_clock::now();
-
-            GpuPipelineConfig cfg;
-            cfg.plot_id  = entries[i].plot_id;
-            cfg.k        = entries[i].k;
-            cfg.strength = entries[i].strength;
-            cfg.testnet  = entries[i].testnet;
-            cfg.profile  = false;
-            // Pool path reads the two-phase grant from cfg; the streaming path
-            // reads it from stream_scratch. Both are set above.
-            cfg.twophase_budget_bytes = twophase_budget_bytes;
-
             WorkItem item;
-            item.entry  = entries[i];
-            item.index  = index;
-            int const slot = static_cast<int>(
-                local_count % std::size_t(num_pinned_slots));
-            // Slot-reuse gate: the previous occupant of this slot was
-            // push number (local_count - num_pinned_slots); wait until
-            // the consumer has fully finished it (not merely popped it)
-            // before the pipeline's D2H writes into the slot.
-            if (local_count >= std::size_t(num_pinned_slots)) {
-                std::size_t const need =
-                    local_count - std::size_t(num_pinned_slots) + 1;
-                if (!slot_gate.wait_consumed(need)) break;  // consumer died
-            }
+            auto t_plot = std::chrono::steady_clock::now();
             try {
+                if (skip_existing(i, res, t_start)) continue;
+                GpuPipelineConfig cfg;
+                cfg.plot_id  = entries[i].plot_id;
+                cfg.k        = entries[i].k;
+                cfg.strength = entries[i].strength;
+                cfg.testnet  = entries[i].testnet;
+                cfg.profile  = false;
+                // Pool path reads the two-phase grant from cfg; the streaming path
+                // reads it from stream_scratch. Both are set above.
+                cfg.twophase_budget_bytes = twophase_budget_bytes;
+
+                item.entry  = entries[i];
+                item.index  = index;
+                int const slot = static_cast<int>(
+                    local_count % std::size_t(num_pinned_slots));
+                // Slot-reuse gate: the previous occupant of this slot was
+                // push number (local_count - num_pinned_slots); wait until
+                // the consumer has fully finished it (not merely popped it)
+                // before the pipeline's D2H writes into the slot.
+                if (local_count >= std::size_t(num_pinned_slots)) {
+                    std::size_t const need =
+                        local_count - std::size_t(num_pinned_slots) + 1;
+                    if (!slot_gate.wait_consumed(need)) break;  // consumer died
+                }
                 if (pool_ptr) {
                     // Pool path: rotate pinned slot per plot. The channel
                     // bounds queue depth; the slot_gate wait above is what
@@ -3722,13 +3756,35 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     BatchResult result;
     std::vector<size_t> indices;
     indices.reserve(entries.size());
+    auto report_failure = [&](size_t i, std::exception const& error, BatchProgress* audit = nullptr) {
+        std::fprintf(stderr, "[batch] plot %zu FAILED (%s): %s\n", i, entries[i].out_name.c_str(), error.what());
+        if (audit) live_fail(*audit, 0, "[batch]", opts, t_start);
+        else if (opts.progress) {
+            BatchProgress progress(1, entries.size(), result);
+            live_fail(progress, 0, "[batch]", opts, t_start);
+        }
+        ++result.plots_failed;
+    };
     {
-        BatchProgress audit(1, entries.size(), result);
+        // Discover every name before syncing their directories. Checking a
+        // name first seen after a shared barrier requires a new barrier.
+        std::vector<std::pair<size_t, io::Stat>> existing;
         for (size_t i = 0; i < entries.size() && !cancel_requested(); ++i) {
+            io::Stat observed{};
+            if (opts.skip_existing && plot_file_matches(output_filename(entries[i]), entries[i], &observed))
+                existing.emplace_back(i, observed);
+            else indices.push_back(i);
+        }
+        BatchProgress audit(1, entries.size(), result);
+        SyncedDirectories directories;
+        for (auto const& [i, observed] : existing) {
+            if (cancel_requested()) break;
             auto const& entry = entries[i];
             auto const path = output_filename(entry);
-            if (!opts.skip_existing || !plot_file_matches(path, entry)) {
-                indices.push_back(i);
+            try { confirm_existing_plot(path, observed, entry.raw, &directories); }
+            catch (std::exception const& error) {
+                report_failure(i, error, &audit);
+                if (!opts.continue_on_error) return result;
                 continue;
             }
             if (opts.verbose) std::fprintf(stderr, "[batch] skipping plot %zu: %s (already exists)\n", i, path.c_str());
@@ -3755,14 +3811,6 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
 
     preflight_disk_space({entries, indices}, opts);
     std::map<int, std::vector<size_t>> worker_slots;
-    auto report_failure = [&](size_t i, std::exception const& error) {
-        std::fprintf(stderr, "[batch] plot %zu FAILED (%s): %s\n", i, entries[i].out_name.c_str(), error.what());
-        if (opts.progress) {
-            BatchProgress progress(1, entries.size(), result);
-            live_fail(progress, 0, "[batch]", opts, t_start);
-        }
-        ++result.plots_failed;
-    };
     std::span<size_t const> pending(indices);
     while (!pending.empty() && !cancel_requested()) {
         auto const& first = entries[pending.front()];

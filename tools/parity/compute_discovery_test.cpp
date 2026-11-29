@@ -169,7 +169,10 @@ int main()
         }, "public discovery did not find both independent pools");
         auto inventory = public_browser.pools();
         auto choices = pool_choices(inventory, {}, PairingPolicy::Invite);
-        if (choices.size() != 2 || std::any_of(choices.begin(), choices.end(), [](auto const& p) { return p.selectable(); }))
+        for (auto const& id : {enrolled_pool, options.pool_id})
+            if (std::count_if(choices.begin(), choices.end(), [&](auto const& p) { return p.id == id; }) != 1)
+                throw std::runtime_error("public discovery did not provide one choice for each advertised test pool");
+        if (std::any_of(choices.begin(), choices.end(), [](auto const& p) { return p.selectable(); }))
             throw std::runtime_error("a private-invitation minimum allowed a first-time join");
         PoolIdentity member; member.pool_id = enrolled_pool; member.defaults.plotting_source = true;
         auto saved = pool_choices(inventory, std::span(&member, 1), PairingPolicy::Invite);
@@ -183,7 +186,7 @@ int main()
         eventually([&] { return browser.brokers().size() == 1 && browser.brokers().front().port == 18445; },
             "departing broker was not removed");
         second.reset(); eventually([&] { return browser.brokers().empty(); }, "last broker remained after goodbye");
-        auto const route_instance = "route-test._xchplot2-broker._tcp.local.";
+        auto const route_instance = "route-" + options.node_id + "._xchplot2-broker._tcp.local.";
         response("127.0.0.2", options.pool_id, route_instance, 30);
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         if (!browser.brokers().empty()) throw std::runtime_error("discovery included a foreign packet pool");

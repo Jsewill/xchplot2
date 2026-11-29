@@ -449,40 +449,28 @@ int leave_pool(JoinOptions const& options)
 }
 int service_worker(JoinOptions const& options)
 {
-    auto primary = pool::load_pool(options.directory);
-    require(bool(primary), "no saved worker enrollment; use compute join");
+    pool::ServiceStart startup(options.directory, "worker", pool::ServiceStart::Role::Service);
     // Old generated units used 'compute worker --directory DIR'. Only an
     // unmanaged legacy profile or a background selection can start at login.
-    auto running = pool::lock_running_worker(*primary, false);
-    if (!running) return 0;
-    primary = pool::load_pool(options.directory);
-    require(bool(primary), "worker enrollment changed");
-    if (primary->defaults.worker_lifetime != Lifetime::Legacy && primary->defaults.worker_lifetime != Lifetime::Background) return 0;
-    pool::WorkerServiceStart startup(*primary, pool::WorkerServiceStart::Role::Service);
-    auto member = pool::saved_worker_pool(*primary);
-    auto launch = worker_options(primary->defaults.worker_arguments);
-    prepare_worker(launch, &primary->defaults, &member, member.defaults.broker);
-    return offer_worker(std::move(launch), options.output, &*primary, &member, [&] { startup.ready(); });
-}
-int install_worker(pool::PoolIdentity const& primary, ComputeOutputOptions const& output, bool wait_for_start)
-{
-    std::optional<pool::WorkerServiceStart> startup;
-    if (wait_for_start) startup.emplace(primary, pool::WorkerServiceStart::Role::Controller);
-    int const result = pos2gpu::manage_compute_service(primary.directory, "worker", "install", output);
-    if (result || !startup) return result;
-    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(45);
-    do
+    try
     {
-        if (auto started = startup->result())
+        auto primary = pool::load_pool(options.directory);
+        require(bool(primary), "no saved worker enrollment; use compute join");
+        auto running = pool::lock_running_worker(*primary, false);
+        if (!running) { startup.failed("another worker is using this enrollment"); return 0; }
+        primary = pool::load_pool(options.directory);
+        require(bool(primary), "worker enrollment changed");
+        if (primary->defaults.worker_lifetime != Lifetime::Legacy && primary->defaults.worker_lifetime != Lifetime::Background)
         {
-            if (*started) return 0;
-            std::cerr << "The background worker failed during startup. Check the worker service log.\n";
-            return 1;
+            startup.failed("background lending is disabled; use compute join --background");
+            return 0;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    } while (!worker_stopped() && std::chrono::steady_clock::now() < until);
-    std::cerr << "The background worker did not confirm startup. Check the worker service log.\n";
-    return 1;
+        auto member = pool::saved_worker_pool(*primary);
+        auto launch = worker_options(primary->defaults.worker_arguments);
+        prepare_worker(launch, &primary->defaults, &member, member.defaults.broker);
+        return offer_worker(std::move(launch), options.output, &*primary, &member, [&] { startup.ready(); });
+    }
+    catch (std::exception const& error) { startup.failed(error.what()); throw; }
 }
 int join_pool(JoinOptions options, bool restore_service_options = false)
 {
@@ -597,8 +585,9 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         if (previous == Lifetime::Background || previous == Lifetime::Legacy)
         {
             running.reset();
-            if (install_worker(*primary, options.output, true))
-                std::cerr << "Previous worker settings restored. Retry compute service start to resume lending.\n";
+            if (pos2gpu::manage_compute_service(options.directory, "worker", "install", options.output))
+                std::cerr << "Previous worker settings restored. Resume lending with xchplot2 compute service start --directory "
+                    << pos2gpu::compute_shell_path(options.directory) << '\n';
         }
     };
     try
@@ -630,9 +619,14 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         if (options.background)
         {
             launch.listener.reset(); running.reset(); installing = true;
-            auto const result = install_worker(*primary, options.output, departed);
-            if (result && departed) restore();
-            else if (result) std::cerr << "Worker settings are saved. Retry compute join --background to start the service.\n";
+            auto const result = pos2gpu::manage_compute_service(options.directory, "worker", "install", options.output);
+            if (result && departed)
+            {
+                restore();
+                std::cerr << "Retry the same compute join --background command after correcting the startup error.\n";
+            }
+            else if (result) std::cerr << "Worker settings are saved. Retry with xchplot2 compute join --background --directory "
+                << pos2gpu::compute_shell_path(options.directory) << '\n';
             else if (!options.output.quiet) std::cout << "Background worker configured for pool " << member.pool_id << ". Use compute status to check registration.\n";
             return result;
         }

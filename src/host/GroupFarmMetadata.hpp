@@ -2,6 +2,7 @@
 // retain their original location; discovery never creates or moves anything.
 #pragma once
 #include "host/GroupFarmFile.hpp"
+#include "host/WindowsFile.hpp"
 #include <charconv>
 #include <iomanip>
 #include <memory>
@@ -75,6 +76,7 @@ inline uint64_t handle_memory(fs::path const& path)
 #endif
     return bytes;
 }
+inline constexpr char group_work_directory[] = ".xchplot2-work";
 inline bool reserved_component(fs::path const& component)
 {
 #ifdef _WIN32
@@ -83,6 +85,52 @@ inline bool reserved_component(fs::path const& component)
 #else
     return component == ".xchplot2";
 #endif
+}
+inline bool casefold_directory(fs::path const& directory)
+{
+#ifdef __linux__
+    int const fd = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    long flags = 0;
+    bool const folded = !::ioctl(fd, FS_IOC_GETFLAGS, &flags) && (flags & FS_CASEFOLD_FL);
+    ::close(fd);
+    return folded;
+#else
+    (void)directory;
+    return false;
+#endif
+}
+inline bool group_work_component(fs::path const& path)
+{
+    auto name = file_io::path_text(path.filename());
+#ifdef _WIN32
+    while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
+#endif
+    if (name == group_work_directory) return true;
+    if (name.find('.') == name.npos) return false;
+    bool const case_variant = name.size() == std::string_view(group_work_directory).size() &&
+        std::equal(name.begin(), name.end(), group_work_directory,
+            [](char a, char b) { return (a >= 'A' && a <= 'Z' ? char(a + ('a' - 'A')) : a) == b; });
+#ifdef _WIN32
+    if (case_variant) return true;
+#else
+    if (case_variant && casefold_directory(path.parent_path())) return true;
+#endif
+    if (!case_variant && std::none_of(name.begin(), name.end(), [](unsigned char c) { return c >= 128; })) return false;
+    // Additional Unicode aliases follow the filesystem's own lookup rules.
+    std::error_code ec;
+    return fs::equivalent(pos2gpu::private_storage_path(path), pos2gpu::private_storage_path(path.parent_path() / group_work_directory), ec);
+}
+inline bool group_work_namespace(fs::path const& path)
+{
+    auto const resolved = file_io::resolved_path(path);
+    auto current = resolved.root_path();
+    for (auto const& part : resolved.relative_path())
+    {
+        current /= part;
+        if (group_work_component(current)) return true;
+    }
+    return false;
 }
 } // namespace farm_metadata_detail
 
@@ -182,9 +230,11 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
 {
     auto reserved = [&](std::filesystem::path const& path)
     {
-        for (auto const& component : path)
+        auto current = path.root_path();
+        for (auto const& component : path.relative_path())
         {
-            if (farm_metadata_detail::reserved_component(component)) return true;
+            current /= component;
+            if (farm_metadata_detail::reserved_component(component) || farm_metadata_detail::group_work_component(current)) return true;
             if (standalone_writer)
             {
                 auto const name = writer_filename(component);
@@ -265,7 +315,7 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
 {
     using namespace farm_metadata_detail;
     require(!farming_metadata_namespace(output.empty() ? directory : output, true),
-        "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 recovery namespace; use fill with its saved job");
+        "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 and .xchplot2-work directories. Use fill with its saved job");
     auto const root = file_io::resolved_path(directory);
     // Ordinary writers also run on volumes without grouped recovery support.
     // Apply its stricter filesystem and identity checks when bookkeeping exists.
@@ -311,7 +361,7 @@ inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesyste
 inline void require_farming_export_path(std::filesystem::path const& output)
 {
     farm_metadata_detail::require(!farming_metadata_namespace(output, true),
-        "save plans and profiles outside the reserved .xchplot2 recovery namespace");
+        "save plans and profiles outside the reserved .xchplot2 and .xchplot2-work directories");
     auto const name = writer_filename(output);
     farm_metadata_detail::require(!farming_control_filename(name) && !name.starts_with("grow-group-") &&
         !name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),

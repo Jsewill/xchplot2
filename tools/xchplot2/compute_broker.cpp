@@ -63,16 +63,14 @@ void help(bool all)
     else std::cout << "Use --help-all for TLS, scheduling and connection limits.\n";
     std::cout << pos2gpu::compute_output_help;
 }
-}
-#ifdef XCHPLOT2_GROUP_COMMANDS
-int pos2gpu::run_compute_broker(int argc, char** argv) try
-#else
-int main(int argc, char** argv) try
-#endif
+int run_broker(int argc, char** argv, std::optional<group_grow::pool::ServiceStart>& startup)
 {
     group_grow::pool::BrokerOptions options; options.tls.timeout_ms = 5000; options.tls.max_frame_bytes = 65536;
     std::filesystem::path directory; std::vector<std::string> interfaces;
     bool discover = true, discovery_set = false, interfaces_set = false;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    bool managed = false;
+#endif
     std::optional<bool> pairing;
     std::optional<group_grow::pool::PairingPolicy> broker_policy;
     pos2gpu::ComputeOutputOptions output;
@@ -81,6 +79,9 @@ int main(int argc, char** argv) try
         std::string const key = argv[i];
         if (key == "--help" || key == "-h" || key == "--help-all") { help(key == "--help-all"); return 0; }
         if (output.parse(key)) continue;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        if (key == "--service") { managed = true; continue; }
+#endif
         if (key == "--no-discovery") { discover = false; discovery_set = true; continue; }
         if (i + 1 >= argc) throw std::runtime_error("missing value for " + key);
         std::string const value = argv[++i];
@@ -126,8 +127,12 @@ int main(int argc, char** argv) try
     output.validate();
     std::optional<group_grow::pool::PoolIdentity> identity;
 #ifdef XCHPLOT2_GROUP_COMMANDS
+    if (managed && directory.empty()) throw std::runtime_error("the broker service needs --directory DIR with saved enrollment");
+    if (managed || (!directory.empty() && group_grow::pool::ServiceStart::legacy_broker_requested(directory)))
+        startup.emplace(directory, "broker", group_grow::pool::ServiceStart::Role::Service, !managed);
     if (options.tls.ca_file.empty() && options.tls.cert_file.empty() && options.tls.key_file.empty())
         identity = group_grow::pool::load_pool(directory.empty() ? group_grow::pool::pool_directory() : directory);
+    if (managed && !identity) throw std::runtime_error("the broker service needs saved enrollment; use compute create");
 #endif
     if (identity)
     {
@@ -191,6 +196,20 @@ int main(int argc, char** argv) try
         if (allow_pairing) std::cout << "Enrollment policy: " << group_grow::pool::pairing_policy_name(group_grow::pool::saved_broker_policy(*identity)) << '\n';
         std::cout << std::flush;
     }
-    server.serve(stopping); return 0;
+    server.serve(stopping, [&] { if (startup) startup->ready(); }); return 0;
 }
-catch (std::exception const& error) { std::cerr << "compute broker: " << error.what() << '\n'; return 1; }
+} // namespace
+#ifdef XCHPLOT2_GROUP_COMMANDS
+int pos2gpu::run_compute_broker(int argc, char** argv)
+#else
+int main(int argc, char** argv)
+#endif
+{
+    std::optional<group_grow::pool::ServiceStart> startup;
+    try { return run_broker(argc, argv, startup); }
+    catch (std::exception const& error)
+    {
+        if (startup) startup->failed(error.what());
+        std::cerr << "compute broker: " << error.what() << '\n'; return 1;
+    }
+}

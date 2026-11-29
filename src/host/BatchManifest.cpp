@@ -61,7 +61,7 @@ void validate_batch_entry(BatchEntry const& e)
     if (e.memo.size() > 255) throw std::invalid_argument("memo exceeds 255 bytes");
     if (e.out_dir.empty()) throw std::invalid_argument("output directory is empty");
     if (group_grow::farming_metadata_namespace(group_grow::file_io::native_path(e.out_dir)))
-        throw std::invalid_argument("output directory is in the reserved .xchplot2 recovery namespace");
+        throw std::invalid_argument("output directory is in the reserved .xchplot2 and .xchplot2-work directories");
     validate_batch_output_name(e.out_name);
 }
 
@@ -117,10 +117,19 @@ void check_batch_paths(std::vector<BatchEntry> const& entries, fs::path const& m
         reserve(named);
         if (compare_output_paths(named, output)) reserve(output);
         // Ordinary writers also check this sibling before replacing a plot.
-        reserve(io::native_path(group_grow::publication::partial(named)));
+        auto reserve_work = [&](std::string_view suffix, std::string const& selected) {
+            auto legacy = named;
+            legacy += suffix;
+            reserve(legacy);
+            auto const path = io::native_path(selected);
+            if (compare_output_paths(path, legacy)) reserve(path);
+        };
+        reserve_work(".partial", group_grow::publication::partial(named));
         if (entry.grouped) {
-            reserve(directory / io::native_path(entry.out_name + ".external"));
-            retired_prefixes.push_back(directory / io::native_path(entry.out_name + ".external.retired-"));
+            reserve_work(".external", group_grow::publication::external(named));
+            auto prefix = named;
+            prefix += group_grow::publication::retired_suffix;
+            retired_prefixes.push_back(std::move(prefix));
         }
     }
     if (!manifest.empty()) { occupied.insert(manifest); add_parents(manifest.parent_path()); }
@@ -311,17 +320,9 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     // An earlier publication may have left a visible manifest after its
     // directory sync failed. Confirm the name even when reusing that job.
     auto const dir = name.has_parent_path() ? name.parent_path() : fs::path(".");
-    auto sync_directory = [](fs::path const& directory) {
-        int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (fd < 0) throw fs::filesystem_error("open job manifest directory", directory, {errno, std::generic_category()});
-        group_grow::farm::inventory_detail::Handle parent(fd);
-        if (::fsync(fd)) throw fs::filesystem_error("sync job manifest directory", directory, {errno, std::generic_category()});
-        if (::close(std::exchange(parent.fd, -1)))
-            throw fs::filesystem_error("close job manifest directory", directory, {errno, std::generic_category()});
-    };
-    sync_directory(dir);
+    io::sync_directory(dir, "job manifest directory", 0);
     if (existing && fs::is_symlink(name) && !fs::equivalent(dir, manifest.parent_path()))
-        sync_directory(manifest.parent_path());
+        io::sync_directory(manifest.parent_path(), "job manifest directory", 0);
 #endif
 }
 

@@ -1282,43 +1282,76 @@ std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait
     auto lock = std::make_shared<PoolLock>(primary.directory, "worker-running.lock", wait);
     return lock->held ? lock : nullptr;
 }
-WorkerServiceStart::WorkerServiceStart(PoolIdentity const& primary, Role role) :
-    path_(primary.directory / "worker-startup"), role_(role)
+static bool pending_start(std::string_view request)
+{ return request.size() == 64 && request.find_first_not_of("0123456789abcdef") == request.npos; }
+ServiceStart::ServiceStart(fs::path const& directory, std::string const& service, Role role, bool legacy_broker) :
+    path_(directory / (service + (legacy_broker ? "-legacy-startup" : "-startup"))),
+    ready_name_(service + (legacy_broker ? "-legacy-ready.lock" : "-ready.lock")), role_(role)
 {
-    PoolLock lock(primary.directory);
     if (role == Role::Controller)
     {
+        // Concurrent start/install/restart commands must not replace each
+        // other's request while the manager is still starting its process.
+        command_ = std::make_shared<PoolLock>(directory, (service + "-startup.lock").c_str());
+        PoolLock lock(directory);
         attempt_ = random_token();
         replace_private(path_, attempt_);
     }
     else
     {
-        auto record = read_private(path_, true);
-        if (record.size() == 64 && record.find_first_not_of("0123456789abcdef") == record.npos)
-            attempt_ = std::move(record);
+        auto request = read_private(path_, true);
+        if (pending_start(request)) attempt_ = std::move(request);
     }
 }
-void WorkerServiceStart::report(bool started)
+bool ServiceStart::legacy_broker_requested(fs::path const& directory)
+{ return pending_start(read_private(directory / "broker-legacy-startup", true)); }
+void ServiceStart::report(std::string const& outcome)
 {
-    if (attempt_.empty()) return;
+    if (reported_) return;
+    auto const request = read_private(path_, true);
+    if (pending_start(request) && (attempt_.empty() || request == attempt_))
+        replace_private(path_, request + ' ' + outcome);
+    reported_ = true;
+}
+void ServiceStart::ready()
+{
+    // The OS releases readiness on exit, including a crash. An already
+    // running service need not poll the profile for future start requests.
     PoolLock lock(path_.parent_path());
-    if (read_private(path_, true) == attempt_) replace_private(path_, attempt_ + (started ? " ready" : " failed"));
-    attempt_.clear();
+    auto ready = std::make_shared<PoolLock>(path_.parent_path(), ready_name_.c_str(), false);
+    require(ready->held, "another instance of this compute service is already running");
+    report("ready");
+    ready_ = std::move(ready);
 }
-void WorkerServiceStart::ready() { report(true); }
-std::optional<bool> WorkerServiceStart::result() const
+void ServiceStart::failed(std::string const& error) noexcept
 {
-    auto record = read_private(path_, true);
-    if (record == attempt_) return {};
-    if (record == attempt_ + " ready") return true;
-    require(record == attempt_ + " failed", "worker startup request changed");
-    return false;
+    if (reported_) return;
+    try
+    {
+        if (!pending_start(read_private(path_, true))) { reported_ = true; return; }
+        PoolLock lock(path_.parent_path());
+        report(error.empty() ? "failed service exited before confirming startup" : "failed " + error);
+    }
+    catch (...) {} // Preserve the startup error in the service log if the receipt cannot be written.
 }
-WorkerServiceStart::~WorkerServiceStart()
+std::optional<std::string> ServiceStart::result() const
+{
+    PoolLock lock(path_.parent_path());
+    auto record = read_private(path_, true);
+    if (record == attempt_ + " ready") return "";
+    auto const prefix = attempt_ + " failed ";
+    if (record.starts_with(prefix)) return record.substr(prefix.size());
+    // Older worker executables used a receipt without a diagnostic.
+    if (record == attempt_ + " failed") return "check the worker service log";
+    require(record == attempt_, "compute service startup request changed");
+    if (!PoolLock(path_.parent_path(), ready_name_.c_str(), false).held) return "";
+    return {};
+}
+ServiceStart::~ServiceStart()
 {
     try
     {
-        if (role_ == Role::Service) { report(false); return; }
+        if (role_ == Role::Service) { failed("service exited before confirming startup"); return; }
         PoolLock lock(path_.parent_path());
         if (read_private(path_, true).starts_with(attempt_)) remove_file(path_);
     }

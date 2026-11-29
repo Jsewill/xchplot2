@@ -81,8 +81,13 @@ the key or plot arguments:
 xchplot2 batch /path/to/job.tsv --resume
 ```
 
-Resume skips files only after checking their header identity, memo, chunk
-index, and file bounds. If a previous build reported a GPU error while writing
+Resume skips files after checking their header identity, memo, chunk index,
+file bounds and publication. If syncing a destination directory fails after
+a plot appears, fix the storage error and repeat the job with `--resume`.
+On Windows, local NTFS uses write-through renames. On ReFS or a network
+volume, resume needs write access to an ordinary plot to confirm a replacement
+was flushed.
+If a previous build reported a GPU error while writing
 a file, use `xchplot2 verify FILE --full` to check a sample of its proofs.
 `--continue-on-error` logs per-plot failures and
 continues; both options work in `plot` and `batch` modes. Manifest paths may
@@ -210,9 +215,14 @@ reports the conflict and preserves the file. Move it aside or choose a new
 output name before retrying.
 If `grow` has extended a completed group, `plot --resume` and `batch --resume`
 preserve its members and can still reconstruct missing files in the same job.
-Grouped construction appends `.partial` to the requested output name
-until the whole group is complete, then renames it without replacing an
-occupied final path. `grow` also removes the final name while extending a file.
+Grouped construction normally appends `.partial` to the requested filename.
+When a working name exceeds the filesystem's component limit, xchplot2
+keeps it under `.xchplot2-work/<requested filename>/` on the same destination.
+Linux directories with case folding enabled also use this layout so alternate
+spellings find the same checkpoint. Resume older jobs using the spelling saved
+in their manifest. When the group is complete, xchplot2 renames it to the
+requested name without copying the data or replacing an occupied file.
+`grow` also removes the final name while extending a file.
 Resume interrupted growth with `grow` on the original final path. Use the
 saved `fill` job to change its reserved outputs. Independent plot filenames
 can share an ordinary fill destination. A migration reserves its destination
@@ -256,8 +266,9 @@ for quotes and backslashes. `out_name` must be a filename, not a path;
 relative `out_dir` paths resolve from the working directory. Blank lines
 and `#` comments are ignored. Invalid rows are rejected before plotting.
 Choose distinct paths for the manifest, plot files, and their working files.
-Each output reserves its `.partial` sibling. Grouped outputs also reserve
+Each output reserves its `.partial` checkpoint. Grouped outputs also reserve
 their `.external` checkpoint directory and `.external.retired-*` siblings.
+Leave `.xchplot2-work` for xchplot2 when choosing plot and manifest paths.
 Prefer the automatically saved manifest for recovery; see
 [Security](SECURITY.md) before sharing manifests containing private keys.
 
@@ -335,7 +346,7 @@ The normal private job manifest and `plot --resume` / `batch --resume`
 interfaces retain the prepared identities. New unseeded jobs get fresh keys.
 
 For a directory layout, pass the destination directories as trailing arguments.
-Shell globs, brace expansion and quoted Bash arrays work normally:
+Bash can expand globs, braces and arrays before running xchplot2.
 
 ```bash
 xchplot2 plan -- /disk-{a,b}/plots
@@ -344,6 +355,10 @@ xchplot2 fill --plan-only -- /disk-a/plots /disk-b/plots
 destinations=(/disk-a/plots "/disk-b/plot files")
 xchplot2 plan -- "${destinations[@]}"
 ```
+
+The Windows executable accepts literal paths, including extended-length paths
+beginning with `\\?\`. To select directories by wildcard in PowerShell, expand
+the pattern with `Get-ChildItem -Directory` and pass the resulting `FullName` values.
 
 Without `--save-plan`, both forms perform the same read-only preview. They need
 existing destination directories but no keys, create no files or locks, and
@@ -2411,9 +2426,9 @@ hexadecimal characters. `compute discover --tui` prints the selected pool ID.
 
 A worker can lend to one pool at a time. It shares its resource limits across
 that pool's brokers. Switching pools lets accepted work finish first.
-When replacing a live worker, `compute join --background` waits for the
-service to start its executor. If startup fails, the command restores the
-previous settings and tries to resume the previous worker.
+If `compute join --background` replaces a live worker and the new service
+fails to start, the command restores the previous settings and tries to
+resume the previous worker.
 `compute leave` disables automatic reconnection and retains the enrollment for
 a later join. In `compute discover`, **worker default** marks the pool a
 subsequent `compute join` selects. Use `compute status` to see the saved
@@ -2708,6 +2723,14 @@ tasks should finish first. This also applies to workers still running an
 older executable during an upgrade. Restart after changing saved defaults or replacing
 the executable. After restarting a drained worker, run `compute resume` to
 accept new tasks; restarting alone does not clear its saved drain setting.
+
+`compute create`, `compute join --background`, and service installation,
+start and restart wait for the broker listener or the local worker executor
+to be ready. A worker can start while its broker is offline. If the first
+start fails, the enrollment and settings are saved. For an occupied port,
+free the port and retry the command shown, or use `compute create
+--broker-port PORT` or `compute join --background --listen HOST:PORT`
+with an available port. Include the same `--directory` for a custom setup.
 
 Background brokers use the port and interfaces saved by `compute create`
 or `compute configure`. To update an older broker service definition that
@@ -3543,9 +3566,10 @@ xchplot2 verify /path/to/NAME.gplot --full --trials 100
 
 `verify` checks file structure, then samples quality chains for N random
 challenges (default 100). `--full` also reconstructs and cryptographically
-validates a full proof for every returned chain, failing if any cannot be
-validated. Both modes fail on an empty sample. Sampling does not validate
-every part of a plot; use byte comparison with a CPU reference for parity.
+validates a full proof for every returned chain. An invalid plot structure
+or invalid full proof returns status 2. In either mode, a sample with no
+quality chains is inconclusive and returns status 4. Increase `--trials`
+and retry. For byte parity, compare the plot with a matching CPU reference.
 Ctrl-C stops sampling at a challenge or proof boundary and reports the
 number of completed trials. An interrupted verification exits with status 4.
 

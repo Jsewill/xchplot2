@@ -858,6 +858,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
     std::map<std::pair<uint64_t, uint64_t>, size_t> files;
     for (auto const& path : paths)
     {
+        require(!farm_metadata_detail::group_work_namespace(path), "cannot inventory a private group working directory");
         check(limits, deadline); RootHandle root(path); auto const info = stat(root.handle);
         require(roots.emplace(std::pair{uint64_t(info.st_dev), uint64_t(info.st_ino)}, result.roots.size()).second,
             "farm inventory contains duplicate root identities");
@@ -920,6 +921,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
 #endif
                 if (inspected && file_io::is_directory(info.st_mode))
                 {
+                    if (farm_metadata_detail::group_work_component(root.path / file_io::native_path(relative_name))) continue;
                     auto const selected = roots.find({uint64_t(info.st_dev), uint64_t(info.st_ino)});
                     if (selected != roots.end())
                     {

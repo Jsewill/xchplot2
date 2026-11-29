@@ -63,22 +63,28 @@ void save_worker_intent(PoolIdentity const&, WorkerIntent);
 // The running lock is released by the OS on process exit, including after a crash.
 std::shared_ptr<void> lock_worker_command(PoolIdentity const& primary);
 std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait);
-// A live handoff must know whether the manager's new process started its executor.
-class WorkerServiceStart
+// A manager can accept a start before the process binds, or reuse a running
+// instance. The private receipt carries startup errors back to its controller.
+class ServiceStart
 {
 public:
     enum class Role { Controller, Service };
-    WorkerServiceStart(PoolIdentity const&, Role);
-    WorkerServiceStart(WorkerServiceStart const&) = delete;
-    WorkerServiceStart& operator=(WorkerServiceStart const&) = delete;
-    ~WorkerServiceStart();
-    std::optional<bool> result() const;
+    ServiceStart(std::filesystem::path const& directory, std::string const& service, Role, bool legacy_broker = false);
+    static bool legacy_broker_requested(std::filesystem::path const& directory);
+    ServiceStart(ServiceStart const&) = delete;
+    ServiceStart& operator=(ServiceStart const&) = delete;
+    ~ServiceStart();
+    // Pending, ready (empty), or the service's startup error.
+    std::optional<std::string> result() const;
     void ready();
+    void failed(std::string const& error) noexcept;
 private:
-    void report(bool started);
+    void report(std::string const& outcome);
     std::filesystem::path path_;
-    std::string attempt_;
+    std::string ready_name_, attempt_;
+    std::shared_ptr<void> command_, ready_;
     Role role_;
+    bool reported_ = false;
 };
 // Signal a waiting worker without competing for the join/leave process lock.
 void request_worker_handoff(PoolIdentity const& primary);

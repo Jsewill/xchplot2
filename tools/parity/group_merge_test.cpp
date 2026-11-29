@@ -6496,7 +6496,7 @@ void replot_publication_names(fs::path const& root, Members input)
     auto const saved = snapshot(published, 0);
     require(saved.migration_output && !saved.legacy_plot2 && published.extension() == ".gplot" &&
         group_tools::hex(saved.publication_id) == job && group_output_path(directory, saved) == published &&
-        rollover_entry(directory, published, 512 * mib) == 0 && contents(published) == before,
+        rollover_entry(directory, published, published, 512 * mib) == 0 && contents(published) == before,
         "migration publication changed bytes or lost its canonical name");
     Arguments args; args.max_ram = 512 * mib; args.workers = 1; args.max_groups = 4; args.max_total_members = 8; args.headroom = 0;
     auto fixture = [&]
@@ -6523,7 +6523,7 @@ void replot_publication_names(fs::path const& root, Members input)
     auto const previous = snapshot(legacy, 0);
     require(previous.migration_output && previous.legacy_plot2 && legacy.extension() == ".plot2" &&
         group_output_path(directory, previous) == legacy && migration_group_path(directory, 0, job) == legacy &&
-        migration_group_path(directory, 0, job, true) == published && rollover_entry(directory, legacy, args.max_ram) == 0,
+        migration_group_path(directory, 0, job, true) == published && rollover_entry(directory, legacy, legacy, args.max_ram) == 0,
         "legacy migration output lost its exact publication spelling");
     ReplotReview review; review.farm.job_id = job; review.gplot_publications = review.batch_publications = true;
     review.batches = {{0, 0}, {1, 0}};
@@ -6533,7 +6533,7 @@ void replot_publication_names(fs::path const& root, Members input)
         "migration publication basename collided across reviewed batches or depended on a mount path");
     fs::copy_file(legacy, second); auto const observed = snapshot(second, 0);
     require(observed.publication_batch == 1 && observed.migration_output && group_output_path(peer, observed) == second &&
-        rollover_entry(peer, second, args.max_ram) == 0 && migration_publication_job(second) == job,
+        rollover_entry(peer, second, second, args.max_ram) == 0 && migration_publication_job(second) == job,
         "new migration publication lost its batch or job under ordinary discovery");
     check_farming_publication_assignment(observed, valid.state, 1);
     rejected = false;

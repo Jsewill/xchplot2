@@ -1,12 +1,15 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
+#include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <spawn.h>
+#include <sstream>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -86,7 +89,7 @@ void publish_unit(fs::path const& path, std::string const& contents)
 }
 } // namespace
 
-int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifetime) try
+int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifetime, bool restart_installed) try
 {
     if (argc > 1 && std::string_view(argv[1]) == "run") return run_compute_worker(argc - 1, argv + 1);
     auto help = []
@@ -132,23 +135,50 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
     auto const name = "xchplot2-compute-" + role + '-' + identity->node_id + ".service";
     auto const path = unit_directory() / name;
     auto const marker = "# xchplot2 compute service " + role + ' ' + identity->node_id;
+    bool const missing_ok = !manage_worker_lifetime && role == "worker" && (command == "stop" || command == "remove");
+    bool const installed = command != "print" && check_unit(path, marker, command == "install" || missing_ok);
+    if (!installed && missing_ok) return 0;
+    bool legacy = false, reuse = false;
+    if (installed && role == "broker" && (command == "install" || command == "start" || command == "restart"))
+    {
+        // Keep a running pre-marker broker's action identifiable across
+        // repeated installs. A restart can confirm the new process directly.
+        std::ifstream input(path);
+        for (std::string line; std::getline(input, line);)
+            if (line.starts_with("ExecStart="))
+            {
+                std::istringstream arguments(line.substr(sizeof("ExecStart=") - 1));
+                std::string executable, compute, broker, option;
+                arguments >> std::quoted(executable) >> compute >> broker >> option;
+                legacy = compute == "compute" && broker == "broker" && option == "--directory";
+                break;
+            }
+        reuse = legacy && !restart_installed && command != "restart" && !systemctl({"is-active", name}, true);
+    }
     if (command == "install" || command == "print")
     {
         auto const executable = fs::canonical("/proc/self/exe");
         auto const contents = marker + "\n[Unit]\nDescription=xchplot2 shared compute " + role +
-            "\n\n[Service]\nType=exec\nExecStart=" + quoted(executable.string()) + (role == "worker" ? " compute service run" : " compute broker") +
+            "\n\n[Service]\nType=exec\nExecStart=" + quoted(executable.string()) +
+            (role == "worker" ? " compute service run" : reuse ? " compute broker" : " compute broker --service") +
             " --directory " + quoted(fs::canonical(directory).string()) + " --config /dev/null" +
             "\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=45\nUMask=0077\n\n[Install]\nWantedBy=default.target\n";
         if (command == "print") { std::cout << contents; return 0; }
-        check_unit(path, marker, true); publish_unit(path, contents);
-        auto result = systemctl({"daemon-reload"}, output.quiet);
-        if (!result) result = systemctl({"enable", "--now", name}, output.quiet);
-        std::cout << "Installed " << path.string() << '\n';
-        if (result) std::cerr << "The unit is saved, but systemd did not enable/start it. Check that a systemd user manager is available.\n";
-        return result;
+        return start_compute_service(directory, role, command, manage_worker_lifetime, [&]
+        {
+            check_unit(path, marker, true); publish_unit(path, contents);
+            auto result = systemctl({"daemon-reload"}, output.quiet);
+            if (!result && restart_installed)
+            {
+                result = systemctl({"enable", name}, output.quiet);
+                if (!result) result = systemctl({"restart", name}, output.quiet);
+            }
+            else if (!result) result = systemctl({"enable", "--now", name}, output.quiet);
+            if (!output.quiet) std::cout << "Installed " << path.string() << '\n';
+            if (result) std::cerr << "The unit is saved, but systemd did not enable/start it. Check that a systemd user manager is available.\n";
+            return result;
+        }, reuse, reuse ? &*identity : nullptr);
     }
-    bool const missing_ok = !manage_worker_lifetime && role == "worker" && (command == "stop" || command == "remove");
-    if (!check_unit(path, marker, missing_ok)) return 0;
     if (command == "remove")
     {
         auto result = systemctl({"disable", "--now", name}, output.quiet); if (result) return result;
@@ -160,6 +190,9 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
         std::cout << "Compute " << role << " service: " << std::flush;
         return systemctl({"is-active", name});
     }
+    if (command == "start" || command == "restart")
+        return start_compute_service(directory, role, command, manage_worker_lifetime,
+            [&] { return systemctl({command, name}, output.quiet); }, legacy, reuse ? &*identity : nullptr);
     return systemctl({command, name}, output.quiet);
 }
 catch (std::exception const& error) { std::cerr << "compute service: " << error.what() << '\n'; return 1; }

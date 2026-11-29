@@ -445,7 +445,7 @@ public:
     Endpoint endpoint() const;
     std::vector<Endpoint> bound_endpoints() const;
     // Stop and join the serving thread before destroying this object.
-    void serve(std::atomic<bool> const& stop);
+    void serve(std::atomic<bool> const& stop, std::function<void()> const& ready = {});
     // Useful for embedding in an existing service loop.
     void serve_once();
 private:

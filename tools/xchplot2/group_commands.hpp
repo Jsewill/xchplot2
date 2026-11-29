@@ -119,5 +119,5 @@ int run_compute_approval(int argc, char** argv);
 int run_compute_status(int argc, char** argv);
 struct ComputeOutputOptions;
 int set_worker_service(std::filesystem::path const&, bool install, ComputeOutputOptions const&);
-int run_compute_service(int argc, char** argv, bool manage_worker_lifetime = true);
+int run_compute_service(int argc, char** argv, bool manage_worker_lifetime = true, bool restart_installed = false);
 } // namespace pos2gpu

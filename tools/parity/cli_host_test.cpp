@@ -156,14 +156,16 @@ int run_compute_approval(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_status(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
-int run_compute_service(int argc, char** argv, bool)
+int run_compute_service(int argc, char** argv, bool, bool)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_firewall(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 #endif
-VerifyResult verify_plot_file(std::string const&, size_t trials, bool full)
+VerifyResult verify_plot_file(std::string const& path, size_t trials, bool full)
 {
     verified_trials = trials; verified_full = full;
+    if (path == "no-chains.gplot") return {trials, 0, 0, 0};
+    if (path == "invalid-proof.gplot") throw std::runtime_error("Quality chain has no valid full proof");
     return {trials, 1, 1, full ? size_t{1} : size_t{0}};
 }
 }
@@ -362,6 +364,12 @@ int main(int argc, char** argv)
     assert(verified_trials == 1 && verified_full);
     assert(cli({"verify", "unused.gplot", "--config", config.string(), "--trials", "2", "--no-full"}) == 0);
     assert(verified_trials == 2 && !verified_full);
+    for (auto const* mode : {"--full", "--no-full"}) {
+        assert(capture({"verify", "no-chains.gplot", "--config", config.string(), mode, "--quiet"}, &detail).first == 4);
+        assert(detail.find("INCONCLUSIVE") != detail.npos && detail.find("Increase --trials") != detail.npos);
+    }
+    assert(capture({"verify", "invalid-proof.gplot", "--config", config.string(), "--full"}, &detail).first == 2);
+    assert(detail.find("no valid full proof") != detail.npos && detail.find("INCONCLUSIVE") == detail.npos);
     // Strict conversion rejects prefixes/overflow without changing numeric
     // signs, leading whitespace, config precedence, or verification aliases.
     for (auto const* value : {"2junk", "", "9999999999999999999999999"}) {

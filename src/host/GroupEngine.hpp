@@ -1808,13 +1808,7 @@ inline void Engine::initialize_prepared(Plan& plan)
         write_at(0, {reinterpret_cast<uint8_t const*>(&marker), sizeof(marker)});
         write_at(sizeof(Header), identity_.memo);
         sync();
-        auto parent = file_io::native_path(path_).parent_path();
-        if (parent.empty()) parent = ".";
-        int const directory = file_io::open_file(parent.c_str(), file_io::read_only | file_io::close_on_exec | file_io::directory);
-        require(directory >= 0, "cannot open construction parent directory");
-        int const result = file_io::flush(directory);
-        file_io::close_file(directory);
-        require(result == 0, "cannot sync construction parent directory");
+        file_io::sync_directory(file_io::native_path(publication::path(path_)).parent_path(), "construction parent directory", 0);
         grow_failpoint("bootstrap");
     }
     plan.peak_file_bytes = preallocate(plan.peak_file_bytes,

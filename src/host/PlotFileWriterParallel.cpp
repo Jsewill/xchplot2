@@ -171,24 +171,6 @@ void wait_all_rethrow_first(std::vector<std::future<void>>& tasks)
     if (first) std::rethrow_exception(first);
 }
 
-// Flush the directory entry after a rename so the new name survives a
-// crash. Best-effort: some filesystems reject directory fsync, and the
-// data itself was already fsynced.
-void fsync_parent_dir_best_effort(std::string const& path)
-{
-#ifndef _WIN32
-    auto dir = std::filesystem::path(path).parent_path();
-    if (dir.empty()) dir = ".";
-    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
-    if (fd >= 0) {
-        ::fsync(fd);
-        ::close(fd);
-    }
-#else
-    (void)path;
-#endif
-}
-
 // Chunk boundary table for the already-sorted fragment array. Chunk i
 // covers value range [i*R, (i+1)*R) where R = range_per_chunk; a single
 // O(N) sweep records where each chunk starts. The fragments themselves
@@ -426,14 +408,16 @@ std::array<uint8_t, 32> plot_id_for_group(
     return id;
 }
 
-bool plot_file_matches(std::string const& filename, BatchEntry const& expected)
+bool plot_file_matches(std::string const& filename, BatchEntry const& expected, group_grow::file_io::Stat* observed)
 {
     try { validate_batch_entry(expected); }
     catch (std::invalid_argument const&) { return false; }
     namespace io = group_grow::file_io;
     io::Stat file{};
-    return !io::inspect_link(filename, &file, io::FileUse::ordinary) && io::is_regular(file.st_mode) &&
-        valid_plot_structure(filename, &expected);
+    if (io::inspect_link(filename, &file, io::FileUse::ordinary) || !io::is_regular(file.st_mode) ||
+        !valid_plot_structure(filename, &expected)) return false;
+    if (observed) *observed = file;
+    return true;
 }
 
 void check_plot_destination(std::string const& filename, BatchEntry const& expected)
@@ -452,7 +436,27 @@ size_t write_plot_file_parallel(
     validate_batch_entry(entry);
     check_gpu_output();
     if (check_cancelled) check_cancelled();
-    auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(filename));
+    namespace io = group_grow::file_io;
+    auto directory_lock = group_grow::lock_unmanaged_group_output(io::native_path(filename));
+#ifndef _WIN32
+    auto parent = io::native_path(filename).parent_path();
+    if (parent.empty()) parent = ".";
+    // An existing ordinary farm manages the coordinator lock itself. Hold
+    // the destination directory through rename and fsync in either case.
+    if (directory_lock.fd < 0) {
+        directory_lock.fd = io::open_file(parent, io::read_only | io::directory | io::close_on_exec);
+        if (directory_lock.fd < 0)
+            throw std::filesystem::filesystem_error("open plot publication directory", parent, {errno, std::generic_category()});
+    }
+    io::Stat parent_identity{};
+    if (io::inspect_fd(directory_lock.fd, &parent_identity))
+        throw std::filesystem::filesystem_error("inspect plot publication directory", parent, {errno, std::generic_category()});
+    auto check_parent = [&] {
+        io::Stat named{};
+        if (io::inspect_path(parent, &named) || !io::same_file(parent_identity, named))
+            throw std::runtime_error("Plot publication directory changed: " + io::path_text(parent));
+    };
+#endif
     uint8_t const k = static_cast<uint8_t>(entry.k);
     auto const& memo = entry.memo;
     if (t3_fragments.empty() || (t3_fragments.back() >> (2 * k)))
@@ -572,7 +576,6 @@ size_t write_plot_file_parallel(
 
     // Serialize ordinary replacements in this process. Grow and other
     // processes use the native file lock, including across final -> .partial.
-    namespace io = group_grow::file_io;
     using group_grow::farm_metadata_detail::require;
     auto const use = io::FileUse::ordinary;
     group_grow::require_unmanaged_group_output(io::native_path(filename));
@@ -581,10 +584,8 @@ size_t write_plot_file_parallel(
     io::Stat held{}, current{};
     auto const target = open_plot_destination(filename, entry, true, held);
     io::Stat pending{};
-    if (!io::inspect_link(group_grow::publication::partial(filename), &pending, use))
+    if (group_grow::publication::existing_sibling(io::native_path(filename), ".partial", "group.partial", pending, use))
         require(!io::is_regular(pending.st_mode), "Group construction is pending; resume its owning job: " + filename);
-    // A valid ordinary filename may leave no room for a group checkpoint.
-    else require(errno == ENOENT || errno == ENAMETOOLONG, "Cannot inspect pending group construction: " + filename);
     // An output that appeared after an absent-target check must be inspected
     // before it can be replaced. Leave the competing publication intact.
     if (target.fd >= 0) require(!io::inspect_link(filename, &current, use) && io::same_file(held, current) &&
@@ -593,11 +594,18 @@ size_t write_plot_file_parallel(
         "Plot destination changed before publication: " + filename);
     check_gpu_output();
     if (check_cancelled) check_cancelled();
+#ifndef _WIN32
+    check_parent();
+#endif
     if (io::rename_file(temporary.path, filename, target.fd >= 0))
         throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
     temporary.renamed = true;
     publish_lock.unlock();
-    fsync_parent_dir_best_effort(filename);
+#ifndef _WIN32
+    // Windows rename_file already publishes with write-through.
+    io::sync_and_close(std::exchange(directory_lock.fd, -1), parent, "plot publication directory");
+    check_parent();
+#endif
     return bytes_written;
 }
 

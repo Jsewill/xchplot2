@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "host/GroupFile.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -27,13 +28,16 @@ namespace pos2gpu {
 struct BatchEntry;
 std::array<uint8_t, 32> plot_id_for_group(
     std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection);
-// Bounded header/chunk-index validation; checks identity when resuming a batch.
-bool plot_file_matches(std::string const& filename, BatchEntry const& expected);
+// Bounded header/chunk-index validation. An optional pre-validation file
+// identity lets a resume caller confirm the same plot after its directory sync.
+bool plot_file_matches(std::string const& filename, BatchEntry const& expected,
+    group_grow::file_io::Stat* observed = nullptr);
 // Before admitting a row, an occupied output must have its single-member
 // identity and memo. The writer checks again under the publication lock.
 void check_plot_destination(std::string const& filename, BatchEntry const& expected);
 
-// Writes a single-member .gplot, or a raw-v2 member for assembly. Returns bytes written.
+// Publishes a single-member .gplot, or a raw-v2 member for assembly.
+// Returns the byte count after the data and publication name are durable.
 //
 // `t3_fragments` must already be sorted by proof_fragment (low 2k bits) —
 // matching what GpuPipeline / pos2-chip's CPU plotter produce.

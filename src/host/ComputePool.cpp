@@ -2451,7 +2451,7 @@ void BrokerServer::serve_once()
     if (channel && reusable) impl_->idle_channels.push_back({std::move(channel), Clock::now()});
     else if (counted) --impl_->connections;
 }
-void BrokerServer::serve(std::atomic<bool> const& stop)
+void BrokerServer::serve(std::atomic<bool> const& stop, std::function<void()> const& ready)
 {
     std::atomic<bool> failed{false};
     std::vector<std::thread> handlers;
@@ -2460,6 +2460,7 @@ void BrokerServer::serve(std::atomic<bool> const& stop)
     {
         for (unsigned i = 0; i < impl_->options.control_threads; ++i) handlers.emplace_back([&]
         { while (!stop.load(std::memory_order_relaxed) && !failed.load(std::memory_order_relaxed)) serve_once(); });
+        if (ready) ready();
     }
     catch (...)
     {

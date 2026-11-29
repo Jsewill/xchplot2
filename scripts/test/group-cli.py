@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -2400,6 +2401,31 @@ def check(binary, root, reference=None, suite="all"):
         verify(recovered)
     print("PASS all construction engines recover to identical ordinary bytes and full proofs", flush=True)
 
+    # A finished external build may still need its active or retired checkpoint.
+    # Exercise both names when no suffix can fit on the requested filename.
+    group, k, strength, count, collection, memo = header(recovered)
+    directory = root / "long external group"
+    directory.mkdir()
+    manifest = root / "long external.tsv"
+    limit = 255 if os.name == "nt" else os.pathconf(directory, "PC_NAME_MAX")
+    external = ["batch", manifest, "--construction", "external", "--batch-members", 1, *construction,
+                "-t", scratch, "--temp-capacity-bytes", "256M", "--compute", "off", "--quiet"]
+    for initial, point in (("a", "external-pack-initialized-after-checkpoint"), ("r", "external-handoff-retired")):
+        target = directory / (initial * (limit - len(".gplot")) + ".gplot")
+        manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2-grouped {group} {memo} "
+                            f"{json.dumps(str(directory), ensure_ascii=False)} {target.name} {count}\n", encoding="utf-8")
+        run(*external, point=point, code=86)
+        work = directory / ".xchplot2-work" / target.name
+        assert not target.exists() and (work / "group.partial").is_file()
+        if point == "external-handoff-retired":
+            assert len(list((work / "retired").iterdir())) == 1
+        else:
+            assert (work / "external" / "checkpoint").is_file()
+        run(*external, "--resume")
+        assert digest(target) == expected
+        verify(target)
+    print("PASS full-length external group names recover before and after checkpoint retirement", flush=True)
+
     expanded = Path(run("plot", "-k", 18, *keys, "-S", SEED, "-o", root / "resident growth reference",
                         "--group-members", 5, "--batch-members", 5, "--construction", "incremental",
                         *construction, "--quiet").stdout.strip())
@@ -3182,16 +3208,20 @@ def check_replot(binary, root, reference=None):
     directory = root / "migration"
     directory.mkdir()
     counter = 0
+    sync_probe = runpy.run_path(str(Path(__file__).with_name("recovery.py")))["publication_sync_environment"](directory)
 
     def command(*args):
         return replot_command(binary, *args)
 
-    def run(*args, code=0, point=None):
+    def run(*args, code=0, point=None, sync_fault=None):
         nonlocal counter
         env = dict(os.environ)
         env.pop("XCHPLOT2_GROW_FAILPOINT", None)
         if point:
             env["XCHPLOT2_GROW_FAILPOINT"] = point
+        if sync_fault:
+            parent, plot = sync_fault
+            env.update(sync_probe, SYNC_DIRECTORY=str(parent), SYNC_PLOT=str(plot), SYNC_FAIL="1")
         result = subprocess.run(command(*args),
                                 capture_output=True, text=True, encoding="utf-8", env=env, timeout=180)
         counter += 1
@@ -3569,6 +3599,14 @@ def check_replot(binary, root, reference=None):
     for point in ("replot-queue-verified", "replot-queue-publication-renamed", "replot-queue-published"):
         run(*queue_execute, point=point, code=86)
         assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
+        if sync_probe and point == "replot-queue-publication-renamed":
+            queued_file, = queue_dirs[1].glob("*.gplot")
+            before = json.loads(run("status", queue_review, "--json", code=2).stdout)
+            failed = run(*queue_execute, code=2, sync_fault=(queue_dirs[1], queued_file))
+            assert "observed plot directory sync" in failed.stderr and "migration publication directory" in failed.stderr, failed
+            after = json.loads(run("status", queue_review, "--json", code=2).stdout)
+            assert before["journal_digest"] == after["journal_digest"] and not after["queued_outputs"][0]["published"]
+            assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
     queue_log = directory / "queue waiting.log"
 
     def queue_status():
@@ -4209,6 +4247,11 @@ def check_replot(binary, root, reference=None):
             assert migration_snapshot() == guarded, "ordinary fill, plot or raw batch changed reserved migration bookkeeping"
     run(*execute, point="replot-replacement-published", code=86)
     replacement_hash = digest(final)
+    if sync_probe:
+        for parent, operation in ((staged.parent, "migration staging directory"), (farm, "migration publication directory")):
+            failed = run(*execute, code=2, sync_fault=(parent, final))
+            assert "observed plot directory sync" in failed.stderr and operation in failed.stderr, failed
+            assert digest(source) == source_hash and digest(final) == replacement_hash
     before_status = migration_snapshot()
     renamed_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
     assert renamed_status["journal_digest"] == stale["reviewed_journal_digest"] and not renamed_status["active_published"]
@@ -4241,6 +4284,10 @@ def check_replot(binary, root, reference=None):
     assert published_status["active_replacement"]["current_native_observation"] == f"matching-published-native-{published_authority}"
     assert published_status["journal_digest"] != stale["reviewed_journal_digest"] and digest(final) == replacement_hash
     assert migration_snapshot() == before_status, "published replacement status changed saved progress or native objects"
+    if sync_probe:
+        failed = run(*execute, code=2, sync_fault=(farm, final))
+        assert "observed plot directory sync" in failed.stderr and "migration publication directory" in failed.stderr, failed
+        assert digest(source) == source_hash and digest(final) == replacement_hash
     guarded = migration_snapshot()
     stale_attempt = run("fill", "--from-plan", stale_successor, *options, code=2)
     assert "advanced after this successor was reviewed" in stale_attempt.stdout + stale_attempt.stderr

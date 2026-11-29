@@ -729,10 +729,8 @@ inline void MergeState::initialize(Record record, uint64_t bytes)
     {
         Header header = identity.header; header.version = bootstrap_version; header.chunk_index_offset = state.anchor;
         value(0, header); write(sizeof(Header), identity.memo); sync();
-        auto parent = file_io::native_path(path_).parent_path(); if (parent.empty()) parent = ".";
-        int directory = file_io::open_file(parent.c_str(), file_io::read_only | file_io::close_on_exec | file_io::directory);
-        require(directory >= 0, "cannot open merge parent directory"); int status = file_io::flush(directory); file_io::close_file(directory);
-        require(!status, "cannot sync merge parent directory"); grow_failpoint("merge-bootstrap");
+        file_io::sync_directory(file_io::native_path(publication::path(path_)).parent_path(), "merge parent directory", 0);
+        grow_failpoint("merge-bootstrap");
     }
     locators(state.anchor, state.anchor + 2 * alignment_);
     locators(state.storage_bytes - 2 * alignment_, state.anchor + 2 * alignment_);

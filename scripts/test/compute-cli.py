@@ -2,6 +2,7 @@
 """Installed compute membership, live control and user-service integration."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import importlib.util
 import json
@@ -10,9 +11,11 @@ from pathlib import Path
 import re
 import shlex
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -63,6 +66,7 @@ def check_unselected_seed_scopes(binary, root):
 
 def check(binary, root, service_manager=False):
     services = []
+    manager_server = None
     worker_address = None
     sequence = 0
     directories = {name: root / name for name in ("authority", "worker", "owner")}
@@ -134,6 +138,59 @@ def check(binary, root, service_manager=False):
                 left = deadline - time.monotonic()
                 assert left > 0 and select.select([master], [], [], left)[0], (markers, bytes(received[-1500:]))
                 received.extend(os.read(master, 8192))
+
+    def first_service_starts(environment=None):
+        directories["setup-broker"] = root / "setup-broker"
+        directories["offline-worker"] = root / "offline-worker"
+        try:
+            with ExitStack() as sockets:
+                occupied = sockets.enter_context(socket.socket())
+                occupied.bind(("127.0.0.1", 0))
+                port = occupied.getsockname()[1]
+                occupied.listen()
+                if socket.has_ipv6:
+                    ipv6 = sockets.enter_context(socket.socket(socket.AF_INET6))
+                    ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    ipv6.bind(("::1", port))
+                    ipv6.listen()
+                failed = run("setup-broker", "create", "--broker-port", port, "--discovery", "off", "--interface", "lo",
+                             env=environment, code=1)
+                assert f"[::]:{port}" in failed.stderr and "choose an available port" in failed.stderr, failed
+                assert "compute create --directory" in failed.stderr and str(directories["setup-broker"]) in failed.stderr
+                assert "On a worker" not in failed.stdout
+            run("setup-broker", "create", env=environment)
+            plotter = status("setup-broker")
+            assert plotter["defaults"]["broker"] == f"127.0.0.1:{port}" and plotter["defaults"]["broker_port"] == port
+            assert plotter["brokers"][0]["authenticated"]
+            run("setup-broker", "create", env=environment)
+            run("setup-broker", "service", "start", "--role", "broker", env=environment)
+            new_port = pool.port()
+            run("setup-broker", "create", "--broker-port", new_port, env=environment)
+            assert status("setup-broker", "--broker", f"127.0.0.1:{new_port}")["brokers"][0]["authenticated"]
+
+            run("setup-broker", "service", "stop", "--role", "broker", env=environment)
+            invitation = root / "offline.invite"
+            run("setup-broker", "invite", invitation, "--name", "offline-worker")
+            with socket.socket() as occupied:
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen()
+                endpoint = f"127.0.0.1:{occupied.getsockname()[1]}"
+                failed = run("offline-worker", "join", "--background", invitation, "--listen", endpoint, "--discovery", "off",
+                             "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", "--quiet", env=environment, code=1)
+                assert endpoint in failed.stderr and "choose an available port" in failed.stderr and not failed.stdout, failed
+                assert "compute join --background --directory" in failed.stderr and str(directories["offline-worker"]) in failed.stderr
+                for action in ("start", "restart"):
+                    failed = run("offline-worker", "service", action, "--quiet", env=environment, code=1)
+                    assert endpoint in failed.stderr and f"compute service {action} --role worker" in failed.stderr
+            run("offline-worker", "join", "--background", env=environment)
+            own = status("offline-worker", "--worker", endpoint)
+            assert own["worker_lifetime"] == "background" and own["workers"][0]["node_id"] == own["node_id"] and not own["brokers"]
+        finally:
+            # Each generated service is owned by a disposable node ID.
+            for name, role in (("offline-worker", "worker"), ("setup-broker", "broker")):
+                if directories[name].exists():
+                    run(name, "service", "remove", "--role", role, env=environment)
+        print("PASS first broker and worker bind failures, retry, running service reuse and offline worker startup", flush=True)
 
     def managed_service():
         # The service name contains this disposable node's random stable ID.
@@ -1201,11 +1258,18 @@ def check(binary, root, service_manager=False):
             ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
             assert task.findtext("t:Actions/t:Exec/t:Command", namespaces=ns) == str(binary)
             arguments = task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns)
-            assert "compute service run --directory" in arguments and str(directories["authority"]) in arguments
+            ordinary = str(directories["authority"])
+            verbatim = "\\\\?\\UNC\\" + ordinary[2:] if ordinary.startswith("\\\\") else "\\\\?\\" + ordinary
+            assert arguments in {f'compute service run --directory "{path}" --config NUL'
+                                 for path in (ordinary, verbatim)}, arguments
             assert task.findtext("t:Principals/t:Principal/t:LogonType", namespaces=ns) == "InteractiveToken"
             assert task.findtext("t:Principals/t:Principal/t:RunLevel", namespaces=ns) == "LeastPrivilege"
             assert task.findtext("t:Settings/t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
             assert 1 <= int(task.findtext("t:Settings/t:RestartOnFailure/t:Count", namespaces=ns)) <= 255
+            directories["verbatim-authority"] = Path(verbatim)
+            original = run("authority", "service", "print", "--role", "broker").stdout
+            extended = run("verbatim-authority", "service", "print", "--role", "broker").stdout
+            assert ET.fromstring(extended).findtext(".//{*}Arguments") == ET.fromstring(original).findtext(".//{*}Arguments")
             # Let TemporaryDirectory remove the deep tree even with Win32 long paths disabled.
             parent = str(root)
             if not parent.startswith("\\\\?\\"):
@@ -1224,6 +1288,7 @@ def check(binary, root, service_manager=False):
                                      for path in (enrollment, Path(temporary) / suffix)}, arguments
             print("PASS Windows task XML, Unicode executable/membership arguments and user context", flush=True)
             if service_manager:
+                first_service_starts()
                 managed_service()
                 broker.stop()
                 try:
@@ -1236,17 +1301,49 @@ def check(binary, root, service_manager=False):
                 print("PASS native broker service restart and authenticated reconnect", flush=True)
             return
 
-        # Exercise real publication/removal and exact manager argv without changing
-        # the invoking user's systemd state. A generated unit is also printable.
+        # Start the exact generated ExecStart, coalesce repeated starts, and
+        # keep all units and processes owned by this test.
         environment = dict(os.environ)
         environment["XDG_CONFIG_HOME"] = str(root / "user config with % and $ characters")
         fake = root / "manager-bin"
         fake.mkdir()
         calls = root / "manager.jsonl"
         manager = fake / "systemctl"
-        manager.write_text("#!" + sys.executable + "\nimport json, os, sys\nfrom pathlib import Path\n"
-                           f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-                           "if os.getenv('FAIL_SERVICE_START') and 'enable' in sys.argv: sys.exit(1)\n")
+        managed = {}
+
+        class ManagerRequest(socketserver.StreamRequestHandler):
+            def handle(self):
+                arguments, mode = json.loads(self.rfile.readline())
+                with calls.open("a") as output:
+                    output.write(json.dumps(arguments) + "\n")
+                action, *units = [arg for arg in arguments if not arg.startswith("--")]
+                result = 0
+                if units:
+                    unit, = units
+                    child = managed.get(unit)
+                    if action in ("stop", "disable", "restart") and child:
+                        child.stop()
+                    if action == "is-active" and (not child or child.process.poll() is not None):
+                        result = 3
+                    if action in ("start", "restart") or (action == "enable" and "--now" in arguments):
+                        if mode == "fail":
+                            result = 1
+                        elif mode != "delay" and (not child or child.process.poll() is not None):
+                            path = Path(environment["XDG_CONFIG_HOME"]) / "systemd/user" / unit
+                            start = next(line.removeprefix("ExecStart=") for line in path.read_text().splitlines()
+                                         if line.startswith("ExecStart="))
+                            args = [arg.replace("%%", "%").replace("$$", "$") for arg in shlex.split(start)]
+                            process = pool.Process(args, root / f"{unit}-{len(services)}.log", extra_env=environment)
+                            services.append(process)
+                            managed[unit] = process
+                self.wfile.write(str(result).encode())
+
+        manager_server = socketserver.TCPServer(("127.0.0.1", 0), ManagerRequest)
+        threading.Thread(target=manager_server.serve_forever, daemon=True).start()
+        manager.write_text("#!" + sys.executable + "\nimport json, os, socket, sys\n"
+                           f"with socket.create_connection({manager_server.server_address!r}) as client:\n"
+                           "    client.sendall((json.dumps([sys.argv[1:], os.getenv('SERVICE_START')]) + '\\n').encode())\n"
+                           "    sys.exit(int(client.recv(64)))\n")
         manager.chmod(0o700)
         environment["PATH"] = str(fake) + os.pathsep + environment["PATH"]
         printed = run("authority", "service", "print", env=environment).stdout
@@ -1282,7 +1379,7 @@ def check(binary, root, service_manager=False):
             previous = until(registered_instance)
             profile = directories["open-worker"] / "profile"
             saved = profile.read_bytes()
-            run("open-worker", "join", "--background", env=dict(environment, FAIL_SERVICE_START="1"), code=1)
+            run("open-worker", "join", "--background", env=dict(environment, SERVICE_START="fail"), code=1)
             assert profile.read_bytes() == saved
             assert until(lambda: (instance := registered_instance()) and instance != previous)
             assert lender.process.poll() is None
@@ -1291,7 +1388,8 @@ def check(binary, root, service_manager=False):
             for occupied in (True, False):
                 previous = registered_instance()
                 offset = len(calls.read_text().splitlines())
-                join = launch("open-worker", "join", "--background", "--listen", endpoint, env=environment)
+                join = launch("open-worker", "join", "--background", "--listen", endpoint,
+                              env=dict(environment, SERVICE_START="delay"))
                 until(lambda: any("enable" in json.loads(line) for line in calls.read_text().splitlines()[offset:]))
                 if occupied:
                     # The manager accepted the command. Another process takes
@@ -1301,7 +1399,8 @@ def check(binary, root, service_manager=False):
                         competitor.listen()
                         child = launch("open-worker", "service", "run")
                         assert "cannot bind" in child.finish(code=1)
-                        assert "failed during startup" in join.finish(code=1)
+                        detail = join.finish(code=1)
+                        assert "failed during startup" in detail and endpoint in detail and "choose an available port" in detail
                     assert profile.read_bytes() == saved and lender.process.poll() is None
                     assert until(lambda: (instance := registered_instance()) and instance != previous)
                 else:
@@ -1316,17 +1415,41 @@ def check(binary, root, service_manager=False):
         run("setup-plotter", "configure", "--offer-cpus", 2, env=environment)
         assert status("setup-plotter")["defaults"]["broker"] == "auto"
         assert not list(units[0].parent.glob("*-broker-*.service"))
-        directories["setup-broker"] = root / "setup-broker"
-        run("setup-broker", "create", "--broker-port", 23456, "--worker-port", 23457, env=environment)
-        plotter = status("setup-broker")
-        assert plotter["defaults"]["broker"] == "127.0.0.1:23456"
-        assert plotter["defaults"]["broker_port"] == 23456 and plotter["defaults"]["worker_port"] == 23457
-        broker_units = [path for path in units[0].parent.glob("*.service") if "-broker-" in path.name]
-        assert len(broker_units) == 1 and " compute broker " in broker_units[0].read_text()
-        run("setup-broker", "configure", "--broker-port", 23458)
-        assert status("setup-broker")["defaults"]["broker"] == "127.0.0.1:23458"
-        run("setup-broker", "service", "remove", "--role", "broker", env=environment)
-        assert not broker_units[0].exists()
+        first_service_starts(environment)
+        directories["legacy-broker"] = root / "legacy-broker"
+        port = pool.port()
+        run("legacy-broker", "create", "--no-start", "--broker-port", port, "--discovery", "off", "--interface", "lo")
+        node = status("legacy-broker")["node_id"]
+        unit = units[0].parent / f"xchplot2-compute-broker-{node}.service"
+        printed = run("legacy-broker", "service", "print", "--role", "broker", env=environment).stdout
+        unit.write_text(printed.replace("compute broker --service", "compute broker"))
+        run("legacy-broker", "service", "start", "--role", "broker", env=environment)
+        assert status("legacy-broker", "--broker", f"127.0.0.1:{port}")["brokers"][0]["authenticated"]
+        run("legacy-broker", "service", "restart", "--role", "broker", env=environment)
+        run("legacy-broker", "service", "stop", "--role", "broker", env=environment)
+        # Start the original definition at login, outside a CLI startup request.
+        subprocess.run([manager, "--user", "--no-pager", "start", unit.name], check=True, env=environment)
+        previous = managed[unit.name]
+        pool.wait_listener(previous, port)
+        run("legacy-broker", "create", env=environment)
+        run("legacy-broker", "service", "start", "--role", "broker", env=environment)
+        assert managed[unit.name] is previous and previous.process.poll() is None
+        run("legacy-broker", "service", "stop", "--role", "broker", env=environment)
+        # The manager accepts the new definition. A foreground broker takes
+        # the port before the first marked service process starts.
+        offset = len(calls.read_text().splitlines())
+        create = launch("legacy-broker", "create", env=dict(environment, SERVICE_START="delay"))
+        until(lambda: any("enable" in json.loads(line) for line in calls.read_text().splitlines()[offset:]))
+        foreground_broker = start("legacy-broker", "broker", port=port)
+        try:
+            assert create.process.poll() is None, create.log.read_text()
+            subprocess.run([manager, "--user", "--no-pager", "start", unit.name], check=True, env=environment)
+            failed = create.finish(code=1)
+            assert f"[::]:{port}" in failed and "compute create --directory" in failed and "On a worker" not in failed
+        finally:
+            foreground_broker.stop()
+            run("legacy-broker", "service", "remove", "--role", "broker", env=environment)
+        print("PASS installed legacy broker startup, login reuse and foreground broker isolation", flush=True)
         directories["setup-worker"] = root / "setup-worker"
         invitation = root / "setup-worker.invite"
         run("authority", "invite", invitation, "--name", "setup-worker")
@@ -1386,8 +1509,10 @@ def check(binary, root, service_manager=False):
         address = f"127.0.0.1:{test_port}"
         selected = launch("setup-worker", "join", "--listen", address, "--offer-ram", "2G", "--offer-cpus", 3,
                           "--offer-slots", 0, env=environment)
-        pool.wait_listener(selected, test_port)
         try:
+            # A replacement reserves its port before the previous worker has
+            # finished. The new executor announces readiness after the handoff.
+            until(lambda: f"Worker listening on port {test_port}:" in selected.log.read_text(encoding="utf-8"))
             own = status("setup-worker", "--worker", address)
             assert own["pool_id"] == second_pool and own["workers"][0]["capacity"]["cpus"] == 1, own
             assert own["workers"][0]["broker_limit"] == 5, own
@@ -1435,6 +1560,9 @@ def check(binary, root, service_manager=False):
                 print(f"Cannot inspect {name} compute state after failure:", error, file=sys.stderr, flush=True)
         raise
     finally:
+        if manager_server:
+            manager_server.shutdown()
+            manager_server.server_close()
         for service in reversed(services):
             service.stop()
 

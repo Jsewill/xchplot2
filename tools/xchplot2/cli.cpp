@@ -310,8 +310,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "  " << prog << " verify <plotfile> [--trials N] [--full]\n"
         << "    Sample quality chains for N random challenges (default 100).\n"
         << "    --full also solves and validates full proofs; this costs more CPU time.\n"
-        << "    Zero proofs across a sensible sample (>=100) strongly indicates a\n"
-        << "    corrupt plot. Default N=100.\n"
+        << "    A sample with no quality chains is inconclusive. Increase --trials and retry.\n"
         << "  " << prog << " parity-check [--dir PATH]\n"
         << "    Run every *_parity and *_test binary in PATH and summarize\n"
         << "    PASS/FAIL.\n"
@@ -399,7 +398,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "  -P, --profile       print phase timings with --gpu-all\n";
     else if (command == "verify")
         out << " [OPTIONS] [--] FILE\n"
-            "Sample quality chains; use --full to solve and validate full proofs.\n"
+            "Sample quality chains. A sample with no chains is inconclusive.\n"
             "  -n, --trials N      random challenges, default 100\n"
             "  --full              validate full proofs\n";
     else if (command == "devices")
@@ -2269,8 +2268,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                       << res.challenges_with_proof << " with >=1 quality chain, "
                       << res.proofs_found << " quality chains total\n";
             if (res.proofs_found == 0) {
-                std::cerr << "[verify] FAIL: no proofs produced — plot is "
-                             "likely corrupt\n";
+                std::cerr << "[verify] INCONCLUSIVE (no quality chains in this sample). "
+                             "Increase --trials and retry.\n";
                 return 4;
             }
             if (full) std::cerr << "[verify] " << res.full_proofs_validated << " full proofs validated\n";

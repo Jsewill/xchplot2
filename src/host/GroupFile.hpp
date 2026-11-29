@@ -350,9 +350,9 @@ inline int allocate_file(int fd, int mode, Offset offset, Offset bytes)
     if (!mode && current.st_size < end) return resize_file(fd, end);
     return 0;
 }
-inline int flush(int fd)
+inline int flush(int fd, FileUse use = FileUse::group)
 {
-    Stat value{}; if (inspect_fd(fd, &value)) return -1;
+    Stat value{}; if (inspect_fd(fd, &value, use)) return -1;
     // Windows namespace operations below are write-through requests. There
     // is no POSIX directory-fsync emulation or ignored FlushFileBuffers error.
     if (is_directory(value.st_mode)) return 0;
@@ -431,7 +431,7 @@ inline Count write_at(int fd, void const* data, size_t bytes, Offset offset) { r
 inline Count writev_at(int fd, IoVec const* vectors, int count, Offset offset) { return ::pwritev(fd, vectors, count, offset); }
 inline Count write_file(int fd, void const* data, size_t bytes) { return ::write(fd, data, bytes); }
 inline int resize_file(int fd, Offset bytes) { return ::ftruncate(fd, bytes); }
-inline int flush(int fd) { return ::fsync(fd); }
+inline int flush(int fd, FileUse = FileUse::group) { return ::fsync(fd); }
 #ifdef __linux__
 inline int allocate_file(int fd, int mode, Offset offset, Offset bytes) { return ::fallocate(fd, mode, offset, bytes); }
 #endif
@@ -457,5 +457,27 @@ inline bool same_file(Stat const& a, Stat const& b)
     if (a.st_ino_high != b.st_ino_high) return false;
 #endif
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// Own the descriptor through both operations. A failed close can also report
+// delayed I/O errors, and must never be retried on a possibly reused fd.
+inline void sync_and_close(int fd, fs::path const& path, char const* description, FileUse use = FileUse::group)
+{
+    int const sync_error = flush(fd, use) ? errno : 0;
+    int const close_error = close_file(fd) ? errno : 0;
+    if (sync_error) throw fs::filesystem_error(std::string("sync ") + description, path, {sync_error, std::generic_category()});
+    if (close_error) throw fs::filesystem_error(std::string("close ") + description, path, {close_error, std::generic_category()});
+}
+inline void sync_directory(fs::path const& path, char const* description, int traversal = no_follow, Stat* observed = nullptr)
+{
+    auto const name = path.empty() ? fs::path(".") : path;
+    int const fd = open_file(name, read_only | directory | close_on_exec | traversal);
+    if (fd < 0) throw fs::filesystem_error(std::string("open ") + description, name, {errno, std::generic_category()});
+    if (observed && inspect_fd(fd, observed)) {
+        int const error = errno;
+        close_file(fd);
+        throw fs::filesystem_error(std::string("inspect ") + description, name, {error, std::generic_category()});
+    }
+    sync_and_close(fd, name, description);
 }
 } // namespace group_grow::file_io

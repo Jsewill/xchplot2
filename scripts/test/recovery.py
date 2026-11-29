@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import queue
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -32,6 +33,191 @@ def check_test_interruption(binary, out, cancel_signal):
             if process.poll() is None:
                 process.kill()
     assert process.returncode == 4 and "Wrote:" not in stdout and not list(destination.iterdir()), (stdout, stderr)
+
+
+def publication_sync_environment(out):
+    # Installed-build tests have a C compiler. The archive smoke suite also
+    # runs on machines without one.
+    if not sys.platform.startswith("linux") or not shutil.which("cc"):
+        return
+    library = out / "publication-sync.so"
+    source = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static _Thread_local int synced_for_close = -1;
+
+int fsync(int fd)
+{
+    struct stat directory, held, plot;
+    if (fstat(fd, &held) || !S_ISDIR(held.st_mode) ||
+        stat(getenv("SYNC_DIRECTORY"), &directory) || directory.st_dev != held.st_dev || directory.st_ino != held.st_ino ||
+        stat(getenv("SYNC_PLOT"), &plot) || !S_ISREG(plot.st_mode))
+        return syscall(SYS_fsync, fd);
+    static const char marker[] = "observed plot directory sync\n";
+    (void)write(STDERR_FILENO, marker, sizeof(marker) - 1);
+    const char *arrival = getenv("SYNC_ARRIVAL");
+    if (arrival && access(arrival, F_OK) == 0) {
+        int result = syscall(SYS_fsync, fd);
+        if (!result && rename(arrival, getenv("SYNC_NEW_PLOT"))) _exit(90);
+        return result;
+    }
+    if (getenv("SYNC_FAIL")) { errno = EIO; return -1; }
+    int result = syscall(SYS_fsync, fd);
+    if (!result && getenv("SYNC_FAIL_CLOSE")) synced_for_close = fd;
+    return result;
+}
+
+int close(int fd)
+{
+    int result = syscall(SYS_close, fd);
+    if (fd == synced_for_close) {
+        synced_for_close = -1;
+        if (!result) { errno = EIO; return -1; }
+    }
+    return result;
+}
+"""
+    subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", library],
+                   input=source, text=True, check=True, capture_output=True)
+    # LD_PRELOAD splits paths at spaces. The suite deliberately uses a
+    # destination with spaces and non-ASCII characters.
+    return dict(LD_PRELOAD=library.name, LD_LIBRARY_PATH=str(out) +
+                (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
+
+
+def check_publication_sync(binary, out, farmer):
+    preload = publication_sync_environment(out)
+    if not preload:
+        return
+    probe = dict(os.environ, **preload)
+    def stamp(path):
+        info = path.stat()
+        return (info.st_ino, info.st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
+    marker = "observed plot directory sync"
+    for fmt in ("gplot-v2", "raw-v2", "gplot-v2-grouped"):
+        directory = out / fmt
+        directory.mkdir()
+        plot = directory / "member"
+        manifest = out / (fmt + ".tsv")  # manifest persistence cannot flush the plot directory
+        def row(name):
+            tail = " 1" if fmt == "gplot-v2-grouped" else ""
+            return f'18 2 0 0 {fmt} {"ab" * 32} {"00" * 112} {json.dumps(str(directory), ensure_ascii=False)} "{name}"{tail}\n'
+        env = dict(probe, SYNC_DIRECTORY=str(directory), SYNC_PLOT=str(plot))
+        faulty = dict(env, SYNC_FAIL="1")
+        batch = [binary, "batch", str(manifest), "--config", os.devnull, "--devices", "cpu", "--compute", "off", "--no-progress"]
+        if fmt == "gplot-v2-grouped":
+            batch.extend(["--destination-temp", "off"])
+        def run(environment, resume=True):
+            return subprocess.run([*batch, *(["--resume"] if resume else [])], env=environment, capture_output=True,
+                                  text=True, encoding="utf-8", timeout=90)
+        close_plot = directory / "late-close"
+        late_close = dict(env, SYNC_PLOT=str(close_plot), SYNC_FAIL_CLOSE="1")
+        for target, fault, operation in ((plot, faulty, "sync"), (close_plot, late_close, "close")):
+            manifest.write_text(row(target.name), encoding="utf-8")
+            for resume in (False, True):
+                failed = run(fault, resume)
+                assert failed.returncode != 0 and marker in failed.stderr and not failed.stdout, failed
+                assert str(directory) in failed.stderr and "publication directory" in failed.stderr, failed
+                assert operation + " " in failed.stderr, failed
+                assert "skipped 1" not in failed.stderr and "new durable members" not in failed.stderr, failed
+                if not resume:
+                    saved = stamp(target)
+                assert stamp(target) == saved
+        # All of these names preceded the same barrier. Preserve their files
+        # and pay for only one directory sync on a fully completed resume.
+        siblings = [directory / f"member-{i}" for i in range(4)]
+        for path in siblings:
+            shutil.copyfile(plot, path)
+        manifest.write_text("".join(row(p.name) for p in [plot, *siblings]), encoding="utf-8")
+        before = [stamp(p) for p in [plot, *siblings]]
+        healthy = run(env)
+        assert healthy.returncode == 0 and healthy.stderr.count(marker) == 1 and "skipped 5" in healthy.stderr, healthy
+        assert [stamp(p) for p in [plot, *siblings]] == before
+        if fmt != "gplot-v2-grouped":
+            failed = subprocess.run([*batch, "--resume", "--continue-on-error"], env=faulty,
+                                    capture_output=True, text=True, timeout=90)
+            assert failed.returncode == 3 and failed.stderr.count(marker) == 1 and not failed.stdout, failed
+        # Publish a matching pending row after the first directory sync.
+        # Group ownership rejects the exchange. An ordinary worker that can
+        # reuse the new file cannot inherit the earlier snapshot's barrier.
+        arrival = directory / "incoming"
+        siblings[-1].rename(arrival)
+        failed = run(dict(faulty, SYNC_ARRIVAL=str(arrival), SYNC_NEW_PLOT=str(siblings[-1])))
+        if fmt == "gplot-v2-grouped":
+            assert failed.returncode == 2 and "inactive destination appeared" in failed.stderr and not failed.stdout, failed
+        else:
+            assert failed.returncode == 3 and failed.stderr.count(marker) == 2 and "skipped 4" in failed.stderr, failed
+        assert stamp(siblings[-1]) == before[-1]
+        assert run(env).returncode == 0
+        if fmt == "gplot-v2-grouped":
+            # A full-length name is published from a separate private
+            # directory. The public name survives a failed source-dir sync.
+            name = "p" * (os.pathconf(directory, "PC_NAME_MAX") - len(".gplot")) + ".gplot"
+            long_plot = directory / name
+            private = directory / ".xchplot2-work" / name
+            manifest.write_text(row(name), encoding="utf-8")
+            env = dict(probe, SYNC_DIRECTORY=str(private), SYNC_PLOT=str(long_plot))
+            faulty = dict(env, SYNC_FAIL="1")
+            for resume in (False, True):
+                failed = run(faulty, resume)
+                assert failed.returncode != 0 and marker in failed.stderr and not failed.stdout, failed
+                assert str(private) in failed.stderr and "publication directory" in failed.stderr, failed
+                if not resume:
+                    saved = stamp(long_plot)
+                assert stamp(long_plot) == saved
+            # The single-member file also matches an ordinary manifest.
+            manifest.write_text(row(name).replace(fmt, "gplot-v2", 1).removesuffix(" 1\n") + "\n", encoding="utf-8")
+            ordinary = subprocess.run([*batch[:-2], "--resume"], env=faulty, capture_output=True, text=True, timeout=90)
+            assert ordinary.returncode == 3 and marker in ordinary.stderr and not ordinary.stdout, ordinary
+            manifest.write_text(row(name), encoding="utf-8")
+            healthy = run(env)
+            assert healthy.returncode == 0 and healthy.stderr.count(marker) == 1 and stamp(long_plot) == saved, healthy
+    # A resumed grow and a completed farm inherit the same published files.
+    # A read-only farm preview does not acknowledge any new publication.
+    runtime = ["--config", os.devnull, "--devices", "cpu", "--compute", "off", "--no-progress",
+               "--destination-temp", "off", "--construction", "incremental", "-j", "1", "--window-bytes", "64K"]
+    group = out / "gplot-v2-grouped" / "member"
+    # A failed hide can leave only the private name. Its inode must stay
+    # untouched as long as the filesystem still refuses the hide's barrier.
+    growing = group.with_name("growing.gplot")
+    partial = growing.with_name(growing.name + ".partial")
+    growing.write_bytes(group.read_bytes())  # Growth requires unshared extents.
+    before = stamp(growing)
+    grow = [binary, "grow", growing, "--max-members", "2", *runtime]
+    env = dict(probe, SYNC_DIRECTORY=str(growing.parent), SYNC_PLOT=str(partial), SYNC_FAIL="1")
+    for attempt in range(2):
+        failed = subprocess.run(grow, env=env, capture_output=True, text=True, timeout=90)
+        assert failed.returncode != 0 and marker in failed.stderr and not growing.exists() and stamp(partial) == before, failed
+    subprocess.run(grow, check=True, capture_output=True, timeout=90)
+    assert not partial.exists() and growing.stat().st_ino == before[0]
+    farm = out / "completed farm"
+    farm.mkdir()
+    fresh = subprocess.run([binary, "fill", farm, *runtime, "-k", "18", "-f", farmer, "--pool-ph", "42" * 32,
+                            "-S", "ab" * 32, "--group-members", "1", "--max-groups", "4", "--max-total-members", "4",
+                            "--capacity-bytes", "32M", "--headroom-bytes", "0"], capture_output=True, check=True, timeout=90)
+    plots = sorted(farm.glob("*.gplot"))
+    assert len(plots) == 4, fresh
+    for command, files in (([binary, "grow", group, "--max-members", "1", *runtime], [group]),
+                           ([binary, "fill", farm, "--resume", *runtime], plots)):
+        env = dict(probe, SYNC_DIRECTORY=str(files[0].parent), SYNC_PLOT=str(files[0]))
+        faulty = dict(env, SYNC_FAIL="1")
+        failed = subprocess.run(command, env=faulty, capture_output=True, text=True, timeout=90)
+        assert failed.returncode != 0 and marker in failed.stderr and not failed.stdout, failed
+        if files == plots:
+            preview = subprocess.run([binary, "plan", farm, "--json", "--config", os.devnull], env=faulty,
+                                     capture_output=True, text=True, timeout=90)
+            assert preview.returncode == 0 and marker not in preview.stderr, preview
+        before = [stamp(p) for p in files]
+        healthy = subprocess.run(command, env=env, capture_output=True, text=True, timeout=90)
+        assert healthy.returncode == 0 and healthy.stderr.count(marker) == 1, healthy
+        assert set(healthy.stdout.splitlines()) == {str(p) for p in files} and [stamp(p) for p in files] == before
+    print("Directory sync and close failures, concurrent publication and durable batch, grow and fill resume passed", flush=True)
 
 
 def check_bench_interruption(binary, out, cancel_signal):
@@ -82,7 +268,7 @@ def check_publication_paths(binary, out, row, common):
         form = row.replace("gplot-v2", fmt)
         tail = " 1" if fmt == "gplot-v2-grouped" else ""
         manifest.write_text("".join(f"{form} {json.dumps(str(p.parent), ensure_ascii=False)} "
-                                    f"{json.dumps(p.name)}{tail}\n" for p in outputs), encoding="utf-8")
+                                    f"{json.dumps(p.name, ensure_ascii=False)}{tail}\n" for p in outputs), encoding="utf-8")
 
     for fmt in ("gplot-v2", "raw-v2", "gplot-v2-grouped"):
         target = work / "group"
@@ -107,6 +293,51 @@ def check_publication_paths(binary, out, row, common):
             subprocess.run([binary, "verify", str(long_output), "--full", "--trials", "100",
                             "--config", os.devnull], check=True, capture_output=True, timeout=90)
             long_output.unlink()
+
+    # Exercise the real group preflight, construction checkpoint, ordinary
+    # replacement guard, and no-copy rename at the native component limit.
+    group = "gplot-v2-grouped"
+    grouped_batch = [*batch, "--destination-temp", "off", "--compute", "off"]
+    workers = grouped_batch.index("--cpu-workers")
+    del grouped_batch[workers:workers + 2]
+    first, long_ascii = work / "first.gplot", work / ("g" * 244 + ".gplot")
+    write_rows(group, [first, long_ascii])
+    subprocess.run(grouped_batch, check=True, capture_output=True, timeout=90)
+    assert first.read_bytes() == long_ascii.read_bytes()
+    expected = hashlib.sha256(first.read_bytes()).digest()
+    stamps = [p.stat().st_mtime_ns for p in (first, long_ascii)]
+    subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=60)
+    assert stamps == [p.stat().st_mtime_ns for p in (first, long_ascii)]
+    first.unlink()
+    long_ascii.unlink()
+
+    limit = 255 if os.name == "nt" else os.pathconf(work, "PC_NAME_MAX")
+    unit = 1 if os.name == "nt" else len("é".encode())
+    count, extra = divmod(limit - len(".gplot"), unit)
+    target = work / ("é" * count + "x" * extra + ".gplot")
+    write_rows(group, [target])
+    stopped = subprocess.run(grouped_batch, capture_output=True, timeout=90,
+                             env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="publication-ready"))
+    assert stopped.returncode == 86 and not target.exists(), stopped
+    private = work / ".xchplot2-work"
+    checkpoint = private / target.name / "group.partial"
+    before = checkpoint.stat()
+    assert hashlib.sha256(checkpoint.read_bytes()).digest() == expected
+    for fmt in ("gplot-v2", "raw-v2", group):
+        for paths in ((target, checkpoint), (checkpoint, target), (checkpoint,)):
+            write_rows(fmt, paths)
+            refused = subprocess.run(batch, capture_output=True, timeout=60)
+            assert refused.returncode == 2 and set(work.iterdir()) == {manifest, private} and checkpoint.is_file(), refused
+    for fmt in ("gplot-v2", "raw-v2"):
+        # NTFS spellings of a hidden target still refer to the same private file.
+        write_rows(fmt, [target.with_name(target.name.upper()) if os.name == "nt" else target])
+        refused = subprocess.run(batch, capture_output=True, timeout=90)
+        assert refused.returncode == 3 and b"Group construction is pending" in refused.stderr, refused
+    write_rows(group, [target])
+    subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=90)
+    assert set(work.iterdir()) == {manifest, private, target} and not checkpoint.exists()
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert hashlib.sha256(target.read_bytes()).digest() == expected
 
 
 def main(cancel_signal):
@@ -167,7 +398,24 @@ def main(cancel_signal):
                 assert mistaken.returncode == 2 and not mistaken.stdout and not list(out.glob("xchplot2-job-*.tsv"))
                 assert {str(p) for p in out.glob("*.gplot")} == set(paths) and missing.read_bytes() == saved
                 missing.rename(job)
-                result = run(args + ["--resume"])
+                readonly = None
+                if windows:
+                    import msvcrt
+                    # Confirm recovery still works with only read access to a
+                    # completed plot on local NTFS's write-through namespace.
+                    candidate = Path(paths[0])
+                    with candidate.open("rb") as held:
+                        fsname = ctypes.create_unicode_buffer(32)
+                        handle = ctypes.c_void_p(msvcrt.get_osfhandle(held.fileno()))
+                        assert kernel.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, fsname, len(fsname))
+                    if fsname.value == "NTFS" and kernel.GetDriveTypeW(str(candidate.anchor)) != 4:
+                        readonly = (candidate, candidate.stat().st_mode)
+                        candidate.chmod(0o400)
+                try:
+                    result = run(args + ["--resume"])
+                finally:
+                    if readonly:
+                        readonly[0].chmod(readonly[1])
                 assert set(result.stdout.splitlines()) == expected
                 assert job.read_bytes() == saved
                 assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == h for p, h in hashes.items())
@@ -241,6 +489,7 @@ def main(cancel_signal):
                     row = next(line for line in job.read_text(encoding="utf-8").splitlines()
                                if line and not line.startswith("#")).rsplit(' "', 2)[0]
                     check_publication_paths(binary, out, row, common)
+                    check_publication_sync(binary, out, farmer)
                     work = out / "batch limits"
                     work.mkdir()
                     manifest = work / "limits.tsv"

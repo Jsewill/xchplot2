@@ -85,9 +85,9 @@ After a functional change, spot-check a real output with full proofs:
 xchplot2 verify /path/to/output.gplot --full --trials 100
 ```
 
-Default `verify` samples quality chains; `--full` also reconstructs and
-validates full proofs. An empty sample fails. Sampling does not inspect every
-part of a file, so use a matching CPU output for byte parity. For example,
+Default `verify` samples quality chains. `--full` also reconstructs and
+validates full proofs. If the sample is inconclusive, increase `--trials`
+and retry. Use a matching CPU output for byte parity. For example,
 this synthetic group fixture uses the same ID, memo, and plot parameters:
 
 ```bash

@@ -1,4 +1,4 @@
-#include "host/GroupFarmMetadata.hpp"
+#include "host/GroupPublication.hpp"
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -35,17 +35,47 @@ struct Directory
 };
 void record(fs::path const& path)
 { std::ofstream file(path); file << "unchanged legacy bytes\n"; check(bool(file), "cannot write metadata test record"); }
+#ifdef __linux__
+void casefolded_checkpoints(fs::path const& path)
+{
+    fs::create_directory(path);
+    farm::inventory_detail::Handle directory(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    int flags = 0;
+    if (::ioctl(directory.fd, FS_IOC_GETFLAGS, &flags)) return;
+    flags |= FS_CASEFOLD_FL;
+    if (::ioctl(directory.fd, FS_IOC_SETFLAGS, &flags)) return;
+    record(path / "unrelated.partial");
+    for (bool long_first : {false, true})
+    {
+        auto const stem = std::string(237, long_first ? 'a' : 'b');
+        auto const short_name = path / (stem + "KK.gplot"), long_name = path / (stem + "KK.gplot");
+        auto const& original = long_first ? long_name : short_name;
+        auto const& alias = long_first ? short_name : long_name;
+        int fd = publication::open(original, file_io::create | file_io::exclusive | file_io::read_write, true);
+        check(fd >= 0 && !file_io::close_file(fd), "cannot create case-folded checkpoint");
+        check(publication::pending(alias) && fs::equivalent(publication::path(alias), publication::path(original)),
+            "case-folded spellings selected different checkpoints");
+        publication::publish(alias);
+        check(fs::equivalent(original, alias) && !publication::pending(original), "case-folded publication lost its original name");
+    }
+}
+#endif
 int main() try
 {
     Directory fixture;
     auto const fresh = fixture.path / "fresh", legacy = fixture.path / "legacy", missing = fixture.path / "missing";
     fs::create_directory(fresh); fs::create_directory(legacy); fs::create_directory(missing);
+#ifdef __linux__
+    casefolded_checkpoints(fixture.path / "casefold");
+#endif
     std::string const job(64, 'a');
     check(farming_metadata_namespace(fresh / ".xchplot2") &&
         farming_metadata_namespace(fresh / ".xchplot2" / "replot-absent" / "nested") &&
+        farming_metadata_namespace(fresh / ".xchplot2-work" / "plot.gplot" / "group.partial") &&
         !farming_metadata_namespace(fresh / ".xchplot2-other"), "reserved destination namespace classification differs");
-    check(!fs::exists(fresh / ".xchplot2"), "namespace classification created an absent directory");
-    for (auto const& name : {std::string(".xchplot2"), ".xchplot2-replot-" + job, ".xchplot2-retire-" + job})
+    check(!fs::exists(fresh / ".xchplot2") && !fs::exists(fresh / ".xchplot2-work"),
+        "namespace classification created an absent directory");
+    for (auto const& name : {std::string(".xchplot2"), std::string(".xchplot2-work"), ".xchplot2-replot-" + job, ".xchplot2-retire-" + job})
     {
         rejects([&] { require_unmanaged_group_output(fresh / name); }, "standalone writer claimed a reserved directory name");
         check(!fs::exists(fresh / name), "rejected standalone filename created bookkeeping");
@@ -54,6 +84,13 @@ int main() try
 #ifdef _WIN32
     check(farming_metadata_namespace(fresh / ".XCHPLOT2" / "nested"), "reserved namespace ignored Windows case equivalence");
     rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2. "); }, "standalone filename ignored Windows name equivalence");
+    rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2-WORK. " / "plot"); },
+        "standalone output ignored the Win32 spelling of the private group directory");
+#else
+    auto const uppercase = fresh / ".XCHPLOT2-WORK";
+    fs::create_directory(uppercase);
+    check(farming_metadata_namespace(uppercase) == fs::exists(fresh / ".xchplot2-work"),
+        "private group directory selection disagrees with native case sensitivity");
 #endif
     {
         FarmingMetadataDirectory metadata(fresh);

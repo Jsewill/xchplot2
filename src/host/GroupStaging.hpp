@@ -987,10 +987,8 @@ inline AppendResult StagingEngine::append(Members members)
         {
             Header bootstrap = identity_.header; bootstrap.version = construction_version;
             write_value(0, bootstrap); write_at(sizeof(Header), identity_.memo); sync();
-            auto parent = file_io::native_path(path_).parent_path(); if (parent.empty()) parent = ".";
-            int directory = file_io::open_file(parent.c_str(), file_io::read_only | file_io::close_on_exec | file_io::directory);
-            require(directory >= 0, "cannot open staging parent directory"); int status = file_io::flush(directory); file_io::close_file(directory);
-            require(!status, "cannot sync staging parent directory"); grow_failpoint("stage-bootstrap");
+            file_io::sync_directory(file_io::native_path(publication::path(path_)).parent_path(), "staging parent directory", 0);
+            grow_failpoint("stage-bootstrap");
         }
         truncate(storage);
         checkpoint(); active_ = true;

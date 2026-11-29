@@ -8,6 +8,14 @@
 #include <windows.h>
 #endif
 
+#ifdef __MINGW32__
+// Keep paths literal. Runtime wildcard expansion treats the '?' in a
+// Windows extended-length path as a pattern before main receives it.
+extern "C" {
+int _dowildcard = 0;
+}
+#endif
+
 int main(int argc, char* argv[])
 {
 #ifdef _WIN32

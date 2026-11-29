@@ -3,11 +3,13 @@
 #include "firewall_options.hpp"
 #include "size_options.hpp"
 #include "compute_pairing.hpp"
+#include "host/Cancel.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputePool.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iostream>
+#include <thread>
 #ifdef _WIN32
 #include "host/WindowsFile.hpp"
 #else
@@ -39,7 +41,8 @@ std::string powershell_literal(std::string value)
             value.insert(i, quote);
     return "'" + value + "'";
 }
-std::string shell_path(std::filesystem::path const& path)
+} // namespace
+std::string pos2gpu::compute_shell_path(std::filesystem::path const& path)
 {
     auto const text = path.u8string();
 #ifdef _WIN32
@@ -54,7 +57,6 @@ std::string shell_path(std::filesystem::path const& path)
     return result + '\'';
 #endif
 }
-} // namespace
 pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults defaults,
     std::vector<std::pair<std::string, std::string>> const& settings)
 {
@@ -101,7 +103,7 @@ pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults
     pool::validate_compute_defaults(defaults); return defaults;
 }
 int pos2gpu::manage_compute_service(std::filesystem::path const& directory, std::string const& role,
-    std::string const& action, ComputeOutputOptions const& output)
+    std::string const& action, ComputeOutputOptions const& output, bool restart_installed)
 {
     auto const path = directory.u8string();
     std::vector<std::string> values{"service", action, "--role", role, "--directory",
@@ -110,7 +112,60 @@ int pos2gpu::manage_compute_service(std::filesystem::path const& directory, std:
     else if (output.verbose) values.push_back("--verbose");
     std::vector<char*> arguments;
     for (auto& value : values) arguments.push_back(value.data());
-    return run_compute_service(int(arguments.size()), arguments.data(), false);
+    return run_compute_service(int(arguments.size()), arguments.data(), false, restart_installed);
+}
+static bool running_legacy_broker(pool::PoolIdentity const& primary)
+{
+    // A running broker from an older definition has no readiness receipt.
+    // Authenticate the local broker with this enrollment before reusing it.
+    auto tls = primary.tls; tls.read_only_membership = true; tls.timeout_ms = 1000;
+    auto const expected = pool::certificate_identity(tls.cert_file);
+    for (auto host : {"127.0.0.1", "::1"}) try
+    {
+        pool::BrokerClient client({host, primary.defaults.broker_port, primary.server_name}, tls, 1);
+        std::string identity; (void)client.epoch(&identity);
+        if (identity == expected) return true;
+    }
+    catch (std::exception const&) {}
+    return false;
+}
+int pos2gpu::start_compute_service(std::filesystem::path const& directory, std::string const& role,
+    std::string const& action, bool show_retry, std::function<int()> const& start, bool legacy_broker,
+    pool::PoolIdentity const* running_legacy)
+{
+    pool::ServiceStart startup(directory, role, pool::ServiceStart::Role::Controller, legacy_broker);
+    auto retry = [&]
+    {
+        if (show_retry) std::cerr << "Retry with xchplot2 compute service " << action << " --role " << role
+            << " --directory " << compute_shell_path(directory) << '\n';
+    };
+    int result;
+    try { result = start(); }
+    catch (std::exception const& error) { std::cerr << "compute service: " << error.what() << '\n'; result = 1; }
+    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    do
+    {
+        if (auto outcome = startup.result())
+        {
+            if (!outcome->empty())
+            {
+                std::cerr << "The background " << role << " failed during startup: " << *outcome << '\n';
+                result = 1;
+            }
+            if (result) retry();
+            return result;
+        }
+        if (result) { retry(); return result; }
+        if (running_legacy && running_legacy_broker(*running_legacy)) return 0;
+        running_legacy = nullptr;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    } while (!cancel_requested() && std::chrono::steady_clock::now() < until);
+    std::cerr << "The background " << role << " did not confirm startup. Check xchplot2 compute service status --role "
+        << role << " --verbose --directory " << compute_shell_path(directory)
+        << "\nAfter upgrading an already running executable, use xchplot2 compute service restart --role "
+        << role << " --directory " << compute_shell_path(directory) << '\n';
+    retry();
+    return 1;
 }
 std::string pos2gpu::compute_machine_name()
 {
@@ -345,9 +400,8 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             if (defaults != identity->defaults) pool::configure_pool(*identity, defaults);
             std::cout << (existing ? "Pool " : "Created pool ") << identity->pool_id << " (" << identity->name << ").\n";
             if (!start) return 0;
-            auto result = manage_compute_service(directory, "broker", "install", output);
-            if (!result && restart) result = manage_compute_service(directory, "broker", "restart", output);
-            if (result) std::cerr << "Pool settings are saved. Retry broker startup with xchplot2 compute create --directory " << shell_path(directory) << '\n';
+            auto const result = manage_compute_service(directory, "broker", "install", output, restart);
+            if (result) std::cerr << "Pool settings are saved. Retry broker startup with xchplot2 compute create --directory " << compute_shell_path(directory) << '\n';
             else if (!output.quiet) std::cout << "Broker TCP port " << defaults.broker_port
                 << ". On a worker, run xchplot2 compute join --pool " << identity->pool_id << ".\n";
             return result;
@@ -397,7 +451,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             require(!file.empty() && !name.empty(), "compute invite requires FILE and --name NAME");
             pool::invite_pool(*identity, file, name);
             std::cout << "Created a private invitation for " << name << ". Transfer it to that machine, then run:\n"
-                      << "  xchplot2 compute join " << shell_path(file.filename()) << '\n';
+                      << "  xchplot2 compute join " << compute_shell_path(file.filename()) << '\n';
         }
         else if (command == "configure")
         {
