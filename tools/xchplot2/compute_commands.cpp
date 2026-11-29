@@ -61,7 +61,7 @@ pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults
     std::vector<std::pair<std::string, std::string>> const& settings)
 {
     bool interfaces = false;
-    bool const local_broker = defaults.broker == "127.0.0.1:" + std::to_string(defaults.broker_port);
+    auto const loopback = defaults.local_broker_host();
     for (auto const& [key, value] : settings)
     {
         if (key == "--broker") defaults.broker = value == "auto" ? "" : value;
@@ -98,8 +98,8 @@ pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults
         { auto count = number(value, key); require(count && count <= 4096, "--max-brokers must be between 1 and 4096"); defaults.max_brokers = uint32_t(count); }
         else throw std::invalid_argument("unknown compute setting: " + key);
     }
-    if (local_broker && std::none_of(settings.begin(), settings.end(), [](auto const& setting) { return setting.first == "--broker"; }))
-        defaults.broker = "127.0.0.1:" + std::to_string(defaults.broker_port);
+    if (!loopback.empty() && std::none_of(settings.begin(), settings.end(), [](auto const& setting) { return setting.first == "--broker"; }))
+        defaults.broker = pool::endpoint_text({loopback, defaults.broker_port});
     pool::validate_compute_defaults(defaults); return defaults;
 }
 int pos2gpu::manage_compute_service(std::filesystem::path const& directory, std::string const& role,
@@ -114,20 +114,27 @@ int pos2gpu::manage_compute_service(std::filesystem::path const& directory, std:
     for (auto& value : values) arguments.push_back(value.data());
     return run_compute_service(int(arguments.size()), arguments.data(), false, restart_installed);
 }
-static bool running_legacy_broker(pool::PoolIdentity const& primary)
+static std::optional<pool::Endpoint> running_broker_route(pool::PoolIdentity const& primary,
+    pool::ComputeDefaults const& defaults, bool authenticate = true)
 {
-    // A running broker from an older definition has no readiness receipt.
-    // Authenticate the local broker with this enrollment before reusing it.
+    // Recent services record their actual bind while holding the readiness
+    // lock. Older processes can only be identified by probing both families.
+    auto bound = pool::ServiceStart::running_broker(primary.directory);
+    if (bound && !bound->matches(defaults)) return {};
+    if (bound && !authenticate) return bound->endpoint;
+    std::vector<pool::Endpoint> candidates = bound ? std::vector{bound->endpoint} :
+        std::vector<pool::Endpoint>{{"127.0.0.1", defaults.broker_port}, {"::1", defaults.broker_port}};
     auto tls = primary.tls; tls.read_only_membership = true; tls.timeout_ms = 1000;
     auto const expected = pool::certificate_identity(tls.cert_file);
-    for (auto host : {"127.0.0.1", "::1"}) try
+    for (auto& endpoint : candidates) try
     {
-        pool::BrokerClient client({host, primary.defaults.broker_port, primary.server_name}, tls, 1);
+        endpoint.server_name = primary.server_name;
+        pool::BrokerClient client(endpoint, tls, 1);
         std::string identity; (void)client.epoch(&identity);
-        if (identity == expected) return true;
+        if (identity == expected) return endpoint;
     }
     catch (std::exception const&) {}
-    return false;
+    return {};
 }
 int pos2gpu::start_compute_service(std::filesystem::path const& directory, std::string const& role,
     std::string const& action, bool show_retry, std::function<int()> const& start, bool legacy_broker,
@@ -156,7 +163,7 @@ int pos2gpu::start_compute_service(std::filesystem::path const& directory, std::
             return result;
         }
         if (result) { retry(); return result; }
-        if (running_legacy && running_legacy_broker(*running_legacy)) return 0;
+        if (running_legacy && running_broker_route(*running_legacy, running_legacy->defaults)) return 0;
         running_legacy = nullptr;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     } while (!cancel_requested() && std::chrono::steady_clock::now() < until);
@@ -394,13 +401,23 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             auto const existing = identity.has_value();
             if (!identity) identity = pool::create_pool(directory, name);
             defaults.plotting_source = identity->defaults.plotting_source;
-            if (start) defaults.broker = "127.0.0.1:" + std::to_string(defaults.broker_port);
-            bool const restart = existing && (defaults.broker_port != identity->defaults.broker_port ||
-                defaults.interfaces != identity->defaults.interfaces || defaults.discovery != identity->defaults.discovery);
+            bool const restart = start && existing && (defaults.broker_port != identity->defaults.broker_port ||
+                defaults.interfaces != identity->defaults.interfaces || defaults.discovery != identity->defaults.discovery ||
+                !running_broker_route(*identity, defaults, false));
             if (defaults != identity->defaults) pool::configure_pool(*identity, defaults);
             std::cout << (existing ? "Pool " : "Created pool ") << identity->pool_id << " (" << identity->name << ").\n";
             if (!start) return 0;
-            auto const result = manage_compute_service(directory, "broker", "install", output, restart);
+            auto result = manage_compute_service(directory, "broker", "install", output, restart);
+            if (!result)
+            {
+                auto address = running_broker_route(*identity, defaults);
+                if (!address)
+                {
+                    std::cerr << "Cannot authenticate this machine's broker on TCP port " << defaults.broker_port << ".\n";
+                    result = 1;
+                }
+                else pool::configure_local_broker(*identity, {*address, defaults.discovery, defaults.interfaces}, true);
+            }
             if (result) std::cerr << "Pool settings are saved. Retry broker startup with xchplot2 compute create --directory " << compute_shell_path(directory) << '\n';
             else if (!output.quiet) std::cout << "Broker TCP port " << defaults.broker_port
                 << ". On a worker, run xchplot2 compute join --pool " << identity->pool_id << ".\n";
@@ -417,7 +434,10 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
                 initial.discovery = identity->defaults.discovery;
             }
             initial = configured_compute_defaults(initial, settings);
-            initial.plotting_source = true;
+            // An invitation authenticates the enrollment offline. Select the
+            // source and save a newly supplied direct route only after checking it.
+            initial.plotting_source = file.empty();
+            if (!file.empty()) initial.broker.clear();
             auto member = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector, tui) :
                 pool::join_pool(file, directory, pool::JoinMode::AddPool, initial);
             auto defaults = configured_compute_defaults(member.defaults, settings);

@@ -297,6 +297,9 @@ struct WorkerLocalOffer
     std::string gpu_recovery;
     bool gpu_headroom_limited = false;
     bool waiting_for_headroom() const { return gpu_headroom_limited || (!capacity.cpu_threads && demand.host_bytes); }
+    // CPU generation retains earlier results, boundaries and transport at every thread width.
+    uint64_t cpu_task_overhead = 0;
+    pool::Resources grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes) const;
 };
 class WorkerAdmissionRejected : public std::runtime_error
 {
@@ -331,9 +334,9 @@ public:
     WorkerStatus status() const;
     WorkerLocalOffer local_generation_offer(uint8_t k, uint8_t strength, unsigned members) const;
     WorkerStatus control(WorkerControl);
-    static WorkerStatus remote_status(pool::Endpoint const&, pool::TlsOptions const&);
+    static WorkerStatus remote_status(pool::Endpoint const&, pool::TlsOptions const&, std::string const& expected_peer = {});
     // Mutations require the running worker's authenticated machine identity.
-    static WorkerStatus remote_control(pool::Endpoint const&, pool::TlsOptions const&, WorkerControl);
+    static WorkerStatus remote_control(pool::Endpoint const&, pool::TlsOptions const&, WorkerControl, std::string const& expected_peer = {});
     // Same executor and admission as remote calls, including during broker
     // outages. No independent fallback producer may bypass these resources.
     void generate_local(uint8_t k, uint8_t strength,

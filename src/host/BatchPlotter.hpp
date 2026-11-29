@@ -13,6 +13,7 @@
 
 #include "host/BenchStats.hpp"
 #include "host/GpuPlotter.hpp"
+#include "host/PlotFileWriterParallel.hpp"
 #include "host/VramBudget.hpp"
 #include "host/MultiGpuPipelineParallel.hpp"
 
@@ -178,6 +179,8 @@ struct BatchOptions {
     std::function<bool(group_grow::DashboardFrame)> display_progress;
     bool skip_existing     = false;
     bool continue_on_error = false;
+    // Identifies a file this run renamed, even if confirming durability fails.
+    PlotVisibleCallback on_plot_visible;
     // Called after publication or a successful resume check, including before
     // a later batch failure. Workers may call concurrently.
     std::function<void(BatchEntry const&)> on_plot_ready;

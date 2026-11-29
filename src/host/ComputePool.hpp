@@ -443,6 +443,7 @@ public:
     BrokerServer(BrokerServer const&) = delete;
     BrokerServer& operator=(BrokerServer const&) = delete;
     Endpoint endpoint() const;
+    Endpoint local_endpoint() const;
     std::vector<Endpoint> bound_endpoints() const;
     // Stop and join the serving thread before destroying this object.
     void serve(std::atomic<bool> const& stop, std::function<void()> const& ready = {});

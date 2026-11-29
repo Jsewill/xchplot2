@@ -54,16 +54,20 @@ inline fs::path native_path(std::string const& path) { return native_path(path.c
 inline fs::path const& native_path(fs::path const& path) { return path; }
 inline std::string path_text(fs::path const& path)
 { auto const text = path.u8string(); return {reinterpret_cast<char const*>(text.data()), text.size()}; }
-// On Windows absolute() can reduce parent traversals before opening any
-// directories. Resolve only the anchor, including for drive-relative names.
-inline fs::path absolute_path(fs::path const& path)
+inline bool is_absolute_path(fs::path const& path)
 {
 #ifdef _WIN32
     // MinGW can parse the leading separators of a UNC or verbatim path as
     // drive-relative. Preserve its native anchor.
-    if (pos2gpu::windows_namespace_path(path)) return path;
+    if (pos2gpu::windows_namespace_path(path)) return true;
 #endif
-    if (path.is_absolute()) return path;
+    return path.is_absolute();
+}
+// On Windows absolute() can reduce parent traversals before opening any
+// directories. Resolve only the anchor, including for drive-relative names.
+inline fs::path absolute_path(fs::path const& path)
+{
+    if (is_absolute_path(path)) return path;
     if (path.empty()) return fs::absolute(path);
     return fs::absolute(path.root_path() / ".").lexically_normal() / path.relative_path();
 }

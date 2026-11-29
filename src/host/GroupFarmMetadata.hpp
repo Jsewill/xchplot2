@@ -86,20 +86,27 @@ inline bool reserved_component(fs::path const& component)
     return component == ".xchplot2";
 #endif
 }
-inline bool casefold_directory(fs::path const& directory)
+inline std::optional<bool> casefold_directory_flag(fs::path const& directory)
 {
 #ifdef __linux__
-    int const fd = ::open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return false;
+    auto parent = directory.empty() ? fs::path(".") : directory;
+    int fd;
+    while ((fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
+        if (errno != ENOENT || parent == parent.root_path() || parent == ".") return {};
+        parent = parent.has_parent_path() ? parent.parent_path() : fs::path(".");
+    }
     long flags = 0;
-    bool const folded = !::ioctl(fd, FS_IOC_GETFLAGS, &flags) && (flags & FS_CASEFOLD_FL);
+    int const result = ::ioctl(fd, FS_IOC_GETFLAGS, &flags);
     ::close(fd);
-    return folded;
+    if (!result) return bool(flags & FS_CASEFOLD_FL);
+    return {};
 #else
     (void)directory;
-    return false;
+    return {};
 #endif
 }
+inline bool casefold_directory(fs::path const& directory)
+{ return casefold_directory_flag(directory).value_or(false); }
 inline bool group_work_component(fs::path const& path)
 {
     auto name = file_io::path_text(path.filename());

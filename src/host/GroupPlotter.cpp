@@ -987,27 +987,28 @@ public:
         for (size_t i = 0; i < devices.size(); ++i)
         {
             auto const& lane = devices[i];
-            auto demand = lane.offer.demand;
-            if (standing > host_bytes || demand.host_bytes > host_bytes - standing) continue;
+            auto const minimum = lane.offer.grant(shape.k, shape.strength, 1, 0);
+            if (standing > host_bytes || minimum.host_bytes > host_bytes - standing) continue;
             if (lane.offer.waiting_for_headroom()) best.possible = true;
-            if (!demand.slots || !demand.cpu_threads) continue;
+            if (!minimum.slots || !minimum.cpu_threads) continue;
             best.possible = true;
-            if (demand.host_bytes > lane.offer.capacity.host_bytes || demand.host_bytes > limit) continue;
+            if (minimum.host_bytes > lane.offer.capacity.host_bytes || minimum.host_bytes > limit) continue;
             auto const device_ready = ready(lane);
             auto const at = std::lower_bound(releases.begin(), releases.end(), device_ready, [&](Release const& event, long double ns)
-                { return event.ns < ns || event.cpus >= cpus || event.bytes > limit - demand.host_bytes; });
+                { return event.ns < ns || event.cpus >= cpus || event.bytes > limit - minimum.host_bytes; });
             if (at == releases.end()) continue;
             auto const available = cpus - at->cpus;
-            demand.cpu_threads = std::min(demand.cpu_threads, available);
+            auto const bytes = std::min(lane.offer.capacity.host_bytes, limit - at->bytes);
+            auto demand = lane.offer.grant(shape.k, shape.strength, available, bytes);
             // Only divide CPUs with peers able to run alongside this grant.
             // One large device can use the whole host when RAM excludes its
             // peers. A GPU needs fewer framing threads than CPU generation.
             if (available > 1 && demand.cpu_threads > 1)
             {
-                auto const room = limit - at->bytes - demand.host_bytes;
+                auto const room = limit - at->bytes - minimum.host_bytes;
                 auto const peer = std::find_if(devices.begin(), devices.end(), [&](auto const& candidate)
                 {
-                    auto const& other = candidate.offer.demand;
+                    auto const other = candidate.offer.grant(shape.k, shape.strength, 1, 0);
                     return &candidate != &lane && other.slots && other.cpu_threads && ready(candidate) <= at->ns &&
                         other.host_bytes <= std::min(room, candidate.offer.capacity.host_bytes);
                 });
@@ -1015,7 +1016,8 @@ public:
                 {
                     auto const share = demand.gpu_bytes ? std::min(available - 1, 2u) :
                         peer->offer.demand.gpu_bytes ? available - 1 : available / 2 + available % 2;
-                    demand.cpu_threads = std::min(demand.cpu_threads, share);
+                    auto const peer_bytes = peer->offer.grant(shape.k, shape.strength, 1, 0).host_bytes;
+                    demand = lane.offer.grant(shape.k, shape.strength, share, std::min(bytes, limit - at->bytes - peer_bytes));
                 }
             }
             auto const service = lane.service_ns(shape, demand.cpu_threads);
@@ -1051,9 +1053,10 @@ public:
         {
             auto const& offer = lane.offer;
             auto const budget = std::min(room, offer.capacity.host_bytes);
-            if (!offer.demand.slots || offer.demand.host_bytes > budget) continue;
-            singletons.push_back(offer.demand.host_bytes);
-            auto const width = 1 + (budget - offer.demand.host_bytes) / offer.member_host_bytes;
+            auto const minimum = offer.grant(k, strength, 1, 0);
+            if (!minimum.slots || minimum.host_bytes > budget) continue;
+            singletons.push_back(minimum.host_bytes);
+            auto const width = 1 + (budget - minimum.host_bytes) / offer.member_host_bytes;
             hint.batch = std::max(hint.batch, uint32_t(std::min<uint64_t>(width, offer.max_batch_members)));
         }
         std::sort(singletons.begin(), singletons.end());
@@ -1413,7 +1416,7 @@ struct Backend
         client.private_generation_capacity = [schedule=private_schedule](uint8_t k, uint8_t strength)
         { return schedule->capacity(k, strength); };
     }
-    void initialize_local(Arguments const& args, group_grow::WorkerClientConfig& client, Identity const& identity)
+    void initialize_local(Arguments const& args, group_grow::WorkerClientConfig& client)
     {
         require(!args.protected_resources && !args.generation_devices().empty(),
             "multiple local producers require an ordinary construction job; migration uses its reviewed producer resources");
@@ -1447,7 +1450,7 @@ struct Backend
         schedule->start_devices([owner=schedule.get(), base=std::move(base), devices=args.generation_devices(),
             certificate=std::move(certificate), reserved=args.compute_worker_reservation,
             automatic=args.local_devices.empty(), quiet=args.quiet, vram=args.pool_offer_vram,
-            k=uint8_t(identity.params.get_k()), strength=uint8_t(identity.params.get_strength())]
+            k=uint8_t(args.k.value_or(18)), strength=uint8_t(args.strength.value_or(2))]
         {
             auto reservation = reserved || certificate.empty() ? reserved : group_grow::WorkerService::reserve_identity(certificate);
             std::vector<PrivateLocalSchedule::Device> lanes;
@@ -1472,22 +1475,14 @@ struct Backend
                     if (automatic && bytes >= room) continue;
                     require(bytes < owner->host_bytes - standing,
                         "selected local producers exceed the RAM allowance. Increase --max-host-ram or select fewer devices");
-                    if (automatic && cpu)
-                    {
-                        auto demand = [&] { return group_grow::worker_cpu_task_bytes(k, strength, 1,
-                            config.max_task_bytes, config.generation_threads); };
-                        while (config.generation_threads > 1 && demand() > room - bytes) --config.generation_threads;
-                        if (demand() > room - bytes) continue;
-                        config.capacity.cpu_threads = config.generation_threads;
-                    }
                     auto service = std::make_shared<group_grow::WorkerService>(std::move(config));
                     if (automatic)
                     {
                         auto const offer = service->local_generation_offer(k, strength, 1);
                         if (!offer.demand.slots && !offer.waiting_for_headroom() && offer.gpu_recovery.empty()) continue;
-                        if (offer.demand.host_bytes > room - bytes || (!offer.demand.host_bytes && minimum_task > room - bytes)) continue;
-                        if (offer.demand.host_bytes && (!minimum_task || offer.demand.host_bytes < minimum_task))
-                            minimum_task = offer.demand.host_bytes;
+                        auto const minimum = offer.grant(k, strength, 1, 0).host_bytes;
+                        if (minimum > room - bytes || (!minimum && minimum_task > room - bytes)) continue;
+                        if (minimum && (!minimum_task || minimum < minimum_task)) minimum_task = minimum;
                     }
                     if (!cpu && vram) remaining_vram -= std::min(remaining_vram, service->status().hardware.partition.gpu_bytes);
                     auto& lane = lanes.emplace_back(); lane.selector = device.device; lane.service = std::move(service);
@@ -1512,7 +1507,7 @@ struct Backend
         });
     }
 
-    void initialize_pool(Arguments const& args, Identity const& identity)
+    void initialize_pool(Arguments const& args)
     {
         require(!args.protected_resources || (args.compute_admit_worker && args.compute_admit_task),
             "protected network compute requires reviewed worker and authenticated task admission");
@@ -1524,7 +1519,7 @@ struct Backend
         if (!args.pool_broker.empty()) broker = group_grow::pool::parse_endpoint(args.pool_broker);
         broker.server_name = args.pool_server_name;
         group_grow::WorkerClientConfig client;
-        if (args.local_compute) initialize_local(args, client, identity);
+        if (args.local_compute) initialize_local(args, client);
         else if (args.pool_offer_ram)
         {
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -1912,7 +1907,7 @@ struct Backend
         mode = "cpu";
         if (fixture) { mode = "fixture"; return; }
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-        if (has_compute(args)) { initialize_pool(args, identity); return; }
+        if (has_compute(args)) { initialize_pool(args); return; }
 #endif
         if (args.backend == "cpu") { generation_overlap = false; return; }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -1929,7 +1924,9 @@ struct Backend
             fallback_retained = group_grow::GpuProducer::runtime_host_allowance_bytes();
             options.tier = args.tier;
             options.max_vram_bytes = args.protected_gpu_bytes;
-            if (args.protected_resources) options.host_threads = unsigned(args.workers);
+            options.host_threads = cpu_threads(args);
+            options.reserve_host_threads = [this](unsigned threads)
+            { return std::make_shared<group_grow::CodecScheduler::Lease>(cpu_scheduler.get(), threads); };
             options.member_overlap = args.generation_overlap && args.member_storage == "compact";
             options.preserve_match_scratch = args.generation_overlap_auto;
             options.compact_transfer = options.member_overlap;
@@ -3510,20 +3507,23 @@ std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
         if (!metadata->metadata.legacy && metadata->pin) directories.push_back(metadata->path);
     }
     for (auto const& directory : directories) publication::for_each_entry(directory,
-        [&](fs::path const& target) { return target == path || (published && target.extension() == ".building"); },
+        [&](fs::path const& target) { return publication::same_entry(publication::work_directory(target),
+            publication::work_directory(path)) || (published && target.extension() == ".building"); },
         [&](fs::path const& logical, fs::path const& physical) {
         auto const name = file_io::path_text(logical.filename());
         std::optional<group_grow::ExternalEngine::Inspection> saved;
         auto const base = file_io::path_text(path.filename());
-        bool retired = name.starts_with(base + ".external.retired-");
+        auto const position = name.rfind(publication::retired_suffix);
+        bool retired = name.starts_with(base + ".external.retired-") ||
+            (position != std::string::npos && publication::retired_holder(path, physical));
         std::optional<group_grow::ExternalEngine::PublishedTarget> alias;
-        auto const position = name.rfind(".external.retired-");
         if (!retired && published && position != std::string::npos)
         {
             alias = published(directory / file_io::native_path(name.substr(0, position)), path);
             retired = alias && file_io::native_path(alias->path) == path;
         }
-        if (name != base + ".external" && !retired) return;
+        if (!retired && name != base + ".external" && (!name.ends_with(".external") ||
+            !publication::same_entry(file_io::native_path(publication::external(path)), physical))) return;
         uint64_t const held = sum(directory_memory, active ? external_metadata(*active) : 0);
         require(held < memory_limit, "saved output metadata exceeds --max-host-ram");
         if (!retired) saved = group_grow::ExternalEngine::inspect(file_io::path_text(path), memory_limit - held, path_bindings);
@@ -3607,14 +3607,15 @@ void preserve_retired(group_grow::ScratchPool& pool, fs::path const& target, uin
         require(file_io::is_directory(parent.st_mode), "projected retired construction parent is not a directory");
     }
     publication::for_each_entry(target.parent_path(), [&](fs::path const& candidate) {
-        return candidate == target || (rollover && file_io::path_text(candidate.filename()).starts_with("grow-group-"));
+        return publication::same_entry(publication::work_directory(candidate), publication::work_directory(target)) ||
+            (rollover && file_io::path_text(candidate.filename()).starts_with("grow-group-"));
     }, [&](fs::path const& logical, fs::path const& physical) {
         auto const name = file_io::path_text(logical.filename());
         auto const position = name.rfind(".external.retired-");
         if (position == std::string::npos) return;
         auto const base = name.substr(0, position);
         auto original = target;
-        if (file_io::native_path(base) != target.filename())
+        if (file_io::native_path(base) != target.filename() && !publication::retired_holder(target, physical))
         {
             if (!rollover || !base.starts_with("grow-group-")) return;
             original = target.parent_path() / file_io::native_path(base);
@@ -5337,15 +5338,16 @@ DestinationPlan destination_plan(uint64_t budget, uint64_t fixed, uint64_t gener
 }
 
 uint64_t prefetch_memory(Arguments const& args, Identity const& identity, group_grow::Config config,
-    uint16_t count, bool nonrotating, std::optional<group_grow::ExternalConfig> const& scratch = {})
+    uint16_t count, bool nonrotating, std::optional<group_grow::ExternalConfig> const& scratch = {}, std::string_view mode = {})
 {
     // Match Construction's drive-specific reader envelope before opening it.
     if (nonrotating && config.window_bytes >= 256 * 1024) config.merge_inputs = 4;
     uint8_t const k = uint8_t(identity.params.get_k());
-    uint64_t bytes = group_grow::Engine::memory_bytes(k, config, count, 0, count);
-    if (args.construction == "merged")
+    uint64_t bytes = group_grow::Engine::memory_bytes(k, config, count, 0, args.member_storage == "compact" ? count : 0);
+    if (mode.empty()) mode = args.construction;
+    if (mode == "merged" || (scratch && args.construction == "merged"))
         bytes = std::max(bytes, group_grow::MergeEngine::memory_bytes(k, config, count));
-    if (args.construction == "staged")
+    if (mode == "staged")
         bytes = std::max(bytes, group_grow::StagingEngine::memory_bytes(k, config, count));
     if (scratch) bytes = std::max(bytes, group_grow::ExternalEngine::memory_bytes(k, config, *scratch, count));
     return sum(bytes, sum(product(count, 2 * sizeof(group_grow::Member)), batch_hash_bytes(args, count)));
@@ -7706,6 +7708,20 @@ struct FarmingRun
     group_grow::Stats audited;
     uint64_t metadata = 0, memory_limit = 0, manifest_charge = 0, planning_peak = 0, replacement_peak_bytes = 0;
     std::optional<group_grow::FarmingAssessment> admission;
+    struct ConstructionRam
+    {
+        uint64_t minimum = 0, budget = 0;
+        char const* option = "--max-host-ram";
+        bool blocked() const { return minimum > budget; }
+        std::string reason() const
+        {
+            return "CPU construction requires at least " + std::to_string(minimum) +
+                " bytes; " + option + " allows " + std::to_string(budget) + " bytes";
+        }
+    };
+    std::optional<ConstructionRam> construction_ram;
+    std::optional<ConstructionRam> minimum_construction_ram(Arguments const&) const;
+    bool construction_blocked() const { return construction_ram && construction_ram->blocked(); }
     std::optional<Review> review;
     std::vector<std::vector<uint16_t>> certified_members;
     bool all_replicas = true;
@@ -10576,6 +10592,11 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         for (size_t lane = 0; lane < run->progress.size(); ++lane) if (run->progress[lane])
             require(group_grow::farming_progress_detail::covered(run->state, lane, run->progress[lane]->progress),
                 "relocation review omitted committed local farming progress; save a fresh preview");
+    if (run->feasible() && (args.plan_only || !job.saved))
+    {
+        run->construction_ram = run->minimum_construction_ram(args);
+        if (run->construction_blocked()) return run;
+    }
     if (!args.plan_only && run->feasible())
     {
         job.check();
@@ -14906,6 +14927,50 @@ void print_farming_choice_json(std::ostream& out, group_grow::FarmingConfig cons
         << ",\"dynamic_work_seconds_per_sp\":" << json_estimate(assessment.dynamic_work_seconds_per_sp)
         << ",\"feasible\":" << (assessment.feasible ? "true" : "false") << '}';
 }
+std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(Arguments const& args) const
+{
+    using namespace group_grow;
+    if (args.compute_mode != "off" || args.backend != "cpu" || (!args.max_ram_set && !args.pool_offer_ram_limit) ||
+        !args.fixtures.empty() || args.protected_resources || migration_managed || !all_replicas) return {};
+    auto const workers = args.workers ? unsigned(args.workers) : std::max(1u, profile_detail::logical_cpus());
+    Backend producer; producer.mode = "cpu";
+    producer.cpu_scheduler = std::make_shared<CodecScheduler>(workers, CodecScheduler::Execution::preview);
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    if (args.local_compute)
+    {
+        producer.mode = "pool";
+        producer.pool_retained = Backend::pool_client_bytes(args);
+    }
+#endif
+    FarmingRun::ConstructionRam ram{0, args.max_ram};
+    // One destination can run alone with one codec worker and a singleton
+    // batch. Further scratch, live headroom and concurrent work are priced at fill.
+    auto const fixed = sum(metadata, CodecScheduler::memory_bytes(workers));
+    for (size_t i = 0; i < state.directories.size(); ++i)
+    {
+        auto const& d = state.directories[i];
+        if (!farming_member(d) || !available[i] || effective_control(i) != "active" ||
+            farming_layout_members(d) <= lanes[i].completed_members) continue;
+        if (lanes[i].ordinal < lanes[i].group_count() || lanes[i].ordinal < d.layout_first) return {};
+        auto const identity = replot_bound_identity(farming_cohort(state, d, lanes[i].ordinal).config);
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        if (args.local_compute)
+        {
+            auto const standing = product(args.local_devices.empty() ? 1 : args.local_devices.size(), WorkerService::controller_bytes);
+            auto const minimum = sum(standing, worker_cpu_task_bytes(identity.params.get_k(), identity.params.get_strength(),
+                1, sum(args.window, args.pool_frame_bytes), 1));
+            if (minimum > args.pool_offer_ram) return FarmingRun::ConstructionRam{minimum, args.pool_offer_ram, "--offer-ram"};
+        }
+#endif
+        auto const config = configuration(args, d.capacity_bytes, 0, producer.cpu_scheduler, {}, 1);
+        auto const workspace = prefetch_memory(args, identity, config, 1, d.storage.nonrotating);
+        auto generation = producer.generation_peak(identity, args);
+        if (producer.mode == "cpu" && args.member_storage == "compact" && (args.construction == "auto" || args.construction == "external"))
+            generation = std::min(generation, cpu_peak(identity.params, producer.cpu_threads(args)));
+        ram.minimum = std::max(ram.minimum, sum(fixed, sum(workspace, generation)));
+    }
+    return ram.minimum ? std::optional{ram} : std::nullopt;
+}
 void forecast_farming_fill(FarmingRun& run, Arguments const& args)
 {
     using namespace group_grow;
@@ -15098,6 +15163,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     auto const& c = run.state.config; auto const& e = run.state.estimate;
     auto const& assessment = run.admission ? *run.admission : static_cast<group_grow::FarmingAssessment const&>(e);
     auto const requirements = group_grow::farming_requirements(c, assessment);
+    auto const feasible = run.feasible() && !run.construction_blocked();
+    auto const construction_error = run.construction_blocked() ? run.construction_ram->reason() : std::string{};
     std::optional<group_grow::FarmingAdjustments> adjustments;
     std::string adjustment_limit;
     if (!run.feasible())
@@ -15125,6 +15192,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         }
         frame.summary=std::to_string(total_members)+" planned members   "+std::to_string(files)+" files";
         frame.add(Frame::overview,run.feasible() ? "Feasible under the selected farming profile" : run.infeasibility_reason());
+        if (!construction_error.empty()) frame.add(Frame::decisions,construction_error);
         frame.add(Frame::overview,"Plot layout   k"+std::to_string(c.k)+" strength "+std::to_string(c.strength));
         frame.add(Frame::workers,"Eligible workers are assessed during plotting");
         auto const& forecast = run.performance.forecast;
@@ -15149,11 +15217,15 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             capacity = sum(capacity, d.capacity_bytes);
         }
         bool const available = farming_members_available(run.state, run.available);
-        out << "Plan: " << (!run.feasible() ? "infeasible" : available ? "feasible" : "destinations unavailable")
+        out << "Plan: " << (!run.feasible() ? "infeasible" : run.construction_blocked() ? "farming layout fits; construction is blocked" :
+            available ? "feasible" : "destinations unavailable")
             << "; k" << unsigned(c.k) << (c.k == 28 ? "" : " (test only)")
             << "; " << run.state.directories.size() << " destinations, " << files << " files, " << members << " members"
             << (run.state.capacity_fill ? " initially" : "") << "; " << farming_size(capacity) << " budget\n";
         out << group_grow::farming_member_count(run.state) << " required destinations.\n";
+        if (!construction_error.empty()) out << construction_error << ".\n";
+        else if (args.verbose && args.plan_only) out << (run.construction_ram ?
+            "The minimum CPU construction workspace fits the selected RAM budget.\n" : "Construction resource admission is deferred to fill.\n");
         if (run.feasible())
         {
             auto const& forecast = run.performance.forecast;
@@ -15269,7 +15341,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         else if (!available) out << "Available destinations can use their reserved allocations. New shared allocations wait for required destinations to return and retirement acknowledgements to complete.\n";
         else if (run.state.capacity_fill)
             out << "Fill uses remaining budget when another member fits; compressed sizes determine the final result.\n";
-        if (args.plan_only && run.feasible() && available)
+        if (args.plan_only && feasible && available)
         {
             if (!args.save_profile.empty()) out << "Saved reusable harvester profile: " << file_io::path_text(args.save_profile) << '\n';
             auto const& saved = args.save_plan.empty() ? args.from_plan : args.save_plan;
@@ -15308,8 +15380,10 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         << ",\"lookup_memory_per_member\":" << c.lookup_memory_per_member
         << ",\"expected_cpu_utilization\":" << json_estimate(e.cpu_utilization)
         << ",\"expected_worker_utilization\":" << json_estimate(e.worker_utilization)
-        << ",\"feasible\":" << (run.feasible() ? "true" : "false")
-        << ",\"infeasibility_reason\":" << json_string(run.infeasibility_reason())
+        << ",\"feasible\":" << (feasible ? "true" : "false")
+        << ",\"farming_feasible\":" << (run.feasible() ? "true" : "false")
+        << ",\"construction_ram\":" << (run.construction_blocked() ? "\"insufficient\"" : run.construction_ram ? "\"minimum-fits\"" : "\"unassessed\"")
+        << ",\"infeasibility_reason\":" << json_string(construction_error.empty() ? run.infeasibility_reason() : construction_error)
         << ",\"response_bound_seconds\":" << json_estimate(e.response_bound_seconds)
         << ",\"dynamic_work_seconds_per_sp\":" << json_estimate(e.dynamic_work_seconds_per_sp)
         << ",\"cpu_work_seconds_per_sp\":" << json_estimate(e.cpu_work_seconds_per_sp)
@@ -15321,7 +15395,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         << ",\"assessment_scope\":\"this-job\",\"outside_job_workload\":\"unmodeled\""
         << ",\"migration_managed\":" << (run.migration_managed ? "true" : "false")
         << ",\"fill_policy\":" << json_string(run.state.capacity_fill ? "capacity-with-joint-admission" : "saved-extent")
-        << ",\"saved_preview\":" << json_string(run.feasible() ? file_io::path_text(args.save_plan) : "")
+        << ",\"saved_preview\":" << json_string(feasible ? file_io::path_text(args.save_plan) : "")
         << ",\"saved_profile\":" << json_string(file_io::path_text(args.save_profile))
         << ",\"devices_requested\":" << json_string(args.devices)
         << ",\"profile_input\":" << json_string(profile_input)
@@ -16905,16 +16979,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             auto options = args; options.workers = count;
             auto cfg = configuration(options, d.metrics.capacity_bytes, fixed, cpu_scheduler, backend->remote_encoder());
             cfg.path_bindings = path_bindings;
-            if (devices[d.owner].nonrotating && cfg.window_bytes >= 256 * 1024) cfg.merge_inputs = 4;
-            bool const compact = args.member_storage == "compact";
-            uint64_t bytes = group_grow::Engine::memory_bytes(d.requested.params.get_k(), cfg, batch, 0, compact ? batch : 0);
             std::string_view const mode = d.saved.pending ? d.mode : args.construction;
-            if (mode == "merged") bytes = std::max(bytes, group_grow::MergeEngine::memory_bytes(d.requested.params.get_k(), cfg, batch));
-            if (mode == "staged") bytes = std::max(bytes, group_grow::StagingEngine::memory_bytes(d.requested.params.get_k(), cfg, batch));
-            if (d.scratch) bytes = std::max(bytes, group_grow::ExternalEngine::memory_bytes(d.requested.params.get_k(), cfg, *d.scratch, batch));
-            if (d.scratch && args.construction == "merged")
-                bytes = std::max(bytes, group_grow::MergeEngine::memory_bytes(d.requested.params.get_k(), cfg, batch));
-            return sum(sum(bytes, batch_metadata(batch)), use_stream_input ?
+            auto const bytes = prefetch_memory(options, d.requested, cfg, batch, devices[d.owner].nonrotating, d.scratch, mode);
+            return sum(bytes, use_stream_input ?
                 group_grow::ExternalEngine::input_memory_bytes(cfg, batch) : 0);
         };
         uint16_t const minimum = std::max(uint16_t(1), d.recover_count);
@@ -23488,7 +23555,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             grow_failpoint("replot-retirement-intent");
         }
         bool const intent = progress_for().state == ReplotRetirement::claim_intent;
-        if (intent || !replot_claim_missing(root, plot, review.farm.job_id, source_index))
+        if (intent || !replot_claim_missing(root, plot, review.farm.job_id, source_index, true))
         {
             file_io::Stat held{};
             bool const claimed = !file_io::inspect_link(file_io::native_path(root.path) / file_io::native_path(claim), &held);
@@ -23503,6 +23570,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             }
             unlink_replot_claim(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args), authorize, check_replacement);
         }
+        require(replot_claim_missing(root, plot, review.farm.job_id, source_index),
+            "a retired source or claim reappeared; preserve the new file and inspect the migration");
         save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress_for().predelete});
         record_retired(source_index);
     };
@@ -24923,7 +24992,7 @@ int run_farming(Arguments args)
             }
             if (job.policy_changed) grant_refresh_pending = false;
             renewing_grants = false;
-            if (farm->feasible() && args.plan_only && !args.save_profile.empty())
+            if (farm->feasible() && !farm->construction_blocked() && args.plan_only && !args.save_profile.empty())
             {
                 auto const profile = farming_profile(args, farm->state.config);
                 save_harvester_profile(args, false, &profile);
@@ -24935,9 +25004,14 @@ int run_farming(Arguments args)
                 if (review) ++review->evaluations;
                 farm->review = std::move(review);
             }
-            if (farm->feasible()) save_farming_review(args, job, *farm);
             forecast_farming_fill(*farm, args);
+            if (farm->feasible() && !farm->construction_blocked()) save_farming_review(args, job, *farm);
             print_farming_plan(*farm, args);
+            if (farm->construction_blocked())
+            {
+                if (args.plan_only) return 2;
+                throw std::runtime_error(farm->construction_ram->reason());
+            }
             require(farm->feasible(), "farming profile or requested extent is infeasible: " + farm->infeasibility_reason() +
                 "; inspect plan and adjust the future group size or declared harvester limits");
         }
@@ -25800,7 +25874,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
         if (args.cancelled && args.cancelled()) return result;
         validate_batch_entry(entry);
         require(entry.grouped && !entry.raw, "grouped and single-member/raw jobs must use separate manifests");
-        fs::path const path = file_io::normalized_absolute(file_io::native_path(entry.out_dir) / file_io::native_path(entry.out_name));
+        fs::path const path = publication::destination_path(file_io::native_path(entry.out_dir) / file_io::native_path(entry.out_name));
         group_grow::require_unmanaged_group_output(path);
         outputs.emplace(path, &entry);
         if (named.empty()) args.target = path;

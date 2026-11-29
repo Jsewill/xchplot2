@@ -46,11 +46,25 @@ void protocol(fs::path const& root)
     auto normal = fixture(root, "normal");
     require(same_inventory_contents(take(normal), normal.plots[0].identity) && !fs::exists(source(normal)) &&
         read(claim(normal)) == "reviewed source bytes", "claim lost the reviewed native object");
+#ifdef __linux__
+    // Replaying the rename needs its original parent as well as the claim directory.
+    auto const parent = source(normal).parent_path(), parked = parent.parent_path() / "parked";
+    fs::rename(parent, parked);
+    rejects([&] { (void)take(normal); }, "recovered a rename while its source parent was unavailable");
+    require(read(claim(normal)) == "reviewed source bytes", "unavailable source parent changed the claim");
+    fs::rename(parked, parent);
+#endif
     require(same_inventory_contents(take(normal), normal.plots[0].identity), "claim could not recover after reopen");
     rejects([&] { remove(normal, [] { throw std::runtime_error("not ready"); }); }, "unready target authorized retirement");
     require(read(claim(normal)) == "reviewed source bytes", "unready target lost the source claim");
     bool checked = false; remove(normal, [&] { checked = true; });
-    require(checked && missing(normal), "retirement missed its live gate or native deletion");
+    require(checked && replot_claim_missing(normal.roots[0], normal.plots[0], job, 0, true),
+        "retirement missed its live gate or durable deletion");
+
+    auto reused = fixture(root, "reused-public-name"); (void)take(reused);
+    write(source(reused), "unrelated new source"); remove(reused);
+    require(!replot_claim_missing(reused.roots[0], reused.plots[0], job, 0, true) && !fs::exists(claim(reused)) &&
+        read(source(reused)) == "unrelated new source", "retirement credited a reused public name or changed its contents");
 
     auto remounted = fixture(root, "prospective-device-change");
     if (file_io::has_durable_identity(remounted.roots[0].durable) && file_io::has_durable_identity(remounted.plots[0].identity.durable))

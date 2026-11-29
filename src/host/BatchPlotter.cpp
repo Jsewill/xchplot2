@@ -2408,7 +2408,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                     std::uint64_t const plot_bytes = write_plot_file_parallel(
                         full_path,
                         item.result.fragments(),
-                        item.entry);
+                        item.entry, 0, {}, opts.on_plot_visible);
 
                     ++plots_done;
                     double const completion_offset = std::chrono::duration<double>(
@@ -2794,7 +2794,7 @@ BatchResult run_batch_sharded(PendingPlots entries,
                 std::uint64_t const plot_bytes = write_plot_file_parallel(
                     job.full_path,
                     job.pipeline->fragments(),
-                    job.entry);
+                    job.entry, 0, {}, opts.on_plot_visible);
                 ++plots_written_consumer;
                 double const completion_offset = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_start).count();
@@ -3007,7 +3007,7 @@ BatchResult run_batch_pipeline_plot(PendingPlots entries,
                 std::uint64_t const plot_bytes = write_plot_file_parallel(
                     full_path,
                     frags,
-                    entry, /*thread_count=*/0);
+                    entry, 0, {}, opts.on_plot_visible);
                 ++plots_written_ct;
                 double const completion_offset = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_start).count();

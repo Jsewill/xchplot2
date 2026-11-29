@@ -219,9 +219,11 @@ Grouped construction normally appends `.partial` to the requested filename.
 When a working name exceeds the filesystem's component limit, xchplot2
 keeps it under `.xchplot2-work/<requested filename>/` on the same destination.
 Linux directories with case folding enabled also use this layout so alternate
-spellings find the same checkpoint. Resume older jobs using the spelling saved
-in their manifest. When the group is complete, xchplot2 renames it to the
-requested name without copying the data or replacing an occupied file.
+spellings find the same checkpoint, including during external construction.
+An older sibling checkpoint whose name exceeds the limit under an alternate
+spelling can require the original name from the manifest. When the group is
+complete, xchplot2 renames it to the requested name without copying the data
+or replacing an occupied file.
 `grow` also removes the final name while extending a file.
 Resume interrupted growth with `grow` on the original final path. Use the
 saved `fill` job to change its reserved outputs. Independent plot filenames
@@ -266,6 +268,10 @@ for quotes and backslashes. `out_name` must be a filename, not a path;
 relative `out_dir` paths resolve from the working directory. Blank lines
 and `#` comments are ignored. Invalid rows are rejected before plotting.
 Choose distinct paths for the manifest, plot files, and their working files.
+On a case-insensitive destination, alternate spellings of one filename
+conflict before any row starts plotting. On Linux, comparisons of ambiguous
+new names can briefly create a private directory in their destination or its
+nearest existing parent.
 Each output reserves its `.partial` checkpoint. Grouped outputs also reserve
 their `.external` checkpoint directory and `.external.retired-*` siblings.
 Leave `.xchplot2-work` for xchplot2 when choosing plot and manifest paths.
@@ -368,6 +374,15 @@ storage allowance and intended harvester. `-v` adds model assumptions and
 resource details; `--json` emits the machine-readable report. An infeasible
 layout reports its reason and exits unsuccessfully. `--help` shows the common workflow;
 `--help-all` includes recovery, tuning and shared-compute options.
+
+For CPU-only local construction with `--compute off` and an explicit RAM
+budget, a preview also checks the minimum space for one producer and one
+destination workspace. An insufficient budget returns an unsuccessful status
+even when the farming layout fits. A fresh `fill` checks that budget before
+saving its job plan. JSON reports the layout in
+`farming_feasible` and the RAM check in `construction_ram`. A value of
+`minimum-fits` leaves live headroom, scratch, and final admission to `fill`.
+GPU and remote execution, and recovery of started groups, report `unassessed`.
 
 The construction forecast estimates time through the last durable publication.
 It shows the expected remaining members, sealed commitments and any upper
@@ -888,7 +903,7 @@ Set an explicit cap to leave more memory for other applications. The operating
 system, libraries and file cache are outside that buffer model.
 
 `-j`/`--workers N` sets the shared plotting CPU budget for grouped construction.
-Native CPU generation and chunk compression draw from the same budget. Zero or
+Native CPU generation, GPU host merges and chunk compression draw from the same budget. Zero or
 omission uses the available logical CPU count. Separate plotting processes each
 have their own construction budget.
 
@@ -2027,6 +2042,8 @@ and `stage-N.building` files with their construction sidecars under
 `.xchplot2/replot-JOB/` in each relevant destination. Existing jobs retain their original top-level journals,
 `.xchplot2-replot-JOB/` artifacts and `.xchplot2-stage-JOB-N.building` paths.
 Source claims remain under `.xchplot2-retire-JOB/` in the source root.
+If a directory sync fails during retirement, resume retries it before recording
+the deletion, even when the claimed filename has already disappeared.
 Ordinary construction recovery files remain beside their output file, and
 directory locks retain their existing paths.
 Resume a direct job with `xchplot2 fill DIR`, or an exported review with
@@ -2526,7 +2543,11 @@ Both this command and `compute join --broker HOST:PORT` try saved enrollments
 at a new address before requesting membership. A moved broker can keep
 pairing disabled. The command authenticates the new address before saving it.
 An unchanged saved address can be reused while the broker is offline.
-Use `--invitation FILE` for private enrollment. To withdraw a source, use
+Use `compute plotting add-pool --invitation FILE` or `compute join FILE` to
+import a private invitation offline. If you also supply a new `--broker`
+address and authentication fails, the enrollment is saved.
+Retry with `--pool ID --broker HOST:PORT` when the broker is reachable.
+To withdraw a source, use
 `compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
 original worker. The credentials and plotter identity are retained. An explicit
 `--compute-broker HOST:PORT` on a plotting job pins that job to one broker
@@ -2731,6 +2752,9 @@ start fails, the enrollment and settings are saved. For an occupied port,
 free the port and retry the command shown, or use `compute create
 --broker-port PORT` or `compute join --background --listen HOST:PORT`
 with an available port. Include the same `--directory` for a custom setup.
+`compute create` authenticates the local broker on the requested port and
+saves an address on a listening IP family. A retry applies staged listener
+and discovery settings to the running service.
 
 Background brokers use the port and interfaces saved by `compute create`
 or `compute configure`. To update an older broker service definition that
@@ -2832,7 +2856,10 @@ local addresses for that name on the same port. Discovery advertises the
 bound routes on the selected interfaces.
 For a wildcard worker listener, registration uses a bound address on the
 interface leading to the broker, including when the two listeners use different
-address families. Use `--advertise HOST:PORT` for a separate plotting link.
+address families. If that interface has only link-local IPv6, a plotting host
+on the same link selects its own interface and checks the worker's certificate.
+Use `--advertise HOST:PORT` for a separate plotting link. On a link-local-only
+LAN with older builds, supply an advertised address scoped for the plotting host.
 
 Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
 enabled. On each machine, `compute firewall` prints commands for its saved
@@ -3382,7 +3409,9 @@ and measurements from the same workers using the same pipelines.
 Bench removes its generated files by default. `--keep` lists and retains
 completed plots in the output directory. If interrupted before a pass
 finishes, bench reports the number of plots published in that pass and exits
-with status 4. Bench always removes its temporary RAM directory. Results and
+with status 4 after cleanup. Bench also cleans up its temporary RAM directory
+and any output that became visible before its publication could be confirmed.
+If cleanup fails, it reports the affected path and exits with status 2. Results and
 time-to-fill estimates are printed to stderr. See [BENCHMARKS.md](BENCHMARKS.md)
 for the project's recorded measurements and comparison methodology.
 

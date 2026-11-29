@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace pos2gpu::cpu {
 
@@ -74,19 +75,39 @@ struct Layout {
 
 // A worker can receive fewer permits than it offered. Block sizes change at
 // powers of two, so the largest allocation need not use the most lanes.
+inline std::pair<unsigned, uint64_t> member_grant(unsigned k, unsigned threads, unsigned strength, uint64_t bytes)
+{
+    const auto max_lanes = Layout(k, threads).lanes;
+    uint64_t peak = Layout(k, 1).peak_bytes(strength);
+    for (unsigned n = 2; n <= max_lanes; ++n)
+    {
+        auto const next = std::max(peak, Layout(k, n).peak_bytes(strength));
+        if (next > bytes) return {n - 1, peak};
+        peak = next;
+    }
+    return {threads, peak};
+}
+
 inline uint64_t member_peak(unsigned k, unsigned threads = 0, unsigned strength = 2)
 {
-    const auto max_lanes = Layout(k, threads ? threads : std::numeric_limits<unsigned>::max()).lanes;
-    uint64_t peak = 0;
-    for (unsigned n = 1; n <= max_lanes; ++n)
-        peak = std::max(peak, Layout(k, n).peak_bytes(strength));
-    return peak;
+    return member_grant(k, threads ? threads : std::numeric_limits<unsigned>::max(), strength, UINT64_MAX).second;
 }
 
 // The worker also needs its thread runtime and writer/codec bookkeeping.
+inline constexpr uint64_t worker_overhead = uint64_t{128} << 20;
+
 inline uint64_t worker_peak(unsigned k, unsigned threads = 0, unsigned strength = 2)
 {
-    return member_peak(k, threads, strength) + (uint64_t{128} << 20);
+    return member_peak(k, threads, strength) + worker_overhead;
+}
+
+// Include every smaller execution team in the grant, as in member_peak.
+// Keep the one-lane requirement visible when even the smallest task cannot fit.
+inline std::pair<unsigned, uint64_t> worker_grant(unsigned k, unsigned strength, unsigned threads, uint64_t bytes)
+{
+    auto grant = member_grant(k, threads, strength, bytes - std::min(bytes, worker_overhead));
+    grant.second += worker_overhead;
+    return grant;
 }
 
 // Each observation is available host memory plus process RSS. The part of

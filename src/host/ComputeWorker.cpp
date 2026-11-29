@@ -724,13 +724,29 @@ uint64_t worker_cpu_generation_bytes(uint8_t k, uint8_t strength, unsigned threa
     (void)parameters(k, strength);
     return pos2gpu::cpu::worker_peak(k, threads, strength);
 }
-uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes, unsigned threads)
+static uint64_t cpu_task_overhead(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes)
 {
     using namespace worker_detail;
     require(members && members <= pool::max_generation_batch_members, "invalid CPU worker task membership");
-    return add(add(add(worker_cpu_generation_bytes(k, strength, threads),
-        multiply(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), members - 1)),
+    return add(add(multiply(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), members - 1),
         multiply(boundary_bytes(k), members)), transport_bytes);
+}
+uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes, unsigned threads)
+{
+    return add(cpu_task_overhead(k, strength, members, transport_bytes), worker_cpu_generation_bytes(k, strength, threads));
+}
+static pool::Resources cpu_task_grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes, uint64_t overhead)
+{
+    auto const [width, peak] = pos2gpu::cpu::worker_grant(k, strength, threads, bytes - std::min(bytes, overhead));
+    return {width, 1, add(overhead, peak), 0};
+}
+pool::Resources WorkerLocalOffer::grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes) const
+{
+    auto result = demand;
+    result.cpu_threads = std::min(result.cpu_threads, threads);
+    if (cpu_task_overhead && result.cpu_threads)
+        return cpu_task_grant(k, strength, result.cpu_threads, bytes, cpu_task_overhead);
+    return result;
 }
 
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -963,7 +979,7 @@ void fit_worker_broker_budget(WorkerConfig& config)
     if (!config.discover_brokers) return;
     require(config.max_brokers, "worker broker limit must be positive");
     auto const minimum_routes = std::max<size_t>(1, config.brokers.size() + bool(config.broker.port));
-    auto const task = add(add(worker_cpu_generation_bytes(18, 2), boundary_bytes(18)), config.max_task_bytes);
+    auto const task = worker_cpu_task_bytes(18, 2, 1, config.max_task_bytes, 1);
     while (config.max_brokers > minimum_routes &&
         add(service_overhead(config, config.max_brokers), task) > config.capacity.host_bytes) --config.max_brokers;
     require(add(service_overhead(config, config.max_brokers), task) <= config.capacity.host_bytes,
@@ -1865,10 +1881,20 @@ struct WorkerService::Impl
                 // Model a one-CPU task even while the live offer has zero
                 // lanes. Its positive demand cannot fit until CPU recovers.
                 cpu.cpu_threads = std::min(config.generation_threads, std::max(1u, capacity.cpu_threads));
-                cpu.resources = {cpu.cpu_threads, 1,
-                    add(add(worker_cpu_generation_bytes(k, strength, cpu.cpu_threads), boundary_bytes(k)), config.max_task_bytes), 0};
                 cpu.member_host_bytes = add(raw, boundary_bytes(k));
                 cpu.max_batch_members = config.max_batch_members;
+                // The broker adds retained members to a single advertised
+                // base price. Keep every fitting batch eligible, then use the
+                // remaining RAM for the widest team under that price.
+                auto const overhead = add(boundary_bytes(k), config.max_task_bytes);
+                auto const minimum = add(worker_cpu_generation_bytes(k, strength, 1), overhead);
+                auto const room = capacity.host_bytes - std::min(capacity.host_bytes, minimum);
+                auto const extra = std::min<uint64_t>(cpu.max_batch_members - 1, room / cpu.member_host_bytes);
+                cpu.resources = cpu_task_grant(k, strength, cpu.cpu_threads,
+                    capacity.host_bytes - extra * cpu.member_host_bytes, overhead);
+                // V8 advertises a CPU ceiling per worker. Execution sizes
+                // its actual team within the concrete lease's RAM and CPUs.
+                cpu.resources.cpu_threads = cpu.cpu_threads;
                 result.push_back(cpu);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
                 auto const original = gpu_profiles.find({k, strength});
@@ -2190,9 +2216,14 @@ struct WorkerService::Impl
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (admitted_context) native_credit = 0;
 #endif
-        unsigned const threads = grant ? grant->cpu_threads : std::min(config.generation_threads, current_capacity().cpu_threads);
+        auto const capacity = grant ? *grant : current_capacity();
+        unsigned threads = grant ? grant->cpu_threads : std::min(config.generation_threads, capacity.cpu_threads);
         require(threads && threads <= config.capacity.cpu_threads, "generation CPU allowance exceeds worker offer");
-        uint64_t const dynamic_peak = generation_host_bytes(k, strength, retained_members, use_gpu, prior_retained, threads);
+        auto const demand = use_gpu ? pool::Resources{threads, 1,
+            generation_host_bytes(k, strength, retained_members, true, prior_retained, threads), offered_gpu_bytes()} :
+            cpu_task_grant(k, strength, threads, capacity.host_bytes, cpu_task_overhead(k, strength, retained_members, config.max_task_bytes));
+        threads = demand.cpu_threads;
+        uint64_t const dynamic_peak = demand.host_bytes;
         if (grant && dynamic_peak > grant->host_bytes)
         {
             if (use_gpu)
@@ -2430,7 +2461,8 @@ struct WorkerService::Impl
                         throw GenerationCapacityChanged("GPU tier exceeds leased host memory");
                     GpuProducerOptions options; options.device_id = config.device; options.tier = selected->tier;
                     options.max_vram_bytes = room;
-                    options.host_threads = std::max(1u, threads - 1);
+                    // Only the pooled tier overlaps a separate output consumer.
+                    options.host_threads = selected->tier == "pool" ? std::max(1u, threads - 1) : threads;
                     options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
                     CpuWork compute(offered_cpu, scheduler.get(), cancel, threads);
                     try { gpu = std::make_unique<GpuProducer>(k, strength, options); }
@@ -2956,6 +2988,9 @@ struct WorkerService::Impl
         pool::WorkerOffer value; value.instance = instance; value.compatibility = worker_compatibility();
         value.codec_compatibility = worker_compatibility(pool::Kind::Pack); value.producer_build = worker_producer_build();
         value.endpoint = config.advertise.port ? config.advertise : listener->endpoint();
+        if (!config.advertise.port)
+            if (auto zone = value.endpoint.host.find('%'); zone != value.endpoint.host.npos && pool::numeric_host(value.endpoint.host))
+                value.endpoint.host.erase(zone);
         if (!config.server_name.empty()) value.endpoint.server_name = config.server_name;
         { std::lock_guard lock(advertisement_mutex);
           value.capacity = advertised_capacity.capacity; value.capacity_revision = advertised_capacity.revision;
@@ -3093,9 +3128,9 @@ bool WorkerService::owns(pool::Lease const& lease) const
 { return lease.worker_instance == impl_->instance && lease.task.compatibility == worker_compatibility(lease.task.kind); }
 WorkerStatus WorkerService::status() const { return impl_->status(); }
 WorkerStatus WorkerService::control(WorkerControl operation) { return impl_->control(operation); }
-WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::TlsOptions const& tls)
+WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::TlsOptions const& tls, std::string const& expected_peer)
 {
-    auto channel = pool::Channel::connect(endpoint, tls); pool::Writer request(tls.max_frame_bytes);
+    auto channel = pool::Channel::connect(endpoint, tls, expected_peer); pool::Writer request(tls.max_frame_bytes);
     request.u32(pool::protocol_version); request.u8(0); channel.send(pool::Message::Control, request.data());
     auto frame = channel.receive(); if (frame.type == pool::Message::Error) throw_worker_error(frame.payload);
     require(frame.type == pool::Message::Reply, "invalid worker control response"); pool::Reader in(frame.payload); auto value = read_worker_status(in);
@@ -3105,7 +3140,7 @@ WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::
     if (value.hardware.partition.gpu_bytes && !value.capacity.gpu_bytes)
     {
         pool::Writer detail(tls.max_frame_bytes); detail.u32(pool::protocol_version); detail.u8(status_with_gpu_recovery);
-        auto observation = pool::Channel::connect(endpoint, tls);
+        auto observation = pool::Channel::connect(endpoint, tls, value.identity);
         require(observation.peer_identity() == value.identity && observation.peer_node_id() == value.node_id,
             "worker changed during GPU status observation");
         observation.send(pool::Message::Control, detail.data()); auto reply = observation.receive();
@@ -3120,10 +3155,11 @@ WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::
     }
     return value;
 }
-WorkerStatus WorkerService::remote_control(pool::Endpoint const& endpoint, pool::TlsOptions const& tls, WorkerControl operation)
+WorkerStatus WorkerService::remote_control(pool::Endpoint const& endpoint, pool::TlsOptions const& tls, WorkerControl operation,
+                                          std::string const& expected_peer)
 {
     require(operation >= WorkerControl::Pause && operation <= WorkerControl::Resume, "invalid worker control operation");
-    auto channel = pool::Channel::connect(endpoint, tls); pool::Writer request(tls.max_frame_bytes);
+    auto channel = pool::Channel::connect(endpoint, tls, expected_peer); pool::Writer request(tls.max_frame_bytes);
     request.u32(pool::protocol_version); request.u8(uint8_t(operation)); channel.send(pool::Message::Control, request.data());
     auto frame = channel.receive(); if (frame.type == pool::Message::Error) throw_worker_error(frame.payload);
     require(frame.type == pool::Message::Reply, "invalid worker control response"); pool::Reader in(frame.payload); auto value = read_worker_status(in);
@@ -3275,11 +3311,16 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
 #endif
     const unsigned threads = std::min(impl_->config.generation_threads, std::max(1u, result.capacity.cpu_threads));
     auto const gpu_bytes = impl_->offered_gpu_bytes();
-    result.demand.host_bytes = impl_->generation_host_bytes(k, strength, members, bool(gpu_bytes),
-        result.standing_host_bytes - impl_->service_baseline, threads);
+    if (gpu_bytes)
+        result.demand = {threads, 1, impl_->generation_host_bytes(k, strength, members, true,
+            result.standing_host_bytes - impl_->service_baseline, threads), gpu_bytes};
+    else
+    {
+        result.cpu_task_overhead = cpu_task_overhead(k, strength, members, impl_->config.max_task_bytes);
+        result.demand = cpu_task_grant(k, strength, threads, result.capacity.host_bytes, result.cpu_task_overhead);
+    }
     // As with a GPU waiting for VRAM, retain the minimum RAM cost without offering a slot.
-    if (!result.capacity.cpu_threads) return result;
-    result.demand.cpu_threads = threads; result.demand.slots = 1; result.demand.gpu_bytes = gpu_bytes;
+    if (!result.capacity.cpu_threads) { result.demand.cpu_threads = result.demand.slots = 0; return result; }
     result.member_host_bytes = add(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), boundary_bytes(k));
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (impl_->gpu_recovery.load()) result.member_host_bytes = add(result.member_host_bytes, worker_gpu::header_bytes);
@@ -5171,7 +5212,8 @@ struct WorkerClient::Impl
                     throw WorkerAdmissionRejected("compute lease differs from its authenticated owner request");
                 auto tls = held->peer->route.tls; tls.deadline = std::min(tls.deadline, cancel.deadline);
                 WorkerStatus status;
-                try { status = connection->local_direct ? connection->local_service->status() : WorkerService::remote_status(lease->endpoint, tls); }
+                try { status = connection->local_direct ? connection->local_service->status() :
+                    WorkerService::remote_status(lease->endpoint, tls, lease->worker_identity); }
                 catch (pool::TransientTransport const&) { throw; }
                 catch (std::exception const& error) { throw WorkerAdmissionRejected(error.what()); }
                 if (status.identity != lease->worker_identity || status.instance != lease->worker_instance)

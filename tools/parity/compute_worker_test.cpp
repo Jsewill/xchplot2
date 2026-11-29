@@ -884,6 +884,34 @@ void network(char const* ca, char const* cert, char const* key)
         "blocked worker output retained a CPU permit");
     blocked.close();
     service.stop();
+
+    // A broker has one base RAM price per shape. A tight partition can
+    // still accept a whole batch when generation uses a narrower CPU team.
+    RunningBroker narrow_broker(broker_options);
+    options.broker = narrow_broker.server.endpoint();
+    options.capacity.cpu_threads = options.generation_threads = 4;
+    options.capacity.slots = 1;
+    options.max_batch_members = 2;
+    options.capacity.host_bytes = worker_service_baseline_bytes(options) + worker_cpu_task_bytes(18, 2, 2, options.max_task_bytes, 1);
+    options.available_resources = pool_test::fixed_resources(options.capacity);
+    WorkerService narrow_worker(options); narrow_worker.start();
+    client_options.broker = options.broker;
+    WorkerClient narrow_client(client_options);
+    require(narrow_client.generation_capacity(18, 2).batch == 2 && collect_from(narrow_client) == expected,
+        "bounded broker worker lost a fitting batch or singleton");
+    std::array<std::array<uint8_t, 32>, 2> batch{id, id};
+    next_chunk = first = 0;
+    narrow_client.contributions(18, 2, batch, [&](uint64_t ordinal, std::span<uint8_t const> bytes, uint16_t members)
+    {
+        require(ordinal == next_chunk++ && members == batch.size(), "bounded worker split a fitting generation lease");
+        size_t last = first;
+        while (last < expected.size() && expected[last] < (ordinal + 1) * range) ++last;
+        std::span<uint64_t const> region(expected.data() + first, last - first);
+        std::array<std::span<uint64_t const>, 2> copies{region, region};
+        require(std::ranges::equal(bytes, codec.encode(ordinal, {}, 0, copies)), "narrow CPU grant changed brokered output");
+        first = last;
+    });
+    require(next_chunk == PlotGroupFile::getChunkCountForK(18) && first == expected.size(), "bounded worker truncated a fitting batch");
 }
 void budget()
 {

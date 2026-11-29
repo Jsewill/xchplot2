@@ -593,15 +593,63 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
         nodes[0].stop(ipv6_broker)
         for lane in ("lan0", "lan1"):
             network.command(0, "ip", "-6", "addr", "add", "fe80::1844/64", "dev", lane, "nodad")
-        scoped = nodes[0].start("scoped-broker", "compute", "broker", "--listen", "[fe80::1844%lan0]:18448",
+        scoped_endpoint = "[fe80::1844%lan1]:18448"
+        scoped = nodes[0].start("scoped-broker", "compute", "broker", "--listen", scoped_endpoint,
                                 "--interface", "lan0", "--interface", "lan1")
-        index = json.loads(network.command(2, "ip", "-j", "link", "show", "lan0"))[0]["ifindex"]
+        index = json.loads(network.command(2, "ip", "-j", "link", "show", "lan1"))[0]["ifindex"]
         status = json.loads(nodes[2].run("compute", "status", "--json"))
         assert {item["endpoint"] for item in status["brokers"] if item["endpoint"].endswith(":18448")} == {
             f"[fe80::1844%{index}]:18448"}, status
         assert not any(item["endpoint"].endswith(":18448") for item in status["errors"]), status
-        nodes[0].stop(scoped)
         nodes[2].stop(ipv6_worker)
+        # The broker relays a wildcard worker's only address on this link.
+        # The plotting host uses a different zone and has another active NIC.
+        owner_index = json.loads(network.command(1, "ip", "-j", "link", "show", "lan1"))[0]["ifindex"]
+        assert owner_index != index
+        network.command(2, "ip", "addr", "del", "192.0.3.4/24", "dev", "lan1")
+        network.command(2, "ip", "-6", "addr", "del", "fd42:3::4/64", "dev", "lan1")
+        link = json.loads(network.command(2, "ip", "-j", "-6", "addr", "show", "dev", "lan1", "scope", "link"))
+        host = link[0]["addr_info"][0]["local"]
+        # The same address on the other link belongs to a different pool member.
+        network.command(0, "ip", "-6", "addr", "add", f"{host}/64", "dev", "lan0", "nodad")
+        alias = f"[{host}%lan0]:18452"
+        alias_broker = nodes[0].start("link-local-alias", "compute", "broker", "--listen", alias, "--discovery", "off")
+        link_worker = nodes[2].start("link-local-worker", *worker_options, "--listen", "[::]:18452",
+                                     "--broker", scoped_endpoint, "--discovery", "off")
+        nodes[1].run("compute", "configure", "--broker", scoped_endpoint, "--discovery", "off")
+        def registered_worker(port):
+            deadline = time.monotonic() + 15
+            while True:
+                status = json.loads(nodes[1].run("compute", "status", "--broker", scoped_endpoint, "--json"))
+                for broker in status["brokers"]:
+                    for record in broker["workers"]:
+                        if record["endpoint"].endswith(f":{port}") and any(
+                            w["identity"] == record["identity"] and w["instance"] == record["instance"] and w["authenticated"]
+                            for w in status["workers"]
+                        ):
+                            return record["endpoint"]
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"link-local worker did not authenticate: {status}")
+                time.sleep(0.1)
+
+        assert registered_worker(18452) == f"[{host}]:18452"
+        report = json.loads(nodes[1].run("compute", "status", "--broker", alias, "--json"))
+        assert report["brokers"][0]["endpoint"] == alias and report["brokers"][0]["authenticated"], report
+        job = nodes[1].start("link-local", *plot_options(nodes[1], "link-local"), "--compute-local", "off")
+        compare(nodes[1], nodes[1].finish(job), 1, "link-local IPv6 worker with different interface indices")
+        nodes[2].stop(link_worker)
+        nodes[0].stop(alias_broker)
+        network.command(0, "ip", "-6", "addr", "del", f"{host}/64", "dev", "lan0")
+        for port, advertised in ((18453, []), (18454, ["--advertise", f"[{host}%{owner_index}]:18454"])):
+            bound = nodes[2].start(f"scoped-worker-{port}", *worker_options, "--listen", f"[{host}%lan1]:{port}",
+                                   "--broker", scoped_endpoint, "--discovery", "off", *advertised)
+            assert registered_worker(port) == (advertised[-1] if advertised else f"[{host}]:{port}")
+            nodes[2].stop(bound)
+        nodes[0].stop(scoped)
+        network.command(2, "ip", "addr", "add", "192.0.3.4/24", "dev", "lan1")
+        network.command(2, "ip", "-6", "addr", "add", "fd42:3::4/64", "dev", "lan1", "nodad")
+        for node in nodes[1:]:
+            node.run("compute", "configure", "--broker", "auto", "--discovery", "on")
         worker = nodes[2].start("automatic-worker-restored", *worker_options)
         network.command(0, "ip", "addr", "add", "192.0.2.22/24", "dev", "lan0")
         secondary_broker = nodes[0].start("secondary-broker", "compute", "broker", "--listen", "192.0.2.22:18446")

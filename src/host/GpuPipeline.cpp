@@ -4567,6 +4567,8 @@ t3_match_entry:
         // the critical path while the GPU sits idle; overlapping them
         // halves the depth-1 wall.
         int p_t3_merge = begin_phase("T3 merge");
+        auto host_grant = cfg.reserve_host_threads ?
+            cfg.reserve_host_threads(kT3SortTiles == 4 && cfg.host_threads != 1 ? 2 : 1) : nullptr;
         if (cfg.host_threads == 1) {
             for (int t = 1; t < kT3SortTiles; ++t) {
                 std::inplace_merge(h_frags + t3_offsets[0],
@@ -4607,6 +4609,7 @@ t3_match_entry:
                                    h_frags + t3_offsets[t + 1]);
             }
         }
+        host_grant.reset();
         end_phase(p_t3_merge);
 
         if (d_frags_out_on_host) {

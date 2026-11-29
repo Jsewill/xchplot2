@@ -155,7 +155,8 @@ void verify_compute_broker(pool::PoolIdentity const& member, std::string const& 
     tls.deadline = Clock::now() + std::chrono::seconds(3);
     try { (void)pool::BrokerClient(endpoint, tls, 1).status({pool::StatusSection::Workers, 0, 1}); }
     catch (std::exception const& error)
-    { throw std::runtime_error("cannot authenticate broker " + route + " for pool " + member.pool_id + ": " + error.what()); }
+    { throw std::runtime_error("cannot authenticate broker " + route + " for pool " + member.pool_id + ": " + error.what() +
+        ". Enrollment is saved. Check the address and retry with --pool " + member.pool_id + " --broker HOST:PORT."); }
 }
 std::vector<pool::PoolIdentity> saved_compute_pools(std::filesystem::path const& directory)
 {

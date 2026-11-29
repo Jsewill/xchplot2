@@ -167,6 +167,26 @@ int main() try
     rejects([&] { FarmingMetadataDirectory metadata(invalid); }, "regular file was accepted as a metadata directory");
     fs::remove(invalid / ".xchplot2");
 #ifndef _WIN32
+    auto const shared = fixture.path / "shared", alias = fixture.path / "shared-link";
+    fs::create_directory(shared);
+    fs::create_directory_symlink(shared, alias);
+    auto const target = alias / "short.gplot", private_root = shared / ".xchplot2-work";
+    fs::create_directory(private_root);
+    fs::permissions(private_root, fs::perms::none);
+    if (!farm_metadata_detail::casefold_directory(shared)) {
+        record(shared / "short.gplot.partial");
+        publication::publish(target);
+        publication::sync_private_parent(target);
+        check(fs::is_regular_file(shared / "short.gplot") && !publication::pending(target),
+            "publication through a directory link required an unrelated private workspace");
+        publication::hide(target);
+        fs::create_symlink(shared / "unrelated", target);
+        rejects([&] { publication::publish(target); }, "publication replaced a final symlink");
+        check(fs::is_symlink(target) && fs::is_regular_file(shared / "short.gplot.partial"), "conflicting output changed");
+        fs::remove(target);
+        publication::publish(target);
+    }
+    fs::permissions(private_root, fs::perms::owner_all);
     fs::create_directory_symlink(fresh / ".xchplot2", fixture.path / "metadata-alias");
     check(farming_metadata_namespace(fixture.path / "metadata-alias" / "nested"), "canonical alias escaped reserved namespace");
     fs::remove(fixture.path / "metadata-alias");

@@ -420,6 +420,8 @@ private:
                                  PublishedTarget const* published = nullptr, ConstructionInspectionLimits const* inspection = nullptr,
                                  std::span<ConstructionPathBinding const> path_bindings = {});
     static std::string bound_path(std::string const& saved, std::span<ConstructionPathBinding const> path_bindings, bool storing = false);
+    static bool checkpoint_destination(std::string const& saved, std::string const& target,
+        std::span<ConstructionPathBinding const> bindings, std::string const& retired_token = {});
     static Inspection inspect_receipt(std::string const& path, std::string const& holder, uint64_t memory_limit_bytes,
         PublishedTarget const* published = nullptr, std::span<ConstructionPathBinding const> path_bindings = {});
     static void validate_publication(PublishedTarget const& published, Inspection const& retired);
@@ -779,14 +781,22 @@ inline ExternalEngine::Segment ExternalEngine::get_segment(std::istream& in, boo
 
 inline std::string ExternalEngine::bound_path(std::string const& saved, std::span<ConstructionPathBinding const> path_bindings, bool storing)
 {
-    auto const path = file_io::native_path(saved).lexically_normal();
+    auto comparable = [](std::string const& name) {
+        auto const native = file_io::native_path(name);
+#ifdef _WIN32
+        return pos2gpu::windows_dos_path(native).lexically_normal();
+#else
+        return native.lexically_normal();
+#endif
+    };
+    auto const path = comparable(saved);
     ConstructionPathBinding const* selected = nullptr;
     std::filesystem::path relative;
     size_t depth = 0;
     for (auto const& binding : path_bindings)
     {
-        auto const root = file_io::native_path(storing ? binding.current_root : binding.saved_root).lexically_normal();
-        require(file_io::native_path(binding.saved_root).is_absolute() && file_io::native_path(binding.current_root).is_absolute(),
+        auto const root = comparable(storing ? binding.current_root : binding.saved_root);
+        require(file_io::is_absolute_path(file_io::native_path(binding.saved_root)) && file_io::is_absolute_path(file_io::native_path(binding.current_root)),
             "external path binding roots must be absolute");
         auto const suffix = path.lexically_relative(root);
         if (suffix.empty() || suffix.is_absolute() || *suffix.begin() == "..") continue;
@@ -800,7 +810,28 @@ inline std::string ExternalEngine::bound_path(std::string const& saved, std::spa
     require(!selected->directory_identity.empty() && farming_directory_identity(file_io::native_path(selected->current_root)) == selected->directory_identity,
         "external path rebinding requires the original persistent directory identity");
     auto const root = file_io::native_path(storing ? selected->saved_root : selected->current_root);
+#ifdef _WIN32
+    if (pos2gpu::windows_namespace_path(root))
+        return file_io::path_text(relative == "." ? root : root / relative);
+#endif
     return file_io::path_text((root / relative).lexically_normal());
+}
+inline bool ExternalEngine::checkpoint_destination(std::string const& saved, std::string const& target,
+    std::span<ConstructionPathBinding const> bindings, std::string const& retired_token)
+{
+    if (saved == target) return true;
+    auto const bound = bound_path(saved, bindings);
+    if (bound == target) return true;
+    auto const left = file_io::native_path(bound), right = file_io::native_path(target);
+    if (!file_io::is_absolute_path(left) || left != left.lexically_normal() ||
+        !publication::same_entry(file_io::resolved_path(left.parent_path()), right.parent_path())) return false;
+    if (left.filename() == right.filename()) return true;
+    // The final plot can still be hidden or already have its sealed farming
+    // name. Its owned checkpoint directory gives both spellings a native key.
+    auto checkpoint = [&](auto const& name) {
+        return file_io::native_path(retired_token.empty() ? publication::external(name) : publication::retired(name, retired_token));
+    };
+    return publication::same_entry(checkpoint(left), checkpoint(right));
 }
 inline ExternalEngine::FileIdentity ExternalEngine::file_identity(std::string const& path, bool directory)
 {
@@ -1356,8 +1387,7 @@ inline void ExternalEngine::load()
     CheckpointInput in(std::string_view(record).substr(65));
     auto const checkpoint_header = read_checkpoint_header(in); bool const durable = checkpoint_header.durable;
     producer_build_ = checkpoint_header.identity.producer_build; legacy_checkpoint_ = checkpoint_header.legacy;
-    auto const recorded_target = get_string(in); bool const rebinding = recorded_target != path_;
-    require(!rebinding || bound_path(recorded_target, config_.path_bindings) == path_, "external checkpoint destination mismatch");
+    require(checkpoint_destination(get_string(in), path_, config_.path_bindings), "external checkpoint destination mismatch");
     token_ = get_string(in); require(token_.size() == 64, "invalid external ownership token");
     auto const saved_target = get<FileIdentity>(in); if (durable) target_identity_ = get_native_identity(in);
     require(bind_identity(publication::path(path_), false, saved_target, target_identity_) == target_, "external destination inode changed");
@@ -1553,7 +1583,7 @@ inline void ExternalEngine::load()
         auto const candidate_header = read_checkpoint_header(candidate, false, true); bool const durable = candidate_header.durable;
         if (candidate_header.identity.format.empty()) continue;
         auto const candidate_target = get_string(candidate);
-        if ((candidate_target == path_ || bound_path(candidate_target, config_.path_bindings) == path_) &&
+        if (checkpoint_destination(candidate_target, path_, config_.path_bindings) &&
             get_string(candidate) == token_ && checkpoint_scope(candidate, durable, path_, work_, file_io::path_text(entry.path())))
         {
             check_checkpoint_header(candidate_header);
@@ -1590,7 +1620,7 @@ inline void ExternalEngine::validate_runs() const
 }
 inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalConfig external,
                                      bool resume, std::optional<Identity> initial)
-    : path_(file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)))), work_(publication::external(path_)),
+    : path_(file_io::path_text(publication::destination_path(file_io::native_path(path)))), work_(publication::external(path_)),
       config_(config), external_(std::move(external))
 {
     require(config_.window_bytes >= sizeof(Header) && config_.codec_bytes && config_.checkpoint_bytes && config_.workers &&
@@ -4101,7 +4131,7 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
                                                             std::span<ConstructionPathBinding const> path_bindings)
 {
     using namespace external_detail;
-    std::string const target = file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)));
+    std::string const target = file_io::path_text(publication::destination_path(file_io::native_path(path)));
     require(!published || retired, "published aliases cannot recover active external construction");
     auto const current = published ? published->path : publication::path(target);
     std::optional<InspectionBinding> binding;
@@ -4130,11 +4160,12 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
     CheckpointInput in(std::string_view(record).substr(65));
     if (inspection) inspection->check();
     auto const checkpoint_header = read_checkpoint_header(in); bool const durable = checkpoint_header.durable;
-    auto const recorded_target = get_string(in); bool const rebinding = recorded_target != target;
-    require(!rebinding || bound_path(recorded_target, path_bindings) == target, "external checkpoint destination mismatch");
+    auto const recorded_target = get_string(in);
     auto const token = get_string(in);
-    require(token.size() == 64 && (!retired || work == publication::retired(file_io::native_path(target), token)),
+    require(replot_digest(token) && (!retired || publication::same_entry(file_io::native_path(work),
+        file_io::native_path(publication::retired(file_io::native_path(target), token)))),
         "retired external directory name does not match its ownership record");
+    require(checkpoint_destination(recorded_target, target, path_bindings, retired ? token : std::string{}), "external checkpoint destination mismatch");
     auto const target_owner = get<FileIdentity>(in); auto const target_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
     (void)bind_identity(current, false, target_owner, target_native);
     auto const work_owner = get<FileIdentity>(in); auto const work_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
@@ -4444,7 +4475,7 @@ inline std::string ExternalEngine::checkpoint_path(std::string const& work, std:
         auto const checkpoint_header = read_checkpoint_header(in, false, true); bool const durable = checkpoint_header.durable;
         if (checkpoint_header.identity.format.empty()) continue;
         auto const recorded_target = get_string(in);
-        if (recorded_target != target && bound_path(recorded_target, path_bindings) != target) continue;
+        if (!checkpoint_destination(recorded_target, target, path_bindings)) continue;
         (void)get_string(in);
         if (checkpoint_scope(in, durable, target, work, file_io::path_text(entry.path())))
         {
@@ -4539,8 +4570,8 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_retired_published(std:
         require(parent_memory < memory_limit_bytes, "published external parent authority exceeds inspection memory budget");
         memory_limit_bytes -= parent_memory;
     }
-    require(actual.is_absolute() && actual == actual.lexically_normal() && actual != file_io::native_path(target) &&
-        (actual.parent_path() == original_parent || published.parent) &&
+    require(file_io::is_absolute_path(actual) && actual == actual.lexically_normal() && actual != file_io::native_path(target) &&
+        (published.parent || publication::same_entry(actual.parent_path(), original_parent)) &&
         publication::retired_holder(file_io::native_path(target), file_io::native_path(holder)) && file_identity(holder, true).inode,
         "published external alias is outside its original target directory");
     std::optional<external_detail::Descriptor> parent_pin;
@@ -4627,9 +4658,10 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_receipt(std::string co
     CheckpointInput in(std::string_view(record).substr(65));
     auto const checkpoint_header = read_checkpoint_header(in, true); bool const durable = checkpoint_header.durable;
     auto const recorded_target = get_string(in);
-    require(recorded_target == path || bound_path(recorded_target, path_bindings) == path, "retired external receipt destination mismatch");
-    auto const token = get_string(in); require(token.size() == 64 && holder == publication::retired(file_io::native_path(path), token),
+    auto const token = get_string(in); require(replot_digest(token) && publication::same_entry(file_io::native_path(holder),
+        file_io::native_path(publication::retired(file_io::native_path(path), token))),
         "retired external receipt name mismatch");
+    require(checkpoint_destination(recorded_target, path, path_bindings, token), "retired external receipt destination mismatch");
     auto const saved_owner = get<FileIdentity>(in); auto const owner_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
     auto const saved_target = get<FileIdentity>(in); auto const target_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
     auto const saved_parent = get<FileIdentity>(in); auto const parent_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};

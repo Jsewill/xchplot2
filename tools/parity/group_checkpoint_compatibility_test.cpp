@@ -320,6 +320,28 @@ void retired_compatibility(fs::path const& root, fs::path const& producer, std::
 }
 void external_rebinding(fs::path const& root, fs::path const& producer, std::vector<uint8_t> const& expected)
 {
+#ifdef __linux__
+    auto const folded = root / "casefold"; fs::create_directory(folded);
+    farm::inventory_detail::Handle directory(::open(folded.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    int flags = 0;
+    if (!::ioctl(directory.fd, FS_IOC_GETFLAGS, &flags)) {
+        flags |= FS_CASEFOLD_FL;
+        if (!::ioctl(directory.fd, FS_IOC_SETFLAGS, &flags)) {
+            for (auto const* boundary : {"external-initialized-before-checkpoint", "external-pack-initialized-after-checkpoint"}) {
+                auto const target = folded / (std::string("MeadowK-") + boundary);
+                auto const alias = folded / (std::string("meadowK-") + boundary);
+                require(child(producer, {"--produce", "external", target.string()}, boundary) == 86,
+                    "case-folded checkpoint fixture missed its recovery boundary");
+                auto const before = snapshot(folded);
+                require(inspect("external", alias).checkpoint && snapshot(folded) == before,
+                    "alternate filename spelling changed the checkpoint during inspection");
+                complete("external", alias, true);
+                require(fs::equivalent(target, alias) && contents(alias) == expected,
+                    "case-folded recovery changed the external group");
+            }
+        }
+    }
+#endif
     auto at_boundary = [](std::string const& boundary, auto operation)
     {
         auto const pid = ::fork(); require(pid >= 0, "cannot fork rebound checkpoint fixture");

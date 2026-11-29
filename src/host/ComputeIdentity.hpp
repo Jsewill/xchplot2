@@ -35,7 +35,16 @@ struct ComputeDefaults
     bool idle_only = false; // A join can narrow this machine-wide lending policy.
     bool plotting_source = false; // This pool can supply workers to plotting jobs started here.
     PairingPolicy broker_policy = PairingPolicy::Open, join_policy = PairingPolicy::Open;
+    std::string local_broker_host() const;
     bool operator==(ComputeDefaults const&) const = default;
+};
+struct BrokerListener
+{
+    Endpoint endpoint;
+    bool discovery;
+    std::vector<std::string> interfaces;
+    bool matches(ComputeDefaults const& defaults) const
+    { return endpoint.port == defaults.broker_port && discovery == defaults.discovery && interfaces == defaults.interfaces; }
 };
 struct PoolIdentity
 {
@@ -71,17 +80,18 @@ public:
     enum class Role { Controller, Service };
     ServiceStart(std::filesystem::path const& directory, std::string const& service, Role, bool legacy_broker = false);
     static bool legacy_broker_requested(std::filesystem::path const& directory);
+    static std::optional<BrokerListener> running_broker(std::filesystem::path const& directory);
     ServiceStart(ServiceStart const&) = delete;
     ServiceStart& operator=(ServiceStart const&) = delete;
     ~ServiceStart();
     // Pending, ready (empty), or the service's startup error.
     std::optional<std::string> result() const;
-    void ready();
+    void ready(std::optional<BrokerListener> broker = {});
     void failed(std::string const& error) noexcept;
 private:
     void report(std::string const& outcome);
-    std::filesystem::path path_;
-    std::string ready_name_, attempt_;
+    std::filesystem::path path_, endpoint_path_;
+    std::string service_, attempt_;
     std::shared_ptr<void> command_, ready_;
     Role role_;
     bool reported_ = false;
@@ -104,6 +114,7 @@ std::vector<PoolIdentity> additional_enrollments(std::filesystem::path const& di
 std::vector<PoolIdentity> additional_plotting_pools(std::filesystem::path const& directory, std::vector<PoolEnrollmentIssue>&);
 void set_plotting_source(PoolIdentity const& primary, PoolIdentity const& member, bool enabled);
 void configure_pool(PoolIdentity const&, ComputeDefaults const&);
+void configure_local_broker(PoolIdentity const&, BrokerListener const&, bool select);
 PairingPolicy saved_broker_policy(PoolIdentity const&);
 void configure_broker_policy(PoolIdentity const&, PairingPolicy);
 void validate_compute_defaults(ComputeDefaults const&);

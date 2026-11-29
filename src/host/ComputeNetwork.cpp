@@ -794,7 +794,36 @@ Channel::~Channel() = default;
 Channel::Channel(Channel&&) noexcept = default;
 Channel& Channel::operator=(Channel&&) noexcept = default;
 Channel Channel::connect(Endpoint const& endpoint, TlsOptions const& options, std::string const& expected_peer, Deadline connect_deadline)
-{ return connect_impl(endpoint, options, expected_peer, connect_deadline, false); }
+{
+    in6_addr address{};
+    if (expected_peer.empty() || ::inet_pton(AF_INET6, endpoint.host.c_str(), &address) != 1 || !IN6_IS_ADDR_LINKLOCAL(&address))
+        return connect_impl(endpoint, options, expected_peer, connect_deadline, false);
+
+    // A broker can relay a worker's link-local address, but only the owner
+    // knows its own zone indices. The same address can exist on several links.
+    auto const until = std::min(operation_deadline(options), connect_deadline);
+    initialize_sockets();
+    std::vector<unsigned> zones;
+    visit_interface_addresses([&](auto const& item, sockaddr const* local)
+    {
+        if (!local || local->sa_family != AF_INET6 ||
+            !IN6_IS_ADDR_LINKLOCAL(&reinterpret_cast<sockaddr_in6 const*>(local)->sin6_addr)) return false;
+#ifdef _WIN32
+        unsigned index = item.OperStatus == IfOperStatusUp ? item.Ipv6IfIndex : 0;
+#else
+        unsigned index = (item.ifa_flags & IFF_UP) ? ::if_nametoindex(item.ifa_name) : 0;
+#endif
+        if (index && std::find(zones.begin(), zones.end(), index) == zones.end()) zones.push_back(index);
+        return false;
+    });
+    for (size_t i = 0; i < zones.size(); ++i)
+    {
+        auto route = endpoint; route.host += '%' + std::to_string(zones[i]);
+        try { return connect_impl(route, options, expected_peer, route_deadline(until, zones.size() - i), false); }
+        catch (std::runtime_error const&) { if (i + 1 == zones.size()) throw; }
+    }
+    throw TransientTransport("no active IPv6 link for the registered worker");
+}
 Channel Channel::connect_pairing(Endpoint const& endpoint, std::string const& pool, Deadline deadline)
 {
     TlsOptions options; options.deadline = deadline; options.timeout_ms = 3000; options.max_frame_bytes = pairing_reply_limit;
@@ -1231,7 +1260,14 @@ std::string Listener::route_address(Endpoint const& peer, Deadline until) const
                 [&](auto const& endpoint) { return endpoint.host == host || endpoint.host == wildcard; });
         };
         auto source = socket_local_address(socket);
-        if (!source.empty() && bound(source) && allowed_interface(socket, impl_->options)) return source;
+        std::string link_local;
+        if (!source.empty() && bound(source) && allowed_interface(socket, impl_->options))
+        {
+            auto zone = source.find('%');
+            if (zone == source.npos) return source;
+            // The worker's zone has no meaning on the host consuming its lease.
+            link_local = source.substr(0, zone);
+        }
         // The control connection and the data listener can use different
         // families. Only advertise another address belonging to the same link.
         auto name = [](auto const& item)
@@ -1243,7 +1279,7 @@ std::string Listener::route_address(Endpoint const& peer, Deadline until) const
 #endif
         };
         std::string outgoing, address;
-        if (!socket_interface(socket, [&](auto const& item, int) { outgoing = name(item); return true; })) return address;
+        if (!socket_interface(socket, [&](auto const& item, int) { outgoing = name(item); return true; })) return link_local;
         visit_interface_addresses([&](auto const& item, sockaddr const* ip)
         {
             if (!ip || outgoing != name(item) || (ip->sa_family != AF_INET && ip->sa_family != AF_INET6) ||
@@ -1257,9 +1293,16 @@ std::string Listener::route_address(Endpoint const& peer, Deadline until) const
 #endif
             auto host = numeric_address(local, index);
             if (host.empty() || !bound(host)) return false;
-            address = std::move(host); return true;
+            if (auto zone = host.find('%'); zone != host.npos)
+            {
+                if (link_local.empty()) link_local = host.substr(0, zone);
+                return false;
+            }
+            bool const same_family = (source.find(':') == source.npos) == (ip->sa_family == AF_INET);
+            if (same_family || address.empty()) address = std::move(host);
+            return same_family;
         });
-        return address;
+        return address.empty() ? link_local : address;
     });
 }
 } // namespace group_grow::pool

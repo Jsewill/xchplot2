@@ -49,6 +49,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <sstream>
 #include <stdexcept>
@@ -809,9 +810,15 @@ std::string prepare_tmpfs_scratch(std::uintmax_t bytes)
     return {};
 }
 
+struct BenchFile {
+    std::filesystem::path path;
+    std::optional<group_grow::file_io::Stat> published;
+    bool ready = false;
+};
+
 struct BenchMeasurement {
     pos2gpu::BatchResult result;
-    std::vector<std::filesystem::path> paths;
+    std::map<std::string, BenchFile> files;
     std::vector<std::uint64_t> plot_sizes;
     pos2gpu::BenchStats stats;   // per-worker + aggregate; see BenchStats.hpp
     double rate_tib_s = 0.0;
@@ -828,10 +835,10 @@ struct BenchMeasurement {
 void analyze_bench_run(BenchMeasurement& out, std::size_t warmup_per_worker)
 {
     auto const& res = out.result;
-    out.plot_sizes.reserve(out.paths.size());
-    for (auto const& p : out.paths) {
-        out.plot_sizes.push_back(
-            static_cast<std::uint64_t>(std::filesystem::file_size(p)));
+    out.plot_sizes.reserve(out.files.size());
+    for (auto const& [name, file] : out.files) {
+        if (file.ready) out.plot_sizes.push_back(
+            static_cast<std::uint64_t>(std::filesystem::file_size(pos2gpu::private_storage_path(file.path))));
     }
 
     if (out.plot_sizes.size() != res.plots_written) {
@@ -1082,18 +1089,35 @@ std::vector<pos2gpu::BatchEntry> build_bench_entries(
     return entries;
 }
 
-std::size_t finish_bench_files(std::vector<std::filesystem::path>& paths, bool keep)
+bool finish_bench_files(BenchMeasurement& pass, bool keep)
 {
-    std::size_t removed = 0;
-    for (auto const& p : paths) {
-        std::error_code ec;
-        if (!keep) std::filesystem::remove(p, ec);
-        else if (std::filesystem::exists(p, ec))
-            std::fprintf(stderr, "[bench] kept %s\n", p.string().c_str());
-        else ++removed;
+    namespace io = group_grow::file_io;
+    bool ok = true;
+    for (auto const& [name, file] : pass.files) {
+        if (!file.published) continue;
+        auto const path = io::path_text(file.path);
+        io::Stat current{};
+        if (io::inspect_link(file.path, &current, io::FileUse::ordinary)) {
+            if (errno == ENOENT) continue;
+            std::fprintf(stderr, "[bench] cannot inspect %s: %s\n", path.c_str(), std::strerror(errno));
+        } else if (!io::is_regular(current.st_mode) || !io::same_file(*file.published, current) ||
+                   file.published->st_size != current.st_size ||
+                   file.published->st_mtim.tv_sec != current.st_mtim.tv_sec ||
+                   file.published->st_mtim.tv_nsec != current.st_mtim.tv_nsec) {
+            std::fprintf(stderr, "[bench] preserving changed output: %s\n", path.c_str());
+        } else if (keep && file.ready) {
+            std::fprintf(stderr, "[bench] kept %s\n", path.c_str());
+            continue;
+        } else {
+            std::error_code error;
+            std::filesystem::remove(pos2gpu::private_storage_path(file.path), error);
+            if (!error) continue;
+            std::fprintf(stderr, "[bench] cannot remove %s: %s\n", path.c_str(), error.message().c_str());
+        }
+        ok = false;
     }
-    paths.clear();
-    return removed;
+    if (ok) pass.files.clear();
+    return ok;
 }
 
 bool run_bench_pass(
@@ -1106,11 +1130,17 @@ bool run_bench_pass(
     pos2gpu::BatchOptions run_opts = opts;
     run_opts.skip_existing = false;
     run_opts.continue_on_error = false;
-    pass.paths.reserve(entries.size());
+    namespace io = group_grow::file_io;
+    for (auto const& entry : entries)
+        pass.files.emplace(entry.out_name, BenchFile{io::native_path(entry.out_dir) / io::native_path(entry.out_name), {}, false});
     std::mutex paths_mutex;
+    run_opts.on_plot_visible = [&](pos2gpu::BatchEntry const& entry, io::Stat const& file) {
+        std::lock_guard lock(paths_mutex);
+        pass.files.at(entry.out_name).published = file;
+    };
     run_opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
         std::lock_guard lock(paths_mutex);
-        pass.paths.push_back(std::filesystem::path(entry.out_dir) / entry.out_name);
+        pass.files.at(entry.out_name).ready = true;
     };
     // A benchmark is exactly where a VRAM regression should be caught, so the
     // watchdog's check is fatal here by default: if a tier's real peak exceeds
@@ -1829,15 +1859,22 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             // could be timed without a disk; "keeping" them means pinning 10-30
             // GiB of RAM until reboot, which is not what anyone means by --keep.
             // The e2e set on the real disk is the one worth keeping.
+            bool ok = finish_bench_files(e2e, keep);
+            if (!finish_bench_files(compute, keep && tmpfs_scratch.empty())) ok = false;
             if (!tmpfs_scratch.empty()) {
                 std::error_code ec;
-                std::filesystem::remove_all(tmpfs_scratch, ec);
+                std::filesystem::remove(pos2gpu::private_storage_path(group_grow::file_io::native_path(tmpfs_scratch)), ec);
+                if (ec) {
+                    std::fprintf(stderr, "[bench] cannot remove %s: %s\n", tmpfs_scratch.c_str(), ec.message().c_str());
+                    ok = false;
+                } else {
+                    if (keep && compute.result.plots_written)
+                        std::fprintf(stderr, "[bench] note: %zu compute-only plot(s) not kept — they "
+                            "were written to RAM and would have held it until reboot\n", compute.result.plots_written);
+                    tmpfs_scratch.clear();
+                }
             }
-            finish_bench_files(e2e.paths, keep);
-            auto const dropped = finish_bench_files(compute.paths, keep);
-            if (dropped && !tmpfs_scratch.empty())
-                std::fprintf(stderr, "[bench] note: %zu compute-only plot(s) not kept — they "
-                    "were written to RAM and would have held it until reboot\n", dropped);
+            return ok;
         };
 
         try {
@@ -1864,8 +1901,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
 
             if (!run_bench_pass(e2e, k, strength, testnet, plot_count, out_dir, opts, warmup_per_worker)) {
-                sweep();
-                return 4;
+                return sweep() ? 4 : 2;
             }
 
             std::size_t const ran = e2e.stats.workers.size();
@@ -1966,8 +2002,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     }
                 }
                 if (!run_bench_pass(compute, k, strength, testnet, plot_count, compute_dir, compute_opts, warmup_per_worker)) {
-                    sweep();
-                    return 4;
+                    return sweep() ? 4 : 2;
                 }
                 print_bench_measurement("compute-only", compute, k, opts.verbose,
                                         compute_label.c_str());
@@ -2005,7 +2040,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 
             // Delete before measuring free space so the fill estimate
             // isn't reduced by the bench's own just-written output.
-            sweep();
+            if (!sweep()) return 2;
 
             double const fill_bytes = (target_size_tib > 0.0)
                 ? target_size_tib * kTibBytes
@@ -2052,8 +2087,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             return 0;
         } catch (std::exception const& e) {
-            sweep();
             std::cerr << "[bench] FAILED: " << e.what() << "\n";
+            sweep();
             return 2;
         }
     }

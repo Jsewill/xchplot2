@@ -431,7 +431,8 @@ size_t write_plot_file_parallel(
     std::span<uint64_t const> t3_fragments,
     BatchEntry const& entry,
     unsigned thread_count,
-    std::function<void()> const& check_cancelled)
+    std::function<void()> const& check_cancelled,
+    PlotVisibleCallback const& on_visible)
 {
     validate_batch_entry(entry);
     check_gpu_output();
@@ -572,7 +573,8 @@ size_t write_plot_file_parallel(
         auto const bytes = group_index.asBytes();
         write(bytes.data(), bytes.size());
     }
-    temporary.sync_and_close();
+    io::Stat written{};
+    temporary.sync_and_close(on_visible ? &written : nullptr);
 
     // Serialize ordinary replacements in this process. Grow and other
     // processes use the native file lock, including across final -> .partial.
@@ -601,6 +603,7 @@ size_t write_plot_file_parallel(
         throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
     temporary.renamed = true;
     publish_lock.unlock();
+    if (on_visible) on_visible(entry, written);
 #ifndef _WIN32
     // Windows rename_file already publishes with write-through.
     io::sync_and_close(std::exchange(directory_lock.fd, -1), parent, "plot publication directory");

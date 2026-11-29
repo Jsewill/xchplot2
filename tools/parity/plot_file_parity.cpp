@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -178,19 +179,23 @@ bool file_safety(bool raw)
     namespace io = group_grow::file_io;
     io::Stat original{}, kept{};
     if (io::inspect_link(path, &original, io::FileUse::ordinary)) return false;
-    auto const partial_prefix = path.filename().string() + ".partial.";
+    auto filenames = [&] {
+        std::set<std::filesystem::path> names;
+        for (auto const& file : std::filesystem::directory_iterator(dir)) names.insert(file.path());
+        return names;
+    };
+    auto const before = filenames();
     try {
         pos2gpu::write_plot_file_parallel(path.string(), fragments, entry, 1, [&] {
             for (auto const& file : std::filesystem::directory_iterator(dir))
-                if (file.path().filename().string().starts_with(partial_prefix) &&
-                    file.file_size() == std::filesystem::file_size(path))
+                if (!before.contains(file.path()) && std::filesystem::is_regular_file(file.symlink_status()) &&
+                    file.file_size() == static_cast<std::uintmax_t>(original.st_size))
                     throw pos2gpu::PlotInterrupted{};
         });
         return false;
     } catch (pos2gpu::PlotInterrupted const&) {}
     if (io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
-    for (auto const& file : std::filesystem::directory_iterator(dir))
-        if (file.path().filename().string().starts_with(partial_prefix)) return false;
+    if (filenames() != before) return false;
     std::ifstream in(victim);
     std::string sentinel; std::getline(in, sentinel);
     if (sentinel != "preserve me" || std::filesystem::is_symlink(path)) return false;

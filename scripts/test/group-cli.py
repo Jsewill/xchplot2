@@ -574,6 +574,27 @@ def check_farm_guided_plans(run, command, verify, root):
     directory.mkdir()
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    admission = [directory, "--compute", "off", "--backend", "cpu", "--workers", 1,
+                 "--construction", "incremental", "--group-members", 1, "--max-groups", 1,
+                 "--max-total-members", 1, "--leave-free", 0, "--window-bytes", "64K"]
+    for k, cap, space in ((18, "16M", "64M"), (28, "160M", "4G")):
+        bounded = [*admission, "-k", k, "-M", cap, "--capacity-bytes", space]
+        for action in (("plan",), ("fill", "--plan-only")):
+            plan = json.loads(run(*action, *bounded, "--json", code=2).stdout)
+            assert plan["farming_feasible"] and not plan["feasible"] and plan["construction_ram"] == "insufficient", plan
+            assert "--max-host-ram" in plan["infeasibility_reason"]
+        assert "construction is blocked" in run("plan", *bounded, "-v", code=2).stdout
+    fits = json.loads(run("plan", *admission, "-k", 18, "-M", "512M", "--capacity-bytes", "64M", "--json").stdout)
+    assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
+    assert not list(directory.iterdir())
+    blocked_fill = root / "raw construction RAM"
+    blocked_fill.mkdir()
+    raw = [blocked_fill, *admission[1:], "-k", 18, "--member-storage", "raw", "--capacity-bytes", "64M",
+           "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
+    result = run("fill", *raw, "-M", "16M", "--quiet", code=2)
+    assert "--max-host-ram" in result.stderr and not list(blocked_fill.rglob("grow-farm.plan*"))
+    run("fill", *raw, "-M", "512M", "--quiet")
+    verify(next(blocked_fill.glob("*.gplot")))
     check_farm_scratch_recovery(run, verify, root, runtime)
     limits = ["-k", 18, "--group-members", 2, "--collection", 0, "--max-groups", 2,
               "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
@@ -3213,7 +3234,7 @@ def check_replot(binary, root, reference=None):
     def command(*args):
         return replot_command(binary, *args)
 
-    def run(*args, code=0, point=None, sync_fault=None):
+    def run(*args, code=0, point=None, sync_fault=None, sync_absent=False):
         nonlocal counter
         env = dict(os.environ)
         env.pop("XCHPLOT2_GROW_FAILPOINT", None)
@@ -3222,6 +3243,8 @@ def check_replot(binary, root, reference=None):
         if sync_fault:
             parent, plot = sync_fault
             env.update(sync_probe, SYNC_DIRECTORY=str(parent), SYNC_PLOT=str(plot), SYNC_FAIL="1")
+            if sync_absent:
+                env["SYNC_ABSENT"] = "1"
         result = subprocess.run(command(*args),
                                 capture_output=True, text=True, encoding="utf-8", env=env, timeout=180)
         counter += 1
@@ -4332,6 +4355,10 @@ def check_replot(binary, root, reference=None):
     flags()
     run(*execute, point="replot-source-renamed", code=86)
     assert not source.exists()
+    if sync_probe:
+        claim, = farm.glob(".xchplot2-retire-*/source-*")
+        failed = run(*execute, code=2, sync_fault=(claim.parent, claim))
+        assert "cannot sync retirement claim" in failed.stderr and digest(claim) == source_hash, failed
     run(*execute, point="replot-retirement-claimed", code=86)
     claimed_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
     assert claimed_status["active_sources"][0]["current_native_observation"] == "exact-claimed-object-present"
@@ -4376,7 +4403,18 @@ def check_replot(binary, root, reference=None):
     run(*execute, code=2)
     assert any(p.is_file() and digest(p) == source_hash for p in claims), "network refusal removed the claimed source"
     flags()
-    for point in ("replot-source-unlinked", "replot-receipt-synced", "replot-handoff-all-staged",
+    if sync_probe:
+        reviewed_status = ("plan", "--status", "--from-plan", successor_file, "--json")
+        before = json.loads(run(*reviewed_status).stdout)
+        for _ in range(2):
+            failed = run(*execute, code=2, sync_fault=(claim.parent, claim), sync_absent=True)
+            assert "sync retired source directory" in failed.stderr and not source.exists() and not claim.exists(), failed
+            status = json.loads(run(*reviewed_status).stdout)
+            assert status["journal_digest"] == before["journal_digest"] and status["completed_retirements"] == 0
+            assert digest(final) == replacement_hash
+    else:
+        run(*execute, point="replot-source-unlinked", code=86)
+    for point in ("replot-receipt-synced", "replot-handoff-all-staged",
                   "replot-handoff-one-published", "replot-handoff-complete"):
         run(*execute, point=point, code=86)
         assert digest(final) == replacement_hash

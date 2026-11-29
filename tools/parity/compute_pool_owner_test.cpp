@@ -1270,6 +1270,33 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     require(choice.device == 0 && choice.grant.cpu_threads == 3, "a peer blocked by RAM reduced the only useful CPU grant");
 
     {
+        constexpr uint64_t transport = 81920;
+        auto const baseline = WorkerService::controller_bytes;
+        auto const limit = worker_cpu_task_bytes(20, 2, 2, transport, 4);
+        PrivateLocalSchedule schedule(24, baseline + limit);
+        auto& offer = schedule.devices.emplace_back().offer;
+        offer.capacity = {24, 1, limit, 0}; offer.standing_host_bytes = baseline;
+        auto grant = [&](uint8_t k, unsigned members)
+        {
+            auto const full = worker_cpu_task_bytes(k, 2, members, transport, 24);
+            offer.demand = {24, 1, full, 0};
+            offer.cpu_task_overhead = full - worker_cpu_generation_bytes(k, 2, 24);
+            auto const choice = schedule.choose({k, 2, members, pool::GenerationOutput::Packed}, now, schedule.host_bytes);
+            require(choice.device == 0 && choice.grant.host_bytes <= limit &&
+                choice.grant.host_bytes == worker_cpu_task_bytes(k, 2, members, transport, choice.grant.cpu_threads),
+                "private CPU admission charged another shape or thread width");
+            return choice.grant.cpu_threads;
+        };
+        auto const small = grant(18, 1), large = grant(20, 2);
+        require(small == 24 && large < small && grant(20, 2) == large && grant(18, 1) == small,
+            "private CPU width depended on an earlier task or lost a fitting wider grant");
+        (void)grant(20, 2);
+        schedule.host_bytes = baseline + worker_cpu_task_bytes(20, 2, 2, transport, 1) - 1;
+        require(!schedule.choose({20, 2, 2, pool::GenerationOutput::Packed}, now, schedule.host_bytes).possible,
+            "private CPU admission offered a batch below its one-lane RAM cost");
+    }
+
+    {
         WorkerConfig config; config.capacity = {1, 1, uint64_t(256) << 20, 0}; config.max_batch_members = 1;
         std::atomic<unsigned> cpus{0};
         config.available_resources = [&](uint32_t)

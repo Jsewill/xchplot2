@@ -1208,6 +1208,24 @@ static void replace_private(fs::path const& path, std::string const& encoded)
 }
 static void write_profile(PoolIdentity const& pool, ComputeDefaults const& defaults)
 { replace_private(pool.directory / "profile", profile(pool.name, pool.node_id, defaults)); }
+std::string ComputeDefaults::local_broker_host() const
+{
+    for (auto host : {"127.0.0.1", "::1"})
+        if (broker == endpoint_text({host, broker_port})) return host;
+    return {};
+}
+void configure_local_broker(PoolIdentity const& pool, BrokerListener const& listener, bool select)
+{
+    PoolLock lock(pool.directory);
+    auto current = read_profile(pool.directory);
+    bool const matches = current.node_id == pool.node_id && listener.matches(current.defaults);
+    if (!select && (!matches || current.defaults.local_broker_host().empty())) return;
+    require(matches, "saved broker settings changed during startup; retry compute create");
+    auto address = endpoint_text(listener.endpoint);
+    if (current.defaults.broker == address) return;
+    current.defaults.broker = std::move(address);
+    write_profile(current, current.defaults);
+}
 void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
 {
     PoolLock lock(pool.directory);
@@ -1286,7 +1304,7 @@ static bool pending_start(std::string_view request)
 { return request.size() == 64 && request.find_first_not_of("0123456789abcdef") == request.npos; }
 ServiceStart::ServiceStart(fs::path const& directory, std::string const& service, Role role, bool legacy_broker) :
     path_(directory / (service + (legacy_broker ? "-legacy-startup" : "-startup"))),
-    ready_name_(service + (legacy_broker ? "-legacy-ready.lock" : "-ready.lock")), role_(role)
+    service_(service + (legacy_broker ? "-legacy" : "")), role_(role)
 {
     if (role == Role::Controller)
     {
@@ -1305,6 +1323,27 @@ ServiceStart::ServiceStart(fs::path const& directory, std::string const& service
 }
 bool ServiceStart::legacy_broker_requested(fs::path const& directory)
 { return pending_start(read_private(directory / "broker-legacy-startup", true)); }
+std::optional<BrokerListener> ServiceStart::running_broker(fs::path const& directory)
+{
+    PoolLock lock(directory);
+    for (std::string const service : {"broker", "broker-legacy"})
+    {
+        auto record = read_private(directory / (service + "-endpoint"), true);
+        if (record.empty() || PoolLock(directory, (service + "-ready.lock").c_str(), false).held) continue;
+        std::istringstream input(record);
+        BrokerListener broker; std::string address;
+        require(bool(input >> address >> broker.discovery), "invalid running broker listener");
+        broker.endpoint = parse_endpoint(address);
+        while (input >> std::ws && !input.eof())
+        {
+            std::string name;
+            require(bool(input >> std::quoted(name)), "invalid running broker interface");
+            broker.interfaces.push_back(std::move(name));
+        }
+        return broker;
+    }
+    return {};
+}
 void ServiceStart::report(std::string const& outcome)
 {
     if (reported_) return;
@@ -1313,13 +1352,22 @@ void ServiceStart::report(std::string const& outcome)
         replace_private(path_, request + ' ' + outcome);
     reported_ = true;
 }
-void ServiceStart::ready()
+void ServiceStart::ready(std::optional<BrokerListener> broker)
 {
     // The OS releases readiness on exit, including a crash. An already
     // running service need not poll the profile for future start requests.
     PoolLock lock(path_.parent_path());
-    auto ready = std::make_shared<PoolLock>(path_.parent_path(), ready_name_.c_str(), false);
+    auto ready = std::make_shared<PoolLock>(path_.parent_path(), (service_ + "-ready.lock").c_str(), false);
     require(ready->held, "another instance of this compute service is already running");
+    if (broker)
+    {
+        std::ostringstream record;
+        record << endpoint_text(broker->endpoint) << ' ' << broker->discovery << '\n';
+        for (auto const& name : broker->interfaces) record << std::quoted(name) << '\n';
+        auto endpoint = path_.parent_path() / (service_ + "-endpoint");
+        replace_private(endpoint, record.str());
+        endpoint_path_ = std::move(endpoint);
+    }
     report("ready");
     ready_ = std::move(ready);
 }
@@ -1344,14 +1392,19 @@ std::optional<std::string> ServiceStart::result() const
     // Older worker executables used a receipt without a diagnostic.
     if (record == attempt_ + " failed") return "check the worker service log";
     require(record == attempt_, "compute service startup request changed");
-    if (!PoolLock(path_.parent_path(), ready_name_.c_str(), false).held) return "";
+    if (!PoolLock(path_.parent_path(), (service_ + "-ready.lock").c_str(), false).held) return "";
     return {};
 }
 ServiceStart::~ServiceStart()
 {
     try
     {
-        if (role_ == Role::Service) { failed("service exited before confirming startup"); return; }
+        if (role_ == Role::Service)
+        {
+            failed("service exited before confirming startup");
+            if (ready_ && !endpoint_path_.empty()) { PoolLock lock(path_.parent_path()); remove_file(endpoint_path_); }
+            return;
+        }
         PoolLock lock(path_.parent_path());
         if (read_private(path_, true).starts_with(attempt_)) remove_file(path_);
     }

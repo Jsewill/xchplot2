@@ -504,7 +504,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     auto enrollment = primary ? primary->defaults : pool::ComputeDefaults{};
     enrollment.worker_pool.clear(); enrollment.worker_arguments.clear();
     enrollment.worker_lifetime = Lifetime::Stopped; enrollment.plotting_source = false;
-    enrollment.broker = route;
+    enrollment.broker = options.invitation.empty() ? route : "";
     if (!primary && options.background) enrollment.worker_port = 18445;
     enrollment = pos2gpu::configured_compute_defaults(enrollment, options.settings);
     bool const saved = primary && options.invitation.empty() && !options.tui && options.selector.empty() && route.empty();

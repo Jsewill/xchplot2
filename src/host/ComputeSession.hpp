@@ -42,6 +42,9 @@ public:
     explicit AdditionalPlottingPools(std::filesystem::path directory, bool all_enrollments = false);
     ~AdditionalPlottingPools();
     std::vector<group_grow::pool::OwnerBrokerRoute> brokers();
+    std::vector<group_grow::pool::OwnerBrokerRoute> plotting_brokers(group_grow::pool::Endpoint const& primary_endpoint = {},
+        bool host_broker = false, group_grow::pool::PoolIdentity const* initial = nullptr,
+        group_grow::pool::ComputeDiscovery const* discovery = nullptr);
     std::optional<group_grow::pool::PoolIdentity> const& primary() const;
     std::vector<group_grow::pool::PoolIdentity> const& members() const;
     std::vector<group_grow::pool::PoolEnrollmentIssue> const& issues() const;

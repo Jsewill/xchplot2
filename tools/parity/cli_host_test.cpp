@@ -24,6 +24,10 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
@@ -520,10 +524,98 @@ int main(int argc, char** argv)
     // A saved job round-trips empty memos and quoted paths, is private, and
     // cannot be replaced by another job (including concurrent publishers).
     pos2gpu::BatchEntry entry;
-    entry.k = 18; entry.out_dir = (dir / "space and \"quote\"").string();
+    entry.k = 18;
+#ifdef _WIN32
+    // The manifest quotes whitespace and escapes the native path separators.
+    entry.out_dir = (dir / "space and 'quote'").string();
+#else
+    entry.out_dir = (dir / "space and \"quote\"").string();
+#endif
     entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, 0, 0);
     entry.out_name = "plot with spaces.gplot";
     auto const saved = dir / "saved.tsv";
+#ifdef _WIN32
+    {
+        auto const directory = dir / "case-sensitive batch";
+        std::filesystem::create_directory(directory);
+        auto handle = ::CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        assert(handle != INVALID_HANDLE_VALUE);
+        FILE_CASE_SENSITIVE_INFO sensitive{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+        bool const enabled = ::SetFileInformationByHandle(handle, FILE_INFO_BY_HANDLE_CLASS(23), &sensitive, sizeof(sensitive));
+        ::CloseHandle(handle);
+        if (enabled) {
+            auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
+            a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
+            pos2gpu::check_unique_batch_outputs({a, b});
+            put(directory / a.out_name, "first");
+            assert(!std::filesystem::exists(directory / b.out_name));
+        }
+    }
+#endif
+#ifdef __linux__
+    {
+        auto const directory = dir / "batch-names";
+        std::filesystem::create_directory(directory);
+        int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        assert(fd >= 0);
+        int flags = 0;
+        bool const supports_flags = !::ioctl(fd, FS_IOC_GETFLAGS, &flags);
+        if (supports_flags && !(flags & FS_CASEFOLD_FL)) {
+            auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
+            a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
+            pos2gpu::check_unique_batch_outputs({a, b});
+        }
+        flags |= FS_CASEFOLD_FL;
+        bool const folded = supports_flags && !::ioctl(fd, FS_IOC_SETFLAGS, &flags);
+        assert(!::close(fd));
+        if (folded) {
+            auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
+            auto rejects = [&] {
+                try { pos2gpu::check_unique_batch_outputs({a, b}); }
+                catch (std::invalid_argument const&) { return true; }
+                return false;
+            };
+            a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
+            assert(rejects());
+            a.out_name = "Café-K"; b.out_name = "Café-K.PARTIAL";
+            assert(rejects());
+            a.grouped = b.grouped = true; b.out_name = "café-k.EXTERNAL.RETIRED-plot";
+            assert(rejects());
+            b.out_dir = (directory / "café-k").string(); b.out_name = "child";
+            assert(rejects());
+            b.out_dir = directory.string(); b.out_name = "Cafè-K";
+            pos2gpu::check_unique_batch_outputs({a, b});
+            assert(std::filesystem::is_empty(directory));
+
+            auto const child = directory / "Birch";
+            std::filesystem::create_directory(child);
+            int const child_fd = ::open(child.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            assert(child_fd >= 0 && !::ioctl(child_fd, FS_IOC_GETFLAGS, &flags));
+            flags &= ~FS_CASEFOLD_FL;
+            if (!::ioctl(child_fd, FS_IOC_SETFLAGS, &flags)) {
+                a.out_dir = child.string(); b.out_dir = (directory / "birch").string();
+                a.out_name = b.out_name = "Same.gplot";
+                assert(rejects());
+                b.out_name = "same.gplot";
+                pos2gpu::check_unique_batch_outputs({a, b});
+            }
+            assert(!::close(child_fd) && std::filesystem::is_empty(child));
+
+            auto const restricted = directory / "search-only";
+            std::filesystem::create_directory(restricted);
+            assert(!::chmod(restricted.c_str(), 0333));
+            a.out_dir = (restricted / "Oak").string(); b.out_dir = (restricted / "OAK").string();
+            a.out_name = b.out_name = "Same.gplot";
+            assert(rejects());
+            pos2gpu::check_unique_batch_outputs({a});
+            b.out_dir = (restricted / "oak" / ".XCHPLOT2-WORK" / "SAME.GPLOT").string();
+            b.out_name = "EXTERNAL";
+            assert(rejects());
+            assert(!::chmod(restricted.c_str(), 0700) && std::filesystem::is_empty(restricted));
+        }
+    }
+#endif
     // Neither spelling has an existing first path component. Resolve both
     // against the same working directory before comparing the manifest rows.
     for (bool grouped : {false, true}) {
@@ -580,7 +672,10 @@ int main(int argc, char** argv)
     assert(pos2gpu::parse_manifest(saved.string()) == std::vector{entry});
 #ifdef _WIN32
     std::filesystem::path const unc(L"\\\\server\\share\\plots"), native_unc(L"\\\\?\\UNC\\server\\share\\plots");
-    assert(group_grow::file_io::normalized_absolute(unc).native() == unc.native() &&
+    assert(group_grow::file_io::is_absolute_path(unc) && group_grow::file_io::is_absolute_path(native_unc) &&
+        group_grow::file_io::is_absolute_path(std::filesystem::path(L"\\\\?\\" + dir.native())) &&
+        !group_grow::file_io::is_absolute_path(L"C:relative") && !group_grow::file_io::is_absolute_path(L"\\local") &&
+        group_grow::file_io::normalized_absolute(unc).native() == unc.native() &&
         group_grow::file_io::normalized_absolute(native_unc).native() == native_unc.native() &&
         pos2gpu::windows_dos_path(native_unc).native() == unc.native());
     PSID owner = nullptr;

@@ -11,6 +11,7 @@
 #include <iostream>
 #include <map>
 #include <set>
+#include <tuple>
 #include <thread>
 
 namespace
@@ -414,9 +415,11 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     struct Error { std::string endpoint, role, message; };
     std::vector<Error> errors;
     auto tls = identity->tls; tls.max_frame_bytes = 65536; tls.timeout_ms = std::min(timeout, 1000u);
-    std::vector<pool::OwnerBrokerRoute> broker_routes, worker_routes;
+    struct WorkerRoute { pool::Endpoint endpoint; pool::TlsOptions tls; std::string pool_id, identity, instance; };
+    std::vector<WorkerRoute> worker_routes;
+    std::vector<pool::OwnerBrokerRoute> broker_routes;
     for (auto& endpoint : brokers) broker_routes.push_back({std::move(endpoint), tls, {}, identity->pool_id});
-    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, {}, identity->pool_id});
+    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, identity->pool_id, {}, {}});
     if (additional)
     {
         for (auto route : additional->brokers())
@@ -545,7 +548,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 for (auto const& worker : value.workers) if (worker_routes.size() < 256)
                 {
                     auto worker_endpoint = worker.endpoint; worker_endpoint.server_name = endpoint.server_name;
-                    worker_routes.push_back({std::move(worker_endpoint), route.tls, {}, route.pool_id});
+                    worker_routes.push_back({std::move(worker_endpoint), route.tls, route.pool_id, worker.identity, worker.instance});
                 }
             if (json) { if (comma) std::cout << ','; comma = true; broker_json(value, route.pool_id); }
             else
@@ -556,19 +559,21 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "broker", error.what()}); }
     }
-    std::set<std::pair<std::string, std::string>> seen_workers, live_workers; comma = false;
+    std::set<std::tuple<std::string, std::string, std::string>> seen_workers;
+    std::set<std::pair<std::string, std::string>> live_workers; comma = false;
     if (json) std::cout << "],\"workers\":[";
     for (size_t i = 0; i < worker_routes.size(); ++i)
     {
         auto const& route = worker_routes[i];
         auto const& endpoint = route.endpoint;
-        if (!seen_workers.emplace(route.pool_id, pool::endpoint_text(endpoint)).second) continue;
+        if (live_workers.contains({route.identity, route.instance}) ||
+            !seen_workers.emplace(route.pool_id, pool::endpoint_text(endpoint), route.identity).second) continue;
         if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "worker", "status time budget exhausted"}); continue; }
         try
         {
             auto bounded = route.tls;
             bounded.deadline = pool::route_deadline(deadline, worker_routes.size() - i);
-            auto value = group_grow::WorkerService::remote_status(endpoint, bounded);
+            auto value = group_grow::WorkerService::remote_status(endpoint, bounded, route.identity);
             auto const worker = std::pair{value.identity, value.instance};
             if (live_workers.contains(worker)) continue;
             if (control)
@@ -577,7 +582,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 { if (explicit_workers) throw std::invalid_argument("this worker belongs to another machine"); continue; }
                 auto action = command == "pause" ? group_grow::WorkerControl::Pause : command == "drain" ?
                     group_grow::WorkerControl::Drain : group_grow::WorkerControl::Resume;
-                value = group_grow::WorkerService::remote_control(endpoint, bounded, action); ++changed;
+                value = group_grow::WorkerService::remote_control(endpoint, bounded, action, value.identity); ++changed;
             }
             live_workers.insert(worker); ++authenticated;
             if (json) { if (comma) std::cout << ','; comma = true; worker_json(endpoint, value, route.pool_id); }

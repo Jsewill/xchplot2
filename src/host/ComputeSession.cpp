@@ -174,6 +174,14 @@ struct AdditionalPlottingPools::Impl
     std::vector<pool::PoolIdentity> members;
     std::vector<pool::PoolEnrollmentIssue> issues;
     std::map<std::vector<std::string>, std::unique_ptr<pool::ComputeDiscovery>> browsers;
+    pool::ComputeDiscovery& browser(std::vector<std::string> const& interfaces)
+    {
+        auto found = browsers.find(interfaces);
+        if (found != browsers.end()) return *found->second;
+        pool::DiscoveryOptions options; options.interfaces = interfaces;
+        auto added = browsers.emplace(interfaces, std::make_unique<pool::ComputeDiscovery>(std::move(options)));
+        return *added.first->second;
+    }
     void refresh()
     {
         auto const now = Clock::now();
@@ -198,12 +206,10 @@ struct AdditionalPlottingPools::Impl
             { issues.push_back({member.pool_id, "expired compute enrollment"}); continue; }
             if (!member.defaults.discovery) continue;
             auto const& interfaces = member.defaults.interfaces;
-            if (needed.insert(interfaces).second && !browsers.contains(interfaces))
-            {
-                pool::DiscoveryOptions options; options.interfaces = interfaces;
-                browsers.emplace(interfaces, std::make_unique<pool::ComputeDiscovery>(std::move(options)));
-            }
+            needed.insert(interfaces); browser(interfaces);
         }
+        if (primary && primary->defaults.plotting_source && primary->defaults.discovery &&
+            !primary->certificate_expired && !primary->authority_expired) needed.insert(primary->defaults.interfaces);
         std::erase_if(browsers, [&](auto const& item) { return !needed.contains(item.first); });
     }
 };
@@ -810,11 +816,11 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
     return result;
 }
 
-static std::vector<pool::OwnerBrokerRoute> plotting_brokers(AdditionalPlottingPools& additional,
-    pool::ComputeDiscovery const* discovery, pool::Endpoint const& primary_endpoint = {}, bool host_broker = false)
+std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::plotting_brokers(pool::Endpoint const& primary_endpoint,
+    bool host_broker, pool::PoolIdentity const* initial, pool::ComputeDiscovery const* discovery)
 {
-    auto routes = additional.brokers();
-    auto const& primary = additional.primary();
+    auto routes = brokers();
+    auto const& primary = impl_->primary;
     if (!primary || !primary->defaults.plotting_source || primary->certificate_expired || primary->authority_expired) return routes;
     bool includes_primary = host_broker;
     if (host_broker) routes.insert(routes.begin(), {primary_endpoint, primary->tls, {}, primary->pool_id});
@@ -824,15 +830,20 @@ static std::vector<pool::OwnerBrokerRoute> plotting_brokers(AdditionalPlottingPo
         includes_primary |= endpoint == primary_endpoint;
         routes.insert(routes.begin(), {std::move(endpoint), primary->tls, {}, primary->pool_id});
     }
-    if (discovery && primary->defaults.discovery)
+    if (primary->defaults.discovery)
     {
+        // Keep the job's bound service and advertisements on their original
+        // interfaces. Owner discovery follows the current plotting enrollment.
+        if (!discovery || !initial || initial->pool_id != primary->pool_id || initial->defaults.interfaces != primary->defaults.interfaces)
+            discovery = &impl_->browser(primary->defaults.interfaces);
         bool const local = primary_endpoint.host == "127.0.0.1" || primary_endpoint.host == "::1" || primary_endpoint.host == "localhost";
         for (auto const& service : discovery->services())
         {
-            if (service.role != "broker") continue;
+            if (service.role != "broker" || service.pool_id != primary->pool_id) continue;
             if (includes_primary && service.endpoint.port == primary_endpoint.port && (service.endpoint.host == primary_endpoint.host ||
                 (local && service.instance.starts_with(primary->node_id + '-')))) continue;
-            routes.push_back({service.endpoint, primary->tls, service.instance, primary->pool_id});
+            auto endpoint = service.endpoint; endpoint.server_name = primary->server_name;
+            routes.push_back({std::move(endpoint), primary->tls, service.instance, primary->pool_id});
         }
     }
     return routes;
@@ -843,18 +854,14 @@ bool selected_plotting_worker_available(GroupOptions const& args, std::set<std::
     using Clock = std::chrono::steady_clock;
     auto const deadline = Clock::now() + std::chrono::seconds(2);
     AdditionalPlottingPools additional(std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
-    auto const& primary = additional.primary();
-    std::unique_ptr<pool::ComputeDiscovery> discovery;
-    if (primary && primary->defaults.plotting_source && primary->defaults.discovery &&
-        !primary->certificate_expired && !primary->authority_expired)
-        discovery = std::make_unique<pool::ComputeDiscovery>(discovery_options(*primary));
-    if (discovery || additional.browsing())
+    auto routes = additional.plotting_brokers();
+    if (additional.browsing())
     {
         auto const until = Clock::now() + std::chrono::seconds(1);
         while (Clock::now() < until && !(args.cancelled && args.cancelled()))
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        routes = additional.plotting_brokers();
     }
-    auto routes = plotting_brokers(additional, discovery.get());
     for (size_t i = 0; i < routes.size(); ++i)
     {
         auto& route = routes[i];
@@ -935,10 +942,10 @@ struct ComputeSession::Impl
             // Larger dedicated pools can configure their own registry bounds.
             options.max_connections = 32; options.max_workers = 16; options.max_owners = 32; options.max_tasks = 1024;
             broker = std::make_unique<pool::BrokerServer>(std::move(options));
-            auto address = broker->endpoint();
+            auto address = broker->local_endpoint();
             broker_thread = std::jthread([this](std::stop_token token)
             { std::stop_callback stop(token, [this] { stopping.store(true); }); broker->serve(stopping); });
-            args.pool_broker = pool::endpoint_text({"127.0.0.1", address.port});
+            args.pool_broker = pool::endpoint_text(address);
             if (identity.defaults.discovery)
             {
                 auto discover = discovery_options(identity);
@@ -969,7 +976,7 @@ struct ComputeSession::Impl
     {
         std::lock_guard lock(owner_routes_mutex);
         if (!additional) additional.emplace(identity.directory);
-        return plotting_brokers(*additional, discovery.get(), primary_endpoint, bool(broker));
+        return additional->plotting_brokers(primary_endpoint, bool(broker), &identity, discovery.get());
     }
     ~Impl()
     {

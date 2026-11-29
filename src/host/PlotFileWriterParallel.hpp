@@ -26,6 +26,7 @@
 namespace pos2gpu {
 
 struct BatchEntry;
+using PlotVisibleCallback = std::function<void(BatchEntry const&, group_grow::file_io::Stat const&)>;
 std::array<uint8_t, 32> plot_id_for_group(
     std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection);
 // Bounded header/chunk-index validation. An optional pre-validation file
@@ -52,7 +53,8 @@ size_t write_plot_file_parallel(
     std::span<uint64_t const> t3_fragments,
     BatchEntry const& entry,
     unsigned thread_count = 0,
-    std::function<void()> const& check_cancelled = {});
+    std::function<void()> const& check_cancelled = {},
+    PlotVisibleCallback const& on_visible = {});
 
 // Construct the shared compression pool NOW, on the calling thread.
 //

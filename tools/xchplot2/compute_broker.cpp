@@ -196,7 +196,14 @@ int run_broker(int argc, char** argv, std::optional<group_grow::pool::ServiceSta
         if (allow_pairing) std::cout << "Enrollment policy: " << group_grow::pool::pairing_policy_name(group_grow::pool::saved_broker_policy(*identity)) << '\n';
         std::cout << std::flush;
     }
-    server.serve(stopping, [&] { if (startup) startup->ready(); }); return 0;
+    server.serve(stopping, [&]
+    {
+        if (!startup) return;
+        group_grow::pool::BrokerListener listener{server.local_endpoint(), discover, interfaces};
+        if (identity && identity->can_invite) group_grow::pool::configure_local_broker(*identity, listener, false);
+        startup->ready(std::move(listener));
+    });
+    return 0;
 }
 } // namespace
 #ifdef XCHPLOT2_GROUP_COMMANDS

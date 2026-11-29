@@ -43,9 +43,11 @@ def publication_sync_environment(out):
     library = out / "publication-sync.so"
     source = r"""
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -55,9 +57,12 @@ static _Thread_local int synced_for_close = -1;
 int fsync(int fd)
 {
     struct stat directory, held, plot;
-    if (fstat(fd, &held) || !S_ISDIR(held.st_mode) ||
-        stat(getenv("SYNC_DIRECTORY"), &directory) || directory.st_dev != held.st_dev || directory.st_ino != held.st_ino ||
-        stat(getenv("SYNC_PLOT"), &plot) || !S_ISREG(plot.st_mode))
+    const char *parent = getenv("SYNC_DIRECTORY"), *path = getenv("SYNC_PLOT");
+    if (!parent || !path || fstat(fd, &held) || !S_ISDIR(held.st_mode) ||
+        stat(parent, &directory) || directory.st_dev != held.st_dev || directory.st_ino != held.st_ino)
+        return syscall(SYS_fsync, fd);
+    int present = stat(path, &plot);
+    if (getenv("SYNC_ABSENT") ? (!present || errno != ENOENT) : (present || !S_ISREG(plot.st_mode)))
         return syscall(SYS_fsync, fd);
     static const char marker[] = "observed plot directory sync\n";
     (void)write(STDERR_FILENO, marker, sizeof(marker) - 1);
@@ -82,8 +87,17 @@ int close(int fd)
     }
     return result;
 }
+
+int remove(const char *path)
+{
+    const char *directory = getenv("BENCH_REMOVE_FAULT");
+    if (directory && !strncmp(path, directory, strlen(directory)) &&
+        !strncmp(path + strlen(directory), "/bench-", 7)) { errno = EROFS; return -1; }
+    int (*original)(const char *) = dlsym(RTLD_NEXT, "remove");
+    return original(path);
+}
 """
-    subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", library],
+    subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", library, "-ldl"],
                    input=source, text=True, check=True, capture_output=True)
     # LD_PRELOAD splits paths at spaces. The suite deliberately uses a
     # destination with spaces and non-ASCII characters.
@@ -96,6 +110,21 @@ def check_publication_sync(binary, out, farmer):
     if not preload:
         return
     probe = dict(os.environ, **preload)
+    bench = out / "bench cleanup"
+    bench.mkdir()
+    unrelated = bench / "unrelated"
+    unrelated.write_bytes(b"preserve")
+    command = [binary, "bench", "--config", os.devnull, "--devices", "cpu", "--cpu-workers", "1",
+               "--warmup", "0", "-k", "18", "-n", "1", "-o", bench, "--no-progress", "--json"]
+    for keep in ([], ["--keep"]):
+        failed = subprocess.run([*command, *keep], env=dict(probe, SYNC_DIRECTORY=str(bench), SYNC_PLOT=str(unrelated), SYNC_FAIL="1"),
+                                capture_output=True, text=True, timeout=90)
+        assert failed.returncode == 2 and not failed.stdout and "plot publication directory" in failed.stderr, failed
+        assert list(bench.iterdir()) == [unrelated] and unrelated.read_bytes() == b"preserve"
+    failed = subprocess.run(command, env=dict(probe, BENCH_REMOVE_FAULT=str(bench)), capture_output=True, text=True, timeout=90)
+    retained, = bench.glob("bench-*.gplot")
+    assert failed.returncode == 2 and not failed.stdout and "cannot remove " + str(retained) in failed.stderr, failed
+    assert unrelated.read_bytes() == b"preserve"
     def stamp(path):
         info = path.stat()
         return (info.st_ino, info.st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
@@ -221,8 +250,9 @@ def check_publication_sync(binary, out, farmer):
 
 
 def check_bench_interruption(binary, out, cancel_signal):
-    for keep, pass_number in ((False, 1), (True, 1), (True, 2)):
-        destination = out / f"bench é-{keep}-{pass_number}"
+    for keep, pass_number, mutation in ((False, 1, None), (True, 1, None), (True, 2, None),
+                                        (False, 1, "replace"), (False, 1, "rewrite")):
+        destination = out / f"bench é-{keep}-{pass_number}-{mutation}"
         destination.mkdir()
         unrelated = destination / "unrelated.gplot"
         unrelated.write_bytes(b"preserve")
@@ -241,6 +271,24 @@ def check_bench_interruption(binary, out, cancel_signal):
                 while path.read_text(encoding="utf-8", errors="replace").count(" plot 0 done: ") < pass_number:
                     assert process.poll() is None and time.monotonic() < deadline, path.read_text(encoding="utf-8")
                     time.sleep(0.01)
+                if mutation:
+                    name = next(line.rsplit(" done: ", 1)[1] for line in path.read_text(encoding="utf-8").splitlines()
+                                if " done: bench-" in line)
+                    changed = destination / name
+                    marker = b"preserve changed file"
+                    if mutation == "replace":
+                        changed.rename(out / "saved benchmark plot")
+                        changed.write_bytes(marker)
+                    else:
+                        before = changed.stat()
+                        with changed.open("r+b") as plot:
+                            plot.write(marker)
+                        # Keep the integer second as well as the object and length.
+                        offset = 100_000_000 if before.st_mtime_ns % 1_000_000_000 < 500_000_000 else -100_000_000
+                        os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns + offset))
+                        after = changed.stat()
+                        assert os.path.samestat(before, after) and after.st_size == before.st_size
+                        assert after.st_mtime_ns == before.st_mtime_ns + offset
                 process.send_signal(cancel_signal)
                 stdout, _ = process.communicate(timeout=180)
             finally:
@@ -248,14 +296,20 @@ def check_bench_interruption(binary, out, cancel_signal):
                     process.kill()
                     process.wait()
         detail = path.read_text(encoding="utf-8")
-        assert process.returncode == 4 and not stdout and "[bench] interrupted after " in detail, detail
+        assert process.returncode == (2 if mutation else 4) and not stdout and "[bench] interrupted after " in detail, detail
         assert "[bench] FAILED" not in detail and unrelated.read_bytes() == b"preserve", detail
         completed = [line.rsplit(" done: ", 1)[1] for line in detail.splitlines() if " done: bench-" in line]
         assert (pass_number - 1) * count < len(completed) < pass_number * count, completed
         expected = completed[:count] if pass_number == 2 and "compute+cache uses" not in detail else completed
         kept = [Path(line.removeprefix("[bench] kept ")) for line in detail.splitlines() if line.startswith("[bench] kept ")]
         assert set(kept) == {destination / name for name in expected if keep}, detail
-        assert set(destination.iterdir()) == {unrelated, *kept}, detail
+        remaining = {unrelated, *kept}
+        if mutation:
+            assert "[bench] preserving changed output: " + str(changed) in detail, detail
+            with changed.open("rb") as plot:
+                assert plot.read(len(marker)) == marker
+            remaining.add(changed)
+        assert set(destination.iterdir()) == remaining, detail
 
 
 def check_publication_paths(binary, out, row, common):

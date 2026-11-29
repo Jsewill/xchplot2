@@ -2387,6 +2387,15 @@ struct BrokerServer::Impl
 BrokerServer::BrokerServer(BrokerOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
 BrokerServer::~BrokerServer() = default;
 Endpoint BrokerServer::endpoint() const { return impl_->listener.endpoint(); }
+Endpoint BrokerServer::local_endpoint() const
+{
+    auto const bound = bound_endpoints();
+    auto ipv4 = std::find_if(bound.begin(), bound.end(), [](auto const& e) { return e.host == "0.0.0.0"; });
+    auto local = ipv4 == bound.end() ? bound.front() : *ipv4;
+    if (local.host == "::") local.host = "::1";
+    else if (local.host == "0.0.0.0") local.host = "127.0.0.1";
+    return local;
+}
 std::vector<Endpoint> BrokerServer::bound_endpoints() const { return impl_->listener.bound_endpoints(); }
 void BrokerServer::serve_once()
 {

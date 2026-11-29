@@ -43,6 +43,30 @@ inline size_t component_limit(fs::path directory)
 inline fs::path work_directory(fs::path const& target)
 { return target.parent_path() / farm_metadata_detail::group_work_directory / target.filename(); }
 
+inline fs::path destination_path(fs::path const& target)
+{
+    auto const name = file_io::normalized_absolute(target);
+    return file_io::resolved_path(name.parent_path()) / name.filename();
+}
+
+// Compare an existing directory entry without following a final symlink.
+// The parent and the native entry together bind a name to this destination.
+inline bool same_entry(fs::path const& left, fs::path const& right)
+{
+    if (left == right) return true;
+    file_io::Stat a{}, b{};
+    return !file_io::inspect_link(left, &a) && !file_io::inspect_link(right, &b) &&
+        file_io::same_file(a, b) && (file_io::is_directory(a.st_mode) ||
+            (file_io::is_regular(a.st_mode) && a.st_nlink == 1));
+}
+
+inline bool traditional_sibling(fs::path const& target, std::string_view suffix)
+{
+    auto const parent = target.parent_path();
+    return target.filename().native().size() + suffix.size() <= component_limit(parent) &&
+        !farm_metadata_detail::casefold_directory(parent);
+}
+
 inline std::optional<farm::inventory_detail::RootHandle> private_child(farm::inventory_detail::RootHandle const& owner,
     fs::path const& name, bool create)
 {
@@ -73,6 +97,7 @@ inline std::optional<farm::inventory_detail::RootHandle> pin_work_directory(fs::
 
 inline void sync_private_parent(fs::path const& target)
 {
+    if (traditional_sibling(target, ".partial")) return;
     if (auto pin = pin_work_directory(target, false))
     {
         auto const held = farm::inventory_detail::stat(pin->handle);
@@ -83,7 +108,6 @@ inline void sync_private_parent(fs::path const& target)
     }
 }
 
-#ifdef __linux__
 // ASCII characters retain their order under Unicode decomposition and case
 // folding. A literal ASCII mismatch at either end, or an ASCII subsequence
 // that cannot fit an all-ASCII name, rules out an unrelated legacy file.
@@ -111,8 +135,6 @@ inline bool possible_case_alias(std::string_view a, std::string_view b)
     }
     return !a.empty() || b.empty();
 }
-#endif
-
 inline std::optional<std::string> existing_sibling(fs::path const& target, std::string_view suffix,
     std::string_view private_name, file_io::Stat& info, file_io::FileUse use = file_io::FileUse::group)
 {
@@ -125,6 +147,10 @@ inline std::optional<std::string> existing_sibling(fs::path const& target, std::
     if (old && target.filename().native().size() + suffix.size() > 255) too_long = true;
 #endif
     require(!old || old_error == ENOENT || too_long, "cannot inspect group working file: " + ordinary);
+    // A short sibling on a case-sensitive directory never uses the private
+    // namespace, which can belong to another user in a shared destination.
+    if (!too_long && traditional_sibling(target, suffix))
+        return old ? std::nullopt : std::optional(ordinary);
 #ifdef __linux__
     // A different spelling on a case-folded volume may exceed NAME_MAX
     // even though a traditional checkpoint of the original spelling fits.
@@ -188,13 +214,11 @@ inline std::optional<std::string> existing_sibling(fs::path const& target, std::
 }
 
 inline std::string sibling(fs::path const& target, std::string_view suffix, std::string_view private_name,
-                           bool create = false)
+                           bool create = false, file_io::FileUse use = file_io::FileUse::group)
 {
     file_io::Stat info{};
-    if (auto found = existing_sibling(target, suffix, private_name, info)) return *found;
-    auto const parent = target.parent_path();
-    if (target.filename().native().size() + suffix.size() <= component_limit(parent) &&
-        !farm_metadata_detail::casefold_directory(parent))
+    if (auto found = existing_sibling(target, suffix, private_name, info, use)) return *found;
+    if (traditional_sibling(target, suffix))
         return file_io::path_text(target) + std::string(suffix);
     (void)pin_work_directory(target, create);
     return file_io::path_text(work_directory(target) / private_name);
@@ -208,37 +232,44 @@ inline std::string retired(fs::path const& target, std::string const& token, boo
 {
     require(replot_digest(token), "invalid external retirement token");
     size_t const limit = component_limit(target.parent_path());
-    if (target.filename().native().size() + retired_suffix.size() + token.size() <= limit)
-        return file_io::path_text(target) + std::string(retired_suffix) + token;
-    auto pin = pin_work_directory(target, create);
-    auto path = work_directory(target) / "retired";
-    if (pin) pin = private_child(*pin, "retired", create);
     // Keep the entire ownership token even on a volume with short names.
+    fs::path relative = "retired";
     for (size_t offset = 0; offset < token.size(); offset += limit)
-    {
-        auto const name = token.substr(offset, limit);
-        path /= name;
-        if (pin && offset + name.size() < token.size()) pin = private_child(*pin, name, create);
+        relative /= token.substr(offset, limit);
+    auto const suffix = std::string(retired_suffix) + token;
+    auto const nested = work_directory(target) / relative;
+    file_io::Stat info{};
+    auto found = existing_sibling(target, suffix, file_io::path_text(relative), info);
+    if (found && file_io::native_path(*found) != nested) return *found;
+    if (!found && traditional_sibling(target, suffix)) return file_io::path_text(target) + suffix;
+    auto pin = pin_work_directory(target, create);
+    for (auto const& name : relative.parent_path()) {
+        if (!pin) break;
+        pin = private_child(*pin, name, create);
     }
-    return file_io::path_text(path);
+    require(!found || pin.has_value(), "private retirement directory changed during lookup");
+    return file_io::path_text(nested);
 }
 inline bool retired_holder(fs::path const& target, fs::path const& holder)
 {
     std::string token;
-    if (holder.parent_path() == target.parent_path())
+    if (same_entry(file_io::resolved_path(holder.parent_path()), file_io::resolved_path(target.parent_path())))
     {
         auto const name = file_io::path_text(holder.filename());
-        auto const prefix = file_io::path_text(target.filename()) + std::string(retired_suffix);
-        if (!name.starts_with(prefix)) return false;
-        token = name.substr(prefix.size());
+        auto const suffix = name.rfind(retired_suffix);
+        if (suffix == name.npos) return false;
+        token = name.substr(suffix + retired_suffix.size());
     }
     else
     {
-        auto const relative = holder.lexically_relative(work_directory(target) / "retired");
-        if (relative.empty() || relative.has_root_path()) return false;
-        for (auto const& part : relative) token += file_io::path_text(part);
+        auto parent = holder;
+        while (parent.has_filename() && token.size() < 64) {
+            token = file_io::path_text(parent.filename()) + token;
+            parent = parent.parent_path();
+        }
+        if (!same_entry(work_directory(target) / "retired", parent)) return false;
     }
-    return replot_digest(token) && file_io::native_path(retired(target, token)) == holder;
+    return replot_digest(token) && same_entry(file_io::native_path(retired(target, token)), holder);
 }
 
 // Present the same logical group names to rollover, migration, and external
@@ -373,12 +404,14 @@ inline void rename(std::string const& from, std::string const& to)
 }
 template<class Path> void hide(Path const& value)
 {
-    if (pending(value)) return;
-    rename(file_io::path_text(file_io::native_path(value)), partial(value, true));
+    auto const target = destination_path(file_io::native_path(value));
+    if (pending(target)) return;
+    rename(file_io::path_text(target), partial(target, true));
 }
 template<class Path> void publish(Path const& value)
 {
-    if (!pending(value)) return;
-    rename(partial(value), file_io::path_text(file_io::native_path(value)));
+    auto const target = destination_path(file_io::native_path(value));
+    if (!pending(target)) return;
+    rename(partial(target), file_io::path_text(target));
 }
 } // namespace group_grow::publication

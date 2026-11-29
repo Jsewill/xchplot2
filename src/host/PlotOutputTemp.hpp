@@ -47,16 +47,39 @@ struct PlotOutputTemp {
         if (!renamed) remove();
     }
 
-    void sync_and_close() {
+    void sync_and_close(group_grow::file_io::Stat* identity = nullptr) {
+        namespace io = group_grow::file_io;
         if (std::fflush(file)) throw std::system_error(errno, std::generic_category(), "flush " + path);
 #ifdef _WIN32
-        int const result = ::_commit(::_fileno(file));
+        int const fd = ::_fileno(file);
+        int const result = ::_commit(fd);
 #else
-        int const result = ::fsync(::fileno(file));
+        int const fd = ::fileno(file);
+        int const result = ::fsync(fd);
 #endif
         if (result) throw std::system_error(errno, std::generic_category(), "sync " + path);
+#ifdef _WIN32
+        // The final last-write time is available after the writer closes.
+        // Keep a metadata-only handle to the same file across that close.
+        struct Metadata {
+            HANDLE file = INVALID_HANDLE_VALUE;
+            ~Metadata() { if (file != INVALID_HANDLE_VALUE) ::CloseHandle(file); }
+        } metadata;
+        if (identity) {
+            metadata.file = ::ReOpenFile(io::handle(fd), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+            if (metadata.file == INVALID_HANDLE_VALUE)
+                throw std::system_error(int(::GetLastError()), std::system_category(), "identify " + path);
+        }
+#else
+        if (identity && io::inspect_fd(fd, identity, io::FileUse::ordinary))
+            throw std::system_error(errno, std::generic_category(), "identify " + path);
+#endif
         if (std::fclose(std::exchange(file, nullptr)))
             throw std::system_error(errno, std::generic_category(), "close " + path);
+#ifdef _WIN32
+        if (identity && io::inspect_handle(metadata.file, identity, io::FileUse::ordinary))
+            throw std::system_error(errno, std::generic_category(), "identify " + path);
+#endif
     }
 
 private:

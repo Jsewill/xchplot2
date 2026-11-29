@@ -425,6 +425,7 @@ struct GpuProducer::Impl
         result.strength = strength;
         result.profile = options.profile;
         result.host_threads = options.host_threads;
+        result.reserve_host_threads = options.reserve_host_threads;
         result.twophase_budget_bytes = twophase_budget_bytes;
         return result;
     }

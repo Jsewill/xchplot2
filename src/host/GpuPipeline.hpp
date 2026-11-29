@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -42,6 +43,8 @@ struct GpuPipelineConfig {
     // Optional application host-compute cap for streaming fragment merges.
     // Zero retains the existing parallel merge policy.
     unsigned host_threads = 0;
+    // Group construction shares these permits with active destination writers.
+    std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
 
     // Device bytes the T2/T3 two-phase match may spend on its candidate
     // scratch. The match is a VRAM-for-speed trade that the peak models do
