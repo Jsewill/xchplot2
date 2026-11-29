@@ -21,7 +21,7 @@ struct DiscoveryOptions
     // Empty role only browses. With no identity it lists public broker
     // announcements. Other roles advertise an enrolled broker or worker.
     std::string role;
-    Endpoint endpoint;
+    std::vector<Endpoint> listeners;
     bool pairing = false;
     std::function<PairingPolicy()> broker_policy;
 };

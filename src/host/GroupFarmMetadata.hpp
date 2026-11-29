@@ -195,8 +195,8 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
         }
         return false;
     };
-    auto const path = std::filesystem::absolute(directory).lexically_normal();
-    return reserved(path) || reserved(std::filesystem::weakly_canonical(path));
+    auto const path = file_io::absolute_path(directory);
+    return reserved(path.lexically_normal()) || reserved(file_io::resolved_path(path));
 }
 // An ordinary group can share its family with other collections. Its first
 // member identifies both. A keyless migration review instead binds the batch
@@ -266,7 +266,7 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
     using namespace farm_metadata_detail;
     require(!farming_metadata_namespace(output.empty() ? directory : output, true),
         "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 recovery namespace; use fill with its saved job");
-    auto const root = std::filesystem::weakly_canonical(directory);
+    auto const root = file_io::resolved_path(directory);
     // Ordinary writers also run on volumes without grouped recovery support.
     // Apply its stricter filesystem and identity checks when bookkeeping exists.
     auto const use = file_io::FileUse::ordinary;
@@ -285,7 +285,7 @@ inline bool require_unmanaged_group_output(std::filesystem::path const& path)
         "group construction files belong to their original output; resume its owning job");
     farm_metadata_detail::require(!migration_publication_job(file_io::native_path(name)),
         "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
-    return require_unmanaged_group_directory(std::filesystem::absolute(path).parent_path(),
+    return require_unmanaged_group_directory(file_io::absolute_path(path).parent_path(),
         name.starts_with("grow-group-"), path);
 }
 inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesystem::path const& path)
@@ -295,7 +295,7 @@ inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesyste
     // outputs can coexist with its exclusive coordinator. In a fresh directory
     // keep a coordinator from claiming the namespace during the named write.
     if (require_unmanaged_group_output(path)) return {};
-    auto const root = std::filesystem::weakly_canonical(std::filesystem::absolute(path).parent_path());
+    auto const root = file_io::resolved_path(file_io::absolute_path(path).parent_path());
     auto const use = file_io::FileUse::ordinary;
     int const fd = file_io::open_file(root, file_io::read_only | file_io::directory | file_io::no_follow | file_io::close_on_exec, 0600, use);
     require(fd >= 0, "destination directory must exist");

@@ -41,6 +41,12 @@ struct TlsOptions
     // Evaluate active LAN interfaces on each accept so automatic sharing
     // follows interface changes. Explicit names above are also allowed.
     bool listen_lan = false;
+    void share_on(std::vector<std::string> const& interfaces)
+    {
+        listen_lan = interfaces.empty();
+        listen_interfaces = interfaces;
+        listen_interfaces.push_back("lo");
+    }
     // Saved enrollment enforces local revocation; policies are exchanged when
     // both authenticated peers advertise saved enrollment.
     std::string membership_directory;
@@ -197,6 +203,8 @@ public:
     // Each accepted handshake and each frame has one absolute deadline.
     Channel accept(unsigned poll_ms = 250);
     Endpoint endpoint() const;
+    // Numeric addresses and the common port for successful binds.
+    std::vector<Endpoint> bound_endpoints() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

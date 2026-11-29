@@ -1,10 +1,12 @@
 #include "host/ComputeNetwork.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/ComputeAddress.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include "host/GroupFile.hpp"
 #ifdef interface
 #undef interface
 #endif
@@ -26,6 +28,7 @@
 #include <openssl/x509v3.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -188,24 +191,31 @@ Addresses resolve_endpoint(Endpoint const& endpoint, Deadline until)
     transport_require(result.wait_until(until) == std::future_status::ready, "hostname resolution timed out");
     return result.get();
 }
-bool wait_fd(SocketHandle fd, short events, Deadline until, bool optional = false)
+SocketHandle wait_sockets(std::span<PollFd> sockets, Deadline until, bool optional)
 {
     for (;;)
     {
         auto const left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now()).count();
         if (left <= 0)
         {
-            if (optional) return false;
+            if (optional) return invalid_socket;
             throw TransientTransport("network operation timed out");
         }
-        PollFd item{fd, events, 0};
-        int const result = poll_sockets(&item, 1, int(std::min<int64_t>(left, INT_MAX)));
+        int const result = poll_sockets(sockets.data(), sockets.size(), int(std::min<int64_t>(left, INT_MAX)));
         if (result < 0 && interrupted(socket_error())) continue;
         transport_require(result >= 0, "network poll failed");
         if (!result) continue;
-        transport_require(!(item.revents & POLLNVAL), "network socket is closed");
-        if (item.revents & (events | POLLERR | POLLHUP)) return true;
+        for (auto const& item : sockets)
+        {
+            transport_require(!(item.revents & POLLNVAL), "network socket is closed");
+            if (item.revents & (item.events | POLLERR | POLLHUP)) return item.fd;
+        }
     }
+}
+bool wait_fd(SocketHandle fd, short events, Deadline until, bool optional = false)
+{
+    PollFd item{fd, events, 0};
+    return wait_sockets({&item, 1}, until, optional) != invalid_socket;
 }
 void nonblocking(SocketHandle fd)
 {
@@ -226,6 +236,8 @@ void nonblocking(SocketHandle fd)
 struct Socket
 {
     SocketHandle value = invalid_socket;
+    explicit Socket(SocketHandle fd = invalid_socket) : value(fd) {}
+    Socket(Socket&& other) noexcept : value(other.release()) {}
     ~Socket() { if (value != invalid_socket) close_socket(value); }
     SocketHandle release() { auto const result = value; value = invalid_socket; return result; }
 };
@@ -247,18 +259,25 @@ template<class Match> bool socket_interface(SocketHandle fd, Match match, bool* 
         if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) return false;
         normalize(peer);
     }
-    auto same_address = [](sockaddr_storage const& value, sockaddr const* address)
+    auto same_address = [](sockaddr_storage const& value, sockaddr const* address, auto const& item)
     {
         if (!address || address->sa_family != value.ss_family) return false;
         if (value.ss_family == AF_INET) return reinterpret_cast<sockaddr_in const&>(value).sin_addr.s_addr ==
             reinterpret_cast<sockaddr_in const*>(address)->sin_addr.s_addr;
-        return value.ss_family == AF_INET6 && !std::memcmp(&reinterpret_cast<sockaddr_in6 const&>(value).sin6_addr,
-            &reinterpret_cast<sockaddr_in6 const*>(address)->sin6_addr, sizeof(in6_addr));
+        if (value.ss_family != AF_INET6) return false;
+        auto const& ip = reinterpret_cast<sockaddr_in6 const&>(value);
+        if (std::memcmp(&ip.sin6_addr, &reinterpret_cast<sockaddr_in6 const*>(address)->sin6_addr, sizeof(in6_addr))) return false;
+        if (!IN6_IS_ADDR_LINKLOCAL(&ip.sin6_addr)) return true;
+#ifdef _WIN32
+        return ip.sin6_scope_id && ip.sin6_scope_id == item.Ipv6IfIndex;
+#else
+        return ip.sin6_scope_id && ip.sin6_scope_id == ::if_nametoindex(item.ifa_name);
+#endif
     };
     auto inspect = [&](auto const& item, sockaddr const* address)
     {
-        if (local_peer && same_address(peer, address)) { *local_peer = true; return true; }
-        return same_address(local, address) && match(item, local.ss_family);
+        if (local_peer && same_address(peer, address, item)) { *local_peer = true; return true; }
+        return same_address(local, address, item) && match(item, local.ss_family);
     };
 #ifdef _WIN32
     ULONG bytes = 16384; std::vector<uint8_t> storage(bytes); ULONG result = ERROR_BUFFER_OVERFLOW;
@@ -366,6 +385,12 @@ void set_socket(SSL* ssl, SocketHandle fd)
     SSL_set_bio(ssl, bio, bio);
 }
 using Context = std::shared_ptr<SSL_CTX>;
+#ifdef _WIN32
+std::string tls_filename(std::string const& path)
+{ return file_io::path_text(pos2gpu::private_storage_path(file_io::native_path(path))); }
+#else
+std::string const& tls_filename(std::string const& path) { return path; }
+#endif
 std::unique_ptr<X509, decltype(&X509_free)> certificate_from_file(std::string const& path)
 {
 #ifdef _WIN32
@@ -373,7 +398,7 @@ std::unique_ptr<X509, decltype(&X509_free)> certificate_from_file(std::string co
     // Supply a buffered reader so a fingerprint lookup can keep reading the
     // old certificate while an enrollment publishes its replacement.
     struct File { HANDLE value; ~File() { if (value != INVALID_HANDLE_VALUE) ::CloseHandle(value); } };
-    auto const name = std::filesystem::path(reinterpret_cast<char8_t const*>(path.c_str()));
+    auto const name = pos2gpu::private_storage_path(file_io::native_path(path));
     File handle{::CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
     require(handle.value != INVALID_HANDLE_VALUE, "cannot read network certificate");
@@ -459,11 +484,11 @@ Context context(TlsOptions const& options, bool server, bool applicant = false)
         else require(SSL_CTX_set_alpn_protos(result.get(), worker_protocols.data(),
             worker_protocols.size()) == 0, "cannot offer worker protocols");
     }
-    require(SSL_CTX_load_verify_locations(result.get(), options.ca_file.c_str(), nullptr) == 1,
+    require(SSL_CTX_load_verify_locations(result.get(), tls_filename(options.ca_file).c_str(), nullptr) == 1,
             "cannot load network TLS CA");
     require((load_bundled_tls_identity(options, result.get()) ||
-        (SSL_CTX_use_certificate_chain_file(result.get(), options.cert_file.c_str()) == 1 &&
-         SSL_CTX_use_PrivateKey_file(result.get(), options.key_file.c_str(), SSL_FILETYPE_PEM) == 1)) &&
+        (SSL_CTX_use_certificate_chain_file(result.get(), tls_filename(options.cert_file).c_str()) == 1 &&
+         SSL_CTX_use_PrivateKey_file(result.get(), tls_filename(options.key_file).c_str(), SSL_FILETYPE_PEM) == 1)) &&
         SSL_CTX_check_private_key(result.get()) == 1, "cannot load matching network TLS certificate and key");
     if (server && options.pairing_listener)
     {
@@ -804,11 +829,8 @@ Channel Channel::connect_impl(Endpoint const& endpoint, TlsOptions const& option
     impl->ssl = SSL_new(impl->context.get());
     require(impl->ssl, "cannot initialize TLS connection"); set_socket(impl->ssl, impl->fd);
     auto const& server_name = endpoint.server_name.empty() ? endpoint.host : endpoint.server_name;
-    std::array<uint8_t, 16> binary{};
-    bool const numeric = ::inet_pton(AF_INET, server_name.c_str(), binary.data()) == 1 ||
-        ::inet_pton(AF_INET6, server_name.c_str(), binary.data()) == 1;
-    if (!applicant && numeric)
-        require(X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(impl->ssl), server_name.c_str()) == 1,
+    if (!applicant && numeric_host(server_name))
+        require(X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(impl->ssl), server_name.substr(0, server_name.find('%')).c_str()) == 1,
                 "cannot set TLS IP verification");
     else if (!applicant)
     {
@@ -1017,24 +1039,34 @@ void Channel::close() noexcept { impl_.reset(); }
 struct Listener::Impl
 {
     Context context;
-    Socket socket;
+    std::vector<Socket> sockets;
+    std::vector<Endpoint> bound;
     Endpoint endpoint;
     TlsOptions options;
+    std::atomic<size_t> next{0};
+    SocketHandle ready(Deadline until)
+    {
+        if (sockets.size() == 1)
+            return wait_fd(sockets.front().value, POLLIN, until, true) ? sockets.front().value : invalid_socket;
+        // Broker and worker handlers accept concurrently. Each poll owns its
+        // readiness flags and rotates priority across continuously ready sockets.
+        auto const first = next.fetch_add(1, std::memory_order_relaxed) % sockets.size();
+        std::vector<PollFd> items; items.reserve(sockets.size());
+        for (size_t i = 0; i < sockets.size(); ++i) items.push_back({sockets[(first + i) % sockets.size()].value, POLLIN, 0});
+        return wait_sockets(items, until, true);
+    }
 };
 Listener::Listener(Endpoint const& endpoint, TlsOptions const& options, unsigned backlog) : impl_(std::make_unique<Impl>())
 {
     require(backlog && backlog <= 4096, "invalid network listener backlog");
     initialize_sockets();
     impl_->options = options; impl_->context = context(options, true); impl_->endpoint = endpoint;
-    addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
-    addrinfo* addresses = nullptr;
-    require(::getaddrinfo(endpoint.host.empty() ? nullptr : endpoint.host.c_str(), std::to_string(endpoint.port).c_str(),
-        &hints, &addresses) == 0, "cannot resolve listener address");
-    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> cleanup(addresses, freeaddrinfo);
-    for (auto item = addresses; item; item = item->ai_next)
+    auto bind_address = [&](sockaddr* address, AddressSize size)
     {
-        Socket socket{::socket(item->ai_family, item->ai_socktype, item->ai_protocol)};
-        if (socket.value == invalid_socket) continue;
+        int const family = address->sa_family;
+        if (family != AF_INET && family != AF_INET6) return;
+        Socket socket{::socket(family, SOCK_STREAM, IPPROTO_TCP)};
+        if (socket.value == invalid_socket) return;
         int reuse = 1;
 #ifdef _WIN32
         // Windows SO_REUSEADDR permits another process to hijack a listening
@@ -1044,48 +1076,73 @@ Listener::Listener(Endpoint const& endpoint, TlsOptions const& options, unsigned
 #else
         ::setsockopt(socket.value, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif
-        if (item->ai_family == AF_INET6 && endpoint.host == "::")
-        { int no = 0; ::setsockopt(socket.value, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char const*>(&no), sizeof(no)); }
-        nonblocking(socket.value);
-        if (::bind(socket.value, item->ai_addr, item->ai_addrlen) != 0 || ::listen(socket.value, int(backlog)) != 0) continue;
-        impl_->socket.value = socket.release(); break;
-    }
-    if (impl_->socket.value == invalid_socket && endpoint.host == "::")
-    {
-        // Automatic listeners still work on hosts with IPv6 disabled.
-        Socket socket{::socket(AF_INET, SOCK_STREAM, 0)};
-        if (socket.value != invalid_socket)
+        bool covers_ipv4 = false;
+        if (family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&reinterpret_cast<sockaddr_in6 const*>(address)->sin6_addr))
         {
-            int reuse = 1;
-#ifdef _WIN32
-            require(::setsockopt(socket.value, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char const*>(&reuse), sizeof(reuse)) == 0,
-                "cannot require exclusive network listener ownership");
-#else
-            ::setsockopt(socket.value, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-#endif
-            nonblocking(socket.value);
-            sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(endpoint.port);
-            if (!::bind(socket.value, reinterpret_cast<sockaddr*>(&address), sizeof(address)) && !::listen(socket.value, int(backlog)))
-            { impl_->socket.value = socket.release(); impl_->endpoint.host = "0.0.0.0"; }
+            // Independent wildcards keep the other family usable if one is
+            // unavailable or its port is occupied. Some stacks fix this mode.
+            int only = 1;
+            if (::setsockopt(socket.value, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char const*>(&only), sizeof(only)))
+            {
+                AddressSize bytes = sizeof(only);
+                covers_ipv4 = !::getsockopt(socket.value, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&only), &bytes) && !only;
+            }
+        }
+        nonblocking(socket.value);
+        // A zero port is chosen by the first successful bind. Every route for
+        // this service then accepts the same port, including alternate families.
+        if (family == AF_INET) reinterpret_cast<sockaddr_in*>(address)->sin_port = htons(impl_->endpoint.port);
+        else reinterpret_cast<sockaddr_in6*>(address)->sin6_port = htons(impl_->endpoint.port);
+        if (::bind(socket.value, address, size) || ::listen(socket.value, int(backlog))) return;
+        sockaddr_storage local{}; AddressSize length = sizeof(local);
+        require(!::getsockname(socket.value, reinterpret_cast<sockaddr*>(&local), &length), "cannot inspect network listener");
+        auto const& v6 = reinterpret_cast<sockaddr_in6 const&>(local);
+        auto const port = ntohs(family == AF_INET ? reinterpret_cast<sockaddr_in const&>(local).sin_port : v6.sin6_port);
+        auto host = numeric_address(local, family == AF_INET6 ? v6.sin6_scope_id : 0);
+        require(!host.empty(), "cannot inspect network listener address");
+        auto name = endpoint.server_name;
+        if (name.empty() && host != endpoint.host && host != "::" && host != "0.0.0.0") name = endpoint.host;
+        impl_->bound.push_back({std::move(host), port, std::move(name)});
+        if (covers_ipv4) impl_->bound.push_back({"0.0.0.0", port, endpoint.server_name});
+        impl_->sockets.push_back(std::move(socket));
+        impl_->endpoint.port = port;
+    };
+    in6_addr numeric{};
+    bool const wildcard = endpoint.host.empty() ||
+        (::inet_pton(AF_INET6, endpoint.host.c_str(), &numeric) == 1 && IN6_IS_ADDR_UNSPECIFIED(&numeric));
+    if (wildcard)
+    {
+        sockaddr_in6 v6{}; v6.sin6_family = AF_INET6;
+        bind_address(reinterpret_cast<sockaddr*>(&v6), sizeof(v6));
+        if (std::none_of(impl_->bound.begin(), impl_->bound.end(), [](auto const& listener) { return listener.host == "0.0.0.0"; }))
+        {
+            sockaddr_in v4{}; v4.sin_family = AF_INET;
+            bind_address(reinterpret_cast<sockaddr*>(&v4), sizeof(v4));
         }
     }
-    if (impl_->socket.value == invalid_socket)
+    else
+    {
+        addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
+        addrinfo* addresses = nullptr;
+        require(::getaddrinfo(endpoint.host.c_str(), std::to_string(endpoint.port).c_str(), &hints, &addresses) == 0,
+            "cannot resolve listener address");
+        std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> cleanup(addresses, freeaddrinfo);
+        for (auto item = addresses; item; item = item->ai_next) bind_address(item->ai_addr, AddressSize(item->ai_addrlen));
+    }
+    if (impl_->sockets.empty())
         throw std::runtime_error("cannot bind network listener at " + endpoint_text(endpoint) +
             ". Check that this address is assigned to the machine and choose an available port.");
-    sockaddr_storage address{}; AddressSize size = sizeof(address);
-    require(::getsockname(impl_->socket.value, reinterpret_cast<sockaddr*>(&address), &size) == 0,
-            "cannot inspect network listener");
-    if (address.ss_family == AF_INET) impl_->endpoint.port = ntohs(reinterpret_cast<sockaddr_in*>(&address)->sin_port);
-    else impl_->endpoint.port = ntohs(reinterpret_cast<sockaddr_in6*>(&address)->sin6_port);
+    if (wildcard || impl_->bound.size() == 1) impl_->endpoint = impl_->bound.front();
 }
 Listener::~Listener() = default;
 Channel Listener::accept(unsigned poll_ms)
 {
     require(poll_ms, "network accept poll must be positive");
     check_deadline(impl_->options.deadline);
-    if (!wait_fd(impl_->socket.value, POLLIN, std::min(deadline(poll_ms), impl_->options.deadline), true))
+    auto const ready = impl_->ready(std::min(deadline(poll_ms), impl_->options.deadline));
+    if (ready == invalid_socket)
     { check_deadline(impl_->options.deadline); return {}; }
-    Socket socket{::accept(impl_->socket.value, nullptr, nullptr)};
+    Socket socket{::accept(ready, nullptr, nullptr)};
     if (socket.value == invalid_socket && retry_socket(socket_error())) return {};
     require(socket.value != invalid_socket, "cannot accept network connection"); nonblocking(socket.value);
     if (!allowed_interface(socket.value, impl_->options)) return {};
@@ -1104,6 +1161,7 @@ Channel Listener::accept(unsigned poll_ms)
     channel->peer = fingerprint(peer.get()); channel->enroll(true, until); check_deadline(until); return Channel(std::move(channel));
 }
 Endpoint Listener::endpoint() const { return impl_->endpoint; }
+std::vector<Endpoint> Listener::bound_endpoints() const { return impl_->bound; }
 std::string random_token()
 {
     std::array<unsigned char, 32> value{};

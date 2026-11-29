@@ -17,6 +17,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -39,10 +40,6 @@ std::uint64_t default_vram_for_device(int id)
     return devs[id].get_info<sycl::info::device::global_mem_size>();
 }
 
-} // namespace
-
-namespace {
-
 // Heaviness order for N stages — the stage at index 0 of the returned
 // vector is the heaviest (gets the largest-VRAM device); index N-1 is
 // the lightest. Estimates without per-stage VRAM-peak measurement:
@@ -62,11 +59,10 @@ std::vector<int> stage_heaviness_order(int N)
         std::to_string(N) + " (only 2 and 3 are implemented)");
 }
 
-} // namespace
-
-PipelineDeviceAssignment select_pipeline_devices(
+PipelineDeviceAssignment assign_pipeline_devices(
     std::vector<int> const&                  device_ids,
-    std::function<std::uint64_t(int)> const& vram_for_device)
+    std::function<std::uint64_t(int)> const& vram_for_device,
+    std::function<bool(size_t, int)> const&  stage_fits)
 {
     int const N = static_cast<int>(device_ids.size());
     if (N != 2 && N != 3) {
@@ -74,50 +70,42 @@ PipelineDeviceAssignment select_pipeline_devices(
             "select_pipeline_devices: device_ids.size() must be 2 or 3 (got " +
             std::to_string(N) + ")");
     }
+    std::map<int, uint64_t> capacity;
     for (int id : device_ids) {
         if (id < 0) throw std::runtime_error(
             "select_pipeline_devices: device ids must be non-negative");
+        capacity.emplace(id, vram_for_device(id));
     }
-
-    auto vram_lookup = [&](int idx) { return vram_for_device(device_ids[idx]); };
 
     PipelineDeviceAssignment out;
-    out.dev_ids.assign(N, -1);
-    out.dev_vram_bytes.assign(N, 0);
-
-    // Uniform-VRAM rig: keep caller's order (no reason to shuffle
-    // identical cards, and the user's slot-order preference may matter).
-    // Matches the 2-stage tie-keeps-order behaviour.
-    bool all_vram_equal = true;
-    auto const v0 = vram_lookup(0);
-    for (int i = 1; i < N; ++i) {
-        if (vram_lookup(i) != v0) { all_vram_equal = false; break; }
+    out.dev_ids = device_ids;
+    auto vram_rank = device_ids;
+    std::stable_sort(vram_rank.begin(), vram_rank.end(),
+        [&](int a, int b) { return capacity.at(a) > capacity.at(b); });
+    if (capacity.at(vram_rank.front()) != capacity.at(vram_rank.back())) {
+        auto const heaviness = stage_heaviness_order(N);
+        for (int r = 0; r < N; ++r) out.dev_ids[heaviness[r]] = vram_rank[r];
     }
-    if (all_vram_equal) {
-        for (int i = 0; i < N; ++i) {
-            out.dev_ids[i]        = device_ids[i];
-            out.dev_vram_bytes[i] = v0;
-        }
-        out.reordered = false;
-    } else {
-        // Heterogeneous: sort device indices VRAM-descending and
-        // assign biggest-VRAM device to heaviest stage.
-        std::vector<int> vram_rank(N);
-        for (int i = 0; i < N; ++i) vram_rank[i] = i;
-        std::stable_sort(vram_rank.begin(), vram_rank.end(),
-                         [&](int a, int b) { return vram_lookup(a) > vram_lookup(b); });
-
-        std::vector<int> const heaviness = stage_heaviness_order(N);
-        for (int r = 0; r < N; ++r) {
-            int const stage = heaviness[r];
-            int const src   = vram_rank[r];
-            out.dev_ids[stage]        = device_ids[src];
-            out.dev_vram_bytes[stage] = vram_lookup(src);
-        }
-        for (int i = 0; i < N; ++i) {
-            if (out.dev_ids[i] != device_ids[i]) { out.reordered = true; break; }
+    if (stage_fits) {
+        auto fits = [&](std::vector<int> const& order) {
+            for (size_t s = 0; s < order.size(); ++s)
+                if (!stage_fits(s, order[s])) return false;
+            return true;
+        };
+        if (!fits(out.dev_ids)) {
+            auto candidate = device_ids;
+            std::sort(candidate.begin(), candidate.end());
+            do {
+                if (!fits(candidate)) continue;
+                out.dev_ids = candidate;
+                break;
+            } while (std::next_permutation(candidate.begin(), candidate.end()));
+            // If none fit, retain the original assignment. The executor reports
+            // its resource failure through the usual per-row admission path.
         }
     }
+    for (int id : out.dev_ids) out.dev_vram_bytes.push_back(capacity.at(id));
+    out.reordered = out.dev_ids != device_ids;
 
     // Backward-compat scalar fields for N=2 callers + existing parity
     // tests. Left default-zero for N>2; new code reads dev_ids[].
@@ -128,6 +116,14 @@ PipelineDeviceAssignment select_pipeline_devices(
         out.dev_second_vram_bytes = out.dev_vram_bytes[1];
     }
     return out;
+}
+
+} // namespace
+
+PipelineDeviceAssignment select_pipeline_devices(
+    std::vector<int> const& device_ids, std::function<std::uint64_t(int)> const& vram_for_device)
+{
+    return assign_pipeline_devices(device_ids, vram_for_device, {});
 }
 
 PipelineDeviceAssignment select_pipeline_devices(std::vector<int> const& device_ids)
@@ -193,6 +189,11 @@ uint64_t stage_free_bytes(uint64_t live_free, uint64_t resident_peer_bytes)
     return limit ? std::min<uint64_t>(live_free, limit - std::min<uint64_t>(limit, resident_peer_bytes)) : live_free;
 }
 
+uint64_t peer_boundary_bytes(uint64_t capacity, int depth)
+{
+    return uint64_t(depth) * capacity * (sizeof(uint64_t) + sizeof(uint32_t));
+}
+
 struct StageBudgetExceeded : InsufficientVramError {
     using InsufficientVramError::InsufficientVramError;
 };
@@ -217,6 +218,40 @@ void check_peer_buffer_budget(uint64_t boundary_bytes, uint64_t tier_peak)
 }
 
 } // namespace
+
+PipelineDeviceAssignment select_pipeline_devices(
+    std::vector<int> const& device_ids, int k, int strength, int depth,
+    std::vector<PipelineStageTier> const& tiers)
+{
+    if (depth < 1 || (!tiers.empty() && tiers.size() != device_ids.size()))
+        throw std::invalid_argument("invalid pipeline depth or stage tier count");
+    validate_plot_parameters(k, strength);
+    bool const peer_copy = plot_runtime_options().pipeline_peer_copy && device_ids.size() == 2;
+    if (!peer_copy && (tiers.empty() || std::all_of(tiers.begin(), tiers.end(),
+        [&](auto tier) { return tier == tiers.front(); })))
+        return select_pipeline_devices(device_ids); // all stages have the same admission requirements
+
+    int const section_bits = k < 28 ? 2 : k - 26;
+    auto const peer = peer_copy ? peer_boundary_bytes(match_phase_capacity(k, section_bits), depth) : 0;
+    struct Budget { uint64_t free, tiny, minimal; };
+    std::map<int, Budget> budgets;
+    auto fits = [&](size_t stage, int id) {
+        auto [it, inserted] = budgets.try_emplace(id);
+        if (inserted) {
+            bind_current_device(id);
+            // Sort scratch is backend-specific. Probe the same queue as the
+            // stage will use when it checks admission after allocating buffers.
+            it->second = {stage_free_bytes(query_device_memory().free_bytes, 0),
+                streaming_tiny_peak_bytes(k, strength), streaming_minimal_peak_bytes(k, strength)};
+        }
+        auto const& b = it->second;
+        auto const peak = tiers.empty() ? std::min(b.tiny, b.minimal) :
+            tiers[stage] == PipelineStageTier::Tiny ? b.tiny : b.minimal;
+        auto const resident = stage + 1 == device_ids.size() ? peer : 0;
+        return vram_fits(b.free - std::min(b.free, resident), peak, vram_safety_margin());
+    };
+    return assign_pipeline_devices(device_ids, default_vram_for_device, fits);
+}
 
 PipelineParallelSplitResult run_pipeline_parallel_split(
     GpuPipelineConfig const&              cfg,
@@ -247,9 +282,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
     }
 
     int const num_section_bits = (cfg.k < 28) ? 2 : (cfg.k - 26);
-    std::uint64_t const cap =
-        max_pairs_per_section(cfg.k, num_section_bits) *
-        (std::uint64_t{1} << num_section_bits);
+    auto const cap = match_phase_capacity(cfg.k, num_section_bits);
 
     // Allocate the boundary buffers.
     //
@@ -283,7 +316,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
                 return tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k, cfg.strength) : streaming_minimal_peak_bytes(cfg.k, cfg.strength);
             };
             auto const required = device_first == device_second ? std::max(peak(tier_first), peak(tier_second)) : peak(tier_second);
-            check_peer_buffer_budget(cap * (sizeof(uint64_t) + sizeof(uint32_t)), required);
+            check_peer_buffer_budget(peer_boundary_bytes(cap, 1), required);
         }
 
         // pinned_dst, h_meta and h_keys_merged stay host-pinned regardless:
@@ -495,9 +528,7 @@ try
     }
 
     int const num_section_bits = (k0 < 28) ? 2 : (k0 - 26);
-    std::uint64_t const cap =
-        max_pairs_per_section(k0, num_section_bits) *
-        (std::uint64_t{1} << num_section_bits);
+    auto const cap = match_phase_capacity(k0, num_section_bits);
 
     // Per-stage role (which streaming-pipeline phase boundary to use).
     // N=2 (one boundary, T2-sort): stage 0 = Xs+T1+T2, stage 1 = T3+Frag.
@@ -553,7 +584,7 @@ try
         std::vector<BoundaryBuffers>& buffers;
         ~BoundaryGuard() { for (auto& b : buffers) free_boundary(b); }
     } boundary_guard{bufs};
-    uint64_t const peer_bytes = peer_copy ? uint64_t(depth) * cap * (sizeof(uint64_t) + sizeof(uint32_t)) : 0;
+    uint64_t const peer_bytes = peer_copy ? peer_boundary_bytes(cap, depth) : 0;
     if (peer_copy) {
         auto const tiny = streaming_tiny_peak_bytes(k0, max_strength), minimal = streaming_minimal_peak_bytes(k0, max_strength);
         auto const peak = tiers.empty() ? std::min(tiny, minimal) :

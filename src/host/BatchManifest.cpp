@@ -1,5 +1,6 @@
 #include "host/PlotParameters.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/Cancel.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/GroupFarmMetadata.hpp"
 #include <algorithm>
@@ -61,7 +62,7 @@ void validate_batch_entry(BatchEntry const& e)
         throw std::invalid_argument("plot ID does not match group/index/collection");
     if (e.memo.size() > 255) throw std::invalid_argument("memo exceeds 255 bytes");
     if (e.out_dir.empty()) throw std::invalid_argument("output directory is empty");
-    if (group_grow::farming_metadata_namespace(std::filesystem::path(e.out_dir)))
+    if (group_grow::farming_metadata_namespace(group_grow::file_io::native_path(e.out_dir)))
         throw std::invalid_argument("output directory is in the reserved .xchplot2 recovery namespace");
     validate_batch_output_name(e.out_name);
 }
@@ -74,9 +75,7 @@ constexpr std::string_view seed_owner_prefix = "# xchplot2 seed-owner-hex ";
 std::filesystem::path canonical_output(BatchEntry const& entry)
 {
     using group_grow::file_io::native_path;
-    auto path = std::filesystem::absolute(native_path(entry.out_dir) / native_path(entry.out_name));
-    if (entry.grouped) path = path.lexically_normal(); // same named target as run_group_batch
-    return std::filesystem::weakly_canonical(path).make_preferred();
+    return group_grow::file_io::resolved_path(native_path(entry.out_dir) / native_path(entry.out_name)).make_preferred();
 }
 
 int compare_output_paths(std::filesystem::path const& a, std::filesystem::path const& b)
@@ -131,6 +130,7 @@ void check_unique_batch_outputs(std::vector<BatchEntry> const& entries)
     auto less = [](auto const& a, auto const& b) { return compare_output_paths(a, b) < 0; };
     std::set<std::filesystem::path, decltype(less)> outputs;
     for (auto const& entry : entries) {
+        check_plot_cancelled();
         auto output = canonical_output(entry);
         if (!outputs.insert(output).second)
             throw std::invalid_argument("duplicate batch output: " + output.string());
@@ -143,12 +143,13 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
     if (seed_owner) seed_owner->clear();
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open manifest: " + path);
-    auto const manifest = std::filesystem::weakly_canonical(std::filesystem::absolute(path));
+    auto const manifest = group_grow::file_io::resolved_path(group_grow::file_io::native_path(path));
 
     std::vector<BatchEntry> out;
     std::string line;
     size_t line_no = 0;
     while (std::getline(in, line)) {
+        check_plot_cancelled();
         ++line_no;
         auto const first = line.find_first_not_of(" \t\r\n");
         if (first == std::string::npos) continue;
@@ -221,11 +222,12 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         return text;
     };
     std::ostringstream data;
-    auto const manifest = std::filesystem::weakly_canonical(std::filesystem::absolute(path));
+    auto const manifest = group_grow::file_io::resolved_path(group_grow::file_io::native_path(path));
     data << plot_job_header << '\n';
     if (!seed_owner.empty())
         data << seed_owner_prefix << hex({reinterpret_cast<uint8_t const*>(seed_owner.data()), seed_owner.size()}) << '\n';
     for (auto const& e : entries) {
+        check_plot_cancelled();
         validate_batch_entry(e);
         check_manifest_output(manifest, e);
         if (e.out_dir.find_first_of("\r\n") != std::string::npos ||
@@ -276,6 +278,7 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         throw std::runtime_error("cannot sync manifest: " + path);
     if (std::fclose(std::exchange(cleanup.file, nullptr)) != 0)
         throw std::runtime_error("cannot close manifest: " + path);
+    check_plot_cancelled();
     std::error_code ec;
 #ifdef _WIN32
     if (!::MoveFileExW(std::filesystem::path(partial).c_str(),

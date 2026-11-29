@@ -56,16 +56,23 @@ Before plotting starts, `plot` saves the prepared identities and keys in an
 to choose its location. Each new job keeps its own manifest; another job
 cannot overwrite it. Manifests contain private plot keys and are created
 with owner-only permissions on Linux and protected owner-only ACLs on Windows.
+If plotting is interrupted while preparing identities, rerun the original
+command. Once the complete manifest has been saved, use `--resume`.
 
 Repeat the same `plot` command with `-r`/`--resume` (or `--skip-existing`) to
 recover its saved job, including when no `--seed` was supplied. If several
 saved jobs match, select one with `--manifest FILE`. The original keys,
 plot parameters, count, and output directory must match. The saved job selects
 its plotting engine even if the machine's compute enrollment has changed.
-Devices and memory settings can change. Without a seed, a named resume
-manifest must exist. A fixed `--seed` can reconstruct missing manifests
+Devices and memory settings can change. Resuming an unseeded job requires
+its original manifest, whether selected automatically or with `--manifest`.
+A fixed `--seed` can reconstruct missing manifests
 when used with the original storage owner and plotting options.
 An ordinary run without `--resume` starts a new job.
+
+Paths that pass through a directory link or junction followed by `..` use
+the operating system's path rules. If an older build saved a job in a
+different directory, use the destination recorded in its manifest to resume it.
 
 Alternatively, resume directly from the saved manifest without repeating
 the key or plot arguments:
@@ -203,7 +210,7 @@ reports the conflict and preserves the file. Move it aside or choose a new
 output name before retrying.
 If `grow` has extended a completed group, `plot --resume` and `batch --resume`
 preserve its members and can still reconstruct missing files in the same job.
-Grouped construction keeps its resumable output at `<name>.gplot.partial`
+Grouped construction appends `.partial` to the requested output name
 until the whole group is complete, then renames it without replacing an
 occupied final path. `grow` also removes the final name while extending a file.
 Resume interrupted growth with `grow` on the original final path. Use the
@@ -701,8 +708,9 @@ xchplot2 resume /disk-a/plots
 starting another. `resume` allows paused or drained work to continue and starts
 an idle job, or reports the running fill. It uses the normal execution defaults; use
 `fill --resume` to supply backend, workspace or temporary-directory options.
-Add `--policy-only` to record intent without starting an idle job. A destination
-pause or drain remains in force until that destination is resumed.
+Add `--policy-only` to record intent without starting an idle job, even if
+a saved scratch disk is offline. A destination pause or drain remains in
+force until that destination is resumed.
 Available drives honor controls at the next safe checkpoint even while other
 destinations are missing; unavailable destinations show pending intent. Controls use
 a compact causal snapshot, so repeated actions do not fill the policy request
@@ -916,7 +924,9 @@ roots for that run. An omitted cap keeps the saved limit. To change the saved
 selection, use `fill --update` with the coordinator stopped, or review the
 change with `plan --save-plan`. Older jobs that recorded only a possible
 scratch obligation require an explicit selection for fresh scratch. Existing
-construction checkpoints retain their recorded grants.
+construction checkpoints reopen the scratch directories that hold their data,
+including directories selected for just the interrupted run. New work uses
+the saved scratch policy unless you supply a new selection.
 When you request external construction for a new job, `plan` and `fill` check
 that the scratch directories exist and that any destination used for scratch
 matches the selected media policy.
@@ -2774,6 +2784,13 @@ worker port.
 
 A worker using explicit `--ca`, `--cert` and `--key` files runs in the
 foreground. Enroll the machine with `compute join` to use `--background`.
+With explicit TLS credentials, a broker or worker accepts connections on its
+bound address. Use `--interface NAME` to restrict a wildcard listener to
+selected interfaces plus loopback. LAN discovery and pairing require saved
+enrollment.
+When `--listen` specifies a hostname, the listener binds the available
+local addresses for that name on the same port. Discovery advertises the
+bound routes on the selected interfaces.
 
 Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
 enabled. On each machine, `compute firewall` prints commands for its saved
@@ -3264,7 +3281,9 @@ from older commands. Sharded plots use peer transport by default. A
 two-GPU pipeline uses pinned host memory by default and accepts
 `--pipeline-peer-copy on` for a device-memory handoff. The receiving GPU's
 `--max-vram` limit includes every handoff buffer at the selected depth.
-The stage uses the remaining VRAM for its tier and final sort.
+The stage uses the remaining VRAM for its tier and final sort. If the usual
+device order cannot fit the selected stage tiers and handoff buffers, the
+pipeline checks other placements on the selected GPUs.
 
 ## Benchmarking
 
@@ -3485,6 +3504,9 @@ pipeline. Add `-P` / `--profile` to a GPU run to print phase timings. Use
 raw member and allows indices 0..65535; group output requires index 0.
 Use `-v`/`--verbose` for diagnostics; the positional verbose argument remains
 supported, with an explicit flag taking precedence.
+Ctrl-C stops the CPU reference at a construction boundary. A GPU stage already
+in flight can finish. Interruption before publication returns exit status 4
+and preserves any existing output.
 The [CPU-reference fixture](CONTRIBUTING.md#building-and-running-tests)
 shows a matching group-ID test and GPU batch. Arbitrary IDs and memos do not
 produce farmable plots.

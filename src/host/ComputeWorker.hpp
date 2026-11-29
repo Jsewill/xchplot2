@@ -325,6 +325,7 @@ public:
     // reuse an existing service without allocating a second local producer.
     static std::shared_ptr<WorkerIdentityReservation> reserve_identity(std::string const& certificate);
     pool::Endpoint endpoint() const;
+    std::vector<pool::Endpoint> bound_endpoints() const;
     bool owns(pool::Lease const&) const;
     WorkerStatus status() const;
     WorkerLocalOffer local_generation_offer(uint8_t k, uint8_t strength, unsigned members) const;

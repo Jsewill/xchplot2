@@ -7,7 +7,10 @@
 #include <stdexcept>
 namespace sycl {
 namespace info::device { struct global_mem_size {}; }
-struct device { template<class T> std::uint64_t get_info() const {return 8ULL<<30;} };
+struct device {
+    std::uint64_t memory = 8ULL << 30;
+    template<class T> std::uint64_t get_info() const { return memory; }
+};
 struct queue { void wait() {} };
 enum class errc { runtime, memory_allocation };
 inline errc make_error_code(errc code) { return code; }
@@ -18,8 +21,11 @@ struct exception : std::runtime_error {
 };
 enum class allocation_failure { none, null, exception, device_loss };
 inline allocation_failure fail_allocation = allocation_failure::none;
+inline thread_local int bound_device = 0;
+inline bool simulate_buffers = false;
 inline std::mutex allocation_mutex;
-inline std::map<void*, bool> allocations;
+struct allocation { int device; std::size_t bytes; };
+inline std::map<void*, allocation> allocations;
 inline void* fail_free = nullptr;
 inline void* allocate(std::size_t n, bool device)
 {
@@ -28,17 +34,26 @@ inline void* allocate(std::size_t n, bool device)
     }
     if (fail_allocation == allocation_failure::device_loss) throw exception("CUDA_ERROR_ILLEGAL_ADDRESS");
     if (fail_allocation == allocation_failure::null) return nullptr;
-    auto* p = std::malloc(n);
+    // The simulated k28 pipeline writes a single fragment per plot. Charge
+    // the full request to its device while materializing just that fragment.
+    auto* p = std::malloc(simulate_buffers && n > sizeof(std::uint64_t) ? sizeof(std::uint64_t) : n);
     if (p) {
         std::lock_guard lock(allocation_mutex);
-        allocations.emplace(p, device);
+        allocations.emplace(p, allocation{device ? bound_device : -1, n});
     }
     return p;
 }
 inline bool is_device_allocation(void* p)
 {
     std::lock_guard lock(allocation_mutex);
-    return allocations.at(p);
+    return allocations.at(p).device >= 0;
+}
+inline std::size_t resident_bytes(int device)
+{
+    std::lock_guard lock(allocation_mutex);
+    std::size_t bytes = 0;
+    for (auto const& [ptr, alloc] : allocations) if (alloc.device == device) bytes += alloc.bytes;
+    return bytes;
 }
 inline void* malloc_host(std::size_t n,queue&){return allocate(n, false);}
 inline void* malloc_device(std::size_t n,queue&){return allocate(n, true);}

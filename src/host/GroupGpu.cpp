@@ -212,9 +212,7 @@ struct GpuProducer::Impl
     {
         profile = options.profile || pos2gpu::plot_runtime_options().phase_timing;
         pos2gpu::validate_plot_parameters(k, strength);
-        if (options.tier != "auto" && options.tier != "pool" && options.tier != "plain" &&
-            options.tier != "compact" && options.tier != "minimal" &&
-            options.tier != "tiny" && options.tier != "pinned")
+        if (!valid_gpu_tier(options.tier))
             throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
         if (pos2gpu::host_guard_on())
             throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");
@@ -503,8 +501,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     GpuProducerOptions const& options, bool current)
 {
     pos2gpu::validate_plot_parameters(k, strength);
-    if (options.tier != "auto" && options.tier != "pool" && options.tier != "plain" &&
-        options.tier != "compact" && options.tier != "minimal" && options.tier != "tiny" && options.tier != "pinned")
+    if (!valid_gpu_tier(options.tier))
         throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
     if (pos2gpu::host_guard_on())
         throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");

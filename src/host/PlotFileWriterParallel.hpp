@@ -42,11 +42,13 @@ void check_plot_destination(std::string const& filename, BatchEntry const& expec
 // No upstream types cross this boundary.
 //
 // `thread_count == 0` uses the shared pool sized from the available logical CPUs.
+// A caller that can abandon this member supplies a cancellation check.
 size_t write_plot_file_parallel(
     std::string const& filename,
     std::span<uint64_t const> t3_fragments,
     BatchEntry const& entry,
-    unsigned thread_count = 0);
+    unsigned thread_count = 0,
+    std::function<void()> const& check_cancelled = {});
 
 // Construct the shared compression pool NOW, on the calling thread.
 //

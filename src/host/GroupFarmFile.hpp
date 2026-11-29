@@ -93,21 +93,29 @@ struct RootHandle
             for (auto const& part : drive_path.relative_path())
                 require(part != "." && part != "..", "invalid extended farming directory component");
         }
-        path = fs::absolute(drive_path).lexically_normal();
+        path = file_io::absolute_path(drive_path);
 #else
-        path = fs::absolute(input).lexically_normal();
+        path = file_io::absolute_path(input);
 #endif
         if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
 #ifdef _WIN32
         auto native = [&](fs::path const& value) { return extended ? fs::path(L"\\\\?\\" + value.native()) : value; };
         fs::path current = path.root_path(); ancestors.push_back(windows_open(native(current), true));
-        for (auto const& part : path.relative_path()) { current /= part; ancestors.push_back(windows_open(native(current), true)); }
-        path = native(path);
+        for (auto const& part : path.relative_path())
+        {
+            if (part == ".") continue;
+            if (part == "..") current = current.parent_path();
+            else current /= part;
+            ancestors.push_back(windows_open(native(current), true));
+        }
+        path = native(current);
         handle = windows_open(path, true);
 #else
         handle = Handle(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         for (auto const& component : path.relative_path())
             handle = Handle(::openat(handle.fd, component.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        path = path.lexically_normal();
+        if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
 #endif
     }
     void matches(InventoryRoot const& root) const;
@@ -161,7 +169,7 @@ inline std::string saved_plan_header(fs::path const& path)
             modified.tv_sec, changed.tv_sec, uint32_t(modified.tv_nsec), uint32_t(changed.tv_nsec)};
     };
     auto const saved = fields(observed(path));
-    RootHandle root(fs::absolute(path).parent_path()); SourceHandle source(root, file_io::path_text(path.filename()));
+    RootHandle root(file_io::absolute_path(path).parent_path()); SourceHandle source(root, file_io::path_text(path.filename()));
     require(fields(stat(source.handle)) == saved, "saved plan changed before its type check");
     std::array<char, 64> line{}; size_t read = 0;
     while (read < line.size())

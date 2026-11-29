@@ -1,5 +1,6 @@
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputePool.hpp"
+#include "host/ComputeAddress.hpp"
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -72,9 +73,19 @@ struct Interface
     unsigned index = 0;
     sockaddr_storage address{};
 };
-std::string address(sockaddr_storage const&, unsigned);
-std::vector<Interface> interfaces(std::vector<std::string> const& selected, Endpoint const& endpoint)
+std::vector<Interface> interfaces(std::vector<std::string> const& selected, std::span<Endpoint const> listeners)
 {
+    // Match successful binds before choosing one address per family on an
+    // interface. An explicitly bound secondary address can follow its primary.
+    auto listening = [&](Interface const& value)
+    {
+        if (listeners.empty()) return true;
+        auto const address = numeric_address(value.address, value.index);
+        return std::any_of(listeners.begin(), listeners.end(), [&](auto const& endpoint) {
+            return endpoint.host == address ||
+                endpoint.host == (value.address.ss_family == AF_INET6 ? "::" : "0.0.0.0");
+        });
+    };
 #ifdef _WIN32
     ULONG size = 16384;
     std::vector<uint8_t> storage(size);
@@ -117,10 +128,7 @@ std::vector<Interface> interfaces(std::vector<std::string> const& selected, Endp
                 adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter->IfType == IF_TYPE_PPP || adapter->IfType == IF_TYPE_TUNNEL)) continue;
             Interface value; value.name = adapter->AdapterName; value.index = index;
             std::memcpy(&value.address, item->Address.lpSockaddr, family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
-            if (!endpoint.host.empty() && endpoint.host != "::" && endpoint.host != "0.0.0.0" &&
-                address(value.address, index) != endpoint.host) continue;
-            if (endpoint.host == "0.0.0.0" && family != AF_INET) continue;
-            if (!seen.emplace(index, family).second) continue;
+            if (!listening(value) || !seen.emplace(index, family).second) continue;
             output.push_back(std::move(value));
             if (output.size() == 64) return output;
         }
@@ -144,13 +152,7 @@ std::vector<Interface> interfaces(std::vector<std::string> const& selected, Endp
         if (!index) continue;
         Interface value; value.name = item->ifa_name; value.index = index;
         std::memcpy(&value.address, item->ifa_addr, family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
-        // Match the bound address before choosing one address per family. An
-        // explicitly bound secondary address must not be hidden by the first
-        // address returned for that interface.
-        if (!endpoint.host.empty() && endpoint.host != "::" && endpoint.host != "0.0.0.0" &&
-            address(value.address, index) != endpoint.host) continue;
-        if (endpoint.host == "0.0.0.0" && family != AF_INET) continue;
-        if (!seen.emplace(index, family).second) continue;
+        if (!listening(value) || !seen.emplace(index, family).second) continue;
         result.push_back(std::move(value));
         if (result.size() == 64) break;
     }
@@ -363,21 +365,6 @@ std::string name(std::span<uint8_t const> bytes, size_t& offset)
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     return value;
 }
-std::string address(sockaddr_storage const& value, unsigned interface)
-{
-    std::array<char, INET6_ADDRSTRLEN> result{};
-    if (value.ss_family == AF_INET)
-    {
-        auto const& ip = reinterpret_cast<sockaddr_in const&>(value);
-        if (!::inet_ntop(AF_INET, &ip.sin_addr, result.data(), result.size())) return {};
-        return result.data();
-    }
-    auto const& ip = reinterpret_cast<sockaddr_in6 const&>(value);
-    if (!::inet_ntop(AF_INET6, &ip.sin6_addr, result.data(), result.size())) return {};
-    std::string output = result.data();
-    if (IN6_IS_ADDR_LINKLOCAL(&ip.sin6_addr)) output += '%' + std::to_string(interface);
-    return output;
-}
 } // namespace
 
 struct ComputeDiscovery::Impl
@@ -405,7 +392,9 @@ struct ComputeDiscovery::Impl
             options.node_id.empty() && options.server_name.empty();
         require(public_browser || (options.pool_id.size() == 64 && options.node_id.size() == 32 && !options.server_name.empty()),
             "LAN discovery requires saved pool membership");
-        require(options.role.empty() || options.endpoint.port, "advertised compute service needs a listener");
+        require(options.role.empty() || (!options.listeners.empty() && options.listeners.front().port &&
+            std::all_of(options.listeners.begin(), options.listeners.end(), [&](auto const& listener)
+            { return listener.port == options.listeners.front().port; })), "advertised compute service needs a common listener port");
         // A random process suffix lets concurrent plotters on one machine
         // publish independent brokers without fighting for a DNS-SD name.
         service = options.role == "worker" ? worker_service : broker_service;
@@ -418,14 +407,15 @@ struct ComputeDiscovery::Impl
     { stopping.store(true); if (thread.joinable()) thread.join(); }
     bool refresh_interfaces()
     {
-        auto available = interfaces(options.interfaces, options.endpoint);
+        auto available = interfaces(options.interfaces, options.listeners);
         std::vector<std::string> current;
         for (auto const& interface : available)
-            current.push_back(interface.name + ':' + std::to_string(interface.index) + ':' + address(interface.address, interface.index));
+            current.push_back(interface.name + ':' + std::to_string(interface.index) + ':' + numeric_address(interface.address, interface.index));
         if (current == topology && !sockets.empty()) return false;
         for (auto const& socket : sockets) publish(*socket, true);
         sockets.clear(); topology = std::move(current);
-        bool const bound_source = !options.endpoint.host.empty() && options.endpoint.host != "::" && options.endpoint.host != "0.0.0.0";
+        bool const bound_source = !options.listeners.empty() && std::none_of(options.listeners.begin(), options.listeners.end(),
+            [](auto const& listener) { return listener.host == "::"; });
         for (auto const& interface : available)
         {
             auto socket = std::make_unique<Socket>(interface, bound_source);
@@ -444,7 +434,7 @@ struct ComputeDiscovery::Impl
         mdns_record_t ptr{}; ptr.name = view(service); ptr.type = MDNS_RECORDTYPE_PTR; ptr.data.ptr.name = view(instance); ptr.ttl = 30;
         std::array<mdns_record_t, 7> extra{};
         auto& srv = extra[0]; srv.name = view(instance); srv.type = MDNS_RECORDTYPE_SRV;
-        srv.data.srv.name = view(hostname); srv.data.srv.port = options.endpoint.port; srv.ttl = 30;
+        srv.data.srv.name = view(hostname); srv.data.srv.port = options.listeners.front().port; srv.ttl = 30;
         auto& ip = extra[1]; ip.name = view(hostname); ip.ttl = 30;
         if (socket.interface.address.ss_family == AF_INET)
         { ip.type = MDNS_RECORDTYPE_A; ip.data.a.addr = reinterpret_cast<sockaddr_in const&>(socket.interface.address); }
@@ -534,7 +524,7 @@ struct ComputeDiscovery::Impl
                     peer_size, word(bytes, 0), type, question);
             }
         }
-        auto const source = address(peer, socket.interface.index);
+        auto const source = numeric_address(peer, socket.interface.index);
         auto const source_port = peer.ss_family == AF_INET ? reinterpret_cast<sockaddr_in const&>(peer).sin_port :
             reinterpret_cast<sockaddr_in6 const&>(peer).sin6_port;
         if (!response || source.empty() || ntohs(source_port) != MDNS_PORT) return;

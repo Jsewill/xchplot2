@@ -19,6 +19,7 @@
 #include "host/GpuPlotter.hpp"
 #include "host/TempFile.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/GroupFile.hpp"
 #include "group_commands.hpp"
 #include "host/NumaTopology.hpp"  // available_numa_nodes() — one `devices` row per CPU node
 #include "host/Cancel.hpp"
@@ -546,9 +547,11 @@ std::string plot_id_to_filename(int k, std::array<uint8_t, 32> const& plot_id)
 
 void check_saved_plot_keys(std::vector<pos2gpu::BatchEntry> const& entries)
 {
-    for (auto const& entry : entries)
+    for (auto const& entry : entries) {
+        pos2gpu::check_plot_cancelled();
         if (entry.raw || !pos2_keygen_matches_memo(entry.memo.data(), entry.memo.size(), uint8_t(entry.strength), entry.group_id.data()))
             throw std::invalid_argument("saved farming memo does not match its plot group; restore the original job manifest");
+    }
 }
 
 constexpr double kGiBBytes = 1024.0 * 1024.0 * 1024.0;
@@ -2187,6 +2190,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             if (!opts.quiet) print_run_summary("[batch]", res, opts.verbose);
             return batch_exit_code(res, entries.size());
+        } catch (pos2gpu::PlotInterrupted const& e) {
+            std::cerr << "[batch] " << e.what() << "\n";
+            return 4;
         } catch (std::exception const& e) {
             std::cerr << "[batch] FAILED: " << e.what() << "\n";
             return 2;
@@ -2674,13 +2680,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             opts.tui = plot_tui;
             opts.progress          = plot_tui || resolve_progress(plot_progress_tri, plot_quiet);
 
-            out_dir = std::filesystem::absolute(out_dir).lexically_normal().string();
+            out_dir = group_grow::file_io::normalized_absolute(out_dir).string();
 #ifdef XCHPLOT2_GROUP_COMMANDS
             pos2gpu::check_group_output_directory(out_dir);
             if (!manifest_path.empty())
-                pos2gpu::check_group_output_path(std::filesystem::absolute(manifest_path).lexically_normal());
+                pos2gpu::check_group_output_path(group_grow::file_io::absolute_path(manifest_path));
 #endif
             auto derive_entry = [&](int i, std::array<uint8_t, 32> const& base) {
+                pos2gpu::check_plot_cancelled();
                 uint8_t seed[32];
                 if (have_base_seed) {
                     int rc = pos2_keygen_derive_subseed(
@@ -2732,9 +2739,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             auto matches_request = [&](std::vector<pos2gpu::BatchEntry> const& job, std::string const& saved_owner) {
                 if (job.size() != static_cast<size_t>(num) || (grouped_manifest_requested && !job.front().grouped)) return false;
                 for (auto const& e : job) {
+                    pos2gpu::check_plot_cancelled();
                     if (e.k != k || e.strength != strength || e.testnet != testnet || e.raw || e.plot_index != 0 ||
                         e.grouped != job.front().grouped || e.group_members != group_members || e.collection != collection ||
-                        std::filesystem::weakly_canonical(e.out_dir) != destination || e.memo.size() != memo_prefix.size() + 32 ||
+                        group_grow::file_io::resolved_path(e.out_dir) != destination || e.memo.size() != memo_prefix.size() + 32 ||
                         !std::equal(memo_prefix.begin(), memo_prefix.end(), e.memo.begin())) return false;
                 }
                 if (!have_base_seed) return true;
@@ -2770,11 +2778,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     if (!matches_request(entries, seed_owner))
                         throw std::invalid_argument("manifest does not match the requested keys, seed, plot parameters, or output directory");
                 } else if (job_path.empty() && std::filesystem::exists(out_dir)) {
-                    bool found_job = false;
                     for (auto const& file : std::filesystem::directory_iterator(out_dir)) {
+                        pos2gpu::check_plot_cancelled();
                         auto const name = file.path().filename().string();
                         if (!name.starts_with("xchplot2-job-") || !name.ends_with(".tsv")) continue;
-                        found_job = true;
                         std::string owner;
                         auto candidate = pos2gpu::parse_manifest(file.path().string(), nullptr, &owner);
                         if (!matches_request(candidate, owner)) continue;
@@ -2784,9 +2791,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         job_path = file.path();
                         seed_owner = std::move(owner);
                     }
-                    if (entries.empty() && (unknown_seed_owner || (found_job && !have_base_seed)))
-                        throw std::invalid_argument("no saved job matches this request; use the original plot parameters, run batch FILE --resume, or start a new job without --resume");
                 }
+                if (entries.empty() && (!have_base_seed || unknown_seed_owner))
+                    throw std::invalid_argument("no saved job matches this request; restore the original manifest and use --manifest FILE, or start a new job without --resume");
             }
             bool const recovered = !entries.empty();
             if (recovered) {
@@ -2819,6 +2826,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 }
             }
 #endif
+            pos2gpu::check_plot_cancelled();
             std::filesystem::create_directories(out_dir);
             entries.reserve(static_cast<size_t>(num));
             for (int i = 0; !recovered && i < num; ++i) {
@@ -2828,6 +2836,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                               << " " << entries.back().out_name << "\n";
                 }
             }
+            pos2gpu::check_plot_cancelled();
             if (job_path.empty())
                 job_path = std::filesystem::path(out_dir) / ("xchplot2-job-" + bytes_to_hex(entries.front().plot_id)
                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
@@ -2837,6 +2846,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 std::cerr << "[plot] " << (recovered ? "resuming" : "saved")
                           << " job: " << job_path.string()
                           << " (reuse with batch FILE --resume)\n";
+            pos2gpu::check_plot_cancelled();
 
             std::mutex output_mutex;
             opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
@@ -2852,6 +2862,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 res = pos2gpu::run_batch(entries, opts);
             if (!plot_quiet) print_run_summary("[plot]", res, verbose);
             return batch_exit_code(res, entries.size());
+        } catch (pos2gpu::PlotInterrupted const& e) {
+            std::cerr << "[plot] " << e.what() << "\n";
+            return 4;
         } catch (std::exception const& e) {
             std::cerr << "[plot] FAILED: " << e.what() << "\n";
             return 2;
@@ -3577,6 +3590,8 @@ complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh f
     try {
         std::string out = pos2gpu::plot_to_file(opts, output_dir);
         std::cout << "Wrote: " << out << "\n";
+    } catch (pos2gpu::PlotInterrupted const&) {
+        return 4;
     } catch (std::exception const& e) {
         std::cerr << "Plotting failed: " << e.what() << "\n";
         return 2;

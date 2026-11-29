@@ -2487,7 +2487,7 @@ void status_inspection()
         WorkerService service(worker); service.start();
         pool::DiscoveryOptions announcement; announcement.pool_id = member.pool_id; announcement.node_id = member.node_id;
         announcement.name = member.name; announcement.server_name = member.server_name;
-        announcement.interfaces = {"lo"}; announcement.role = "worker"; announcement.endpoint = service.endpoint();
+        announcement.interfaces = {"lo"}; announcement.role = "worker"; announcement.listeners = service.bound_endpoints();
         pool::ComputeDiscovery advertised(announcement);
         require(advertised.status() == "LAN discovery active", "unbrokered worker fixture cannot advertise over loopback multicast");
         pos2gpu::GroupOptions observer; observer.max_ram = uint64_t(64) << 20;

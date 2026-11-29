@@ -17,6 +17,76 @@ template <typename F> void rejects(F&& operation)
     try { operation(); } catch (std::exception const&) { return; }
     throw std::runtime_error("invalid pool setup was accepted");
 }
+#ifdef _WIN32
+void long_enrollment(std::filesystem::path const& root, PoolIdentity const& issuer)
+{
+    namespace fs = std::filesystem;
+    struct Handle { HANDLE value; ~Handle() { ::CloseHandle(value); } };
+    auto parent = root;
+    while (parent.native().size() < MAX_PATH) parent /= "nested-enrollment-directory";
+    auto const path = parent / "paired-worker";
+    auto request = prepare_pairing(parent / "unused" / ".." / L"paired-worker. ", issuer.pool_id, "long worker", "worker");
+    auto resumed = prepare_pairing(path, issuer.pool_id, "long worker", "worker");
+    require(request.pending.native().size() >= MAX_PATH && request.ticket == resumed.ticket,
+        "a long pairing path did not resume its original key");
+    auto decision = decide_pairing(issuer, resumed.request, true, resumed.code);
+    auto joined = finish_pairing(resumed, path, JoinMode::Reuse, {}, public_pool_authority(issuer),
+        decision, pool_policy(issuer.tls.membership_directory));
+    require(joined.directory == path && load_pool(path)->node_id == joined.node_id &&
+        !fs::exists(pos2gpu::private_storage_path(request.pending)), "long enrollment did not publish and clear its pending key");
+    validate_tls_credentials(joined.tls);
+    require(certificate_node_id(joined.tls.cert_file) == joined.node_id, "cannot read a long enrollment certificate");
+    auto const other = create_pool(parent / "issuer", "another authority");
+    auto const alias = other.directory / "INVITATION.PENDING";
+    if (fs::exists(pos2gpu::private_storage_path(other.directory / "PROFILE")))
+    {
+        rejects([&] { invite_pool(other, alias, "overlap"); });
+        require(!fs::exists(pos2gpu::private_storage_path(other.directory / "invitation.pending")) &&
+            load_pool(other.directory)->policy_generation == other.policy_generation, "a journal alias blocked subsequent invitations");
+    }
+    else invite_pool(other, alias, "distinct invitation");
+    auto const invitation = parent / std::wstring(240, L'i');
+    {
+        Handle old{pos2gpu::create_private_file_handle(other.directory / "credentials.pem", GENERIC_READ | DELETE, OPEN_EXISTING)};
+        invite_pool(other, invitation, "another worker");
+    }
+    invite_pool(other, invitation, "another worker");
+    rejects([&] { export_pool_policy(other, invitation); });
+    auto nested = join_pool(invitation, path, JoinMode::AddPool);
+    std::vector<PoolEnrollmentIssue> issues;
+    auto members = additional_enrollments(path, issues);
+    require(issues.empty() && members.size() == 1 && members.front().directory == nested.directory &&
+        members.front().node_id == nested.node_id, "nested enrollment could not be reopened at its long path");
+    validate_tls_credentials(members.front().tls);
+    save_worker_intent(nested, WorkerIntent::Paused);
+    require(load_worker_intent(*load_pool(nested.directory)) == WorkerIntent::Paused, "long enrollment lost its worker control");
+    Handle primary{pos2gpu::open_private_directory(path, WRITE_DAC)};
+    FILETIME before{}, after{};
+    pos2gpu::PrivateFileSecurity owner;
+    // The null SID belongs to no user, but its allow ACE still violates the
+    // enrollment's owner-only DACL and is rejected even by a privileged caller.
+    auto const sddl = L"D:P(A;;FA;;;" + std::wstring(owner.sid_text) + L")(A;;FR;;;S-1-0-0)";
+    PSECURITY_DESCRIPTOR unexpected = nullptr;
+    require(::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &unexpected, nullptr),
+        "cannot construct a test directory DACL");
+    DWORD const dacl = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    require(::SetKernelObjectSecurity(primary.value, dacl, unexpected), "cannot set the test directory DACL");
+    ::LocalFree(unexpected);
+    bool refused = false;
+    try { set_plotting_source(joined, nested, true); }
+    catch (std::runtime_error const& error) { refused = std::string_view(error.what()).find("DACL") != std::string_view::npos; }
+    require(::SetKernelObjectSecurity(primary.value, dacl, owner.descriptor), "cannot restore private directory access");
+    require(refused && load_pool(nested.directory)->defaults.plotting_source, "failed directory notification lost its profile change");
+    require(::GetFileTime(primary.value, nullptr, nullptr, &before), "cannot read primary enrollment timestamp");
+    set_plotting_source(joined, nested, true);
+    require(::GetFileTime(primary.value, nullptr, nullptr, &after) && ::CompareFileTime(&before, &after) != 0,
+        "retrying an unchanged enrollment did not deliver its directory notification");
+    rejects([&] { (void)create_pool(path, "existing"); });
+    pos2gpu::for_each_private_entry(parent, [](fs::path const& name) {
+        require(!name.native().starts_with(L".partial."), "failed long enrollment left a private staging directory");
+    });
+}
+#endif
 int main()
 {
     try
@@ -25,8 +95,30 @@ int main()
         auto root = directory.path / std::filesystem::path(u8"enrollment-\u03bb-\u5b58"); std::filesystem::create_directory(root);
         {
             auto issuer = create_pool(root / "pairing-issuer", "creator");
+#ifdef _WIN32
+            long_enrollment(root, issuer);
+#endif
+            auto const wide = root / std::string(250, 'w');
+            auto original = prepare_pairing(wide, issuer.pool_id, "wide worker", "worker");
+            auto retry = prepare_pairing(wide, issuer.pool_id, "wide worker", "worker");
+            require(original.ticket == retry.ticket, "a near-limit enrollment name lost its pending pairing");
+            auto approval = decide_pairing(issuer, retry.request, true, retry.code);
+            auto installed = finish_pairing(retry, wide, JoinMode::Reuse, {}, public_pool_authority(issuer), approval,
+                pool_policy(issuer.tls.membership_directory));
+            require(load_pool(wide)->node_id == installed.node_id, "a near-limit enrollment name failed to publish");
             auto path = root / "paired-worker";
             auto request = prepare_pairing(path, issuer.pool_id, "new worker", "worker");
+#ifndef _WIN32
+            auto physical = root / "physical";
+            std::filesystem::create_directories(physical / "child");
+            std::filesystem::create_directory_symlink(physical / "child", root / "alias");
+            auto via_parent = root / "alias" / ".." / "paired-worker";
+            auto nested = prepare_pairing(via_parent, issuer.pool_id, "nested worker", "worker");
+            require(nested.pending == physical / "paired-worker.pairing" / issuer.pool_id &&
+                nested.ticket != request.ticket, "distinct enrollment directories shared pending credentials");
+            std::filesystem::create_directory_symlink(issuer.directory, physical / "enrollment-link");
+            rejects([&] { (void)load_pool(root / "alias" / ".." / "enrollment-link" / ""); });
+#endif
             auto resumed = prepare_pairing(path / "", issuer.pool_id, "new worker", "worker");
             require(resumed.code == request.code && resumed.ticket == request.ticket &&
                 resumed.private_key == request.private_key && request.code.size() == 19 && !load_pool(path),

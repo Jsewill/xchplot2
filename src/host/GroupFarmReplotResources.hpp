@@ -418,7 +418,7 @@ inline pos2gpu::GroupOptions replot_execution_options(pos2gpu::GroupOptions cons
     result.compute_worker_reservation = request.compute_worker_reservation;
     if (!request.compute_offer_backend.empty()) result.pool_offer_backend = request.compute_offer_backend;
     result.batch = request.batch_members; result.backend = request.backend; result.backend_set = true;
-    result.construction = request.engine;
+    result.construction = request.engine; result.migration_stage = true;
     result.protected_resources = true; result.protected_gpu_bytes = request.gpu_bytes;
     // The engine charges both I/O windows inside ram_bytes and only overlaps
     // final output with physically independent scratch. Keep that ordinary

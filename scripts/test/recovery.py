@@ -16,6 +16,24 @@ import threading
 import time
 
 
+def check_test_interruption(binary, out, cancel_signal):
+    destination = out / "diagnostic plot"
+    args = [binary, "test", "22", "ab" * 32, "--out", str(destination), "--config", os.devnull]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                          creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0) as process:
+        try:
+            deadline = time.monotonic() + 30
+            while not destination.is_dir():
+                assert process.poll() is None and time.monotonic() < deadline, "diagnostic plot did not start"
+                time.sleep(0.01)
+            process.send_signal(cancel_signal)
+            stdout, stderr = process.communicate(timeout=180)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert process.returncode == 4 and "Wrote:" not in stdout and not list(destination.iterdir()), (stdout, stderr)
+
+
 def check_bench_interruption(binary, out, cancel_signal):
     for keep, pass_number in ((False, 1), (True, 1), (True, 2)):
         destination = out / f"bench é-{keep}-{pass_number}"
@@ -69,6 +87,8 @@ def main(cancel_signal):
     try:
         with tempfile.TemporaryDirectory(prefix="xchplot2 recovery é-") as directory:
             out = Path(directory)
+            # These checks exercise local CPU plotting with its ordinary defaults.
+            os.environ["XDG_CONFIG_HOME"] = str(out / "empty-compute-settings")
             args = [binary, "plot", "--config", os.devnull, "-k", "22", "-n", "12",
                     "-f", farmer, "--pool-ph", "42" * 32, "-o", str(out),
                     "--devices", "cpu", "--cpu-workers", "2", "--quiet", "--no-progress"]
@@ -105,6 +125,11 @@ def main(cancel_signal):
                 mistaken = run(args + ["--resume", "--manifest", str(missing)], check=False)
                 assert mistaken.returncode == 2 and not mistaken.stdout and not missing.exists()
                 assert {str(p) for p in out.glob("*.gplot")} == set(paths) and job.read_bytes() == saved
+                job.rename(missing)
+                mistaken = run(args + ["--resume"], check=False)
+                assert mistaken.returncode == 2 and not mistaken.stdout and not list(out.glob("xchplot2-job-*.tsv"))
+                assert {str(p) for p in out.glob("*.gplot")} == set(paths) and missing.read_bytes() == saved
+                missing.rename(job)
                 result = run(args + ["--resume"])
                 assert set(result.stdout.splitlines()) == expected
                 assert job.read_bytes() == saved
@@ -139,6 +164,8 @@ def main(cancel_signal):
                             verifier.kill()
                             verifier.wait()
                 print(f"{label} verification: first signal stopped quality and full proof trials")
+                check_test_interruption(binary, out, cancel_signal)
+                print(f"{label} diagnostic: interrupted before publication")
                 check_bench_interruption(binary, out, cancel_signal)
                 print(f"{label} benchmark: incomplete passes cleaned up and reported retained plots")
 

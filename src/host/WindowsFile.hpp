@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+
 // Windows counterpart of mkstemp's exclusive creation and owner-only access.
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -17,13 +19,88 @@
 #include <cstdint>
 #include <cerrno>
 #include <cstring>
-#include <filesystem>
 #include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
 namespace pos2gpu {
+
+inline std::filesystem::path full_windows_path(std::filesystem::path const& path)
+{
+    auto const& name = path.native();
+    if (name.empty() || name.starts_with(L"\\\\?\\") || name.starts_with(L"\\??\\")) return path;
+    // Let Windows resolve drive-relative paths, separators, dot components
+    // and DOS device names before using a verbatim path for filesystem I/O.
+    std::wstring full(MAX_PATH, L'\0');
+    for (;;)
+    {
+        DWORD const size = ::GetFullPathNameW(name.c_str(), DWORD(full.size()), full.data(), nullptr);
+        if (!size)
+        {
+            auto const error = ::GetLastError();
+            throw std::filesystem::filesystem_error("resolve private storage path", path, {static_cast<int>(error), std::system_category()});
+        }
+        if (size < full.size()) { full.resize(size); return full; }
+        full.resize(size + 1);
+    }
+}
+
+inline std::filesystem::path private_storage_path(std::filesystem::path const& path, bool directory = false)
+{
+    auto const full = full_windows_path(path);
+    auto const& name = full.native();
+    // CreateDirectory reserves room for an 8.3 child.
+    size_t const limit = directory ? MAX_PATH - 12 : MAX_PATH;
+    if (name.size() < limit) return path.native().size() < limit ? path : full;
+    if (name.empty() || name.starts_with(L"\\\\?\\") || name.starts_with(L"\\\\.\\") || name.starts_with(L"\\??\\")) return full;
+    if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
+    return L"\\\\?\\" + name;
+}
+
+template<class F> void for_each_private_entry(std::filesystem::path const& directory, F visit)
+{
+    // MinGW's _wopendir builds the search pattern in a MAX_PATH buffer.
+    auto const pattern = private_storage_path(directory / L"*");
+    WIN32_FIND_DATAW entry{};
+    HANDLE const search = ::FindFirstFileW(pattern.c_str(), &entry);
+    if (search == INVALID_HANDLE_VALUE)
+    {
+        auto const error = ::GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND) return;
+        throw std::filesystem::filesystem_error("list private directory", directory, {static_cast<int>(error), std::system_category()});
+    }
+    struct Close { HANDLE search; ~Close() { ::FindClose(search); } } close{search};
+    do {
+        std::wstring_view const name(entry.cFileName);
+        if (name != L"." && name != L"..") visit(std::filesystem::path(name));
+    } while (::FindNextFileW(search, &entry));
+    auto const error = ::GetLastError();
+    if (error != ERROR_NO_MORE_FILES)
+        throw std::filesystem::filesystem_error("list private directory", directory, {static_cast<int>(error), std::system_category()});
+}
+
+inline void discard_private_tree(std::filesystem::path const& path) noexcept
+{
+    try {
+        auto const native = private_storage_path(path);
+        BY_HANDLE_FILE_INFORMATION info{};
+        {
+            // Pin the directory against replacement while walking it. Remove
+            // reparse points themselves without visiting their children.
+            HANDLE const file = ::CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return;
+            struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } close{file};
+            if (!::GetFileInformationByHandle(file, &info)) return;
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                for_each_private_entry(path, [&](auto const& name) { discard_private_tree(path / name); });
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ::RemoveDirectoryW(native.c_str());
+        else ::DeleteFileW(native.c_str());
+    } catch (...) { } // Best effort while unwinding a failed publication.
+}
 
 struct PrivateFileSecurity
 {
@@ -98,37 +175,60 @@ inline HANDLE create_private_file_handle(std::filesystem::path const& path, DWOR
     if (path.filename().native().find(L':') != std::wstring::npos)
         throw std::invalid_argument("alternate data streams are not supported: " + path.string());
     PrivateFileSecurity security;
-    HANDLE file = ::CreateFileW(path.c_str(), access | READ_CONTROL, sharing, &security.attributes, creation,
+    auto const native = private_storage_path(path);
+    HANDLE file = ::CreateFileW(native.c_str(), access | READ_CONTROL, sharing, &security.attributes, creation,
         flags | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE)
-        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "open private file: " + path.string());
+    {
+        auto const error = ::GetLastError();
+        throw std::filesystem::filesystem_error("open private file", path, {static_cast<int>(error), std::system_category()});
+    }
     try { validate_private_file_handle(file, false); }
-    catch (...) { ::CloseHandle(file); if (creation == CREATE_NEW) ::DeleteFileW(path.c_str()); throw; }
+    catch (...) { ::CloseHandle(file); if (creation == CREATE_NEW) ::DeleteFileW(native.c_str()); throw; }
     return file;
+}
+
+inline HANDLE open_private_directory(std::filesystem::path const& path, DWORD access = 0)
+{
+    auto const native = private_storage_path(path);
+    HANDLE directory = ::CreateFileW(native.c_str(), access | READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (directory == INVALID_HANDLE_VALUE)
+    {
+        auto const error = ::GetLastError();
+        throw std::filesystem::filesystem_error("open private directory", path, {static_cast<int>(error), std::system_category()});
+    }
+    try { validate_private_file_handle(directory, true); }
+    catch (...) { ::CloseHandle(directory); throw; }
+    return directory;
 }
 
 inline void create_private_directory(std::filesystem::path const& path)
 {
     PrivateFileSecurity security;
-    if (!::CreateDirectoryW(path.c_str(), &security.attributes))
-        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "create private directory: " + path.string());
-    HANDLE directory = ::CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    try { validate_private_file_handle(directory, true); }
-    catch (...) { if (directory != INVALID_HANDLE_VALUE) ::CloseHandle(directory); ::RemoveDirectoryW(path.c_str()); throw; }
-    ::CloseHandle(directory);
+    auto const native = private_storage_path(path, true);
+    if (!::CreateDirectoryW(native.c_str(), &security.attributes))
+    {
+        auto const error = ::GetLastError();
+        throw std::filesystem::filesystem_error("create private directory", path, {static_cast<int>(error), std::system_category()});
+    }
+    try { ::CloseHandle(open_private_directory(native)); }
+    catch (...) { ::RemoveDirectoryW(native.c_str()); throw; }
 }
 
 inline void move_private_path(std::filesystem::path const& source, std::filesystem::path const& destination, bool replace)
 {
-    if (::MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) return;
+    if (destination.filename().native().find(L':') != std::wstring::npos)
+        throw std::invalid_argument("alternate data streams are not supported: " + destination.string());
+    auto const from = private_storage_path(source), to = private_storage_path(destination);
+    if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) return;
     DWORD error = ::GetLastError();
     if (replace && error == ERROR_ACCESS_DENIED)
     {
         // Classic replacement refuses even a reader that shares DELETE.
         // POSIX rename preserves its old handle and still enforces sharing,
         // the destination ACL and the read-only attribute.
-        auto const name = std::filesystem::absolute(destination).native();
+        auto const name = full_windows_path(to).native();
         std::vector<unsigned char> buffer(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
         auto info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
         DWORD const flags = 1u | 2u; // FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS
@@ -142,7 +242,7 @@ inline void move_private_path(std::filesystem::path const& source, std::filesyst
         ::CloseHandle(file);
         if (flushed) return;
     }
-    throw std::system_error(static_cast<int>(error), std::system_category(), "publish private storage: " + destination.string());
+    throw std::filesystem::filesystem_error("publish private storage", source, destination, {static_cast<int>(error), std::system_category()});
 }
 
 inline int create_private_temp(std::string& path, DWORD flags = 0)
@@ -151,7 +251,7 @@ inline int create_private_temp(std::string& path, DWORD flags = 0)
     std::random_device random;
     for (int attempt = 0; attempt < 32; ++attempt) {
         path = prefix + std::to_string((std::uint64_t(random()) << 32) | random());
-        auto const native = std::filesystem::path(reinterpret_cast<char8_t const*>(path.c_str()));
+        auto const native = private_storage_path(std::filesystem::path(reinterpret_cast<char8_t const*>(path.c_str())));
         HANDLE file;
         try { file = create_private_file_handle(native, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, flags, FILE_SHARE_DELETE); }
         catch (std::system_error const& error) { if (error.code().value() == ERROR_FILE_EXISTS || error.code().value() == ERROR_ALREADY_EXISTS) continue; throw; }
@@ -174,4 +274,12 @@ inline int create_private_temp(std::string& path, DWORD flags = 0)
 }
 
 } // namespace pos2gpu
+#else
+namespace pos2gpu {
+inline std::filesystem::path const& private_storage_path(std::filesystem::path const& path, bool = false) { return path; }
+template<class F> void for_each_private_entry(std::filesystem::path const& directory, F visit)
+{ for (auto const& entry : std::filesystem::directory_iterator(directory)) visit(entry.path().filename()); }
+inline void discard_private_tree(std::filesystem::path const& path) noexcept
+{ std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+}
 #endif

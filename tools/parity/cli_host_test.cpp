@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include "gpu/SyclDeviceList.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/Cancel.hpp"
 #include "host/GroupPlotter.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "pos2_keygen.h"
@@ -10,6 +11,7 @@
 #include "../xchplot2/group_commands.hpp"
 #endif
 #include <cassert>
+#include <csignal>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +46,7 @@ std::size_t write_limit = std::numeric_limits<std::size_t>::max();
 bool fail_remaining = false;
 bool throw_remaining = false;
 int keygen_calls = 0;
+int interrupt_keygen_call = 0;
 int cli(std::vector<std::string> args)
 {
     args.insert(args.begin(), "xchplot2");
@@ -144,7 +147,7 @@ bool pos2_keygen_matches_memo(uint8_t const* memo, size_t size, uint8_t, uint8_t
 int pos2_keygen_derive_group(uint8_t const* seed, size_t, uint8_t const* farmer, uint8_t const* pool,
     int kind, uint8_t, uint8_t* id, uint8_t* memo, size_t* size)
 {
-    ++keygen_calls;
+    if (++keygen_calls == interrupt_keygen_call) std::raise(SIGINT);
     std::copy_n(seed, 32, id);
     std::size_t const pool_size = kind == POS2_POOL_PK ? 48 : 32;
     std::copy_n(pool, pool_size, memo);
@@ -275,7 +278,7 @@ int main(int argc, char** argv)
                          "[compute.join]\ninterface=\"invalid\tinterface\"", "[compute.broker]\nowner-share=\"bad owner:1\"",
                          "[compute.firewall]\nfrom=2001:db8::/129", "[compute.firewall]\nfrom=host.example",
                          "[compute.firewall]\nzone=bad/zone", "[compute.firewall]\ninterface=LAN*",
-                         "[verify]\nconstruction=staged",
+                         "[verify]\nconstruction=staged", "[plan]\npolicy-only=true", "[fill]\npolicy-only=false",
                          "[plan]\nphase-timing=sometimes", "[defaults]\nunrecognized=true"}) {
         put(config, setting);
         std::string errors;
@@ -506,6 +509,22 @@ int main(int argc, char** argv)
         second.out_dir = first.out_dir;
         second.out_name = "SAMPLE.GPLOT";
         assert(refuses_alias() && !std::filesystem::exists(saved));
+#else
+        auto const physical = dir / "physical", link = dir / "link";
+        if (!std::filesystem::exists(link)) {
+            std::filesystem::create_directories(physical / "child");
+            std::filesystem::create_directory_symlink(physical / "child", link);
+        }
+        first.out_dir = (link / ".." / "new").string();
+        second.out_dir = (physical / "new").string();
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        second.out_dir = (dir / "new").string();
+        pos2gpu::check_unique_batch_outputs({first, second});
+        first.out_dir = (dir / "missing-parent" / ".." / "new").string();
+        bool invalid_parent = false;
+        try { pos2gpu::write_manifest(saved.string(), {first}); }
+        catch (std::filesystem::filesystem_error const&) { invalid_parent = true; }
+        assert(invalid_parent && !std::filesystem::exists(saved));
 #endif
     }
     pos2gpu::write_manifest(saved.string(), {entry});
@@ -573,6 +592,17 @@ int main(int argc, char** argv)
     std::vector<std::string> args = {"plot", "--config", config.string(), "-k", "18", "-n", "3",
         "-f", std::string(96, 'a'), "--pool-ph", std::string(64, 'b'), "-o", plots.string(),
         "-d", "cpu", "-M", "256M", "-t", dir.string(), "--quiet", "--no-progress", "--continue-on-error"};
+    auto const interrupted_directory = dir / "interrupted preparation";
+    auto interrupted = args;
+    interrupted.insert(interrupted.end(), {"-o", interrupted_directory.string()});
+    for (int stop_after : {1, 3}) {
+        interrupt_keygen_call = keygen_calls + stop_after;
+        int const before = batch_calls;
+        auto const [code, output] = capture(interrupted);
+        assert(code == 4 && output.empty() && batch_calls == before && keygen_calls == interrupt_keygen_call);
+        assert(std::filesystem::is_empty(interrupted_directory));
+        pos2gpu::reset_cancel_for_tests();
+    }
     write_limit = 1; fail_remaining = true;
     auto [failed_code, failed_output] = capture(args);
     assert(failed_code == 3 && std::count(failed_output.begin(), failed_output.end(), '\n') == 1);
@@ -639,6 +669,10 @@ int main(int argc, char** argv)
 #endif
     auto const seeded_entries = last_entries;
     seeded.push_back("--resume");
+    interrupt_keygen_call = keygen_calls + 1;
+    assert(capture(seeded).first == 4 && keygen_calls == interrupt_keygen_call);
+    pos2gpu::reset_cancel_for_tests();
+    assert(pos2gpu::parse_manifest((dir / "seeded.tsv").string()) == seeded_entries);
     assert(capture(seeded).first == 0 && last_entries == seeded_entries);
     assert(std::filesystem::remove(dir / "seeded.tsv"));
     assert(capture(seeded).first == 0 && pos2gpu::parse_manifest((dir / "seeded.tsv").string()) == seeded_entries);
@@ -938,6 +972,10 @@ int main(int argc, char** argv)
     auto const linked_status = dir / "linked-status.plan";
     std::filesystem::create_symlink(status_plan, linked_status);
     assert(cli({"status", "--config", config.string(), linked_status.string()}) != 0);
+    auto const ancestor = dir / "status-link";
+    std::filesystem::create_directory_symlink(dir / "physical" / "child", ancestor);
+    put(dir / "physical" / "status.plan", "ordinary-group-farming-preview-v5\n");
+    assert(cli({"status", "--config", config.string(), (ancestor / ".." / "status.plan").string()}) != 0);
     std::filesystem::remove(linked_status);
 #endif
     assert(cli({"status", "--config", config.string(), other.string(), third.string()}) != 0);
@@ -1004,9 +1042,11 @@ int main(int argc, char** argv)
     put(config, "[plan]\nalternative=\"memory\"\nupgrade-job=false\n");
     assert(cli({"plan", "--config", config.string(), other.string(), "--alternative", "capacity"}) == 0);
     assert(last_group_options.farming_alternative == "capacity" && !last_group_options.upgrade_job);
-    put(config, "[resume]\npolicy-only=true\n");
-    assert(cli({"resume", "--config", config.string(), other.string()}) == 0 && last_group_options.policy_only);
-    assert(cli({"resume", "--config", config.string(), other.string(), "--no-policy-only"}) == 0 && !last_group_options.policy_only);
+    put(config, "[pause]\npolicy-only=true\n[drain]\npolicy-only=true\n[resume]\npolicy-only=true\n[retire]\npolicy-only=true\n");
+    for (auto const* action : {"pause", "drain", "resume", "retire"}) {
+        assert(cli({action, "--config", config.string(), other.string()}) == 0 && last_group_options.policy_only);
+        assert(cli({action, "--config", config.string(), other.string(), "--no-policy-only"}) == 0 && !last_group_options.policy_only);
+    }
     put(config, "[fill]\nplan-only=true\njson=true\nmax-host-ram=\"512M\"\n");
     assert(cli({"fill", "--config", config.string(), "-D", other.string()}) != 0);
     assert(cli({"fill", dir.string(), "--config", config.string(), "--no-plan-only", "--no-json"}) == 0);

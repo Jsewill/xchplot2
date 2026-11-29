@@ -44,6 +44,7 @@ void help(bool all)
         "  --broker-policy MODE set saved minimum: open (default), approve, code or invite\n"
 #else
         "Usage: pos2_pr118_pool --listen HOST:PORT --tls-ca FILE --tls-cert FILE --tls-key FILE [OPTIONS]\n"
+        "  --interface NAME     sharing interface; repeat for more\n"
 #endif
         ;
     if (all) std::cout <<
@@ -71,7 +72,7 @@ int main(int argc, char** argv) try
 {
     group_grow::pool::BrokerOptions options; options.tls.timeout_ms = 5000; options.tls.max_frame_bytes = 65536;
     std::filesystem::path directory; std::vector<std::string> interfaces;
-    bool discover = true, discovery_set = false;
+    bool discover = true, discovery_set = false, interfaces_set = false;
     std::optional<bool> pairing;
     std::optional<group_grow::pool::PairingPolicy> broker_policy;
     pos2gpu::ComputeOutputOptions output;
@@ -85,7 +86,11 @@ int main(int argc, char** argv) try
         std::string const value = argv[++i];
         if (key == "--listen") options.listen = group_grow::pool::parse_endpoint(value);
         else if (key == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
-        else if (key == "--interface") interfaces.push_back(value);
+        else if (key == "--interface")
+        {
+            interfaces_set = true;
+            if (value == "auto") interfaces.clear(); else interfaces.push_back(value);
+        }
         else if (key == "--discovery")
         {
             if (value != "on" && value != "off" && value != "true" && value != "false") throw std::runtime_error("--discovery requires on or off");
@@ -129,14 +134,12 @@ int main(int argc, char** argv) try
         options.tls.ca_file = identity->tls.ca_file; options.tls.cert_file = identity->tls.cert_file; options.tls.key_file = identity->tls.key_file;
         options.tls.membership_directory = identity->tls.membership_directory;
         if (options.listen.host.empty()) options.listen = {"::", identity->defaults.broker_port};
-        if (interfaces.empty()) interfaces = identity->defaults.interfaces;
-        options.tls.listen_lan = interfaces.empty();
-        options.tls.listen_interfaces = interfaces;
-        options.tls.listen_interfaces.push_back("lo");
+        if (!interfaces_set) interfaces = identity->defaults.interfaces;
         if (!discovery_set) discover = identity->defaults.discovery;
     }
     else if (discovery_set && discover)
         throw std::runtime_error("LAN discovery needs saved pool membership; use compute create on the broker host or compute join on a worker");
+    if (identity || interfaces_set) options.tls.share_on(interfaces);
     if (options.listen.host.empty() || !options.listen.port)
         throw std::runtime_error("broker needs saved pool membership, or --listen and explicit TLS credentials");
     stopping.store(false);
@@ -160,7 +163,7 @@ int main(int argc, char** argv) try
     {
         group_grow::pool::DiscoveryOptions announcement; announcement.pool_id = identity->pool_id; announcement.node_id = identity->node_id;
         announcement.name = identity->name; announcement.server_name = identity->server_name; announcement.interfaces = interfaces;
-        announcement.role = "broker"; announcement.endpoint = endpoint; announcement.pairing = allow_pairing;
+        announcement.role = "broker"; announcement.listeners = server.bound_endpoints(); announcement.pairing = allow_pairing;
         if (allow_pairing) announcement.broker_policy = [member = *identity] { return group_grow::pool::saved_broker_policy(member); };
         discovery = std::make_shared<group_grow::pool::ComputeDiscovery>(std::move(announcement));
         if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
@@ -173,7 +176,10 @@ int main(int argc, char** argv) try
         if (!identity->defaults.broker.empty())
         {
             auto route = group_grow::pool::parse_endpoint(identity->defaults.broker);
-            bool const local = route.host == "127.0.0.1" || route.host == "::1" || route.host == "localhost" || route.host == endpoint.host;
+            auto const bound = server.bound_endpoints();
+            bool const local = route.host == "127.0.0.1" || route.host == "::1" || route.host == "localhost" ||
+                route.host == endpoint.host || route.host == endpoint.server_name ||
+                std::any_of(bound.begin(), bound.end(), [&](auto const& listener) { return route.host == listener.host; });
             if (!local || route.port != endpoint.port) direct.push_back(std::move(route));
         }
         relays = pos2gpu::PoolPairings::serve_relays(*identity, discovery, std::move(direct));

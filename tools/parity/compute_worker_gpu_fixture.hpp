@@ -442,6 +442,20 @@ inline void shared_capacity()
     require(automatic.device == 0 && automatic.capacity.gpu_bytes, "worker lost an explicit diagnostic GPU index");
     automatic_gpu = 0;
     shared_load = true;
+    auto replacement = automatic;
+    replacement.device = pos2gpu::gpu_device_count();
+    rejects([&] { validate_worker_config(replacement); });
+    replacement.device = 0;
+    rejects([&] { validate_worker_config(replacement); }); // explicit VRAM cannot hold any tier
+    replacement.capacity.gpu_bytes = 48ull << 20;
+    auto small_host = replacement;
+    small_host.capacity.host_bytes = worker_service_baseline_bytes(replacement);
+    rejects([&] { validate_worker_config(small_host); });
+    // Another tenant can release VRAM after handoff. Only the configured
+    // partition constrains startup; the live offer follows later samples.
+    usable_mib = 0;
+    validate_worker_config(replacement);
+    usable_mib = 32;
     pool_test::Directory directory;
     auto path = pool_test::utf8_path(directory.path);
 #ifdef _WIN32

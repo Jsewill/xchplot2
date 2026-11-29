@@ -4,6 +4,7 @@
 #include "host/ComputeWorker.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupFarmFile.hpp"
+#include "host/WindowsFile.hpp"
 #include "host/NumaTopology.hpp"
 #include "gpu/DeviceIds.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -40,8 +41,7 @@ void prepare_automatic_offer(pool::PoolIdentity const& identity, group_grow::Wor
 {
     config.server_name = identity.server_name; config.max_brokers = identity.defaults.max_brokers;
     config.idle_only = config.idle_only || identity.defaults.idle_only;
-    config.tls.listen_lan = identity.defaults.interfaces.empty(); config.tls.listen_interfaces = identity.defaults.interfaces;
-    config.tls.listen_interfaces.push_back("lo");
+    config.tls.share_on(identity.defaults.interfaces);
     if (identity.defaults.discovery) config.discover_brokers = std::move(discover);
     group_grow::fit_worker_broker_budget(config); group_grow::default_worker_resources(config);
 }
@@ -180,7 +180,7 @@ struct AdditionalPlottingPools::Impl
         if (now < next_scan) return;
         next_scan = now + std::chrono::seconds(1);
         std::error_code error;
-        auto const modified = std::filesystem::last_write_time(directory, error);
+        auto const modified = std::filesystem::last_write_time(private_storage_path(directory), error);
         if (!error && stamp == modified && now < reload_profiles) return;
         // Joining or removing a membership changes the parent immediately.
         // Also pick up route edits and renewed credentials inside existing profiles.
@@ -929,9 +929,8 @@ struct ComputeSession::Impl
             pool::BrokerOptions options; options.listen = {host_pool ? "::" : "127.0.0.1", 0}; options.tls = identity.tls;
             options.tls.pairing_listener = host_pool && identity.defaults.discovery;
             options.tls.timeout_ms = 1000; options.tls.max_frame_bytes = 65536;
-            options.tls.listen_lan = host_pool && identity.defaults.interfaces.empty();
-            if (host_pool) options.tls.listen_interfaces = identity.defaults.interfaces;
-            options.tls.listen_interfaces.push_back("lo");
+            if (host_pool) options.tls.share_on(identity.defaults.interfaces);
+            else options.tls.listen_interfaces = {"lo"};
             // The automatic service fits within its explicit RAM partition.
             // Larger dedicated pools can configure their own registry bounds.
             options.max_connections = 32; options.max_workers = 16; options.max_owners = 32; options.max_tasks = 1024;
@@ -945,7 +944,7 @@ struct ComputeSession::Impl
                 auto discover = discovery_options(identity);
                 if (host_pool)
                 {
-                    discover.role = "broker"; discover.endpoint = address; discover.pairing = true;
+                    discover.role = "broker"; discover.listeners = broker->bound_endpoints(); discover.pairing = true;
                     discover.broker_policy = [member = identity] { return pool::saved_broker_policy(member); };
                 }
                 discovery = std::make_shared<pool::ComputeDiscovery>(std::move(discover));
@@ -1000,7 +999,7 @@ struct ComputeSession::Impl
             auto candidate = std::make_shared<group_grow::WorkerService>(std::move(config)); candidate->start();
             if (identity.defaults.discovery)
             {
-                auto advertise = discovery_options(identity); advertise.role = "worker"; advertise.endpoint = candidate->endpoint();
+                auto advertise = discovery_options(identity); advertise.role = "worker"; advertise.listeners = candidate->bound_endpoints();
                 worker_advertisement = std::make_unique<pool::ComputeDiscovery>(std::move(advertise));
             }
             { std::lock_guard lock(mutex); worker = std::move(candidate); }

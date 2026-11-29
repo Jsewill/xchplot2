@@ -13,14 +13,9 @@ inline void require(bool value, std::string const& message)
 template<class Path> std::string partial(Path const& value)
 { return file_io::path_text(file_io::native_path(value)) + ".partial"; }
 
-// Migration already owns a separate private stage and publication protocol.
-template<class Path> bool enabled(Path const& value)
-{ return file_io::native_path(value).extension() != ".building"; }
-
 template<class Path> std::string path(Path const& value)
 {
     auto const name = file_io::path_text(file_io::native_path(value));
-    if (!enabled(value)) return name;
     file_io::Stat staged{}, final{};
     int const exists = file_io::inspect_link(partial(value), &staged);
     if (exists) { require(errno == ENOENT, "cannot inspect private group output"); return name; }
@@ -52,7 +47,7 @@ template<class Path> int remove(Path const& value) noexcept
 template<class Path> int open(Path const& value, int flags, bool private_output = false, unsigned mode = 0600)
 {
     auto name = path(value);
-    if (private_output && enabled(value) && (flags & file_io::create))
+    if (private_output && (flags & file_io::create))
     {
         file_io::Stat info{};
         if (!file_io::inspect_link(name, &info)) { errno = EEXIST; return -1; }
@@ -88,7 +83,7 @@ inline void rename(std::string const& from, std::string const& to)
 }
 template<class Path> void hide(Path const& value)
 {
-    if (!enabled(value) || pending(value)) return;
+    if (pending(value)) return;
     rename(file_io::path_text(file_io::native_path(value)), partial(value));
 }
 template<class Path> void publish(Path const& value)

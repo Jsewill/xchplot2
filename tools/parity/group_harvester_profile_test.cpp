@@ -217,6 +217,20 @@ void compute_settings_tests()
 {
     using namespace pos2gpu;
     GroupOptions original;
+#ifndef _WIN32
+    auto const root = fs::temp_directory_path() / ("xchplot2-compute-path-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root / "physical" / "child");
+    struct Remove { fs::path path; ~Remove() { std::error_code error; fs::remove_all(path, error); } } remove{root};
+    fs::create_directory_symlink(root / "physical" / "child", root / "alias");
+    fs::create_directory_symlink(root / "physical" / "child", root / "physical" / "config");
+    for (auto key : {"--compute-directory", "--compute-ca", "--compute-cert", "--compute-key"})
+    {
+        GroupOptions nested;
+        set_group_compute_setting(nested, key, (root / "alias" / ".." / "config").string());
+        check(nested.compute_settings.at(key) == (root / "physical" / "config").string(),
+            "saved compute path changed its physical parent or followed the final name");
+    }
+#endif
     auto const directory = fs::absolute(utf8_path("compute \xc3\xa9 ' pool")).u8string();
     std::string const path(reinterpret_cast<char const*>(directory.data()), directory.size());
     for (auto const& [key, value] : std::vector<std::pair<std::string, std::string>>{

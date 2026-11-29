@@ -27,7 +27,7 @@ function(pos2_grow_identity target upstream_dir)
         string(APPEND identity "upstream/${name}:${digest}\n")
     endforeach()
     set(local_sources)
-    foreach(name CpuPlotMemory.hpp CpuTables.hpp GroupPlotter.cpp GroupPlotter.hpp GroupOptions.hpp GroupConstructionCache.hpp GroupDashboard.hpp GroupDashboardFeed.hpp ComputePoolChoice.hpp GroupHardwareTelemetry.hpp GroupFarmService.hpp GroupComputeSettings.hpp GroupEngine.hpp GroupCodec.hpp GroupMembers.hpp GroupPacked.hpp
+    foreach(name CpuPlotMemory.hpp CpuTables.hpp GroupPlotter.cpp GroupPlotter.hpp GroupOptions.hpp GroupGpu.hpp GroupConstructionCache.hpp GroupDashboard.hpp GroupDashboardFeed.hpp ComputePoolChoice.hpp GroupHardwareTelemetry.hpp GroupFarmService.hpp GroupComputeSettings.hpp GroupEngine.hpp GroupCodec.hpp GroupMembers.hpp GroupPacked.hpp
                  GroupStaging.hpp GroupStorage.hpp GroupMergeState.hpp GroupMerge.hpp GroupExternal.hpp
                  GroupScratch.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
                  GroupFarmPreview.hpp GroupFarmUpdate.hpp GroupFarmProgress.hpp GroupFarmControlState.hpp GroupFarmControl.hpp GroupFarmOwner.hpp GroupFarmMembership.hpp GroupFarmMetadata.hpp GroupFarmMigration.hpp GroupFarmRetirement.hpp GroupFarmFile.hpp GroupFarmInventory.hpp GroupFarmResources.hpp GroupFarmReplotResources.hpp GroupFarmAdapters.hpp GroupFarmAdapterProcess.hpp GroupHarvesterProfile.hpp GroupCalibrationProcess.hpp
@@ -46,7 +46,7 @@ function(pos2_grow_identity target upstream_dir)
         list(APPEND local_sources "${repo_dir}/contrib/pos2-arm-cuda.patch")
     endif()
     if(grow_NETWORK OR XCHPLOT2_BUILD_GROUP_POOL)
-        foreach(name ComputeNetwork.hpp ComputeNetwork.cpp ComputePool.hpp ComputePool.cpp
+        foreach(name ComputeAddress.hpp ComputeNetwork.hpp ComputeNetwork.cpp ComputePool.hpp ComputePool.cpp
                      ComputeWorker.hpp ComputeWorker.cpp ComputeCompatibility.cpp NumaTopology.hpp NumaTopology.cpp GroupRemoteCodec.hpp GroupFarmComputeResources.hpp)
             list(APPEND local_sources "${host_dir}/${name}")
         endforeach()
@@ -59,7 +59,7 @@ function(pos2_grow_identity target upstream_dir)
         "${repo_dir}/keygen-rs/include/pos2_keygen.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
     if(grow_GPU)
-        list(APPEND local_sources "${host_dir}/GroupGpu.hpp" "${host_dir}/GroupGpu.cpp"
+        list(APPEND local_sources "${host_dir}/GroupGpu.cpp"
             "${host_dir}/GroupGpuPacked.hpp")
         file(GLOB_RECURSE gpu_sources CONFIGURE_DEPENDS
             "${repo_dir}/src/*.hpp" "${repo_dir}/src/*.h" "${repo_dir}/src/*.cuh"

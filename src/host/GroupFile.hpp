@@ -54,6 +54,29 @@ inline fs::path native_path(std::string const& path) { return native_path(path.c
 inline fs::path const& native_path(fs::path const& path) { return path; }
 inline std::string path_text(fs::path const& path)
 { auto const text = path.u8string(); return {reinterpret_cast<char const*>(text.data()), text.size()}; }
+// On Windows absolute() can reduce parent traversals before opening any
+// directories. Resolve only the anchor, including for drive-relative names.
+inline fs::path absolute_path(fs::path const& path)
+{
+    if (path.is_absolute()) return path;
+    if (path.empty()) return fs::absolute(path);
+    return fs::absolute(path.root_path() / ".").lexically_normal() / path.relative_path();
+}
+// Resolve each parent traversal using the native filesystem rules. Keep
+// subsequent missing output names and links the caller must open no-follow.
+inline fs::path normalized_absolute(fs::path const& path)
+{
+    auto const absolute = absolute_path(path);
+    if (std::find(absolute.begin(), absolute.end(), "..") == absolute.end()) return absolute.lexically_normal();
+    auto result = absolute.root_path();
+    for (auto const& component : absolute.relative_path())
+    {
+        result /= component;
+        if (component == "..") result = fs::canonical(result);
+    }
+    return result.lexically_normal();
+}
+inline fs::path resolved_path(fs::path const& path) { return fs::weakly_canonical(normalized_absolute(path)); }
 #ifdef _WIN32
 inline fs::path native_path(wchar_t const* path) { return fs::path(path); }
 using Offset = int64_t;

@@ -6,6 +6,7 @@
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/GroupCodec.hpp"
+#include "host/GroupGpu.hpp"
 #include "host/GroupWriter.hpp"
 #include "host/ComputeThreads.hpp"
 #include "host/CpuTables.hpp"
@@ -17,7 +18,6 @@
 #include "gpu/AsyncErrorLog.hpp"
 #include "host/WorkerGpuProcess.hpp"
 #include "host/GpuCleanup.hpp"
-#include "host/GroupGpu.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/VramBudget.hpp"
 #include "host/GpuPipeline.hpp"
@@ -985,6 +985,7 @@ static uint64_t validated_worker_baseline(WorkerConfig const& config)
     require(config.tls.max_frame_bytes >= pool::min_worker_frame_bytes && config.tls.max_frame_bytes <= config.max_task_bytes,
         "invalid worker transport frame limit");
     require(config.backend == "cpu" || config.backend == "gpu" || config.backend == "auto", "invalid worker backend");
+    require(valid_gpu_tier(config.tier), "unknown GPU tier");
     require(config.max_brokers && config.max_brokers <= 4096 && config.broker_refresh_parallelism &&
         config.broker_refresh_parallelism <= 64 && config.broker_refresh_ms && config.broker_refresh_ms <= 1000,
         "invalid worker broker registration limits");
@@ -999,16 +1000,63 @@ static uint64_t validated_worker_baseline(WorkerConfig const& config)
             " host bytes before task memory; reduce --max-brokers or increase --offer-ram");
     return baseline;
 }
-static void check_worker_backend(WorkerConfig const& config)
+static bool check_worker_backend(WorkerConfig const& config)
 {
-#if !defined(GROW_GPU_BACKEND) || !GROW_GPU_BACKEND
-    require(config.backend != "gpu", "GPU compute is unavailable in this build");
+    if (config.backend == "cpu") return false;
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+    require(config.device < pos2gpu::gpu_device_count(), "GPU device index is outside the available GPU inventory");
+    bool const enabled = config.device >= 0 && config.capacity.gpu_bytes;
+    require(config.backend != "gpu" || enabled, "offered GPU is unavailable");
+    return enabled;
+#else
+    require(config.backend != "gpu" && config.device < 0, "GPU compute is unavailable in this build");
+    return false;
 #endif
 }
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+static uint64_t worker_gpu_limit(uint64_t offered, pos2gpu::GpuDeviceInfo const& device)
+{
+    if (device.vram_bytes) offered = std::min(offered, uint64_t(device.vram_bytes));
+    auto const cap = pos2gpu::plot_runtime_options().max_vram;
+    return cap ? std::min<uint64_t>(offered, cap) : offered;
+}
+static auto worker_gpu_tiers(WorkerConfig const& config, uint64_t capacity, uint8_t k, uint8_t strength)
+{
+    GpuProducerOptions options; options.device_id = config.device; options.tier = config.tier;
+    options.max_vram_bytes = capacity; options.host_threads = config.generation_threads;
+    options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
+    auto tiers = GpuProducer::preflight_tiers(k, strength, options);
+    std::erase_if(tiers, [&](auto const& tier) { return tier.device_bytes > capacity; });
+    return tiers;
+}
+#endif
 void validate_worker_config(WorkerConfig const& config)
 {
-    (void)validated_worker_baseline(config);
-    check_worker_backend(config);
+    [[maybe_unused]] auto const baseline = validated_worker_baseline(config);
+    if (!check_worker_backend(config)) return;
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+    if (!gpu_runtime_fits(config, baseline))
+    {
+        require(config.backend != "gpu", "worker host partition cannot hold the GPU runtime");
+        return;
+    }
+    // Sizing selects a thread-local GPU and queries its tier floors. Check
+    // the partition without allocating generation tables or charging today's
+    // free VRAM, which the departing worker may still be using.
+    auto const fits = std::async(std::launch::async, [&]
+    {
+        auto const devices = pos2gpu::list_gpu_devices();
+        auto device = std::find_if(devices.begin(), devices.end(), [&](auto const& d) { return d.id == size_t(config.device); });
+        require(device != devices.end(), "offered GPU is unavailable");
+        auto const capacity = worker_gpu_limit(config.capacity.gpu_bytes, *device);
+        for (uint8_t k = 18; k <= 28; k += 2)
+            for (uint8_t strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
+                try { if (!worker_gpu_tiers(config, capacity, k, strength).empty()) return true; }
+                catch (pos2gpu::InsufficientVramError const&) {}
+        return false;
+    }).get();
+    require(config.backend != "gpu" || fits, "GPU offer cannot fit any supported generation tier");
+#endif
 }
 
 struct WorkerService::Impl
@@ -1142,7 +1190,7 @@ struct WorkerService::Impl
         select_worker_gpu(config);
 #endif
         if (config.admit_start) config.admit_start(config);
-        check_worker_backend(config);
+        gpu_enabled = check_worker_backend(config);
         scheduler = config.cpu_scheduler ? config.cpu_scheduler : std::make_shared<CodecScheduler>(config.capacity.cpu_threads);
         require(config.capacity.cpu_threads <= scheduler->workers(), "worker offer exceeds shared CPU gate");
         auto const broker_slots = config.discover_brokers ? config.max_brokers :
@@ -1154,14 +1202,6 @@ struct WorkerService::Impl
                 resource_sampler.owned_host_bytes() : 0; });
         service_baseline = baseline;
         if (config.local_harvester) resource_sampler.select_harvester(*config.local_harvester, config.farming_deadline_ms);
-#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-        if (config.backend != "cpu")
-        {
-            try { gpu_enabled = config.capacity.gpu_bytes && config.device >= 0 && config.device < pos2gpu::gpu_device_count(); }
-            catch (...) { if (config.backend == "gpu") throw; gpu_enabled = false; }
-            require(config.backend != "gpu" || gpu_enabled, "offered GPU is unavailable");
-        }
-#endif
         if (gpu_enabled)
         {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -1188,9 +1228,7 @@ struct WorkerService::Impl
             auto const devices = pos2gpu::list_gpu_devices();
             for (auto const& device : devices) if (device.id == size_t(config.device))
             {
-                if (device.vram_bytes) config.capacity.gpu_bytes = std::min(config.capacity.gpu_bytes, uint64_t(device.vram_bytes));
-                if (pos2gpu::plot_runtime_options().max_vram)
-                    config.capacity.gpu_bytes = std::min<uint64_t>(config.capacity.gpu_bytes, pos2gpu::plot_runtime_options().max_vram);
+                config.capacity.gpu_bytes = worker_gpu_limit(config.capacity.gpu_bytes, device);
                 physical.partition.gpu_bytes = config.capacity.gpu_bytes;
                 gpu_identity = device; physical.gpu_identity = device.physical_identity; physical.total_gpu_bytes = device.vram_bytes;
 #ifdef _WIN32
@@ -1213,14 +1251,9 @@ struct WorkerService::Impl
                 for (uint8_t k = 18; k <= 28 && !gpu_recovery.load(); k += 2)
                     for (uint8_t strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
                     {
-                        GpuProducerOptions options; options.device_id = config.device;
-                        options.tier = config.tier; options.max_vram_bytes = config.capacity.gpu_bytes;
-                        options.host_threads = config.generation_threads;
-                        options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
                         try
                         {
-                            auto tiers = GpuProducer::preflight_tiers(k, strength, options);
-                            std::erase_if(tiers, [&](auto const& tier) { return tier.device_bytes > config.capacity.gpu_bytes; });
+                            auto tiers = worker_gpu_tiers(config, config.capacity.gpu_bytes, k, strength);
                             if (!tiers.empty())
                             {
                                 if (tiers.front().tier == "pool") independent_k_mask |= 1u << k;
@@ -3048,6 +3081,8 @@ void WorkerService::start() { impl_->start(); }
 void WorkerService::stop() { impl_->stop(); }
 void WorkerService::drain_and_stop() { impl_->drain_and_stop(); }
 pool::Endpoint WorkerService::endpoint() const { return impl_->listener ? impl_->listener->endpoint() : impl_->config.listen; }
+std::vector<pool::Endpoint> WorkerService::bound_endpoints() const
+{ return impl_->listener ? impl_->listener->bound_endpoints() : std::vector<pool::Endpoint>{}; }
 bool WorkerService::owns(pool::Lease const& lease) const
 { return lease.worker_instance == impl_->instance && lease.task.compatibility == worker_compatibility(lease.task.kind); }
 WorkerStatus WorkerService::status() const { return impl_->status(); }

@@ -2,6 +2,7 @@
 #pragma once
 #include "host/PlotParameters.hpp"
 #include "host/GroupFarming.hpp"
+#include "host/GroupFile.hpp"
 #include "host/HostMemory.hpp"
 #include "host/Json.hpp"
 #include <algorithm>
@@ -967,7 +968,7 @@ inline std::filesystem::path chia_root(std::filesystem::path supplied)
     auto const encoded = supplied.generic_u8string(); std::string const value(encoded.begin(), encoded.end());
     if (home && value == "~") supplied = std::filesystem::path(home);
     else if (home && value.starts_with("~/")) supplied = std::filesystem::path(home) / value.substr(2);
-    return supplied.empty() ? supplied : std::filesystem::absolute(supplied).lexically_normal();
+    return supplied.empty() ? supplied : file_io::normalized_absolute(supplied);
 }
 inline Json const& required_field(Json const& object, char const* key)
 {

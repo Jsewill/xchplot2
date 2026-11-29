@@ -2387,6 +2387,7 @@ struct BrokerServer::Impl
 BrokerServer::BrokerServer(BrokerOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
 BrokerServer::~BrokerServer() = default;
 Endpoint BrokerServer::endpoint() const { return impl_->listener.endpoint(); }
+std::vector<Endpoint> BrokerServer::bound_endpoints() const { return impl_->listener.bound_endpoints(); }
 void BrokerServer::serve_once()
 {
     Channel channel;

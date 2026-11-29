@@ -91,6 +91,22 @@ void check_task(IRegisteredTask* task, std::wstring const& marker)
         "refusing to modify a task not generated for this compute identity");
 }
 using ProcessHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
+std::wstring enrollment_path(fs::path const& path)
+{
+    ProcessHandle directory(pos2gpu::open_private_directory(path), ::CloseHandle);
+    std::wstring result(MAX_PATH, L'\0');
+    for (;;)
+    {
+        auto const count = ::GetFinalPathNameByHandleW(directory.get(), result.data(), DWORD(result.size()), VOLUME_NAME_DOS);
+        if (!count)
+        {
+            auto const error = ::GetLastError();
+            throw fs::filesystem_error("resolve compute service directory", path, {static_cast<int>(error), std::system_category()});
+        }
+        if (count < result.size()) { result.resize(count); return result; }
+        result.resize(count + 1);
+    }
+}
 ProcessHandle running_action(IRegisteredTask* task)
 {
     ProcessHandle process(nullptr, ::CloseHandle);
@@ -202,6 +218,7 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
         return set_worker_service(directory, command == "install", output);
     auto const name = wide("xchplot2-compute-" + role + '-' + identity->node_id);
     auto const marker = wide("xchplot2 compute service " + role + ' ' + identity->node_id);
+    auto const enrollment = quoted(enrollment_path(identity->directory));
     pos2gpu::PrivateFileSecurity security;
     auto const user = std::wstring(security.sid_text);
     // The same XML is printed as UTF-8 and registered through a UTF-16 BSTR.
@@ -216,7 +233,7 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
         L"<StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
         L"<RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure></Settings>\n"
         L"<Actions Context=\"User\"><Exec><Command>" + xml(executable()) + L"</Command><Arguments>" +
-        xml((role == "worker" ? L"compute service run --directory " : L"compute broker --directory ") + quoted(fs::canonical(directory).native()) +
+        xml((role == "worker" ? L"compute service run --directory " : L"compute broker --directory ") + enrollment +
             (role == "worker" ? L" --config NUL" : L"")) +
         L"</Arguments></Exec></Actions>\n</Task>\n";
     if (command == "print") { std::cout << utf8(definition); return 0; }

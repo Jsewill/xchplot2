@@ -4,6 +4,7 @@
 #include "device_options.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupComputeSettings.hpp"
+#include "host/GroupGpu.hpp"
 #include "host/ComputeNetwork.hpp"
 #include "host/GroupFarmFile.hpp"
 #include "host/GroupFarmMetadata.hpp"
@@ -399,7 +400,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     int progress = -1;
     bool status_timeout_set = false;
     auto path = [](std::string const& value)
-    { return fs::absolute(fs::path(reinterpret_cast<char8_t const*>(value.c_str()))).lexically_normal(); };
+    { return group_grow::file_io::absolute_path(group_grow::file_io::native_path(value)); };
     auto destination = [&](std::string const& value)
     {
         require(!value.empty(), "empty destination path");
@@ -699,7 +700,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--temp-dir" || key == "-t")
             {
                 require(result.temporary.size() < 1024, "too many temporary directories");
-                result.temporary.push_back(fs::absolute(fs::path(reinterpret_cast<char8_t const*>(value.c_str()))).lexically_normal());
+                result.temporary.push_back(path(value));
             }
             else if (key == "--temp-capacity-bytes")
             {
@@ -710,7 +711,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--destination" && command.empty())
             {
                 require(result.destinations.size() < 1023, "too many destinations");
-                result.destinations.push_back(fs::absolute(fs::path(reinterpret_cast<char8_t const*>(value.c_str()))).lexically_normal());
+                result.destinations.push_back(path(value));
             }
             else if (key == "--k" || key == "-k") { result.k = number(value.c_str(), argv[i - 1]); result.k_set = true; }
             else if (key == "--strength" || key == "-s") { result.strength = number(value.c_str(), argv[i - 1]); result.strength_set = true; }
@@ -977,7 +978,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(result.workers <= 1024, "plotting CPU budget exceeds 1024");
     require(result.group_members <= 65535 && result.max_groups && result.max_total_members,
             "rollover group membership must fit in 1..65535 and limits must be positive");
-    if (!result.target.empty()) result.target = fs::absolute(result.target).lexically_normal();
+    if (!result.target.empty()) result.target = group_grow::file_io::normalized_absolute(result.target);
+    for (auto& destination : result.destinations) destination = group_grow::file_io::normalized_absolute(destination);
     bool const farming_options = result.farming_reader || result.farming_objective || result.farming_cpu_work_weight ||
         result.farming_io_work_weight || result.farming_max_eligible_groups || result.farming_cores || result.farming_lookup_workers ||
         result.farming_memory || result.farming_index_cache || result.farming_filter_bits || result.farming_future_filter_bits ||
@@ -1016,9 +1018,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     validate_harvester_options(result);
     require(result.backend == "cpu" || result.backend == "gpu" || result.backend == "auto",
             "--backend requires cpu, gpu or auto");
-    require(result.tier == "auto" || result.tier == "pool" || result.tier == "plain" || result.tier == "compact" ||
-                result.tier == "minimal" || result.tier == "tiny" || result.tier == "pinned",
-            "unknown GPU tier");
+    require(group_grow::valid_gpu_tier(result.tier), "unknown GPU tier");
     require(result.device <= INT_MAX, "--device must be between 0 and 2147483647");
     require(result.checkpoint_bytes > 0, "--checkpoint-bytes must be greater than zero bytes");
     require(result.member_storage == "raw" || result.member_storage == "compact",

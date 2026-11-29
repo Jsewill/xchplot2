@@ -875,7 +875,7 @@ public:
 #endif
         for (auto const& excluded : exclusions)
         {
-            auto const absolute = std::filesystem::absolute(excluded).lexically_normal();
+            auto const absolute = file_io::normalized_absolute(excluded);
             auto const canonical = std::filesystem::weakly_canonical(absolute);
             paths_.push_back(absolute);
             if (canonical != absolute) paths_.push_back(canonical);
@@ -903,7 +903,7 @@ public:
     bool contains(Path const& path) const
     {
         if (empty()) return false;
-        auto const absolute = std::filesystem::absolute(path).lexically_normal();
+        auto const absolute = file_io::normalized_absolute(path);
         auto const canonical = std::filesystem::weakly_canonical(absolute);
         for (auto const& excluded : paths_)
             if (farming_mount_within(absolute, excluded) || farming_mount_within(canonical, excluded)) return true;

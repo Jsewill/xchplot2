@@ -9,6 +9,7 @@
 #include "host/Cancel.hpp"
 #include "host/VramBudget.hpp"
 #include "host/PoolSizing.hpp"
+#include "gpu/SyclBackend.hpp"
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -18,7 +19,7 @@
 #include <thread>
 
 namespace {
-thread_local int device = 0;
+using sycl::bound_device;
 int failing_device = -1;
 uint64_t free_vram = 8ULL << 30;
 std::atomic<int> calls{0};
@@ -104,12 +105,17 @@ void shard_pool_failures()
 }
 }
 namespace pos2gpu {
-void bind_current_device(int id) { device = id; }
+void bind_current_device(int id) { bound_device = id; }
 void host_pinned_reserve_check(size_t, char const*)
 {
     if (deny_host_reserve) throw std::runtime_error("injected host reserve denial");
 }
-DeviceMemInfo query_device_memory() { return {.free_bytes = free_vram, .total_bytes = 8ULL << 30}; }
+DeviceMemInfo query_device_memory()
+{
+    size_t const total = sycl_backend::gpu_devices.at(bound_device).memory;
+    size_t const available = std::min<size_t>(free_vram, total);
+    return {.free_bytes = available - std::min(available, sycl::resident_bytes(bound_device)), .total_bytes = total};
+}
 size_t vram_safety_margin() { return 128ULL << 20; }
 size_t streaming_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Compact, strength); }
 size_t streaming_minimal_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Minimal, strength); }
@@ -118,11 +124,11 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const&, uint64_t*
                                              StreamingPinnedScratch const& scratch)
 {
     ++calls;
-    if (device == failing_device) throw std::runtime_error("injected stage failure");
+    if (bound_device == failing_device) throw std::runtime_error("injected stage failure");
     assert(!sycl::is_device_allocation(scratch.h_keys_merged));
     assert(sycl::is_device_allocation(scratch.h_t2_meta) == device_boundary);
     assert(sycl::is_device_allocation(scratch.h_t2_xbits) == device_boundary);
-    if (scratch.start_at_t3_match && device == 1) {
+    if (scratch.start_at_t3_match) {
         consumer_tiny = scratch.tiny_mode;
         consumer_full_sort = scratch.t3_sort_full_cap;
     }
@@ -232,6 +238,51 @@ int main(int argc, char** argv)
         }
     }
     if (peer_copy) {
+        // The T2 handoff lives on the consumer. At k28 the usual big-card
+        // producer cannot use the little card as its peer-copy receiver.
+        auto& devices = sycl_backend::gpu_devices;
+        auto const original_devices = devices;
+        devices = {{12ULL << 30}, {4ULL << 30}, {2ULL << 30}};
+        free_vram = 12ULL << 30;
+        auto const tiny = PipelineStageTier::Tiny, minimal = PipelineStageTier::Minimal;
+        auto place = [&](int depth, std::vector<PipelineStageTier> const& tiers = {}) {
+            return select_pipeline_devices({0, 1}, 28, 2, depth, tiers).dev_ids;
+        };
+        std::vector<int> const usual{0, 1}, swapped{1, 0};
+        assert(place(2) == swapped && place(2, {tiny, minimal}) == swapped);
+        std::vector<GpuPipelineConfig> k28(2);
+        for (auto& cfg : k28) cfg.k = 28;
+        sycl::simulate_buffers = true;
+        for (auto tiers : {std::vector<PipelineStageTier>{}, {tiny, tiny}, {tiny, minimal}}) {
+            auto const order = select_pipeline_devices(usual, 28, 2, 2, tiers).dev_ids;
+            assert(order == swapped);
+            auto const rows = run_pipeline_parallel_batch(k28, order, 2, tiers);
+            for (auto const& row : rows) assert(row.fragments_storage == std::vector<uint64_t>{42});
+            assert(rows.size() == k28.size() && sycl::allocations.empty());
+        }
+        sycl::simulate_buffers = false;
+        // A smaller shape fits the original assignment. An impossible cap
+        // or stage tier leaves the runtime to report its admission failure.
+        assert(select_pipeline_devices(usual, 18, 2, 2, {}).dev_ids == usual);
+        plot_runtime_options().max_vram = 4ULL << 30;
+        assert(place(2) == usual);
+        plot_runtime_options().max_vram = 0;
+        auto const k28_boundary = match_phase_capacity(28, 2) * (sizeof(uint64_t) + sizeof(uint32_t));
+        devices[1].memory = k28_boundary + streaming_tiny_peak_bytes(28, 2) + vram_safety_margin();
+        assert(place(1) == usual && place(2) == swapped);
+        --devices[1].memory;
+        assert(place(1) == swapped);
+        free_vram = 4ULL << 30;
+        assert(place(1) == usual);
+        free_vram = 12ULL << 30;
+        // Three stages use host memory for transfer. Stage-indexed tiers can
+        // still require the largest adapter to run the final stage.
+        devices[1].memory = devices[2].memory;
+        auto three = select_pipeline_devices({0, 1, 2}, 28, 2, 2, {tiny, tiny, minimal}).dev_ids;
+        assert(three.back() == 0);
+        devices = original_devices;
+        free_vram = 8ULL << 30;
+
         GpuPipelineConfig cfg;
         cfg.k = 22;
         cfg.strength = 9;

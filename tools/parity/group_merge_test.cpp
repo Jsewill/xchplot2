@@ -1255,6 +1255,8 @@ void replot_bootstrap_inspection(fs::path const& root, Members input, Config cfg
             }
             auto const before = contents(path); Arguments args; args.max_ram = 2 * 1024 * mib; args.workers = cfg.workers;
             args.window = cfg.window_bytes; args.checkpoint_bytes = cfg.checkpoint_bytes; args.io_overlap = false;
+            group_grow::farm::NativeRequest request;
+            request.ram_bytes = args.max_ram; request.cpu_threads = cfg.workers; request.engine = engine;
             auto const inspected = inspect_replot_construction(args, inputs, journal, identity_from(identity()), nullptr, false, legacy);
             auto const expected_engine = state != "orphan" && (engine == "staged" || engine == "merged") ? engine : "incremental";
             require(!inspected.inspected.checkpoint && inspected.evidence.source_build.empty() && inspected.evidence.engine == expected_engine && contents(path) == before,
@@ -1264,10 +1266,11 @@ void replot_bootstrap_inspection(fs::path const& root, Members input, Config cfg
             catch (std::runtime_error const&) { refused = true; }
             require(refused && contents(path) == before, "checkpoint-free bootstrap authorized a reviewed successor or changed bytes");
             {
-                Construction output(file_io::path_text(path), configuration(args, cfg.capacity_bytes, 0), true, identity(), engine, {}, 0, false);
+                auto const execution = group_grow::farm::replot_execution_options(args, request);
+                Construction output(file_io::path_text(path), configuration(execution, cfg.capacity_bytes, 0), true, identity(), engine, {}, 0, false);
                 output.confirm_identity(); if (output.identity().pending) output.resume({});
                 if (output.member_count() < input.size()) require(output.append(input.subspan(output.member_count())).accepted, "migration bootstrap rejected original recovery");
-                output.finish();
+                output.finish(); require(!output.publish() && !publication::pending(path), "ordinary publication took ownership of a migration stage");
             }
             require(contents(path) == bytes, "read-only migration bootstrap inspection changed normal original recovery parity");
         }

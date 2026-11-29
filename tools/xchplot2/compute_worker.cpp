@@ -69,7 +69,8 @@ void help(std::string_view command, bool all)
         "  --worker-port N         listener port (0 for an available port). New background workers default to 18445\n";
 #else
     all = true;
-    std::cout << "Usage: pos2_pr118_grow_worker --broker HOST:PORT --listen HOST:PORT\n";
+    std::cout << "Usage: pos2_pr118_grow_worker --broker HOST:PORT --listen HOST:PORT\n"
+        "  --interface NAME        sharing interface; repeat to select several\n";
 #endif
     std::cout <<
         "  --lend-when available|idle  accept tasks as resources permit or only during idle periods\n"
@@ -119,6 +120,7 @@ struct WorkerOptions
 {
     group_grow::WorkerConfig config;
     Settings offers;
+    std::optional<std::vector<std::string>> interfaces;
     fs::path chia_root;
     bool observe_farming = false, brokers_set = false;
     void parse(std::string const& option, std::string const& argument)
@@ -128,6 +130,11 @@ struct WorkerOptions
         if (option == "--broker") config.brokers.push_back(pool::parse_endpoint(value));
         else if (option == "--listen") config.listen = group_grow::pool::parse_endpoint(value);
         else if (option == "--advertise") config.advertise = group_grow::pool::parse_endpoint(value);
+        else if (option == "--interface")
+        {
+            if (!interfaces) interfaces.emplace();
+            if (argument == "auto") interfaces->clear(); else interfaces->push_back(argument);
+        }
         else if (option == "--ca") config.tls.ca_file = value;
         else if (option == "--cert") config.tls.cert_file = value;
         else if (option == "--key") config.tls.key_file = value;
@@ -199,11 +206,10 @@ void prepare_worker(WorkerOptions& options, pool::ComputeDefaults const* machine
         config.capacity = {local.cpus, local.slots ? local.slots : 1, local.host_bytes, local.gpu_bytes};
         if (!route.empty()) config.brokers.insert(config.brokers.begin(), pool::parse_endpoint(route));
         if (config.listen.host.empty()) config.listen = {"::", local.worker_port};
-        config.tls.listen_lan = local.interfaces.empty();
-        config.tls.listen_interfaces = local.interfaces;
-        config.tls.listen_interfaces.push_back("lo");
+        config.tls.share_on(local.interfaces);
         if (local.discovery) config.discover_brokers = [] { return std::vector<pool::Endpoint>{}; };
     }
+    else if (options.interfaces) config.tls.share_on(*options.interfaces);
     if (identity)
     {
         config.tls.ca_file = identity->tls.ca_file; config.tls.cert_file = identity->tls.cert_file; config.tls.key_file = identity->tls.key_file;
@@ -268,7 +274,7 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     capacity = worker.status().capacity;
     if (identity && discover)
     {
-        announcement.role = "worker"; announcement.endpoint = worker.endpoint();
+        announcement.role = "worker"; announcement.listeners = worker.bound_endpoints();
         advertisement = std::make_unique<pool::ComputeDiscovery>(std::move(announcement));
     }
     if (!output.quiet) std::cout << "Worker listening on port " << worker.endpoint().port << ": "

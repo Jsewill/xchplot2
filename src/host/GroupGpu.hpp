@@ -75,6 +75,11 @@ private:
 };
 } // namespace detail
 
+inline bool valid_gpu_tier(std::string_view tier)
+{
+    return tier == "auto" || tier == "pool" || tier == "plain" || tier == "compact" ||
+        tier == "minimal" || tier == "tiny" || tier == "pinned";
+}
 struct GpuProducerOptions
 {
     int device_id = -1; // Automatic GPU unless an ordinal was selected.

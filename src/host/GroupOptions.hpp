@@ -82,6 +82,8 @@ struct GroupOptions : GroupComputeOptions
     std::shared_ptr<group_grow::ProgressRegistry> parent_progress;
     std::function<bool()> cancelled;
     std::function<void(std::filesystem::path const&, uint16_t, uint64_t, bool)> on_output;
+    // Migration constructs at a private stage and publishes through its journal.
+    bool migration_stage = false;
     std::filesystem::path target, fixtures, manifest, save_plan, from_plan, save_profile;
     std::filesystem::path replot_inventory;
     bool replot = false, discover_farm = false, discover_farm_set = false;
@@ -144,6 +146,8 @@ struct GroupOptions : GroupComputeOptions
     // The CLI resolves its default after reading explicit temporary directories.
     std::string destination_temp = "off";
     bool destination_temp_set = false;
+    bool temporary_from_policy = false;
+    std::filesystem::path unavailable_scratch;
     bool io_overlap = true, generation_overlap = true, cache_release = true;
     bool window_set = false, checkpoint_set = false, generation_overlap_auto = true;
     bool backend_set = false;

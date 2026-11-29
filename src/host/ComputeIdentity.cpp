@@ -1,8 +1,8 @@
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputePool.hpp"
-#ifdef _WIN32
+#include "host/GroupFile.hpp"
 #include "host/WindowsFile.hpp"
-#else
+#ifndef _WIN32
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <sys/stat.h>
@@ -56,6 +56,8 @@ char const* worker_lifetime_name(WorkerLifetime lifetime)
 namespace
 {
 namespace fs = std::filesystem;
+using pos2gpu::private_storage_path;
+bool storage_exists(fs::path const& path) { return fs::exists(private_storage_path(path)); }
 std::string path_text(fs::path const& path)
 {
     auto value = path.u8string(); return {reinterpret_cast<char const*>(value.data()), value.size()};
@@ -92,7 +94,13 @@ void sync_directory(fs::path const& path)
 void remove_file(fs::path const& path, bool optional = true)
 {
 #ifdef _WIN32
-    require(::DeleteFileW(path.c_str()) || (optional && ::GetLastError() == ERROR_FILE_NOT_FOUND), "cannot remove pool file");
+    auto const native = private_storage_path(path);
+    if (!::DeleteFileW(native.c_str()))
+    {
+        auto const error = ::GetLastError();
+        if (optional && error == ERROR_FILE_NOT_FOUND) return;
+        throw fs::filesystem_error("remove pool file", path, {static_cast<int>(error), std::system_category()});
+    }
 #else
     require(!::unlink(path.c_str()) || (optional && errno == ENOENT), "cannot remove pool file");
 #endif
@@ -135,8 +143,13 @@ constexpr uint32_t private_file_limit = 1048576;
 std::string read_private(fs::path const& path, bool allow_missing = false)
 {
 #ifdef _WIN32
-    if (allow_missing && !fs::exists(path)) return {};
-    File file{pos2gpu::create_private_file_handle(path, GENERIC_READ, OPEN_EXISTING)};
+    File file;
+    try { file.fd = pos2gpu::create_private_file_handle(path, GENERIC_READ, OPEN_EXISTING); }
+    catch (fs::filesystem_error const& e)
+    {
+        if (allow_missing && (e.code().value() == ERROR_FILE_NOT_FOUND || e.code().value() == ERROR_PATH_NOT_FOUND)) return {};
+        throw;
+    }
     LARGE_INTEGER size{};
     require(::GetFileSizeEx(file.fd, &size) && size.QuadPart > 0 && size.QuadPart <= private_file_limit,
         "private pool files must contain at most 1 MiB");
@@ -150,7 +163,7 @@ std::string read_private(fs::path const& path, bool allow_missing = false)
     return result;
 #else
     File file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
-    if (allow_missing && file.fd < 0 && !fs::exists(path)) return {};
+    if (allow_missing && file.fd < 0 && errno == ENOENT) return {};
     struct stat status{};
     require(file.fd >= 0 && !::fstat(file.fd, &status) && S_ISREG(status.st_mode) &&
         status.st_uid == ::geteuid() && !(status.st_mode & 0077) && status.st_size > 0 && status.st_size <= private_file_limit,
@@ -440,7 +453,7 @@ void save_credentials(fs::path const& directory, Identity const& identity, Polic
         write_private(temporary, encoded);
         replace_file(temporary, directory / "credentials.pem");
     }
-    catch (...) { std::error_code ignored; fs::remove(temporary, ignored); throw; }
+    catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
 }
 struct PoolLock
 {
@@ -484,8 +497,8 @@ void register_member(Policy& policy, std::string const& node, std::string const&
 }
 Policy authority_policy(PoolIdentity const& pool, Identity const& authority)
 {
-    require(!fs::exists(pool.directory / "invitation.pending"), "finish the pending compute invite export before changing pool membership");
-    require(!fs::exists(pool.directory / "renewal.pending"), "finish the pending compute renew-sign export before changing pool membership");
+    require(!storage_exists(pool.directory / "invitation.pending"), "finish the pending compute invite export before changing pool membership");
+    require(!storage_exists(pool.directory / "renewal.pending"), "finish the pending compute renew-sign export before changing pool membership");
     auto result = saved_policy(pool.directory, authority.cert.get());
     if (!result.generation)
     {
@@ -521,7 +534,7 @@ Renewal decode_renewal(std::span<uint8_t const> encoded, X509* ca, std::string c
 }
 void export_private(fs::path const& destination, std::span<uint8_t const> value)
 {
-    auto temporary = destination; temporary += ".partial." + random_token();
+    auto const temporary = destination.parent_path() / (".partial." + random_token());
     try
     {
         write_private(temporary, value);
@@ -533,7 +546,7 @@ void export_private(fs::path const& destination, std::span<uint8_t const> value)
         sync_directory(destination.has_parent_path() ? destination.parent_path() : fs::path("."));
 #endif
     }
-    catch (...) { std::error_code ignored; fs::remove(temporary, ignored); throw; }
+    catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
 }
 PoolIdentity publish(fs::path const& directory, std::string const& name, std::string const& node,
     std::string const& ca, Identity const& identity, std::string const& authority = {}, Policy const& policy = {},
@@ -542,12 +555,12 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
     require(!directory.empty() && !directory.filename().empty() && directory.filename() != "." && directory.filename() != "..",
         "pool directory must have a name");
     auto const parent = directory.has_parent_path() ? directory.parent_path() : fs::path(".");
-    fs::create_directories(parent);
+    fs::create_directories(private_storage_path(parent, true));
 #ifdef _WIN32
-    auto temporary = directory; temporary += ".partial." + random_token();
+    auto const temporary = parent / (".partial." + random_token());
     pos2gpu::create_private_directory(temporary);
 #else
-    std::string temporary = directory.string() + ".partial.XXXXXX";
+    std::string temporary = (parent / ".partial.XXXXXX").string();
     require(::mkdtemp(temporary.data()), "cannot create private pool configuration directory");
 #endif
     try
@@ -567,7 +580,7 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
         sync_directory(parent);
 #endif
     }
-    catch (...) { std::error_code ignored; fs::remove_all(temporary, ignored); throw; }
+    catch (...) { pos2gpu::discard_private_tree(temporary); throw; }
     return *load_pool(directory);
 }
 } // namespace
@@ -590,16 +603,12 @@ std::filesystem::path pool_directory()
 static bool private_directory_exists(fs::path const& directory)
 {
 #ifdef _WIN32
-    auto attributes = ::GetFileAttributesW(directory.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES)
+    try { File saved{pos2gpu::open_private_directory(directory)}; }
+    catch (fs::filesystem_error const& e)
     {
-        auto error = ::GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return {};
-        throw std::runtime_error("cannot inspect pool configuration directory");
+        if (e.code().value() == ERROR_FILE_NOT_FOUND || e.code().value() == ERROR_PATH_NOT_FOUND) return false;
+        throw;
     }
-    File saved{::CreateFileW(directory.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
-    pos2gpu::validate_private_file_handle(saved.fd, true);
 #else
     struct stat status{};
     if (::lstat(directory.c_str(), &status))
@@ -658,8 +667,21 @@ static PoolIdentity read_profile(fs::path const& directory)
     validate_name(result.name); validate_node(result.node_id); validate_defaults(defaults);
     return result;
 }
-std::optional<PoolIdentity> load_pool(fs::path const& directory)
+static fs::path enrollment_directory(fs::path const& path)
 {
+#ifdef _WIN32
+    auto directory = pos2gpu::full_windows_path(path);
+#else
+    auto directory = file_io::normalized_absolute(path);
+#endif
+    // Keep the final name visible to lstat / OPEN_REPARSE_POINT even when
+    // the caller appended a directory separator.
+    return directory.has_filename() ? directory : directory.parent_path();
+}
+std::optional<PoolIdentity> load_pool(fs::path const& path)
+{
+    if (path.empty()) return {};
+    auto const directory = enrollment_directory(path);
     if (!private_directory_exists(directory)) return {};
     auto result = read_profile(directory);
     auto ca = read_certificate(read_private(directory / "ca.pem"));
@@ -669,11 +691,11 @@ std::optional<PoolIdentity> load_pool(fs::path const& directory)
     result.authority_expired = X509_cmp_current_time(X509_get0_notAfter(ca.get())) <= 0 || X509_cmp_current_time(X509_get0_notBefore(ca.get())) > 0;
     result.certificate_expires = expires(identity.cert.get()); result.authority_expires = expires(ca.get());
     result.pool_id = fingerprint(ca.get()); result.server_name = server_name(result.pool_id);
-    auto bundled = fs::exists(directory / "credentials.pem");
+    auto bundled = storage_exists(directory / "credentials.pem");
     result.tls = {path_text(directory / "ca.pem"), path_text(directory / (bundled ? "credentials.pem" : "cert.pem")),
         path_text(directory / (bundled ? "credentials.pem" : "key.pem"))};
     result.tls.membership_directory = path_text(directory); result.policy_generation = saved_policy(directory, ca.get()).generation;
-    result.can_invite = fs::exists(directory / "authority.key"); return result;
+    result.can_invite = storage_exists(directory / "authority.key"); return result;
 }
 PoolIdentity saved_worker_pool(PoolIdentity const& primary)
 {
@@ -712,20 +734,48 @@ Invitation decode_invitation(std::span<uint8_t const> encoded, std::string_view 
     input.finish(); return result;
 }
 }
+static bool invitation_journal_path(fs::path const& invitation, fs::path const& journal)
+{
+#ifdef _WIN32
+    auto const target = pos2gpu::full_windows_path(invitation);
+    auto const name = target.filename().native(), reserved = journal.filename().native();
+    if (::CompareStringOrdinal(name.c_str(), -1, reserved.c_str(), -1, TRUE) != CSTR_EQUAL) return false;
+    auto const parent = target.parent_path(), issuer = journal.parent_path();
+    std::error_code error;
+    if (!fs::equivalent(private_storage_path(parent), private_storage_path(issuer), error))
+    {
+        if (error && error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory)
+            throw fs::filesystem_error("compare invitation directory", parent, issuer, error);
+        return false;
+    }
+    if (name == reserved) return true;
+    File directory{pos2gpu::open_private_directory(issuer)};
+    FILE_CASE_SENSITIVE_INFO info{};
+    // FileCaseSensitiveInfo is missing from older SDK enumeration definitions.
+    if (::GetFileInformationByHandleEx(directory.fd, FILE_INFO_BY_HANDLE_CLASS(23), &info, sizeof(info)))
+        return !(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR);
+    auto const status = ::GetLastError();
+    if (status == ERROR_INVALID_PARAMETER || status == ERROR_NOT_SUPPORTED || status == ERROR_INVALID_FUNCTION)
+        return false; // The existing-file identity comparison below also covers these volumes.
+    throw fs::filesystem_error("inspect invitation directory case sensitivity", issuer, {static_cast<int>(status), std::system_category()});
+#else
+    return fs::weakly_canonical(invitation) == fs::weakly_canonical(journal);
+#endif
+}
 void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::string const& name)
 {
     validate_name(name); PoolLock lock(pool.directory); auto ca = authority_identity(pool);
     auto const journal = pool.directory / "invitation.pending";
-    require(fs::weakly_canonical(invitation) != fs::weakly_canonical(journal), "invitation destination overlaps the issuance journal");
+    require(!invitation_journal_path(invitation, journal), "invitation destination overlaps the issuance journal");
     auto saved = read_private(journal, true);
     bool const fresh = saved.empty();
     Policy policy;
     if (fresh)
     {
         policy = authority_policy(pool, ca);
-        if (fs::exists(invitation))
+        if (storage_exists(invitation))
         {
-            require(fs::is_regular_file(fs::symlink_status(invitation)), "invitation destination already exists");
+            require(fs::is_regular_file(fs::symlink_status(private_storage_path(invitation))), "invitation destination already exists");
             auto issued = decode_invitation(bytes(read_private(invitation)), pool.pool_id);
             validate_identity(ca.cert.get(), issued.identity, issued.node);
             auto const cert = fingerprint(issued.identity.cert.get());
@@ -758,7 +808,12 @@ void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::stri
     auto const current = saved_policy(pool.directory, ca.cert.get());
     require((current.generation < UINT64_MAX && policy.generation == current.generation + 1) ||
         policy.encoded == current.encoded, "pending invitation conflicts with current policy");
-    bool const existing = fs::exists(invitation);
+    bool const existing = storage_exists(invitation);
+    if (existing && fs::equivalent(private_storage_path(invitation), private_storage_path(journal)))
+    {
+        if (fresh) remove_file(journal, false);
+        throw std::runtime_error("invitation destination overlaps the issuance journal");
+    }
     if (existing && !fresh)
         require(read_private(invitation) == saved, "invitation destination contains different data");
     else try { export_private(invitation, bytes(saved)); }
@@ -766,7 +821,7 @@ void invite_pool(PoolIdentity const& pool, fs::path const& invitation, std::stri
     {
         // An unpublished new invitation has no membership to recover. Keep the
         // response after an uncertain publication so a retry reuses the same key.
-        if (fresh && !fs::exists(invitation)) remove_file(journal, false);
+        if (fresh && !storage_exists(invitation)) remove_file(journal, false);
         throw;
     }
     if (policy.encoded != current.encoded)
@@ -891,25 +946,49 @@ bool matches_pairing_code(PairingRequest const& request, std::string_view code)
 { return pairing_confirmation("xchplot2-pair-request", request.binding, code) == request.commitment; }
 std::string public_pool_authority(PoolIdentity const& member)
 { return read_private(member.directory / "ca.pem"); }
+static void ensure_pairing_directory(fs::path const& state)
+{
+    if (private_directory_exists(state)) return;
+#ifdef _WIN32
+    try { pos2gpu::create_private_directory(state); }
+    catch (...) { if (!private_directory_exists(state)) throw; }
+#else
+    require(!::mkdir(state.c_str(), 0700) || errno == EEXIST, "cannot create private pairing directory");
+#endif
+    require(private_directory_exists(state), "cannot open private pairing directory");
+}
+static bool pairing_name_too_long(fs::path const& state)
+{
+#ifdef _WIN32
+    auto const parent = private_storage_path(state.parent_path());
+    File directory{::CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+    DWORD limit = 0;
+    if (directory.fd == INVALID_HANDLE_VALUE || !::GetVolumeInformationByHandleW(directory.fd, nullptr, 0, nullptr, &limit, nullptr, nullptr, 0)) return false;
+#else
+    auto const limit = ::pathconf(state.parent_path().c_str(), _PC_NAME_MAX);
+#endif
+    return limit > 0 && state.filename().native().size() > size_t(limit);
+}
 PairingApplicant prepare_pairing(fs::path const& directory, std::string const& pool_id, std::string const& name, std::string const& purpose, PairingPolicy policy)
 {
     validate_name(name);
     require(policy < PairingPolicy::Invite, "invitation required for enrollment");
     require(pool_id.size() == 64 && pool_id.find_first_not_of("0123456789abcdef") == pool_id.npos, "invalid pairing pool ID");
-    auto state = fs::absolute(directory).lexically_normal();
-    if (!state.has_filename()) state = state.parent_path();
-    require(state.has_filename(), "select a compute enrollment directory below the filesystem root");
-    state += ".pairing";
-    if (state.has_parent_path()) fs::create_directories(state.parent_path());
-    if (!private_directory_exists(state))
+    auto const target = enrollment_directory(directory);
+    require(target.has_filename(), "select a compute enrollment directory below the filesystem root");
+    fs::create_directories(private_storage_path(target.parent_path(), true));
+    auto state = target; state += ".pairing";
+    try { ensure_pairing_directory(state); }
+    catch (...)
     {
-#ifdef _WIN32
-        try { pos2gpu::create_private_directory(state); }
-        catch (...) { if (!private_directory_exists(state)) throw; }
-#else
-        require(!::mkdir(state.c_str(), 0700) || errno == EEXIST, "cannot create private pairing directory");
-#endif
-        require(private_directory_exists(state), "cannot open private pairing directory");
+        if (!pairing_name_too_long(state)) throw;
+        // Keep the complete enrollment name under a private parent when the
+        // traditional sibling cannot fit in a single filesystem component.
+        auto const parent = target.parent_path() / ".xchplot2-pairing";
+        ensure_pairing_directory(parent);
+        state = parent / target.filename();
+        ensure_pairing_directory(state);
     }
     PoolLock lock(state); PairingApplicant applicant; applicant.pending = state / pool_id;
     auto saved = read_private(applicant.pending, true);
@@ -1049,19 +1128,19 @@ PoolIdentity finish_pairing(PairingApplicant const& applicant, fs::path const& d
 std::vector<PoolIdentity> additional_enrollments(fs::path const& directory, std::vector<PoolEnrollmentIssue>& issues)
 {
     std::vector<PoolIdentity> result;
-    for (auto const& entry : fs::directory_iterator(directory))
+    pos2gpu::for_each_private_entry(directory, [&](fs::path const& filename)
     {
-        auto name = path_text(entry.path().filename());
-        if (!name.starts_with("pool-") || name.size() != 69 || name.find_first_not_of("0123456789abcdef", 5) != name.npos) continue;
+        auto name = path_text(filename);
+        if (!name.starts_with("pool-") || name.size() != 69 || name.find_first_not_of("0123456789abcdef", 5) != name.npos) return;
         try
         {
-            auto identity = load_pool(entry.path());
-            if (!identity) continue;
+            auto identity = load_pool(directory / filename);
+            if (!identity) return;
             require(identity->pool_id == name.substr(5), "additional compute enrollment has a different pool identity");
             result.push_back(std::move(*identity));
         }
         catch (std::exception const& error) { issues.push_back({name.substr(5), error.what()}); }
-    }
+    });
     std::sort(result.begin(), result.end(), [](auto const& a, auto const& b) { return a.pool_id < b.pool_id; });
     return result;
 }
@@ -1094,7 +1173,7 @@ static void write_profile(PoolIdentity const& pool, ComputeDefaults const& defau
         write_private(temporary, encoded);
         replace_file(temporary, pool.directory / "profile");
     }
-    catch (...) { std::error_code ignored; fs::remove(temporary, ignored); throw; }
+    catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
 }
 void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
 {
@@ -1122,11 +1201,25 @@ void set_plotting_source(PoolIdentity const& primary, PoolIdentity const& member
     PoolLock lock(path);
     auto current = read_profile(path);
     require(current.node_id == member.node_id, "plotting source belongs to another enrollment");
-    if (current.defaults.plotting_source == enabled) return;
-    current.defaults.plotting_source = enabled;
-    write_profile(current, current.defaults);
-    // Running plots watch the primary directory for changes to their pool list.
-    if (path != primary.directory) fs::last_write_time(primary.directory, fs::file_time_type::clock::now());
+    if (current.defaults.plotting_source != enabled)
+    {
+        current.defaults.plotting_source = enabled;
+        write_profile(current, current.defaults);
+    }
+    // A retry must notify running plots even if the earlier profile write
+    // succeeded and its notification did not.
+    if (path == primary.directory) return;
+#ifdef _WIN32
+    File directory{pos2gpu::open_private_directory(primary.directory, FILE_WRITE_ATTRIBUTES)};
+    FILETIME stamp; ::GetSystemTimePreciseAsFileTime(&stamp);
+    if (!::SetFileTime(directory.fd, nullptr, nullptr, &stamp))
+    {
+        auto const error = ::GetLastError();
+        throw fs::filesystem_error("update compute directory timestamp", primary.directory, {static_cast<int>(error), std::system_category()});
+    }
+#else
+    fs::last_write_time(primary.directory, fs::file_time_type::clock::now());
+#endif
 }
 PairingPolicy saved_broker_policy(PoolIdentity const& pool)
 { return read_profile(pool.directory).defaults.broker_policy; }
@@ -1139,7 +1232,7 @@ void configure_broker_policy(PoolIdentity const& pool, PairingPolicy policy)
 WorkerIntent load_worker_intent(PoolIdentity const& pool)
 {
     auto const path = pool.directory / "worker-control";
-    if (!fs::exists(fs::symlink_status(path))) return WorkerIntent::Active;
+    if (!fs::exists(fs::symlink_status(private_storage_path(path)))) return WorkerIntent::Active;
     std::istringstream input(read_private(path));
     std::string version, pool_id, node, intent;
     require(bool(input >> version >> pool_id >> node >> intent) && version == "xchplot2-compute-control-1" &&
@@ -1157,11 +1250,11 @@ std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait
     return lock->held ? lock : nullptr;
 }
 void request_worker_handoff(PoolIdentity const& primary)
-{ fs::last_write_time(primary.directory / "worker-running.lock", fs::file_time_type::clock::now()); }
+{ fs::last_write_time(private_storage_path(primary.directory / "worker-running.lock"), fs::file_time_type::clock::now()); }
 std::optional<fs::file_time_type> worker_handoff_stamp(fs::path const& directory)
 {
     std::error_code error;
-    auto const observed = fs::last_write_time(directory / "worker-running.lock", error);
+    auto const observed = fs::last_write_time(private_storage_path(directory / "worker-running.lock"), error);
     return error ? std::nullopt : std::optional(observed);
 }
 bool worker_selection_current(PoolIdentity const& primary)
@@ -1196,7 +1289,7 @@ void save_worker_intent(PoolIdentity const& pool, WorkerIntent intent)
         write_private(temporary, encoded);
         replace_file(temporary, pool.directory / "worker-control");
     }
-    catch (...) { std::error_code ignored; fs::remove(temporary, ignored); throw; }
+    catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
 }
 std::vector<PoolMember> pool_members(PoolIdentity const& pool)
 {
@@ -1279,14 +1372,14 @@ void request_pool_renewal(PoolIdentity const& pool, fs::path const& destination)
 {
     PoolLock lock(pool.directory); auto pending = pool.directory / "renewal.key";
     std::vector<uint8_t> request;
-    if (fs::exists(pending))
+    if (storage_exists(pending))
     {
         auto candidate = read_key(read_private(pending)); auto current = saved_identity(pool.directory);
         // A completed import may have exited before removing its duplicate
         // pending key. The atomic credential bundle proves it is installed.
         if (EVP_PKEY_eq(candidate.get(), current.key.get()) == 1) remove_file(pending, false);
     }
-    if (fs::exists(pending))
+    if (storage_exists(pending))
     {
         auto saved = read_private(pending); auto position = saved.find(request_marker);
         require(position != saved.npos && saved.back() == '\n', "pending renewal key has no recoverable request");
@@ -1305,7 +1398,7 @@ void request_pool_renewal(PoolIdentity const& pool, fs::path const& destination)
         request = signed_data(payload.data(), identity.key.get());
         auto encoded = pem(replacement.get()) + request_marker + hex(request) + '\n'; export_private(pending, bytes(encoded));
     }
-    if (fs::exists(destination)) require(std::ranges::equal(bytes(read_private(destination)), request), "renewal request destination contains different data");
+    if (storage_exists(destination)) require(std::ranges::equal(bytes(read_private(destination)), request), "renewal request destination contains different data");
     else export_private(destination, request);
 }
 void sign_pool_renewal(PoolIdentity const& pool, fs::path const& request, fs::path const& replacement)
@@ -1321,7 +1414,7 @@ void sign_pool_renewal(PoolIdentity const& pool, fs::path const& request, fs::pa
     require(public_key && EVP_PKEY_is_a(public_key.get(), "EC") && EVP_PKEY_get_bits(public_key.get()) == 256, "invalid replacement pool public key");
     PoolLock lock(pool.directory); auto authority = authority_identity(pool); validate_identity(authority.cert.get(), old, node, true);
     auto journal = pool.directory / "renewal.pending";
-    if (fs::exists(journal))
+    if (storage_exists(journal))
     {
         auto pending = read_private(journal); Reader record(bytes(pending));
         auto original = record.bytes(policy_limit), response = record.bytes(policy_limit); record.finish();
@@ -1334,7 +1427,7 @@ void sign_pool_renewal(PoolIdentity const& pool, fs::path const& request, fs::pa
         require(next_policy.generation >= current.generation && (next_policy.generation != current.generation || next_policy.encoded == current.encoded),
             "pending renewal policy conflicts with current policy");
         auto local = saved_identity(pool.directory); save_credentials(pool.directory, local, next_policy);
-        if (fs::exists(replacement)) require(std::ranges::equal(bytes(read_private(replacement)), response), "replacement destination contains different data");
+        if (storage_exists(replacement)) require(std::ranges::equal(bytes(read_private(replacement)), response), "replacement destination contains different data");
         else export_private(replacement, response);
         remove_file(journal, false);
 #ifndef _WIN32
@@ -1343,7 +1436,7 @@ void sign_pool_renewal(PoolIdentity const& pool, fs::path const& request, fs::pa
         return;
     }
     auto policy = authority_policy(pool, authority);
-    if (fs::exists(replacement))
+    if (storage_exists(replacement))
     {
         auto completed = read_private(replacement); auto response = decode_renewal(bytes(completed), authority.cert.get(), pool.pool_id, node);
         require(response.request == digest(bytes(encoded)) && EVP_PKEY_eq(response.identity.key.get(), public_key.get()) == 1,
@@ -1374,7 +1467,7 @@ void import_pool_renewal(PoolIdentity const& pool, fs::path const& replacement)
     auto response = decode_renewal(bytes(encoded), ca.get(), pool.pool_id, pool.node_id);
     auto& identity = response.identity; auto& policy = response.policy;
     auto pending = pool.directory / "renewal.key";
-    if (fs::exists(pending)) identity.key = read_key(read_private(pending));
+    if (storage_exists(pending)) identity.key = read_key(read_private(pending));
     else identity.key = std::move(saved_identity(pool.directory).key);
     validate_identity(ca.get(), identity, pool.node_id);
     auto current = saved_policy(pool.directory, ca.get());

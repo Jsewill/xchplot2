@@ -150,9 +150,9 @@ inline void RetirementConfigurationAllowance::authorize(HarvesterAdapterOptions 
 {
     inventory_detail::require(std::find_if(inventory_.roots.begin(), inventory_.roots.end(), [&](auto const& reviewed)
         { return &reviewed == &root; }) != inventory_.roots.end(), "retirement allowance requires a borrowed reviewed source root");
-    auto path = options.root.lexically_normal();
+    inventory_detail::require(options.root.is_absolute(), "retirement allowance requires the explicit local reader root");
+    auto path = file_io::normalized_absolute(options.root);
     if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
-    inventory_detail::require(path.is_absolute(), "retirement allowance requires the explicit local reader root");
     if (auto binding = options.services.find("harvester"); binding != options.services.end())
         inventory_detail::require(binding->second.root == options.root, "retirement allowance source reader binding is inconsistent");
     directories_[stream_state::digest(file_io::path_text(path))].insert(root.path);
@@ -161,7 +161,7 @@ inline void RetirementConfigurationAllowance::retain(HarvesterAdapterOptions con
 {
     inventory_detail::bounded_text(directory); auto const path = file_io::native_path(directory);
     inventory_detail::require(path.is_absolute() && file_io::path_text(path.lexically_normal()) == directory, "retained target directory must be normalized and absolute");
-    auto root = options.root.lexically_normal();
+    auto root = file_io::normalized_absolute(options.root);
     if (root != root.root_path() && root.filename().empty()) root = root.parent_path();
     retained_[stream_state::digest(file_io::path_text(root))].insert(directory);
     uint64_t bytes = memory_bound(inventory_);
@@ -1298,7 +1298,7 @@ public:
             if (!filename || stream_state::stamp(config) != stamp) return;
             inventory_detail::bounded_text(*filename);
             auto path = file_io::native_path(*filename);
-            path_ = (path.is_absolute() ? path : options.root / path).lexically_normal();
+            path_ = file_io::normalized_absolute(path.is_absolute() ? path : options.root / path);
             inventory_detail::bounded_text(file_io::path_text(path_));
             config_ = config; config_stamp_ = stamp;
             auto parsed = adapter_detail::retirement_config(contents, memory_bytes / 2);
@@ -1676,7 +1676,7 @@ inline FarmAdapterTable parse_farm_adapters(profile_detail::Json const& document
     auto path = [&](std::string const& text)
     {
         bounded_text(text); auto value = file_io::native_path(text);
-        require(value.is_absolute(), "local farm adapter paths must be explicit absolute paths"); value = value.lexically_normal();
+        require(value.is_absolute(), "local farm adapter paths must be explicit absolute paths"); value = file_io::normalized_absolute(value);
         if (value != value.root_path() && value.filename().empty()) value = value.parent_path(); return value;
     };
     for (auto const& value : routes.items)

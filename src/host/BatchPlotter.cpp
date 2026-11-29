@@ -2880,11 +2880,11 @@ BatchResult run_batch_pipeline_plot(PendingPlots entries,
             std::to_string(device_ids.size()) + " devices)");
     }
 
-    // VRAM-aware assignment: heaviest stage on largest-VRAM card.
-    // Generalised for N=2 (T2-sort split) and N=3 (T1-sort + T2-sort
-    // split). The heaviness order is encoded in select_pipeline_devices;
-    // see stage_heaviness_order() in MultiGpuPipelineParallel.cpp.
-    auto const assign      = select_pipeline_devices(device_ids);
+    // This shape has a uniform k and strength. Its final short run may need
+    // fewer slots than the configured depth.
+    int const depth = int(std::min(entries.size(), size_t(opts.pipeline_depth > 0 ? opts.pipeline_depth : 2)));
+    auto const& resolved_tiers = opts.pipeline_tiers;
+    auto const assign = select_pipeline_devices(device_ids, entries[0].k, entries[0].strength, depth, resolved_tiers);
     auto const& staged_devices    = assign.dev_ids;
     auto const& stage_vram_bytes  = assign.dev_vram_bytes;
     bool const reordered          = assign.reordered;
@@ -2897,11 +2897,9 @@ BatchResult run_batch_pipeline_plot(PendingPlots entries,
                          s + 1, staged_devices[s], gb,
                          (s + 1 == staged_devices.size()) ? "" : " →");
         }
-        std::fprintf(stderr, "%s (depth=2)\n",
-                     reordered ? " [reordered by VRAM]" : "");
+        std::fprintf(stderr, "%s (depth=%d)\n",
+                     reordered ? " [reordered by VRAM]" : "", depth);
     }
-
-    auto const& resolved_tiers = opts.pipeline_tiers;
 
     // Convert BatchEntry sequence to GpuPipelineConfig sequence.
     std::vector<GpuPipelineConfig> cfgs;
@@ -2915,13 +2913,6 @@ BatchResult run_batch_pipeline_plot(PendingPlots entries,
         cfg.plot_id  = e.plot_id;
         cfgs.push_back(cfg);
     }
-
-    // Phase 2.2h: pipeline_depth from BatchOptions (default 2,
-    // override via --pipeline-depth). Higher depth amortises fill/
-    // drain over more in-flight plots; trade-off is host-pinned
-    // memory per slot per boundary (~6 GB at k=28 for the T2-sort
-    // boundary, less for the T1-sort boundary).
-    int const depth = (opts.pipeline_depth > 0) ? opts.pipeline_depth : 2;
 
     // Phase 2.1f: concurrent plot writer. The orchestrator fires
     // on_plot_complete from the final-stage worker thread as soon as
@@ -3710,8 +3701,12 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         });
         return run_batch(entries,run_opts);
     }
-    check_unique_batch_outputs(entries);
+    // Batches (including benchmark passes) report the completed prefix on
+    // interruption. No rows have reached output admission at this point.
+    try { check_unique_batch_outputs(entries); }
+    catch (PlotInterrupted const&) { return {}; }
     for (auto const& entry : entries) {
+        if (cancel_requested()) return {};
         validate_batch_entry(entry);
         if (entry.grouped)
             throw std::invalid_argument("grouped manifests require the group construction runner");

@@ -2,6 +2,7 @@
 #pragma once
 #include "host/GroupOptions.hpp"
 #include "host/GroupHarvesterProfile.hpp"
+#include "host/GroupFile.hpp"
 
 namespace pos2gpu
 {
@@ -20,8 +21,12 @@ inline bool set_group_compute_setting(GroupOptions& args, std::string key, std::
     auto path = [&]
     {
         profile_require(!value.empty() && value.size() <= 4096 && value.find('\0') == value.npos, "invalid compute settings path");
-        auto const native = std::filesystem::absolute(std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()))).lexically_normal().u8string();
-        value.assign(reinterpret_cast<char const*>(native.data()), native.size());
+        auto const input = group_grow::file_io::native_path(value);
+#ifdef _WIN32
+        value = group_grow::file_io::path_text(full_windows_path(input));
+#else
+        value = group_grow::file_io::path_text(group_grow::file_io::normalized_absolute(input));
+#endif
         return value;
     };
     profile_require(value.size() <= 4096 && value.find('\0') == value.npos, "invalid compute setting value");

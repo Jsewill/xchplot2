@@ -472,6 +472,81 @@ def replot_artifacts(directory, job_id):
     return private_record(directory, f"replot-{job_id}")
 
 
+def check_farm_scratch_recovery(run, verify, root, runtime):
+    policy, override = root / "policy scratch", root / "checkpoint scratch"
+    moved = root / "offline scratch"
+    policy.mkdir()
+    override.mkdir()
+    external = [*runtime, "--construction", "external", "--batch-members", 1]
+    limits = ["-k", 18, "--group-members", 3, "--max-groups", 1, "--max-total-members", 3,
+              "--capacity-bytes", "32M", "--leave-free", 0, "--temp-capacity-bytes", "64M"]
+    for offline in (False, True):
+        job = root / ("offline scratch policy" if offline else "mounted scratch policy")
+        job.mkdir()
+        run("fill", job, *limits, *external, "-t", policy, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+            point="farm-plan-published", code=86)
+        run("fill", job, "--resume", *external, "-t", override, point="external-run-after-checkpoint", code=86)
+        assert list(override.rglob("run-*")) and not list(policy.iterdir())
+        if offline:
+            policy.rename(moved)
+        else:
+            refused = run("fill", job, "--resume", *runtime, "-t", policy, code=2)
+            assert "saved scratch directory was not supplied" in refused.stderr
+            limited = run("fill", job, "--resume", *runtime, "--temp-capacity-bytes", 1, code=2)
+            assert "saved scratch and destination reservations exceed" in limited.stderr
+        try:
+            hidden = root / "offline checkpoint"
+            override.rename(hidden)
+            try:
+                original = snapshot(hidden)
+                run("fill", job, "--resume", *runtime, code=2)
+                assert snapshot(hidden) == original and not override.exists() and not list(job.glob("*.gplot"))
+            finally:
+                hidden.rename(override)
+            run("fill", job, "--resume", *runtime)
+            verify(next(job.glob("*.gplot")))
+            assert not list(override.iterdir()) and not list((moved if offline else policy).iterdir())
+        finally:
+            if offline:
+                moved.rename(policy)
+
+    job = root / "offline scratch controls"
+    job.mkdir()
+    run("fill", job, *limits, *external, "-t", policy, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="farm-plan-published", code=86)
+    policy.rename(moved)
+    try:
+        unavailable = run("fill", job, "--resume", *external, code=2)
+        assert "scratch directory is unavailable" in unavailable.stderr
+        for action, intent in (("pause", "paused"), ("drain", "draining"), ("resume", "active"), ("retire", "retired")):
+            run(action, job, "--policy-only", "--quiet")
+            assert json.loads(run("status", job, "--json").stdout)["control"] == intent
+            assert not policy.exists() and not list(moved.iterdir()) and not list(job.glob("*.gplot*"))
+    finally:
+        moved.rename(policy)
+
+    lanes = [root / "pinned scratch lane", root / "fresh scratch lane"]
+    for lane in lanes:
+        lane.mkdir()
+    run("fill", *lanes, *limits, *external, "--farming-max-eligible-groups", 2, "-t", policy,
+        "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
+    run("pause", lanes[0], "--destination", lanes[1], "--policy-only", "--quiet")
+    run("fill", *lanes, "--resume", *external, "-t", override, point="external-run-after-checkpoint", code=86)
+    run("resume", lanes[0], "--destination", lanes[1], "--policy-only", "--quiet")
+    policy.rename(moved)
+    policy.mkdir()  # An unmounted scratch disk can leave its mountpoint visible.
+    try:
+        refused = run("fill", *lanes, "--resume", *external, code=2)
+        assert "scratch directory was replaced" in refused.stderr
+        verify(next(lanes[0].glob("*.gplot")))
+        assert not list(lanes[1].glob("*.gplot*")) and not list(override.iterdir()) and not list(policy.iterdir())
+    finally:
+        policy.rmdir()
+        moved.rename(policy)
+    run("fill", *lanes, "--resume", *external)
+    verify(next(lanes[1].glob("*.gplot")))
+
+
 def watch_status(command, log, *selectors):
     with log.open("w", encoding="utf-8") as output:
         watcher = subprocess.Popen(command("status", *selectors, "--watch", "--json"), stdout=output, stderr=subprocess.STDOUT,
@@ -498,6 +573,7 @@ def check_farm_guided_plans(run, command, verify, root):
     directory.mkdir()
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    check_farm_scratch_recovery(run, verify, root, runtime)
     limits = ["-k", 18, "--group-members", 2, "--collection", 0, "--max-groups", 2,
               "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
               "--destination-temp", "off"]
@@ -1593,6 +1669,50 @@ def check_plot_membership_recovery(run, root, keys):
     print("PASS saved plot identity across enrollment, storage owners and executors", flush=True)
 
 
+def check_physical_plot_paths(run, root, keys):
+    physical, lexical = root / "physical parent", root / "lexical parent"
+    (physical / "child").mkdir(parents=True)
+    lexical.mkdir()
+    link = lexical / "link"
+    if os.name == "nt":
+        # Directory junctions work for an ordinary Windows account.
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "link", r"..\physical parent\child"],
+                       cwd=lexical, check=True, capture_output=True)
+    else:
+        link.symlink_to(physical / "child", target_is_directory=True)
+    parent = link / ".."
+    expected, other = (physical, lexical) if parent.samefile(physical) else (lexical, physical)
+    assert parent.samefile(expected)
+    runtime = ["--compute", "off", "--devices", "cpu", "-M", "512M", "--quiet"]
+    for fmt, grouped, suffix in (("gplot-v2", [], ""), ("gplot-v2-grouped", ["--group-members", 1], " 1")):
+        dest = parent / fmt
+        path = Path(run("plot", "-k", 18, *keys, "-S", SEED, "-o", dest, *grouped, *runtime).stdout.strip())
+        assert (expected / fmt / path.name).is_file() and not (other / fmt).exists()
+        group, k, strength, _, collection, memo = header(path)
+        manifest = root / (fmt + ".tsv")
+        manifest.write_text(f'{k} {strength} 0 {collection} {fmt} {group} "{memo}" '
+                            f'{json.dumps(str(dest), ensure_ascii=False)} "batch.gplot"{suffix}\n', encoding="utf-8")
+        run("batch", manifest, *runtime)
+        assert digest(expected / fmt / "batch.gplot") == digest(path) and not (other / fmt).exists()
+    job = expected / "farm"
+    job.mkdir()
+    options = ["-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+               "--capacity-bytes", "32M", "--headroom-bytes", 0]
+    review = json.loads(run("plan", parent / "farm", *options, "--json").stdout)
+    assert [entry["directory"] for entry in review["destinations"]] == [str(job)]
+    run("fill", parent / "farm", *options, *keys, "-S", SEED, *runtime, "-j", 1, "--window-bytes", "64K")
+    assert len(list(job.glob("*.gplot"))) == 1 and not (other / "farm").exists()
+    if os.name == "nt":
+        return
+    (lexical / "file").touch()
+    (lexical / "dangling").symlink_to(lexical / "offline", target_is_directory=True)
+    for name in ("file", "dangling", "missing"):
+        invalid = lexical / name / ".." / "uncreated"
+        run("plot", "-k", 18, *keys, "-S", SEED, "-o", invalid, *runtime, code=2)
+        run("plan", job, "--exclude-destination", invalid, "--json", code=2)
+        assert not (lexical / "uncreated").exists()
+
+
 def check(binary, root, reference=None, suite="all"):
     counter = 0
 
@@ -1626,6 +1746,7 @@ def check(binary, root, reference=None, suite="all"):
 
     check_farm_exports(run, root)
     keys = ["-f", FARMER, "--pool-ph", POOL]
+    check_physical_plot_paths(run, root, keys)
     construction = ["-d", "cpu", "-M", "512M", "-j", 2,
                     "--window-bytes", "64K", "--checkpoint-bytes", "64K",
                     "--capacity-bytes", "64M", "--headroom-bytes", 0]
@@ -2118,6 +2239,25 @@ def check(binary, root, reference=None, suite="all"):
     repeated = run(*plot, "--resume")
     assert set(repeated.stdout.splitlines()) == set(map(str, paths))
     assert job.read_bytes() == saved and all(digest(p) == value for p, value in before.items())
+    # A batch can choose its final filename, including the suffix used by a
+    # migration's private stage. Only the migration journal publishes a stage.
+    requested = output / "custom.building"
+    custom_job = root / "custom group.tsv"
+    custom_job.write_text(" ".join([*rows[0][:7], json.dumps(str(output), ensure_ascii=False),
+                                    json.dumps(requested.name), rows[0][9]]) + "\n", encoding="utf-8")
+    custom = ["batch", custom_job, "--construction", "staged", "--batch-members", 2, *construction, "--quiet"]
+    run(*custom, point="stage-run-committed", code=86)
+    partial = output / (requested.name + ".partial")
+    assert partial.is_file() and not requested.exists()
+    # Earlier versions kept this same unfinished checkpoint under the final name.
+    inode = partial.stat().st_ino
+    partial.rename(requested)
+    run(*custom, "--resume", point="publication-hidden", code=86)
+    assert not requested.exists() and partial.stat().st_ino == inode
+    run(*custom, "--resume", point="publication-ready", code=86)
+    assert digest(partial) == before[output / rows[0][8]] and not requested.exists()
+    run(*custom, "--resume")
+    assert digest(requested) == before[output / rows[0][8]] and requested.stat().st_ino == inode and not partial.exists()
     # batch uses the saved membership even when no group-specific flags are repeated.
     run("batch", job, "--resume", *construction, "--quiet")
     assert all(digest(p) == value for p, value in before.items())
@@ -3732,9 +3872,21 @@ def check_replot(binary, root, reference=None):
                             "--replot-max-source-files", 1, "--replot-max-source-bytes", positive_credit, "--json").stdout)
     protected_plot = next(p for p in scoped_catalog["plots"] if scoped_catalog["roots"][p["root"]]["path"] == str(protected_root))
     assert scoped["feasible"] and scoped["selected_source_files"] == scoped["protected_inventory_entries"] == 1
+    alias_directory = directory / "source selectors"
+    alias_directory.mkdir()
+    link = alias_directory / "link"
+    link.symlink_to(protected_root, target_is_directory=True)
+    excluded = link / ".." / protected_root.name
+    for option in ("--exclude-destination", "--replot-exclude-root"):
+        selected = json.loads(run("plan", farm, "--replot", scoped_inventory_file, "--harvester", scoped_profile_file,
+                                  *adapter, *options, option, excluded, "--json").stdout)
+        assert selected["selected_source_files"] == 1
+        assert selected["protected_allocated_bytes"] == protected_plot["identity"]["allocated_bytes"]
     assert scoped["selected_source_allocated_bytes"] == positive_credit
     assert scoped["protected_allocated_bytes"] == protected_plot["identity"]["allocated_bytes"]
     assert snapshot(protected_root) == protected_before and snapshot(farm) == guarded
+    link.unlink()
+    alias_directory.rmdir()
     protected_source.unlink()
     protected_root.rmdir()
     flags()

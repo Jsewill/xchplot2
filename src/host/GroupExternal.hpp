@@ -1593,7 +1593,7 @@ inline void ExternalEngine::validate_runs() const
 }
 inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalConfig external,
                                      bool resume, std::optional<Identity> initial)
-    : path_(file_io::path_text(std::filesystem::absolute(file_io::native_path(path)).lexically_normal())), work_(path_ + ".external"),
+    : path_(file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)))), work_(path_ + ".external"),
       config_(config), external_(std::move(external))
 {
     require(config_.window_bytes >= sizeof(Header) && config_.codec_bytes && config_.checkpoint_bytes && config_.workers &&
@@ -4100,7 +4100,7 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
                                                             std::span<ConstructionPathBinding const> path_bindings)
 {
     using namespace external_detail;
-    std::string const target = file_io::path_text(std::filesystem::absolute(file_io::native_path(path)).lexically_normal());
+    std::string const target = file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)));
     require(!published || retired, "published aliases cannot recover active external construction");
     auto const current = published ? published->path : publication::path(target);
     std::optional<InspectionBinding> binding;
@@ -4457,22 +4457,22 @@ namespace group_grow
 inline ExternalEngine::Inspection ExternalEngine::inspect(std::string const& path, uint64_t memory_limit_bytes,
     std::span<ConstructionPathBinding const> path_bindings)
 {
-    std::string const target = file_io::path_text(std::filesystem::absolute(file_io::native_path(path)).lexically_normal());
+    std::string const target = file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)));
     return inspect_at(target, target + ".external", memory_limit_bytes, false, nullptr, nullptr, path_bindings);
 }
 inline ExternalEngine::Inspection ExternalEngine::inspect_construction(std::string const& path, uint64_t loader_memory_bytes,
                                                                       ConstructionInspectionLimits const& limits,
                                                                       std::span<ConstructionPathBinding const> path_bindings)
 {
-    std::string const target = file_io::path_text(std::filesystem::absolute(file_io::native_path(path)).lexically_normal());
+    std::string const target = file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)));
     return inspect_at(target, target + ".external", loader_memory_bytes, false, nullptr, &limits, path_bindings);
 }
 inline ExternalEngine::Inspection ExternalEngine::inspect_retired(std::string const& path, std::string const& directory,
                                                                  uint64_t memory_limit_bytes,
                                                                  std::span<ConstructionPathBinding const> path_bindings)
 {
-    std::string const target = file_io::path_text(std::filesystem::absolute(file_io::native_path(path)).lexically_normal());
-    std::string const holder = file_io::path_text(std::filesystem::absolute(file_io::native_path(directory)).lexically_normal());
+    std::string const target = file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)));
+    std::string const holder = file_io::path_text(file_io::normalized_absolute(file_io::native_path(directory)));
     require(file_io::native_path(holder).parent_path() == file_io::native_path(target).parent_path() &&
         file_identity(holder, true).inode, "retired external directory is outside the target parent");
     file_io::Stat checkpoint{};
@@ -4522,8 +4522,8 @@ inline void ExternalEngine::validate_publication(PublishedTarget const& publishe
 inline ExternalEngine::Inspection ExternalEngine::inspect_retired_published(std::string const& path, std::string const& directory,
     PublishedTarget const& published, uint64_t memory_limit_bytes, std::span<ConstructionPathBinding const> path_bindings)
 {
-    auto const target = file_io::path_text(std::filesystem::absolute(file_io::native_path(path)).lexically_normal());
-    auto const holder = file_io::path_text(std::filesystem::absolute(file_io::native_path(directory)).lexically_normal());
+    auto const target = file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)));
+    auto const holder = file_io::path_text(file_io::normalized_absolute(file_io::native_path(directory)));
     auto const actual = file_io::native_path(published.path);
     auto const original_parent = file_io::native_path(target).parent_path();
     if (published.parent)

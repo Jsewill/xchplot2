@@ -312,7 +312,9 @@ def check(binary, root, service_manager=False):
         instance = until(registered_instance)
         profile = directories["open-worker"] / "profile"
         before = profile.read_bytes()
-        for args in (("--tls-timeout-ms", 3600001), ("--max-frame-bytes", "65M", "--max-task-bytes", "128M")):
+        for args in (("--tls-timeout-ms", 3600001), ("--max-frame-bytes", "65M", "--max-task-bytes", "128M"),
+                     ("--offer-backend", "gpu", "--device", 2147483647, "--offer-vram", "2G"),
+                     ("--tier", "unknown")):
             run("open-worker", "join", *args, code=1)
             assert profile.read_bytes() == before and open_worker.process.poll() is None
             assert registered_instance() == instance
@@ -474,7 +476,7 @@ def check(binary, root, service_manager=False):
         run("relay", "configure", "--broker-policy", "code")
         extra_port = pool.port()
         announcement = start("authority", "broker", "--discovery", "on", "--interface", "lo",
-                             "--listen", f"127.0.0.1:{extra_port}", port=extra_port)
+                             "--listen", f"localhost:{extra_port}", port=extra_port)
         choices = run("visitor", "plotting", "add-pool", "--interface", "lo", code=1)
         assert "--pool ID" in choices.stderr and second_pool[:12] in choices.stderr and not directories["visitor"].exists(), choices
         first_pool = status("authority", "--broker", broker_address)["pool_id"]
@@ -1150,6 +1152,22 @@ def check(binary, root, service_manager=False):
             assert task.findtext("t:Principals/t:Principal/t:RunLevel", namespaces=ns) == "LeastPrivilege"
             assert task.findtext("t:Settings/t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
             assert 1 <= int(task.findtext("t:Settings/t:RestartOnFailure/t:Count", namespaces=ns)) <= 255
+            # Let TemporaryDirectory remove the deep tree even with Win32 long paths disabled.
+            parent = str(root)
+            if not parent.startswith("\\\\?\\"):
+                parent = "\\\\?\\UNC\\" + parent[2:] if parent.startswith("\\\\") else "\\\\?\\" + parent
+            with tempfile.TemporaryDirectory(dir=parent) as temporary:
+                ordinary = "\\\\" + temporary[8:] if temporary.startswith("\\\\?\\UNC\\") else temporary[4:]
+                segment = "service é & 東京 " * 9 + "pool"
+                suffix = Path(segment) / segment
+                enrollment = Path(ordinary) / suffix
+                assert len(str(enrollment).encode("utf-16-le")) // 2 > 260
+                directories["long-service"] = enrollment
+                run("long-service", "create", "--no-start", "--discovery", "off")
+                task = ET.fromstring(run("long-service", "service", "print").stdout.encode("utf-8"))
+                arguments = task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns)
+                assert arguments in {f'compute service run --directory "{path}" --config NUL'
+                                     for path in (enrollment, Path(temporary) / suffix)}, arguments
             print("PASS Windows task XML, Unicode executable/membership arguments and user context", flush=True)
             if service_manager:
                 managed_service()

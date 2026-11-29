@@ -439,10 +439,12 @@ size_t write_plot_file_parallel(
     std::string const& filename,
     std::span<uint64_t const> t3_fragments,
     BatchEntry const& entry,
-    unsigned thread_count)
+    unsigned thread_count,
+    std::function<void()> const& check_cancelled)
 {
     validate_batch_entry(entry);
     check_gpu_output();
+    if (check_cancelled) check_cancelled();
     auto const directory_lock = group_grow::lock_unmanaged_group_output(group_grow::file_io::native_path(filename));
     uint8_t const k = static_cast<uint8_t>(entry.k);
     auto const& memo = entry.memo;
@@ -485,6 +487,7 @@ size_t write_plot_file_parallel(
                 std::vector<uint8_t> high, ans;
                 BitWriter bits;
                 for (uint64_t i = begin; i < end; ++i) {
+                    if (check_cancelled && (i - begin) % 256 == 0) check_cancelled();
                     auto const fragments = t3_fragments.subspan(boundaries[i],
                         boundaries[i + 1] - boundaries[i]);
                     auto const offset = output.size();
@@ -576,7 +579,10 @@ size_t write_plot_file_parallel(
         write(&header, sizeof(header));
         write(memo.data(), memo.size());
     }
-    for (auto const& chunk : compressed) write(chunk.data(), chunk.size());
+    for (auto const& chunk : compressed) {
+        if (check_cancelled) check_cancelled();
+        write(chunk.data(), chunk.size());
+    }
     if (!entry.raw) {
         auto const bytes = group_index.asBytes();
         write(bytes.data(), bytes.size());
@@ -613,6 +619,7 @@ size_t write_plot_file_parallel(
         held.st_mtim.tv_nsec == current.st_mtim.tv_nsec,
         "Plot destination changed before publication: " + filename);
     check_gpu_output();
+    if (check_cancelled) check_cancelled();
     if (io::rename_file(partial, filename, target.fd >= 0))
         throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
     guard.committed = true;
@@ -1016,11 +1023,16 @@ std::vector<uint64_t> run_cpu_plotter_to_fragments(
 {
     if (testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
     auto const params = PlotProofParams::create_raw(PlotId(plot_id_32), k, strength);
+    struct CancelProgress final : IProgressSink {
+        bool on_event(ProgressEvent const&) noexcept override { return !cancel_requested(); }
+    } progress;
     Plotter::Options opts{};
     opts.validate = false;
     opts.verbose  = verbose;
+    opts.sink = &progress;
     Plotter plotter(params);
     PlotData plot = plotter.run(opts);
+    check_plot_cancelled();
     return std::move(plot.t3_proof_fragments);
 }
 

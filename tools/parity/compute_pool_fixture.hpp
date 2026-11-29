@@ -5,9 +5,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#ifdef _WIN32
 #include "host/WindowsFile.hpp"
-#else
+#ifndef _WIN32
 #include <unistd.h>
 #endif
 #include <openssl/pem.h>
@@ -42,7 +41,7 @@ struct Directory
         require(::mkdtemp(value.data()), "cannot create pool test directory"); path = value;
 #endif
     }
-    ~Directory() { std::error_code error; fs::remove_all(path, error); }
+    ~Directory() { pos2gpu::discard_private_tree(path); }
 };
 using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 using Certificate = std::unique_ptr<X509, decltype(&X509_free)>;

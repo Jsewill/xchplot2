@@ -140,20 +140,9 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     std::function<void(int, std::exception const&)> on_plot_error = {},
     std::function<bool()>                 stop_claiming = {});
 
-// Phase 2-C: device-VRAM-aware stage assignment.
-//
-// Stage 1 (Xs + T1 + T2 sort) is the heavier VRAM consumer in every
-// tier — it has to hold the Xs candidate stream + CUB radix-sort
-// scratch on device. Stage 2 (T3 match + frag) is meaningfully
-// smaller, especially in the sliced minimal/tiny tiers.
-//
-// On a heterogeneous rig (e.g. 24 GB + 8 GB) the right policy is to
-// put stage 1 on the larger card so the small card can auto-pick a
-// smaller streaming tier (compact / minimal / tiny) without forcing
-// the large card down. select_pipeline_devices() applies that policy.
-//
-// On a uniform rig the function is a no-op (input order preserved
-// when VRAM ties).
+// Prefer the larger card for the heavier compute stage and caller order on
+// ties. A batch can require a different assignment for its stage tiers and
+// resident peer-copy buffers.
 struct PipelineDeviceAssignment {
     // N-stage canonical view (always populated). dev_ids[i] is the
     // device assigned to stage i; dev_vram_bytes[i] is its VRAM.
@@ -172,7 +161,7 @@ struct PipelineDeviceAssignment {
 
 // Default form — looks up VRAM via
 //   sycl_backend::usable_gpu_devices()[id].get_info<global_mem_size>()
-// device_ids.size() must equal 2 until N-stage assignment lands.
+// Two or three devices are supported.
 PipelineDeviceAssignment select_pipeline_devices(
     std::vector<int> const& device_ids);
 
@@ -181,5 +170,11 @@ PipelineDeviceAssignment select_pipeline_devices(
 PipelineDeviceAssignment select_pipeline_devices(
     std::vector<int> const&                  device_ids,
     std::function<std::uint64_t(int)> const& vram_for_device);
+
+// Check the preferred assignment and alternatives against the batch's live
+// VRAM budgets. Depth is the number of boundary slots actually allocated.
+PipelineDeviceAssignment select_pipeline_devices(
+    std::vector<int> const& device_ids, int k, int strength, int depth,
+    std::vector<PipelineStageTier> const& tiers);
 
 } // namespace pos2gpu

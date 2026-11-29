@@ -10,6 +10,7 @@
 
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/Cancel.hpp"
 #include "host/CpuPlotMemory.hpp"
 #include "host/GroupFile.hpp"
 #include "gpu/AsyncErrorLog.hpp"
@@ -172,6 +173,24 @@ bool file_safety(bool raw)
     if (!refuses_replacement()) return false;
     std::filesystem::remove(path);
     write();
+    // Cancel after the replacement has been flushed. The original file must
+    // keep its identity and the temporary file must be removed.
+    namespace io = group_grow::file_io;
+    io::Stat original{}, kept{};
+    if (io::inspect_link(path, &original, io::FileUse::ordinary)) return false;
+    auto const partial_prefix = path.filename().string() + ".partial.";
+    try {
+        pos2gpu::write_plot_file_parallel(path.string(), fragments, entry, 1, [&] {
+            for (auto const& file : std::filesystem::directory_iterator(dir))
+                if (file.path().filename().string().starts_with(partial_prefix) &&
+                    file.file_size() == std::filesystem::file_size(path))
+                    throw pos2gpu::PlotInterrupted{};
+        });
+        return false;
+    } catch (pos2gpu::PlotInterrupted const&) {}
+    if (io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
+    for (auto const& file : std::filesystem::directory_iterator(dir))
+        if (file.path().filename().string().starts_with(partial_prefix)) return false;
     std::ifstream in(victim);
     std::string sentinel; std::getline(in, sentinel);
     if (sentinel != "preserve me" || std::filesystem::is_symlink(path)) return false;
@@ -184,7 +203,6 @@ bool file_safety(bool raw)
     if (pos2gpu::plot_file_matches(path.string(), wrong)) return false;
     // Grow keeps this native lock across a publication rename. A competing
     // ordinary writer must preserve the file while another handle owns it.
-    namespace io = group_grow::file_io;
     int const held = io::open_file(path, io::read_only | io::close_on_exec | io::no_follow, 0600, io::FileUse::ordinary);
     if (held < 0) return false;
     bool refused = false;

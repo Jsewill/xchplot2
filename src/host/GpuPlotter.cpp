@@ -1,6 +1,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/GpuPlotter.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/Cancel.hpp"
 #include "host/GroupFarmMetadata.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/PlotFileWriterParallel.hpp"
@@ -57,6 +58,7 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
     entry.out_name = filename;
     validate_batch_entry(entry);
     group_grow::require_unmanaged_group_output(full_path);
+    check_plot_cancelled();
     std::filesystem::create_directories(output_dir);
 
     // Either path produces a vector of ProofFragments we pass to the writer
@@ -93,7 +95,7 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
                                               cpu_fragments.size());
     }
 
-    write_plot_file_parallel(full_path.string(), fragments, entry);
+    write_plot_file_parallel(full_path.string(), fragments, entry, 0, check_plot_cancelled);
 
     return full_path.string();
 }

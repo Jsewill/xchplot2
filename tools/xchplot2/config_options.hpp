@@ -78,7 +78,7 @@ constexpr Rule rules[] = {
     {"full", "verify", Value::flag}, {"keep compute-only", "bench", Value::flag},
     {"replot discover-farm extend update allow-missing plan-only", farm, Value::flag},
     {"metadata-only assess-jobs inventory calibrate revalidate upgrade-job", "plan", Value::flag},
-    {"cancel-update", "fill", Value::flag}, {"policy-only", "plan fill resume", Value::flag},
+    {"cancel-update", "fill", Value::flag}, {"policy-only", farm_control, Value::flag},
     {"status watch inspect live", "plan fill status", Value::flag},
     {"start", "compute.create", Value::flag}, {"background", "compute.join", Value::flag},
     {"harvester-log relocate", farm, Value::text},
