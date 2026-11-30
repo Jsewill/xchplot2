@@ -1,6 +1,7 @@
 # Reference producer fanout is scoped per task, and inherited by its children.
 # The upstream checkout and single-member batch producer keep their behavior.
 include_guard(GLOBAL)
+include("${CMAKE_CURRENT_LIST_DIR}/PatchedHeaders.cmake")
 function(pos2_worker_prepare upstream_dir output_include)
     set(worker_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-worker")
     # Grouped generation, workers and parity targets share this overlay. Build
@@ -14,32 +15,13 @@ function(pos2_worker_prepare upstream_dir output_include)
         return()
     endif()
     get_filename_component(repo_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
-    # Relative AES includes need the complete platform-patched header tree,
-    # matching the ordinary plotter's ARM overlay.
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        file(COPY "${upstream_dir}/src/" DESTINATION "${worker_dir}")
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-            "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-            "${GIT_EXECUTABLE}" apply --ignore-space-change "${repo_dir}/contrib/pos2-arm-cuda.patch"
-            WORKING_DIRECTORY "${worker_dir}" COMMAND_ERROR_IS_FATAL ANY)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${repo_dir}/contrib/pos2-arm-cuda.patch")
-    endif()
-    foreach(header plot/Plotter.hpp plot/PlotLayout.hpp plot/TableConstructorGeneric.hpp plot/RadixSort.hpp
-                   common/ParallelForRange.hpp common/thread.hpp)
-        configure_file("${upstream_dir}/src/${header}" "${worker_dir}/${header}" COPYONLY)
-    endforeach()
+    xchplot2_patch_headers("${upstream_dir}/src" "${worker_dir}"
+        HEADERS plot/Plotter.hpp plot/PlotLayout.hpp plot/TableConstructorGeneric.hpp plot/RadixSort.hpp
+                common/ParallelForRange.hpp common/thread.hpp
+        ARM_PATCH "${repo_dir}/contrib/pos2-arm-cuda.patch"
+        PATCHES "${repo_dir}/contrib/pos2-plotter-output-move.patch" "${repo_dir}/contrib/pos2-worker-thread-limit.patch")
     configure_file("${repo_dir}/src/host/ComputeThreads.hpp"
         "${worker_dir}/common/grow-worker-threads.hpp" COPYONLY)
-    foreach(patch pos2-plotter-output-move.patch pos2-worker-thread-limit.patch)
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-            "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-            "${GIT_EXECUTABLE}" apply --ignore-space-change
-            "${repo_dir}/contrib/${patch}"
-            WORKING_DIRECTORY "${worker_dir}" COMMAND_ERROR_IS_FATAL ANY)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${repo_dir}/contrib/${patch}")
-    endforeach()
     set_property(DIRECTORY PROPERTY XCHPLOT2_WORKER_UPSTREAM "${upstream_dir}")
     set(${output_include} "${worker_dir}" PARENT_SCOPE)
 endfunction()
