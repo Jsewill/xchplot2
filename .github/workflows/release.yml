@@ -291,14 +291,15 @@ jobs:
           $rustVersion = (Get-Content -Raw ci/release/rust-toolchain).Trim()
           rustup toolchain install $rustVersion --profile minimal
           rustup default $rustVersion
+          (Join-Path $env:GITHUB_WORKSPACE 'build/windows-cargo-tools/bin') >> $env:GITHUB_PATH
       - uses: actions/cache@v6
         id: cargo-about
         with:
-          path: ~/.cargo/bin/cargo-about.exe
+          path: build/windows-cargo-tools/bin/cargo-about.exe
           key: windows-${{ matrix.arch }}-cargo-about-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('ci/release/rust-toolchain') }}
       - name: Install release notice generator
         if: steps.cargo-about.outputs.cache-hit != 'true'
-        run: cargo install --locked --features cli cargo-about --version $env:CARGO_ABOUT_VERSION
+        run: cargo install --root build/windows-cargo-tools --locked --features cli cargo-about --version $env:CARGO_ABOUT_VERSION
       - name: Check the cached Windows tools
         if: needs.changes.outputs.toolchain_only == 'true'
         run: |
