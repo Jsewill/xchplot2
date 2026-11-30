@@ -1617,14 +1617,22 @@ def check(binary, root, service_manager=False):
             # finished. The new executor announces readiness after the handoff.
             until(lambda: f"Worker listening on port {test_port}:" in selected.log.read_text(encoding="utf-8"))
             own = status("setup-worker", "--worker", address)
-            assert own["pool_id"] == second_pool and own["workers"][0]["capacity"]["cpus"] == 1, own
-            assert own["workers"][0]["broker_limit"] == 5, own
-            assert 0 < own["workers"][0]["capacity"]["host_bytes"] <= 512 << 20
-            assert own["workers"][0]["capacity"]["slots"] == 2
-            assert json.loads(run("setup-worker", "pause", "--worker", address, "--json").stdout)["workers"][0]["admission"] == "paused"
-            assert json.loads(run("setup-worker", "resume", "--worker", address, "--pool", second_pool[:12], "--json").stdout)["workers"][0]["admission"] == "accepting"
+            worker = own["workers"][0]
+            assert own["pool_id"] == worker["pool_id"] == second_pool and worker["broker_limit"] == 5, own
+            # The enrolled limits cap the CLI offer. CPU and RAM available for
+            # new tasks can fall further while other software uses the machine.
+            partition = worker["hardware"]["partition"]
+            assert (partition["cpus"], partition["slots"], partition["host_bytes"]) == (1, 2, 512 << 20), worker
+            assert all(0 <= worker["capacity"][resource] <= partition[resource] for resource in ("cpus", "slots", "host_bytes")), worker
+            paused = json.loads(run("setup-worker", "pause", "--worker", address, "--json").stdout)["workers"][0]
+            assert (paused["admission"], paused["hold_reason"]) == ("paused", "operator-control"), paused
+            resumed = json.loads(run("setup-worker", "resume", "--worker", address, "--pool", second_pool[:12], "--json").stdout)["workers"][0]
             assert "not lending to that pool" in run("setup-worker", "leave", "--pool", first_pool).stdout
-            assert status("setup-worker", "--worker", address)["workers"][0]["admission"] == "accepting"
+            for observation in (resumed, status("setup-worker", "--worker", address)["workers"][0]):
+                assert observation["pool_id"] == second_pool
+                assert (observation["admission"], observation.get("hold_reason")) in {
+                    ("accepting", None), ("paused", "resource-availability")
+                }, observation
         finally:
             selected.stop()
         run("setup-worker", "join", "--background", "--pool", first_pool[:12], env=environment)
