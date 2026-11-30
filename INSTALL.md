@@ -454,6 +454,18 @@ including the W5700 and RX 5700 series):
 For NVIDIA cross-builds use `scripts/build-container.sh --gpu nvidia --cuda-arch '61;86'`.
 The helper selects a compatible toolkit for the oldest selected architecture.
 
+### Radeon RX 6700 XT on Linux
+
+The RX 6700 XT (`gfx1031`) is outside AMD's [Linux ROCm 7.1.1 Radeon support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.1.1/docs/compatibility/compatibilityrad/native_linux/native_linux_compatibility.html).
+With the x86-64 release and Linux `7.2.15-1-omarchy`, a k=28 single-member
+batch can abort during a device-to-host transfer. The kernel journal reports
+an `amdgpu` page fault on `SDMA0`. The upstream driver report also describes
+silent corruption with small pinned transfers. On that combination, prefix
+the plotting command with `HSA_ENABLE_SDMA=0` to use ROCr's kernel copy path
+for that process. Verify the resulting file with `xchplot2 verify FILE --full`.
+See the [ROCr transfer setting](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.1/api-reference/environment_variables.html)
+and the [upstream Radeon driver report](https://github.com/ROCm/rocm-systems/issues/16406).
+
 ## Windows
 
 WSL2 uses the Linux build. Install the vendor's Windows driver and follow
@@ -533,10 +545,9 @@ and supplies its missing Windows Level Zero build/install handling.
 LLVM 20 matches HIP SDK 6.4.2's compiler. The package includes compiler
 libraries; the AMD graphics driver supplies the HIP runtime, following
 [AMD's deployment guidance](https://rocm.docs.amd.com/projects/install-on-windows/en/docs-6.4.2/conceptual/deployment-guidelines.html).
-The RX 6700 XT (`gfx1031`) is listed for
+AMD lists the RX 6700 XT (`gfx1031`) for
 [Windows HIP runtime support](https://rocm.docs.amd.com/projects/install-on-windows/en/docs-6.4.2/reference/system-requirements.html).
-Its plotting path still needs hardware qualification. Extra ROCm math
-libraries are not required.
+The HIP runtime and bundled compiler libraries cover xchplot2's AMD dependencies.
 
 Intel uses Level Zero; support depends on the GPU and its graphics driver.
 See [binary release checks](CONTRIBUTING.md#binary-releases) for the developer

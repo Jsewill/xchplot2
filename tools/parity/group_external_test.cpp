@@ -2205,7 +2205,7 @@ void contribution_inputs(fs::path const& root, std::vector<std::vector<uint64_t>
         {
             size_t last = first;
             while (last < raw[member].size() && raw[member][last] < (chunk + 1) * range) ++last;
-            FragmentRegion const region(std::span(raw[member]).subspan(first, last - first));
+            FragmentRegion const region{std::span(raw[member]).subspan(first, last - first)};
             auto bytes = codec.encode(chunk, {}, 0, {&region, 1});
             encoded[member].emplace_back(bytes.begin(), bytes.end()); first = last;
         }

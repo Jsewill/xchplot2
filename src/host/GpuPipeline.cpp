@@ -83,7 +83,25 @@ struct StreamingStats {
     size_t cap  = 0;   // 0 = no cap
     size_t live = 0;
     size_t peak = 0;
-    std::unordered_map<void*, size_t> sizes;
+    std::map<void*, size_t> sizes;
+    // On discrete Level Zero the driver can retain freed USM allocations
+    // across phases. Tiny, Pinned and Minimal share one device workspace so
+    // that the retained bytes cannot accumulate above the admitted peak.
+    unsigned char* workspace = nullptr;
+    size_t workspace_bytes = 0;
+
+    void* workspace_region(size_t bytes) const
+    {
+        // All live spans belong to this allocation. First-fit coalesces gaps
+        // implicitly as each phase releases its columns.
+        size_t offset = 0;
+        for (auto const& [ptr, length] : sizes) {
+            size_t const next = static_cast<unsigned char*>(ptr) - workspace;
+            if (offset <= next && bytes <= next - offset) break;
+            offset = (next + length + 255) & ~size_t(255);
+        }
+        return offset <= workspace_bytes && bytes <= workspace_bytes - offset ? workspace + offset : nullptr;
+    }
     // Per-plot OWNED pinned-host allocations (h_xs, h_t1_meta when not
     // caller-provided, sort staging, ...). Tracked separately from the
     // device map: they don't count toward the VRAM cap, but they must
@@ -101,9 +119,13 @@ struct StreamingStats {
     // succeeded), this dtor releases the still-live device and pinned-
     // host buffers instead of leaking them across batch iterations.
     ~StreamingStats() {
-        for (auto const& [ptr, bytes] : sizes)
-            release_gpu_memory("streaming device allocation", bytes, &GpuCleanupCharges::device,
-                [owned = ptr] { sycl::free(owned, sycl_backend::queue()); });
+        if (workspace)
+            release_gpu_memory("streaming device workspace", workspace_bytes, &GpuCleanupCharges::device,
+                [&] { sycl::free(workspace, sycl_backend::queue()); });
+        else
+            for (auto const& [ptr, bytes] : sizes)
+                release_gpu_memory("streaming device allocation", bytes, &GpuCleanupCharges::device,
+                    [owned = ptr] { sycl::free(owned, sycl_backend::queue()); });
         for (auto const& [ptr, bytes] : host_ptrs)
             release_gpu_memory("streaming pinned allocation", bytes, &GpuCleanupCharges::host,
                 [owned = ptr] { sycl::free(pos2gpu::host_guard_disarm(owned, "~StreamingStats"), sycl_backend::queue()); });
@@ -151,7 +173,10 @@ inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reaso
             " + new=" + s_fmt_bytes(bytes) +
             " would exceed cap=" + s_fmt_bytes(s.cap));
     }
-    void* p = sycl_backend::malloc_device(bytes, sycl_backend::queue());
+    void* p = s.workspace ? s.workspace_region(bytes) : sycl_backend::malloc_device(bytes, sycl_backend::queue());
+    if (s.workspace && !p)
+        throw InsufficientVramError(std::string("streaming workspace exhausted at ") + s.phase + " allocating " +
+                                    reason + " (" + s_fmt_bytes(bytes) + " in " + s_fmt_bytes(s.workspace_bytes) + ")");
     if (!p) {
         throw std::runtime_error(
             std::string("sycl::malloc_device(") + reason + "): null — phase=" +
@@ -229,6 +254,18 @@ inline void s_free(StreamingStats& s, T*& ptr)
                 s.live / 1048576.0, s.peak / 1048576.0);
         }
     }
+    if (s.workspace) {
+        // The next allocation may reuse this exact span. A completed queue
+        // also surfaces lost-device errors before the address is recycled.
+        auto& q = sycl_backend::queue();
+        sycl_backend::finish_queue(q);
+        check_gpu_output();
+        if (s.sizes.empty()) {
+            auto* workspace = std::exchange(s.workspace, nullptr);
+            checked_gpu_free(s.workspace_bytes, &GpuCleanupCharges::device, [&] { sycl::free(workspace, q); });
+        }
+        return;
+    }
     checked_gpu_free(owned ? owned.mapped() : 0, &GpuCleanupCharges::device,
         [&] { sycl::free(raw, sycl_backend::queue()); });
 }
@@ -265,8 +302,13 @@ struct SyclSpillHostOps final : SpillHostOps {
     void copy_blocking(void* dst, void const* src, std::size_t bytes) override {
         // B580 (AdaptiveCpp 25.10, NEO 26.22) corrupts spill staging when
         // another D2H copy is in flight. Serialize at the shared boundary.
-        if (q->get_device().get_backend() == sycl::backend::level_zero) q->wait();
-        q->memcpy(dst, src, bytes).wait();
+        if (q->get_device().get_backend() == sycl::backend::level_zero) {
+            sycl_backend::finish_queue(*q);
+            check_gpu_output();
+        }
+        auto event = q->memcpy(dst, src, bytes);
+        sycl_backend::finish_copy(*q, event);
+        check_gpu_output();
     }
 };
 
@@ -940,6 +982,21 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         scratch.twophase_budget_bytes, vram_scratch_budget(available, base, buffer)));
     size_t const limit = base + buffer;
     stats.cap = stats.cap ? std::min(stats.cap, limit) : limit;
+
+    auto const device = q.get_device();
+    if ((scratch.tiny_mode || scratch.gather_tile_count > 1) && !scratch.t3_sort_full_cap &&
+        device.get_backend() == sycl::backend::level_zero &&
+        !device.get_info<sycl::info::device::host_unified_memory>() &&
+        base <= device.get_info<sycl::info::device::max_mem_alloc_size>()) {
+        stats.workspace_bytes = base;
+        stats.workspace = sycl_backend::try_device_allocation(q, [&] { return sycl::malloc_device<unsigned char>(base, q); });
+        if (!stats.workspace) {
+            InsufficientVramError error("could not allocate streaming device workspace of " + s_fmt_bytes(base));
+            error.required_bytes = base;
+            error.free_bytes = available;
+            throw error;
+        }
+    }
 
     // ---- per-phase wall-time profiling ----
     // Identical shape to the pool path (run_gpu_pipeline above); the
@@ -2382,8 +2439,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // but T1 only has one gather stream (meta) so it's 2 passes here.
     // d_t1_keys_merged is now declared at function top (Phase 2.2 split prep).
     uint32_t* d_t1_merged_vals  = nullptr;
-    s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
+    // The permutation survives the key park and the following metadata gather.
     s_malloc(stats, d_t1_merged_vals, cap * sizeof(uint32_t), "d_t1_merged_vals");
+    s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
 
     if (!t1_match_sliced) {
         launch_merge_pairs_stable_2way_u32_u32(
@@ -3490,8 +3548,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // d_t2_keys_merged: merged sorted MI for T3 (declared at function top).
     uint32_t* d_merged_vals    = nullptr;   // merged sorted src indices.
-    s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
+    // The permutation survives the key park and the following metadata gather.
     s_malloc(stats, d_merged_vals,    cap * sizeof(uint32_t), "d_merged_vals");
+    s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
 
     if (!t1_match_sliced) {
         launch_merge_pairs_stable_2way_u32_u32(

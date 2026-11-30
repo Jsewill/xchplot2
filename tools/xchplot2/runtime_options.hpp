@@ -56,7 +56,7 @@ inline constexpr char plot_runtime_help[] =
     "  --phase-timing on|off     report detailed phase timings\n"
     "  --gpu-trace on|off        trace GPU allocations and kernel diagnostics\n";
 inline constexpr char batch_tuning_help[] =
-    "  --check-vram on|off       check measured VRAM for independent workers (on for work-queue bench)\n"
+    "  --check-vram on|off       assert the dedicated GPU memory budget (on for work-queue GPU benchmarks)\n"
     "  --host-guard on|off       check pinned allocations with guard regions\n"
     "  --reserve-ram SIZE        reserve host RAM for other work\n"
     "  --sycl-cpu-test on|off    exercise the SYCL kernels on a CPU for backend qualification\n"

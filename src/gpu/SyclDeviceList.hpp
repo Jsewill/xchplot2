@@ -13,7 +13,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pos2gpu {
@@ -23,7 +25,7 @@ struct GpuDeviceInfo {
     std::string   name;
     std::string   backend;          // "cuda" / "hip" / "level_zero" / "opencl" / "?"
     bool          is_cuda_backend;  // true iff backend == sycl::backend::cuda
-    bool          host_unified_memory; // device shares the host memory system
+    std::optional<bool> host_unified_memory; // unknown when the driver cannot identify its memory domain
     std::uint64_t vram_bytes;
     unsigned      cu_count;         // max_compute_units
     bool          auto_dispatchable; // chosen by --devices gpu/all with a working memory probe
@@ -54,5 +56,6 @@ int default_gpu_device();
 // physical resource; they are not evidence of isolated GPU capacity.
 std::string gpu_physical_identity(int device_id);
 std::string gpu_pci_identity(std::array<unsigned, 4> const& address);
+std::optional<bool> native_gpu_unified_memory(std::string_view backend, std::string const& pci);
 
 } // namespace pos2gpu

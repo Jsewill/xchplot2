@@ -322,6 +322,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $python = (Get-Command python.exe).Source
+          # The Actions work volume can use ReFS. Grouped plotting needs local NTFS.
+          $scratch = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           foreach ($name in 'LIB', 'LIBPATH', 'INCLUDE', 'VCINSTALLDIR', 'VCToolsInstallDir', 'VCToolsRedistDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'UCRTVersion', 'UniversalCRTSdkDir') {
               [Environment]::SetEnvironmentVariable($name, $null, 'Process')
@@ -337,7 +339,7 @@ jobs:
               [Environment]::SetEnvironmentVariable($name, $null, 'Process')
           }
           try {
-              & $python scripts/test/release.py $archive --scratch $env:RUNNER_TEMP `
+              & $python scripts/test/release.py $archive --scratch $scratch `
                   --sycl-probe build/release-windows/tools/sanity/hellosycl.exe
           } finally {
               if ($hip) { Rename-Item "$hip-hidden" (Split-Path $hip -Leaf) }

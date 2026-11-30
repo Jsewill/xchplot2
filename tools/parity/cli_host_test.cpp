@@ -481,7 +481,7 @@ int main(int argc, char** argv)
         bytes_report.find("627974652dff\"}") != std::string::npos);
 #endif
 
-    assert(pos2gpu::plot_runtime_options().check_vram == true);
+    assert(last_options.check_vram_by_default && !pos2gpu::plot_runtime_options().check_vram.has_value());
     assert(cli({"bench", "--check-vram", "off", "--config", config.string(), "--out", dir.string()}) == 0);
     assert(pos2gpu::plot_runtime_options().check_vram == false);
     for (auto const& fields : {"-1 2 0 0 gplot-v2", "19 2 0 0 gplot-v2", "30 2 0 0 gplot-v2",

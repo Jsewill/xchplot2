@@ -1,6 +1,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/ComputeWorker.hpp"
+#include "host/SharedSnapshot.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/GroupHardwareTelemetry.hpp"
 #include "host/GroupHarvesterProfile.hpp"
@@ -1151,7 +1152,7 @@ struct WorkerService::Impl
     uint32_t independent_k_mask = 0;
     std::map<GpuShape, std::vector<GpuProducerPreflight>> gpu_tiers;
     struct NativeGpuOffer { uint64_t bytes = 0; GpuProfiles profiles; };
-    std::atomic<std::shared_ptr<NativeGpuOffer const>> native_gpu;
+    SharedSnapshot<NativeGpuOffer const> native_gpu;
     bool sample_gpu = false; // jobs_mutex
     Clock::time_point next_gpu_sample{}; // jobs_mutex
     struct Recovery {
@@ -1161,7 +1162,7 @@ struct WorkerService::Impl
         uint64_t next_upgrade = UINT64_MAX;
         worker_gpu::Profiles<uint64_t> minimum_owning{};
     };
-    std::atomic<std::shared_ptr<Recovery const>> gpu_recovery;
+    SharedSnapshot<Recovery const> gpu_recovery;
     pos2gpu::GpuDeviceInfo gpu_identity;
     bool distinct_gpu = false;
     uint64_t probe_host_bytes = 0;

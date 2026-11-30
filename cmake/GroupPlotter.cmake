@@ -47,7 +47,7 @@ function(pos2_grow_identity target upstream_dir)
     endif()
     if(grow_NETWORK OR XCHPLOT2_BUILD_GROUP_POOL)
         foreach(name ComputeAddress.hpp ComputeNetwork.hpp ComputeNetwork.cpp ComputePool.hpp ComputePool.cpp
-                     ComputeWorker.hpp ComputeWorker.cpp ComputeCompatibility.cpp NumaTopology.hpp NumaTopology.cpp GroupRemoteCodec.hpp GroupFarmComputeResources.hpp)
+                     ComputeWorker.hpp ComputeWorker.cpp ComputeCompatibility.cpp SharedSnapshot.hpp NumaTopology.hpp NumaTopology.cpp GroupRemoteCodec.hpp GroupFarmComputeResources.hpp)
             list(APPEND local_sources "${host_dir}/${name}")
         endforeach()
         list(APPEND local_sources "${repo_dir}/cmake/ComputePool.cmake")

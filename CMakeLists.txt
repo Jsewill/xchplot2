@@ -973,6 +973,27 @@ else()
     endif()
 endif()
 target_include_directories(pos2_gpu PRIVATE ${_xchplot2_cuda_include})
+
+# Keep native SDK headers out of the SYCL translation units. Both probes are optional.
+target_sources(pos2_gpu PRIVATE src/gpu/NativeGpuMemory.cpp)
+find_path(XCHPLOT2_MEMORY_CUDA_INCLUDE cuda.h HINTS ${CUDAToolkit_INCLUDE_DIRS} ENV CUDA_PATH
+    PATHS /usr/local/cuda /opt/cuda PATH_SUFFIXES include)
+if(XCHPLOT2_MEMORY_CUDA_INCLUDE)
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${XCHPLOT2_MEMORY_CUDA_INCLUDE}")
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS XCHPLOT2_MEMORY_CUDA=1)
+endif()
+find_path(XCHPLOT2_MEMORY_HIP_INCLUDE hip/hip_runtime_api.h
+    HINTS ${XCHPLOT2_HIP_RUNTIME_H} ${XCHPLOT2_WINDOWS_HIP_INCLUDE} ENV HIP_PATH ENV ROCM_PATH
+    PATHS /opt/rocm PATH_SUFFIXES include)
+if(XCHPLOT2_MEMORY_HIP_INCLUDE)
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${XCHPLOT2_MEMORY_HIP_INCLUDE}")
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS XCHPLOT2_MEMORY_HIP=1 __HIP_PLATFORM_AMD__=1)
+endif()
+
 if(XCHPLOT2_BUILD_CUDA)
     # OBJECT lib doesn't inherit pos2_gpu's PUBLIC includes via
     # $<TARGET_OBJECTS:> (only the .o files travel), so propagate the
@@ -1737,19 +1758,6 @@ set_target_properties(hellosycl PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/sanity")
 
 add_executable(gpu_ci_info tools/sanity/gpu_ci_info.cpp)
-find_path(XCHPLOT2_GPU_CI_CUDA_INCLUDE cuda.h HINTS ${CUDAToolkit_INCLUDE_DIRS} ENV CUDA_PATH
-    PATHS /usr/local/cuda /opt/cuda PATH_SUFFIXES include)
-if(XCHPLOT2_GPU_CI_CUDA_INCLUDE)
-    target_include_directories(gpu_ci_info PRIVATE "${XCHPLOT2_GPU_CI_CUDA_INCLUDE}")
-    target_compile_definitions(gpu_ci_info PRIVATE XCHPLOT2_GPU_CI_CUDA=1)
-endif()
-find_path(XCHPLOT2_GPU_CI_HIP_INCLUDE hip/hip_runtime_api.h
-    HINTS ${XCHPLOT2_HIP_RUNTIME_H} ${XCHPLOT2_WINDOWS_HIP_INCLUDE} ENV HIP_PATH ENV ROCM_PATH
-    PATHS /opt/rocm PATH_SUFFIXES include)
-if(XCHPLOT2_GPU_CI_HIP_INCLUDE)
-    target_include_directories(gpu_ci_info PRIVATE "${XCHPLOT2_GPU_CI_HIP_INCLUDE}")
-    target_compile_definitions(gpu_ci_info PRIVATE XCHPLOT2_GPU_CI_HIP=1 __HIP_PLATFORM_AMD__=1)
-endif()
 if(XCHPLOT2_BUILD_CUDA)
     target_sources(gpu_ci_info PRIVATE $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
 endif()

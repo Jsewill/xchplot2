@@ -67,8 +67,10 @@ InsufficientVramError pool_allocation_error(size_t bytes, char const* what,
 {
     InsufficientVramError error(
         std::string("sycl::malloc_device(") + what + ", " + fmt_alloc_bytes(bytes) + ") " + detail +
-        ". Likely transient OOM — check for other GPU consumers, or set "
-        "--max-vram lower if VRAM is shared with a display/compositor.");
+        (is_cpu_device(sycl_backend::current_device_id())
+            ? ". The SYCL CPU worker allocates its device buffers in host RAM. Check available host memory."
+            : ". Likely transient OOM — check for other GPU consumers, or set "
+              "--max-vram lower if VRAM is shared with a display/compositor."));
     error.required_bytes = bytes;
     error.from_allocation = true;
     return error;
@@ -753,7 +755,7 @@ struct ProbeTarget {
     int           ordinal = 0;   // index within that runtime, not the SYCL index
     std::uint64_t global_mem = 0;  // the device's own global_mem_size, for
                                    // sanity-checking whatever the runtime says
-    bool          host_unified_memory = false;
+    std::optional<bool> host_unified_memory;
     std::optional<sycl::device> opencl;
 };
 
@@ -808,6 +810,8 @@ ProbeTarget probe_target_for(int device_ordinal)
 #ifdef _WIN32
                     if (rt == ProbeRuntime::Hip && !retained_hip_runtime()) return {};
 #endif
+                    t.host_unified_memory = native_gpu_unified_memory(
+                        sycl_backend::backend_name(backend), gpu_physical_identity(int(idx)));
                 }
                 t.runtime = rt;
                 t.ordinal = rank;
@@ -856,23 +860,16 @@ bool device_memory_probe(int device_ordinal,
                          size_t& total_bytes,
                          bool    physical_space)
 {
-    // The CPU device is the host. Ask the host.
-    //
-    // This branch did not exist, and the CUDA probe below folds every negative
-    // ordinal onto GPU 0 (`device_ordinal < 0 ? 0 : device_ordinal`). That is
-    // correct for kDefaultGpuId (-1), which really does mean "GPU 0" — but it
-    // also swallowed kCpuDeviceId (-2), so the CPU device sized its streaming
-    // tier against the GPU's free VRAM and logged "vram: peak N of 17690 free"
-    // on a host with 125 GB of RAM. Nothing shipped on top of it yet; the
-    // --cpu-workers RAM gate is about to, so it has to be right first.
-    if (is_cpu_device(device_ordinal)) {
-        return host_memory_probe(free_bytes, total_bytes);
-    }
+    // The CPU's host headroom admits work. Its fluctuations include all host
+    // processes and the file cache, so they cannot measure a device peak.
+    if (is_cpu_device(device_ordinal))
+        return !physical_space && host_memory_probe(free_bytes, total_bytes);
 
     // Ask only the runtime that actually owns this device. Asking both and
     // taking the first answer is what let the AMD probe speak for an Intel
     // card; see probe_target_for().
     ProbeTarget const target = probe_target_for(device_ordinal);
+    if (physical_space && !target.opencl && target.host_unified_memory.value_or(true)) return false;
 
 #ifdef XCHPLOT2_HAVE_CUB
     if (target.runtime == ProbeRuntime::Cuda) {
@@ -893,7 +890,7 @@ bool device_memory_probe(int device_ordinal,
     if (target.opencl)
         return sycl_backend::opencl_memory_probe(*target.opencl, free_bytes, total_bytes, physical_space);
     if (target.runtime == ProbeRuntime::LevelZero)
-        return sysman_memory_reading(target.ordinal, target.global_mem, target.host_unified_memory,
+        return sysman_memory_reading(target.ordinal, target.global_mem, *target.host_unified_memory,
                                      physical_space, free_bytes, total_bytes);
     return false;
 }

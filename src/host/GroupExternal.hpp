@@ -773,10 +773,9 @@ template<class Output> inline void ExternalEngine::put_segment(Output& out, Segm
 }
 inline ExternalEngine::Segment ExternalEngine::get_segment(std::istream& in, bool durable)
 {
-    Segment result;
-    auto const legacy = external_detail::get<LegacySegment>(in);
-    std::memcpy(static_cast<LegacySegment*>(&result), &legacy, sizeof(legacy));
-    if (durable) result.identity = external_detail::get_native_identity(in); return result;
+    Segment result{external_detail::get<LegacySegment>(in), {}};
+    if (durable) result.identity = external_detail::get_native_identity(in);
+    return result;
 }
 
 inline std::string ExternalEngine::bound_path(std::string const& saved, std::span<ConstructionPathBinding const> path_bindings, bool storing)

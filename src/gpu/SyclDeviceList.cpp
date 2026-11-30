@@ -297,7 +297,6 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
         info.id              = i;
         info.name            = d.get_info<sycl::info::device::name>();
         info.vram_bytes      = d.get_info<sycl::info::device::global_mem_size>();
-        info.host_unified_memory = d.get_info<sycl::info::device::host_unified_memory>();
         info.cu_count        = static_cast<unsigned>(
                                    d.get_info<sycl::info::device::max_compute_units>());
         info.requires_explicit_index = requires_explicit_index(d);
@@ -310,10 +309,15 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
 #endif
         info.backend = sycl_backend::backend_name(d.get_backend());
         info.is_cuda_backend = d.get_backend() == sycl::backend::cuda;
-        if (d.get_backend() == sycl::backend::ocl) {
+        if (d.get_backend() == sycl::backend::cuda || d.get_backend() == sycl::backend::hip) {
+            info.host_unified_memory = native_gpu_unified_memory(info.backend, info.physical_identity);
+        } else if (d.get_backend() == sycl::backend::level_zero) {
+            info.host_unified_memory = d.get_info<sycl::info::device::host_unified_memory>();
+        } else if (d.get_backend() == sycl::backend::ocl) {
             if (auto reason = sycl_backend::opencl_plotting_error(d)) info.plotting_error = reason;
 #if __has_include(<CL/cl.h>)
-            info.host_unified_memory = opencl_device(d).unified;
+            auto const cl = opencl_device(d);
+            if (cl.domain_known) info.host_unified_memory = cl.unified;
 #endif
         }
         out.push_back(std::move(info));

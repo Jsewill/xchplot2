@@ -302,10 +302,17 @@ with os.add_dll_directory(str(directory)) if os.name == "nt" else contextlib.nul
         reference = (work / "reference.gplot").read_bytes()
         assert (work / "cpu.gplot").read_bytes() == reference, "CPU batch differs from single plot"
         manifest.write_text(f"18 2 0 0 gplot-v2 {group_id} {memo} . sycl.gplot\n")
-        subprocess.run([binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
-                        "--no-progress", "--sycl-cpu-test", "on", "--config", os.devnull],
-                       cwd=work, env=dict(os.environ, ACPP_VISIBILITY_MASK="omp"),
-                       check=True, timeout=180)
+        sycl_batch = [binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
+                      "--no-progress", "--verbose", "--sycl-cpu-test", "on", "--config", os.devnull]
+        env = dict(os.environ, ACPP_VISIBILITY_MASK="omp")
+        strict = subprocess.run([*sycl_batch, "--check-vram", "on"], cwd=work, env=env,
+                                capture_output=True, timeout=180)
+        assert strict.returncode and b"The SYCL CPU worker uses host RAM" in strict.stderr, strict.stderr
+        assert not (work / "sycl.gplot").exists()
+        result = subprocess.run(sycl_batch, cwd=work, env=env, stderr=subprocess.PIPE, timeout=180)
+        sys.stderr.buffer.write(result.stderr)
+        result.check_returncode()
+        assert b"ram: peak" not in result.stderr, "SYCL CPU host RAM was reported as a device-memory peak"
         assert (work / "sycl.gplot").read_bytes() == reference, "SYCL plot differs from CPU reference"
         if os.name == "nt":
             assert (package / "licenses/microsoft-runtime.txt").stat().st_size > 0

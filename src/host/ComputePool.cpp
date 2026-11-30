@@ -1,4 +1,5 @@
 #include "host/ComputePool.hpp"
+#include "host/SharedSnapshot.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/PlotParameters.hpp"
@@ -218,7 +219,7 @@ struct BrokerClient::Connections
     {
         std::atomic<bool> routes{true}, backlog{true}, gpu_recovery{true}, finite{true}, paths{true}, tier_profiles{true}, publication{true};
     };
-    std::atomic<std::shared_ptr<GenerationApi>> generation_api{std::make_shared<GenerationApi>()};
+    SharedSnapshot<GenerationApi> generation_api{std::make_shared<GenerationApi>()};
     explicit Connections(Endpoint route, TlsOptions value, std::shared_ptr<Channels> budget) :
         channels(std::move(budget)), creator_tls(std::move(value)), endpoint(std::move(route))
     {

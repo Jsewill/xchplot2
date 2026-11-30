@@ -134,33 +134,10 @@ struct BatchResult {
 //                       The default allows fewer CPU workers beside GPUs, which also
 //                       use host CPU for compression. Each live CPU member needs
 //                       its own table allocation, independently of the GPU tier.
-//   streaming_tier    — optional manual override for the streaming
-//                       pipeline tier (when the GPU pool doesn't fit).
-//                       Accepted values: "plain" (~7.24 GB floor at k=28,
-//                       ~10-15% faster), "compact" (~5.33 GB floor, fits
-//                       on tight 8 GB cards), "minimal" (~3.76 GB floor,
-//                       4 GB cards), "tiny" (~1.5 GB floor target, sub-
-//                       4 GB cards — scaffolding only as of this commit;
-//                       runs the minimal-tier path until tighter slicing
-//                       lands). Empty string = auto (pick the largest
-//                       tier that fits free VRAM). Set with --tier.
-//   shard_plot        — opt in to single-plot multi-GPU mode. Default
-//                       (false) keeps the existing work-queue dispatch:
-//                       N workers, one plot each, round-robin. With
-//                       shard_plot=true, the workers form a "team" and
-//                       run plots one at a time, each owning a shard
-//                       of every plot. Phase 1 scaffold lands the
-//                       option but only supports N=1 (no-op fall-through
-//                       to single-GPU); N > 1 throws a clear error
-//                       until later phases implement the real sharding.
-//                       See docs/multi-gpu-single-plot-*.md for the
-//                       design.
-//   shard_strategy    — partition strategy when shard_plot is on.
-//                       Reserved for the multi-GPU work; "bucket" is
-//                       the planned default (output-bucket partition
-//                       with distributed radix sort). "section_l" is
-//                       the alternative (input-section partition with
-//                       gather-sort-scatter). Ignored when N=1.
+//   streaming_tier    — select a streaming tier explicitly or admit the fastest
+//                       tier that fits the available device and host memory.
+//   shard_plot        — divide one member's tables among the selected GPUs.
+//   pipeline_plot     — divide member generation into stages on two or three GPUs.
 // Auto runs independent workers on the devices that fit. Cooperative
 // strategies require an explicit request.
 enum class BatchStrategy {
@@ -177,6 +154,7 @@ inline constexpr int kCpuWorkersMax  = -2;  // as many as fit in RAM, capped at 
 
 struct BatchOptions {
     bool verbose           = false;
+    bool check_vram_by_default = false; // Work-queue benchmarks check GPU workers.
     bool tui               = false;
     std::function<bool(group_grow::DashboardFrame)> display_progress;
     bool skip_existing     = false;

@@ -1321,8 +1321,8 @@ namespace {
 namespace {
 
 // Polls the driver's own free-VRAM counter for the life of a batch slice and
-// records the low-water mark, giving us the largest sampled device-wide
-// decrease in free memory, including allocations outside the s_malloc trace.
+// records the largest sampled decrease in free memory, including allocations
+// outside the s_malloc trace.
 //
 // This exists because the tier peak models are calibrated against that trace,
 // and the trace cannot see a raw sycl::malloc_device by construction. A
@@ -1333,14 +1333,12 @@ namespace {
 // the number the driver reports is the only check that cannot be fooled by an
 // allocation someone forgot to account for.
 //
-// Caveat: this counter cannot attribute memory to a process. Other processes
-// allocating mid-run inflate the delta; freeing memory can hide our peak.
-// Short-lived allocations between polls can also be missed. The check is fatal only under
-// --check-vram on (the default for bench)
-// and merely loud elsewhere.
+// Most counters are adapter-wide. Other processes can inflate or hide the
+// delta, and short-lived allocations between polls can be missed. Windows
+// HIP reports a process counter. Only a requested assertion fails the run.
 class VramWatchdog {
 public:
-    explicit VramWatchdog(int ordinal) : ordinal_(ordinal)
+    VramWatchdog(int ordinal, bool strict) : ordinal_(ordinal)
     {
         size_t f = 0;
         size_t t = 0;
@@ -1350,9 +1348,13 @@ public:
         // on an Arc B580). Under-reporting is the unsafe direction for a check
         // whose job is catching a tier that uses more than it declared.
         if (!device_memory_probe(ordinal_, f, t, /*physical_space=*/true)) {
-            if (pos2gpu::plot_runtime_options().check_vram.value_or(false))
-                throw InsufficientVramError("Memory assertion requires a measurable device memory counter; "
-                                            "shared host-memory readings cannot qualify GPU VRAM usage");
+            if (strict) {
+                if (is_cpu_device(ordinal_))
+                    throw InsufficientVramError("--check-vram on requires dedicated GPU memory. "
+                        "The SYCL CPU worker uses host RAM.");
+                throw InsufficientVramError("--check-vram on requires a measurable dedicated GPU memory counter. "
+                    "Use --check-vram off for a throughput run on this device.");
+            }
             return;
         }
         baseline_free_ = f;
@@ -1477,14 +1479,6 @@ BatchResult run_batch_slice(PendingPlots entries,
                (device_id <  0)            ? std::string("[batch]")     :
                ("[batch:gpu" + std::to_string(device_id) + "]");
     }();
-
-    // "vram" is a lie on the CPU device: its "device memory" IS host RAM, and
-    // the free figure behind it now comes from /proc/meminfo MemAvailable
-    // rather than a GPU (it used to come from GPU 0 — see device_memory_probe).
-    // The tier machinery below is otherwise identical for both, so only the
-    // noun changes.
-    char const* const mem_label =
-        is_cpu_device(device_id) ? "ram" : "vram";
 
     // ...but the progress line is the one thing here that is NOT this worker's.
     // Its counters are the whole batch's, so "s/plot avg" is the average across
@@ -1735,7 +1729,9 @@ BatchResult run_batch_slice(PendingPlots entries,
     // "free VRAM before we touched the card" and the peak covers the pool
     // allocation itself.
     sycl_backend::set_twophase_budget(sycl_backend::queue(), 0);
-    VramWatchdog vram(device_id);
+    auto const assertion = plot_runtime_options().check_vram;
+    VramWatchdog vram(device_id, assertion.value_or(false));
+    bool const check_vram = assertion.value_or(opts.check_vram_by_default && vram.available());
 
     // Free VRAM before we allocate anything. Both grants below are computed
     // against this, never against free-after-allocation — see the note in the
@@ -2566,8 +2562,8 @@ BatchResult run_batch_slice(PendingPlots entries,
                 ++producer_failed;
                 live_fail(live, worker_id, progress_prefix, opts, t_start);
                 std::fprintf(stderr,
-                    "%s plot %zu FAILED (GPU): %s\n",
-                    log_prefix.c_str(), index, e.what());
+                    "%s plot %zu FAILED (%s): %s\n",
+                    log_prefix.c_str(), index, is_cpu_device(device_id) ? "SYCL CPU" : "GPU", e.what());
                 if (!opts.continue_on_error) {
                     stop_claiming();
                     break;
@@ -2579,9 +2575,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                 auto ms = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - t_plot).count();
                 std::fprintf(stderr,
-                    "%s producer finished GPU for plot %zu in %.2f ms "
+                    "%s producer finished %s for plot %zu in %.2f ms "
                     "(T1=%lu T2=%lu T3=%lu)\n",
-                    log_prefix.c_str(), index, ms,
+                    log_prefix.c_str(), is_cpu_device(device_id) ? "SYCL CPU" : "GPU", index, ms,
                     (unsigned long)item.result.t1_count,
                     (unsigned long)item.result.t2_count,
                     (unsigned long)item.result.t3_count);
@@ -2608,11 +2604,11 @@ BatchResult run_batch_slice(PendingPlots entries,
     // stream_buffers_guard on every exit path (including the rethrows
     // above and the producer's catch).
 
-    // Compare the sampled device-wide decrease in free memory against the
-    // declared budget. On an idle GPU this can catch unaccounted raw
-    // sycl::malloc_device allocations that the allocation trace misses.
+    // Compare a completed slice with its allowance. An allocation or write
+    // failure already carries the cause and must keep its own exit status.
     vram.stop();
-    if (vram.available() && declared_base_bytes > 0) {
+    if (vram.available() && declared_base_bytes > 0 && !producer_failed && !plots_failed_consumer.load()
+        && !cancel_requested()) {
         uint64_t const held     = twophase_bytes_held();
         uint64_t const declared = declared_base_bytes + held + vram_safety_margin();
         uint64_t const peak     = vram.peak();
@@ -2620,10 +2616,10 @@ BatchResult run_batch_slice(PendingPlots entries,
 
         if (opts.verbose) {
             std::fprintf(stderr,
-                "%s %s: peak %.0f MiB of %.0f free "
+                "%s vram: peak %.0f MiB of %.0f free "
                 "(model %.0f + two-phase %.0f + margin %.0f = %.0f declared; "
-                "device-wide free-memory delta, min free %.0f MiB)\n",
-                log_prefix.c_str(), mem_label,
+                "driver free-memory delta, min free %.0f MiB)\n",
+                log_prefix.c_str(),
                 to_mib(peak), to_mib(vram.baseline()),
                 to_mib(declared_base_bytes), to_mib(held),
                 to_mib(vram_safety_margin()), to_mib(declared),
@@ -2640,12 +2636,12 @@ BatchResult run_batch_slice(PendingPlots entries,
         // bound.
         if (peak > 0 && declared_base_bytes > peak * 3 / 2) {
             std::fprintf(stderr,
-                "%s %s: WARNING — model declares %.0f MiB but the sampled "
-                "device-wide free-memory delta was %.0f MiB. An over-declared "
+                "%s vram: WARNING — model declares %.0f MiB but the sampled "
+                "driver free-memory delta was %.0f MiB. An over-declared "
                 "model can deny this path to cards that can run it. Repeat on "
                 "an idle GPU before reducing the model; other processes and "
                 "the polling interval can affect this measurement.\n",
-                log_prefix.c_str(), mem_label,
+                log_prefix.c_str(),
                 to_mib(declared_base_bytes), to_mib(peak));
         }
 
@@ -2653,21 +2649,15 @@ BatchResult run_batch_slice(PendingPlots entries,
         // regressions that overflow a card sized to exactly model + buffer.
         if (peak > declared) {
             std::fprintf(stderr,
-                "%s %s: ERROR — device-wide free-memory delta %.0f MiB exceeds "
-                "the %.0f MiB declared for this path by %.0f MiB, past the safety "
-                "margin (baseline free %.0f MiB, min free %.0f MiB). This can "
-                "indicate an unaccounted allocation or another process using "
-                "the GPU; the free-memory counter cannot distinguish them. "
-                "Check driver process-memory diagnostics and repeat on an idle "
-                "GPU before attributing this to the peak model. See the "
-                "two-phase budget notes in SyclBackend.hpp.\n",
-                log_prefix.c_str(), mem_label, to_mib(peak), to_mib(declared),
-                to_mib(peak - declared), to_mib(vram.baseline()),
+                "%s vram: %s — driver free memory fell by %.0f MiB, above the %.0f MiB "
+                "allowance (baseline %.0f MiB, minimum %.0f MiB). "
+                "Repeat on an idle GPU to check the allocation model.\n",
+                log_prefix.c_str(), check_vram ? "ERROR" : "WARNING", to_mib(peak),
+                to_mib(declared), to_mib(vram.baseline()),
                 to_mib(vram.baseline() - peak));
-            if (pos2gpu::plot_runtime_options().check_vram.value_or(false))
-            {
+            if (check_vram) {
                 throw std::runtime_error(
-                    "VRAM assertion failed: device-wide free-memory delta " +
+                    "VRAM assertion failed: driver free-memory delta " +
                     std::to_string(uint64_t(to_mib(peak))) + " MiB > declared " +
                     std::to_string(uint64_t(to_mib(declared))) + " MiB");
             }
