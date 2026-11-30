@@ -242,8 +242,12 @@ complete, xchplot2 publishes the requested name without copying the data or
 replacing an occupied file. On Linux filesystems without exclusive rename,
 group publication uses a hard link and a user extended attribute to recover
 the move after interruption. Use an owner-controlled or sticky output
-directory on such mounts. If the mount lacks these features, choose another
-destination before constructing the group.
+directory on such mounts. Linux NFS clients need server-managed file locks
+(`local_lock=none`). Keep the empty `.xchplot2.directory.lock` on the export
+and grant each writer account access to it. If a reader keeps a previous
+name open during growth, close that reader and resume the original command.
+If the mount lacks the required locking or publication features, run the
+writer on the storage server or choose another destination.
 `grow` also removes the final name while extending a file.
 Resume interrupted growth with `grow` on the original final path. Use the
 saved `fill` job to change its reserved outputs. Independent plot filenames

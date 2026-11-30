@@ -263,6 +263,7 @@ public:
     BatchResources batch_resources() const;
     std::vector<uint64_t> scratch_reserved_bytes() const;
     std::vector<uint64_t> scratch_peak_bytes() const;
+    int& publication_handle() { return fd_; }
     void confirm_identity();
     class PreparedInput;
     // Controller-thread preparation is separate from CPU append. The engine

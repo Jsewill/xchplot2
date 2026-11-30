@@ -453,6 +453,7 @@ size_t write_plot_file_parallel(
     if (io::inspect_fd(directory_lock.fd, &parent_identity))
         throw std::filesystem::filesystem_error("inspect plot publication directory", parent, {errno, std::generic_category()});
     auto check_parent = [&] {
+        if (directory_lock.fd >= 0) group_grow::check_farming_directory_lock(directory_lock.fd, directory_lock.sentinel);
         io::Stat named{};
         if (io::inspect_path(parent, &named) || !io::same_file(parent_identity, named))
             throw std::runtime_error("Plot publication directory changed: " + io::path_text(parent));

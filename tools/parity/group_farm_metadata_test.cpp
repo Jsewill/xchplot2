@@ -178,6 +178,7 @@ void recoverable_publication(fs::path const& directory)
 // A fixed-mode mount ignores the requested permissions and gives the root a
 // new inode on remount. Limit the syscall substitutions to one test directory.
 static std::string public_fixture;
+static fs::path nfs_publication_fixture;
 static bool renumber_fixture = false, force_public_files = true;
 extern "C" int __real_mkstemp(char*);
 extern "C" int __wrap_mkstemp(char* pattern)
@@ -191,10 +192,11 @@ extern "C" int __real_fstatfs(int, struct statfs*);
 extern "C" int __wrap_fstatfs(int fd, struct statfs* result)
 {
     int const code = __real_fstatfs(fd, result);
-    if (!code && !public_fixture.empty()) {
+    if (!code && (!public_fixture.empty() || !nfs_publication_fixture.empty())) {
         std::error_code ec;
-        if (fs::read_symlink("/proc/self/fd/" + std::to_string(fd), ec) == public_fixture)
-            result->f_type = file_io::exfat_magic;
+        auto const path = fs::read_symlink("/proc/self/fd/" + std::to_string(fd), ec);
+        if (!ec && !public_fixture.empty() && path == public_fixture) result->f_type = file_io::exfat_magic;
+        if (!ec && !nfs_publication_fixture.empty() && path.parent_path() == nfs_publication_fixture) result->f_type = NFS_SUPER_MAGIC;
     }
     return code;
 }
@@ -214,8 +216,47 @@ extern "C" int __wrap_stat(char const* path, struct stat* value)
     if (!code && renumber_fixture && public_fixture == path) value->st_ino += 123;
     return code;
 }
+#ifdef XCHPLOT2_GROUP_MOVE_FAULTS
+void nfs_writer_lease(fs::path const& scratch)
+{
+    nfs_publication_fixture = scratch / "server-links"; fs::create_directory(nfs_publication_fixture);
+    farm::inventory_detail::RootHandle root(nfs_publication_fixture);
+    farm::inventory_detail::Handle owner, contender;
+    auto const lock = [&](int mode, auto& handle) { return lock_nfs_farming_directory(root.handle.fd,
+        mode | LOCK_NB, file_io::FileUse::group, handle); };
+    check(!lock(LOCK_EX, owner) && lock(LOCK_SH, contender) && errno == EWOULDBLOCK, "NFS coordinator did not exclude an independent writer");
+    owner = {};
+    check(!lock(LOCK_SH, contender), "released NFS directory lock could not be reused"); contender = {};
+    auto const sentinel = nfs_publication_fixture / ".xchplot2.directory.lock";
+    record(sentinel);
+    rejects([&] { (void)lock(LOCK_EX, owner); }, "NFS publication adopted a foreign directory lock file");
+    check(fs::file_size(sentinel) == std::string_view("unchanged legacy bytes\n").size(), "NFS lock handling changed a foreign file");
+    auto const output = nfs_publication_fixture / "test.gplot";
+    fs::path const source = publication::partial(output);
+    record(source);
+    int writer = ::open(source.c_str(), O_RDWR | O_CLOEXEC);
+    check(writer >= 0 && !::flock(writer, LOCK_EX | LOCK_NB), "cannot acquire fallback writer lease");
+    disable_exclusive_rename = true; interrupt_unlink = true;
+    rejects([&] { publication::publish(output, &writer); }, "interrupted NFS publication reported success");
+    interrupt_unlink = false;
+    check(fs::equivalent(source, output) && fs::read_symlink("/proc/self/fd/" + std::to_string(writer)) == output,
+        "NFS writer did not move its lease to the surviving name before unlinking");
+    rejects([&] { publication::recover(output); }, "recovery bypassed the transferred NFS writer lease");
+    ::close(writer); publication::recover(output);
+    check(!fs::exists(source) && fs::hard_link_count(output) == 1, "NFS publication did not recover under a single surviving name");
+    writer = ::open(output.c_str(), O_RDWR | O_CLOEXEC);
+    check(writer >= 0 && !::flock(writer, LOCK_EX | LOCK_NB), "cannot reopen published NFS fixture");
+    publication::hide(output, &writer);
+    check(!fs::exists(output) && fs::hard_link_count(source) == 1 &&
+        fs::read_symlink("/proc/self/fd/" + std::to_string(writer)) == source, "NFS growth did not retain its private writer lease");
+    ::close(writer); disable_exclusive_rename = false; nfs_publication_fixture.clear();
+}
+#endif
 void public_state(fs::path const& scratch)
 {
+#ifdef XCHPLOT2_GROUP_MOVE_FAULTS
+    nfs_writer_lease(scratch);
+#endif
     check(farming_path_on_mount("/old/plots", "/old", "/") == farming_path_on_mount("/new/plots", "/new", "/") &&
         farming_path_on_mount("/bind", "/bind", "/plots") == fs::path("/plots"),
         "remount and bind spellings lost the same directory on its volume");
