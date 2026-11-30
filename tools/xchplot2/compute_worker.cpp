@@ -38,7 +38,7 @@ uint64_t number(char const* text, std::string const& option)
     try { return std::stoull(value); }
     catch (std::out_of_range const&) { throw std::runtime_error(option + " exceeds the maximum integer value (18446744073709551615)"); }
 }
-unsigned small(char const* value, std::string const& option)
+unsigned number32(char const* value, std::string const& option)
 {
     auto const result = number(value, option);
     if (result > UINT32_MAX) throw std::runtime_error(option + " must be no greater than 4294967295");
@@ -147,7 +147,7 @@ struct WorkerOptions
         else if (option == "--chia-root") chia_root = std::filesystem::path(reinterpret_cast<char8_t const*>(value));
         else if (option == "--farming-deadline-ms")
         {
-            config.farming_deadline_ms = small(value, option);
+            config.farming_deadline_ms = number32(value, option);
             if (!config.farming_deadline_ms) throw std::runtime_error("--farming-deadline-ms must be positive");
         }
         else if (option == "--lend-when")
@@ -156,20 +156,20 @@ struct WorkerOptions
             config.idle_only = argument == "idle";
         }
         else if (pos2gpu::group_runtime_option(option)) pos2gpu::set_plot_runtime_option(option, argument);
-        else if (option == "--offer-cpus") config.capacity.cpu_threads = small(value, option);
+        else if (option == "--offer-cpus") config.capacity.cpu_threads = number32(value, option);
         else if (option == "--offer-slots")
         {
-            auto slots = small(value, option);
+            auto slots = number32(value, option);
             if (slots > 1024) throw std::runtime_error("--offer-slots must be between 0 and 1024");
             config.capacity.slots = slots ? slots : 1;
         }
         else if (option == "--offer-ram") config.capacity.host_bytes = pos2gpu::compute_byte_size(value, option);
         else if (option == "--offer-vram") config.capacity.gpu_bytes = pos2gpu::compute_byte_size(value, option);
-        else if (option == "--generation-threads") config.generation_threads = small(value, option);
+        else if (option == "--generation-threads") config.generation_threads = number32(value, option);
         else if (option == "--offer-backend") config.backend = value;
         else if (option == "--tier") config.tier = value;
         else if (option == "--device")
-        { auto const device = small(value, option); if (device > INT32_MAX) throw std::runtime_error("--device must be between 0 and 2147483647"); config.device = int(device); }
+        { auto const device = number32(value, option); if (device > INT32_MAX) throw std::runtime_error("--device must be between 0 and 2147483647"); config.device = int(device); }
         else if (option == "--max-frame-bytes")
         {
             auto const bytes = pos2gpu::compute_byte_size(value, option);
@@ -177,11 +177,11 @@ struct WorkerOptions
             config.tls.max_frame_bytes = uint32_t(bytes);
         }
         else if (option == "--max-task-bytes") config.max_task_bytes = pos2gpu::compute_byte_size(value, option);
-        else if (option == "--max-window-chunks") config.max_window_chunks = small(value, option);
-        else if (option == "--max-batch-members") config.max_batch_members = small(value, option);
-        else if (option == "--task-timeout-ms") config.task_timeout_ms = small(value, option);
-        else if (option == "--tls-timeout-ms") config.tls.timeout_ms = small(value, option);
-        else if (option == "--max-brokers") { config.max_brokers = small(value, option); brokers_set = true; }
+        else if (option == "--max-window-chunks") config.max_window_chunks = number32(value, option);
+        else if (option == "--max-batch-members") config.max_batch_members = number32(value, option);
+        else if (option == "--task-timeout-ms") config.task_timeout_ms = number32(value, option);
+        else if (option == "--tls-timeout-ms") config.tls.timeout_ms = number32(value, option);
+        else if (option == "--max-brokers") { config.max_brokers = number32(value, option); brokers_set = true; }
         else throw std::runtime_error("unknown worker option: " + option);
     }
     void validate()
