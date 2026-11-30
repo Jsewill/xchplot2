@@ -284,6 +284,7 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
         << capacity.cpu_threads << " CPU threads, " << capacity.host_bytes / (uint64_t(1) << 20)
         << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM.\n" << std::flush;
     uint64_t healthy = UINT64_MAX;
+    bool registration_conflict = false;
     std::string gpu_recovery;
     std::optional<bool> farming_pressure, idle_wait;
     auto admission = pool::WorkerAdmission::Accepting;
@@ -312,11 +313,17 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
                 else std::cout << "GPU recovering: " << gpu_recovery << '\n';
                 std::cout << std::flush;
             }
-            if (!output.quiet && (healthy != status.healthy_brokers || admission != status.admission))
+            if (!output.quiet && (healthy != status.healthy_brokers || admission != status.admission ||
+                                  registration_conflict != status.registration_conflict))
             {
-                healthy = status.healthy_brokers; admission = status.admission;
-                if (!healthy) std::cout << "Waiting for an authenticated broker connection. Check broker availability, network and firewall settings.\n";
-                else
+                healthy = status.healthy_brokers; admission = status.admission; registration_conflict = status.registration_conflict;
+                if (registration_conflict)
+                    std::cout << "A broker still has another worker instance registered with this node certificate. "
+                        "Use xchplot2 compute leave on the previous worker if it is running. After an abrupt stop, "
+                        "this worker retries until the previous registration expires.\n";
+                else if (!healthy)
+                    std::cout << "Waiting for an authenticated broker connection. Check broker availability, network and firewall settings.\n";
+                if (healthy)
                 {
                     std::cout << "Registered with " << healthy << (healthy == 1 ? " broker" : " brokers");
                     if (admission == pool::WorkerAdmission::Accepting)

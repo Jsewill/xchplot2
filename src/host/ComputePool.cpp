@@ -48,6 +48,7 @@ using Clock = std::chrono::steady_clock;
 constexpr char broker_restarted[] = "broker restarted; open a new owner session";
 void require(bool value, char const* message) { if (!value) throw std::runtime_error(message); }
 enum class ErrorCode : uint8_t { Invalid = 1, StaleOwner = 2, StaleDelivery = 3, StaleLease = 4 };
+constexpr char worker_registration_conflict[] = "another worker instance already uses this node certificate";
 constexpr char task_table_full[] = "broker task capacity is full";
 enum class BeginResult : uint8_t { Stale, Running, AwaitingAdmission };
 enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute, PairingList, PairingDecision, Epoch };
@@ -344,6 +345,8 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
         // its sequence. Only that authenticated Acquire response proves it safe to resubmit.
         if (request == Request::Acquisition && code == ErrorCode::Invalid && message == task_table_full)
             throw TaskTableFull("compute broker: " + message);
+        if (code == ErrorCode::Invalid && message == worker_registration_conflict)
+            throw WorkerRegistrationConflict("compute broker: " + message);
         if (message == "unknown broker operation") throw UnknownOperation("compute broker: " + message);
         if (message == "broker resource accounting underflow") throw CapacityReserved("compute broker: " + message);
         if (message == "invalid generation resource profile" || message == "independent members require a GPU profile")
@@ -1951,7 +1954,7 @@ struct BrokerServer::Impl
                 "GPU offer needs a generation resource profile");
             auto it = workers.find(identity);
             if (it == workers.end()) require(workers.size() < options.max_workers, "broker worker capacity is full");
-            else require(it->second.offer.instance == offer.instance, "another worker instance already uses this node certificate");
+            else require(it->second.offer.instance == offer.instance, worker_registration_conflict);
             if (it == workers.end())
             {
                 check_capacity(identity, offer.capacity);

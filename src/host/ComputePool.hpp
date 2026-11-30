@@ -42,6 +42,7 @@ inline constexpr uint64_t default_codec_task_bytes = uint64_t(64) << 20;
 // ordinal, old membership/blob length and contribution/new-member counts.
 inline constexpr uint32_t codec_window_header_bytes = 4, codec_chunk_header_bytes = 18;
 enum class FailureCode : uint8_t { UnsupportedResources = 1, RefusedBeforeBegin };
+class WorkerRegistrationConflict : public std::runtime_error { using std::runtime_error::runtime_error; };
 class CapacityReserved : public std::runtime_error { using std::runtime_error::runtime_error; };
 class TaskTableFull : public std::runtime_error { using std::runtime_error::runtime_error; };
 class UnsupportedResources : public std::runtime_error

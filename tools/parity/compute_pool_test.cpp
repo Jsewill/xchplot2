@@ -2155,7 +2155,11 @@ void compact_heartbeat(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     auto session = owner.open_owner("heartbeat");
     auto lease = owner.acquire(session, task("live")); require(bool(lease), "live compact-heartbeat worker was unavailable");
     owner.cancel(session, lease->task.task_id, lease->task.attempt);
-    // A different process using the certificate cannot keep this instance alive.
+    // A different process using the certificate cannot replace or refresh this instance.
+    auto replacement = advertised; replacement.instance = "heartbeat-replacement";
+    bool conflict = false;
+    try { worker.register_worker(replacement); } catch (WorkerRegistrationConflict const&) { conflict = true; }
+    require(conflict, "a live worker registration must identify a conflicting replacement");
     for (unsigned i = 0; i < 6; ++i)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));

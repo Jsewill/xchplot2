@@ -733,11 +733,24 @@ def check(binary, root, service_manager=False):
         assert not directories["fresh"].exists()
         run("second", "approve", code.lower().replace("-", ""))
         pool.wait_listener(second_process, second_worker)
-        second_process.stop()
+        worker_endpoint = f"127.0.0.1:{second_worker}"
+        fresh_identity = status("fresh", "--worker", worker_endpoint)["workers"][0]["identity"]
+
+        def secondary_offer(admission=None):
+            broker, = status("second", "--broker", second_address)["brokers"]
+            return next((w for w in broker["workers"] if w["identity"] == fresh_identity and
+                         (admission is None or w["admission"] == admission)), None)
+
+        def leave_secondary(process):
+            run("fresh", "leave")
+            process.finish()
+            until(lambda: secondary_offer() is None)
+
+        leave_secondary(second_process)
         second_process = start("fresh", *worker_options, port=second_worker)
         assert "Pairing code:" not in second_process.log.read_text()
-        until(lambda: status("second", "--broker", second_address)["workers"])
-        fitted = status("fresh", "--worker", f"127.0.0.1:{second_worker}")["workers"][0]
+        until(secondary_offer)
+        fitted = status("fresh", "--worker", worker_endpoint)["workers"][0]
         assert 0 < fitted["broker_limit"] < 128, fitted
         first_invite = root / "first-fill.invite"
         run("authority", "invite", first_invite, "--name", "fill-owner")
@@ -1142,14 +1155,16 @@ def check(binary, root, service_manager=False):
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         run("fill-owner", "plotting", "remove-pool", first_pool)
         # The secondary broker first has an accepting worker whose RAM cannot hold k20.
-        second_process.stop()
+        leave_secondary(second_process)
         second_process = start("fresh", *worker_options, "--offer-ram", "64M", "--discovery", "off", "--broker", second_address, port=second_worker)
-        until(lambda: any(w["admission"] == "accepting" and w["capacity"]["host_bytes"] <= 64 << 20
-                          for w in status("second", "--broker", second_address)["workers"]))
+        undersized = until(lambda: secondary_offer("accepting"))
+        assert 0 < undersized["capacity"]["host_bytes"] <= 64 << 20, undersized
         # Only the named secondary broker can supply this job's first remote member.
         run("fill-owner", "configure", "--pool", second_pool, "--broker", f"localhost:{second_port}")
-        first = pool.Process([*fill_command(target, "fill-owner", 16, remote_only=False, selection=("--backend", "cpu")),
-                              "-k", "20", "--workers", "1", "--max-host-ram", "1G", "--capacity-bytes", "128M",
+        # Leave small groups available until a real replacement contribution is published.
+        first = pool.Process([*fill_command(target, "fill-owner", remote_only=False, selection=("--backend", "cpu")),
+                              "-k", "20", "--workers", "1", "--max-host-ram", "1G", "--max-groups", 24,
+                              "--max-total-members", 48, "--capacity-bytes", "512M",
                               "--construction", "staged", "--batch-members", "1", "--phase-timing", "on", "--no-json"],
                              root / "first-pool.log")
         services.append(first)
@@ -1159,11 +1174,26 @@ def check(binary, root, service_manager=False):
         completed = first.log.read_text().count("phase=append ")
         until(lambda: first.log.read_text().count("phase=append ") >= completed + 2)
         assert "recovering the saved job at a construction boundary" not in first.log.read_text()
-        second_process.stop()
+        leave_secondary(second_process)
         second_process = start("fresh", *worker_options, "--discovery", "off", "--broker", second_address, port=second_worker)
-        output = first.finish(timeout=180)
-        assert fitted["identity"] in set(re.findall(r"\[grow-pool-task\] worker=(\S+)\s", output)), output[-6000:]
-        path, = target.glob("*.gplot")
+        replacement = until(lambda: secondary_offer("accepting"))
+        assert replacement["instance"] != undersized["instance"], replacement
+        assert replacement["capacity"]["host_bytes"] > 64 << 20, replacement
+        delivery = f"[grow-pool-task] worker={fitted['identity']} instance={replacement['instance']} "
+        member_ids = re.compile(re.escape(delivery) + r"[^\n]* member_ids=([0-9a-f]{64})\b")
+
+        def published_remote_group():
+            log = first.log.read_text()
+            # The public rollover filename includes the first member's plot ID.
+            for member in member_ids.findall(log):
+                path = next(target.glob(f"*-p{member}.gplot"), None)
+                if path:
+                    return path
+            assert first.process.poll() is None, log[-6000:]
+
+        path = until(published_remote_group, timeout=60)
+        pool.run([binary, "drain", target, "--config", os.devnull, "--quiet"])
+        first.finish(timeout=180)
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         run("fill-owner", "configure", "--pool", second_pool, "--broker", second_address)
@@ -1199,7 +1229,6 @@ def check(binary, root, service_manager=False):
         run("fill-owner", "plotting", "add-pool", second_pool)
         delivery = "[grow-pool-task] worker=" + fitted["identity"] + " "
         until(lambda: delivery in resumed.log.read_text())
-        worker_endpoint = f"127.0.0.1:{second_worker}"
         run("fresh", "pause", "--worker", worker_endpoint)
         def after_fallback(marker):
             log = resumed.log.read_text()

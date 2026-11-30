@@ -1102,11 +1102,12 @@ struct WorkerService::Impl
         std::string identity, node_id;
         pool::Endpoint advertised_endpoint;
         std::string alternate_source;
-        bool healthy = false;
+        bool healthy = false, registration_conflict = false;
         bool retired = false;
         Clock::time_point seen = Clock::now();
         Clock::time_point admitted = Clock::now(), rotation_attempt{};
         uint64_t revision = 0;
+        void mark_healthy() { seen = Clock::now(); healthy = true; registration_conflict = false; }
         Registration(pool::Endpoint address, pool::TlsOptions const& tls)
             : endpoint(std::move(address)), routes{endpoint}, client(endpoint, tls, 1) {}
     };
@@ -1391,8 +1392,14 @@ struct WorkerService::Impl
                     value.farming_pressure.value_or(false) ? WorkerHold::Farming : value.waiting_for_idle.value_or(false) ?
                     WorkerHold::Idle : WorkerHold::Resources;
         }
-        { std::lock_guard lock(brokers_mutex); value.known_brokers = brokers.size(); value.deferred_brokers = deferred_brokers;
-          for (auto const& broker : brokers) value.healthy_brokers += broker->healthy; }
+        {
+            std::lock_guard lock(brokers_mutex); value.known_brokers = brokers.size(); value.deferred_brokers = deferred_brokers;
+            for (auto const& broker : brokers)
+            {
+                value.healthy_brokers += broker->healthy;
+                value.registration_conflict |= broker->registration_conflict;
+            }
+        }
         value.broker_limit = config.max_brokers; value.broker_transport_bytes = broker_transport_bytes;
         value.broker_saturated = value.deferred_brokers != 0; value.hardware = hardware(value.capacity.host_bytes); return value;
     }
@@ -1603,6 +1610,7 @@ struct WorkerService::Impl
         for (auto const& broker : snapshot) requests.push_back(std::async(std::launch::async, [this, broker]
         {
             if (stopping.load()) return;
+            bool conflict = false;
             try
             {
                 pool::Endpoint address, advertised_endpoint;
@@ -1628,7 +1636,7 @@ struct WorkerService::Impl
                 if (revision == value.capacity_revision && value.endpoint == advertised_endpoint &&
                     client.heartbeat(instance, value.capacity_revision, value.admission))
                 {
-                    std::lock_guard lock(brokers_mutex); broker->seen = Clock::now(); broker->healthy = true;
+                    std::lock_guard lock(brokers_mutex); broker->mark_healthy();
                     return;
                 }
                 if (!advertised_endpoint.host.empty() && value.endpoint != advertised_endpoint)
@@ -1649,7 +1657,7 @@ struct WorkerService::Impl
                     // broker keeps the previous revision until release. Keep
                     // the remaining CPU and codec lanes discoverable meanwhile.
                     if (!revision || !client.heartbeat(instance, revision, value.admission)) throw;
-                    std::lock_guard lock(brokers_mutex); broker->seen = Clock::now(); broker->healthy = true;
+                    std::lock_guard lock(brokers_mutex); broker->mark_healthy();
                     return;
                 }
                 std::lock_guard lock(brokers_mutex);
@@ -1670,7 +1678,7 @@ struct WorkerService::Impl
                         registered.client.reroute(address); registered.endpoint = address;
                         registered.alternate_source.clear();
                     }
-                    registered.seen = Clock::now(); registered.healthy = true;
+                    registered.mark_healthy();
                     registered.revision = value.capacity_revision;
                     registered.advertised_endpoint = value.endpoint;
                     std::erase(brokers, broker); return;
@@ -1679,17 +1687,16 @@ struct WorkerService::Impl
                 broker->identity = peer; broker->node_id = node;
                 broker->advertised_endpoint = value.endpoint;
                 broker->alternate_source = routed && source != value.endpoint.host ? std::move(source) : std::string{};
-                broker->seen = Clock::now(); broker->healthy = true;
+                broker->mark_healthy(); return;
             }
-            catch (...)
+            catch (pool::WorkerRegistrationConflict const&) { conflict = true; }
+            catch (...) {}
+            std::lock_guard lock(brokers_mutex); broker->healthy = false; broker->registration_conflict = conflict;
+            if (broker->routes.size() > 1)
             {
-                std::lock_guard lock(brokers_mutex); broker->healthy = false;
-                if (broker->routes.size() > 1)
-                {
-                    broker->route_cursor = (broker->route_cursor + 1) % broker->routes.size();
-                    broker->endpoint = broker->routes[broker->route_cursor]; broker->client.reroute(broker->endpoint);
-                    broker->alternate_source.clear();
-                }
+                broker->route_cursor = (broker->route_cursor + 1) % broker->routes.size();
+                broker->endpoint = broker->routes[broker->route_cursor]; broker->client.reroute(broker->endpoint);
+                broker->alternate_source.clear();
             }
         }));
         for (auto& request : requests) request.get();
