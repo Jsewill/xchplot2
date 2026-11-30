@@ -320,6 +320,34 @@ void multiple_brokers(char const* ca, char const* cert, char const* key)
     require(local.get() == expected && network.get() == expected, "local and remote multi-broker admissions disagreed");
 }
 
+void registration_status(pool::TlsOptions const& tls, pool::TlsOptions const& reader)
+{
+    pool::BrokerOptions settings; settings.listen = {"127.0.0.1", 0}; settings.tls = tls;
+    RunningBroker ready(settings), occupied(settings);
+    pool::BrokerClient previous(occupied.server.endpoint(), tls);
+    pool::WorkerOffer older; older.instance = "previous"; older.compatibility = worker_compatibility();
+    older.endpoint = occupied.server.endpoint(); older.capacity = {1, 1, 4096, 0};
+    older.capabilities = pool::capability(pool::Kind::GenerateCpu);
+    previous.register_worker(older);
+    auto options = config(); options.listen = {"127.0.0.1", 0}; options.tls = tls;
+    options.broker = ready.server.endpoint(); options.brokers = {occupied.server.endpoint()};
+    WorkerService service(options); service.start();
+    auto observed = WorkerService::remote_status(service.endpoint(), reader);
+    require(observed.healthy_brokers == 1 && observed.known_brokers == 2 && observed.registration_conflict &&
+        observed.admission == pool::WorkerAdmission::Accepting, "partial registration conflict was hidden from an authenticated reader");
+    service.control(WorkerControl::Pause);
+    observed = WorkerService::remote_status(service.endpoint(), reader);
+    require(observed.registration_conflict && observed.hold == WorkerHold::Operator,
+        "registration detail lost the concurrent operator hold");
+    previous.unregister_worker(older.instance);
+    auto const until = Clock::now() + std::chrono::seconds(5);
+    while (service.status().healthy_brokers != 2 && Clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    observed = WorkerService::remote_status(service.endpoint(), reader);
+    require(observed.healthy_brokers == 2 && !observed.registration_conflict && observed.hold == WorkerHold::Operator,
+        "registration recovery retained the conflict or cleared the operator hold");
+}
+
 void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
 {
     tls.timeout_ms = 3000;
@@ -609,6 +637,8 @@ void many_brokers(pool::TlsOptions tls)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     auto status = service.status(); require(status.healthy_brokers == authorities.size() && status.known_brokers == addresses.size(),
         "failed discovered brokers starved authorities beyond the former broker limit");
+    require(!WorkerService::remote_status(service.endpoint(), tls).registration_conflict,
+        "an unavailable broker was reported as a duplicate worker registration");
     require(status.broker_transport_bytes == multiply(options.max_brokers, broker_registration_bytes()) &&
         !status.broker_saturated && !status.deferred_brokers, "worker did not reserve bounded broker transport capacity");
     std::vector<std::unique_ptr<WorkerClient>> owners;
@@ -1137,6 +1167,7 @@ int main(int argc, char** argv)
           network(pool_test::utf8_path(ca.cert_file).c_str(), pool_test::utf8_path(identity.cert_file).c_str(), pool_test::utf8_path(identity.key_file).c_str());
           multiple_brokers(pool_test::utf8_path(ca.cert_file).c_str(), pool_test::utf8_path(identity.cert_file).c_str(), pool_test::utf8_path(identity.key_file).c_str());
           auto other = pool_test::issue(directory.path, "other-worker-host", &ca);
+          registration_status(pool_test::tls(ca, identity), pool_test::tls(ca, other));
           live_controls(pool_test::tls(ca, identity), pool_test::tls(ca, other));
           auto enrolled = pool::create_pool(directory.path / "enrolled-worker", "worker");
           pool::invite_pool(enrolled, directory.path / "reader.invite", "reader");

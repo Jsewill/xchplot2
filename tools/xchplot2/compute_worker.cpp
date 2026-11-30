@@ -318,9 +318,7 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
             {
                 healthy = status.healthy_brokers; admission = status.admission; registration_conflict = status.registration_conflict;
                 if (registration_conflict)
-                    std::cout << "A broker still has another worker instance registered with this node certificate. "
-                        "Use xchplot2 compute leave on the previous worker if it is running. After an abrupt stop, "
-                        "this worker retries until the previous registration expires.\n";
+                    std::cout << pos2gpu::compute_registration_conflict_help << '\n';
                 else if (!healthy)
                     std::cout << "Waiting for an authenticated broker connection. Check broker availability, network and firewall settings.\n";
                 if (healthy)

@@ -280,7 +280,7 @@ struct WorkerStatus
     uint64_t broker_limit = 0, known_brokers = 0, healthy_brokers = 0, deferred_brokers = 0;
     uint64_t broker_transport_bytes = 0;
     bool broker_saturated = false;
-    // Foreground status of an authenticated registration attempt, local to this worker.
+    // An authenticated broker still has the previous instance registered.
     bool registration_conflict = false;
     std::string gpu_recovery;
     pool::WorkerHardware hardware;
