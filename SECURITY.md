@@ -20,8 +20,10 @@ xchplot2 is a client-side plot builder. It handles:
 - Per-plot private keys, included in plot memos and saved job manifests.
 - Large file writes into caller-supplied output directories.
 - Optional compute pool identities, TLS connections and LAN discovery.
-  Enrolled workers can compute for several plotting hosts; trust is granted
-  to the pool, not to one exclusive host pair.
+  Enrolled workers can compute for several plotting hosts in a pool.
+
+Without `--seed`, plot seeds come from the operating system's cryptographic
+random number generator.
 
 `plot` saves identities before starting, including for unseeded jobs. The
 `xchplot2-job-*.tsv` files contain the memo and its private plot key material;
@@ -31,15 +33,16 @@ private; redact them before sharing logs or reproductions. Retain a manifest
 while recovery may be needed. Deleting it can prevent recovery of an unseeded
 job's identities.
 
-New `fill` jobs keep a `.xchplot2/grow-farm.plan` copy in each destination.
-These files and any `.xchplot2/grow-farm.plan.next` copies contain the plot seed,
-which derives private plot keys, together with the farmer/pool identity and
-recovery settings. Protect every copy and retain them with the plots for recovery.
-The saved seed is not a wallet seed.
+Each `fill` job saves its plot seed, farmer and pool identity, and recovery
+settings. On destinations with owner-only access, the copies live in
+`.xchplot2/grow-farm.plan` and, during updates, `grow-farm.plan.next`.
+When the destination cannot protect private records, the account that
+started the job keeps them in its private state directory. The destination
+holds a small `.xchplot2` locator. Back up the account state with the
+plots so the job can resume. The same permission check applies to automatic
+`plot` manifests. Existing jobs retain their original record locations.
+Protect all copies, migration journals, and local reader bindings.
 See [directory recovery](REFERENCE.md#grouped-plotting-and-drive-filling).
-Private migration journals and local reader bindings also live under
-`.xchplot2/`. Existing jobs retain their original top-level metadata layout;
-protect and preserve every legacy copy too.
 
 New manifests and their publication temporaries use owner-only permissions
 on Linux and protected owner-only ACLs on Windows. Farm revisions may replace
@@ -48,7 +51,7 @@ replaced. Report permission, disclosure, or publication failures through the
 channel above.
 See [plotting and recovery](REFERENCE.md#plotting-and-recovery) for behavior.
 
-Only the pool creator holds the signing key. During interactive pairing, the
+Only the pool creator holds the signing key. With the code pairing policy, the
 applicant generates its private key locally and sends a signed public-key
 request over TLS to the selected broker. Enter the applicant's one-time code
 on the pool creator. The signed request binds a hash of the code to the pool,

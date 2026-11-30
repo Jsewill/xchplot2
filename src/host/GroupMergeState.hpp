@@ -127,8 +127,8 @@ public:
     Record layout(uint64_t block_bytes) const;
     uint64_t required_bytes(Record const& record, uint64_t payload) const;
     void prepare(Record record);
-    void initialize(Record record, uint64_t bytes);
-    void reserve(uint64_t bytes);
+    char const* initialize(Record record, uint64_t bytes);
+    char const* reserve(uint64_t bytes);
     void checkpoint(std::string const& label);
     void relocate_checkpoint();
     void publish();
@@ -552,8 +552,7 @@ inline MergeState::MergeState(std::string path, Config cfg, bool resume, std::op
             uint64_t(allocation.f_bsize), uint64_t(allocation.f_frsize)});
         expected_bytes_ = size();
 #ifdef __linux__
-        struct statfs filesystem{}; require(!::fstatfs(fd_, &filesystem), "cannot inspect merge filesystem");
-        cow_ = unsigned(filesystem.f_type) == 0x9123683eu;
+        cow_ = growth_needs_cow_headroom(fd_);
 #endif
         discover(resume, std::move(initial));
     }
@@ -721,10 +720,10 @@ inline void MergeState::prepare(Record record)
     // Read-only admission may walk the original source before reserve().
     state.block_limit = state.map_count;
 }
-inline void MergeState::initialize(Record record, uint64_t bytes)
+inline char const* MergeState::initialize(Record record, uint64_t bytes)
 {
     require(!active && confirmed_, "invalid merge initialization"); restore_extent(); prepare(record);
-    reserve(bytes);
+    if (auto const* reason = reserve(bytes)) return reason;
     if (!identity.bytes)
     {
         Header header = identity.header; header.version = bootstrap_version; header.chunk_index_offset = state.anchor;
@@ -738,48 +737,32 @@ inline void MergeState::initialize(Record record, uint64_t bytes)
     Header header = identity.header; header.version = construction_version; header.chunk_index_offset = state.anchor;
     value(0, header); sync(); active = true;
     identity.pending = true; identity.pending_peak_bytes = state.storage_bytes;
+    return nullptr;
 }
-inline void MergeState::reserve(uint64_t bytes)
+inline char const* MergeState::reserve(uint64_t bytes)
 {
     require(confirmed_ && bytes <= config.capacity_bytes && bytes >= footer_bytes(), "merge workspace exceeds capacity");
     check_path();
 #ifdef __linux__
-    if (size())
-    {
-        alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
-        for (uint64_t position = 0; position < size();)
-        {
-            data.fill(0); auto* query = reinterpret_cast<struct fiemap*>(data.data());
-            query->fm_start = position; query->fm_length = size() - position;
-            query->fm_flags = FIEMAP_FLAG_SYNC; query->fm_extent_count = 64;
-            if (::ioctl(fd_, FS_IOC_FIEMAP, query))
-            {
-                require(!cow_ && (errno == EOPNOTSUPP || errno == ENOTTY || errno == ENOSYS), "cannot inspect merge target sharing"); break;
-            }
-            if (!query->fm_mapped_extents) break;
-            auto* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
-            for (uint32_t i = 0; i < query->fm_mapped_extents; ++i)
-                require(!(extents[i].fe_flags & FIEMAP_EXTENT_SHARED), "shared merge target requires unsharing");
-            auto const& last = extents[query->fm_mapped_extents - 1];
-            uint64_t const next = grow_add(last.fe_logical, last.fe_length);
-            require(next > position, "invalid merge extent map"); position = next;
-            if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
-        }
-    }
+    uint64_t const shared = possible_shared_prefix(fd_, size(),
+        "shared merge target requires unsharing", "cannot inspect merge target sharing");
+    if (shared) cow_ = true;
     if (cow_)
     {
         file_io::Space space{}; require(!file_io::space_fd(fd_, &space) && space.f_frsize, "cannot inspect merge CoW headroom");
         uint64_t const transaction = std::min(config.checkpoint_bytes, state.transaction_bytes);
         uint64_t const extra = grow_add(std::max(transaction, state.block_bytes),
             grow_add(config.codec_bytes, grow_add(config.window_bytes, footer_bytes())));
-        uint64_t const needed = grow_add(bytes > size() ? bytes - size() : 0, extra);
-        require(needed / space.f_frsize + (needed % space.f_frsize != 0) <= space.f_bavail,
-                "merge physical CoW workspace exceeds available space");
+        uint64_t const needed = grow_add(grow_add(bytes > size() ? bytes - size() : 0, shared), extra);
+        if (needed / space.f_frsize + (needed % space.f_frsize != 0) > space.f_bavail)
+            return "merged copy-on-write workspace exceeds available space. Use --construction incremental";
     }
 #endif
 #if defined(__linux__) || defined(_WIN32)
     int status;
     do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
+    if (status && pos2gpu::unsupported_reservation(errno))
+        return "filesystem cannot reserve merged workspace while preserving file length. Use --construction incremental";
     require(!status, "merge physical allocation preflight failed without changing committed bytes");
     sync(); grow_failpoint("merge-allocated");
 #else
@@ -794,6 +777,7 @@ inline void MergeState::reserve(uint64_t bytes)
     // discoverable locators at the new end before any old footer is reused.
     if (active)
     { locators(state.storage_bytes - 2 * alignment_, state.anchor + 2 * alignment_); sync(); }
+    return nullptr;
 }
 inline void MergeState::checkpoint_bytes()
 {

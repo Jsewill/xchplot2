@@ -2,6 +2,7 @@
 #include "compute_output.hpp"
 #include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/GroupFile.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
@@ -78,12 +79,12 @@ void publish_unit(fs::path const& path, std::string const& contents)
             if (n < 0 && errno == EINTR) continue;
             require(n > 0, "cannot write compute service file"); position += size_t(n);
         }
-        require(!::fsync(fd), "cannot sync compute service file");
+        require(!group_grow::file_io::flush(fd), "cannot sync compute service file");
         int const closed = ::close(fd); fd = -1; require(!closed, "cannot close compute service file");
         require(!::rename(temporary.c_str(), path.c_str()), "cannot publish compute service file");
         int parent = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         require(parent >= 0, "cannot open service directory");
-        int const synced = ::fsync(parent); ::close(parent); require(!synced, "cannot sync service directory");
+        int const synced = group_grow::file_io::flush(parent); ::close(parent); require(!synced, "cannot sync service directory");
     }
     catch (...) { if (fd >= 0) ::close(fd); ::unlink(temporary.c_str()); throw; }
 }

@@ -359,36 +359,13 @@ class StagingEngine
         require(leb <= bytes && ans && ans < bytes - leb, "invalid staged ANS bounds");
         return {ans, leb};
     }
-    void reserve(uint64_t bytes)
+    char const* reserve(uint64_t bytes)
     {
         check_path(); require(bytes <= config_.capacity_bytes, "staging workspace exceeds capacity");
 #ifdef __linux__
-        // Like Engine, reject reflinked old extents before overwrite admission.
-        if (size())
-        {
-            alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
-            uint64_t position = 0;
-            while (position < size())
-            {
-                data.fill(0); auto* map = reinterpret_cast<struct fiemap*>(data.data());
-                map->fm_start = position; map->fm_length = size() - position;
-                map->fm_flags = FIEMAP_FLAG_SYNC; map->fm_extent_count = 64;
-                int const status = ::ioctl(fd_, FS_IOC_FIEMAP, map);
-                if (status)
-                {
-                    require(!cow_ && (errno == EOPNOTSUPP || errno == ENOTTY || errno == ENOSYS),
-                        "cannot inspect staging target sharing"); break;
-                }
-                if (!map->fm_mapped_extents) break;
-                auto* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
-                for (uint32_t i = 0; i < map->fm_mapped_extents; ++i)
-                    require(!(extents[i].fe_flags & FIEMAP_EXTENT_SHARED), "shared staging target requires unsharing");
-                auto const& last = extents[map->fm_mapped_extents - 1];
-                uint64_t const next = grow_add(last.fe_logical, last.fe_length);
-                require(next > position, "invalid staging extent map"); position = next;
-                if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
-            }
-        }
+        uint64_t const shared = possible_shared_prefix(fd_, size(),
+            "shared staging target requires unsharing", "cannot inspect staging target sharing");
+        if (shared) cow_ = true;
         // CoW overwrites need additional currently-free blocks even after the
         // file's unwritten extents were reserved. Bound one checkpoint interval.
         if (cow_)
@@ -398,16 +375,19 @@ class StagingEngine
             uint64_t const extra = grow_add(grow_add(std::max<uint64_t>(config_.checkpoint_bytes, sizeof(Header)),
                 grow_add(config_.codec_bytes, config_.window_bytes)), multiply(alignment_, 2));
             uint64_t const growth = bytes > size() ? bytes - size() : 0;
-            uint64_t const needed = grow_add(growth, extra);
-            require(needed / space.f_frsize + (needed % space.f_frsize != 0) <= space.f_bavail,
-                    "staging physical CoW workspace exceeds available space");
+            uint64_t const needed = grow_add(grow_add(growth, shared), extra);
+            if (needed / space.f_frsize + (needed % space.f_frsize != 0) > space.f_bavail)
+                return "staging copy-on-write workspace exceeds available space. Use --construction incremental";
         }
 #endif
 #if defined(__linux__) || defined(_WIN32)
         int status;
         do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
+        if (status && pos2gpu::unsupported_reservation(errno))
+            return "filesystem cannot reserve staged workspace while preserving file length. Use --construction incremental";
         require(!status, "staging physical allocation preflight failed without changing original bytes");
         sync(); grow_failpoint("stage-allocated");
+        return nullptr;
 #else
         throw std::runtime_error("same-file staging requires supported native physical allocation");
 #endif
@@ -606,8 +586,7 @@ inline StagingEngine::StagingEngine(std::string path, Config config, bool resume
         alignment_ = std::max({uint64_t(record_bytes), uint64_t(page), uint64_t(info.st_blksize),
             uint64_t(allocation.f_bsize), uint64_t(allocation.f_frsize)});
 #ifdef __linux__
-        struct statfs filesystem{}; require(!::fstatfs(fd_, &filesystem), "cannot inspect staging filesystem");
-        cow_ = unsigned(filesystem.f_type) == 0x9123683eu;
+        cow_ = growth_needs_cow_headroom(fd_);
 #endif
         discover(resume, initial);
     }
@@ -970,7 +949,7 @@ inline AppendResult StagingEngine::append(Members members)
     uint64_t const end = grow_add(begin, run_bytes), storage = slots_end(aligned(grow_add(end, bound)));
     AppendResult result{storage <= config_.capacity_bytes, false, bound, storage, {}, {}};
     if (!result.accepted) { result.reason = "compressed staging and canonical packing workspace exceed capacity"; return result; }
-    reserve(storage);
+    if (auto const* reason = reserve(storage)) return {false, false, bound, storage, reason, {}};
     if (!active_)
     {
         tail_records_ = false;

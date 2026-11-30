@@ -68,7 +68,11 @@ inline Handle windows_open(fs::path const& path, bool directory, bool retirement
     }
     int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(native), _O_RDONLY | _O_BINARY);
     if (fd < 0) { ::CloseHandle(native); throw std::runtime_error("cannot retain farm inventory handle"); }
-    Handle result(fd); auto const s = stat(result);
+    Handle result(fd);
+    file_io::Stat s{}; bool wide_refs_id = false;
+    int const inspected = file_io::inspect_handle(native, &s, file_io::FileUse::group, &wide_refs_id);
+    file_io::require_group_id_width(wide_refs_id, path);
+    require(!inspected, "cannot inspect farm inventory handle");
     require(directory ? file_io::is_directory(s.st_mode) : file_io::is_regular(s.st_mode), "unsupported farm inventory file type");
     return result;
 }
@@ -86,7 +90,25 @@ struct RootHandle
         // MinGW treats an extended drive prefix as a relative path during
         // lexical normalization. Walk the DOS drive components and preserve
         // the caller's extended spelling for every native, no-follow open.
-        auto const& name = input.native();
+        auto normalized = input;
+        if (!input.native().starts_with(L"\\\\?\\")) normalized.make_preferred();
+        auto const& name = normalized.native();
+        if (auto const root_length = pos2gpu::windows_share_root_length(name)) {
+            auto const share = fs::path(name.substr(0, root_length));
+            auto current = share;
+            ancestors.push_back(windows_open(current, true));
+            for (auto const& part : fs::path(name.substr(root_length))) {
+                if (part == "." || part.empty()) continue;
+                if (part == "..") {
+                    require(!name.starts_with(L"\\\\?\\"), "invalid extended farming directory component");
+                    if (current != share) current = current.parent_path();
+                } else current /= part;
+                ancestors.push_back(windows_open(current, true));
+            }
+            path = current;
+            handle = windows_open(path, true);
+            return;
+        }
         bool const extended = name.starts_with(L"\\\\?\\") && name.size() >= 7 &&
             ((name[4] >= L'A' && name[4] <= L'Z') || (name[4] >= L'a' && name[4] <= L'z')) &&
             name[5] == L':' && name[6] == L'\\';

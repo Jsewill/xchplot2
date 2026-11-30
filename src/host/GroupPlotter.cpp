@@ -7018,6 +7018,20 @@ template<class Visit> void for_each_rollover_entry(fs::path const& directory, Vi
 }
 fs::path rollover_output(fs::path const& logical)
 { return logical.extension() == ".partial" ? logical.parent_path() / logical.stem() : logical; }
+// Complete only this writer's interrupted publication after its directory
+// and owner bindings are locked. Status, plan, and inventory stay read-only.
+void recover_rollover_publications(fs::path const& directory)
+{
+#ifdef __linux__
+    for_each_rollover_entry(directory, [&](fs::path const& logical, fs::path const& physical) {
+        auto const target = rollover_output(logical);
+        if (group_grow::farming_publication_name(file_io::path_text(target.filename())) &&
+            publication::linked_move::marked(physical)) publication::recover(target);
+    });
+#else
+    (void)directory;
+#endif
+}
 void check_outputs(fs::path const& directory, std::span<Output const> outputs, uint64_t memory_limit,
     std::span<group_grow::ConstructionPathBinding const> path_bindings = {})
 {
@@ -7080,6 +7094,7 @@ int rollover(Arguments const& args, Keys const& keys)
     require(fs::is_directory(file_io::native_path(args.target)), "rollover destination directory must exist");
     DirectoryLock lock(args.target);
     group_grow::require_unmanaged_group_directory(args.target, true);
+    if (args.resume && !args.plan_only) recover_rollover_publications(args.target);
     std::vector<Output> outputs;
     for_each_rollover_entry(args.target, [&](fs::path const& logical, fs::path const& physical) {
         auto const ordinal = rollover_entry(args.target, logical, physical, args.max_ram);
@@ -7448,6 +7463,7 @@ void stage_farming_replicas(group_grow::FarmingState const& state, std::span<siz
         auto directory = metadata.empty() ? std::make_shared<group_grow::FarmingMetadataDirectory>(
             file_io::native_path(state.directories[lane].directory), legacy) : metadata[lane];
         directory->create();
+        directory->admit_account_bytes(contents.size());
         auto const path = directory->path / "grow-farm.plan";
         auto const pending_path = group_grow::stage_farming_state(path, contents, false);
         stamps[lane] = stream_state::stamp(pending_path);
@@ -8897,7 +8913,14 @@ struct FarmingJob
             else
             {
                 file_io::Stat info{};
-                require(file_io::inspect_link(path.c_str(), &info) != 0 && errno == ENOENT,
+                auto observed = path;
+                if (file_io::inspect_link(observed, &info) && errno == ENOTDIR && path.parent_path().filename() == ".xchplot2") {
+                    // A first publication can attach the protected replica
+                    // after discovery recorded an absent destination sibling.
+                    group_grow::FarmingMetadataDirectory metadata(path.parent_path().parent_path());
+                    if (metadata.account_pin) observed = metadata.path / path.filename();
+                }
+                require(file_io::inspect_link(observed, &info) != 0 && errno == ENOENT,
                     "farming job appeared while acquiring its directories");
             }
         }
@@ -10095,6 +10118,8 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     for (size_t i = 0; i < directories.size(); ++i) if (run->available[i])
         require(group_grow::farming_directory_identity(directories[i]) == identities[i],
             "farming destination changed while acquiring its lock");
+    if (job.saved && !args.plan_only) for (size_t i = 0; i < directories.size(); ++i)
+        if (run->available[i]) recover_rollover_publications(directories[i]);
     auto const* progress_source = job.progress_source ? &*job.progress_source : job.saved ? &*job.saved : nullptr;
     std::vector<std::optional<group_grow::FarmingProgressNativeBinding>> progress_bindings(directories.size());
     std::vector<group_grow::FarmingControlNativeBinding> control_bindings;
@@ -10158,7 +10183,8 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         }
         plan_charges[i] = sum(sum(plan_charges[i], run->metadata_directories[i]->allocation()),
             farming_auxiliary_charge(*run->metadata_directories[i]));
-        allocated[devices[i].filesystem] = sum(allocated[devices[i].filesystem], plan_charges[i]);
+        allocated[devices[i].filesystem] = sum(allocated[devices[i].filesystem],
+            run->metadata_directories[i]->destination_allocation(plan_charges[i]));
         file_io::Space space{};
         require(!file_io::space_path(directories[i].c_str(), &space), "cannot inspect farming destination capacity");
         uint64_t const bytes = product(space.f_bavail, space.f_frsize);
@@ -10585,13 +10611,23 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         for (auto const& output : run->lanes[i].outputs) charge = sum(charge, output.charge());
         require(charge <= run->state.directories[i].capacity_bytes, "farming job and outputs exceed destination capacity");
         preflight_charge[devices[i].filesystem] = sum(preflight_charge[devices[i].filesystem], charge);
-        replacement_bytes[devices[i].filesystem] = sum(replacement_bytes[devices[i].filesystem], metadata_charge - plan_charges[i]);
+        auto filesystem = devices[i].filesystem;
+        auto const& records = *run->metadata_directories[i];
+        if (records.separate_record_volume()) {
+            filesystem = group_grow::storage_device(records.record_volume()).filesystem;
+            file_io::Space space{};
+            require(!file_io::space_path(records.record_volume(), &space), "cannot inspect private account state capacity");
+            auto const available = product(space.f_bavail, space.f_frsize);
+            auto [it, inserted] = space_available.emplace(filesystem, available);
+            if (!inserted) it->second = std::min(it->second, available);
+            alignment = std::max({alignment, uint64_t(space.f_bsize), uint64_t(space.f_frsize)});
+        }
+        replacement_bytes[filesystem] = sum(replacement_bytes[filesystem], metadata_charge - plan_charges[i]);
     }
     for (auto const& [filesystem, charge] : preflight_charge)
-    {
         require(!args.capacity || charge <= args.capacity, "saved farming outputs and job exceed --capacity-bytes");
-        require(replacement_bytes[filesystem] <= space_available.at(filesystem), "destination cannot hold the next farming-job revision");
-    }
+    for (auto const& [filesystem, bytes] : replacement_bytes)
+        require(bytes <= space_available.at(filesystem), "record storage cannot hold the next farming-job revision");
     if (run->state.estimate.feasible)
     {
         for (size_t lane = 0; lane < run->lanes.size(); ++lane)
@@ -10857,7 +10893,8 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
 void save_farming_export(fs::path const& path, std::string const& contents)
 {
     group_grow::require_farming_export_path(path);
-    stream_state::atomic_save(path, contents, false);
+    if (!group_grow::farm_metadata_detail::publish_new_record(path, contents, pos2gpu::OutputAccess::destination))
+        throw fs::filesystem_error("publish farming export", path, std::make_error_code(std::errc::file_exists));
 }
 void save_farming_review(Arguments const& args, FarmingJob const& job, FarmingRun& run)
 {
@@ -16124,6 +16161,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (first) at->second = group_grow::lock_unmanaged_group_output(path);
         else group_grow::require_unmanaged_group_output(path);
     }
+    if (!farm && args.resume && !args.plan_only) for (auto const& path : paths) publication::recover(path);
     require((keys && named.empty()) || (!farm && named.size() == paths.size()), "missing destination identities");
     auto const path_bindings = farm ? farm->construction_bindings(0) : std::vector<group_grow::ConstructionPathBinding>{};
     uint64_t metadata = sum(sum(farm ? farm->metadata : product(paths.size(), mib), path_metadata(args.temporary)),
@@ -21671,7 +21709,7 @@ void admit_replot_retained_construction(Arguments const& args, ReplotInputs cons
         if (!index && local && local->path.parent_path() == private_directory.path) credit(local->path, local->stamp);
         auto const& filesystem = replot_filesystem(inputs, destination.filesystem);
         metadata[filesystem] = sum(metadata[filesystem],
-            replot_metadata_remaining(review.space[index].metadata_allowance_bytes, allocated));
+            replot_metadata_remaining(review.space[index].metadata_allowance_bytes, replica.metadata->destination_allocation(allocated)));
     }
     auto project = [&](ScratchRoot root)
     {
@@ -22724,7 +22762,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 require(file.digest == stream_state::digest(farming_state_text(journal.state.farm)), "unrelated farming metadata cannot supply migration allocation credit");
                 credit(path, file.stamp);
             }
-            remaining = sum(remaining, replot_metadata_remaining(review.space[lane].metadata_allowance_bytes, allocated));
+            replica.metadata->admit_account_bytes(replot_metadata_remaining(review.space[lane].metadata_allowance_bytes, allocated));
+            remaining = sum(remaining, replot_metadata_remaining(review.space[lane].metadata_allowance_bytes,
+                replica.metadata->destination_allocation(allocated)));
         }
         if (journal.authority && storage_device(journal.authority->metadata->root).filesystem == filesystem)
         {
@@ -25946,6 +25986,7 @@ int run(Arguments const& supplied)
     if (args.group_members) return rollover(args, *keys);
     auto const writer_lock = group_grow::lock_unmanaged_group_output(args.target);
     require(fs::is_directory(file_io::native_path(args.target.parent_path())), "destination directory must exist");
+    if (args.resume && !args.plan_only) publication::recover(args.target);
     bool const exists = publication::exists(args.target);
     require(!exists || args.resume, "destination exists; use --resume to continue it");
     require(exists || !args.resume, "--resume destination does not exist");
@@ -25984,6 +26025,10 @@ int run(Arguments const& supplied)
 #ifndef GROW_TEST_CONSTRUCTION
 int pos2gpu::run_group(GroupOptions const& options)
 {
+#ifdef _WIN32
+    file_io::check_group_destination(options.target);
+    for (auto const& path : options.destinations) file_io::check_group_destination(path);
+#endif
     auto args = options;
     if (!args.plan_only && !args.replot_status) args.dashboard_job = std::make_shared<group_grow::DashboardJob>(args.command_started);
     if (args.tui)
@@ -26036,6 +26081,9 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
         validate_batch_entry(entry);
         require(entry.grouped && !entry.raw, "grouped and single-member/raw jobs must use separate manifests");
         fs::path const path = publication::destination_path(file_io::native_path(entry.out_dir) / file_io::native_path(entry.out_name));
+#ifdef _WIN32
+        file_io::check_group_destination(path);
+#endif
         group_grow::require_unmanaged_group_output(path);
         outputs.emplace(path, &entry);
         if (named.empty()) args.target = path;

@@ -466,8 +466,9 @@ inline FarmingProgressFile save_farming_progress(FarmingMetadataDirectory& metad
     require(space.f_frsize && uint64_t(space.f_bavail) <= UINT64_MAX / uint64_t(space.f_frsize),
         "invalid farming progress free-space accounting");
     auto const available = uint64_t(space.f_bavail) * uint64_t(space.f_frsize);
-    require(progress.headroom_bytes <= available && replacement <= available - progress.headroom_bytes,
-        "farming progress replacement needs " + std::to_string(replacement) + " bytes with " + std::to_string(progress.headroom_bytes) +
+    auto const headroom = metadata.separate_record_volume() ? 0 : progress.headroom_bytes;
+    require(headroom <= available && replacement <= available - headroom,
+        "farming progress replacement needs " + std::to_string(replacement) + " bytes with " + std::to_string(headroom) +
         " bytes of declared headroom; available free space is " + std::to_string(available) + " bytes");
     auto const current_bytes = present(path) ? charge(path) : 0;
     require(current_bytes <= progress.progress_reserved_bytes && replacement <= progress.progress_reserved_bytes - current_bytes,
@@ -483,11 +484,11 @@ inline FarmingProgressFile save_farming_progress(FarmingMetadataDirectory& metad
         file_io::Space staged_space{};
         require(!file_io::space_path(metadata.path, &staged_space) && staged_space.f_frsize &&
             uint64_t(staged_space.f_bavail) <= UINT64_MAX / uint64_t(staged_space.f_frsize) &&
-            uint64_t(staged_space.f_bavail) * uint64_t(staged_space.f_frsize) >= progress.headroom_bytes,
+            uint64_t(staged_space.f_bavail) * uint64_t(staged_space.f_frsize) >= headroom,
             "staged farming progress consumed declared filesystem headroom");
         grow_failpoint("farm-progress-staged");
         if (expected_stamp) require(stream_state::stamp(path) == *expected_stamp, "farming progress changed during staging");
-        require(!file_io::rename_file(pending, path, expected_stamp.has_value()), "cannot publish farming progress");
+        rename_farming_record(pending, path, expected_stamp.has_value());
         grow_failpoint("farm-progress-renamed");
         stream_state::sync_path(metadata.path, true); metadata.check();
         grow_failpoint("farm-progress-published");

@@ -299,6 +299,7 @@ void check_unique_batch_outputs(std::vector<BatchEntry> const& entries);
 std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job = nullptr,
     std::optional<std::string>* seed_owner = nullptr);
 // Automatic discovery ignores other users' private manifests.
+std::filesystem::path private_plot_job_directory(std::filesystem::path const& destination, bool create);
 std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::optional<std::string>& seed_owner);
 // Publish a job manifest before plotting (owner-only on POSIX). Never replaces a
 // different job; an identical existing manifest is safe to reuse.

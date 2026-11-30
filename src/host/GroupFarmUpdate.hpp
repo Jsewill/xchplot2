@@ -512,7 +512,7 @@ class FarmingUpdateMailbox
     }
     uint64_t alignment(Replica const& replica) const
     {
-        file_io::Space space{}; require(!file_io::space_path(replica.metadata->root, &space) && space.f_frsize,
+        file_io::Space space{}; require(!file_io::space_path(replica.metadata->record_volume(), &space) && space.f_frsize,
             "cannot inspect farming update allocation units");
         return space.f_frsize;
     }
@@ -527,10 +527,10 @@ class FarmingUpdateMailbox
             auto const allowance = state_.update_reserved_bytes;
             auto const needed = farming_update_aligned(bytes, alignment(replica));
             require(updates <= allowance && needed <= allowance - updates, "migration control metadata exceeds its reserved allowance");
-            file_io::Space space{}; require(!file_io::space_path(replica.metadata->root, &space) && space.f_frsize &&
+            file_io::Space space{}; require(!file_io::space_path(replica.metadata->record_volume(), &space) && space.f_frsize &&
                 space.f_bavail <= UINT64_MAX / space.f_frsize, "cannot inspect migration control free space");
             auto const free = space.f_bavail * space.f_frsize;
-            auto const headroom = replica.metadata->root == migration_authority_ ? 0 : state_.headroom;
+            auto const headroom = replica.metadata->root == migration_authority_ || replica.metadata->separate_record_volume() ? 0 : state_.headroom;
             require(headroom <= free && needed <= free - headroom, "migration controls would consume declared headroom");
             return;
         }
@@ -584,11 +584,11 @@ class FarmingUpdateMailbox
         }
         auto const needed = farming_update_aligned(bytes, alignment(replica));
         if (needed > available) throw FarmingUpdateSpaceError(needed, available);
-        file_io::Space space{}; require(!file_io::space_path(replica.metadata->root, &space), "cannot inspect farming update free space");
+        file_io::Space space{}; require(!file_io::space_path(replica.metadata->record_volume(), &space), "cannot inspect farming update free space");
         require(space.f_bavail <= UINT64_MAX / space.f_frsize, "farming update free-space overflow");
         auto const free = space.f_bavail * space.f_frsize;
-        require(free >= state_.headroom && needed <= free - state_.headroom,
-            "farming update would consume the required free-space allowance");
+        auto const headroom = replica.metadata->separate_record_volume() ? 0 : state_.headroom;
+        require(free >= headroom && needed <= free - headroom, "farming update would consume the required free-space allowance");
     }
     void publish(std::string const& name, std::string const& body)
     {
@@ -668,13 +668,14 @@ class FarmingUpdateMailbox
             require(farming_update_allocation(replica->metadata->path) <= state_.update_reserved_bytes,
                 "staged farming controls exceed their reserved update metadata allowance");
             file_io::Space staged_space{};
-            require(!file_io::space_path(replica->metadata->root, &staged_space) && staged_space.f_frsize &&
+            auto const headroom = replica->metadata->separate_record_volume() || replica->metadata->root == migration_authority_ ? 0 : state_.headroom;
+            require(!file_io::space_path(replica->metadata->record_volume(), &staged_space) && staged_space.f_frsize &&
                 staged_space.f_bavail <= UINT64_MAX / staged_space.f_frsize &&
-                staged_space.f_bavail * staged_space.f_frsize >= (replica->metadata->root == migration_authority_ ? 0 : state_.headroom),
+                staged_space.f_bavail * staged_space.f_frsize >= headroom,
                 "staged farming controls consumed declared filesystem headroom");
             grow_failpoint("farm-control-before-publication");
             unchanged(); replica->metadata->check();
-            require(!file_io::rename_file(staged, path, expected[i].has_value()), "cannot publish farming control snapshot");
+            rename_farming_record(staged, path, expected[i].has_value());
             stream_state::sync_path(replica->metadata->path, true); replica->metadata->check();
             grow_failpoint("farm-control-published");
         }

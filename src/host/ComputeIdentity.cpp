@@ -4,9 +4,7 @@
 #include "host/WindowsFile.hpp"
 #ifndef _WIN32
 #include <fcntl.h>
-#include <linux/fs.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/file.h>
 #include <unistd.h>
 #endif
@@ -85,10 +83,12 @@ struct File
 #endif
 };
 #ifndef _WIN32
+bool owner_only(struct stat const& status)
+{ return status.st_uid == ::geteuid() && !(status.st_mode & 0077); }
 void sync_directory(fs::path const& path)
 {
     File directory{::open(path.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
-    require(directory.fd >= 0 && !::fsync(directory.fd), "cannot sync pool configuration directory");
+    require(directory.fd >= 0 && !file_io::flush(directory.fd), "cannot sync pool configuration directory");
 }
 #endif
 void remove_file(fs::path const& path, bool optional = true)
@@ -128,13 +128,19 @@ void write_private(fs::path const& path, std::span<uint8_t const> bytes)
 #else
     File file{::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600)};
     require(file.fd >= 0, "cannot create private pool file (destination must not exist)");
+    struct stat status{};
+    if (::fstat(file.fd, &status))
+        throw fs::filesystem_error("inspect new private pool file", path, {errno, std::generic_category()});
+    if (!S_ISREG(status.st_mode) || status.st_nlink != 1 || !owner_only(status))
+        throw pos2gpu::PrivateStorageUnavailable("cannot protect pool credentials in " + path_text(path.parent_path()) +
+            ". Choose a directory that supports owner-only files");
     while (!bytes.empty())
     {
         auto count = ::write(file.fd, bytes.data(), bytes.size());
         if (count < 0 && errno == EINTR) continue;
         require(count > 0, "cannot write private pool file"); bytes = bytes.subspan(size_t(count));
     }
-    require(!::fsync(file.fd), "cannot sync private pool file");
+    require(!file_io::flush(file.fd), "cannot sync private pool file");
 #endif
 }
 void write_private(fs::path const& path, std::string const& value)
@@ -166,7 +172,7 @@ std::string read_private(fs::path const& path, bool allow_missing = false)
     if (allow_missing && file.fd < 0 && errno == ENOENT) return {};
     struct stat status{};
     require(file.fd >= 0 && !::fstat(file.fd, &status) && S_ISREG(status.st_mode) &&
-        status.st_uid == ::geteuid() && !(status.st_mode & 0077) && status.st_size > 0 && status.st_size <= private_file_limit,
+        owner_only(status) && status.st_size > 0 && status.st_size <= private_file_limit,
         "pool files must be owned by this user, private (mode 600), and at most 1 MiB");
     std::string result(size_t(status.st_size), '\0'); size_t position = 0;
     while (position < result.size())
@@ -472,7 +478,7 @@ struct PoolLock
         file{::open((directory / name).c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)}
     {
         struct stat status{};
-        require(file.fd >= 0 && !::fstat(file.fd, &status) && S_ISREG(status.st_mode) && status.st_uid == ::geteuid() && !(status.st_mode & 0077),
+        require(file.fd >= 0 && !::fstat(file.fd, &status) && S_ISREG(status.st_mode) && owner_only(status),
             "cannot open private pool lock");
         int result; do { result = ::flock(file.fd, LOCK_EX | (wait ? 0 : LOCK_NB)); } while (result && errno == EINTR);
         held = !result;
@@ -540,12 +546,10 @@ void export_private(fs::path const& destination, std::span<uint8_t const> value,
         write_private(temporary, value);
 #ifdef _WIN32
         pos2gpu::move_private_path(temporary, destination, false);
-#else
-        require(!::link(temporary.c_str(), destination.c_str()), "pool export destination already exists or cannot be published");
-#endif
         if (published) *published = true;
-#ifndef _WIN32
-        remove_file(temporary, false);
+#else
+        if (file_io::publish_temporary_file(temporary, destination, false, published))
+            throw fs::filesystem_error("publish pool export", destination, {errno, std::generic_category()});
         sync_directory(destination.has_parent_path() ? destination.parent_path() : fs::path("."));
 #endif
     }
@@ -565,6 +569,18 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
 #else
     std::string temporary = (parent / ".partial.XXXXXX").string();
     require(::mkdtemp(temporary.data()), "cannot create private pool configuration directory");
+    File held{::open(temporary.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat status{};
+    if (held.fd < 0 || ::fstat(held.fd, &status)) {
+        int const error = errno;
+        ::rmdir(temporary.c_str());
+        throw fs::filesystem_error("inspect new private pool directory", parent, {error, std::generic_category()});
+    }
+    if (!owner_only(status)) {
+        ::rmdir(temporary.c_str());
+        throw pos2gpu::PrivateStorageUnavailable("cannot protect pool credentials in " + path_text(parent) +
+            ". Use the default account directory or choose a location that supports owner-only directories");
+    }
 #endif
     try
     {
@@ -578,12 +594,31 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
         pos2gpu::move_private_path(temporary, directory, false);
 #else
         sync_directory(temporary);
-        require(!::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD, directory.c_str(), RENAME_NOREPLACE),
-            "pool configuration already exists or could not be published");
+        if (file_io::rename_file(fs::path(temporary), directory, false)) {
+            int const error = errno;
+            if (error == EOPNOTSUPP || error == ENOSYS || error == EINVAL)
+                throw std::runtime_error("cannot publish the pool configuration in " + path_text(parent) +
+                    ". Use the default account directory or choose a filesystem with exclusive directory rename");
+            throw fs::filesystem_error("publish pool configuration", directory, {error, std::generic_category()});
+        }
         sync_directory(parent);
 #endif
     }
-    catch (...) { pos2gpu::discard_private_tree(temporary); throw; }
+    catch (...) {
+#ifdef _WIN32
+        pos2gpu::discard_private_tree(temporary);
+#else
+        struct stat named{};
+        if (!::lstat(temporary.c_str(), &named) && file_io::same_file(status, named)) {
+            // The parent can be shared. Clean up only this staged directory
+            // and the four filenames a successful setup could have created.
+            for (auto filename : {"profile", "authority.key", "credentials.pem", "ca.pem"})
+                (void)::unlinkat(held.fd, filename, 0);
+            (void)::rmdir(temporary.c_str());
+        }
+#endif
+        throw;
+    }
     return *load_pool(directory);
 }
 } // namespace
@@ -616,7 +651,7 @@ static bool private_directory_exists(fs::path const& directory)
     struct stat status{};
     if (::lstat(directory.c_str(), &status))
     { if (errno == ENOENT) return {}; throw std::runtime_error("cannot inspect pool configuration directory"); }
-    require(S_ISDIR(status.st_mode) && status.st_uid == ::geteuid() && !(status.st_mode & 0077),
+    require(S_ISDIR(status.st_mode) && owner_only(status),
         "pool configuration directory must be owned by this user and private (mode 700)");
 #endif
     return true;

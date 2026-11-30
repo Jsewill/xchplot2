@@ -67,8 +67,9 @@ runtime DLLs are bundled. No CUDA, HIP/ROCm, or oneAPI SDK installation is neede
 Install the normal graphics driver: NVIDIA 576.57+, AMD Adrenalin with the
 HIP 6 runtime, or Intel's graphics driver with Level Zero support.
 It requires Windows 10 22H2, Windows 11, or Server 2022/2025, an AES/SSSE3/SSE4.1
-CPU, and an ACL-capable filesystem for plots and spill. Ordinary plots support
-NTFS/ReFS; grouped construction requires local NTFS. Windows GPU plotting
+CPU, and a writable destination. If the destination cannot protect a job
+manifest, the application keeps it in the current account's local state.
+Windows GPU plotting
 remains experimental. See [Windows](#windows) for source builds and known
 limitations.
 
@@ -521,9 +522,12 @@ AdaptiveCpp's CMake launcher expects their GNU-style command line.
 The generic-only Windows CPU JIT requires Visual Studio's static CRT libraries
 at runtime; the packaged application avoids that dependency.
 
-Use an ACL-capable filesystem (NTFS/ReFS) for ordinary plots, manifests and
-spill. Grouped construction and recovery require local NTFS; sparse,
-compressed, encrypted and network-backed group storage is rejected. The
+Choose a writable output volume and use ACL-capable storage for an explicitly
+selected private manifest and spill. On a destination such as exFAT, Windows
+applies the volume's access rules to plot files and keeps private job records
+under `%LOCALAPPDATA%\xchplot2`. Grouped files require reliable identity,
+locking and write-through publication. See the
+[grouped storage limits](REFERENCE.md#grouped-plotting-and-drive-filling). The
 Windows group and background-service ports remain experimental. See the
 [shared-compute reference](REFERENCE.md#shared-compute) for enrollment,
 services and firewall requirements.

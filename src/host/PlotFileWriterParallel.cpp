@@ -524,7 +524,7 @@ size_t write_plot_file_parallel(
     // Exclusive temporary file in the destination directory. Keep its open
     // descriptor through the durability barrier; never reopen a pathname.
     std::vector<char> iobuf(size_t{4} << 20);
-    PlotOutputTemp temporary(group_grow::file_io::native_path(filename));
+    PlotOutputTemp temporary(group_grow::file_io::native_path(filename), OutputAccess::destination);
     if (std::setvbuf(temporary.file, iobuf.data(), _IOFBF, iobuf.size()) != 0)
         throw std::runtime_error("Failed to buffer " + temporary.path);
     size_t bytes_written = 0;
@@ -599,8 +599,9 @@ size_t write_plot_file_parallel(
 #ifndef _WIN32
     check_parent();
 #endif
-    if (io::rename_file(temporary.path, filename, target.fd >= 0))
-        throw std::runtime_error("Failed to publish " + filename + ": " + std::strerror(errno));
+    if (io::publish_temporary_file(io::native_path(temporary.path), io::native_path(filename), target.fd >= 0))
+        throw std::filesystem::filesystem_error("publish complete plot", io::native_path(filename),
+            {errno, std::generic_category()});
     temporary.renamed = true;
     publish_lock.unlock();
     if (on_visible) on_visible(entry, written);

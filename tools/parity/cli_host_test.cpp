@@ -34,8 +34,15 @@
 #endif
 #ifdef CLI_TEST_WRAP_DIRECTORY_SYNC
 #include <sys/stat.h>
-enum class DirectoryFailure { none, sync, close };
+enum class DirectoryFailure { none, sync, close, unsupported_sync };
 static DirectoryFailure directory_failure = DirectoryFailure::none;
+static int exclusive_rename_error = 0;
+extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
+extern "C" int __wrap_renameat2(int from, char const* old_name, int to, char const* new_name, unsigned flags)
+{
+    if (exclusive_rename_error && flags == RENAME_NOREPLACE) { errno = exclusive_rename_error; return -1; }
+    return __real_renameat2(from, old_name, to, new_name, flags);
+}
 static struct stat manifest_directory{};
 static thread_local int synced_directory = -1;
 extern "C" int __real_fsync(int);
@@ -45,6 +52,7 @@ extern "C" int __wrap_fsync(int fd)
     if (directory_failure != DirectoryFailure::none && !::fstat(fd, &info) &&
         info.st_dev == manifest_directory.st_dev && info.st_ino == manifest_directory.st_ino) {
         if (directory_failure == DirectoryFailure::sync) { errno = EIO; return -1; }
+        if (directory_failure == DirectoryFailure::unsupported_sync) { errno = EOPNOTSUPP; return -1; }
         synced_directory = fd;
     }
     return __real_fsync(fd);
@@ -761,6 +769,14 @@ int main(int argc, char** argv)
             (std::filesystem::perms::group_all | std::filesystem::perms::others_all))
            == std::filesystem::perms::none);
 #endif
+#ifndef _WIN32
+    std::filesystem::permissions(saved, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
+    bool public_manifest_refused = false;
+    try { pos2gpu::write_manifest(saved.string(), {entry}); }
+    catch (pos2gpu::PrivateStorageUnavailable const&) { public_manifest_refused = true; }
+    assert(public_manifest_refused && pos2gpu::parse_manifest(saved.string()) == std::vector{entry});
+    std::filesystem::permissions(saved, std::filesystem::perms::group_read, std::filesystem::perm_options::remove);
+#endif
     std::thread same([&] { pos2gpu::write_manifest(saved.string(), {entry}); });
     pos2gpu::write_manifest(saved.string(), {entry});
     same.join();
@@ -841,6 +857,25 @@ int main(int argc, char** argv)
         "-d", "cpu", "-M", "256M", "-t", dir.string(), "--quiet", "--no-progress", "--continue-on-error"};
 #ifdef CLI_TEST_WRAP_DIRECTORY_SYNC
     assert(!::stat(dir.c_str(), &manifest_directory));
+    {
+        // A complete temporary file can use no-clobber linking on a volume
+        // without exclusive rename. Preserve a competing file and real errors.
+        namespace io = group_grow::file_io;
+        auto const source = dir / "temporary-source", target = dir / "published-target";
+        put(source, "complete");
+        exclusive_rename_error = EOPNOTSUPP;
+        assert(!io::publish_temporary_file(source, target) && !std::filesystem::exists(source));
+        put(source, "different");
+        assert(io::publish_temporary_file(source, target) && errno == EEXIST &&
+               std::filesystem::file_size(target) == 8 && std::filesystem::file_size(source) == 9);
+        exclusive_rename_error = EIO;
+        assert(io::publish_temporary_file(source, dir / "unpublished-target") && errno == EIO &&
+               !std::filesystem::exists(dir / "unpublished-target"));
+        exclusive_rename_error = 0;
+        directory_failure = DirectoryFailure::unsupported_sync;
+        io::sync_directory(dir, "portable publication");
+        directory_failure = DirectoryFailure::none;
+    }
     for (auto failure : {DirectoryFailure::sync, DirectoryFailure::close}) {
         std::string const operation = failure == DirectoryFailure::sync ? "sync" : "close";
         auto const unpublished = dir / ("directory-" + operation);
