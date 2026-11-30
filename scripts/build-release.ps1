@@ -45,8 +45,16 @@ foreach ($directory in $licenses, $runtime) {
     if (Test-Path $directory) { Remove-Item -Recurse -Force $directory }
     New-Item -ItemType Directory -Force $directory | Out-Null
 }
-$components = if ($arm64) { 'core,cuda' } else { 'core,cuda,hip' }
+$components = if ($arm64) { 'core' } else { 'core,hip' }
 python "$prefix/bin/acpp" "--acpp-deploy=${components}:$runtime"
+# AdaptiveCpp 25.10 records the original SDK's absolute libdevice and import
+# library paths in its CUDA deployment manifest. A restored Windows SDK can
+# be on a different drive. Use the current SDK and the installed backend;
+# the architecture-specific CUDA runtime DLL is copied below.
+Copy-Item "$prefix/bin/hipSYCL/rt-backend-cuda.dll" "$runtime/hipSYCL"
+Copy-Item "$prefix/lib/hipSYCL/bitcode/libkernel-sscp-ptx-full.bc" "$runtime/hipSYCL/bitcode"
+New-Item -ItemType Directory -Force "$runtime/hipSYCL/ext/bitcode/ptx" | Out-Null
+Copy-Item "$env:CUDA_PATH/nvvm/libdevice/libdevice.10.bc" "$runtime/hipSYCL/ext/bitcode/ptx"
 # Integrated LLVM's OpenMP manifest can name an import library instead of its DLL.
 Get-ChildItem $runtime -Filter '*.lib' | Remove-Item
 Copy-Item "$prefix/bin/libomp.dll" $runtime
