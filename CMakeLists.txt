@@ -704,6 +704,10 @@ endforeach()
 # throughput number and a wrong one.
 include(cmake/HostTests.cmake)
 
+add_executable(cuda_peer_access_test tools/parity/cuda_peer_access_test.cpp)
+target_include_directories(cuda_peer_access_test PRIVATE src ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_link_libraries(cuda_peer_access_test PRIVATE Threads::Threads)
+
 add_executable(cuda_spill_ops_test tools/parity/cuda_spill_ops_test.cu
                                    src/host/TempFile.cpp)
 target_include_directories(cuda_spill_ops_test PRIVATE ${CMAKE_SOURCE_DIR}/src)

@@ -3,7 +3,7 @@
 #include "host/MultiGpuPlotPipeline.hpp"
 
 #include "gpu/AesGpu.cuh"
-#include "gpu/CudaError.hpp"
+#include "gpu/CudaPeerAccess.hpp"
 #include "gpu/T1Kernel.cuh"
 #include "gpu/T2Kernel.cuh"
 #include "gpu/T3Kernel.cuh"
@@ -92,21 +92,16 @@ class Transfer {
 public:
     ~Transfer() { if (window_) (void)cudaFreeHost(window_); }
     template<class T>
-    void copy(T* dst, int to, T const* src, int from, size_t count, bool bounce)
+    void copy(T* dst, int to, T const* src, int from, size_t count, CudaPeerAccess const& peers)
     {
         if (!count) return;
         auto bytes = count * sizeof(T);
-        if (!bounce && to == from) {
-            check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream), "copy local shard");
-            return;
-        }
-        if (!bounce) {
-            int peer = 0;
-            check_cuda(cudaDeviceCanAccessPeer(&peer, to, from), "query CUDA shard peer");
-            if (peer) {
+        if (peers.direct(to, from)) {
+            if (to == from)
+                check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream), "copy local shard");
+            else
                 check_cuda(cudaMemcpyPeerAsync(dst, to, src, from, bytes, stream), "copy CUDA peer shard");
-                return;
-            }
+            return;
         }
         if (!window_) {
             window_size_ = std::min(window_bytes, bytes);
@@ -183,7 +178,7 @@ __global__ void key_cuts(Key const* keys, size_t count, uint64_t domain, size_t 
 // Gather one contiguous key interval from every source and sort the interval
 // on its owner. Concatenating the owners now gives the globally sorted table.
 template<class K, class V>
-void distributed_sort(std::vector<Rows<K,V>>& sources, std::vector<int> const& devices, int bits, bool bounce)
+void distributed_sort(std::vector<Rows<K,V>>& sources, std::vector<int> const& devices, int bits, CudaPeerAccess const& peers)
 {
     size_t const n = devices.size();
     std::vector<std::vector<uint64_t>> cuts(n, std::vector<uint64_t>(n + 1));
@@ -206,9 +201,9 @@ void distributed_sort(std::vector<Rows<K,V>>& sources, std::vector<int> const& d
         for (size_t s = 0; s < n; ++s) {
             size_t const first = cuts[s][r], len = cuts[s][r+1] - first;
             if (!len) continue;
-            transfer.copy(owners[r].keys.get() + offset, devices[r], sources[s].keys.get() + first, devices[s], len, bounce);
+            transfer.copy(owners[r].keys.get() + offset, devices[r], sources[s].keys.get() + first, devices[s], len, peers);
             if constexpr (!std::is_same_v<V, NoValue>)
-                transfer.copy(owners[r].values.get() + offset, devices[r], sources[s].values.get() + first, devices[s], len, bounce);
+                transfer.copy(owners[r].values.get() + offset, devices[r], sources[s].values.get() + first, devices[s], len, peers);
             offset += len;
         }
     });
@@ -217,14 +212,14 @@ void distributed_sort(std::vector<Rows<K,V>>& sources, std::vector<int> const& d
 }
 
 template<class T, class Source>
-Buffer<T> replicate(std::vector<int> const& devices, size_t rank, std::vector<size_t> const& sizes, Source source, bool bounce)
+Buffer<T> replicate(std::vector<int> const& devices, size_t rank, std::vector<size_t> const& sizes, Source source, CudaPeerAccess const& peers)
 {
     auto out = allocate<T>(std::accumulate(sizes.begin(), sizes.end(), size_t{0}));
     Transfer transfer;
     size_t offset = 0;
     for (size_t s = 0; s < devices.size(); ++s) {
         if (!sizes[s]) continue;
-        transfer.copy(out.get() + offset, devices[rank], source(s), devices[s], sizes[s], bounce);
+        transfer.copy(out.get() + offset, devices[rank], source(s), devices[s], sizes[s], peers);
         offset += sizes[s];
     }
     drain();
@@ -297,11 +292,15 @@ GpuPipelineResult run_cuda_sharded(GpuPipelineConfig const& cfg, std::vector<int
     size_t const n = devices.size();
     if (!n || n > (size_t{1} << (t1.num_section_bits + t1.num_match_key_bits)))
         throw std::invalid_argument("sharded plotting needs at least one device and one T1 bucket per shard");
-    for (int device : std::set<int>(devices.begin(), devices.end())) {
+    std::set<int> const physical(devices.begin(), devices.end());
+    for (int device : physical) {
         if (device < 0) throw std::invalid_argument("shard device ids must be non-negative");
         bind_current_device(device);
         initialize_aes_tables();
     }
+    CudaPeerAccess peers(!host_bounce);
+    for (int accessing : physical)
+        for (int peer : physical) (void)peers.enable(accessing, peer);
     size_t const xs_count = size_t{1} << cfg.k;
     auto const cap = match_phase_capacity(cfg.k, t1.num_section_bits);
     auto const* id = cfg.plot_id.data();
@@ -313,7 +312,7 @@ GpuPipelineResult run_cuda_sharded(GpuPipelineConfig const& cfg, std::vector<int
         xs[r] = Rows<uint32_t,uint32_t>(end - begin);
         check_cuda(launch_xs_gen_range(id, cfg.k, false, begin, end, xs[r].keys.get(), xs[r].values.get(), stream), "generate shard Xs");
     });
-    distributed_sort(xs, devices, cfg.k, host_bounce);
+    distributed_sort(xs, devices, cfg.k, peers);
     auto sizes = row_sizes(xs);
     std::vector<Buffer<XsCandidateGpu>> packed_xs(n);
     on_shards(devices, [&](size_t r) {
@@ -324,7 +323,7 @@ GpuPipelineResult run_cuda_sharded(GpuPipelineConfig const& cfg, std::vector<int
 
     std::vector<Rows<uint32_t,uint64_t>> table1(n);
     on_shards(devices, [&](size_t r) {
-        auto input = replicate<XsCandidateGpu>(devices, r, sizes, [&](size_t s) { return packed_xs[s].get(); }, host_bounce);
+        auto input = replicate<XsCandidateGpu>(devices, r, sizes, [&](size_t s) { return packed_xs[s].get(); }, peers);
         auto const range = match_range(t1, r, n, cap);
         auto& out = table1[r];
         out = Rows<uint32_t,uint64_t>(range.capacity);
@@ -335,15 +334,15 @@ GpuPipelineResult run_cuda_sharded(GpuPipelineConfig const& cfg, std::vector<int
     packed_xs.clear();
     result.t1_count = total_count(table1, cap);
     if (!result.t1_count) return result;
-    distributed_sort(table1, devices, cfg.k, host_bounce);
+    distributed_sort(table1, devices, cfg.k, peers);
     sizes = row_sizes(table1);
 
     // Sorting (match_info, x_bits) keys carries metadata without a second
     // device permutation; match_info is the primary key consumed by T3.
     std::vector<Rows<uint64_t,uint64_t>> table2(n);
     on_shards(devices, [&](size_t r) {
-        auto keys = replicate<uint32_t>(devices, r, sizes, [&](size_t s) { return table1[s].keys.get(); }, host_bounce);
-        auto meta = replicate<uint64_t>(devices, r, sizes, [&](size_t s) { return table1[s].values.get(); }, host_bounce);
+        auto keys = replicate<uint32_t>(devices, r, sizes, [&](size_t s) { return table1[s].keys.get(); }, peers);
+        auto meta = replicate<uint64_t>(devices, r, sizes, [&](size_t s) { return table1[s].values.get(); }, peers);
         auto const range = match_range(t2, r, n, cap);
         auto& out = table2[r];
         out = Rows<uint64_t,uint64_t>(range.capacity);
@@ -360,7 +359,7 @@ GpuPipelineResult run_cuda_sharded(GpuPipelineConfig const& cfg, std::vector<int
     table1.clear();
     result.t2_count = total_count(table2, cap);
     if (!result.t2_count) return result;
-    distributed_sort(table2, devices, cfg.k + 32, host_bounce);
+    distributed_sort(table2, devices, cfg.k + 32, peers);
     sizes = row_sizes(table2);
     std::vector<Buffer<uint32_t>> mi(n), xbits(n);
     on_shards(devices, [&](size_t r) {
@@ -376,9 +375,9 @@ GpuPipelineResult run_cuda_sharded(GpuPipelineConfig const& cfg, std::vector<int
 
     std::vector<Rows<uint64_t,NoValue>> fragments(n);
     on_shards(devices, [&](size_t r) {
-        auto keys = replicate<uint32_t>(devices, r, sizes, [&](size_t s) { return mi[s].get(); }, host_bounce);
-        auto bits = replicate<uint32_t>(devices, r, sizes, [&](size_t s) { return xbits[s].get(); }, host_bounce);
-        auto meta = replicate<uint64_t>(devices, r, sizes, [&](size_t s) { return table2[s].values.get(); }, host_bounce);
+        auto keys = replicate<uint32_t>(devices, r, sizes, [&](size_t s) { return mi[s].get(); }, peers);
+        auto bits = replicate<uint32_t>(devices, r, sizes, [&](size_t s) { return xbits[s].get(); }, peers);
+        auto meta = replicate<uint64_t>(devices, r, sizes, [&](size_t s) { return table2[s].values.get(); }, peers);
         auto const range = match_range(t3, r, n, cap);
         auto& out = fragments[r];
         out = Rows<uint64_t,NoValue>(range.capacity);
@@ -388,7 +387,7 @@ GpuPipelineResult run_cuda_sharded(GpuPipelineConfig const& cfg, std::vector<int
     });
     table2.clear(); mi.clear(); xbits.clear();
     result.t3_count = total_count(fragments, cap);
-    distributed_sort(fragments, devices, 2 * cfg.k, host_bounce);
+    distributed_sort(fragments, devices, 2 * cfg.k, peers);
     auto const counts = row_sizes(fragments);
     std::vector<size_t> offsets(n);
     std::exclusive_scan(counts.begin(), counts.end(), offsets.begin(), size_t{0});

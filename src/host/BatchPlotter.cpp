@@ -1997,12 +1997,8 @@ BatchResult run_batch_slice(PendingPlots entries,
     return res;
 }
 
-// Single-plot multi-GPU dispatch. Each plot in `entries` runs through
-// the sharded pipeline using all of `device_ids` cooperatively.
-// Phase 2.2 implements the Xs phase end-to-end; Phase 2.3+ wires
-// up T1/T2/T3 matches and fragment serialize. The pipeline class
-// throws a clear "Phase 2.3 not yet implemented" message when run()
-// reaches the T1 match step until that phase lands.
+// Split the input and table work across the selected GPUs, gather the sorted
+// fragments, then publish each plot while the next one is generated.
 //
 // Caller invariants (enforced in run_batch before this is called):
 //   - opts.shard_plot is true

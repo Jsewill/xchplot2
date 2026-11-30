@@ -284,6 +284,13 @@ int main(int argc, char** argv)
     }
     put(config, "");
     assert(cli({"batch", dir.string(), "--config", config.string()}) == 2);
+    for (std::vector<std::string> command : std::vector<std::vector<std::string>>{
+             {"bench"}, {"plot"}, {"batch", dir.string()}}) {
+        command.insert(command.end(), {"--tier", "pinned", "--config", config.string()});
+        std::string errors;
+        assert(capture(command, &errors).first == 1);
+        assert(errors.find("--tier expects") != errors.npos);
+    }
     auto empty_manifest = dir / "empty.tsv";
     put(empty_manifest, "# unfinished job\n");
     assert(cli({"batch", empty_manifest.string(), "--resume", "--config", config.string()}) == 2);

@@ -4,7 +4,7 @@
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/MultiGpuPipelineParallel.hpp"
 
-#include "gpu/CudaError.hpp"
+#include "gpu/CudaPeerAccess.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/HostMemory.hpp"
 #include "host/Cancel.hpp"
@@ -364,6 +364,10 @@ try
     // Host columns and output use portable pinned memory. For a direct
     // two-stage T2 handoff the receiver owns two additional device columns.
     bool const peer_copy = plot_runtime_options().pipeline_peer_copy && N == 2;
+    CudaPeerAccess peers(peer_copy);
+    if (peer_copy)
+        check_cuda(peers.enable(device_ids.front(), device_ids.back()),
+            "enable direct T2 pipeline transfer (use --pipeline-peer-copy off for pinned host staging)");
     int const alloc_stage = peer_copy ? N - 1 : 0;
     bind_current_device(roles[alloc_stage].device_id);
     std::vector<BoundaryBuffers> bufs(depth);
@@ -373,12 +377,6 @@ try
     } boundary_guard{bufs};
     uint64_t const peer_bytes = peer_copy ? peer_boundary_bytes(cap, depth) : 0;
     if (peer_copy) {
-        if (device_ids.front() != device_ids.back()) {
-            int can_access = 0;
-            check_cuda(cudaDeviceCanAccessPeer(&can_access, device_ids.front(), device_ids.back()), "query pipeline peer access");
-            if (!can_access)
-                throw std::runtime_error("pipeline devices lack direct peer access; use --pipeline-peer-copy off");
-        }
         auto const tiny = streaming_base_peak_bytes(k0, StreamingTier::Tiny, max_strength);
         auto const minimal = streaming_base_peak_bytes(k0, StreamingTier::Minimal, max_strength);
         auto const peak = tiers.empty() ? std::min(tiny, minimal) :

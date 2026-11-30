@@ -66,26 +66,19 @@ namespace {
 // in e.g. cub::DeviceRadixSort::SortPairs<uint32_t, uint32_t>(...).
 #define POOL_CHECK(...) ::pos2gpu::check_cuda((__VA_ARGS__), #__VA_ARGS__)
 
-// Format a byte count as "<N> bytes (<N.NN> MB)" for diagnostics. The
+// Format a byte count as "<N> bytes (<N.NN> MiB)" for diagnostics. The
 // raw byte count surfaces sub-MiB requests that would otherwise round
-// to "0 MB"; the MB form keeps human readability for the > 1 MiB case.
+// to "0 MiB"; the MiB form keeps human readability for the > 1 MiB case.
 inline std::string fmt_alloc_bytes(size_t bytes)
 {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%zu bytes (%.2f MB)",
+    std::snprintf(buf, sizeof(buf), "%zu bytes (%.2f MiB)",
                   bytes, double(bytes) / (1024.0 * 1024.0));
     return std::string(buf);
 }
 
-// cudaMalloc wrapper that includes the requested byte count + the
-// underlying CUDA error name/string in the diagnostic. The pool's
-// preflight cudaMemGetInfo check fails most attempts cleanly with
-// the "needs ~X.X GiB, only Y.Y GiB free" InsufficientVramError
-// shape, but a later cudaMalloc can race with another GPU consumer
-// (compositor spike, transient driver activity) and surface CUDA:2
-// (cudaErrorMemoryAllocation) — without this wrapper the caller saw
-// only "GpuBufferPool CUDA: out of memory" with no clue which alloc
-// or how big. Mirrors main's d7d2748 sycl_alloc_device_or_throw fix.
+// A different process may consume device memory after admission. Preserve the
+// failed allocation's name, size and CUDA status for the streaming fallback.
 template <typename T>
 inline void pool_alloc(T*& out, size_t bytes, char const* what)
 {
@@ -198,30 +191,27 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
         required_device_bytes = required_device;
         size_t free_b = 0, total_b = 0;
         POOL_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        if (auto cap = plot_runtime_options().max_vram) free_b = std::min(free_b, size_t(cap));
-        if (device_limit) free_b = std::min<uint64_t>(free_b, device_limit);
-        if (!vram_fits(free_b, required_device, margin)) {
-            auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
-            InsufficientVramError e(
-                "GpuBufferPool: insufficient device VRAM for k=" +
-                std::to_string(k) + " strength=" + std::to_string(strength) +
-                "; need ~" + std::to_string(to_gib(required_device + margin)).substr(0, 5) +
-                " GiB (pool " + std::to_string(to_gib(required_device)).substr(0, 5) +
-                " GiB + " + std::to_string(to_gib(margin)).substr(0, 4) +
-                " GiB runtime), only " +
-                std::to_string(to_gib(free_b)).substr(0, 5) +
-                " GiB free of " + std::to_string(to_gib(total_b)).substr(0, 5) +
-                " GiB total. Use a smaller k or a GPU with more VRAM.");
-            e.required_bytes = required_device + margin;
-            e.free_bytes     = free_b;
-            e.total_bytes    = total_b;
+        auto available = free_b;
+        if (auto cap = plot_runtime_options().max_vram) available = std::min<uint64_t>(available, cap);
+        if (device_limit) available = std::min<uint64_t>(available, device_limit);
+        if (!vram_fits(available, required_device, margin)) {
+            auto const required = vram_peak_with_margin(required_device, margin);
+            std::string message = "CUDA pool for k=" + std::to_string(k) + " strength=" +
+                std::to_string(strength) + " needs " + fmt_alloc_bytes(required) + " including the VRAM margin. ";
+            if (available < free_b)
+                message += "The plotting limit is " + fmt_alloc_bytes(available) + ". ";
+            message += "CUDA reports " + fmt_alloc_bytes(free_b) + " free of " + fmt_alloc_bytes(total_b);
+            InsufficientVramError e(message);
+            e.required_bytes = required;
+            e.free_bytes = free_b;
+            e.total_bytes = total_b;
             throw e;
         }
         // Overlap headroom: pool + dedicated frags + the same margin. A card
         // sitting on the pool's floor takes the aliased path instead — the
         // overlap is a speed-up bought with spare VRAM, never a requirement.
         overlap_d2h = allow_overlap &&
-            vram_fits(free_b, required_device + frags_overlap_bytes, margin);
+            vram_fits(available, required_device + frags_overlap_bytes, margin);
         frags_dedicated_bytes = overlap_d2h ? frags_overlap_bytes : 0;
     }
 
@@ -265,7 +255,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             if (error.code != cudaErrorMemoryAllocation) throw;
             (void)cudaGetLastError();
             InsufficientVramError exhausted(error.what());
-            exhausted.required_bytes = required_device_bytes + vram_safety_margin();
+            exhausted.required_bytes = vram_peak_with_margin(required_device_bytes, vram_safety_margin());
             release_allocations(true);
             POOL_CHECK(cudaMemGetInfo(&exhausted.free_bytes, &exhausted.total_bytes));
             throw exhausted;

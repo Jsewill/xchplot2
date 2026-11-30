@@ -1,5 +1,6 @@
 #pragma once
 #include "host/BatchPlotter.hpp"
+#include "host/GroupGpu.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -39,7 +40,7 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
     //   "all:<tier>"      → all GPUs default to <tier>, plus CPU worker
     //   "<int>:<tier>"    → explicit GPU id + per-GPU tier override
     //
-    // <tier> is one of plain/compact/minimal/tiny/pinned/auto. The "auto"
+    // <tier> is one of plain/compact/minimal/tiny/auto. The "auto"
     // sentinel explicitly opts back into auto-pick — useful for
     // overriding `gpu:<tier>` or global `--tier` on one specific GPU.
     //
@@ -47,10 +48,6 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
     // which uses tiny. `gpu:tiny,2:plain` = all GPUs tiny except GPU 2
     // which uses plain. `cpu:<tier>` is rejected — CPU worker has no
     // streaming tier.
-    auto is_valid_tier = [](std::string const& t) {
-        return t == "plain" || t == "compact" || t == "minimal" ||
-               t == "tiny"  || t == "auto";
-    };
     auto bad = [&](char const* why) {
         std::cerr << "Error: --devices: " << why
                   << " (token list: \"" << s << "\")\n";
@@ -84,7 +81,7 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
             selector    = tok.substr(0, colon);
             tier_suffix = tok.substr(colon + 1);
             if (tier_suffix.empty())  return bad("empty tier after `:`");
-            if (!is_valid_tier(tier_suffix)) {
+            if (tier_suffix == "pool" || !group_grow::valid_gpu_tier(tier_suffix)) {
                 return bad("invalid tier (expect plain|compact|minimal|tiny|auto)");
             }
         }

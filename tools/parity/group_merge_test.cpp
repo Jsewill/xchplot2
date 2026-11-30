@@ -331,7 +331,7 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     using namespace grow_controller_test;
     auto directory = group_grow::ScratchRoot::inspect(root);
     directory.available_bytes = 128 * mib;
-    group_grow::ScratchPool pool(std::vector{directory}, 0);
+    group_grow::ScratchPool pool{std::vector{directory}, 0};
     require(pool.try_reserve_output(0, directory, directory.available_bytes), "joint output reservation failed");
     pool.seal_recovery();
     Arguments args; args.max_ram = 256 * mib; args.workers = 2; args.window = 65536;

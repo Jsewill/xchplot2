@@ -291,8 +291,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                    : force a streaming tier even if the pool fits.\n"
         << "                                      Every tier must fit its peak plus VRAM buffer.\n"
         << "                                      Lower VRAM tiers use more host RAM.\n"
-        << "                                      Pinned is manual; Tiny is the automatic floor.\n"
         << "                                      auto selects a tier from measured VRAM.\n"
+        << "                                      Grouped plot and batch inputs also accept pool.\n"
         << "    -M, --max-host-ram SIZE         : cap modeled host RAM across batch workers.\n"
         << "                                      Limits CPU concurrency and GPU drain buffers.\n"
         << "                                      Streaming GPU tiers can spill cold tables\n"
@@ -1750,8 +1750,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (a == "--no-pipeline-plot") opts.pipeline_plot = false;
             else if (a == "--tier" && need(1)) {
                 std::string t = argv[++i];
-                if (t != "plain" && t != "compact" && t != "minimal"
-                    && t != "tiny" && t != "pinned" && t != "auto") {
+                if (t == "pool" || !group_grow::valid_gpu_tier(t)) {
                     std::cerr << "Error: --tier expects "
                                  "plain|compact|minimal|tiny|auto\n";
                     return 1;
@@ -2148,11 +2147,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (a == "--no-host-bounce") opts.prefer_peer_copy = true;
             else if (a == "--tier" && i + 1 < argc) {
                 std::string t = argv[++i];
-                if (t != "plain" && t != "compact" && t != "minimal"
-                    && t != "tiny" && t != "pinned" && t != "auto" && t != "pool") {
-                    std::cerr << "Error: --tier expects 'plain', 'compact', "
-                                 "'minimal', 'tiny', 'pinned', or 'auto' (got '"
-                              << t << "')\n";
+                if (!group_grow::valid_gpu_tier(t)) {
+                    std::cerr << "Error: --tier expects auto|pool|plain|compact|minimal|tiny (got '"
+                              << t << "'). Use pool for grouped plotting.\n";
                     return 1;
                 }
                 opts.streaming_tier = (t == "auto") ? "" : t;
@@ -2534,11 +2531,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (a == "--no-host-bounce") plot_prefer_peer_copy = true;
             else if  (a == "--tier" && need(1)) {
                 std::string t = argv[++i];
-                if (t != "plain" && t != "compact" && t != "minimal"
-                    && t != "tiny" && t != "pinned" && t != "auto" && t != "pool") {
-                    std::cerr << "Error: --tier expects 'plain', 'compact', "
-                                 "'minimal', 'tiny', 'pinned', or 'auto' (got '"
-                              << t << "')\n";
+                if (!group_grow::valid_gpu_tier(t)) {
+                    std::cerr << "Error: --tier expects auto|pool|plain|compact|minimal|tiny (got '"
+                              << t << "'). Use pool for grouped plotting.\n";
                     return 1;
                 }
                 plot_streaming_tier = (t == "auto") ? "" : t;
@@ -2933,6 +2928,10 @@ _xchplot2() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     local subcmds="plan plot fill status pause drain resume retire grow compute batch bench test devices verify parity-check completions"
     local tiers="plain compact minimal tiny auto"
+    case "${COMP_WORDS[1]}" in
+        plot|batch|plan|fill|grow) tiers+=" pool" ;;
+        compute) [[ "${COMP_WORDS[2]}" == join ]] && tiers+=" pool" ;;
+    esac
     local devices_tokens="all gpu cpu 0 1 2 3"
     if [[ "${COMP_WORDS[1]}" == plan || "${COMP_WORDS[1]}" == fill || "${COMP_WORDS[1]}" == status || "${COMP_WORDS[1]}" == pause || "${COMP_WORDS[1]}" == drain || "${COMP_WORDS[1]}" == resume || "${COMP_WORDS[1]}" == retire ]]; then
         local i option paths="" values=0 literal=0
@@ -3031,10 +3030,15 @@ _xchplot2() {
 complete -F _xchplot2 xchplot2
 )";
         } else if (shell == "zsh") {
-            std::cout << R"(#compdef xchplot2
+            std::cout << R"zsh(#compdef xchplot2
 _xchplot2() {
     local -a subcmds
     local state
+    local tiers="plain compact minimal tiny auto"
+    case "${words[2]}" in
+        plot|batch|plan|fill|grow) tiers+=" pool" ;;
+        compute) [[ "${words[3]}" == join ]] && tiers+=" pool" ;;
+    esac
     local positional='*:: :->args'
     subcmds=(plan:"Preview farming layout" fill:"Fill destination drives" status:"Inspect farm progress" pause:"Pause at a safe checkpoint" drain:"Finish started files, then stop" resume:"Continue paused or drained work" retire:"Detach destinations, keep plots" grow:"Extend an existing group" compute:"Share compute" batch:"Run a manifest of plots" plot:"Single-plot farmable mode" bench:"Measure plotting throughput" test:"Single test plot" devices:"List available GPU/CPU" verify:"Verify a plot file" parity-check:"Run parity tests" completions:"Emit shell completion script")
     if (( CURRENT == 2 )); then
@@ -3243,7 +3247,7 @@ _xchplot2() {
         '--max-owners[Maximum plotting job owners]:value:' \
         '--max-tasks[Maximum queued, active and recent task records]:value:' \
         '--max-frame-bytes[Maximum network message size in bytes]:value:' \
-        '--tier[Streaming tier]:tier:(plain compact minimal tiny auto)' \
+        "--tier[GPU plotting tier]:tier:($tiers)" \
         '-d[Device selector]:spec:(all gpu cpu 0 1 2 3)' '--devices[Device selector]:spec:(all gpu cpu 0 1 2 3)' \
         '--progress[Force aggregate progress line on]' \
         '--no-progress[Force aggregate progress line off]' \
@@ -3276,7 +3280,7 @@ _xchplot2() {
         "$positional"
 }
 _xchplot2 "$@"
-)";
+)zsh";
         } else if (shell == "fish") {
             std::cout << R"(# fish completion for xchplot2 — install at:
 #     ~/.config/fish/completions/xchplot2.fish
@@ -3479,6 +3483,7 @@ complete -c xchplot2 -n '__fish_use_subcommand' -a 'devices'       -d 'List avai
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'parity-check'  -d 'Run parity tests'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'completions'   -d 'Emit shell completion script'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l tier      -x -a 'plain compact minimal tiny auto'  -d 'Streaming tier'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch plan fill grow join' -l tier -x -a pool -d 'Grouped GPU pool'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s d -l devices -x -a 'all gpu cpu 0 1 2 3' -d 'Device selector'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l manifest  -r -d 'Saved job'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui -d 'Open the terminal dashboard'

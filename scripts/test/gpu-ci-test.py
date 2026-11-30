@@ -347,13 +347,22 @@ if kind == "batch":
     row, = rows
     if row[4] == "gplot-v2-grouped":
         assert row[0] == "18" and row[9] == "2" and sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
+        if row[1] == "11":
+            assert row[2:8] == ["0", "0", "gplot-v2-grouped", "ab" * 32, "00" * 112, "."]
+            if "--tier" in sys.argv:
+                assert sys.argv[sys.argv.index("--tier") + 1] == "tiny"
+                assert sys.argv[sys.argv.index("--generation-overlap") + 1] == "off"
+            corrupt = failure == "group-strength11-parity" and "--tier" in sys.argv
+            Path(row[8]).write_bytes(b"mismatch" if corrupt else b"strength11")
+            sys.exit(0)
+        assert row[1] == "2"
         Path(row[8]).write_bytes(b"group")
         if "--generation-overlap" in sys.argv:
             assert sys.argv[sys.argv.index("--max-vram") + 1] == "273M"
             auto = sys.argv[sys.argv.index("--generation-overlap") + 1] == "auto"
             if auto and failure == "group-pin-refused":
                 print("[grow-gpu-timing] event=host-output-allocation member=0 end_ns=1 status=failed")
-            events = (("generation-borrowed", "output-borrowed") if auto and failure in ("correctness", "shared-correctness")
+            events = (("generation-borrowed", "output-borrowed") if auto and failure in ("correctness", "shared-correctness", "group-strength11-parity")
                       else ("generation-tiled",))
             for member in (1, 2):
                 for event in events:
@@ -430,6 +439,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("correctness", "complete", None, None),
              ("group-always-tiled", "group-auto", "RuntimeError", None),
              ("group-pin-refused", "complete", None, None),
+             ("group-strength11-parity", "group-strength11-tiny", "RuntimeError", None),
              ("group-low-host", "complete", None, None),
              ("group-low-budget", "complete", None, None),
              ("shared-low-host", "complete", None, None),
@@ -497,8 +507,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert sum(command[0] == "test" for command in calls) == len(vectors) + len(mixed_shapes) - 1 + 2 * len(standalone)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = (len(ci["TIERS"]) + len(info["spill_tiers"])) * len(vectors)
-            assert sum(command[0] == "batch" for command in calls) == tier_runs + 2 + (3 if group_ran else 0)
-            assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + int(group_ran) + len(standalone)
+            assert sum(command[0] == "batch" for command in calls) == tier_runs + 2 + (5 if group_ran else 0)
+            assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + 2 * int(group_ran) + len(standalone)
             assert summary["mixed_groups"]["rows"] == [dict(k=k, strength=s, full_proofs_validated=2)
                                                        for k, s in mixed_shapes]
             if suite == "correctness":
@@ -506,6 +516,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
                 assert group["status"] == ("passed" if failure in ("correctness", "shared-correctness") else "skipped")
                 if group_ran:
                     assert group["cap_mib"] == 273 and group["full_proofs_validated"] == 2
+                    assert group["strength11_tiny_full_proofs_validated"] == 2
             else:
                 assert "group_handoff" not in summary
             for vector in summary["vectors"]:

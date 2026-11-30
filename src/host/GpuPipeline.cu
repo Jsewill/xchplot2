@@ -1139,12 +1139,7 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
         r.d2h_done_event           = nullptr;
         return r;
     } catch (InsufficientVramError const& e) {
-        std::fprintf(stderr,
-            "[xchplot2] pool needs %.2f GiB, only %.2f GiB free of "
-            "%.2f GiB — falling back to streaming pipeline\n",
-            e.required_bytes / double(1ULL << 30),
-            e.free_bytes     / double(1ULL << 30),
-            e.total_bytes    / double(1ULL << 30));
+        std::fprintf(stderr, "[xchplot2] %s — falling back to streaming pipeline\n", e.what());
         return run_gpu_pipeline_streaming(cfg);
     }
 }
