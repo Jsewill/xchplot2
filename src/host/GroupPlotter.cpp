@@ -4413,7 +4413,25 @@ struct Construction
         // hiding a legacy public name. Audits and engine handoffs never rename.
         if (writing && config.private_output && (!external || identity().pending || external->can_append()))
         {
-            if (!publication::pending(path)) { publication::hide(path); confirm(); }
+            if (!publication::pending(path))
+            {
+#ifdef __linux__
+                // Refuse a completed reflink before removing its harvestable name.
+                // The engine checks again before reserving or modifying any extents.
+                auto const target = file_io::native_path(path);
+                int const fd = ::open(target.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                if (fd < 0) throw fs::filesystem_error("open published group before growth", target, {errno, std::generic_category()});
+                group_grow::farm::inventory_detail::Handle pinned(fd);
+                file_io::Stat held{};
+                if (file_io::inspect_fd(fd, &held)) throw fs::filesystem_error("inspect published group before growth", target, {errno, std::generic_category()});
+                require(file_io::is_regular(held.st_mode) && held.st_nlink == 1, "published growth target must be a regular file with one link");
+                (void)group_grow::possible_shared_prefix(fd, uint64_t(held.st_size),
+                    "shared/reflinked target extents require explicit unsharing before growth. Make an independent copy with cp --reflink=never",
+                    "cannot inspect published group extent sharing before growth");
+                unchanged(held, path);
+#endif
+                publication::hide(path); confirm();
+            }
             else if (confirm_recovered_private_name)
             {
                 // A previous hide may have renamed the reader's file before
@@ -8934,6 +8952,8 @@ struct FarmingJob
     std::vector<std::pair<fs::path, stream_state::Stamp>> migration_copies;
     std::vector<fs::path> directories;
     std::set<size_t> relocated, rebound;
+    std::map<fs::path, std::shared_ptr<group_grow::FarmingMetadataDirectory>> relocation_metadata;
+    uint64_t relocation_bytes = 0;
     std::string digest;
     std::string requested_update;
     std::vector<std::string> requested_identities;
@@ -8941,6 +8961,20 @@ struct FarmingJob
     bool preview_rebased = false;
     std::optional<bool> legacy_metadata;
 
+    std::shared_ptr<group_grow::FarmingMetadataDirectory> metadata_directory(fs::path const& path,
+        std::optional<bool> legacy = {}, bool available = true) const
+    {
+        if (auto const at = relocation_metadata.find(path); at != relocation_metadata.end()) {
+            require(available && !legacy.value_or(false), "relocated farm changed its private metadata layout");
+            at->second->check(); return at->second;
+        }
+        return std::make_shared<group_grow::FarmingMetadataDirectory>(path, legacy, available);
+    }
+    std::string native_identity(fs::path const& path) const
+    {
+        if (auto const at = relocation_metadata.find(path); at != relocation_metadata.end()) return at->second->directory_identity();
+        return group_grow::farming_directory_identity(path);
+    }
     void check() const
     {
         if (preview) require(stream_state::stamp(preview_path) == preview->stamp,
@@ -8954,12 +8988,12 @@ struct FarmingJob
 void rebind_farming_directories(FarmingJob& job, std::span<fs::path const> requested)
 {
     if (!job.saved) return;
-    auto identity = [](fs::path const& path) -> std::optional<std::string>
+    auto identity = [&](fs::path const& path) -> std::optional<std::string>
     {
         std::error_code error; bool const present = fs::is_directory(path, error);
         require(!error || error == std::errc::no_such_file_or_directory,
             "cannot inspect farming destination: " + file_io::path_text(path));
-        return present ? std::optional{group_grow::farming_directory_identity(path)} : std::nullopt;
+        return present ? std::optional{job.native_identity(path)} : std::nullopt;
     };
     std::map<std::string, fs::path> candidates;
     std::vector<fs::path> roots(requested.begin(), requested.end());
@@ -9138,15 +9172,6 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         job.preview = group_grow::load_farming_preview(args.from_plan, args.max_ram);
         job.preview_path = args.from_plan;
         farming_preview_arguments(args, job.preview->preview);
-        for (auto const& member : job.preview->preview.state.directories)
-        {
-            auto const path = file_io::native_path(member.directory);
-            bool const present = fs::is_directory(path);
-            if (present && group_grow::farming_directory_identity(path) == member.directory_identity) continue;
-            require(!present || !group_grow::farming_member(member), "saved preview destination storage identity or topology changed");
-            unavailable_preview.insert(path);
-            if (!args.manifest.empty() && group_grow::farming_mount_within(args.manifest, path)) args.manifest.clear();
-        }
     }
     std::vector<fs::path> requested;
     std::set<fs::path> reserved_requested;
@@ -9178,7 +9203,28 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         bool const reserved = group_grow::farming_metadata_namespace(replacement);
         replacement = fs::canonical(replacement);
         if (reserved) reserved_requested.insert(replacement);
+        require(!fs::exists(old) || fs::equivalent(old, replacement), "old destination is still present; take it offline before relocating its job");
+        auto metadata = std::make_shared<group_grow::FarmingMetadataDirectory>(replacement, std::nullopt, true, old);
+        if (metadata->relocation) {
+            auto const& move = *metadata->relocation;
+            auto bytes = uint64_t(sizeof(move)) + move.original.capacity() + move.source_identity.capacity() +
+                move.target_identity.capacity() + move.target_marker.capacity();
+            for (auto const* path : std::array<fs::path const*, 4>{&move.source, &move.marker, &move.binding, &replacement})
+                bytes = sum(bytes, group_grow::farm_metadata_detail::path_memory(*path));
+            job.relocation_bytes = sum(job.relocation_bytes, bytes);
+            require(job.relocation_bytes < args.max_ram / 8, "farming relocation records exceed --max-host-ram");
+            require(job.relocation_metadata.emplace(replacement, std::move(metadata)).second, "duplicate relocation destination");
+        }
         directories.push_back(replacement);
+    }
+    if (job.preview) for (auto const& member : job.preview->preview.state.directories)
+    {
+        auto const path = file_io::native_path(member.directory);
+        bool const present = fs::is_directory(path);
+        if (present && job.native_identity(path) == member.directory_identity) continue;
+        require(!present || !group_grow::farming_member(member), "saved preview destination storage identity or topology changed");
+        unavailable_preview.insert(path);
+        if (!args.manifest.empty() && group_grow::farming_mount_within(args.manifest, path)) args.manifest.clear();
     }
     std::map<std::string, group_grow::FarmingState> revisions;
     uint64_t revisions_memory = 0;
@@ -9257,7 +9303,8 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
                 }); });
             require(member, "farming destination cannot use the reserved .xchplot2 metadata or group workspace directories. Resume from its destination root or manifest");
         }
-        group_grow::FarmingMetadataDirectory metadata(directory);
+        auto const pin = job.metadata_directory(directory);
+        auto const& metadata = *pin;
         if (metadata.recorded)
         {
             require(!metadata_layout || *metadata_layout == metadata.legacy, "farming destinations contain conflicting metadata layouts");
@@ -9282,7 +9329,8 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
     for (auto const& directory : seen)
     {
         if (replaced_saved_directory(directory)) continue;
-        group_grow::FarmingMetadataDirectory metadata(directory, job.legacy_metadata);
+        auto const pin = job.metadata_directory(directory, job.legacy_metadata);
+        auto const& metadata = *pin;
         read(metadata.path / "grow-farm.plan", false);
         read(metadata.path / "grow-farm.plan.next", true);
     }
@@ -9435,14 +9483,32 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         {
             auto at = std::find_if(job.directories.begin(), job.directories.end(),
                 [&](auto const& directory) { return same_directory(directory, old); });
+            bool const prepared = at == job.directories.end();
+            auto const* original = &saved;
+            if (prepared && job.progress_source) {
+                original = &*job.progress_source;
+                auto source = std::find_if(original->directories.begin(), original->directories.end(),
+                    [&](auto const& directory) { return same_directory(file_io::native_path(directory.directory), old); });
+                if (source != original->directories.end()) {
+                    auto index = size_t(source - original->directories.begin());
+                    require(index < job.directories.size() && same_directory(job.directories[index], replacement) &&
+                        saved.directories[index].directory_identity == job.native_identity(replacement),
+                        "the prepared farming relocation names a different replacement");
+                    at = job.directories.begin() + index;
+                }
+            }
             require(at != job.directories.end(), "--relocate source does not belong to this job: " + file_io::path_text(old));
             require(std::any_of(job.copies.begin(), job.copies.end(), [&](auto const& copy)
-                { return copy.stamp && same_directory(copy.path.parent_path(), group_grow::FarmingMetadataDirectory(replacement, job.legacy_metadata).path); }),
+                { return copy.stamp && same_directory(copy.path.parent_path(), job.metadata_directory(replacement, job.legacy_metadata)->path); }),
                 "relocated destination must contain its saved grow-farm.plan or grow-farm.plan.next");
             require(!fs::exists(old) || fs::equivalent(old, replacement),
                 "old destination is still present; take it offline before relocating its job");
             auto const index = size_t(at - job.directories.begin());
+            if (auto const binding = job.relocation_metadata.find(replacement); binding != job.relocation_metadata.end())
+                require(!job.migration_managed && binding->second->relocation->source_identity == original->directories[index].directory_identity,
+                    "copied farming binding does not match the original saved job member");
             require(job.relocated.insert(index).second, "destination relocated more than once");
+            if (prepared) continue; // Repeating the reviewed move finishes its existing durable successor.
             *at = replacement; job.changed = true;
             if (saved.version >= 8 && saved.capacity_fill) job.policy_changed = true;
         }
@@ -9585,7 +9651,7 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
                     job.relocated.contains(lane) || job.rebound.contains(lane) ? std::optional{lane} : std::nullopt)),
             "farming destination cannot use the reserved .xchplot2 metadata or group workspace directories. Resume from its destination root or manifest");
         require(unique.insert(path).second, "duplicate destination in saved farming job");
-        if (fs::is_directory(path)) require(unique_identities.insert(group_grow::farming_directory_identity(path)).second,
+        if (fs::is_directory(path)) require(unique_identities.insert(job.native_identity(path)).second,
             "destination paths refer to the same directory");
     }
     args.target = job.directories.front();
@@ -10042,7 +10108,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     run->metadata_writable.resize(directories.size(), 1);
     if (job.saved) for (size_t lane = 0; lane < previous; ++lane)
         run->metadata_writable[lane] = !group_grow::farming_reclaimed_tombstone(job.saved->directories[lane]);
-    run->metadata = sum(product(directories.size(), mib), path_metadata(directories));
+    run->metadata = sum(sum(product(directories.size(), mib), path_metadata(directories)), job.relocation_bytes);
     if (job.saved) run->metadata = sum(run->metadata, group_grow::farming_extent_memory(*job.saved));
     if (job.progress_source)
         run->metadata = sum(run->metadata, sum(product(group_grow::farming_extent_memory(*job.progress_source), 2),
@@ -10064,7 +10130,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             "cannot inspect farming destination: " + file_io::path_text(directories[i]));
         if (present)
         {
-            identities[i] = group_grow::farming_directory_identity(directories[i]);
+            identities[i] = job.native_identity(directories[i]);
             if (i < previous && !job.relocated.contains(i) &&
                 identities[i] != job.saved->directories[i].directory_identity) present = false;
         }
@@ -10116,7 +10182,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         require(job.requested_identities == identities,
             "a queued destination is missing or was replaced; mount the reviewed drives and submit a fresh fill --update");
     for (size_t i = 0; i < directories.size(); ++i) if (run->available[i])
-        require(group_grow::farming_directory_identity(directories[i]) == identities[i],
+        require(job.native_identity(directories[i]) == identities[i],
             "farming destination changed while acquiring its lock");
     if (job.saved && !args.plan_only) for (size_t i = 0; i < directories.size(); ++i)
         if (run->available[i]) recover_rollover_publications(directories[i]);
@@ -10143,7 +10209,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     {
         auto const& directory = directories[i];
         run->metadata = sum(run->metadata, group_grow::farming_metadata_memory_bound(directory));
-        run->metadata_directories.push_back(std::make_shared<group_grow::FarmingMetadataDirectory>(directory, legacy_metadata, run->available[i]));
+        run->metadata_directories.push_back(job.metadata_directory(directory, legacy_metadata, run->available[i]));
         if (!job.saved) run->metadata_directories.back()->require_fresh();
     }
     require(run->metadata < args.max_ram, "farming metadata directory pins exceed --max-host-ram");
@@ -10652,6 +10718,15 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         job.check();
         std::string digest;
         std::unique_ptr<group_grow::FarmingUpdateMailbox> relocation_mailbox;
+        std::vector<group_grow::farm::inventory_detail::Handle> binding_locks;
+        for (auto lane : job.relocated) {
+            auto const& metadata = *run->metadata_directories[lane];
+            if (!metadata.relocation) continue;
+            binding_locks.push_back(metadata.lock_relocation());
+            auto const owner = group_grow::observe_farming_owner(metadata, run->state, lane, args.max_ram - run->metadata,
+                metadata.relocation->source_identity);
+            require(!owner.lock_held, "the original farming owner is active; stop it before relocating its job");
+        }
         std::vector<std::optional<stream_state::Stamp>> pending_stamps(directories.size());
         std::vector<group_grow::StorageDevice> present;
         std::vector<size_t> indices;
@@ -10748,6 +10823,8 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
                 require((copy != job.copies.end() && copy->stamp && copy->digest == digest) || pending_stamps[lane],
                     "farming relocation lacks a complete durable successor set");
             }
+            for (auto const& [path, metadata] : job.relocation_metadata)
+                metadata->publish_relocation();
             group_grow::grow_failpoint("farm-relocation-all-staged");
             if (!control_bindings.empty())
             {
@@ -10862,7 +10939,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     if (run->state.capacity_fill && (job.saved || (!args.plan_only && run->feasible())))
     {
         group_grow::FarmingUpdateMailbox mailbox(run->state, job.legacy_metadata, false, args.max_ram,
-            run->bound_directories, control_bindings);
+            run->bound_directories, control_bindings, false, {}, job.relocation_metadata);
         run->controls = group_grow::farming_control_view(run->state, mailbox.records(), mailbox.control_state());
     }
     if (!args.plan_only && run->feasible())
@@ -24980,7 +25057,7 @@ int run_farming(Arguments args)
             reader_destinations[log].insert(*path);
         }
     }
-    if (job.saved && !args.plan_only) farming_continuation_selectors(args, *job.saved, job.directories);
+    if (job.saved && !args.plan_only && job.relocated.empty()) farming_continuation_selectors(args, *job.saved, job.directories);
     bool independent = independent_requested || ((automatic || control_command) && job.saved && job.saved->version >= 8 && job.saved->capacity_fill);
     args.allow_missing = independent;
     std::string queued;
@@ -25847,7 +25924,11 @@ int run(Arguments const& supplied)
         for (auto const& root : selectors)
         {
             if (!fs::is_directory(root)) continue;
-            group_grow::FarmingMetadataDirectory metadata(file_io::resolved_path(root));
+            auto const moved = std::find_if(args.relocations.begin(), args.relocations.end(), [&](auto const& entry) {
+                std::error_code error; return fs::equivalent(root, entry.second, error) && !error;
+            });
+            group_grow::FarmingMetadataDirectory metadata(file_io::resolved_path(root), {}, true,
+                moved == args.relocations.end() ? fs::path{} : file_io::resolved_path(moved->first));
             auto const path = metadata.path / "grow-replot.review";
             if (!fs::exists(path))
             {

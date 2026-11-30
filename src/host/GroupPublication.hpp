@@ -155,16 +155,19 @@ inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::Roo
         require(::mkdtemp(pattern.data()), "cannot create group filename index");
         farm::inventory_detail::RootHandle staged(pattern);
         auto const held = farm::inventory_detail::stat(staged.handle);
+        bool synced = false;
         auto discard = [&] {
             file_io::Stat current{};
-            return !file_io::inspect_link(pattern, &current) && file_io::same_file(held, current) &&
+            return (synced || !file_io::flush(staged.handle.fd)) && !file_io::inspect_link(pattern, &current) && file_io::same_file(held, current) &&
                 !file_io::remove_directory(pattern);
         };
         try {
             if (!volume_access) farm_metadata_detail::private_directory(destination, staged);
             if (!volume_access && ::fchmod(staged.handle.fd, 0755))
                 require(private_destination && (errno == EPERM || errno == EOPNOTSUPP), "cannot make group filename index searchable");
-            require(!file_io::flush(staged.handle.fd), "cannot sync group filename index");
+            if (file_io::flush(staged.handle.fd))
+                throw fs::filesystem_error("sync staged group filename index", staged.path, {errno, std::generic_category()});
+            synced = true;
             if (file_io::rename_file(fs::path(pattern), path, false)) {
                 int const error = errno;
                 if (error == ENOTSUP || error == ENOSYS || error == EINVAL)
@@ -257,39 +260,61 @@ inline std::optional<farm::inventory_detail::RootHandle> pin_work_directory(fs::
     } catch (...) {
         if (made) {
             auto const held = farm::inventory_detail::stat(key->handle);
+            bool const synced = !file_io::flush(key->handle.fd);
             key.reset(); // Release the Windows no-delete pins before removal.
             file_io::Stat current{};
-            if (!file_io::inspect_link(work, &current) && file_io::same_file(held, current) &&
+            if (synced && !file_io::inspect_link(work, &current) && file_io::same_file(held, current) &&
                 !file_io::remove_directory(work))
-                require(!file_io::flush(index.handle.fd), "cannot sync withdrawn group filename claim");
+                (void)file_io::flush(index.handle.fd);
         }
         throw;
     }
     return key;
 }
 
-inline bool remove_empty_directory(fs::path const& path)
+inline bool remove_empty_directory(fs::path const& path, bool synced = false)
 {
+#ifndef _WIN32
+    if (!synced) {
+        file_io::Stat held{}, named{};
+        try { file_io::sync_directory(path, "released group directory", file_io::no_follow, &held); }
+        catch (fs::filesystem_error const& error) {
+            if (error.code() == std::errc::no_such_file_or_directory) return false;
+            throw;
+        }
+        if (file_io::inspect_link(path, &named)) {
+            if (errno == ENOENT) return false;
+            throw fs::filesystem_error("inspect released group directory", path, {errno, std::generic_category()});
+        }
+        require(file_io::same_file(held, named), "group directory changed before removal");
+    }
+#endif
     if (!file_io::remove_directory(path)) return true;
-    require(errno == ENOTEMPTY || errno == EEXIST || errno == ENOENT,
-        "cannot release group filename claim: " + file_io::path_text(path));
+    if (errno != ENOTEMPTY && errno != EEXIST && errno != ENOENT)
+        throw fs::filesystem_error("release group directory", path, {errno, std::generic_category()});
     return false;
 }
 
 // Withdraw only an empty, owner-validated claim. A live external checkpoint,
 // a retained receipt or a newly opened partial keeps the native name reserved.
-inline void release_empty_key(std::optional<farm::inventory_detail::RootHandle>& pin, file_io::Stat const& held)
+inline void release_empty_key(std::optional<farm::inventory_detail::RootHandle>& pin, file_io::Stat const& held, bool synced)
 {
     auto const path = pin->path;
     auto const root = path.parent_path();
     bool const legacy = root.filename() == farm_metadata_detail::group_work_directory;
-    if (legacy && remove_empty_directory(path / "retired"))
+    if (legacy && remove_empty_directory(path / "retired")) {
         file_io::sync_directory(path, "group retirement directory");
+        synced = true;
+    }
+#ifndef _WIN32
+    if (!synced)
+        file_io::sync_and_close(std::exchange(pin->handle.fd, -1), path, "group filename claim");
+#endif
     pin.reset(); // Release the Windows no-delete pins before removal.
     file_io::Stat current{};
     if (file_io::inspect_link(path, &current) && errno == ENOENT) return;
     require(file_io::same_file(held, current), "group filename claim changed before cleanup");
-    if (remove_empty_directory(path)) file_io::sync_directory(root, "group filename index");
+    if (remove_empty_directory(path, true)) file_io::sync_directory(root, "group filename index");
 }
 
 inline void sync_private_parent(fs::path const& target, ManifestIndexes* manifest = nullptr)
@@ -304,7 +329,7 @@ inline void sync_private_parent(fs::path const& target, ManifestIndexes* manifes
             "private group publication directory changed: " + file_io::path_text(pin->path));
         if (!file_io::inspect_link(target, &current) && file_io::is_regular(current.st_mode)) {
             file_io::sync_directory(target.has_parent_path() ? target.parent_path() : fs::path("."), "group publication directory");
-            release_empty_key(pin, held);
+            release_empty_key(pin, held, true);
         }
     }
 }
@@ -594,12 +619,14 @@ template<class Path> int remove(Path const& value) noexcept
         if (file_io::unlink_file(name)) return -1;
         if (name.parent_path() != target.parent_path()) {
             if (auto pin = pin_work_directory(target, false)) {
-                require(!file_io::flush(pin->handle.fd), "cannot sync discarded private group output");
-                release_empty_key(pin, farm::inventory_detail::stat(pin->handle));
+                if (file_io::flush(pin->handle.fd))
+                    throw fs::filesystem_error("sync discarded private group output", pin->path, {errno, std::generic_category()});
+                release_empty_key(pin, farm::inventory_detail::stat(pin->handle), true);
             }
         }
         return 0;
     }
+    catch (fs::filesystem_error const& error) { errno = error.code().value(); return -1; }
     catch (...) { errno = EINVAL; return -1; }
 }
 #ifdef __linux__
@@ -633,13 +660,24 @@ struct Entry
     }
     std::string identity() const
     {
+        check();
+        auto identity = farm_metadata_detail::native_directory_identity(path.parent_path());
+        check();
+        // Some file servers return no filesystem ID. Keep the live mount
+        // number in that case, so a different volume cannot claim a receipt.
+        struct statfs mount{};
+        if (::fstatfs(directory.fd, &mount))
+            throw fs::filesystem_error("inspect group publication filesystem", path.parent_path(), {errno, std::generic_category()});
+        auto const bytes = std::as_bytes(std::span(&mount.f_fsid, 1));
+        if (std::all_of(bytes.begin(), bytes.end(), [](std::byte b) { return b == std::byte{}; }))
+            identity += ':' + std::to_string(owner.st_dev);
         auto const name = path.filename().native();
-        return std::to_string(owner.st_dev) + ' ' + std::to_string(owner.st_ino) + ' ' + std::to_string(name.size()) + ':' + name;
+        return std::to_string(identity.size()) + ':' + identity + std::to_string(name.size()) + ':' + name;
     }
 };
 inline std::string receipt(Entry const& from, Entry const& to, file_io::Stat const& file)
 {
-    return "xchplot2.group-move.1 " + std::to_string(file.st_dev) + ' ' + std::to_string(file.st_ino) + ' ' +
+    return "xchplot2.group-move.1 " + std::to_string(file.st_ino) + ' ' +
         std::to_string(file.st_size) + ' ' + std::to_string(file.st_mtim.tv_sec) + ' ' + std::to_string(file.st_mtim.tv_nsec) +
         '\n' + from.identity() + '\n' + to.identity();
 }
@@ -758,7 +796,7 @@ inline void recover(fs::path const& requested)
     require(!file_io::lock_file(file.fd, file_io::lock_exclusive | file_io::lock_nonblocking), "group publication is already in use");
     Entry visible(target), hidden(work ? file_io::native_path(*work) : file_io::native_path(partial(target)));
     auto const intent = read_receipt(file.fd, size_t(receipt_size)), publish = receipt(hidden, visible, held), hide = receipt(visible, hidden, held);
-    require(intent == publish || intent == hide, "the group publication receipt no longer matches these files and directories; preserve both names");
+    require(intent == publish || intent == hide, "the group publication receipt no longer matches these files and directories; preserve both names, mount the original destination and resume the original command");
     auto const& from = intent == publish ? hidden : visible;
     auto const& to = intent == publish ? visible : hidden;
     check_owner(from, to, held); finish(from, to, file, held);
@@ -900,6 +938,7 @@ template<class Path> void publish(Path const& value)
     auto const from = partial(target);
     rename(from, file_io::path_text(target));
     if (!traditional_sibling(target, std::string(retired_suffix) + std::string(64, '0')))
-        if (auto pin = pin_work_directory(target, false)) release_empty_key(pin, farm::inventory_detail::stat(pin->handle));
+        if (auto pin = pin_work_directory(target, false))
+            release_empty_key(pin, farm::inventory_detail::stat(pin->handle), file_io::native_path(from).parent_path() == pin->path);
 }
 } // namespace group_grow::publication

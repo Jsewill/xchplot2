@@ -265,8 +265,11 @@ template<class Visit> void with_name_probe(fs::path const& directory, bool folde
             if (fd >= 0) {
                 for (auto const& name : created)
                     if (::unlinkat(fd, name.c_str(), 0) && !error) error = errno;
-                ::close(fd);
+                bool const flushed = created.empty() || !io::flush(fd, io::FileUse::ordinary);
+                if (!flushed && !error) error = errno;
+                if (::close(fd) && !error) error = errno;
                 fd = -1;
+                if (!flushed) return error;
             }
             struct stat current{};
             if (::lstat(path.c_str(), &current)) return errno == ENOENT ? error : errno;
@@ -286,7 +289,7 @@ template<class Visit> void with_name_probe(fs::path const& directory, bool folde
         (folded && !group_grow::farm_metadata_detail::casefold_directory(pattern)))
         throw std::runtime_error("cannot inspect native filename comparison directory: " + pattern);
     visit(probe);
-    if (int const error = probe.clear()) throw fs::filesystem_error("remove batch filename comparison directory", pattern, {error, std::generic_category()});
+    if (int const error = probe.clear()) throw fs::filesystem_error("finish batch filename comparison directory", pattern, {error, std::generic_category()});
 }
 
 enum class NameProbeOrder { normal, long_first, short_first };

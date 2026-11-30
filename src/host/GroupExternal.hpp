@@ -991,7 +991,7 @@ inline void ExternalEngine::sync_directory(std::string const& path, external_det
         context.service->sync_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count());
         ++context.service->syncs;
     }
-    require(!result, "cannot sync external directory: " + path);
+    if (result) throw std::filesystem::filesystem_error("sync external directory", file_io::native_path(path), {error, std::generic_category()});
 }
 inline uint64_t ExternalEngine::descriptor_limit(ExternalConfig const& external)
 {
@@ -4418,6 +4418,10 @@ inline bool ExternalEngine::release_completed()
     for (auto const& root : roots_) clean = clean && std::filesystem::is_empty(file_io::native_path(root.path));
     for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(work_)))
         clean = clean && entry.path().filename() == "checkpoint";
+    // On retry the last segment may already be unlinked, before its
+    // directory writeback. Keep the checkpoint until each namespace is safe to free.
+    if (clean) for (auto const& root : roots_)
+        sync_directory(root.path, io_context("directory", &execution_scratch_));
     std::string const holder = publication::retired(file_io::native_path(path_), token_, true);
     // The existing checkpoint directory supplies its own ownership proof.
     // A no-replace rename leaves either that complete directory at work_ or
@@ -4472,7 +4476,7 @@ inline bool ExternalEngine::release_completed()
         auto const relative = parent.lexically_relative(key);
         require(!relative.empty() && *relative.begin() == "retired", "external retirement directory changed before cleanup");
         for (auto remaining = relative; !remaining.empty(); remaining = remaining.parent_path()) {
-            if (!publication::remove_empty_directory(parent)) break;
+            if (!publication::remove_empty_directory(parent, true)) break;
             parent = parent.parent_path();
             sync_directory(file_io::path_text(parent), io_context("directory", &execution_destination_));
         }

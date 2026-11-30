@@ -1742,6 +1742,15 @@ void retirement(fs::path const& root, Members input, ExternalConfig const& ext, 
             fs::remove_all(holder);
         }
 #ifdef GROW_TEST_WRAP_PWRITE
+        {
+            std::lock_guard lock(segment_sync_failure.mutex); auto& failure = segment_sync_failure;
+            failure.path = ext.scratch.front().directory + "/"; failure.remaining = 0;
+            failure.after_payload = false; failure.armed = true;
+        }
+        try { (void)engine.release_completed(); throw std::runtime_error("unsynced scratch was retired"); }
+        catch (fs::filesystem_error const& error) { require(error.code().value() == EIO, "external retirement changed the writeback error"); }
+        require(!segment_sync_failure.armed && ExternalEngine::pending(path.string()) && !fs::exists(holder) &&
+            contents(checkpoint) == saved && contents(path) == reference, "failed scratch writeback retired the durable checkpoint");
         reject_atomic_retirement = true; bool rejected = false; std::string reason;
         try { (void)engine.release_completed(); } catch (std::exception const& error) { rejected = true; reason = error.what(); }
         require(rejected && reason.find(std::strerror(ENOSYS)) != reason.npos && !reject_atomic_retirement &&
@@ -2984,7 +2993,8 @@ try
                 "unknown extent sharing with insufficient copy space changed the committed group");
             low_copy_space = false; extent_error = EIO; refused = false;
             try { (void)engine.append(input.subspan(1)); }
-            catch (std::exception const& error) { refused = std::string_view(error.what()).find("cannot inspect existing file sharing") != std::string_view::npos; }
+            catch (std::system_error const& error)
+            { refused = error.code() == std::errc::io_error && std::string_view(error.what()).find("cannot inspect existing file sharing") != std::string_view::npos; }
             require(refused && contents(root / "portable-reserve") == previous, "hard extent-map error changed the committed group");
             extent_error = ENOTTY;
             require(engine.append(input.subspan(1)).accepted, "admitted unknown-sharing group could not grow");
@@ -3011,6 +3021,11 @@ try
         external_detail::Descriptor file(file_io::open_file(segment, file_io::create | file_io::exclusive | file_io::read_write));
         extent_error = EINVAL;
         require(growth_needs_cow_headroom(file.fd), "reopened construction missed an unreported backing filesystem");
+        extent_error = EIO;
+        bool failed = false;
+        try { (void)growth_needs_cow_headroom(file.fd); }
+        catch (std::system_error const& error) { failed = error.code() == std::errc::io_error; }
+        require(failed, "reopened construction lost a hard extent-map error");
         extent_error = 0;
         std::array<uint8_t, 4> const header{17, 38, 74, 159};
         external_detail::write(file.fd, 0, header);
