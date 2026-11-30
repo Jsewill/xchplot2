@@ -218,7 +218,7 @@ void help(std::string_view command)
     if (command == "configure" || command == "create")
         std::cout << "  --broker-policy MODE    enroll workers with open (default), approve, code or invite\n"
                      "  --broker-port N         broker TCP listener, default 18444\n"
-                     "  --worker-port N         worker TCP listener (0 for automatic)\n"
+                     "  --worker-port N         default worker TCP port (0 for automatic, join --listen takes precedence)\n"
                      "  --interface auto|NAME   LAN by default, repeat to select interfaces\n"
                      "  --discovery on|off      LAN advertising and discovery, default on\n"
                      "  --lend-when available|idle  when this machine may lend resources (default available)\n"
@@ -504,6 +504,14 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
         {
             require(!settings.empty(), "compute configure needs at least one setting");
             require(selector.empty() || broker_selected, "--pool selects the saved route to change with --broker");
+            auto report_worker_port = [&](pool::ComputeDefaults const& defaults) {
+                if (output.quiet || defaults.worker_lifetime == pool::WorkerLifetime::Stopped ||
+                    std::none_of(settings.begin(), settings.end(), [](auto const& setting) { return setting.first == "--worker-port"; })) return;
+                auto const listener = defaults.worker_listener();
+                if (listener.port != defaults.worker_port)
+                    std::cout << "The saved worker listener " << pool::endpoint_text(listener)
+                              << " takes precedence. To use the configured port, run compute leave and then rejoin with the default listener.\n";
+            };
             if (broker_selected)
             {
                 auto member = selected_worker_pool(*identity, selector);
@@ -517,11 +525,13 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
                     if (machine_defaults != identity->defaults) pool::configure_pool(*identity, machine_defaults);
                     if (member_defaults != member.defaults) pool::configure_pool(member, member_defaults);
                     std::cout << "Saved broker route for pool " << member.pool_id << ".\n";
+                    report_worker_port(machine_defaults);
                     return 0;
                 }
             }
             auto defaults = configured_compute_defaults(identity->defaults, settings);
             pool::configure_pool(*identity, defaults); std::cout << "Saved compute defaults for " << identity->name << ".\n";
+            report_worker_port(defaults);
         }
         return 0;
     }
