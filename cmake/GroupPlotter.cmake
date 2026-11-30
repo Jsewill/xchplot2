@@ -41,6 +41,7 @@ function(pos2_grow_identity target upstream_dir)
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
         "${repo_dir}/cmake/ComputeWorker.cmake"
+        "${repo_dir}/cmake/Pos2CpuInstructions.cmake"
         "${repo_dir}/cmake/GroupPlotter.cmake")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
         list(APPEND local_sources "${repo_dir}/contrib/pos2-arm-cuda.patch")

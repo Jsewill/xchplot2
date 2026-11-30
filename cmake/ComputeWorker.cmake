@@ -40,6 +40,7 @@ function(pos2_worker_identity target upstream_dir)
         "${repo_dir}/src/*.cpp" "${repo_dir}/src/*.cu" "${repo_dir}/src/*.c")
     set(local_sources
         "${repo_dir}/cmake/ComputeWorker.cmake"
+        "${repo_dir}/cmake/Pos2CpuInstructions.cmake"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-arm-cuda.patch")

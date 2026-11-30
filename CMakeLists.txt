@@ -310,6 +310,7 @@ endif()
 set(_pos2_solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver")
 find_package(Git REQUIRED)
 include(cmake/PatchedHeaders.cmake)
+include(cmake/Pos2CpuInstructions.cmake)
 xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}"
     HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
     ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
@@ -357,11 +358,7 @@ target_include_directories(pos2_chip_headers INTERFACE
 )
 target_link_libraries(pos2_chip_headers INTERFACE fse pos2_sha256)
 # Match pos2-chip's CPU AES build flags so its AesHash compiles in CPU TUs.
-if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    target_compile_options(pos2_chip_headers INTERFACE -maes -msse4.1 -mssse3 -msse2)
-elseif(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-    target_compile_options(pos2_chip_headers INTERFACE -march=armv8-a+crypto)
-endif()
+pos2_target_cpu_instructions(pos2_chip_headers INTERFACE)
 
 # Shared GPU support library (kernels). AesGpu.cu MUST come first — it
 # owns the constant-memory T-tables that all later kernels reference.
