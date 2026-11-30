@@ -882,10 +882,7 @@ template<class Path> int open(Path const& value, int flags, bool private_output 
     }
     int const fd = file_io::open_file(name, flags, mode, file_io::FileUse::group_plot);
 #ifdef _WIN32
-    if (fd < 0 && errno == EOVERFLOW) {
-        file_io::check_named_group_id(name.parent_path());
-        file_io::check_named_group_id(name);
-    }
+    if (fd < 0 && errno == EOVERFLOW) file_io::check_group_destination(file_io::native_path(name));
 #endif
     return fd;
 }
