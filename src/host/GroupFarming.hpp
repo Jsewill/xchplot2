@@ -279,6 +279,13 @@ inline unsigned filter(FarmingConfig const& config, bool future)
 }
 inline long double member_bytes(FarmingConfig const& config)
 { return std::ldexp(1.0L, config.k) * (config.k + 1.45L) / 8; }
+inline uint64_t file_member_limit(FarmingConfig const& config, FarmingDestination const& destination)
+{
+    auto const overhead = std::ldexp(2.0L, config.k - 6) + 256;
+    if (destination.max_file_bytes <= overhead) return 0;
+    auto const fit = std::floor((destination.max_file_bytes - overhead) / member_bytes(config));
+    return uint64_t(std::min<long double>(config.group_members_override ? config.group_members_override : UINT16_MAX, fit));
+}
 inline bool shape(FarmingConfig const& config, unsigned members)
 {
     if (!members) return true;
@@ -824,24 +831,25 @@ inline FarmingDrivePlan candidate(FarmingConfig const& config, FarmingDestinatio
     plan.collection_bits = uint8_t(std::min({8u, filter(config, false), filter(config, true)})); plan.collection_base = config.collection_override;
     long double const bytes = member_bytes(config), overhead = std::ldexp(2.0L, config.k - 6) + 256;
     if (!files || files > destination.max_groups || files * overhead >= destination.capacity_bytes) return plan;
+    uint64_t const per_file = file_member_limit(config, destination);
+    if (!per_file) return plan;
     uint64_t total = std::min(destination.max_total_members,
         uint64_t(std::min(static_cast<long double>(UINT64_MAX - 1), std::floor((destination.capacity_bytes - files * overhead) / bytes))));
-    if (config.group_members_override)
-    {
-        long double const limit = static_cast<long double>(files) * config.group_members_override;
-        total = std::min(total, uint64_t(std::min(static_cast<long double>(UINT64_MAX - 1), limit)));
-    }
+    // Keep the extent constant across competing automatic layouts. Otherwise
+    // a lower-work layout can win merely by leaving fillable space unused.
+    auto const count_limit = config.group_members_override ? files : destination.max_groups;
+    if (count_limit <= UINT64_MAX / per_file) total = std::min(total, count_limit * per_file);
     if (total < files) return plan;
-    uint64_t const members = config.group_members_override ? config.group_members_override : ceiling(total, files);
-    if (members > 65535 || !shape(config, unsigned(members))) return plan;
+    uint64_t const members = config.group_members_override ? per_file : ceiling(total, files);
+    if (members > per_file || !shape(config, unsigned(members))) return plan;
     // The chunk-size code changes at Rice parameter boundaries, so a smaller
     // balanced group or fixed terminal remainder need not be encodable merely
     // because the largest group is. Assess only candidates whose actual sizes fit.
     uint64_t const smaller = config.group_members_override ? total % members : total / files;
     if (smaller && smaller != members && !shape(config, unsigned(smaller))) return plan;
-    plan.group_bytes = size(members * bytes + overhead);
-    if (plan.group_bytes > destination.max_file_bytes) return FarmingDrivePlan{.collection_slots = slots, .collection_bits = plan.collection_bits,
-        .collection_base = plan.collection_base, .resource_rank = rank, .resource_lanes = lanes};
+    auto const group_bytes = size(members * bytes + overhead);
+    if (group_bytes > destination.max_file_bytes) return plan;
+    plan.group_bytes = group_bytes;
     plan.total_members = total; plan.files = files; plan.group_members = uint16_t(members);
     plan.fixed_members = bool(config.group_members_override); plan.families = plan.family(files - 1) + 1;
     return plan;
@@ -1039,14 +1047,16 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             tables[lane] = std::make_shared<std::vector<FarmingDrivePlan>>(); auto& table = *tables[lane]; table.reserve(size_t(table_limit + 1));
             if (config.group_members_override)
             {
-                // Fixed groups fill their explicit member limit, with only the
-                // final outer-capacity/member-limit file partial.
+                // Fixed groups fill their limit on this filesystem. Only the
+                // last file can be partial under the outer extent limits.
+                auto const per_file = file_member_limit(config, destination);
                 uint64_t const overhead = size(std::ldexp(2.0L, config.k - 6) + 256);
-                long double const denominator = member_bytes(config) * config.group_members_override + overhead;
+                long double const denominator = member_bytes(config) * per_file + overhead;
                 uint64_t const full = uint64_t(std::min(static_cast<long double>(UINT64_MAX - 1), std::floor(destination.capacity_bytes / denominator)));
                 uint64_t count = std::min(destination.max_groups,
                     full + bool(destination.capacity_bytes >= full * denominator + overhead + member_bytes(config)));
-                if (destination.max_total_members != UINT64_MAX) count = std::min(count, ceiling(destination.max_total_members, config.group_members_override));
+                if (!per_file) count = 0;
+                else if (destination.max_total_members != UINT64_MAX) count = std::min(count, ceiling(destination.max_total_members, per_file));
                 auto value = candidate(config, destination, count, slots, topology_value.ranks[lane], topology_value.lanes[lane]);
                 if (value.files) table.push_back(value);
             }
@@ -1167,7 +1177,15 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     for (size_t lane = 0; lane < destinations.size(); ++lane)
         if (!result.destinations[lane].files && destinations[lane].max_groups && destinations[lane].max_total_members &&
             destinations[lane].capacity_bytes >= member_bytes(config) + std::ldexp(2.0L, config.k - 6) + 256)
-        { result.feasible = false; result.reason = "no encodable farming layout fits the file/family constraints"; }
+        {
+            result.feasible = false;
+            if (!file_member_limit(config, destinations[lane])) {
+                result.reason = "the destination's " + std::to_string(destinations[lane].max_file_bytes) +
+                    "-byte file-size limit is too small for one k" + std::to_string(config.k) + " member";
+                break;
+            }
+            result.reason = "no encodable farming layout fits the file/family constraints";
+        }
     return result;
 }
 }

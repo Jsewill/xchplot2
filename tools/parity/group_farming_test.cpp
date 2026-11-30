@@ -313,6 +313,24 @@ void test_layout_and_limits()
     auto exact = farming_plan(c, {hdd(4957667840ull)});
     check(exact.feasible && exact.destinations[0].files == 2 && exact.destinations[0].total_members == 5,
           "exact terminal one-member capacity boundary was excluded");
+    auto fat = hdd(16ull << 30);
+    fat.max_file_bytes = UINT32_MAX;
+    fat.max_groups = 2;
+    fat.max_total_members = 16;
+    auto wide = fat;
+    wide.max_file_bytes = INT64_MAX;
+    for (uint16_t limit : {0, 8}) {
+        c.group_members_override = limit;
+        auto plan = farming_plan(c, {fat, wide});
+        auto const& narrow = plan.destinations[0];
+        check(plan.feasible && narrow.files == 2 && narrow.total_members == 8 && narrow.group_bytes <= UINT32_MAX &&
+                  plan.destinations[1].total_members == 16 && plan.destinations[1].group_bytes > UINT32_MAX,
+              "a destination file-size limit lost usable space or restricted a different filesystem");
+    }
+    fat.max_file_bytes = 1024;
+    auto too_small = farming_plan(c, {fat});
+    check(!too_small.feasible && too_small.reason.find("1024-byte file-size limit") != std::string::npos,
+          "a filesystem too small for one group did not report its file-size limit");
     c = {};
     auto empty = hdd(0);
     check(farming_plan(c, {empty}).feasible, "empty capacity is not harmless");
