@@ -158,6 +158,7 @@ void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
     if (value.admission != pool::WorkerAdmission::Accepting)
     { std::cout << ",\"hold_reason\":"; string(group_grow::worker_hold_name(value.hold)); }
     if (!value.gpu_recovery.empty()) { std::cout << ",\"gpu_recovery\":"; string(value.gpu_recovery); }
+    if (value.registration_conflict) std::cout << ",\"registration_conflict\":true";
     std::cout << ",\"capacity\":"; resources(value.capacity);
     std::cout << ",\"active\":"; resources(value.active);
     std::cout << ",\"hardware\":"; hardware_json(value.hardware);
@@ -207,6 +208,7 @@ void worker_text(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
     if (value.admission != pool::WorkerAdmission::Accepting)
         std::cout << "  New work held: " << group_grow::worker_hold_name(value.hold) << '\n';
     if (!value.gpu_recovery.empty()) std::cout << "  GPU recovering: " << value.gpu_recovery << '\n';
+    if (value.registration_conflict) std::cout << "  " << pos2gpu::compute_registration_conflict_help << '\n';
     std::cout << "  Worker control setting " << (value.durable_control ? "survives service restarts." : "lasts only for this process (explicit TLS credentials without enrollment).") << '\n';
     if (verbose) std::cout << "  Generation: " << value.compatibility << "; codec: " << value.codec_compatibility
         << "; producer: " << value.producer_build << '\n';

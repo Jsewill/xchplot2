@@ -69,6 +69,7 @@ pool::GenerationOutput generation_output(Operation operation)
 enum class DataKind : uint8_t { Prelude = 1, Boundaries = 2, Words = 3, Contributions = 4, Encoded = 5, FreshManifest = 6 };
 constexpr uint8_t status_with_gpu_recovery = 4; // optional read-only V8 control
 constexpr uint8_t status_with_hold = 5;
+constexpr uint8_t status_with_registration = 6;
 enum class WorkerError : uint8_t { Permanent = 0, Unsupported = 1, Transport = 2, Stale = 3 };
 constexpr char task_deadline_expired[] = "worker task deadline expired";
 bool phase_timing()
@@ -131,10 +132,15 @@ WorkerStatus read_worker_status(pool::Reader& in, uint8_t detail = 0)
     value.broker_transport_bytes = in.u64(); auto const saturated = in.u8(); require(saturated <= 1, "invalid worker saturation flag");
     value.broker_saturated = saturated; value.hardware = pool::read_worker_hardware(in);
     if (detail) value.gpu_recovery = pool::worker_diagnostic(in.string(240));
-    if (detail == status_with_hold)
+    if (detail >= status_with_hold)
     {
         value.hold = WorkerHold(in.u8());
         require(value.hold <= WorkerHold::Leaving, "invalid worker hold reason");
+    }
+    if (detail == status_with_registration)
+    {
+        auto const conflict = in.u8(); require(conflict <= 1, "invalid worker registration conflict flag");
+        value.registration_conflict = conflict;
     }
     in.finish(); return value;
 }
@@ -2741,7 +2747,7 @@ struct WorkerService::Impl
         {
             pool::Reader in(frame.payload); require(in.u32() == pool::protocol_version, "incompatible worker control protocol");
             auto const operation = in.u8(); in.finish(); WorkerStatus value;
-            if (!operation || operation == status_with_gpu_recovery || operation == status_with_hold) value = status();
+            if (!operation || (operation >= status_with_gpu_recovery && operation <= status_with_registration)) value = status();
             else
             {
                 bool const same_identity = config.tls.membership_directory.empty() ?
@@ -2751,8 +2757,9 @@ struct WorkerService::Impl
                 value = control(WorkerControl(operation));
             }
             pool::Writer out(channel.max_frame_bytes()); write_worker_status(out, value);
-            if (operation == status_with_gpu_recovery || operation == status_with_hold) out.string(value.gpu_recovery);
-            if (operation == status_with_hold) out.u8(uint8_t(value.hold));
+            if (operation >= status_with_gpu_recovery) out.string(value.gpu_recovery);
+            if (operation >= status_with_hold) out.u8(uint8_t(value.hold));
+            if (operation == status_with_registration) out.u8(value.registration_conflict);
             channel.send(pool::Message::Reply, out.data());
         }
         catch (std::exception const& error)
@@ -3195,6 +3202,8 @@ WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::
         }
         require(reply.type == pool::Message::Error, "invalid worker status response"); return {};
     };
+    if (value.healthy_brokers < value.known_brokers)
+        if (auto updated = detail_status(status_with_registration)) return *updated;
     if (value.admission != pool::WorkerAdmission::Accepting)
         if (auto updated = detail_status(status_with_hold)) return *updated;
     if (value.hardware.partition.gpu_bytes && !value.capacity.gpu_bytes)
