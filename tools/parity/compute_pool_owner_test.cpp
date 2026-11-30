@@ -1287,8 +1287,8 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
                 "private CPU admission charged another shape or thread width");
             return choice.grant.cpu_threads;
         };
-        auto const small = grant(18, 1), large = grant(20, 2);
-        require(small == 24 && large < small && grant(20, 2) == large && grant(18, 1) == small,
+        auto const small_grant = grant(18, 1), large_grant = grant(20, 2);
+        require(small_grant == 24 && large_grant < small_grant && grant(20, 2) == large_grant && grant(18, 1) == small_grant,
             "private CPU width depended on an earlier task or lost a fitting wider grant");
         (void)grant(20, 2);
         schedule.host_bytes = baseline + worker_cpu_task_bytes(20, 2, 2, transport, 1) - 1;
