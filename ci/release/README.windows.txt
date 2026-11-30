@@ -9,8 +9,6 @@ x86_64 requirements:
   NVIDIA: Maxwell or newer; driver 576.57+ recommended for CUDA 12.9.1.
   AMD: a Windows HIP-capable GPU and an Adrenalin driver with HIP runtime 6.
   Intel: a GPU and graphics driver supporting Level Zero.
-  An ACL-capable filesystem (NTFS/ReFS) for ordinary plots, manifests, and spill.
-  Grouped plotting and growth require local NTFS with ordinary files.
 
 The x86_64 ZIP includes all three GPU backends, AdaptiveCpp, LLVM, CUDA runtime,
 HIP runtime compiler libraries and device bitcode, the Intel Level Zero
@@ -26,17 +24,19 @@ OpenCL requires SPIR-V, Intel USM or fine-grained system SVM, and 64-bit
 atomics and a supported live free-memory counter for the selected adapter.
 There is no native Windows ARM64 HIP runtime in AMD's SDK.
 
-Windows support is experimental, including GPU plotting. Grouped construction
-rejects sparse, compressed, encrypted and network-backed storage. After
-restarting a drained background worker, run xchplot2 compute resume to accept
-new tasks.
+Plot files can use a writable destination such as exFAT. If the destination
+cannot protect private job records, xchplot2 keeps them under %LOCALAPPDATA%.
+Grouped construction requires reliable file identity, locking and write-through
+publication. See the installation guide for filesystem and spill requirements.
+
+Windows support is experimental, including GPU plotting. After restarting a
+drained background worker, run xchplot2 compute resume to accept new tasks.
 Dependency notices are in licenses/.
 
 First Ctrl-C or Ctrl-Break finishes the current plot; a second aborts.
 Use --resume with the saved manifest to continue an interrupted job.
 The default config is %APPDATA%\xchplot2\config.toml.
 Use --temp-dir to select a disk with enough free space for spill files.
-See the installation guide for driver requirements and known limitations.
 
 Usage: https://github.com/Jsewill/xchplot2
 Installation: https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md

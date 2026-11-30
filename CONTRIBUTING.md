@@ -642,7 +642,8 @@ extracted archive on Windows hardware.
 Run `scripts/test/release.py ARCHIVE.tar.gz` (or `ARCHIVE.zip` on Windows)
 from a writable directory on disk for the archive and CPU checks. Use
 `--scratch DIR` to choose another existing directory for extraction, plots
-and spill. Windows grouped tests require uncompressed, unencrypted local NTFS.
+and spill. On Windows, use an uncompressed, unencrypted scratch directory
+with persistent ACLs for the test pool credentials and spill files.
 The archive check also compares the SYCL plotting pipeline
 on OpenMP against the CPU reference, covering CUDA-enabled builds without
 an NVIDIA driver.

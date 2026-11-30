@@ -322,8 +322,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $python = (Get-Command python.exe).Source
-          # The Actions work volume can use ReFS. Grouped plotting needs local NTFS.
-          $scratch = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
+          $scratch = $env:RUNNER_TEMP
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           foreach ($name in 'LIB', 'LIBPATH', 'INCLUDE', 'VCINSTALLDIR', 'VCToolsInstallDir', 'VCToolsRedistDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'UCRTVersion', 'UniversalCRTSdkDir') {
               [Environment]::SetEnvironmentVariable($name, $null, 'Process')
