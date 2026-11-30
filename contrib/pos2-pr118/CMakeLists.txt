@@ -22,21 +22,10 @@ option(XCHPLOT2_BUILD_GROUP_POOL "Build shared compute reference services and te
 add_subdirectory("${POS2_PR118_DIR}/lib/fse" fse EXCLUDE_FROM_ALL)
 
 # Exercise the same solver correctness fix as the production build.
-foreach(header Solver.hpp ParallelRadixSort.hpp ProofSolverTimings.hpp)
-    configure_file("${POS2_PR118_DIR}/src/solve/${header}"
-        "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver/solve/${header}" COPYONLY)
-endforeach()
-foreach(solver_patch_name pos2-solver-candidates.patch pos2-solver-thread-limit.patch)
-    set(solver_patch "${CMAKE_CURRENT_SOURCE_DIR}/../${solver_patch_name}")
-    # Keep Git from discovering the enclosing source repository and silently
-    # skipping paths in these standalone copies when the build is inside it.
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-        "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-        "${GIT_EXECUTABLE}" apply --ignore-space-change "${solver_patch}"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
-        COMMAND_ERROR_IS_FATAL ANY)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${solver_patch}")
-endforeach()
+xchplot2_patch_headers("${POS2_PR118_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
+    HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
+    PATCHES "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
+            "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch")
 
 add_executable(pos2_pr118_check reference.cpp "${POS2_PR118_DIR}/src/pos/sha/sha256.c")
 target_compile_features(pos2_pr118_check PRIVATE cxx_std_20)
@@ -122,17 +111,10 @@ endforeach()
 add_executable(pos2_pr118_group group.cpp "${POS2_PR118_DIR}/src/pos/sha/sha256.c")
 # Only the grouped-job tool reads the experimental persisted member-index range.
 # Keep pos2_pr118_check on the unmodified upstream file format and reader.
-foreach(header plot/PlotFile.hpp plot/ChunkCompression.hpp plot/PlotData.hpp plot/PlotIO.hpp prove/Prover.hpp)
-    configure_file("${POS2_PR118_DIR}/src/${header}"
-        "${CMAKE_CURRENT_BINARY_DIR}/pos2-group/${header}" COPYONLY)
-endforeach()
 set(group_patch "${CMAKE_CURRENT_SOURCE_DIR}/plot-index-base.patch")
-execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-    "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-    "${GIT_EXECUTABLE}" apply --ignore-space-change "${group_patch}"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/pos2-group"
-    COMMAND_ERROR_IS_FATAL ANY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${group_patch}")
+xchplot2_patch_headers("${POS2_PR118_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-group"
+    HEADERS plot/PlotFile.hpp plot/ChunkCompression.hpp plot/PlotData.hpp plot/PlotIO.hpp prove/Prover.hpp
+    PATCHES "${group_patch}")
 # Record consumed source content as well as HEAD, including local edits and
 # source archives without Git metadata. A resume must use the same reference.
 file(GLOB_RECURSE upstream_identity_sources CONFIGURE_DEPENDS

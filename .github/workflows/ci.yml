@@ -96,7 +96,7 @@ jobs:
               - 'scripts/test/{gpu-ci,gpu-ci-test,release,vram-tiers}.py'
             group:
               - '.github/workflows/ci.yml'
-              - 'cmake/{GroupPlotter,GroupTests,ComputePool,ComputeWorker,RegisterTests}.cmake'
+              - 'cmake/{GroupPlotter,GroupTests,ComputePool,ComputeWorker,PatchedHeaders,RegisterTests}.cmake'
               - 'contrib/pos2-pr118/{CMakeLists.txt,*.cpp,plot-index-base.patch}'
               - 'contrib/pos2-{plotter-output-move,solver-*,worker-thread-limit}.patch'
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
