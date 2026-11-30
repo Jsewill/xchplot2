@@ -3781,9 +3781,10 @@ common commands and options; use this reference for the complete command guide.
   GPU index remains available for diagnostics.
 
 - **Intel Arc B580 on Linux**. On Fedora 44 with Intel compute-runtime
-  26.35, use the default driver settings with xchplot2 0.15.0 or later.
-  Earlier builds could lose the device during k28 plotting, including
-  when direct submission was disabled.
+  26.35, use the default driver settings. Forcing `--tier pinned` at k28
+  has intermittently caused an `xe` engine timeout during partitioning.
+  If this happens, try `--tier minimal` when its host RAM budget fits,
+  or select `--devices cpu`. Use a disk-backed `--temp-dir` for spill.
 
   With AdaptiveCpp 25.10 and Intel compute-runtime 26.22 on Fedora 44,
   a plot can hang during sorting. For that driver and symptom, disable
@@ -3794,9 +3795,9 @@ common commands and options; use this reference for the complete command guide.
       xchplot2 bench -k 28 --devices 0 -o /scratch
   ```
 
-  If a plot reports device loss, check the kernel journal for an `xe`
-  engine timeout. Use `--devices cpu` or another GPU for production until
-  a k28 plot completes and passes `xchplot2 verify --full` on that system.
+  After a device loss, check the kernel journal and verify a completed k28
+  plot with `xchplot2 verify FILE --full` before using that configuration for
+  production.
 
 - **Radeon RX 6700 XT on Linux**. Ordinary k=28 plotting uses a 64 MiB
   pinned transfer window and pageable writer slots on `gfx1031`. The
