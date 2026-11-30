@@ -23306,12 +23306,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         std::set<std::string> unknown;
         auto preserve = [&](uint64_t batch, bool verified)
         {
-            if (verified || stage_path(batch) == selected) return;
+            if (verified) return;
             auto const& plan = review.batches.at(size_t(batch)); auto const lane = size_t(plan.lane);
-            bool const target_available = exact_root(review.farm.directories[lane].directory_identity, destinations[lane]);
-            bool const retained = target_available && (fs::exists(stage_path(batch)) || ExternalEngine::pending(file_io::path_text(stage_path(batch))));
-            if (target_available && !retained) return;
-            if (!target_available)
+            if (!exact_root(review.farm.directories[lane].directory_identity, destinations[lane]))
             {
                 // The immutable output peak bounds every possible retained
                 // incremental construction. An available alias of its exact
@@ -23325,9 +23322,11 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                         unknown.insert(replot_filesystem(inputs, saved.storage.filesystem));
                 return;
             }
+            auto const stage = stage_path(batch);
+            if (stage == selected || (!fs::exists(stage) && !ExternalEngine::pending(file_io::path_text(stage)))) return;
             try
             {
-            auto const stage = stage_path(batch); auto output = snapshot(stage, plan.ordinal);
+            auto output = snapshot(stage, plan.ordinal);
             auto recovery = output_auxiliary(stage, output, replot_inventory_limits(args).memory_bytes / 2);
             auto state = journal.state; state.batch = batch; state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.full_proof_validated.reset();
             state.verified_stage_identity = {}; state.published_identity = {}; state.ready_identity = {}; state.queued.clear();
