@@ -6961,11 +6961,19 @@ fs::path reviewed_group_path(fs::path const& directory, group_grow::ReplotReview
     if (review.batch_publications) return group_path(directory, ordinal, review.farm.job_id, false, batch);
     return migration_group_path(directory, ordinal, review.farm.job_id, review.gplot_publications);
 }
+fs::path legacy_migration_stage(fs::path const& directory, std::string const& job, uint64_t batch)
+{
+    return directory / (".xchplot2-stage-" + job + '-' + std::to_string(batch) + ".building");
+}
+fs::path migration_stage_path(group_grow::FarmingMetadataDirectory const& metadata, std::string const& job, uint64_t batch)
+{
+    return metadata.legacy ? legacy_migration_stage(metadata.root, job, batch) :
+        group_grow::farming_replot_directory(metadata, job) / ("stage-" + std::to_string(batch) + ".building");
+}
 fs::path migration_stage_path(fs::path const& directory, std::string const& job, uint64_t batch, std::optional<bool> legacy = {})
 {
-    bool const old = legacy ? *legacy : group_grow::FarmingMetadataDirectory(directory).legacy;
-    return old ? directory / (".xchplot2-stage-" + job + '-' + std::to_string(batch) + ".building") :
-        group_grow::farming_replot_directory(directory, job, false) / ("stage-" + std::to_string(batch) + ".building");
+    if (legacy.value_or(false)) return legacy_migration_stage(directory, job, batch);
+    return migration_stage_path(group_grow::FarmingMetadataDirectory(directory, legacy), job, batch);
 }
 std::optional<uint64_t> migration_stage_batch(fs::path const& path, std::string const& job)
 {
@@ -20635,14 +20643,18 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 << ",\"published_digest\":" << json_string(replica.digest) << ",\"pending_digest\":" << json_string(replica.pending_digest)
                 << ",\"publication_pending\":" << (pending ? "true" : "false") << '}'; bounded();
         }
+        auto receipt_path_for = [&](uint64_t batch) {
+            auto const lane = size_t(review.batches.at(size_t(batch)).lane);
+            auto const parent = saved.authority ? saved.authority->metadata->path :
+                farming_replot_directory(*saved.replicas.at(lane).metadata, review.farm.job_id);
+            return parent / ("receipt-" + std::to_string(batch));
+        };
         std::string previous; uint64_t completed_sources = 0, completed_proof_groups = 0;
         bool receipt_chain_complete = true;
         if (saved.present) for (uint64_t batch = 0; batch < saved.state.batch; ++batch)
         {
             check_cancel(args); auto const path = output_path(batch);
-            auto const receipt_path = saved.authority ? saved.authority->metadata->path / ("receipt-" + std::to_string(batch)) :
-                farming_replot_directory(path.parent_path(), review.farm.job_id,
-                    saved.replicas.at(size_t(review.batches.at(size_t(batch)).lane)).metadata->legacy) / ("receipt-" + std::to_string(batch));
+            auto const receipt_path = receipt_path_for(batch);
             std::string observed = "matching-saved-native-stamp", issue;
             std::optional<ReplotReceipt> receipt;
             bool receipt_verified = false;
@@ -20671,9 +20683,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         for (uint64_t batch = 0; batch < completed_outputs.size(); ++batch)
         {
             auto const& output = completed_outputs[size_t(batch)]; auto const path = output_path(batch);
-            auto const receipt_path = saved.authority ? saved.authority->metadata->path / ("receipt-" + std::to_string(batch)) :
-                farming_replot_directory(path.parent_path(), review.farm.job_id,
-                    saved.replicas.at(size_t(review.batches.at(size_t(batch)).lane)).metadata->legacy) / ("receipt-" + std::to_string(batch));
+            auto const receipt_path = receipt_path_for(batch);
             if (comma) replacements << ','; comma = true;
             replacements << "{\"batch\":" << batch << ",\"path\":" << json_string(file_io::path_text(path)) << ",\"receipt_path\":" << json_string(file_io::path_text(receipt_path))
                 << ",\"current_native_observation\":" << json_string(output.observation) << ",\"issue\":" << json_string(output.issue);
@@ -20734,8 +20744,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                     << "; claim " << claim << (issue.empty() ? "" : "; " + issue) << '\n'; bounded();
             }
             auto const final = output_path(saved.state.batch);
-            auto const stage = migration_stage_path(final.parent_path(), review.farm.job_id, saved.state.batch,
-                saved.replicas.at(size_t(review.batches.at(size_t(saved.state.batch)).lane)).metadata->legacy);
+            auto const stage = migration_stage_path(*saved.replicas.at(size_t(batch.lane)).metadata, review.farm.job_id, saved.state.batch);
             std::string observed, issue;
             try
             {
@@ -20779,8 +20788,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             if (queued_outputs.tellp()) queued_outputs << ',';
             auto const& plan = review.batches.at(size_t(output.batch));
             auto const path = output_path(output.batch);
-            auto const stage = migration_stage_path(path.parent_path(), review.farm.job_id, output.batch,
-                saved.replicas.at(size_t(plan.lane)).metadata->legacy);
+            auto const stage = migration_stage_path(*saved.replicas.at(size_t(plan.lane)).metadata, review.farm.job_id, output.batch);
             std::string observed = "construction-reserved", issue;
             try
             {

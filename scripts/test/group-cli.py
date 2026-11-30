@@ -3715,8 +3715,11 @@ def check_replot(binary, root, reference=None):
     queue_dirs[0].mkdir()
     foreign = queue_dirs[0] / "grow-replot.plan"
     foreign.write_bytes(b"foreign legacy metadata")
-    unavailable = json.loads(run("status", queue_review, "--json", code=2).stdout)
+    status = run("status", queue_review, "--json", code=2)
+    assert status.stdout, ("unavailable migration status returned no JSON", status.stderr)
+    unavailable = json.loads(status.stdout)
     assert unavailable["controller_authority"]["available"] and not unavailable["replicas"][0]["available"]
+    assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
     run(*queue_execute, point="replot-queue-admitted", code=86)
     assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
     foreign.unlink()
