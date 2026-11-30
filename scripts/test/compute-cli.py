@@ -374,7 +374,16 @@ def check(binary, root, service_manager=False):
                 assert enrolled["worker_lifetime"] == "stopped" and enrolled["defaults"]["broker"] == "auto", enrolled
                 new = start(name, "join", invitation, "--offer-backend", "cpu", "--offer-cpus", 1,
                             "--offer-ram", "512M", "--listen", f"127.0.0.1:{port}", "--discovery", "off", port=port)
-                new.stop()
+                # An interrupted foreground selection retains its explicit bind address.
+                configured_port = pool.port()
+                new.process.kill()
+                assert new.process.wait(timeout=10) != 0
+                changed = run(name, "configure", "--worker-port", configured_port)
+                assert f"127.0.0.1:{port} takes precedence" in changed.stdout and "compute leave" in changed.stdout, changed.stdout
+                assert status(name)["defaults"]["worker_port"] == configured_port
+                restored = start(name, "join", port=port)
+                run(name, "leave")
+                restored.finish()
         refused = run("worker", "join", root / "owner.invite", code=1)
         assert "differs from this machine's saved compute enrollment" in refused.stderr
         broker_port, worker_port = pool.port(), pool.port()

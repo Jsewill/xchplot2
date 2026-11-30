@@ -2954,7 +2954,9 @@ Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
 enabled. On each machine, `compute firewall` prints commands for its saved
 listeners, inbound role (`broker`, `worker`, or `both`) and the peer addresses
 or LAN subnet you permit. A worker's saved `compute join --listen HOST:PORT`
-takes precedence over `--worker-port` across service restarts. A specific
+takes precedence over `--worker-port` across restarts. To switch back to the
+configured default, run `compute leave` and then `compute join`. Add
+`--background` to the join command to run the worker in the background. A specific
 bind address limits the worker TCP rules to that address and its address
 family. Regenerate the rules if a listener hostname changes address.
 
