@@ -3721,6 +3721,8 @@ def check_replot(binary, root, reference=None):
     assert unavailable["controller_authority"]["available"] and not unavailable["replicas"][0]["available"]
     assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
     run(*queue_execute, point="replot-queue-admitted", code=86)
+    admitted, = json.loads(run("status", queue_review, "--json", code=2).stdout)["queued_outputs"]
+    assert Path(admitted["path"]).parent == queue_dirs[1] and admitted["current_native_observation"] == "construction-reserved"
     assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
     foreign.unlink()
     queue_dirs[0].rmdir()
