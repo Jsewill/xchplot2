@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-only checks for GPU CI's backend and capacity gates."""
 from pathlib import Path
+import fcntl
 import json
 import os
 import runpy
@@ -12,6 +13,24 @@ ci = runpy.run_path(str(Path(__file__).with_name("gpu-ci.py")))
 MIB = ci["MIB"]
 parse = ci["parse_inventory"]
 select = ci["tier_caps"]
+
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "qualification.lock"
+    mask = os.umask(0o077)
+    try:
+        with ci["gpu_lock"](path), path.open("rb") as second:
+            assert path.stat().st_mode & 0o777 == 0o444
+            try:
+                fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("concurrent GPU qualification acquired the lock")
+    finally:
+        os.umask(mask)
+    with path.open("rb") as second:
+        fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def rejects(function, *args):

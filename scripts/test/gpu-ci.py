@@ -2,18 +2,44 @@
 """GPU correctness, production VRAM boundaries, and physical small-card checks."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import filecmp
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 
 MIB = 1 << 20
 TIERS = ("tiny", "pinned", "minimal", "compact", "plain")
 MASKS = {"cuda": "cuda", "hip": "hip", "level_zero": "ze"}
+
+
+@contextmanager
+def gpu_lock(path=Path("/tmp/xchplot2-gpu-qualification.lock")):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        # Publish the read-only inode after setting its mode. A restrictive
+        # umask or concurrent first use cannot leave another UID locked out.
+        with tempfile.NamedTemporaryFile(dir=path.parent) as staged:
+            os.fchmod(staged.fileno(), 0o444)
+            try:
+                os.link(staged.name, path)
+            except FileExistsError:
+                pass
+            descriptor = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"GPU qualification lock must be a regular file: {path}")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def test_environment(source, backend, strict_memory=True):
@@ -90,11 +116,8 @@ def main():
             subprocess.run([str(v) for v in command], env=run_env or env, cwd=cwd,
                            stdout=log, stderr=subprocess.STDOUT, check=True)
 
-    # ponytail: one GPU suite per host; use per-device locks for a larger fleet.
-    lock = os.open("/tmp/xchplot2-gpu-ci.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lock, "w"):
-        print("Waiting for exclusive GPU test access", flush=True)
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    print("Waiting for exclusive GPU test access", flush=True)
+    with gpu_lock():
         with (logs / "inventory.log").open("w") as log:
             result = subprocess.run([str(build / "tools/sanity/gpu_ci_info"), args.backend],
                                     env=env, text=True, stdout=subprocess.PIPE, stderr=log, check=True)
