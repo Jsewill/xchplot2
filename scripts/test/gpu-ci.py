@@ -175,6 +175,23 @@ def tier_caps(info, physical_mib=0, *, archive_correctness=False):
     return caps
 
 
+def cpu_reference(binary, label, vector, reference, ram_flags, run):
+    k, strength = vector["k"], vector["strength"]
+    group, index, collection, memo = (vector[p] for p in ("group_id", "plot_index", "collection", "memo"))
+    if k == 28 and ram_flags:
+        # The public CPU worker admits its complete working set against the
+        # same host budget as the GPU cases. The test generator is unbounded.
+        manifest = reference.parent / "cpu-reference.tsv"
+        form = "raw-v2" if vector["raw"] else "gplot-v2"
+        manifest.write_text(f"{k} {strength} {index} {collection} {form} {group} {memo} . {reference.name}\n")
+        run(label, [binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
+                    "--compute", "off", "--no-progress", "--config", os.devnull, *ram_flags], cwd=reference.parent)
+        return
+    run(label, [binary, "test", k, group, strength, index, collection, "-m", memo,
+                "-o", reference.parent, "-N", reference.name, "--config", os.devnull]
+        + (["--raw"] if vector["raw"] else []))
+
+
 def mixed_group_batch(binary, baseline, work, ram_flags, run, verify):
     first = (baseline["k"], baseline["strength"], baseline["group_id"])
     rows = [first, (baseline["k"], 3, "cd" * 32)]
@@ -196,8 +213,8 @@ def mixed_group_batch(binary, baseline, work, ram_flags, run, verify):
             matches = file_sha256(plot) == baseline["reference_sha256"]
         else:
             reference = work / "mixed-reference.gplot"
-            run(case + "-reference", [binary, "test", k, group_id, strength, 0, 0, "-m", baseline["memo"],
-                                      "-o", work, "-N", reference.name, "--config", os.devnull])
+            cpu_reference(binary, case + "-reference", dict(baseline, k=k, group_id=group_id, strength=strength),
+                          reference, ram_flags, run)
             matches = filecmp.cmp(reference, plot, shallow=False)
             reference.unlink()
         if not matches:
@@ -299,6 +316,29 @@ def check_archive_version(version, buildinfo):
     raise ValueError(f"Packaged CLI version {version.strip()!r} does not match BUILDINFO.txt")
 
 
+def record_resources(logs, label, command, scratch):
+    # Keep physical admission evidence alongside the private qualification log.
+    # A mount or memory probe failure must not mask the command's own result.
+    args = [str(value) for value in command]
+    record = dict(stage=label, time=datetime.now(timezone.utc).isoformat())
+    for i, flag in enumerate(args[:-1]):
+        if flag in ("--max-host-ram", "--max-vram", "--reserve-ram", "--temp-dir", "--drain-slots"):
+            record[flag[2:].replace("-", "_")] = args[i + 1]
+    try:
+        record["scratch_free_bytes"] = shutil.disk_usage(scratch).free
+    except OSError:
+        pass
+    if sys.platform.startswith("linux"):
+        try:
+            item = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.MULTILINE)
+            if item:
+                record["host_available_bytes"] = int(item[1]) * 1024
+        except OSError:
+            pass
+    with (logs / "resources.jsonl").open("a", encoding="utf-8") as out:
+        out.write(json.dumps(record) + "\n")
+
+
 def run_ctest(run, build, logs, scratch, host_env, runtime):
     options = ["--output-on-failure", "--no-tests=error", "--parallel", "1", "--timeout", "900",
                "--output-junit", logs / "ctest.xml"]
@@ -354,6 +394,7 @@ def main():
         scratch = args.scratch.resolve()
         if not scratch.is_dir():
             raise ValueError("--scratch must be an existing directory on real disk")
+        (logs / "resources.jsonl").write_text("", encoding="utf-8")
         host_env["TMPDIR"] = str(scratch)
         if os.name == "nt":
             host_env["TEMP"] = host_env["TMP"] = str(scratch)
@@ -364,6 +405,7 @@ def main():
             summary["stage"] = label
             summary["log"] = f"{label}.log"
             print(f"Running {label}", flush=True)
+            record_resources(logs, label, command, scratch)
             with (logs / f"{label}.log").open("w") as log:
                 result = subprocess.run([str(v) for v in command], env=run_env or env, cwd=cwd,
                                         stdout=log, stderr=subprocess.STDOUT, check=expect_error is None)
@@ -439,11 +481,7 @@ def main():
                     prefix = "" if vector["name"] == "baseline" else vector["name"] + "-"
                     extension = ".plot2" if vector["raw"] else ".gplot"
                     reference = work / ("reference" + extension)
-                    run(f"{prefix}cpu-reference",
-                        [binary, "test", vector["k"], vector["group_id"], vector["strength"],
-                         vector["plot_index"], vector["collection"], "-m", vector["memo"],
-                         "-o", work, "-N", reference.name, "--config", os.devnull]
-                        + (["--raw"] if vector["raw"] else []))
+                    cpu_reference(binary, f"{prefix}cpu-reference", vector, reference, ram_flags, run)
                     summary["stage"] = f"{prefix}cpu-reference-hash"
                     vector["reference_sha256"] = file_sha256(reference)
                     if vector["name"] == "baseline":

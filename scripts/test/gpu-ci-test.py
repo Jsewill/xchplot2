@@ -27,6 +27,16 @@ assert ci["plot_vectors"](18)[0]["k"] == 18
 assert ci["plot_vectors"](18, release_archive=True) == ci["plot_vectors"](18)
 assert ci["plot_vectors"](28, release_archive=True) == [*vectors, dict(vectors[0], name="k22", k=22)]
 
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    seen = []
+    ci["cpu_reference"]("xchplot2", "reference", vectors[0], root / "cpu.gplot", ["--max-host-ram", "11G"],
+                        lambda label, command, **kwargs: seen.append((label, command, kwargs)))
+    label, command, options = seen.pop()
+    assert label == "reference" and command[1] == "batch" and options["cwd"] == root
+    assert command[command.index("--devices") + 1] == "cpu" and command[command.index("--cpu-workers") + 1] == "1"
+    assert command[-2:] == ["--max-host-ram", "11G"]
+    assert Path(command[2]).read_text().split() == ["28", "2", "0", "0", "gplot-v2", "ab" * 32, "00" * 112, ".", "cpu.gplot"]
 
 def rejects(function, *args, **kwargs):
     try:
@@ -347,6 +357,11 @@ if kind == "batch":
             Path(name).write_bytes(json.dumps([k, group_id, strength, index, collection, memo]).encode())
         sys.exit(0)
     row, = rows
+    if sys.argv[sys.argv.index("--devices") + 1] == "cpu" and row[4] in ("raw-v2", "gplot-v2"):
+        k, strength, index, collection, form, group, memo, directory, name = row
+        assert directory == "." and "--max-host-ram" in sys.argv and "--cpu-workers" in sys.argv
+        Path(name).write_bytes(json.dumps([k, group, strength, index, collection, memo]).encode())
+        sys.exit(0)
     if row[4] == "gplot-v2-grouped":
         assert row[0] == "18" and row[9] == "2" and sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
         if row[1] == "11":
@@ -503,7 +518,10 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert summary["vectors"][0]["k"] == (18 if suite == "quick" else 28)
             assert summary["reference_sha256"] == summary["vectors"][0]["reference_sha256"]
             calls = [json.loads(line) for line in (root / f"{failure}-calls.jsonl").read_text().splitlines()]
+            samples = [json.loads(row) for row in (logs / "resources.jsonl").read_text().splitlines()]
+            assert any(sample["stage"] == "tiny" and sample["scratch_free_bytes"] > 0 for sample in samples)
             if failure == "group-low-budget":
+                assert any(sample["stage"] == "cpu-reference" and sample["max_host_ram"] == "1G" for sample in samples)
                 budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
                 assert set(budgets) == {"1G", "min"}
             mixed_shapes = [(18, 2), (18, 3), (20, 3)] if suite == "quick" else [(28, 2), (28, 3)]
@@ -513,10 +531,12 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
                 assert standalone[0][1] == "22" and standalone[0][standalone[0].index("--max-vram") + 1] == "320M"
                 assert standalone[0][standalone[0].index("-m") + 1] == ""
                 assert summary["standalone_full_proofs_validated"] == 2
-            assert sum(command[0] == "test" for command in calls) == len(vectors) + len(mixed_shapes) - 1 + 2 * len(standalone)
+            references = sum(call[0] == "test" or (call[0] == "batch" and "--cpu-workers" in call) for call in calls)
+            assert references == len(vectors) + len(mixed_shapes) - 1 + 2 * len(standalone)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = (len(ci["TIERS"]) + len(info["spill_tiers"])) * len(vectors)
-            assert sum(command[0] == "batch" for command in calls) == tier_runs + 2 + (5 if group_ran else 0)
+            device_batches = sum(call[0] == "batch" and "--cpu-workers" not in call for call in calls)
+            assert device_batches == tier_runs + 2 + (5 if group_ran else 0)
             assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + 2 * int(group_ran) + len(standalone)
             assert summary["mixed_groups"]["rows"] == [dict(k=k, strength=s, full_proofs_validated=2)
                                                        for k, s in mixed_shapes]
