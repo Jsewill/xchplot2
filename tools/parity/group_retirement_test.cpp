@@ -240,7 +240,15 @@ void protocol(fs::path const& root)
     require(missing(linked), "restored surviving source could not complete its own retirement");
 #endif
 
-    auto unprotected = fixture(root, "unprotected"); fs::create_directory(claim(unprotected).parent_path());
+    auto unprotected = fixture(root, "unprotected");
+    auto const claim_directory = claim(unprotected).parent_path();
+    require(fs::create_directory(claim_directory), "cannot create the unprotected claim fixture");
+#ifndef _WIN32
+    auto const group_access = fs::perms::group_read | fs::perms::group_exec;
+    fs::permissions(claim_directory, fs::perms::owner_all | group_access);
+    require((fs::status(claim_directory).permissions() & group_access) == group_access,
+        "cannot establish group access to the claim fixture");
+#endif
     rejects([&] { (void)take(unprotected); }, "unprotected claim directory was accepted");
     require(fs::exists(source(unprotected)), "unprotected directory refusal removed the source");
 
