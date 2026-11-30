@@ -7,12 +7,10 @@ x86_64 requirements:
   Windows 10 22H2, Windows 11, or Windows Server 2022/2025, x86_64.
   CPU with AES, SSSE3, and SSE4.1 instructions.
   NVIDIA Maxwell or newer GPU; driver 576.57+ recommended for CUDA 12.9.1.
-  An ACL-capable filesystem (NTFS/ReFS) for ordinary plots, manifests, and spill.
-  Grouped plotting and growth require local NTFS with ordinary files.
 
 The ARM64 archive requires Windows 11 ARM64 with crypto extensions and a
 compatible ARM64 NVIDIA driver for CUDA 13.4.2. Its CUDA targets cover
-Turing and newer GPUs. The same filesystem requirements apply.
+Turing and newer GPUs.
 
 CUDA and the Microsoft C/C++ runtime are linked statically. The archive
 needs no development toolkit. Use xchplot2 --version to identify the
@@ -22,10 +20,13 @@ First Ctrl-C or Ctrl-Break finishes the current plot; a second aborts.
 Use --resume with the saved manifest to continue an interrupted job.
 The default config is %APPDATA%\xchplot2\config.toml.
 Use --temp-dir to select a disk with enough free space for spill files.
-Grouped construction rejects sparse, compressed, encrypted and network-backed
-storage. After restarting a drained background worker, run xchplot2 compute
-resume to accept new tasks. Windows plotting and background services are
-experimental.
+Plot files can use a writable destination such as exFAT. If the destination
+cannot protect private job records, xchplot2 keeps them under %LOCALAPPDATA%.
+Grouped construction requires reliable file identity, locking and write-through
+publication. See the installation guide for filesystem and spill requirements.
+
+After restarting a drained background worker, run xchplot2 compute resume to
+accept new tasks. Windows plotting and background services are experimental.
 
 Usage: https://github.com/Jsewill/xchplot2/tree/cuda-only
 Installation: https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md

@@ -198,8 +198,7 @@ jobs:
       - name: Check extracted archive without toolkit libraries on PATH
         run: |
           $python = (Get-Command python.exe).Source
-          # The Actions work volume can use ReFS. Grouped plotting needs local NTFS.
-          $scratch = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
+          $scratch = $env:RUNNER_TEMP
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $archive = (Get-ChildItem build/release-windows/dist/*.zip).FullName
           & $python scripts/test/release.py $archive --scratch $scratch

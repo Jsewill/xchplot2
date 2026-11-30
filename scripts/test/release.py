@@ -34,13 +34,15 @@ def archive_workspace(scratch):
         import stat
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         volume = ctypes.create_unicode_buffer(32768)
-        filesystem = ctypes.create_unicode_buffer(32)
+        features = ctypes.c_uint32()
         if not kernel.GetVolumePathNameW(str(directory), volume, len(volume)):
             raise ctypes.WinError(ctypes.get_last_error())
-        if not kernel.GetVolumeInformationW(volume, None, 0, None, None, None, filesystem, len(filesystem)):
+        if not kernel.GetVolumeInformationW(volume, None, 0, None, None, ctypes.byref(features), None, 0):
             raise ctypes.WinError(ctypes.get_last_error())
-        if kernel.GetDriveTypeW(volume) not in (2, 3) or filesystem.value.upper() != "NTFS":
-            raise ValueError(f"{directory} must be on a local NTFS disk for grouped plotting")
+        if kernel.GetDriveTypeW(volume) == 6:  # DRIVE_RAMDISK
+            raise ValueError(f"{directory} is on a RAM-backed filesystem")
+        if not features.value & 0x00000008:  # FILE_PERSISTENT_ACLS
+            raise ValueError(f"choose a scratch directory that can protect the test pool credentials and spill files: {directory}")
         if directory.stat().st_file_attributes & (stat.FILE_ATTRIBUTE_COMPRESSED | stat.FILE_ATTRIBUTE_ENCRYPTED):
             raise ValueError(f"{directory} must be uncompressed and unencrypted for grouped plotting")
     return tempfile.TemporaryDirectory(prefix="xchplot2 release é-", dir=directory)
