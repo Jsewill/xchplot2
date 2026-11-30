@@ -921,7 +921,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
 #endif
                 if (inspected && file_io::is_directory(info.st_mode))
                 {
-                    if (farm_metadata_detail::group_work_component(root.path / file_io::native_path(relative_name))) continue;
+                    if (farm_metadata_detail::group_work_component(root.path / file_io::native_path(relative_name), true)) continue;
                     auto const selected = roots.find({uint64_t(info.st_dev), uint64_t(info.st_ino)});
                     if (selected != roots.end())
                     {

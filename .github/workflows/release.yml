@@ -141,11 +141,11 @@ jobs:
       - name: Check the extracted runtime and CPU proofs
         run: |
           docker run --rm -e DEBIAN_FRONTEND=noninteractive \
-            -v "$PWD:/src:ro" -w /src ${{ matrix.arch == 'aarch64' && 'ubuntu:26.04' || 'ubuntu:24.04' }} bash -euc '
+            --mount type=volume,dst=/scratch -v "$PWD:/src:ro" -w /src ${{ matrix.arch == 'aarch64' && 'ubuntu:26.04' || 'ubuntu:24.04' }} bash -euc '
             apt-get update
             apt-get install -y --no-install-recommends \
               python3 libstdc++6 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1
-            python3 scripts/test/release.py build/release-linux/dist/*.tar.gz \
+            python3 scripts/test/release.py build/release-linux/dist/*.tar.gz --scratch /scratch \
               --sycl-probe build/release-linux/tools/sanity/hellosycl
           '
       - uses: actions/upload-artifact@v7
@@ -337,7 +337,7 @@ jobs:
               [Environment]::SetEnvironmentVariable($name, $null, 'Process')
           }
           try {
-              & $python scripts/test/release.py $archive `
+              & $python scripts/test/release.py $archive --scratch $env:RUNNER_TEMP `
                   --sycl-probe build/release-windows/tools/sanity/hellosycl.exe
           } finally {
               if ($hip) { Rename-Item "$hip-hidden" (Split-Path $hip -Leaf) }

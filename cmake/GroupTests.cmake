@@ -44,11 +44,13 @@ function(pos2_group_tests upstream_dir grow_include)
     add_executable(pos2_pr118_grow_replot_resources_test "${repo_dir}/tools/parity/group_replot_resources_test.cpp"
         "${upstream_dir}/src/pos/sha/sha256.c")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_definitions(pos2_pr118_grow_retirement_test PRIVATE GROW_TEST_WRAP_FSYNC=1)
+        target_link_options(pos2_pr118_grow_retirement_test PRIVATE "-Wl,--wrap=fsync")
         target_compile_definitions(pos2_pr118_grow_external_test PRIVATE GROW_TEST_WRAP_PWRITE=1)
         target_link_options(pos2_pr118_grow_external_test PRIVATE "-Wl,--wrap=pwrite" "-Wl,--wrap=pread"
             "-Wl,--wrap=POS2_FSE_compress_usingCTable" "-Wl,--wrap=fsetxattr" "-Wl,--wrap=renameat2" "-Wl,--wrap=fsync")
         target_compile_definitions(pos2_pr118_grow_merge_test PRIVATE GROW_TEST_WRAP_PWRITE=1)
-        target_link_options(pos2_pr118_grow_merge_test PRIVATE "-Wl,--wrap=pwrite" "-Wl,--wrap=pread" "-Wl,--wrap=unlink" "-Wl,--wrap=lstat" "-Wl,--wrap=renameat2" "-Wl,--wrap=fsetxattr")
+        target_link_options(pos2_pr118_grow_merge_test PRIVATE "-Wl,--wrap=pwrite" "-Wl,--wrap=pread" "-Wl,--wrap=unlink" "-Wl,--wrap=lstat" "-Wl,--wrap=renameat2" "-Wl,--wrap=fsetxattr" "-Wl,--wrap=statvfs")
     endif()
     foreach(target pos2_pr118_grow_codec_test pos2_pr118_grow_staging_test pos2_pr118_grow_merge_test pos2_pr118_grow_external_test pos2_pr118_grow_scratch_test pos2_pr118_grow_inventory_test pos2_pr118_grow_retirement_test pos2_pr118_grow_replot_resources_test
                    pos2_pr118_grow_checkpoint_fixture pos2_pr118_grow_checkpoint_compatibility_test

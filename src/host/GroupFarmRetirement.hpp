@@ -4,7 +4,6 @@
 #pragma once
 #include "host/GroupFarmInventory.hpp"
 #include "host/GroupFarmMigration.hpp"
-#include <optional>
 #ifdef _WIN32
 #include <winternl.h>
 #endif
@@ -108,58 +107,165 @@ inline void rename_claim(InventorySourcePin const& pin, int directory, std::stri
 #if defined(__linux__) || defined(_WIN32)
 namespace retirement_detail
 {
-inline void confirm_unlinked(inventory_detail::Handle& directory, InventoryRoot const& root, std::string const& job, uint64_t source)
+// Keep both namespaces pinned through their operations. A retry must match
+// the identities captured before the first rename, including after unlink.
+struct Directories
 {
-    auto const held = inventory_detail::stat(directory);
-    auto const path = file_io::native_path(root.path) / replot_claim_directory(job);
-    file_io::sync_and_close(std::exchange(directory.fd, -1), path, "retired source directory");
-    inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
-    file_io::Stat named{};
-    inventory_detail::require(!file_io::inspect_link(path, &named) && file_io::same_file(held, named) &&
-        !exists(pin.handle.fd, replot_claim_path(job, source)),
-        "retirement directory or claim changed before confirming deletion; retain the journal for recovery");
+    InventoryRoot const& reviewed;
+    std::string claim_directory, basename;
+    inventory_detail::RootHandle root, parent;
+    inventory_detail::Handle claims;
+
+    Directories(InventoryRoot const& saved, InventoryPlot const& plot, std::string const& job, bool create)
+        : reviewed(saved), claim_directory(replot_claim_directory(job)), basename(file_io::path_text(inventory_detail::relative(plot.relative_path).filename())),
+          root(file_io::native_path(saved.path)), parent(root.path / inventory_detail::relative(plot.relative_path).parent_path())
+    {
+        root.matches(reviewed);
+        claims = private_directory(root.handle.fd, claim_directory, create);
+    }
+    void recheck() const
+    {
+        root.matches(reviewed);
+        inventory_detail::RootHandle current(parent.path);
+        auto directory = private_directory(root.handle.fd, claim_directory, false);
+        inventory_detail::require(file_io::same_file(inventory_detail::stat(parent.handle), inventory_detail::stat(current.handle)) &&
+            file_io::same_file(inventory_detail::stat(claims), inventory_detail::stat(directory)),
+            "retirement source parent or private claim directory changed. Restore the original directories and resume");
+    }
+    std::string binding() const
+    {
+        std::ostringstream out;
+        for (auto fd : {parent.handle.fd, claims.fd})
+        {
+            file_io::DurableIdentity identity;
+            inventory_detail::require(!file_io::capture_durable_identity(fd, &identity),
+                "cannot establish a persistent native identity for the retirement directories");
+            write_replot_native_identity(out, identity);
+        }
+        return stream_state::digest(out.str());
+    }
+    void matches(std::string const& saved) const
+    {
+        inventory_detail::require(replot_digest(saved) && binding() == saved,
+            "retirement source parent or private claim directory changed. Restore the original directories and resume");
+        recheck();
+    }
+    void matches_source_parent(int fd, bool claimed) const
+    {
+        file_io::Stat actual{};
+        inventory_detail::require(!file_io::inspect_fd(fd, &actual) &&
+            file_io::same_file(actual, inventory_detail::stat(claimed ? claims : parent.handle)),
+            "retirement source is outside its bound directory");
+    }
+};
+inline void sync_directory(int fd, std::filesystem::path const& path, char const* description)
+{
+#ifdef _WIN32
+    // A retry after unlink has no source handle to flush. The ancestor and
+    // directory pins deny rename while opening this exact NTFS directory
+    // with the write access required by FlushFileBuffers.
+    auto directory = inventory_detail::windows_open(path, true, true);
+    file_io::Stat held{};
+    inventory_detail::require(!file_io::inspect_fd(fd, &held) && file_io::same_file(held, inventory_detail::stat(directory)),
+        "retirement directory changed before its durability check");
+    if (!::FlushFileBuffers(file_io::handle(directory.fd)))
+    {
+        auto const error = ::GetLastError();
+        throw std::filesystem::filesystem_error(std::string("sync ") + description, path, {int(error), std::system_category()});
+    }
+    if (file_io::close_file(std::exchange(directory.fd, -1))) throw std::filesystem::filesystem_error(std::string("close ") + description,
+        path, {errno, std::generic_category()});
+#else
+    // Keep the namespace pin while checking both fsync and close for errors.
+    int const duplicate = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (duplicate < 0) throw std::filesystem::filesystem_error(std::string("open ") + description, path, {errno, std::generic_category()});
+    file_io::sync_and_close(duplicate, path, description);
+#endif
+}
+inline void confirm_unlinked(Directories const& directories, std::string const& claim)
+{
+    sync_directory(directories.claims.fd, directories.root.path / directories.claim_directory, "retired source directory");
+    directories.recheck();
+    inventory_detail::require(!exists(directories.claims.fd, claim), "retirement claim reappeared before confirming deletion");
+}
+inline void require_unmoved_source(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job, uint64_t source)
+{
+    inventory_detail::RootHandle origin(file_io::native_path(root.path)); origin.matches(root);
+    inventory_detail::require(!exists(origin.handle.fd, replot_claim_path(job, source)),
+        "retirement claim already exists without saved directory identities. Please preserve the claim and journal for inspection");
+    inventory_detail::require(exists(origin.handle.fd, plot.relative_path),
+        "retirement source and claim are missing without saved directory identities. Please preserve the journal for inspection");
 }
 } // namespace retirement_detail
 #endif
+inline std::string bind_replot_retirement(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job,
+    uint64_t source, InventoryLimits const& limits)
+{
+#if defined(__linux__) || defined(_WIN32)
+    // Older journals saved no directory identities. Only the still-unmoved,
+    // reviewed source can start a prospective binding; absent names or a
+    // claim already in a private directory cannot attest a past operation.
+    retirement_detail::require_unmoved_source(root, plot, job, source);
+    InventorySourcePin pin(root, plot, limits);
+    retirement_detail::Directories directories(root, plot, job, true);
+    directories.matches_source_parent(pin.source_parent_fd(), false);
+    auto const binding = directories.binding();
+    retirement_detail::sync_directory(directories.root.handle.fd, directories.root.path, "private retirement directory entry");
+    directories.recheck(); pin.recheck_parent(plot.relative_path);
+    inventory_detail::require(!retirement_detail::exists(directories.claims.fd, replot_claim_name(source)), "retirement claim already exists");
+    return binding;
+#else
+    (void)root; (void)plot; (void)job; (void)source; (void)limits;
+    throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
+#endif
+}
+inline void check_replot_retirement_directories(InventoryRoot const& root, InventoryPlot const& plot,
+    std::string const& job, uint64_t source, ReplotCandidateProgress const& progress)
+{
+#if defined(__linux__) || defined(_WIN32)
+    if (!replot_retirement_pending(progress.state)) return;
+    if (progress.directory_binding.empty()) retirement_detail::require_unmoved_source(root, plot, job, source);
+    else retirement_detail::Directories(root, plot, job, false).matches(progress.directory_binding);
+#else
+    (void)root; (void)plot; (void)job; (void)source; (void)progress;
+    throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
+#endif
+}
 inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, InventoryPlot const& plot,
-    std::string const& job, uint64_t source, InventoryLimits const& limits, bool recovering = false,
+    std::string const& job, uint64_t source, std::string const& binding, InventoryLimits const& limits, bool recovering = false,
     std::function<void()> const& check_replacement = {})
 {
 #if defined(__linux__) || defined(_WIN32)
     inventory_detail::require(plot.identity.links == 1 && !plot.alias_of, "linked or aliased sources cannot be retired independently");
     auto const relative = replot_claim_path(job, source);
-    inventory_detail::RootHandle root_pin(file_io::native_path(root.path)); root_pin.matches(root);
-    bool const original = retirement_detail::exists(root_pin.handle.fd, plot.relative_path);
-    bool const claimed = retirement_detail::exists(root_pin.handle.fd, relative);
+    retirement_detail::Directories directories(root, plot, job, false); directories.matches(binding);
+    auto const name = replot_claim_name(source);
+    bool const original = retirement_detail::exists(directories.parent.handle.fd, directories.basename);
+    bool const claimed = retirement_detail::exists(directories.claims.fd, name);
     inventory_detail::require(original != claimed, original ? "retirement source and claim both exist; no file was removed" :
         "retirement source and claim are both missing");
     InventorySourcePin pin(root, plot, limits, claimed ? relative : recovering ? plot.relative_path : "", true);
-    auto directory = retirement_detail::private_directory(pin.root_fd(), replot_claim_directory(job), !claimed);
+    directories.matches_source_parent(pin.source_parent_fd(), claimed);
     if (!claimed)
     {
-        pin.recheck_parent(plot.relative_path);
+        directories.recheck(); pin.recheck_parent(plot.relative_path);
         if (check_replacement) check_replacement();
 #ifdef _WIN32
-        retirement_detail::rename_claim(pin, directory.fd, replot_claim_name(source));
+        retirement_detail::rename_claim(pin, directories.claims.fd, name);
 #else
-        inventory_detail::require(!::renameat2(pin.source_parent_fd(), pin.source_basename().c_str(), directory.fd,
-            replot_claim_name(source).c_str(), RENAME_NOREPLACE), "cannot claim retirement source without replacing another file");
+        inventory_detail::require(!::renameat2(pin.source_parent_fd(), pin.source_basename().c_str(), directories.claims.fd,
+            name.c_str(), RENAME_NOREPLACE), "cannot claim retirement source without replacing another file");
 #endif
     }
-    // An intent can be resumed after rename but before its durability was
-    // confirmed. The reopened file is then under the private directory.
-    if (!claimed || !recovering)
-    {
+    // Even a claimed revision can outlive a rolled-back rename and an
+    // interrupted attempt to claim the public source again.
 #ifdef _WIN32
-        inventory_detail::require(!file_io::flush(pin.source_fd()), "cannot flush retirement claim; retain it for recovery");
-#else
-        std::optional<inventory_detail::RootHandle> original_parent;
-        if (claimed) original_parent.emplace(root_pin.path / inventory_detail::relative(plot.relative_path).parent_path());
-        int const parent = claimed ? original_parent->handle.fd : pin.source_parent_fd();
-        inventory_detail::require(!file_io::flush(parent) && !file_io::flush(directory.fd) && !file_io::flush(pin.root_fd()),
-            "cannot sync retirement claim; retain it for recovery");
+    inventory_detail::require(!file_io::flush(pin.source_fd()), "cannot flush retirement claim. Retain it for recovery");
 #endif
-    }
+    retirement_detail::sync_directory(directories.parent.handle.fd, directories.parent.path, "retirement claim source parent");
+    retirement_detail::sync_directory(directories.claims.fd, directories.root.path / directories.claim_directory, "retirement claim directory");
+    retirement_detail::sync_directory(directories.root.handle.fd, directories.root.path, "retirement claim root");
+    directories.recheck();
     if (!claimed) grow_failpoint("replot-source-renamed");
     inventory_detail::require(pin.matches_claim(relative, limits), "claimed source identity changed; preserve the claim and inspect it");
 #ifdef _WIN32
@@ -168,40 +274,46 @@ inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, Inve
     return observe_inventory_file(root, relative, limits).identity;
 #endif
 #else
-    (void)root; (void)plot; (void)job; (void)source; (void)limits; (void)recovering; (void)check_replacement;
+    (void)root; (void)plot; (void)job; (void)source; (void)limits; (void)binding; (void)recovering; (void)check_replacement;
     throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
 #endif
 }
 inline bool replot_claim_missing(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job,
-    uint64_t source, bool confirm_retirement = false)
+    uint64_t source)
 {
 #if defined(__linux__) || defined(_WIN32)
     inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
-    if (retirement_detail::exists(pin.handle.fd, plot.relative_path) || retirement_detail::exists(pin.handle.fd, replot_claim_path(job, source)))
-        return false;
-    if (confirm_retirement)
-    {
-        auto directory = retirement_detail::private_directory(pin.handle.fd, replot_claim_directory(job), false);
-        retirement_detail::confirm_unlinked(directory, root, job, source);
-    }
-    return true;
+    return !retirement_detail::exists(pin.handle.fd, plot.relative_path) &&
+        !retirement_detail::exists(pin.handle.fd, replot_claim_path(job, source));
 #else
-    (void)root; (void)plot; (void)job; (void)source; (void)confirm_retirement; return false;
+    (void)root; (void)plot; (void)job; (void)source; return false;
+#endif
+}
+inline void confirm_replot_retirement(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job,
+    uint64_t source, std::string const& binding)
+{
+#if defined(__linux__) || defined(_WIN32)
+    retirement_detail::Directories directories(root, plot, job, false); directories.matches(binding);
+    retirement_detail::confirm_unlinked(directories, replot_claim_name(source));
+    inventory_detail::require(!retirement_detail::exists(directories.parent.handle.fd, directories.basename),
+        "a retired source reappeared; preserve the new file and inspect the migration");
+    grow_failpoint("replot-source-unlinked");
+#else
+    (void)root; (void)plot; (void)job; (void)source; (void)binding;
+    throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
 #endif
 }
 inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job,
-    uint64_t source, InventoryLimits const& limits, std::function<void()> const& before_unlink,
+    uint64_t source, std::string const& binding, InventoryLimits const& limits, std::function<void()> const& before_unlink,
     std::function<void()> const& check_replacement = {})
 {
 #if defined(__linux__) || defined(_WIN32)
+    retirement_detail::Directories directories(root, plot, job, false); directories.matches(binding);
     auto const relative = replot_claim_path(job, source); InventorySourcePin pin(root, plot, limits, relative, true);
-    auto directory = retirement_detail::private_directory(pin.root_fd(), replot_claim_directory(job), false);
-    auto const held = inventory_detail::stat(directory), parent = [&] { file_io::Stat value{};
-        inventory_detail::require(!file_io::inspect_fd(pin.source_parent_fd(), &value), "cannot inspect claimed source parent"); return value; }();
-    inventory_detail::require(file_io::same_file(held, parent) && pin.matches_claim(relative, limits),
-        "retirement claim escaped its private directory");
+    directories.matches_source_parent(pin.source_parent_fd(), true);
+    inventory_detail::require(pin.matches_claim(relative, limits), "retirement claim escaped its private directory");
     before_unlink();
-    pin.recheck_parent(relative);
+    directories.recheck(); pin.recheck_parent(relative);
     inventory_detail::require(pin.matches_claim(relative, limits), "retirement claim changed during live readiness checks");
     grow_failpoint("replot-before-unlink");
     if (check_replacement) check_replacement();
@@ -213,12 +325,10 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     // pathname delete fallback may act on a substituted claim.
     inventory_detail::require(!pin.close_source(), "cannot close native retirement disposition; retain the journal for recovery");
 #else
-    inventory_detail::require(!::unlinkat(directory.fd, replot_claim_name(source).c_str(), 0), "cannot unlink validated retirement claim");
+    inventory_detail::require(!::unlinkat(directories.claims.fd, replot_claim_name(source).c_str(), 0), "cannot unlink validated retirement claim");
 #endif
-    retirement_detail::confirm_unlinked(directory, root, job, source);
-    grow_failpoint("replot-source-unlinked");
 #else
-    (void)root; (void)plot; (void)job; (void)source; (void)limits; (void)before_unlink; (void)check_replacement;
+    (void)root; (void)plot; (void)job; (void)source; (void)binding; (void)limits; (void)before_unlink; (void)check_replacement;
     throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
 #endif
 }

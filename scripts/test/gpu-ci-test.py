@@ -45,7 +45,8 @@ info["memory_kind"] = "dedicated"
 assert parse(text, "cuda") == info
 assert parse(text.replace("memory_kind=dedicated", "memory_kind=shared"), "cuda") == dict(info, memory_kind="shared")
 rejects(parse, text.replace("memory_kind=dedicated\n", ""), "cuda")
-rejects(parse, text.replace("memory_kind=dedicated", "memory_kind=unknown"), "cuda")
+assert parse(text.replace("memory_kind=dedicated", "memory_kind=unknown"), "cuda") == dict(info, memory_kind="unknown")
+rejects(parse, text.replace("memory_kind=dedicated", "memory_kind=invalid"), "cuda")
 rejects(parse, text, "hip")
 rejects(parse, "backend=cuda\ntotal_bytes=0\n", "cuda")
 rejects(parse, text + "unknown=1\n", "cuda")
@@ -54,6 +55,7 @@ assert select(info)["tiny"] == 1228
 assert select(dict(info, tiny=1100 * MIB + 1))["tiny"] == 1229
 assert select(info, 8192) == select(info)
 rejects(select, dict(info, memory_kind="shared"), 8192)
+rejects(select, dict(info, memory_kind="unknown"), 8192)
 small = dict(info, total_bytes=2048 * MIB, free_bytes=1600 * MIB)
 assert set(select(small, 2048)) == {"tiny", "pinned"}
 assert set(select(small, archive_correctness=True)) == {"tiny", "pinned"}
@@ -80,6 +82,88 @@ for budget in ("0", "-1", str(2**34)):
                              "--max-host-ram-gib", budget], capture_output=True, text=True)
     assert result.returncode == 2 and "must be a positive integer below" in result.stderr
 
+
+full_revision = "0123456789abcdef" * 4
+for length in (40, 64):
+    for dirty in ("", "-dirty"):
+        version = f"xchplot2 0.15.0 ({full_revision[:12]}{dirty})"
+        inventory = f"xchplot2 0.15.0\nSource: {full_revision[:length]}{dirty}\n"
+        ci["check_archive_version"](version, inventory)
+        ci["check_archive_version"](version + "\r\n", inventory.replace("\n", "\r\n"))
+        ci["check_archive_version"]("driver diagnostic\n" + version, inventory)
+        other_status = "" if dirty else "-dirty"
+        for stale in (inventory.replace("0.15.0", "0.14.1"), inventory.replace("012345", "fedcba"),
+                      f"xchplot2 0.15.0\nSource: {full_revision[:length]}{other_status}\n"):
+            rejects(ci["check_archive_version"], version, stale)
+
+# Packaging an existing binary must use its last build stamp, even if the
+# checkout has changed in between. The next incremental build refreshes both.
+with tempfile.TemporaryDirectory(prefix="xchplot2 revision ") as directory:
+    root = Path(directory)
+    source = root / "source"
+    source.mkdir()
+    cmake = Path(__file__).resolve().parents[2] / "cmake"
+    git = ["git", "-C", str(source), "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+           "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + (root / "no-hooks").as_posix()]
+    subprocess.run([*git, "init", "--quiet"], check=True)
+    (source / "CMakeLists.txt").write_text('cmake_minimum_required(VERSION 3.24)\n'
+        'project(fixture VERSION 0.15.0 LANGUAGES NONE)\n'
+        f'include("{(cmake / "BuildVersion.cmake").as_posix()}")\n'
+        'add_custom_target(release_cli)\nadd_dependencies(release_cli xchplot2_version)\n'
+        'xchplot2_record_installed_revision(release_cli)\n')
+    tracked = source / "tracked"
+    tracked.write_text("first\n")
+    subprocess.run([*git, "add", "tracked", "CMakeLists.txt"], check=True)
+    subprocess.run([*git, "commit", "--quiet", "-m", "first"], check=True)
+    build = root / "build"
+    subprocess.run(["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release"], check=True, stdout=subprocess.DEVNULL)
+    archive = build / "fixture.zip"
+    archive.touch()
+    (build / "BUILDINFO.txt.in").write_text("xchplot2 0.15.0\nSource: @source_revision@\n")
+    seal = ["cmake", f"-DCPACK_PACKAGE_FILES={archive.as_posix()}", f"-DCPACK_XCHPLOT2_BUILD_DIR={build.as_posix()}",
+            "-P", cmake / "RecordCandidate.cmake"]
+
+    def build_target(target):
+        subprocess.run(["cmake", "--build", build, "--config", "Release", "--target", target], check=True, stdout=subprocess.DEVNULL)
+        header = (build / "xchplot2-version/BuildVersion.hpp").read_text()
+        return next(line.split('"')[1] for line in header.splitlines() if "XCHPLOT2_REVISION" in line)
+
+    def check_revision(expected, revision):
+        subprocess.run(["cmake", "--install", build, "--config", "Release", "--prefix", root / "installed"],
+                       check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(seal, check=True)
+        inventory = (build / "BUILDINFO.txt").read_text()
+        assert inventory.splitlines() == ["xchplot2 0.15.0", "Source: " + expected]
+        ci["check_archive_version"](f"xchplot2 0.15.0 ({revision})", inventory)
+
+    first = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    tracked.write_text("second\n")
+    linked = build_target("release_cli")
+    check_revision(first + "-dirty", linked)
+    subprocess.run([*git, "commit", "--quiet", "-am", "second"], check=True)
+    assert build_target("xchplot2_version") != linked
+    check_revision(first + "-dirty", linked)
+    check_revision(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(), build_target("release_cli"))
+    (build / "xchplot2-version/InstalledRevision.txt").write_text(linked + "\n")
+    result = subprocess.run(seal, capture_output=True, text=True)
+    assert result.returncode != 0 and "identifiable Git revision" in result.stderr
+
+# Reject unusable release scratch before opening an archive or running tests.
+with tempfile.TemporaryDirectory() as directory:
+    release = Path(__file__).with_name("release.py").resolve()
+    root = Path(directory)
+    missing = root / "missing"
+    result = subprocess.run([sys.executable, release, "unopened.zip", "--scratch", missing],
+                            cwd=root, capture_output=True, text=True)
+    assert result.returncode == 2 and "--scratch" in result.stderr and missing.name in result.stderr
+    assert not missing.exists()
+    shm = Path("/dev/shm")
+    if sys.platform.startswith("linux") and shm.is_dir() and subprocess.check_output(
+            ["stat", "-f", "-c", "%T", "--", shm], text=True).strip() == "tmpfs":
+        for options in ([], ["--scratch", shm]):
+            result = subprocess.run([sys.executable, release, "unopened.zip", *options],
+                                    cwd=shm, capture_output=True, text=True)
+            assert result.returncode == 2 and "RAM-backed" in result.stderr and "--scratch" in result.stderr
 
 # Archive qualification must select the packaged binary and reject checksum or
 # source/toolchain mismatches before any GPU inventory or executable runs.
@@ -309,6 +393,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("boundary-runtime", "tiny", "CalledProcessError", 19),
              ("shared-vram", "capacity-validation", "ValueError", None),
              ("shared-physical", "capacity-validation", "ValueError", None),
+             ("unknown-vram", "capacity-validation", "ValueError", None),
+             ("unknown-quick", "complete", None, None),
              ("devices", "devices", "CalledProcessError", 17),
              ("ctest", "ctest", "CalledProcessError", 1),
              ("test", "cpu-reference", "CalledProcessError", 17),
@@ -340,8 +426,10 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             fixture = fixture.replace(f"free_bytes={7900 * MIB}", f"free_bytes={500 * MIB}")
         if failure.startswith("shared-"):
             fixture = fixture.replace("memory_kind=dedicated", "memory_kind=shared")
+        if failure.startswith("unknown-"):
+            fixture = fixture.replace("memory_kind=dedicated", "memory_kind=unknown")
         suite = ("physical" if failure == "shared-physical" else
-                 "vram" if failure in ("capacity", "shared-vram", "boundary-runtime", "daily", "daily-second-proof") else
+                 "vram" if failure in ("capacity", "shared-vram", "unknown-vram", "boundary-runtime", "daily", "daily-second-proof") else
                  "correctness" if failure in ("correctness", "shared-correctness", "shared-low-host")
                  or failure.startswith("group-") else "quick")
         physical_args = ["--physical-vram-mib", "8192"] if suite == "physical" else []
@@ -359,6 +447,9 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
         if failure.startswith("shared-"):
             assert summary["inventory"]["memory_kind"] == "shared"
             assert "cannot measure dedicated GPU allocation peaks" in summary["memory_measurement"]
+        if failure.startswith("unknown-"):
+            assert summary["inventory"]["memory_kind"] == "unknown"
+            assert "could not be verified" in summary["memory_measurement"]
         assert summary["started_at"] and summary["finished_at"]
         assert (result.returncode != 0) == bool(error_type)
         if backend == "cuda":

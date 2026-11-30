@@ -8,8 +8,8 @@
 #pragma once
 
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchDispatch.hpp"
 
-#include <algorithm>
 #include <cstdint>
 
 #include "gpu/CudaHalfShim.hpp"
@@ -17,17 +17,17 @@
 
 namespace pos2gpu {
 
-// The single-kernel T2 and T3 grids put one bucket on each grid-Y row.
-// CUDA permits 65535 rows per launch. Preserve the output cursor across
-// launches when the requested strength spans more buckets.
+// Each supported T2/T3 left section fits one base-round dispatch. Split
+// the bucket rows while preserving the output cursor across submissions.
 template<class Submit>
-void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, Submit submit)
+void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t left_groups,
+                          Submit submit)
 {
-    while (begin < end) {
-        uint32_t const count = std::min(end - begin, uint32_t{65535});
-        q.submit([&](sycl::handler& h) { submit(h, begin, count); }).wait();
-        begin += count;
-    }
+    auto const limits = match_dispatch_limits(left_groups, 0,
+        q.get_device().get_backend() == sycl::backend::level_zero);
+    for_match_buckets(begin, end, limits.buckets, [&](uint32_t first, uint32_t count) {
+        q.submit([&](sycl::handler& h) { submit(h, first, count); }).wait();
+    });
 }
 
 void launch_t2_compute_bucket_offsets(

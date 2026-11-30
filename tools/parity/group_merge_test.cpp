@@ -36,6 +36,15 @@ std::function<void(int, char const*, int, char const*)> retirement_rename_hook;
 std::atomic<bool> fail_retired_xattr{false};
 std::function<void(int, size_t, off_t)> construction_write_observer;
 std::function<void(int, size_t, off_t)> construction_read_observer;
+extern "C" int __real_statvfs(char const*, struct statvfs*);
+extern "C" int __wrap_statvfs(char const* path, struct statvfs* space)
+{
+    int const result = __real_statvfs(path, space);
+    auto& sample = group_farm_progress_test::progress_space;
+    if (!result && !sample.path.empty() && sample.path.native() == path)
+        space->f_bavail = sample.observations++ ? sample.staged : sample.before;
+    return result;
+}
 extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
 extern "C" ssize_t __wrap_pread(int fd, void* bytes, size_t count, off_t offset)
 {
@@ -4981,10 +4990,14 @@ void replot_status_protocol(fs::path const& root)
     auto advance = [&](auto change)
     { auto next = next_replot_revision(journals.state, journals.digest, change); publish_replot_journals(journals, next, args.max_ram, [] {}); };
     advance([](auto& value) { value.phase = ReplotPhase::replacing; });
-    advance([](auto& value) { value.retirements[0] = {ReplotRetirement::claim_intent, true}; });
-    auto pending = next_replot_revision(journals.state, journals.digest, [](auto& value) { value.retirements[0].state = ReplotRetirement::claimed; });
+    advance([](auto& value) { value.queued_publications = true; });
+    advance([](auto& value) { value.completed_lanes.resize(value.farm.directories.size()); });
+    advance([](auto& value) { value.bound_retirements = true; });
     auto const& source = inputs.inventory.plots.front(); auto const& source_root = inputs.inventory.roots.front();
-    (void)claim_replot_source(source_root, source, private_farm.job_id, 0, {});
+    auto const directory_binding = bind_replot_retirement(source_root, source, private_farm.job_id, 0, {});
+    advance([&](auto& value) { value.retirements[0] = {ReplotRetirement::claim_intent, true, directory_binding}; });
+    auto pending = next_replot_revision(journals.state, journals.digest, [](auto& value) { value.retirements[0].state = ReplotRetirement::claimed; });
+    (void)claim_replot_source(source_root, source, private_farm.job_id, 0, directory_binding, {});
     auto const claim_name = file_io::native_path(source_root.path) / replot_claim_path(private_farm.job_id, 0);
     fs::rename(claim_name, base / "held-claim");
     require(status().first, "status accepted claim intent with both native names absent");
@@ -5001,7 +5014,7 @@ void replot_status_protocol(fs::path const& root)
     auto const claim = file_io::native_path(source_root.path) / replot_claim_path(private_farm.job_id, 0);
     fs::rename(claim, original);
     require(!status().first, "status rejected exact rolled-back claimed source");
-    (void)claim_replot_source(source_root, source, private_farm.job_id, 0, {}, true);
+    (void)claim_replot_source(source_root, source, private_farm.job_id, 0, directory_binding, {}, true);
     auto const& batch = review.batches.front(); auto const final = group_path(destinations[batch.lane], batch.ordinal, private_farm.job_id);
     FarmingReplotDirectory stage_directory(final.parent_path(), private_farm.job_id, true);
     auto const stage = migration_stage_path(final.parent_path(), private_farm.job_id, 0);
@@ -5058,8 +5071,7 @@ void replot_status_protocol(fs::path const& root)
     auto const successor_text = replot_revalidation_text(successor);
     require(replot_revalidation_text(parse_replot_revalidation(successor_text, args.max_ram)) == successor_text, "flat successor roundtrip changed bytes");
     auto policy = next_replot_revision(journals.state, journals.digest, [](auto& value) { value.policy_digest = std::string(64, 'f'); });
-    require(replot_journal_text(policy).starts_with(file_io::has_durable_identity(stage_owner) ?
-        "ordinary-group-replot-journal-v3\n" : "ordinary-group-replot-journal-v2\n") &&
+    require(replot_journal_text(policy).starts_with("ordinary-group-replot-journal-v7\n") &&
         replot_journal_text(parse_replot_journal(replot_journal_text(policy), args.max_ram)) == replot_journal_text(policy), "active policy journal lost its version or bytes");
     auto reverted = policy; ++reverted.revision; reverted.parent_digest = stream_state::digest(replot_journal_text(policy)); reverted.policy_digest.clear();
     require(!valid_replot_revision(policy, reverted), "active policy silently reverted to the original review");
@@ -5729,10 +5741,20 @@ void replot_retirement_protocol(fs::path const& root)
     { return file_io::native_path(inventory.roots[0].path) / replot_claim_path(job, 0); };
     auto original_path = [](FarmInventory const& inventory)
     { return file_io::native_path(inventory.roots[0].path) / inventory.plots[0].relative_path; };
+    std::map<std::string, std::string> bindings;
+    auto binding = [&](FarmInventory const& inventory) -> std::string const&
+    {
+        auto const& root = inventory.roots[0];
+        if (!bindings.contains(root.path)) bindings.emplace(root.path, bind_replot_retirement(root, inventory.plots[0], job, 0, {}));
+        return bindings.at(root.path);
+    };
     auto claim = [&](FarmInventory const& inventory)
-    { return claim_replot_source(inventory.roots[0], inventory.plots[0], job, 0, {}); };
+    { return claim_replot_source(inventory.roots[0], inventory.plots[0], job, 0, binding(inventory), {}); };
     auto unlink = [&](FarmInventory const& inventory, std::function<void()> gate)
-    { unlink_replot_claim(inventory.roots[0], inventory.plots[0], job, 0, {}, gate); };
+    {
+        unlink_replot_claim(inventory.roots[0], inventory.plots[0], job, 0, binding(inventory), {}, gate);
+        confirm_replot_retirement(inventory.roots[0], inventory.plots[0], job, 0, binding(inventory));
+    };
     auto normal = fixture("normal"); auto const observed = normal.plots[0].identity;
     require(same_inventory_contents(claim(normal), observed) && !fs::exists(original_path(normal)) &&
         read(claim_path(normal)) == "reviewed source bytes", "claim lost or replaced the reviewed source");
@@ -5798,17 +5820,20 @@ void replot_retirement_protocol(fs::path const& root)
         fs::rename(moved_root / "nested", moved_root / "parked");
         fs::create_directory_symlink(moved_root / "other", moved_root / "nested");
     };
-    require(same_inventory_contents(claim(moved_parent), moved_parent.plots[0].identity) && !retirement_rename_hook &&
+    reject([&] { (void)claim(moved_parent); }, "retirement confirmed a rename after the parent was replaced");
+    require(!retirement_rename_hook &&
         read(claim_path(moved_parent)) == "reviewed source bytes" &&
         read(moved_root / "other" / "source.plot") == "unrelated symlink target",
         "retirement followed a swapped ancestor instead of its pinned parent");
-    unlink(moved_parent, [] {});
+    fs::remove(moved_root / "nested"); fs::rename(moved_root / "parked", moved_root / "nested");
+    (void)claim(moved_parent); unlink(moved_parent, [] {});
     require(read(moved_root / "other" / "source.plot") == "unrelated symlink target", "retirement deleted through a substituted ancestor");
 #endif
 
     for (auto const* point : {"replot-source-renamed", "replot-before-unlink", "replot-source-unlinked"})
     {
-        auto interrupted = fixture(point); auto const child = ::fork(); require(child >= 0, "cannot fork retirement recovery fixture");
+        auto interrupted = fixture(point); (void)binding(interrupted);
+        auto const child = ::fork(); require(child >= 0, "cannot fork retirement recovery fixture");
         if (!child)
         {
             ::setenv("XCHPLOT2_GROW_FAILPOINT", point, 1);

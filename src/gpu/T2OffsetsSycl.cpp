@@ -403,13 +403,12 @@ void launch_t2_match_all_buckets(
     }
 
     constexpr size_t threads = 256;
-    uint64_t blocks_x_u64    = (l_count_max + threads - 1) / threads;
-    size_t   const blocks_x  = static_cast<size_t>(blocks_x_u64);
+    uint32_t const blocks_x = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
 
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
-    submit_match_buckets(q, bucket_begin, bucket_end, [&](sycl::handler& h, uint32_t first, uint32_t count) {
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks_x, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         sycl::local_accessor<uint32_t, 1> sT_local{
             sycl::range<1>{4 * 256}, h};
 
@@ -535,13 +534,12 @@ void launch_t2_match_section_pair_split(
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
     constexpr size_t threads = 256;
-    uint64_t blocks_x_u64    = (l_count_max + threads - 1) / threads;
-    size_t   const blocks_x  = static_cast<size_t>(blocks_x_u64);
+    uint32_t const blocks_x = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
 
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
-    submit_match_buckets(q, bucket_begin, bucket_end, [&](sycl::handler& h, uint32_t first, uint32_t count) {
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks_x, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         sycl::local_accessor<uint32_t, 1> sT_local{
             sycl::range<1>{4 * 256}, h};
 

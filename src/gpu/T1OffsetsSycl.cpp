@@ -106,7 +106,8 @@ void launch_t1_match_all_buckets(
     uint32_t* d_out_mi,
     uint64_t* d_out_count,
     uint64_t out_capacity,
-    uint64_t l_count_max,
+    uint32_t left_group,
+    uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
     sycl::queue& q)
@@ -118,8 +119,6 @@ void launch_t1_match_all_buckets(
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
     constexpr size_t threads = 256;
-    uint64_t blocks_x_u64    = (l_count_max + threads - 1) / threads;
-    size_t   const blocks_x  = static_cast<size_t>(blocks_x_u64);
 
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
@@ -131,7 +130,7 @@ void launch_t1_match_all_buckets(
         h.parallel_for(
             sycl::nd_range<2>{
                 sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
-                                blocks_x * threads },
+                                size_t{groups} * threads },
                 sycl::range<2>{ 1, threads }
             },
             [=, keys_copy = keys](sycl::nd_item<2> it) {
@@ -155,7 +154,7 @@ void launch_t1_match_all_buckets(
                 uint32_t r_bucket = section_r * num_match_keys + match_key_r;
 
                 uint64_t l = l_start
-                           + it.get_group(1) * uint64_t(threads)
+                           + (left_group + it.get_group(1)) * uint64_t(threads)
                            + local_id;
                 if (l >= l_end) return;
 

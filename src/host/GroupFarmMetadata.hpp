@@ -48,17 +48,19 @@ inline void same_directory(farm::inventory_detail::RootHandle const& saved)
     require(before.st_dev == after.st_dev && before.st_ino == after.st_ino,
         "farming metadata directory changed during the operation");
 }
-inline void create_directory(farm::inventory_detail::RootHandle const& root, std::string const& name)
+inline bool create_directory(farm::inventory_detail::RootHandle const& root, std::string const& name)
 {
+    bool created;
 #ifdef _WIN32
-    try { pos2gpu::create_private_directory(root.path / file_io::native_path(name)); }
+    try { pos2gpu::create_private_directory(root.path / file_io::native_path(name)); created = true; }
     catch (std::system_error const& error)
-    { require(error.code().value() == ERROR_ALREADY_EXISTS, "cannot create private farming metadata directory"); }
+    { require(error.code().value() == ERROR_ALREADY_EXISTS, "cannot create private farming metadata directory"); created = false; }
 #else
-    require(!::mkdirat(root.handle.fd, name.c_str(), 0700) || errno == EEXIST,
-        "cannot create private farming metadata directory");
+    created = !::mkdirat(root.handle.fd, name.c_str(), 0700);
+    require(created || errno == EEXIST, "cannot create private farming metadata directory");
 #endif
     require(!file_io::flush(root.handle.fd), "cannot sync private farming metadata directory");
+    return created;
 }
 inline uint64_t path_memory(fs::path const& path)
 {
@@ -77,6 +79,21 @@ inline uint64_t handle_memory(fs::path const& path)
     return bytes;
 }
 inline constexpr char group_work_directory[] = ".xchplot2-work";
+inline constexpr std::string_view group_index_prefix = ".xchplot2-work-";
+inline constexpr std::string_view group_index_staging_prefix = ".xchplot2-index-";
+inline std::string group_index_name()
+{
+#ifdef _WIN32
+    static std::string const name = [] {
+        pos2gpu::PrivateFileSecurity security;
+        std::wstring_view const sid(security.sid_text);
+        return std::string(group_index_prefix) + std::string(sid.begin(), sid.end());
+    }();
+    return name;
+#else
+    return std::string(group_index_prefix) + std::to_string(::geteuid());
+#endif
+}
 inline bool reserved_component(fs::path const& component)
 {
 #ifdef _WIN32
@@ -107,27 +124,116 @@ inline std::optional<bool> casefold_directory_flag(fs::path const& directory)
 }
 inline bool casefold_directory(fs::path const& directory)
 { return casefold_directory_flag(directory).value_or(false); }
-inline bool group_work_component(fs::path const& path)
+#ifdef __linux__
+inline bool may_have_short_names(uint32_t type)
 {
-    auto name = file_io::path_text(path.filename());
+    return type != EXT4_SUPER_MAGIC && type != F2FS_SUPER_MAGIC && type != BTRFS_SUPER_MAGIC &&
+        type != TMPFS_MAGIC && type != XFS_SUPER_MAGIC;
+}
+
+#endif
+// A DOS alias may have no tilde. Recover the enumerated name before
+// deciding whether an explicitly supplied directory is reserved.
+inline fs::path native_group_component(fs::path const& path)
+{
+    auto name = path.filename();
+    if (name.native().size() > 12 || name == ".xchplot2") return name;
+#ifdef _WIN32
+    if (name.native().find_first_of(L"*?") == name.native().npos) {
+        WIN32_FIND_DATAW entry{};
+        auto const search = ::FindFirstFileW(pos2gpu::private_storage_path(path).c_str(), &entry);
+        if (search != INVALID_HANDLE_VALUE) { ::FindClose(search); return fs::path(entry.cFileName); }
+    }
+#elif defined(__linux__)
+    // These reserved names all start with ".xchplot2" and have no other
+    // dot. VFAT can use the unnumbered eight-character stem, or a short
+    // name with a numeric tail. An unrelated component may be searchable
+    // even when its parent cannot be listed.
+    auto const& spelling = name.native();
+    auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c; };
+    constexpr std::string_view stem = "xchplot2";
+    bool const plain = spelling.size() == stem.size() &&
+        std::equal(spelling.begin(), spelling.end(), stem.begin(), [&](char a, char b) { return lower(a) == b; });
+    if (!plain && (spelling.empty() || lower(spelling.front()) != 'x' || spelling.find('~') == spelling.npos)) return name;
+    file_io::Stat lookup{};
+    if (file_io::inspect_link(path, &lookup, file_io::FileUse::ordinary) || !file_io::is_directory(lookup.st_mode)) return name;
+    struct statfs volume{};
+    if (!::statfs(path.c_str(), &volume) && !may_have_short_names(uint32_t(volume.f_type))) return name;
+    auto const parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    pos2gpu::for_each_private_entry(parent, [&](fs::path const& entry) {
+        if (entry.native().empty() || entry.native().front() != '.') return;
+        file_io::Stat actual{};
+        if (!file_io::inspect_link(parent / entry, &actual, file_io::FileUse::ordinary) && file_io::same_file(lookup, actual)) name = entry;
+    });
+#endif
+    return name;
+}
+inline std::string group_work_spelling(std::string name)
+{
 #ifdef _WIN32
     while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
 #endif
-    if (name == group_work_directory) return true;
-    if (name.find('.') == name.npos) return false;
-    bool const case_variant = name.size() == std::string_view(group_work_directory).size() &&
-        std::equal(name.begin(), name.end(), group_work_directory,
-            [](char a, char b) { return (a >= 'A' && a <= 'Z' ? char(a + ('a' - 'A')) : a) == b; });
-#ifdef _WIN32
-    if (case_variant) return true;
-#else
-    if (case_variant && casefold_directory(path.parent_path())) return true;
-#endif
-    if (!case_variant && std::none_of(name.begin(), name.end(), [](unsigned char c) { return c >= 128; })) return false;
-    // Additional Unicode aliases follow the filesystem's own lookup rules.
-    std::error_code ec;
-    return fs::equivalent(pos2gpu::private_storage_path(path), pos2gpu::private_storage_path(path.parent_path() / group_work_directory), ec);
+    auto canonical = std::string(group_work_directory);
+    if (auto const pos = name.find('-'); pos != name.npos) {
+        auto const owner = name.find('-', pos + 1);
+        if (owner != name.npos && owner + 1 < name.size()) {
+            auto id = name.substr(owner + 1);
+            if ((id.starts_with("s-") || id.starts_with("S-")) && id.find_first_not_of("0123456789-", 2) == id.npos) {
+                id[0] = 'S';
+                canonical = std::string(group_index_prefix) + id;
+            } else if (id.find_first_not_of("0123456789") == id.npos)
+                canonical = std::string(group_index_prefix) + id;
+        }
+    }
+    return canonical;
 }
+enum class GroupWork { none, index, staging };
+inline GroupWork group_work_kind(fs::path const& path, bool enumerated = false)
+{
+    auto name = file_io::path_text(enumerated ? path.filename() : native_group_component(path));
+#ifdef _WIN32
+    while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();
+#endif
+    auto matches = [&](std::string const& canonical) {
+        if (name == canonical) return true;
+        auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c; };
+        bool const case_variant = name.size() == canonical.size() && std::equal(name.begin(), name.end(), canonical.begin(),
+            [&](char a, char b) { return lower(a) == lower(b); });
+#ifdef _WIN32
+        if (case_variant) return true;
+#else
+        if (case_variant && casefold_directory(path.parent_path())) return true;
+#endif
+        if (!case_variant && std::none_of(name.begin(), name.end(), [](unsigned char c) { return c >= 128; })) return false;
+        std::error_code ec;
+        return fs::equivalent(pos2gpu::private_storage_path(path), pos2gpu::private_storage_path(path.parent_path() / canonical), ec);
+    };
+    if (matches(group_work_spelling(name))) return GroupWork::index;
+    auto const separator = name.rfind('-');
+    if (separator == name.npos) return GroupWork::none;
+    auto const suffix = std::string_view(name).substr(separator + 1);
+    constexpr std::string_view alphanumeric = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    auto const generated = [&](std::string_view tail) { return tail.size() == 6 && tail.find_first_not_of(alphanumeric) == tail.npos; };
+    bool const ascii_stage = generated(suffix);
+    if (!ascii_stage && std::none_of(suffix.begin(), suffix.end(), [](unsigned char c) { return c >= 128; })) return GroupWork::none;
+    if (!matches(std::string(group_index_staging_prefix) + std::string(suffix))) return GroupWork::none;
+    if (ascii_stage) return GroupWork::staging;
+    // A Unicode spelling can fold to an ASCII character in the random
+    // suffix. Compare the real entry before classifying that spelling.
+    file_io::Stat held{};
+    if (file_io::inspect_link(path, &held, file_io::FileUse::ordinary) || !file_io::is_directory(held.st_mode)) return GroupWork::none;
+    auto const parent = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    bool staging = false;
+    pos2gpu::for_each_private_entry(parent, [&](fs::path const& entry) {
+        std::string const actual = file_io::path_text(entry);
+        if (!actual.starts_with(group_index_staging_prefix) || !generated(std::string_view(actual).substr(group_index_staging_prefix.size()))) return;
+        file_io::Stat candidate{};
+        if (!file_io::inspect_link(parent / entry, &candidate, file_io::FileUse::ordinary) && file_io::same_file(held, candidate)) staging = true;
+    });
+    return staging ? GroupWork::staging : GroupWork::none;
+}
+inline bool group_work_component(fs::path const& path, bool enumerated = false)
+{ return group_work_kind(path, enumerated) != GroupWork::none; }
 inline bool group_work_namespace(fs::path const& path)
 {
     auto const resolved = file_io::resolved_path(path);
@@ -241,10 +347,18 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
         for (auto const& component : path.relative_path())
         {
             current /= component;
-            if (farm_metadata_detail::reserved_component(component) || farm_metadata_detail::group_work_component(current)) return true;
+            auto const native = farm_metadata_detail::native_group_component(current);
+            if (farm_metadata_detail::reserved_component(native) ||
+                farm_metadata_detail::group_work_component(current.parent_path() / native, true)) return true;
+            auto const spelling = file_io::path_text(native);
+            if (spelling.find('~') != spelling.npos || spelling.starts_with('.')) {
+                std::error_code ec;
+                if (std::filesystem::equivalent(pos2gpu::private_storage_path(current),
+                    pos2gpu::private_storage_path(current.parent_path() / ".xchplot2"), ec)) return true;
+            }
             if (standalone_writer)
             {
-                auto const name = writer_filename(component);
+                auto const name = writer_filename(native);
                 if (name == ".xchplot2") return true;
                 for (std::string_view prefix : {".xchplot2-replot-", ".xchplot2-retire-"})
                     if (name.starts_with(prefix) && replot_digest(std::string_view(name).substr(prefix.size()))) return true;
@@ -322,7 +436,7 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
 {
     using namespace farm_metadata_detail;
     require(!farming_metadata_namespace(output.empty() ? directory : output, true),
-        "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 and .xchplot2-work directories. Use fill with its saved job");
+        "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 metadata or group workspace directories. Use fill with its saved job");
     auto const root = file_io::resolved_path(directory);
     // Ordinary writers also run on volumes without grouped recovery support.
     // Apply its stricter filesystem and identity checks when bookkeeping exists.
@@ -368,7 +482,7 @@ inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesyste
 inline void require_farming_export_path(std::filesystem::path const& output)
 {
     farm_metadata_detail::require(!farming_metadata_namespace(output, true),
-        "save plans and profiles outside the reserved .xchplot2 and .xchplot2-work directories");
+        "save plans and profiles outside the reserved .xchplot2 metadata or group workspace directories");
     auto const name = writer_filename(output);
     farm_metadata_detail::require(!farming_control_filename(name) && !name.starts_with("grow-group-") &&
         !name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),

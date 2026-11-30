@@ -9,9 +9,11 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace
@@ -143,6 +145,40 @@ struct DeferredTransfers
         copy.released = true;
     }
 };
+
+void match_readback()
+{
+    // A failed counter copy can leave either zero or a plausible old count.
+    // The native failure may be delivered only while finishing the readback.
+    for (auto const& [what, stale] : {std::pair{"T2 match count", 0u}, std::pair{"T3 match count", 19u}}) {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        uint64_t count = 19;
+        std::optional<uint64_t> consumed;
+        auto consume = [&](auto finish) {
+            pos2gpu::finish_match_readback(what, finish);
+            consumed = count;
+        };
+        consume([&] { count = 0; });
+        require(consumed == 0, "an empty successful match must be usable");
+        char const* first = "ze_queue: copy failed (error code = ze:1879048195)";
+        char const* loss = "ze_node_event: could not wait for event (error code = ze:1879048193)";
+        count = stale;
+        consumed.reset();
+        try {
+            consume([&] {
+                pos2gpu::record_async_error(first);
+                pos2gpu::record_async_error(loss);
+            });
+        } catch (std::runtime_error const& error) {
+            std::string_view message(error.what());
+            require(message.find(what) != message.npos && message.find(first) != message.npos &&
+                    message.find(loss) != message.npos, "readback error lost its table or native cause");
+            require(pos2gpu::lost_gpu_backend(message) == "level_zero", "readback hid the lost device from its owner");
+        }
+        require(!consumed && pos2gpu::async_error_count() == 2,
+                "failed readback released its result or cleared its errors");
+    }
+}
 
 void overlapped_output(std::span<uint64_t const> source)
 {
@@ -511,6 +547,7 @@ int main()
         rejects([&] { no_window.drain(source.size(), transfer); });
         pos2gpu::GpuFragmentSink no_consumer{window, &consumer, nullptr};
         rejects([&] { no_consumer.drain(source.size(), transfer); });
+        match_readback();
         overlapped_output(source);
         member_output(source);
         automatic_overlap();

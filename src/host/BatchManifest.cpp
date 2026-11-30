@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <random>
 #include <set>
 #include <span>
 #include <sstream>
@@ -30,6 +31,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/magic.h>
+#include <linux/msdos_fs.h>
 #include <sys/vfs.h>
 #endif
 #endif
@@ -66,7 +68,7 @@ void validate_batch_entry(BatchEntry const& e)
     if (e.memo.size() > 255) throw std::invalid_argument("memo exceeds 255 bytes");
     if (e.out_dir.empty()) throw std::invalid_argument("output directory is empty");
     if (group_grow::farming_metadata_namespace(group_grow::file_io::native_path(e.out_dir)))
-        throw std::invalid_argument("output directory is in the reserved .xchplot2 and .xchplot2-work directories");
+        throw std::invalid_argument("output directory is in the reserved .xchplot2 metadata or group workspace directories");
     validate_batch_output_name(e.out_name);
 }
 
@@ -88,11 +90,164 @@ fs::path resolved_batch_path(fs::path const& path)
 #endif
 }
 
+#if defined(__linux__) || defined(_WIN32)
+// A short name can use a multibyte code page. Count characters only to
+// exclude impossible spellings; the destination supplies the actual alias.
+bool fits_short_name(std::string_view name)
+{
+    while (name.ends_with('.')) name.remove_suffix(1);
+    auto const dot = name.find('.');
+    auto count = [](std::string_view part) {
+        return std::count_if(part.begin(), part.end(), [](unsigned char c) { return (c & 0xc0) != 0x80; });
+    };
+    return !name.empty() && dot != 0 && count(name.substr(0, dot)) <= 8 &&
+        (dot == name.npos || (name.find('.', dot + 1) == name.npos && count(name.substr(dot + 1)) <= 3));
+}
+
+std::string ascii_lower(std::string name)
+{
+    for (char& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return name;
+}
+
+std::string short_extension(std::string_view name)
+{
+    while (name.ends_with('.')) name.remove_suffix(1);
+    auto const dot = name.rfind('.');
+    return dot == name.npos ? std::string{} : ascii_lower(std::string(name.substr(dot + 1)));
+}
+
+// ASCII letters and digits in a final extension survive DOS translation.
+// Simple, uniformly cased 8.3 components already have their primary name.
+// Index only ambiguous extensions; unusual characters use the native path.
+struct ShortNameExtensions {
+    std::set<std::string> extensions;
+    bool any = false;
+
+    explicit ShortNameExtensions(std::map<std::string, std::string> const& names) {
+        for (auto const& [name, key] : names) {
+            constexpr std::string_view letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            if (fits_short_name(name) && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_.") == name.npos) continue;
+            if (fits_short_name(name) && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == name.npos) continue;
+            auto const dot = name.rfind('.');
+            if (dot == 0) extensions.insert(""); // A leading dot can become part of a short basename.
+            else if (dot != name.npos && (name.find_first_of(letters) >= dot || name.ends_with('.'))) { any = true; break; }
+            auto ext = short_extension(name).substr(0, 3);
+            if (ext.find_first_not_of(letters) != ext.npos) { any = true; break; }
+            extensions.insert(std::move(ext));
+        }
+    }
+    bool includes(std::string const& name) const {
+        if (!fits_short_name(name)) return false;
+        auto ext = short_extension(name);
+        return any || extensions.contains(ext) || (!extensions.empty() &&
+            std::any_of(ext.begin(), ext.end(), [](unsigned char c) { return c >= 128; }));
+    }
+};
+// Only a positive decimal tail can be assigned as an 8.3 ordinal.
+bool numbered_short_name(std::string_view name)
+{
+    auto base = name.substr(0, name.find('.'));
+    auto const at = base.rfind('~');
+    if (at == base.npos) return false;
+    auto digits = base.substr(at + 1);
+    return !digits.empty() && digits.front() != '0' && digits.find_first_not_of("0123456789") == digits.npos;
+}
+
+// Once the native generator starts hashing, which long name receives the
+// hash depends on competing workers. VFAT can also use time in that hash.
+std::optional<std::string> hashed_short_family(std::string const& name)
+{
+    if (!numbered_short_name(name)) return {};
+    auto const dot = name.find('.');
+    auto const at = name.rfind('~', dot);
+    if (at < 4 || name.substr(at - 4, 4).find_first_not_of("0123456789abcdefABCDEF") != name.npos) return {};
+    return ascii_lower(name.substr(0, at - 4) + (dot == name.npos ? "" : name.substr(dot)));
+}
+
+using ProbeId = std::array<uint64_t, 3>;
+ProbeId probe_id(io::Stat const& info)
+{
+#ifdef _WIN32
+    return {info.st_dev, info.st_ino, info.st_ino_high};
+#else
+    return {uint64_t(info.st_dev), uint64_t(info.st_ino), 0};
+#endif
+}
+
+template<class Project, class Remember, class Lookup> void check_short_names(fs::path const& parent,
+    std::map<std::string, std::string> const& missing, Project project, Remember remember, Lookup lookup)
+{
+    std::vector<std::string const*> candidates;
+    std::set<std::string> numbered_extensions;
+    bool non_ascii_extension = false;
+    for (auto const& [name, key] : missing) if (fits_short_name(name)) {
+        candidates.push_back(&name);
+        if (numbered_short_name(name)) {
+            auto extension = short_extension(name);
+            non_ascii_extension |= std::any_of(extension.begin(), extension.end(), [](unsigned char c) { return c >= 128; });
+            numbered_extensions.insert(std::move(extension));
+        }
+    }
+    if (candidates.empty() || missing.size() < 2) return;
+    std::vector<std::pair<std::string const*, std::string>> sources;
+    for (auto const& [name, key] : missing) {
+        check_plot_cancelled();
+        auto alias = project(name);
+        if (!alias.empty() && ascii_lower(alias) != ascii_lower(name) &&
+            (non_ascii_extension || numbered_extensions.contains(short_extension(alias)) || !numbered_short_name(alias)))
+            sources.emplace_back(&name, std::move(alias));
+    }
+    // Keep only assigned short entries in the probe. An explicit short
+    // output never occupies an ordinal ahead of the workers that can claim
+    // it. Import a real occupied ordinal when the native generator reaches it.
+    if (sources.empty()) return;
+    std::map<ProbeId, std::string const*> owners;
+    std::set<std::string> hashed;
+    auto reject = [&](std::string const& name) {
+        throw std::invalid_argument("duplicate batch output or working path through a native short name: " +
+            io::path_text(parent / io::native_path(name)));
+    };
+    for (auto const& [source, first] : sources) {
+        if (auto id = lookup(*source); id && owners.contains(*id)) reject(*source);
+        auto alias = first;
+        if (non_ascii_extension || numbered_extensions.contains(short_extension(first))) {
+            for (;;) {
+                check_plot_cancelled();
+                if (lookup(alias)) {
+                    alias = project(*source);
+                    if (alias.empty() || lookup(alias)) throw std::runtime_error("cannot resolve native batch short name: " + *source);
+                }
+                if (alias != first) {
+                    if (auto family = hashed_short_family(alias)) hashed.insert(*family);
+                }
+                io::Stat info{};
+                auto const actual = parent / io::native_path(alias);
+                if (io::inspect_link(actual, &info, io::FileUse::ordinary)) {
+                    if (errno != ENOENT) throw fs::filesystem_error("inspect occupied batch short name", actual, {errno, std::generic_category()});
+                    break;
+                }
+                remember(alias);
+            }
+        }
+        auto id = lookup(alias);
+        if (!id) id = remember(alias);
+        owners.try_emplace(*id, source);
+    }
+    for (auto const* name : candidates) {
+        if (auto id = lookup(*name)) {
+            auto const owner = owners.find(*id);
+            if (owner != owners.end() && *owner->second != *name) reject(*name);
+        }
+        if (auto family = hashed_short_family(*name); family && hashed.contains(*family)) reject(*name);
+    }
+}
+#endif
+
 #ifdef __linux__
 // The kernel's Unicode table and even the treatment of ill-formed names
-// depend on the volume. Use a private directory inheriting those rules when
-// two still-absent names cannot be distinguished by their ASCII characters.
-void native_missing_names(fs::path const& directory, std::map<std::string, std::string>& names, bool folded)
+// depend on the volume. Compare in a directory inheriting its naming rules.
+template<class Visit> void with_name_probe(fs::path const& directory, bool folded, bool fat, Visit visit)
 {
     auto pattern = io::path_text(directory / ".xchplot2-names-XXXXXX");
     if (!::mkdtemp(pattern.data()))
@@ -102,13 +257,13 @@ void native_missing_names(fs::path const& directory, std::map<std::string, std::
         int fd = -1;
         struct stat identity{};
         bool active = true;
-        std::vector<char const*> created;
+        std::vector<std::string> created;
         int clear() noexcept {
             active = false;
             int error = 0;
             if (fd >= 0) {
-                for (auto const* name : created)
-                    if (::unlinkat(fd, name, 0) && !error) error = errno;
+                for (auto const& name : created)
+                    if (::unlinkat(fd, name.c_str(), 0) && !error) error = errno;
                 ::close(fd);
                 fd = -1;
             }
@@ -122,30 +277,159 @@ void native_missing_names(fs::path const& directory, std::map<std::string, std::
     } probe{pattern};
     struct stat held{};
     if (::lstat(pattern.c_str(), &probe.identity) || !S_ISDIR(probe.identity.st_mode) ||
-        probe.identity.st_uid != ::geteuid() || (probe.identity.st_mode & 0777) != 0700)
+        probe.identity.st_uid != ::geteuid() || (probe.identity.st_mode & (fat ? 0022 : 0077)) ||
+        (probe.identity.st_mode & 0700) != 0700)
         throw std::runtime_error("invalid native filename comparison directory: " + pattern);
     probe.fd = ::open(pattern.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (probe.fd < 0 || ::fstat(probe.fd, &held) || !io::same_file(held, probe.identity) ||
         (folded && !group_grow::farm_metadata_detail::casefold_directory(pattern)))
         throw std::runtime_error("cannot inspect native filename comparison directory: " + pattern);
+    visit(probe);
+    if (int const error = probe.clear()) throw fs::filesystem_error("remove batch filename comparison directory", pattern, {error, std::generic_category()});
+}
+
+enum class NameProbeOrder { normal, long_first, short_first };
+
+template<class Probe> void probe_missing_names(Probe& probe, fs::path const& directory,
+    std::map<std::string, std::string>& names, NameProbeOrder order)
+{
     std::map<ino_t, std::string> entries;
     probe.created.reserve(names.size());
-    for (auto& [name, key] : names) {
+    auto compare = [&](std::string const& name, std::string& key) {
         check_plot_cancelled();
         int const fd = ::openat(probe.fd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
-            probe.created.push_back(name.c_str());
+            probe.created.push_back(name);
             if (::close(fd)) throw fs::filesystem_error("close batch filename comparison", directory / name, {errno, std::generic_category()});
         } else if (errno != EEXIST) throw fs::filesystem_error("compare batch filename", directory / name, {errno, std::generic_category()});
         struct stat info{};
         if (::fstatat(probe.fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW))
             throw fs::filesystem_error("inspect batch filename", directory / name, {errno, std::generic_category()});
         key = entries.try_emplace(info.st_ino, name).first->second;
-    }
-    if (int const error = probe.clear()) throw fs::filesystem_error("remove batch filename comparison directory", pattern, {error, std::generic_category()});
+    };
+    auto ordered = [&](auto first, auto last, bool compact_first) {
+        for (bool compact : {compact_first, !compact_first})
+            for (auto it = first; it != last; ++it)
+                if (fits_short_name(it->first) == compact) compare(it->first, it->second);
+    };
+    if (order == NameProbeOrder::long_first) ordered(names.begin(), names.end(), false);
+    else if (order == NameProbeOrder::short_first) ordered(names.rbegin(), names.rend(), true);
+    else for (auto& [name, key] : names) compare(name, key);
 }
 
-void native_names(fs::path const& directory, std::map<std::string, std::string>& names, bool folded, bool compare_missing)
+// One file at a time gives the native unoccupied short name, even when the
+// ultimate directory already contains entries with the same prefix.
+template<class Probe> std::string fat_short_name(Probe& probe, std::string const& name)
+{
+    int const fd = ::openat(probe.fd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) throw fs::filesystem_error("compare batch filename", name, {errno, std::generic_category()});
+    probe.created.push_back(name);
+    struct stat held{};
+    int const inspected = ::fstat(fd, &held);
+    if (::close(fd) || inspected || ::lseek(probe.fd, 0, SEEK_SET) < 0)
+        throw fs::filesystem_error("inspect batch short name", name, {errno, std::generic_category()});
+    std::string alias;
+    for (;;) {
+        struct __fat_dirent entry[2]{};
+        if (::ioctl(probe.fd, VFAT_IOCTL_READDIR_BOTH, entry) < 0)
+            throw fs::filesystem_error("inspect batch short name", name, {errno, std::generic_category()});
+        if (!entry[0].d_reclen) break;
+        if (entry[1].d_reclen) {
+            struct stat candidate{};
+            if (::fstatat(probe.fd, entry[1].d_name, &candidate, AT_SYMLINK_NOFOLLOW))
+                throw fs::filesystem_error("inspect batch short name", name, {errno, std::generic_category()});
+            if (io::same_file(held, candidate)) { alias = entry[0].d_name; break; }
+        }
+    }
+    if (::unlinkat(probe.fd, name.c_str(), 0))
+        throw fs::filesystem_error("remove batch filename comparison", name, {errno, std::generic_category()});
+    probe.created.pop_back();
+    return alias;
+}
+#elif defined(_WIN32)
+std::optional<WIN32_FIND_DATAW> windows_entry(fs::path const& path)
+{
+    WIN32_FIND_DATAW entry{};
+    auto const search = ::FindFirstFileW(private_storage_path(path).c_str(), &entry);
+    if (search == INVALID_HANDLE_VALUE) {
+        auto const error = ::GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return {};
+        throw fs::filesystem_error("inspect batch filename", path, {int(error), std::system_category()});
+    }
+    ::FindClose(search);
+    return entry;
+}
+
+void windows_names(fs::path const& directory, fs::path const& parent, std::map<std::string, std::string>& names,
+    bool sensitive, bool compare_missing)
+{
+    auto less = [sensitive](fs::path const& a, fs::path const& b) {
+        return ::CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, !sensitive) == CSTR_LESS_THAN;
+    };
+    std::set<fs::path, decltype(less)> spellings(less);
+    std::map<std::string, std::string> missing;
+    auto const limit = group_grow::publication::component_limit(directory);
+    for (auto& [name, key] : names) {
+        auto part = io::native_path(name);
+        if (part.native().find(L':') != part.native().npos)
+            throw std::invalid_argument("alternate data streams are not supported: " + name);
+        validate_batch_output_name(name); // FindFirstFile interprets wildcards.
+        if (part.native().size() > limit) { key = name; continue; }
+        auto const entry = parent == directory ? windows_entry(parent / part) : std::nullopt;
+        if (entry) part = entry->cFileName;
+        else missing.emplace(name, name);
+        key = io::path_text(*spellings.insert(std::move(part)).first);
+    }
+    if (!compare_missing || missing.size() < 2) return;
+    ShortNameExtensions const possible(missing);
+    if (std::none_of(missing.begin(), missing.end(), [&](auto const& entry) { return possible.includes(entry.first); })) return;
+
+    // The long probe directory itself reveals whether this volume currently
+    // assigns short names. A volume can retain old aliases after disabling
+    // new ones, so existing entries above always used the native lookup.
+    std::random_device random;
+    auto const probe = directory / ("xchplot2-names-" + std::to_string(random()) + "-" + std::to_string(random()));
+    create_private_directory(probe);
+    auto const storage = private_storage_path(probe, true);
+    HANDLE pin = ::CreateFileW(storage.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (pin == INVALID_HANDLE_VALUE) {
+        auto const error = ::GetLastError(); ::RemoveDirectoryW(storage.c_str());
+        throw fs::filesystem_error("open batch filename comparison directory", probe, {int(error), std::system_category()});
+    }
+    struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } guard{pin};
+    validate_private_file_handle(pin, true);
+    auto const witness = windows_entry(probe);
+    if (!witness) throw std::runtime_error("cannot identify batch filename comparison directory: " + io::path_text(probe));
+    if (!*witness->cAlternateFileName) return;
+    std::vector<HANDLE> markers;
+    struct Markers { std::vector<HANDLE>& files; ~Markers() { for (auto file : files) ::CloseHandle(file); } } cleanup{markers};
+    auto lookup = [&](std::string const& name) -> std::optional<ProbeId> {
+        io::Stat info{};
+        auto const path = probe / io::native_path(name);
+        if (!io::inspect_link(path, &info, io::FileUse::ordinary)) return probe_id(info);
+        if (errno == ENOENT) return {};
+        throw fs::filesystem_error("inspect batch filename comparison", path, {errno, std::generic_category()});
+    };
+    check_short_names(parent, missing, [&](std::string const& name) {
+        auto const file = probe / io::native_path(name);
+        Close temporary{create_private_file_handle(file, FILE_READ_ATTRIBUTES | DELETE, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE)};
+        auto const entry = windows_entry(file);
+        if (!entry) throw std::runtime_error("cannot identify batch filename comparison: " + io::path_text(file));
+        return io::path_text(entry->cAlternateFileName);
+    }, [&](std::string const& name) {
+        markers.push_back(create_private_file_handle(probe / io::native_path(name), FILE_READ_ATTRIBUTES | DELETE,
+            CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE));
+        return lookup(name).value();
+    }, lookup);
+}
+#endif
+
+
+#ifdef __linux__
+void native_names(fs::path const& directory, fs::path const& parent, std::map<std::string, std::string>& names,
+    bool folded, bool compare_missing, bool fat, bool opaque)
 {
     std::map<std::pair<dev_t, ino_t>, std::string> existing;
     std::map<std::string, std::string> missing;
@@ -157,15 +441,14 @@ void native_names(fs::path const& directory, std::map<std::string, std::string>&
         // A reserved traditional suffix may itself exceed the component limit.
         if (name.size() > limit) { key = name; continue; }
         struct stat info{};
-        if (!::lstat((directory / name).c_str(), &info)) {
-            // Hard links and bind mounts can expose one object under distinct
-            // names. Their identity alone cannot name a yet-uncreated child.
-            if (S_ISDIR(info.st_mode) ? !compare_missing : info.st_nlink == 1) {
+        if (parent == directory && !::lstat((directory / name).c_str(), &info)) {
+            if (S_ISDIR(info.st_mode) || info.st_nlink == 1) {
                 key = existing.try_emplace(std::pair{info.st_dev, info.st_ino}, name).first->second;
                 continue;
             }
-        } else if (errno != ENOENT) throw fs::filesystem_error("inspect batch filename", directory / name, {errno, std::generic_category()});
+        } else if (parent == directory && errno != ENOENT) throw fs::filesystem_error("inspect batch filename", directory / name, {errno, std::generic_category()});
         auto& key_name = missing[name]; key_name = name;
+        if ((fat || opaque) && name.ends_with('.')) probe = true;
         if (ascii(name)) {
             for (char& c : key_name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
             if (!folded) {
@@ -188,7 +471,64 @@ void native_names(fs::path const& directory, std::map<std::string, std::string>&
             }
         }
     }
-    if (probe && compare_missing) native_missing_names(directory, missing, folded);
+    if (!compare_missing) {
+        for (auto& [name, key] : missing) names.at(name) = std::move(key);
+        return;
+    }
+    std::optional<ShortNameExtensions> possible;
+    if ((fat || opaque) && missing.size() > 1) possible.emplace(missing);
+    bool const short_names = possible && std::any_of(missing.begin(), missing.end(),
+        [&](auto const& entry) { return possible->includes(entry.first); });
+    if (probe || short_names) with_name_probe(directory, folded, fat, [&](auto& files) {
+        files.created.reserve(missing.size());
+        auto reset = [&] {
+            for (auto const& name : files.created)
+                if (::unlinkat(files.fd, name.c_str(), 0)) throw fs::filesystem_error("remove batch filename comparison", name, {errno, std::generic_category()});
+            files.created.clear();
+        };
+        bool enumerates = fat;
+        if (opaque && short_names) {
+            struct __fat_dirent entry[2]{};
+            enumerates = ::ioctl(files.fd, VFAT_IOCTL_READDIR_BOTH, entry) >= 0;
+            if (!enumerates && errno != ENOTTY && errno != EOPNOTSUPP && errno != EINVAL && errno != ENOSYS)
+                throw fs::filesystem_error("inspect native short-name support", directory, {errno, std::generic_category()});
+        }
+        if (short_names && enumerates) {
+            auto lookup = [&](std::string const& name) -> std::optional<ProbeId> {
+                struct stat info{};
+                if (!::fstatat(files.fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW)) return probe_id(info);
+                if (errno == ENOENT) return {};
+                throw fs::filesystem_error("inspect batch filename comparison", parent / name, {errno, std::generic_category()});
+            };
+            check_short_names(parent, missing, [&](auto const& name) { return fat_short_name(files, name); },
+                [&](std::string const& name) {
+                    int fd = ::openat(files.fd, name.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+                    if (fd < 0) throw fs::filesystem_error("reserve batch short name", parent / name, {errno, std::generic_category()});
+                    files.created.push_back(name);
+                    if (::close(fd)) throw fs::filesystem_error("close batch filename comparison", parent / name, {errno, std::generic_category()});
+                    return lookup(name).value();
+                }, lookup);
+            reset();
+        }
+        if (probe || (short_names && !enumerates)) probe_missing_names(files, directory, missing,
+            short_names && !enumerates ? NameProbeOrder::long_first : NameProbeOrder::normal);
+        if (short_names && !enumerates) {
+            // Even a compact primary can acquire another compact spelling
+            // (e.g. ab+c.txt -> AB_C.TXT). Try compact names in the opposite
+            // order and reject matches that depended on which name came first.
+            reset();
+            auto reversed = missing;
+            probe_missing_names(files, directory, reversed, NameProbeOrder::short_first);
+            for (auto const& [name, key] : reversed) if (missing.at(name) != missing.at(key) || key != reversed.at(missing.at(name)))
+                throw std::invalid_argument("duplicate batch output or working path through a native short name: " + io::path_text(parent / name));
+            // A remote or userspace driver can hide its secondary directory
+            // entries. Native lookup above tests the long-first order. An
+            // occupied ordinal or a hashed tail may still depend on history
+            // that this driver cannot enumerate in a comparison directory.
+            for (auto const& [name, key] : missing) if (name.find('~') != name.npos && key == name && possible->includes(name))
+                throw std::invalid_argument("cannot exclude a generated batch short name on this filesystem: " + io::path_text(parent / name));
+        }
+    });
     for (auto& [name, key] : missing) names.at(name) = std::move(key);
 }
 #endif
@@ -202,11 +542,12 @@ struct BatchPathNames {
 #if defined(__linux__) || defined(_WIN32)
         struct Scope {
             fs::path directory;
-            std::map<std::string, std::string> components;
             std::vector<std::pair<fs::path, fs::path>> members;
             bool compare_missing = false;
             bool folded = false;
             bool bytewise = false;
+            bool fat = false;
+            bool opaque = false;
         };
         std::map<std::array<uint64_t, 3>, Scope> scopes;
         std::map<fs::path, Scope*> parents;
@@ -218,19 +559,21 @@ struct BatchPathNames {
 #ifdef __linux__
             {
                 auto const folded = group_grow::farm_metadata_detail::casefold_directory_flag(parent);
+                struct statfs volume{};
+                if (::statfs(parent.c_str(), &volume)) throw fs::filesystem_error("inspect batch filesystem", parent, {errno, std::generic_category()});
+                auto const type = uint32_t(volume.f_type);
                 if (folded && !*folded) {
-                    struct statfs volume{};
-                    if (::statfs(parent.c_str(), &volume)) throw fs::filesystem_error("inspect batch filesystem", parent, {errno, std::generic_category()});
                     // These local filesystems expose directory folding via
                     // FS_CASEFOLD_FL or use bytewise names. Other drivers
                     // have different flags or can defer lookup to a server.
-                    auto const type = uint32_t(volume.f_type);
                     bytewise = type == EXT4_SUPER_MAGIC || type == F2FS_SUPER_MAGIC || type == BTRFS_SUPER_MAGIC ||
                         type == TMPFS_MAGIC;
                 }
                 if (io::inspect_path(parent, &info)) throw fs::filesystem_error("inspect batch directory", parent, {errno, std::generic_category()});
                 auto& result = scopes[{uint64_t(info.st_dev), uint64_t(info.st_ino), 0}];
                 result.folded = folded.value_or(false);
+                result.fat = type == MSDOS_SUPER_MAGIC;
+                result.opaque = !result.fat && group_grow::farm_metadata_detail::may_have_short_names(type);
 #else
             {
                 HANDLE const file = ::CreateFileW(private_storage_path(parent, true).c_str(), FILE_READ_ATTRIBUTES,
@@ -264,39 +607,44 @@ struct BatchPathNames {
             if (auto* group = scope(parent)) {
                 // Even a bytewise directory can be reached through multiple
                 // mount paths or through a case-folded ancestor.
+#ifdef __linux__
                 if (group->bytewise) {
                     if (parent != group->directory) keys.emplace(path, group->directory / relative);
                     continue;
                 }
-                for (auto const& part : relative) group->components.try_emplace(io::path_text(part));
+#endif
                 group->members.emplace_back(path, std::move(relative));
                 // With every requested entry present, an absent working name
                 // cannot overlap it. Equal names with the same reserved suffix
                 // already have equal targets. Keep completed-job resume read-only.
-#ifdef __linux__
                 if (!group->compare_missing && requested.contains(path)) {
-                    struct stat info{};
-                    group->compare_missing = ::lstat(path.c_str(), &info) != 0;
+                    io::Stat info{};
+                    group->compare_missing = io::inspect_link(path, &info, io::FileUse::ordinary) != 0;
                 }
-#endif
             }
         }
         for (auto& [id, group] : scopes) {
-            if (group.bytewise) continue;
+            // Each projected directory starts empty and has its own short
+            // names. Merge its possible spellings before comparing children.
+            struct Cursor { fs::path const* path; fs::path::iterator part, end; };
+            std::map<fs::path, std::vector<Cursor>> parents;
+            for (auto const& [path, relative] : group.members)
+                parents[group.directory].push_back({&path, relative.begin(), relative.end()});
+            while (!parents.empty()) {
+                auto node = parents.extract(parents.begin());
+                auto const& parent = node.key();
+                std::map<std::string, std::string> components;
+                for (auto const& cursor : node.mapped()) components.try_emplace(io::path_text(*cursor.part));
 #ifdef __linux__
-            native_names(group.directory, group.components, group.folded, group.compare_missing);
+                native_names(group.directory, parent, components, group.folded, group.compare_missing, group.fat, group.opaque);
 #else
-            auto less = [](fs::path const& a, fs::path const& b) {
-                return ::CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-            };
-            std::set<fs::path, decltype(less)> names;
-            for (auto& [name, key] : group.components)
-                key = io::path_text(*names.insert(io::native_path(name)).first);
+                windows_names(group.directory, parent, components, group.bytewise, group.compare_missing);
 #endif
-            for (auto& [path, relative] : group.members) {
-                auto key = group.directory;
-                for (auto const& part : relative) key /= io::native_path(group.components.at(io::path_text(part)));
-                keys.emplace(std::move(path), std::move(key));
+                for (auto cursor : node.mapped()) {
+                    auto key = parent / io::native_path(components.at(io::path_text(*cursor.part)));
+                    if (++cursor.part == cursor.end) keys.emplace(*cursor.path, std::move(key));
+                    else parents[std::move(key)].push_back(cursor);
+                }
             }
         }
 #else
@@ -313,6 +661,7 @@ struct BatchPathNames {
 void check_batch_paths(std::vector<BatchEntry> const& entries, fs::path const& manifest = {})
 {
     std::set<fs::path> names, directories, requested;
+    group_grow::publication::ManifestIndexes indexes;
 #ifdef __linux__
     std::map<fs::path, bool> uncertain_directories;
 #endif
@@ -346,12 +695,15 @@ void check_batch_paths(std::vector<BatchEntry> const& entries, fs::path const& m
             // A writable, search-only ancestor can create a directory while
             // denying the flag lookup. Reserve both possible inherited layouts.
             if (uncertain->second) {
-                output_pair(legacy, group_grow::publication::work_directory(named) / private_name);
+                auto const selected = group_grow::publication::work_directory(named) / private_name;
+                output_pair(legacy, selected);
+                auto const old = directory / group_grow::farm_metadata_detail::group_work_directory / named.filename() / private_name;
+                if (old != selected) output_pair(old, old);
                 return;
             }
 #endif
             auto const use = entry.grouped ? io::FileUse::group : io::FileUse::ordinary;
-            output_pair(legacy, io::native_path(group_grow::publication::sibling(named, suffix, private_name, false, use)));
+            output_pair(legacy, io::native_path(group_grow::publication::reserved_sibling(named, suffix, private_name, use, indexes)));
         };
         reserve_work(".partial", "group.partial");
         if (entry.grouped) {
@@ -367,8 +719,7 @@ void check_batch_paths(std::vector<BatchEntry> const& entries, fs::path const& m
     // Compare whole native components at the retirement delimiter. Unicode
     // folding can change the byte length of the target portion of the name.
     std::vector<std::pair<fs::path, fs::path>> candidates;
-    if (!retired_prefixes.empty()) for (auto const& path : names) {
-        auto const name = io::path_text(path.filename());
+    auto retired_candidates = [&](fs::path const& path, std::string const& name) {
         for (auto pos = name.find('-'); pos != name.npos; pos = name.find('-', pos + 1)) {
             auto const part = std::string_view(name).substr(0, pos + 1);
             auto const last = part.rfind('.');
@@ -377,11 +728,49 @@ void check_batch_paths(std::vector<BatchEntry> const& entries, fs::path const& m
             if (start != part.npos && group_grow::publication::possible_case_alias(part.substr(start), group_grow::publication::retired_suffix))
                 candidates.emplace_back(path.parent_path() / io::native_path(name.substr(0, pos + 1)), path);
         }
+    };
+#ifdef __linux__
+    std::map<fs::path, std::map<ProbeId, fs::path>> short_holders;
+#endif
+    if (!retired_prefixes.empty()) for (auto const& path : names) {
+        auto const name = io::path_text(path.filename());
+        retired_candidates(path, name);
+#if defined(__linux__) || defined(_WIN32)
+        if (fits_short_name(name) && short_extension(name) == "ret") {
+#ifdef _WIN32
+            validate_batch_output_name(name);
+            if (auto entry = windows_entry(path)) retired_candidates(path, io::path_text(entry->cFileName));
+#else
+            io::Stat info{};
+            if (!io::inspect_link(path, &info)) short_holders[path.parent_path()].try_emplace(probe_id(info), path);
+#endif
+        }
+#endif
     }
+#ifdef __linux__
+    for (auto const& [parent, aliases] : short_holders) {
+        struct statfs volume{};
+        if (::statfs(parent.c_str(), &volume)) throw fs::filesystem_error("inspect batch filesystem", parent, {errno, std::generic_category()});
+        if (!group_grow::farm_metadata_detail::may_have_short_names(uint32_t(volume.f_type))) continue;
+        for_each_private_entry(parent, [&](fs::path const& file) {
+            auto const name = io::path_text(file);
+            if (name.find('-') == name.npos) return;
+            io::Stat info{};
+            if (io::inspect_link(parent / file, &info)) throw fs::filesystem_error("inspect retired batch filename", parent / file, {errno, std::generic_category()});
+            if (auto alias = aliases.find(probe_id(info)); alias != aliases.end()) retired_candidates(alias->second, name);
+        });
+    }
+#endif
     if (!candidates.empty()) {
         for (auto const& [prefix, path] : candidates) { names.insert(prefix); requested.insert(prefix); }
         names.insert(retired_prefixes.begin(), retired_prefixes.end());
         requested.insert(retired_prefixes.begin(), retired_prefixes.end());
+    }
+    // Every retirement token has the same length and short extension. Include
+    // a physical spelling when asking the volume which short name it assigns.
+    for (auto holder : retired_prefixes) {
+        holder += std::string(64, '0');
+        names.insert(std::move(holder));
     }
     BatchPathNames key(names, requested);
     std::set<fs::path> occupied, prefixes;

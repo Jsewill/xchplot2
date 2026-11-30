@@ -43,9 +43,8 @@ void launch_compute_fine_bucket_offsets(
 //
 // Grid arrangement (CUDA): grid.y = bucket_end - bucket_begin,
 // grid.x slices L; the SYCL path uses an analogous 2D nd_range.
-// l_count_max is the per-section L upper bound used to size grid.x
-// without a host fence on the actual L count — excess threads
-// early-exit on `l >= l_end`.
+// left_group offsets grid.x within the L section. Over-launched threads
+// early-exit on `l >= l_end` without a host fence on the actual L count.
 //
 // Across multiple calls sharing the same d_out_meta / d_out_mi /
 // d_out_count, results append via the atomic counter — same pattern
@@ -71,7 +70,8 @@ void launch_t1_match_all_buckets(
     uint32_t* d_out_mi,
     uint64_t* d_out_count,
     uint64_t out_capacity,
-    uint64_t l_count_max,
+    uint32_t left_group,
+    uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
     sycl::queue& q);

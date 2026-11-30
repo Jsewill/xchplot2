@@ -3507,8 +3507,7 @@ std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
         if (!metadata->metadata.legacy && metadata->pin) directories.push_back(metadata->path);
     }
     for (auto const& directory : directories) publication::for_each_entry(directory,
-        [&](fs::path const& target) { return publication::same_entry(publication::work_directory(target),
-            publication::work_directory(path)) || (published && target.extension() == ".building"); },
+        [&](fs::path const& target) { return published && target.extension() == ".building"; },
         [&](fs::path const& logical, fs::path const& physical) {
         auto const name = file_io::path_text(logical.filename());
         std::optional<group_grow::ExternalEngine::Inspection> saved;
@@ -3549,7 +3548,7 @@ std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
             output.reservation = saved->peak_bytes - saved->metadata_reserved_bytes;
             active = std::move(saved);
         }
-    });
+    }, directory == path.parent_path() ? path : fs::path{}, bool(published));
     if (metadata) metadata->check();
     return active;
 }
@@ -3607,8 +3606,7 @@ void preserve_retired(group_grow::ScratchPool& pool, fs::path const& target, uin
         require(file_io::is_directory(parent.st_mode), "projected retired construction parent is not a directory");
     }
     publication::for_each_entry(target.parent_path(), [&](fs::path const& candidate) {
-        return publication::same_entry(publication::work_directory(candidate), publication::work_directory(target)) ||
-            (rollover && file_io::path_text(candidate.filename()).starts_with("grow-group-"));
+        return rollover && file_io::path_text(candidate.filename()).starts_with("grow-group-");
     }, [&](fs::path const& logical, fs::path const& physical) {
         auto const name = file_io::path_text(logical.filename());
         auto const position = name.rfind(".external.retired-");
@@ -3627,7 +3625,7 @@ void preserve_retired(group_grow::ScratchPool& pool, fs::path const& target, uin
             auto root = group_grow::ScratchRoot::inspect(file_io::native_path(saved.external.scratch[i].directory));
             pool.preserve(project ? project(std::move(root)) : std::move(root), saved.occupied_bytes[i]);
         }
-    });
+    }, target, rollover);
 }
 
 group_grow::Config configuration(Arguments const& args, uint64_t capacity, uint64_t caller_fixed,
@@ -9218,7 +9216,7 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
                         std::any_of(args.relocations.begin(), args.relocations.end(), [&](auto const& move)
                     { return same_directory(old, move.first) && same_directory(directory, move.second); });
                 }); });
-            require(member, "farming destination cannot use the reserved .xchplot2 and .xchplot2-work directories. Resume from its destination root or manifest");
+            require(member, "farming destination cannot use the reserved .xchplot2 metadata or group workspace directories. Resume from its destination root or manifest");
         }
         group_grow::FarmingMetadataDirectory metadata(directory);
         if (metadata.recorded)
@@ -9546,7 +9544,7 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
                 group_grow::farming_metadata_namespace(file_io::native_path(job.saved->directories[lane].directory)) &&
                 legacy_farming_namespace(args.max_ram / 4, path, *job.saved, false,
                     job.relocated.contains(lane) || job.rebound.contains(lane) ? std::optional{lane} : std::nullopt)),
-            "farming destination cannot use the reserved .xchplot2 and .xchplot2-work directories. Resume from its destination root or manifest");
+            "farming destination cannot use the reserved .xchplot2 metadata or group workspace directories. Resume from its destination root or manifest");
         require(unique.insert(path).second, "duplicate destination in saved farming job");
         if (fs::is_directory(path)) require(unique_identities.insert(group_grow::farming_directory_identity(path)).second,
             "destination paths refer to the same directory");
@@ -12094,7 +12092,7 @@ void validate_replot_physical_policy(Arguments const& args, ReplotInputs const& 
         {
             if (!legacy)
             {
-                require(inputs.stamp.has_value(), "migration destination cannot use the reserved .xchplot2 and .xchplot2-work directories");
+                require(inputs.stamp.has_value(), "migration destination cannot use the reserved .xchplot2 metadata or group workspace directories");
                 std::vector<fs::path> directories;
                 for (auto const& member : inputs.review.farm.directories) directories.push_back(file_io::native_path(member.directory));
                 require(inputs.memory_bytes < args.max_ram, "legacy migration admission exceeds --max-host-ram");
@@ -12108,11 +12106,11 @@ void validate_replot_physical_policy(Arguments const& args, ReplotInputs const& 
                 inspection_grant = available / 2;
                 legacy = group_grow::load_replot_journals(inputs.review, inputs.digest, available - inspection_grant);
                 require(legacy->present && legacy->replicas.front().metadata->legacy,
-                    "migration destination cannot use the reserved .xchplot2 and .xchplot2-work directories");
+                    "migration destination cannot use the reserved .xchplot2 metadata or group workspace directories");
                 group_grow::validate_replot_progress(inputs.review, legacy->state);
             }
             require(legacy_farming_namespace(inspection_grant, path, legacy->state.farm, true),
-                "migration destination cannot use the reserved .xchplot2 and .xchplot2-work directories");
+                "migration destination cannot use the reserved .xchplot2 metadata or group workspace directories");
         }
         require(!file_io::space_path(file_io::native_path(directory.directory), &space), "cannot validate reviewed migration allocation policy");
         auto const page = file_io::page_size(); require(page > 0, "cannot determine native allocation page size");
@@ -12495,7 +12493,7 @@ ReplotInputs make_replot_review(Arguments const& args)
     std::set<std::string> identities;
     for (auto& path : directories)
     {
-        require(!farming_metadata_namespace(path), "migration destination cannot use the reserved .xchplot2 and .xchplot2-work directories");
+        require(!farming_metadata_namespace(path), "migration destination cannot use the reserved .xchplot2 metadata or group workspace directories");
         inventory_detail::RootHandle root(path); path = root.path; auto const identity = farming_directory_identity(path);
         require(identities.insert(identity).second, "migration destinations contain an alias");
         replot_destination_coverage(args, result.inventory, path, metadata, &result.inventory);
@@ -20440,7 +20438,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             {
                 check_cancel(args); auto const index = review.sources.at(size_t(batch.first_source) + source);
                 auto const& plot = inputs.inventory.plots.at(size_t(index)); auto const& root = inputs.inventory.roots.at(plot.root);
-                auto const progress = saved.state.retirements[source];
+                auto const& progress = saved.state.retirements[source];
                 if (progress.state == ReplotRetirement::retired && !replot_lane_completed(saved.state, saved.state.batch)) retired = sum(retired, 1);
                 if (progress.predelete && !saved.state.ready) debt = sum(debt, plot.identity.allocated_bytes);
                 auto const original = file_io::native_path(root.path) / file_io::native_path(plot.relative_path);
@@ -20449,6 +20447,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 try
                 {
                     inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
+                    check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress);
                     bool const original_present = retirement_detail::exists(pin.handle.fd, plot.relative_path);
                     bool const claim_present = retirement_detail::exists(pin.handle.fd, replot_claim_path(review.farm.job_id, index));
                     if (original_present && claim_present) throw std::runtime_error("original source and private claim both exist; preserve both objects");
@@ -20461,7 +20460,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                     else if (original_present)
                     {
                         InventorySourcePin object(root, plot, replot_inventory_limits(args),
-                            progress.state == ReplotRetirement::claimed ? plot.relative_path : ""); observed = "exact-original-object-present";
+                            progress.state == ReplotRetirement::claimed && !progress.directory_binding.empty() ? plot.relative_path : ""); observed = "exact-original-object-present";
                     }
                     else observed = "original-and-claim-absent";
                     if ((progress.state == ReplotRetirement::active && observed != "exact-original-object-present") ||
@@ -20545,17 +20544,18 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 << ",\"current_native_observation\":" << json_string(observed) << ",\"issue\":" << json_string(issue) << ",\"retirements\":[";
             for (size_t source = 0; source < output.retirements.size(); ++source)
             {
-                auto const progress = output.retirements[source]; auto const index = review.sources.at(size_t(plan.first_source) + source);
+                auto const& progress = output.retirements[source]; auto const index = review.sources.at(size_t(plan.first_source) + source);
                 auto const& plot = inputs.inventory.plots.at(size_t(index)); auto const& root = inputs.inventory.roots.at(plot.root);
                 try
                 {
                     inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
                     auto const claim = replot_claim_path(review.farm.job_id, index);
+                    check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress);
                     bool const original = retirement_detail::exists(pin.handle.fd, plot.relative_path), claimed = retirement_detail::exists(pin.handle.fd, claim);
                     require(!original || !claimed, "queued source and claim both exist");
                     if (progress.state == ReplotRetirement::retired) require(!original && !claimed, "queued retired source or claim reappeared");
                     else if (claimed) { InventorySourcePin object(root, plot, replot_inventory_limits(args), claim); }
-                    else if (original) { InventorySourcePin object(root, plot, replot_inventory_limits(args), progress.state == ReplotRetirement::claimed ? plot.relative_path : ""); }
+                    else if (original) { InventorySourcePin object(root, plot, replot_inventory_limits(args), progress.state == ReplotRetirement::claimed && !progress.directory_binding.empty() ? plot.relative_path : ""); }
                     else require(progress.state == ReplotRetirement::claimed, "queued source disappeared before durable claimed authority");
                 }
                 catch (std::exception const& error) { observations_ok = false; details << "  queued source: " << error.what() << '\n'; }
@@ -21305,6 +21305,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         }
         inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
         auto const relative = replot_claim_path(review.farm.job_id, index);
+        check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress);
         bool const original = retirement_detail::exists(pin.handle.fd, plot.relative_path), claimed = retirement_detail::exists(pin.handle.fd, relative);
         require(!original || !claimed, "source and claim both exist; preserve both objects before revalidation");
         if (progress.state == ReplotRetirement::retired)
@@ -21315,7 +21316,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
             InventorySourcePin object(root, plot, replot_inventory_limits(args), relative);
         }
         else if (original)
-        { InventorySourcePin object(root, plot, replot_inventory_limits(args), progress.state == ReplotRetirement::claimed ? plot.relative_path : ""); }
+        { InventorySourcePin object(root, plot, replot_inventory_limits(args), progress.state == ReplotRetirement::claimed && !progress.directory_binding.empty() ? plot.relative_path : ""); }
         else require(progress.state == ReplotRetirement::claimed, "source and claim are missing before durable claimed progress; preserve the journal and inspect the migration");
     }
     if (!journal.ready && journal.batch < review.batches.size())
@@ -21365,7 +21366,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
             same_identity(identity, identity_from(saved.identity));
             require(saved.complete && saved.members == review.farm.directories[size_t(plan.lane)].layout.file_members(plan.ordinal),
                 "retired construction metadata is not terminal at the fixed replacement identity");
-        });
+        }, original);
         if (published) result.publications.push_back({batch, stream_state::stamp(path), group_tools::hex(identity.params.get_plot_group_id().span())});
     };
     for (uint64_t batch = 0; batch < journal.batch; ++batch)
@@ -21403,7 +21404,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
             publication::for_each_entry(stage.parent_path(), [&](fs::path const& candidate) { return candidate == stage; },
                 [&](fs::path const& logical, fs::path const&) {
                     saved_work = saved_work || file_io::path_text(logical.filename()).starts_with(checkpoint_prefix);
-                });
+                }, stage);
         bool construction_deferred = false;
         if (!journal.verified_stage && (staged || saved_work))
         {
@@ -23547,32 +23548,41 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             audit_file(batch, final_path(batch), *output.ready, false, output.ready_identity);
         };
         retirement_preflight();
-        if (progress_for().state == ReplotRetirement::active)
+        auto progress = progress_for();
+        if (progress.directory_binding.empty())
         {
-            recheck_replot_source(args, root, plot);
-            save_progress(ReplotCandidateProgress{ReplotRetirement::claim_intent, predelete});
-            authorize_retirement_configuration(source_index);
-            grow_failpoint("replot-retirement-intent");
+            bool const active = progress.state == ReplotRetirement::active;
+            if (active) recheck_replot_source(args, root, plot);
+            progress.directory_binding = bind_replot_retirement(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args));
+            if (!journal.state.bound_retirements) persist([](auto& state) { state.bound_retirements = true; });
+            progress.state = ReplotRetirement::claim_intent;
+            if (active) progress.predelete = predelete;
+            save_progress(progress);
+            if (active)
+            {
+                authorize_retirement_configuration(source_index);
+                grow_failpoint("replot-retirement-intent");
+            }
         }
-        bool const intent = progress_for().state == ReplotRetirement::claim_intent;
-        if (intent || !replot_claim_missing(root, plot, review.farm.job_id, source_index, true))
+        bool const intent = progress.state == ReplotRetirement::claim_intent;
+        if (intent || !replot_claim_missing(root, plot, review.farm.job_id, source_index))
         {
             file_io::Stat held{};
             bool const claimed = !file_io::inspect_link(file_io::native_path(root.path) / file_io::native_path(claim), &held);
             if (intent) recheck_replot_source(args, root, plot, claimed ? claim : "");
             // A durable claimed revision can survive a rolled-back rename.
             if (intent || !claimed) authorize();
-            (void)claim_replot_source(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args), !intent, check_replacement);
+            (void)claim_replot_source(root, plot, review.farm.job_id, source_index, progress.directory_binding, replot_inventory_limits(args), !intent, check_replacement);
             if (intent)
             {
-                save_progress(ReplotCandidateProgress{ReplotRetirement::claimed, progress_for().predelete});
+                progress.state = ReplotRetirement::claimed;
+                save_progress(progress);
                 grow_failpoint("replot-retirement-claimed");
             }
-            unlink_replot_claim(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args), authorize, check_replacement);
+            unlink_replot_claim(root, plot, review.farm.job_id, source_index, progress.directory_binding, replot_inventory_limits(args), authorize, check_replacement);
         }
-        require(replot_claim_missing(root, plot, review.farm.job_id, source_index),
-            "a retired source or claim reappeared; preserve the new file and inspect the migration");
-        save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress_for().predelete});
+        confirm_replot_retirement(root, plot, review.farm.job_id, source_index, progress.directory_binding);
+        save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress.predelete});
         record_retired(source_index);
     };
     auto construct_output = [&](uint64_t index, std::vector<fs::path> const& scratch_paths, auto save_verified)
@@ -23841,6 +23851,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             {
                 auto const index = review.sources.at(size_t(plan.first_source) + source); auto const& plot = inventory.plots.at(size_t(index));
                 auto const& root = inventory.roots.at(plot.root); auto const& pending = progress.at(source);
+                check_replot_retirement_directories(root, plot, review.farm.job_id, index, pending);
                 if (pending.state == ReplotRetirement::claimed && replot_claim_missing(root, plot, review.farm.job_id, index)) continue;
                 std::string relative;
                 if (pending.state != ReplotRetirement::active)
@@ -24209,6 +24220,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     // its retired update. Existing free space already includes
                     // that deletion; only the pending resource-count transition is
                     // projected until retire() records it and the reader unloads.
+                    check_replot_retirement_directories(root, plot, review.farm.job_id, source_index, progress);
                     if (progress.state == ReplotRetirement::claimed &&
                         replot_claim_missing(root, plot, review.farm.job_id, source_index)) continue;
                     std::string current;

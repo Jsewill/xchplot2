@@ -23,15 +23,6 @@ if(DEFINED ENV{RELEASE_TAG} AND NOT "$ENV{RELEASE_TAG}" STREQUAL ""
     message(FATAL_ERROR "Release tag must match v${PROJECT_VERSION}")
 endif()
 
-execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    OUTPUT_VARIABLE _release_revision OUTPUT_STRIP_TRAILING_WHITESPACE
-    COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${GIT_EXECUTABLE}" diff --quiet HEAD --
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" RESULT_VARIABLE _release_dirty)
-if(NOT _release_dirty EQUAL 0)
-    string(APPEND _release_revision "-dirty")
-endif()
 execute_process(COMMAND rustc --version
     OUTPUT_VARIABLE _release_rust OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY)
@@ -40,10 +31,12 @@ set(_release_cuda "")
 if(XCHPLOT2_BUILD_CUDA)
     set(_release_cuda "CUDA: ${CMAKE_CUDA_COMPILER_VERSION}\nCUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}\n")
 endif()
-file(WRITE "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+set(_release_inventory "${CMAKE_BINARY_DIR}/BUILDINFO.txt.in")
+xchplot2_record_installed_revision(xchplot2)
+file(WRITE "${_release_inventory}"
     "xchplot2 ${PROJECT_VERSION}\n"
     "Backend: SYCL/AdaptiveCpp (${XCHPLOT2_PACKAGE_GPU})\n"
-    "Source: ${_release_revision}\n"
+    "Source: @source_revision@\n"
     "pos2-chip: ${POS2_CHIP_GIT_TAG} (contrib/pos2-solver-candidates.patch and contrib/pos2-solver-thread-limit.patch applied)\n"
     "System: ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}\n"
     "C++: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\n"
@@ -52,7 +45,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
     "Rust: ${_release_rust}\n"
     "${_release_runtime}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-    file(APPEND "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+    file(APPEND "${_release_inventory}"
         "pos2-chip: contrib/pos2-arm-cuda.patch applied (ARM CUDA/MSVC intrinsics)\n")
 endif()
 
@@ -82,11 +75,11 @@ endif()
 file(WRITE "${CMAKE_BINARY_DIR}/aes-license.txt" "${_aes_license}\n")
 install(FILES "${CMAKE_BINARY_DIR}/aes-license.txt" DESTINATION licenses RENAME aes.txt)
 if(_cccl_arch_patch_applied)
-    file(APPEND "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+    file(APPEND "${_release_inventory}"
         "CCCL: contrib/cccl-arch-list.patch applied to toolkit headers\n")
 endif()
 if(_cccl_patch_applied)
-    file(APPEND "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+    file(APPEND "${_release_inventory}"
         "CCCL: contrib/cccl-windows-ptx.patch applied to toolkit headers\n")
 endif()
 if(WIN32)

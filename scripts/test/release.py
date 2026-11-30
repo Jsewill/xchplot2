@@ -20,6 +20,32 @@ def archive_runtime(source, binary):
     return {variable: runtime + (os.pathsep + source[variable] if source.get(variable) else "")}
 
 
+def archive_workspace(scratch):
+    directory = scratch.resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError(f"{directory} is not a directory")
+    if sys.platform.startswith("linux"):
+        # Match the tmpfs, ramfs and hugetlbfs check in GroupStorage.hpp.
+        magic = subprocess.check_output(["stat", "-f", "-c", "%t", "--", directory], text=True)
+        if (int(magic, 16) & 0xffffffff) in (0x01021994, 0x858458f6, 0x958458f6):
+            raise ValueError(f"{directory} is on a RAM-backed filesystem")
+    elif os.name == "nt":
+        import ctypes
+        import stat
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        volume = ctypes.create_unicode_buffer(32768)
+        filesystem = ctypes.create_unicode_buffer(32)
+        if not kernel.GetVolumePathNameW(str(directory), volume, len(volume)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel.GetVolumeInformationW(volume, None, 0, None, None, None, filesystem, len(filesystem)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if kernel.GetDriveTypeW(volume) not in (2, 3) or filesystem.value.upper() != "NTFS":
+            raise ValueError(f"{directory} must be on a local NTFS disk for grouped plotting")
+        if directory.stat().st_file_attributes & (stat.FILE_ATTRIBUTE_COMPRESSED | stat.FILE_ATTRIBUTE_ENCRYPTED):
+            raise ValueError(f"{directory} must be uncompressed and unencrypted for grouped plotting")
+    return tempfile.TemporaryDirectory(prefix="xchplot2 release é-", dir=directory)
+
+
 def extract_archive(archive_path, work):
     digest = hashlib.sha256()
     with archive_path.open("rb") as archive:
@@ -76,9 +102,19 @@ def main():
     parser.add_argument("archive", type=pathlib.Path)
     parser.add_argument("--sycl-probe", type=pathlib.Path,
                         help="Matching build/tools/sanity/hellosycl executable")
+    parser.add_argument("--scratch", type=pathlib.Path, default=pathlib.Path.cwd(),
+                        help="Existing disk-backed directory for extraction, plots and spill (default: current directory)")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="xchplot2 release é-") as temporary:
+    try:
+        workspace = archive_workspace(args.scratch)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(f"choose a writable disk-backed directory with --scratch: {error}")
+    with workspace as temporary:
         work = pathlib.Path(temporary)
+        # Recovery, JIT and child CLI processes also create temporary files.
+        os.environ["TMPDIR"] = temporary
+        if os.name == "nt":
+            os.environ["TMP"] = os.environ["TEMP"] = temporary
         package, _ = extract_archive(args.archive, work)
         arm64 = platform.machine().lower() in ("aarch64", "arm64")
         for internal in ("BUILDINFO.txt", "candidate.sha256"):

@@ -370,7 +370,7 @@ template <typename Path> inline int rename_file(Path const& from, Path const& to
 }
 template <typename Path> inline int remove_path(Path const& path, bool dir)
 {
-    HANDLE file = ::CreateFileW(native_path(path).c_str(), DELETE | FILE_READ_ATTRIBUTES,
+    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path), dir).c_str(), DELETE | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH | (dir ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
     if (file == INVALID_HANDLE_VALUE) return failed();

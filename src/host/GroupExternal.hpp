@@ -4444,7 +4444,23 @@ inline bool ExternalEngine::release_completed()
     require(!file_io::unlink_file((holder + "/checkpoint").c_str()), "cannot remove retired external checkpoint"); sync_directory(holder, {"directory", &path_});
     grow_failpoint("external-handoff-checkpoint-removed");
     require(file_identity(holder, true) == holder_identity && !file_io::remove_directory(holder.c_str()), "cannot remove external handoff directory");
-    sync_directory(file_io::path_text(file_io::native_path(holder).parent_path()), io_context("directory", &execution_destination_)); measure_remaining_metadata(holder, holder_identity); return true;
+    auto parent = file_io::native_path(holder).parent_path();
+    sync_directory(file_io::path_text(parent), io_context("directory", &execution_destination_));
+    auto const target = file_io::native_path(path_);
+    if (!publication::same_entry(parent, target.parent_path()))
+    {
+        // The token can span several private components on a short-name
+        // volume. Retire empty parents up to the private target directory.
+        auto const key = publication::work_directory(target);
+        auto const relative = parent.lexically_relative(key);
+        require(!relative.empty() && *relative.begin() == "retired", "external retirement directory changed before cleanup");
+        for (auto remaining = relative; !remaining.empty(); remaining = remaining.parent_path()) {
+            if (!publication::remove_empty_directory(parent)) break;
+            parent = parent.parent_path();
+            sync_directory(file_io::path_text(parent), io_context("directory", &execution_destination_));
+        }
+    }
+    measure_remaining_metadata(holder, holder_identity); return true;
 }
 }
 

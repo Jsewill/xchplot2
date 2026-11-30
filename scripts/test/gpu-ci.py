@@ -126,7 +126,7 @@ def parse_inventory(text, backend):
     if info.pop("backend") != backend:
         raise ValueError("GPU backend does not match this CI lane")
     memory_kind = info.pop("memory_kind")
-    if memory_kind not in ("shared", "dedicated"):
+    if memory_kind not in ("shared", "dedicated", "unknown"):
         raise ValueError("Invalid GPU memory kind")
     spill_tiers = info.pop("spill_tiers").split(",")
     info = {k: int(v) for k, v in info.items()}
@@ -211,7 +211,7 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
     cap = (pool + info["margin_bytes"] + MIB - 1) // MIB
     # Integrated devices draw their pool and the host working set from the
     # same physical memory. Keep both inside the observed host headroom.
-    host_needed = 2 * 1024 * MIB + (cap * MIB if info["memory_kind"] == "shared" else 0)
+    host_needed = 2 * 1024 * MIB + (cap * MIB if info["memory_kind"] != "dedicated" else 0)
     if cap * MIB > free or host < host_needed:
         return dict(status="skipped", reason="insufficient live memory for the two-member pool case")
 
@@ -268,6 +268,16 @@ def archive_binary(archive, build, work):
     metadata = dict(name=archive.name, sha256=digest, buildinfo=buildinfo.decode("utf-8"),
                     started_at=datetime.now(timezone.utc).isoformat(), platform=platform.platform())
     return binary, metadata
+
+
+def check_archive_version(version, buildinfo):
+    rows = re.findall(r"^(xchplot2 \S+) \(([0-9a-f]{12,64})(-dirty)?\)\r?$", version, re.MULTILINE)
+    source = re.search(r"^Source: ([0-9a-f]{40}|[0-9a-f]{64})(-dirty)?\r?$", buildinfo, re.MULTILINE)
+    if len(rows) == 1 and source:
+        release, revision, dirty = rows[0]
+        if buildinfo.splitlines()[0] == release and source[1].startswith(revision) and (source[2] or "") == dirty:
+            return
+    raise ValueError(f"Packaged CLI version {version.strip()!r} does not match BUILDINFO.txt")
 
 
 def run_ctest(run, build, logs, scratch, backend, host_env, runtime):
@@ -363,6 +373,10 @@ def main():
                 summary["archive"] = archive_metadata
             runtime = archive_runtime(host_env, binary) if args.archive or args.binary else {}
             env = {**host_env, **runtime}
+            if args.archive:
+                run("archive-version", [binary, "--version"])
+                check_archive_version((logs / "archive-version.log").read_text(encoding="utf-8"),
+                                      archive_metadata["buildinfo"])
             gpu_process_snapshot(logs, "start", args.backend)
             summary["stage"] = "inventory"
             summary["log"] = "inventory.log"
@@ -375,10 +389,11 @@ def main():
             info = parse_inventory(result.stdout, args.backend)
             summary["inventory"] = info
             summary["stage"] = "capacity-validation"
-            if info["memory_kind"] == "shared":
-                summary["memory_measurement"] = "shared host-memory counters cannot measure dedicated GPU allocation peaks"
+            if info["memory_kind"] != "dedicated":
+                summary["memory_measurement"] = ("shared host-memory counters cannot measure dedicated GPU allocation peaks"
+                    if info["memory_kind"] == "shared" else "GPU memory topology could not be verified")
                 if strict_memory:
-                    raise ValueError("Strict VRAM suites require dedicated device memory; use quick or correctness for shared-memory GPUs")
+                    raise ValueError("Strict VRAM suites require verified dedicated device memory; use quick or correctness for this GPU")
             archive_correctness = args.archive is not None and args.suite == "correctness"
             caps = tier_caps(info, args.physical_vram_mib, archive_correctness=archive_correctness) if args.suite != "quick" else {}
             tiers = list(caps) if caps else [tier for tier in TIERS if tier in info]

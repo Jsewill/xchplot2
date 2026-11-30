@@ -83,13 +83,30 @@ std::string output_filename(BatchEntry const& entry)
 struct SyncedDirectory {
     io::Stat identity{};
     std::exception_ptr error;
+    bool filesystem_synced = false;
 };
 using SyncedDirectories = std::map<std::filesystem::path, SyncedDirectory>;
-void confirm_existing_plot(std::string const& filename, io::Stat const& observed, bool raw, SyncedDirectories* directories = nullptr)
+void confirm_existing_plot(std::string const& filename, io::Stat const& observed, bool raw, SyncedDirectories* directories = nullptr,
+    group_grow::publication::ManifestIndexes* indexes = nullptr)
 {
     auto const path = io::native_path(filename);
     auto const use = io::FileUse::ordinary;
-    if (!raw) group_grow::publication::sync_private_parent(path);
+    auto const parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+    [[maybe_unused]] bool opaque_legacy = false;
+    if (!raw) try { group_grow::publication::sync_private_parent(path, indexes); }
+    catch (group_grow::publication::UnreadableLegacyWork const&) {
+#if defined(__linux__) || defined(_WIN32)
+        // Both grouped and ordinary writers can publish the same final
+        // bytes. Only a verified, read-only skip can confirm publication
+        // without opening a foreign legacy source directory.
+        group_grow::publication::check_other_indexes(path, parent / group_grow::farm_metadata_detail::group_work_directory, indexes);
+        io::Stat pending{};
+        if (!io::inspect_link(filename + ".partial", &pending, use) || (errno != ENOENT && errno != ENAMETOOLONG)) throw;
+        opaque_legacy = true;
+#else
+        throw;
+#endif
+    }
 #ifdef _WIN32
     (void)directories;
     auto open = [&](int access) {
@@ -110,7 +127,6 @@ void confirm_existing_plot(std::string const& filename, io::Stat const& observed
         io::sync_and_close(std::exchange(file.fd, -1), path, "published plot", use);
     }
 #else
-    auto const parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
     io::Stat synced{};
     if (directories) {
         auto [item, first] = directories->try_emplace(parent);
@@ -122,6 +138,17 @@ void confirm_existing_plot(std::string const& filename, io::Stat const& observed
         synced = item->second.identity;
     }
     else io::sync_directory(parent, "plot publication directory", 0, &synced);
+#ifdef __linux__
+    if (opaque_legacy && (!directories || !directories->at(parent).filesystem_synced)) {
+        group_grow::farm::inventory_detail::Handle directory(io::open_file(parent, io::read_only | io::directory | io::close_on_exec));
+        io::Stat held{};
+        if (io::inspect_fd(directory.fd, &held) || !io::same_file(synced, held))
+            throw std::runtime_error("Plot directory changed before publication sync: " + filename);
+        if (::syncfs(directory.fd))
+            throw std::filesystem::filesystem_error("sync filesystem for legacy group publication", path, {errno, std::generic_category()});
+        if (directories) directories->at(parent).filesystem_synced = true;
+    }
+#endif
     io::Stat current_parent{};
     if (io::inspect_path(parent, &current_parent) || !io::same_file(synced, current_parent))
         throw std::runtime_error("Plot publication directory changed during resume: " + filename);
@@ -3773,15 +3800,23 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
             io::Stat observed{};
             if (opts.skip_existing && plot_file_matches(output_filename(entries[i]), entries[i], &observed))
                 existing.emplace_back(i, observed);
-            else indices.push_back(i);
+            else {
+                // A public-name reservation for a possible read-only skip
+                // cannot authorize a write beside an opaque legacy workspace.
+                auto const target = io::native_path(output_filename(entries[i]));
+                if (!group_grow::publication::traditional_sibling(target, ".partial"))
+                    (void)group_grow::publication::work_directory(target);
+                indices.push_back(i);
+            }
         }
         BatchProgress audit(1, entries.size(), result);
         SyncedDirectories directories;
+        group_grow::publication::ManifestIndexes indexes;
         for (auto const& [i, observed] : existing) {
             if (cancel_requested()) break;
             auto const& entry = entries[i];
             auto const path = output_filename(entry);
-            try { confirm_existing_plot(path, observed, entry.raw, &directories); }
+            try { confirm_existing_plot(path, observed, entry.raw, &directories, &indexes); }
             catch (std::exception const& error) {
                 report_failure(i, error, &audit);
                 if (!opts.continue_on_error) return result;

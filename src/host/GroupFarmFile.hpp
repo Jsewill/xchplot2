@@ -52,14 +52,17 @@ inline Handle windows_open(fs::path const& path, bool directory, bool retirement
 {
     // Held ancestors deny delete/rename. Held files also deny writes, so an
     // adapter observes the same object throughout its bounded operation.
-    HANDLE native = ::CreateFileW(path.c_str(), GENERIC_READ | (retirement ? GENERIC_WRITE | DELETE : 0),
+    // A retirement directory needs flush access. Only the source file needs
+    // DELETE access for a handle-relative rename or disposition.
+    DWORD const access = GENERIC_READ | (retirement ? GENERIC_WRITE : 0) | (retirement && !directory ? DELETE : 0);
+    HANDLE native = ::CreateFileW(path.c_str(), access,
         directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED) |
             (retirement ? FILE_FLAG_WRITE_THROUGH : 0), nullptr);
     if (native == INVALID_HANDLE_VALUE)
     {
         auto const error = ::GetLastError();
-        throw std::runtime_error(retirement && error == ERROR_SHARING_VIOLATION ?
+        throw std::runtime_error(retirement && !directory && error == ERROR_SHARING_VIOLATION ?
             "source is open without retirement sharing; unload the source root, keep its reader RPC available, and resume the saved migration" :
             "cannot pin farm inventory source (Windows error " + std::to_string(error) + ')');
     }

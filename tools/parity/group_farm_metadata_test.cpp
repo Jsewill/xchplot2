@@ -35,6 +35,51 @@ struct Directory
 };
 void record(fs::path const& path)
 { std::ofstream file(path); file << "unchanged legacy bytes\n"; check(bool(file), "cannot write metadata test record"); }
+void shared_checkpoints(fs::path const& directory)
+{
+    fs::create_directory(directory);
+    auto const target = directory / std::string(publication::component_limit(directory), 'p');
+    auto const name = target.filename(), own = directory / farm_metadata_detail::group_index_name();
+    auto const foreign = directory / (own.filename() == ".xchplot2-work-42" ? ".xchplot2-work-43" : ".xchplot2-work-42");
+    auto const legacy = directory / farm_metadata_detail::group_work_directory;
+    auto const staged = directory / ".xchplot2-index-1rJ2k3";
+    fs::create_directory(staged);
+    rejects([&] { require_unmanaged_group_output(staged / "plot"); }, "writer entered an unfinished name index");
+    require_unmanaged_group_output(directory / ".xchplot2-index-1234567" / "plot");
+    bool visited = false;
+    publication::for_each_entry(directory, [](auto const&) { return true; }, [&](auto const&, auto const&) { visited = true; });
+    check(!visited, "unfinished index was inspected as a checkpoint or output");
+    check(!file_io::make_directory(foreign) && !file_io::make_directory(foreign / "other"), "cannot create shared fixture");
+    rejects([&] { require_unmanaged_group_output(foreign / "other" / "group.partial"); }, "writer entered another owner's workspace");
+    auto create = [&] {
+        int fd = publication::open(target, file_io::create | file_io::exclusive | file_io::read_write, true);
+        check(fd >= 0 && !file_io::close_file(fd), "unrelated workspace blocked a new private checkpoint");
+    };
+    create();
+    check(file_io::native_path(publication::path(target)) == own / name / "group.partial", "new checkpoint used the wrong index");
+#ifdef _WIN32
+    std::wstring short_name(32768, L'\0');
+    DWORD const length = ::GetShortPathNameW(pos2gpu::private_storage_path(own).c_str(), short_name.data(), DWORD(short_name.size()));
+    check(length && length < short_name.size(), "cannot query native spelling of group filename index");
+    short_name.resize(length);
+    rejects([&] { require_unmanaged_group_output(fs::path(short_name) / "other"); }, "short name escaped the group filename index");
+#endif
+    publication::publish(target);
+    check(!farm_metadata_detail::present(own / name) && farm_metadata_detail::present(target), "empty publication claim was retained");
+    check(!file_io::unlink_file(target) && !file_io::make_directory(foreign / name), "cannot create competing claim");
+    rejects([&] { (void)publication::path(target); }, "foreign target claim was ignored");
+    check(!file_io::remove_directory(foreign / name) && !file_io::make_directory(legacy) &&
+        !file_io::make_directory(legacy / name), "cannot create legacy workspace");
+    create();
+    check(file_io::native_path(publication::path(target)) == legacy / name / "group.partial", "older checkpoint moved to a new index");
+    check(!file_io::make_directory(own / name), "cannot create conflicting workspace");
+    rejects([&] { (void)publication::path(target); }, "simultaneous new and legacy claims were accepted");
+    check(!file_io::remove_directory(own / name), "cannot restore legacy fixture");
+    publication::publish(target);
+    check(farm_metadata_detail::present(target) && !farm_metadata_detail::present(legacy / name / "group.partial"),
+        "legacy checkpoint could not be published");
+    check(!file_io::unlink_file(target), "cannot remove completed metadata fixture");
+}
 #ifdef __linux__
 void casefolded_checkpoints(fs::path const& path)
 {
@@ -44,6 +89,9 @@ void casefolded_checkpoints(fs::path const& path)
     if (::ioctl(directory.fd, FS_IOC_GETFLAGS, &flags)) return;
     flags |= FS_CASEFOLD_FL;
     if (::ioctl(directory.fd, FS_IOC_SETFLAGS, &flags)) return;
+    fs::create_directory(path / ".xchplot2-index-K12345");
+    rejects([&] { require_unmanaged_group_output(path / ".xchplot2-index-K12345" / "plot"); },
+        "case-folded spelling exposed an unfinished name index");
     record(path / "unrelated.partial");
     for (bool long_first : {false, true})
     {
@@ -65,6 +113,7 @@ int main() try
     Directory fixture;
     auto const fresh = fixture.path / "fresh", legacy = fixture.path / "legacy", missing = fixture.path / "missing";
     fs::create_directory(fresh); fs::create_directory(legacy); fs::create_directory(missing);
+    shared_checkpoints(fixture.path / "shared-checkpoints");
 #ifdef __linux__
     casefolded_checkpoints(fixture.path / "casefold");
 #endif

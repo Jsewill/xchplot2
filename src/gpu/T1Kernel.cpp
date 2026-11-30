@@ -21,6 +21,7 @@
 
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchDispatch.hpp"
 #include "gpu/T1Kernel.cuh"
 #include "gpu/T1Offsets.cuh"
 
@@ -150,18 +151,19 @@ void launch_t1_match_range(
     int const num_test_bits     = params.num_match_key_bits;
     int const num_info_bits     = params.k;
 
-    launch_t1_match_all_buckets(
-        keys, d_sorted_xs,
-        const_cast<uint64_t const*>(d_offsets),
-        const_cast<uint64_t const*>(d_fine_offsets),
-        d.num_match_keys, d.num_buckets,
-        params.k, params.num_section_bits,
-        params.num_match_target_bits, params.fine_bits,
-        extra_rounds_bits, d.target_mask,
-        num_test_bits, num_info_bits,
-        d_out_meta, d_out_mi, d_out_count,
-        capacity, d.l_count_max,
-        bucket_begin, bucket_end, q);
+    for_t1_match_dispatch(bucket_begin, bucket_end, static_cast<uint32_t>(blocks_x_u64),
+        extra_rounds_bits, q.get_device().get_backend() == sycl::backend::level_zero,
+        [&](uint32_t first, uint32_t end, uint32_t left_group, uint32_t groups) {
+            launch_t1_match_all_buckets(
+                keys, d_sorted_xs, d_offsets, d_fine_offsets,
+                d.num_match_keys, d.num_buckets,
+                params.k, params.num_section_bits,
+                params.num_match_target_bits, params.fine_bits,
+                extra_rounds_bits, d.target_mask,
+                num_test_bits, num_info_bits,
+                d_out_meta, d_out_mi, d_out_count, capacity,
+                left_group, groups, first, end, q);
+        });
 }
 
 void launch_t1_match(

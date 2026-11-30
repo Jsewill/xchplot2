@@ -266,6 +266,42 @@ int main() try
             rejects([&] { validate_replot_journal(invalid); }, "duplicate queued output acquired construction authority");
             invalid = pending; invalid.queued.resize(replot_pending_output_limit);
             rejects([&] { validate_replot_journal(invalid); }, "queued output count escaped its durable bound");
+            {
+                auto old = advance(pending, [&](auto& state) { state.completed_lanes.resize(state.farm.directories.size()); });
+                old = advance(old, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claim_intent, true}; });
+                auto const old_text = replot_journal_text(old); old = parse_replot_journal(old_text, 64 * mib);
+                require(old_text.starts_with("ordinary-group-replot-journal-v6\n") && replot_journal_text(old) == old_text,
+                    "legacy pending claim changed its canonical parent digest");
+                auto const first = std::string(64, 'a'), second = std::string(64, 'b');
+                auto old_claim = advance(old, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; });
+                old_claim = advance(old_claim, [](auto& state) { state.bound_retirements = true; });
+                rejects([&] { (void)advance(old_claim, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::retired; }); },
+                    "legacy claimed record credited missing names without directory evidence");
+                rejects([&] { (void)advance(old_claim, [&](auto& state) { state.queued[0].retirements[0].directory_binding = first; }); },
+                    "legacy claimed revision attached a new binding after the rename");
+                (void)advance(old_claim, [&](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claim_intent, true, first}; });
+                auto bound = advance(old, [](auto& state) { state.bound_retirements = true; });
+                rejects([&] { (void)advance(bound, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; }); },
+                    "legacy queued claim advanced without its original directories");
+                bound = advance(bound, [&](auto& state) { state.queued[0].retirements[0].directory_binding = first; });
+                rejects([&] { (void)advance(bound, [&](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claimed, true, second}; }); },
+                    "queued retirement replaced its directory binding at rename");
+                bound = advance(bound, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; });
+                rejects([&] { (void)advance(bound, [&](auto& state) { state.retirements[0] = {ReplotRetirement::claim_intent, true}; }); },
+                    "new early-deletion intent omitted its directory binding");
+                bound = advance(bound, [&](auto& state) { state.retirements[0] = {ReplotRetirement::claim_intent, true, second}; });
+                auto const body = replot_journal_text(bound); bound = parse_replot_journal(body, 64 * mib);
+                require(body.starts_with("ordinary-group-replot-journal-v7\n") && replot_journal_text(bound) == body &&
+                    bound.retirements[0].directory_binding == second && bound.queued[0].retirements[0].directory_binding == first,
+                    "pending active and queued directory bindings did not survive restart");
+                rejects([&] { (void)advance(bound, [&](auto& state) { state.retirements[0].directory_binding = first; }); },
+                    "active intent rebound the directories before rename");
+                bound = advance(bound, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; });
+                bound = advance(bound, [](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
+                bound = advance(bound, [](auto& state) { state.retirements[0] = {ReplotRetirement::retired, true}; });
+                rejects([&] { (void)advance(bound, [](auto& state) { state.bound_retirements = false; }); },
+                    "completed sources reverted their journal to unbound retirement");
+            }
             pending = advance(pending, [&](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claim_intent, true}; });
             pending = advance(pending, [&](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; });
             pending = advance(pending, [&](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::retired; });
@@ -455,6 +491,10 @@ int main() try
             require(legacy.starts_with("ordinary-group-replot-journal-v1\n") &&
                 replot_journal_text(parse_replot_journal(legacy, 64 * mib)) == legacy &&
                 !parse_replot_journal(legacy, 64 * mib).full_proof_validated.has_value(), "legacy migration journal bytes changed without native evidence");
+            auto old_policy = next_replot_revision(journal, stream_state::digest(legacy), [](auto& state) { state.policy_digest = std::string(64, 'f'); });
+            auto const policy_body = replot_journal_text(old_policy);
+            require(policy_body.starts_with("ordinary-group-replot-journal-v2\n") &&
+                replot_journal_text(parse_replot_journal(policy_body, 64 * mib)) == policy_body, "legacy active policy journal changed its canonical bytes");
             auto native = journal; native.verified_stage->inode = 1;
             native.verified_stage_identity = {file_io::DurableIdentity::Scheme::windows_file_id,
                 "ntfs:12345678-1234-1234-1234-123456789abc:1", std::string(32, '1')};

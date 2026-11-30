@@ -534,6 +534,68 @@ int main(int argc, char** argv)
     entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, 0, 0);
     entry.out_name = "plot with spaces.gplot";
     auto const saved = dir / "saved.tsv";
+    {
+        auto const directory = dir / "short names";
+        std::filesystem::create_directory(directory);
+        auto a = entry, b = entry;
+        a.out_name = "OrchardHarvest.gplot"; b.out_name = "ORCHAR~1.GPL";
+        a.out_dir = group_grow::file_io::path_text(directory);
+        a.grouped = true;
+        pos2gpu::check_unique_batch_outputs({a});
+        a.grouped = false;
+        auto const witness = directory / a.out_name;
+        put(witness, "witness");
+        std::error_code ec;
+        bool const generates = std::filesystem::equivalent(witness, directory / b.out_name, ec);
+        std::filesystem::remove(witness);
+        auto rejects = [](std::vector<pos2gpu::BatchEntry> rows) {
+            try { pos2gpu::check_unique_batch_outputs(rows); }
+            catch (std::invalid_argument const&) { return true; }
+            return false;
+        };
+        auto compact = a, alias = a, unrelated = a;
+        compact.out_name = "ab+c.txt"; alias.out_name = "AB_C.TXT"; unrelated.out_name = "other.txt";
+        put(directory / compact.out_name, "witness");
+        bool const unnumbered = std::filesystem::equivalent(directory / compact.out_name, directory / alias.out_name, ec);
+        std::filesystem::remove(directory / compact.out_name);
+        assert(rejects({compact, unrelated, alias}) == unnumbered && rejects({alias, unrelated, compact}) == unnumbered);
+        assert(!rejects({compact, unrelated}));
+        for (auto const& parent : {directory, directory / "prospective"}) {
+            a.out_dir = b.out_dir = group_grow::file_io::path_text(parent);
+            b.out_name = "ORCHAR~1.GPL";
+            assert(rejects({a, b}) == generates && rejects({b, a}) == generates);
+            b.out_name = "ORCHAR~1.PAR";
+            assert(rejects({a, b}) == generates);
+            b.out_name = "ORCHAR~2.GPL";
+            assert(!rejects({a, b}));
+            auto c = a; c.out_name = "OrchardMeadow.gplot";
+            assert(rejects({c, b, a}) == generates);
+            for (auto name : {"ORCHAR~Z.GPL", "ORCHAR~0.GPL", "ORC~9999.GPL", "PINE~1.GPL"}) {
+                b.out_name = name;
+                assert(!rejects({a, b}));
+            }
+            a.grouped = b.grouped = true; b.out_name = "ORCHAR~1.RET";
+            assert(rejects({b, a}) == generates);
+            a.grouped = b.grouped = false; b.out_name = "ORCHAR~2.GPL";
+            b.out_dir = group_grow::file_io::path_text(parent / "other");
+            assert(!rejects({a, b}));
+            b.out_dir = group_grow::file_io::path_text(parent / "ORCHAR~1.GPL"); b.out_name = "member";
+            assert(rejects({b, a}) == generates);
+        }
+        assert(std::filesystem::is_empty(directory));
+        a.out_dir = b.out_dir = group_grow::file_io::path_text(directory);
+        put(directory / "ORCHAR~1.GPL", "occupied");
+        b.out_name = "ORCHAR~2.GPL";
+        assert(rejects({a, b}) == generates);
+        assert(std::filesystem::file_size(directory / "ORCHAR~1.GPL") == 8);
+        // Short-first publication can legitimately have created two primary
+        // entries. A completed manifest must still resolve both read-only.
+        put(witness, "other");
+        b.out_name = "ORCHAR~1.GPL";
+        assert(!rejects({b, a}));
+        b.out_name = "ORCHAR~2.GPL";
+        assert(rejects({a, b}) == generates);
+    }
 #ifdef _WIN32
     {
         auto const directory = dir / "case-sensitive batch";
@@ -611,6 +673,8 @@ int main(int argc, char** argv)
             pos2gpu::check_unique_batch_outputs({a});
             b.out_dir = (restricted / "oak" / ".XCHPLOT2-WORK" / "SAME.GPLOT").string();
             b.out_name = "EXTERNAL";
+            assert(rejects());
+            b.out_dir = (restricted / "oak" / (".XCHPLOT2-WORK-" + std::to_string(::geteuid())) / "SAME.GPLOT").string();
             assert(rejects());
             assert(!::chmod(restricted.c_str(), 0700) && std::filesystem::is_empty(restricted));
         }

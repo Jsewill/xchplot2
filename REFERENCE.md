@@ -217,9 +217,15 @@ If `grow` has extended a completed group, `plot --resume` and `batch --resume`
 preserve its members and can still reconstruct missing files in the same job.
 Grouped construction normally appends `.partial` to the requested filename.
 When a working name exceeds the filesystem's component limit, xchplot2
-keeps it under `.xchplot2-work/<requested filename>/` on the same destination.
+keeps it under `.xchplot2-work-<owner>/<requested filename>/` on the same
+destination. `<owner>` is the account's numeric user ID on Linux or security
+identifier on Windows. In a shared destination, other accounts can look up
+reserved filenames while each checkpoint remains private to its owner.
 Linux directories with case folding enabled also use this layout so alternate
-spellings find the same checkpoint, including during external construction.
+spellings find the same checkpoint during construction. Older jobs resume in
+`.xchplot2-work/`.
+If that directory belongs to another account and a new plot could use the
+same checkpoint, have its owner check the saved job before continuing.
 An older sibling checkpoint whose name exceeds the limit under an alternate
 spelling can require the original name from the manifest. When the group is
 complete, xchplot2 renames it to the requested name without copying the data
@@ -268,13 +274,16 @@ for quotes and backslashes. `out_name` must be a filename, not a path;
 relative `out_dir` paths resolve from the working directory. Blank lines
 and `#` comments are ignored. Invalid rows are rejected before plotting.
 Choose distinct paths for the manifest, plot files, and their working files.
-On a case-insensitive destination, alternate spellings of one filename
-conflict before any row starts plotting. On Linux, comparisons of ambiguous
-new names can briefly create a private directory in their destination or its
-nearest existing parent.
+Alternate spellings of one filename, including a DOS 8.3 alias on a volume
+that assigns short names, conflict before any row starts plotting. When a
+short name could be assigned to another row, choose a different filename.
+Comparing ambiguous new names can briefly create a directory in their
+destination or its nearest existing parent.
 Each output reserves its `.partial` checkpoint. Grouped outputs also reserve
 their `.external` checkpoint directory and `.external.retired-*` siblings.
-Leave `.xchplot2-work` for xchplot2 when choosing plot and manifest paths.
+Leave `.xchplot2-work` and `.xchplot2-work-<owner>` for xchplot2 when
+choosing plot and manifest paths. Linux also uses temporary index directories
+named `.xchplot2-index-` followed by six ASCII letters or digits.
 Prefer the automatically saved manifest for recovery; see
 [Security](SECURITY.md) before sharing manifests containing private keys.
 
@@ -2042,8 +2051,15 @@ and `stage-N.building` files with their construction sidecars under
 `.xchplot2/replot-JOB/` in each relevant destination. Existing jobs retain their original top-level journals,
 `.xchplot2-replot-JOB/` artifacts and `.xchplot2-stage-JOB-N.building` paths.
 Source claims remain under `.xchplot2-retire-JOB/` in the source root.
-If a directory sync fails during retirement, resume retries it before recording
-the deletion, even when the claimed filename has already disappeared.
+Before claiming a source, the journal binds its parent and the private claim
+directory to their native filesystem and object identities. Retirement requires
+generation-bearing directory handles on Linux or local NTFS file IDs on
+Windows. If a directory sync fails, resume retries against the saved directories
+before recording the deletion, including when the claimed name has disappeared.
+If either directory moved, restore the original directory to its recorded path.
+An older pending retirement can acquire this binding while the exact reviewed
+source is still at its original name. If the source has already been claimed or
+removed without a saved binding, preserve the job and any claim for inspection.
 Ordinary construction recovery files remain beside their output file, and
 directory locks retain their existing paths.
 Resume a direct job with `xchplot2 fill DIR`, or an exported review with
@@ -3680,6 +3696,12 @@ common commands and options; use this reference for the complete command guide.
   build for the Level Zero disk-spill synchronization fix.
   With Tiny/Pinned on this stack, set `--vram-margin 1G` to
   accommodate the additional driver-reported VRAM use.
+
+  On Fedora 44 with Intel compute-runtime 26.35, k28 plotting on a B580
+  can still report device loss with direct submission disabled. If this
+  happens, check the kernel journal for an `xe` engine timeout. Use
+  `--devices cpu` or another GPU for production until a k28 plot completes
+  and passes `xchplot2 verify --full` on that system.
 
 - **Hybrid hosts (NVIDIA + AMD/Intel on the same box)**: a single
   binary handles all visible GPUs. `xchplot2 plot --devices gpu`

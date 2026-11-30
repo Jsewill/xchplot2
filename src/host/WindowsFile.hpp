@@ -159,7 +159,7 @@ struct PrivateFileSecurity
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     std::vector<unsigned char> token_user;
     SECURITY_ATTRIBUTES attributes{};
-    PrivateFileSecurity()
+    explicit PrivateFileSecurity(bool name_index = false)
     {
         try
         {
@@ -171,7 +171,8 @@ struct PrivateFileSecurity
             if (!::GetTokenInformation(token, TokenUser, token_user.data(), size, &size)) fail();
             if (!::ConvertSidToStringSidW(sid(), &sid_text)) fail();
             // Explicit ownership and a protected DACL also apply when elevated.
-            std::wstring const sddl = L"O:" + std::wstring(sid_text) + L"D:P(A;;FA;;;" + sid_text + L")";
+            std::wstring sddl = L"O:" + std::wstring(sid_text) + L"D:P(A;;FA;;;" + sid_text + L")";
+            if (name_index) sddl += L"(A;;FRFX;;;WD)"; // List names only; child workspaces have protected DACLs.
             if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) fail();
             attributes = {sizeof(attributes), descriptor, FALSE};
         }
@@ -190,7 +191,7 @@ private:
     }
 };
 
-inline void validate_private_file_handle(HANDLE file, bool directory)
+inline void validate_private_file_handle(HANDLE file, bool directory, bool name_index = false)
 {
     BY_HANDLE_FILE_INFORMATION information{};
     if (file == INVALID_HANDLE_VALUE || ::GetFileType(file) != FILE_TYPE_DISK || !::GetFileInformationByHandle(file, &information) ||
@@ -207,15 +208,22 @@ inline void validate_private_file_handle(HANDLE file, bool directory)
     if (error != ERROR_SUCCESS || !owner || !::EqualSid(owner, security.sid()) || !acl ||
         !::GetSecurityDescriptorControl(descriptor, &control, &revision) || !(control & SE_DACL_PROTECTED))
         throw std::runtime_error("private storage must be owned by this user with a protected owner-only DACL");
+    bool public_names = false;
     for (DWORD index = 0; index < acl->AceCount; ++index)
     {
         void* entry = nullptr;
         if (!::GetAce(acl, index, &entry)) throw std::runtime_error("cannot inspect private storage DACL");
         auto header = static_cast<ACE_HEADER const*>(entry);
         if (header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (directory && name_index && header->AceType == ACCESS_ALLOWED_ACE_TYPE && !header->AceFlags) {
+            auto const* allowed = static_cast<ACCESS_ALLOWED_ACE const*>(entry);
+            if (::IsWellKnownSid(const_cast<DWORD*>(&allowed->SidStart), WinWorldSid) &&
+                allowed->Mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) { public_names = true; continue; }
+        }
         if (header->AceType != ACCESS_ALLOWED_ACE_TYPE || !::EqualSid(const_cast<DWORD*>(&static_cast<ACCESS_ALLOWED_ACE const*>(entry)->SidStart), security.sid()))
             throw std::runtime_error("private storage DACL grants access to another user");
     }
+    if (name_index && !public_names) throw std::runtime_error("group filename index must allow other users to look up names");
 }
 
 inline HANDLE create_private_file_handle(std::filesystem::path const& path, DWORD access = GENERIC_READ | GENERIC_WRITE,

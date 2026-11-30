@@ -88,6 +88,12 @@ int close(int fd)
     return result;
 }
 
+int syncfs(int fd)
+{
+    if (getenv("SYNCFS_FAIL")) { errno = EIO; return -1; }
+    return syscall(SYS_syncfs, fd);
+}
+
 int remove(const char *path)
 {
     const char *directory = getenv("BENCH_REMOVE_FAULT");
@@ -189,7 +195,7 @@ def check_publication_sync(binary, out, farmer):
             # directory. The public name survives a failed source-dir sync.
             name = "p" * (os.pathconf(directory, "PC_NAME_MAX") - len(".gplot")) + ".gplot"
             long_plot = directory / name
-            private = directory / ".xchplot2-work" / name
+            private = directory / f".xchplot2-work-{os.geteuid()}" / name
             manifest.write_text(row(name), encoding="utf-8")
             env = dict(probe, SYNC_DIRECTORY=str(private), SYNC_PLOT=str(long_plot))
             faulty = dict(env, SYNC_FAIL="1")
@@ -207,6 +213,21 @@ def check_publication_sync(binary, out, farmer):
             manifest.write_text(row(name), encoding="utf-8")
             healthy = run(env)
             assert healthy.returncode == 0 and healthy.stderr.count(marker) == 1 and stamp(long_plot) == saved, healthy
+            if os.geteuid():
+                legacy = directory / ".xchplot2-work"
+                legacy.mkdir(mode=0)
+                try:
+                    manifest.write_text(row(name).replace(fmt, "gplot-v2", 1).removesuffix(" 1\n") + "\n", encoding="utf-8")
+                    command = [*batch[:-2], "--resume"]
+                    failed = subprocess.run(command, env=dict(probe, SYNCFS_FAIL="1"), capture_output=True, text=True, timeout=90)
+                    assert failed.returncode == 3 and "sync filesystem for legacy group publication" in failed.stderr, failed
+                    skipped = subprocess.run(command, env=probe, capture_output=True, text=True, timeout=90)
+                    assert skipped.returncode == 0 and "skipped 1" in skipped.stderr and stamp(long_plot) == saved, skipped
+                    refused = subprocess.run(batch[:-2], env=probe, capture_output=True, text=True, timeout=90)
+                    assert refused.returncode and stamp(long_plot) == saved, refused
+                finally:
+                    legacy.chmod(0o700)
+                    legacy.rmdir()
     # A resumed grow and a completed farm inherit the same published files.
     # A read-only farm preview does not acknowledge any new publication.
     runtime = ["--config", os.devnull, "--devices", "cpu", "--compute", "off", "--no-progress",
@@ -373,7 +394,7 @@ def check_publication_paths(binary, out, row, common):
     stopped = subprocess.run(grouped_batch, capture_output=True, timeout=90,
                              env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="publication-ready"))
     assert stopped.returncode == 86 and not target.exists(), stopped
-    private = work / ".xchplot2-work"
+    private, = work.glob(".xchplot2-work-*")
     checkpoint = private / target.name / "group.partial"
     before = checkpoint.stat()
     assert hashlib.sha256(checkpoint.read_bytes()).digest() == expected
@@ -389,7 +410,7 @@ def check_publication_paths(binary, out, row, common):
         assert refused.returncode == 3 and b"Group construction is pending" in refused.stderr, refused
     write_rows(group, [target])
     subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=90)
-    assert set(work.iterdir()) == {manifest, private, target} and not checkpoint.exists()
+    assert set(work.iterdir()) == {manifest, private, target} and not checkpoint.parent.exists()
     assert (target.stat().st_ino, target.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert hashlib.sha256(target.read_bytes()).digest() == expected
 

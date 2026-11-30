@@ -33,9 +33,8 @@ decisions, hardware activity and worker deliveries. From another terminal,
 at any depth. See [drive filling](REFERENCE.md#grouped-plotting-and-drive-filling)
 for recovery and policy changes. [Shared compute](REFERENCE.md#shared-compute)
 lets enrolled machines contribute CPU/GPU capacity to multiple plotting hosts.
-These features are available in `main` source builds; the v0.14.1 release
-archives predate them. Follow the [installation guide](INSTALL.md) to build
-from source.
+These commands are included in `main` source builds and in the SYCL packages
+starting with version 0.15.0.
 
 [Quick start](#quick-start) · [Hardware](#hardware-compatibility) ·
 [Build](#build) · [Commands](#use) · [Performance](#performance) ·

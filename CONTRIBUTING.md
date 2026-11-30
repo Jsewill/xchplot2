@@ -295,9 +295,10 @@ pass does not qualify memory usage.
 Integrated GPUs with shared host memory can run `quick` and `correctness`
 on backends supported by automatic dispatch when their capacity permits.
 The suite declines integrated Intel Level Zero before kernel execution.
-Shared-memory counters include CPU and cache activity,
-so `vram` and `physical` reject them. A runtime allocation cap does not qualify
-as a physical dedicated VRAM capacity.
+Shared-memory counters include CPU and cache activity. The `vram` and
+`physical` suites require verified dedicated memory. If the probe reports
+`memory_kind=unknown`, use `quick` or `correctness`. The `physical` suite
+also checks the device's actual capacity.
 
 Every suite also compares three k=18 raw-member vectors against CPU output on each
 selected tier and spill variant. Strength 3 uses an all-`ff` group ID, maximum
@@ -639,7 +640,10 @@ variant, memory-pressure rejection, cancellation and recovery using the
 extracted archive on Windows hardware.
 
 Run `scripts/test/release.py ARCHIVE.tar.gz` (or `ARCHIVE.zip` on Windows)
-for the archive and CPU checks. It also compares the SYCL plotting pipeline
+from a writable directory on disk for the archive and CPU checks. Use
+`--scratch DIR` to choose another existing directory for extraction, plots
+and spill. Windows grouped tests require uncompressed, unencrypted local NTFS.
+The archive check also compares the SYCL plotting pipeline
 on OpenMP against the CPU reference, covering CUDA-enabled builds without
 an NVIDIA driver.
 Add `--sycl-probe build/release-linux/tools/sanity/hellosycl` to test kernel execution
@@ -661,10 +665,12 @@ python scripts/test/gpu-ci.py build/release-windows --backend opencl --suite cor
 
 The archive must match its adjacent `.sha256`. The original build or retained
 qualification tools also provide `candidate.sha256`, which identifies both the
-archive and its private `BUILDINFO.txt` inventory. Use the inventory and
-parity tools from the build that produced the archive. Full binary-release
-jobs retain a separate `qualification-PLATFORM-ARCH` Actions artifact. Extract its tarball to a
-directory on disk and pass that directory as the build argument. It contains
+archive and its private `BUILDINFO.txt` inventory. GPU qualification also
+compares the packaged CLI's version and source revision with the inventory.
+Use the inventory and parity tools from the build that produced the archive.
+Full binary-release jobs retain a separate `qualification-PLATFORM-ARCH`
+Actions artifact. Extract its tarball to a directory on disk and pass that
+directory as the build argument. It contains
 the same build's test executables, CTest inventory, GPU probe, and candidate
 checksum. Use the public archive and checksum from that same workflow run.
 The packaged runtime libraries take precedence

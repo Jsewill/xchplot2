@@ -84,6 +84,25 @@ struct GpuPipelineResult {
     uint64_t t3_count = 0;
 };
 
+// A match count or bucket offset is used to size buffers and index them.
+// Finish its transfer and dispatch pending backend errors before using it.
+template<class Finish>
+void finish_match_readback(char const* what, Finish finish)
+{
+    finish();
+    if (auto const n = async_error_count()) {
+        auto message = std::string(what) + " readback failed after " + std::to_string(n) +
+            " asynchronous backend error(s). First error: " + first_async_error();
+        auto const loss = async_device_loss();
+        if (!loss.empty()) {
+            message += "\nDevice loss: " + loss;
+            if (lost_gpu_backend(loss) == "level_zero")
+                message += "\nOn Linux, check the xe or i915 kernel log for an engine reset.";
+        }
+        throw std::runtime_error(message);
+    }
+}
+
 // Optional bounded handoff for consumers that retain a compact representation.
 // The caller owns a pinned transfer allocation and consumes each tile
 // synchronously before its window is reused. Device drains split the allocation

@@ -286,6 +286,16 @@ inline bool spill_announce(bool quiet, std::atomic<bool>& announced)
     return !quiet && !announced.exchange(true, std::memory_order_relaxed);
 }
 
+uint64_t read_match_count(sycl::queue& q, uint64_t const* device_count, char const* what)
+{
+    uint64_t count = 0;
+    finish_match_readback(what, [&] {
+        auto copy = q.memcpy(&count, device_count, sizeof(count));
+        sycl_backend::finish_copy(copy);
+    });
+    return count;
+}
+
 // Sanity-check t1_count after T1 match. Healthy plots produce ~2^k
 // entries; anything below total_xs/64 (= 2^(k-6)) — let alone literal
 // zero — points at kernel correctness on the device, not a VRAM
@@ -301,27 +311,8 @@ inline void validate_t1_count(uint64_t t1_count, int k, sycl::queue& q)
 {
     uint64_t const min_plausible = (1ULL << k) >> 6;
     if (t1_count >= min_plausible) return;
-    // The counter copy has completed. An event wait alone does not dispatch
-    // its asynchronous errors to the queue handler.
-    sycl_backend::deliver_async_errors(q);
-
-    // Did the kernels run at all? A device that faulted mid-run reaches this
-    // check with the same t1_count == 0 as a device that miscompiled the
-    // matcher, and the advice for the two is opposite: one is a driver/device
-    // problem the parity tests cannot reproduce, the other is exactly what
-    // they exist to catch. The async error count decides it.
-    if (unsigned const n = async_error_count(); n > 0) {
-        auto const loss = async_device_loss();
-        auto message = "T1 match produced " + std::to_string(t1_count) + " entries after " +
-            std::to_string(n) + " asynchronous backend error(s). First error: " + first_async_error();
-        if (!loss.empty())
-        {
-            message += "\nDevice loss: " + loss;
-            if (lost_gpu_backend(loss) == "level_zero")
-                message += "\nOn Linux, check the xe or i915 kernel log for an engine reset.";
-        }
-        throw std::runtime_error(message);
-    }
+    // The sliced path can finish more transfers after its final counter.
+    finish_match_readback("T1 match count", [&] { sycl_backend::deliver_async_errors(q); });
 
     throw std::runtime_error(
         "T1 match produced " + std::to_string(t1_count) + " entries "
@@ -587,8 +578,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     // No explicit sync: the next cudaMemcpy (non-async, default stream)
     // implicitly drains prior stream work before the host reads t1_count.
-    uint64_t t1_count = 0;
-    q.memcpy(&t1_count, d_count, sizeof(uint64_t)).wait();
+    uint64_t const t1_count = read_match_count(q, d_count, "T1 match count");
     if (t1_count > cap) throw std::runtime_error("T1 overflow");
     validate_t1_count(t1_count, cfg.k, q);
 
@@ -623,8 +613,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                           d_match_temp, &match_bytes, q);
     end_phase(p_t2);
 
-    uint64_t t2_count = 0;
-    q.memcpy(&t2_count, d_count, sizeof(uint64_t)).wait();
+    uint64_t const t2_count = read_match_count(q, d_count, "T2 match count");
     if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
     int p_t2_sort = begin_phase("T2 sort");
@@ -658,8 +647,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                           d_match_temp, &match_bytes, q);
     end_phase(p_t3);
 
-    uint64_t t3_count = 0;
-    q.memcpy(&t3_count, d_count, sizeof(uint64_t)).wait();
+    uint64_t const t3_count = read_match_count(q, d_count, "T3 match count");
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
     // Sort T3 by proof_fragment (low 2k bits). T3PairingGpu is just a
@@ -1604,7 +1592,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                               d_t1_match_temp, &t1_temp_bytes, q);
         end_phase(p_t1);
 
-        q.memcpy(&t1_count, d_counter, sizeof(uint64_t)).wait();
+        t1_count = read_match_count(q, d_counter, "T1 match count");
         if (t1_count > cap) throw std::runtime_error("T1 overflow");
         if (pos2gpu::plot_runtime_options().gpu_trace) {
             std::fprintf(stderr,
@@ -1874,8 +1862,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                         d_t1_meta_stage, d_t1_mi_stage, d_counter, t1_stage_cap,
                         d_t1_match_temp, bucket_begin, bucket_end, q);
 
-                    uint64_t pass_count = 0;
-                    q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                    uint64_t const pass_count = read_match_count(q, d_counter, "T1 match count");
                     if (pass_count > t1_stage_cap) {
                         throw std::runtime_error(
                             "T1 match (sub-section) section_l=" +
@@ -1951,8 +1938,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     d_t1_meta_stage, d_t1_mi_stage, d_counter, t1_stage_cap,
                     d_t1_match_temp, bucket_begin, bucket_end, q);
 
-                uint64_t pass_count = 0;
-                q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                uint64_t const pass_count = read_match_count(q, d_counter, "T1 match count");
                 if (pass_count > t1_stage_cap) {
                     throw std::runtime_error(
                         "T1 match (sliced) section_l=" + std::to_string(section_l) +
@@ -2644,7 +2630,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                         d_t2_match_temp, &t2_temp_bytes, q);
         end_phase(p_t2);
 
-        q.memcpy(&t2_count, d_counter, sizeof(uint64_t)).wait();
+        t2_count = read_match_count(q, d_counter, "T2 match count");
         if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
         s_free(stats, d_t2_match_temp);
@@ -2914,8 +2900,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                   d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
                                   d_counter, t2_stage_cap, d_t2_match_temp,
                                   bucket_begin, bucket_end, q);
-            uint64_t pass_count = 0;
-            q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+            uint64_t const pass_count = read_match_count(q, d_counter, "T2 match count");
             if (pass_count > t2_stage_cap) {
                 throw std::runtime_error(
                     "T2 match pass overflow: bucket range [" +
@@ -2969,7 +2954,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                             d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
                             d_counter, t2_stage_cap, d_t2_match_temp,
                             bucket_id, bucket_id + 1, q);
-                        q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                        pass_count = read_match_count(q, d_counter, "T2 match count");
                         if (pass_count > cap - t2_count) throw std::runtime_error("T2 overflow (staged accumulation)");
                         if (pass_count <= t2_stage_cap) break;
                         // At high strength a bucket may average only a few rows.
@@ -3878,7 +3863,7 @@ t3_match_entry:
                         d_t3_match_temp, &t3_temp_bytes, q);
         end_phase(p_t3);
 
-        q.memcpy(&t3_count, d_counter, sizeof(uint64_t)).wait();
+        t3_count = read_match_count(q, d_counter, "T3 match count");
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
         s_free(stats, d_t3_match_temp);
@@ -3974,7 +3959,10 @@ t3_match_entry:
             launch_t3_match_prepare(cfg.plot_id.data(), t3p, d_t2_keys_merged, t2_count,
                                     d_counter, d_t3_match_temp, &t3_temp_bytes, q);
             h_t3_offsets.resize(num_buckets_t3 + 1);
-            q.memcpy(h_t3_offsets.data(), d_t3_match_temp, h_t3_offsets.size() * sizeof(uint64_t)).wait();
+            finish_match_readback("T3 bucket offsets", [&] {
+                auto copy = q.memcpy(h_t3_offsets.data(), d_t3_match_temp, h_t3_offsets.size() * sizeof(uint64_t));
+                sycl_backend::finish_copy(copy);
+            });
         }
 
         auto compute_section_r = [&](uint32_t section_l) -> uint32_t {
@@ -4107,8 +4095,7 @@ t3_match_entry:
                         d_t3_stage, d_counter, t3_section_cap,
                         d_t3_match_temp, bucket_id, bucket_id + 1, q);
 
-                    uint64_t pass_count = 0;
-                    q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                    uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
                     if (pass_count > t3_section_cap) {
                         throw std::runtime_error(
                             "T3 match (sub-section) bucket_id=" +
@@ -4170,8 +4157,7 @@ t3_match_entry:
                     d_t3_stage, d_counter, t3_section_cap,
                     d_t3_match_temp, bucket_begin, bucket_end, q);
 
-                uint64_t pass_count = 0;
-                q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
                 if (pass_count > t3_section_cap) {
                     throw std::runtime_error(
                         "T3 match (sliced) section_l=" + std::to_string(section_l) +
@@ -4309,8 +4295,7 @@ t3_match_entry:
                                   d_t2_keys_merged, t2_count,
                                   d_t3_stage, d_counter, t3_half_cap,
                                   d_t3_match_temp, bucket_begin, bucket_end, q);
-            uint64_t pass_count = 0;
-            q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+            uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
             if (pass_count > t3_half_cap) {
                 throw std::runtime_error(
                     "T3 match pass overflow: bucket range [" +

@@ -7,6 +7,17 @@
 using namespace group_grow;
 using namespace group_grow::farm;
 namespace fs = std::filesystem;
+#ifdef GROW_TEST_WRAP_FSYNC
+static std::optional<file_io::Stat> failed_directory;
+extern "C" int __real_fsync(int fd);
+extern "C" int __wrap_fsync(int fd)
+{
+    file_io::Stat actual{};
+    if (failed_directory && !file_io::inspect_fd(fd, &actual) && file_io::same_file(*failed_directory, actual))
+    { errno = EIO; return -1; }
+    return __real_fsync(fd);
+}
+#endif
 namespace
 {
 std::string const job(64, 'd');
@@ -20,10 +31,22 @@ fs::path source(FarmInventory const& inventory)
 { return file_io::native_path(inventory.roots[0].path) / file_io::native_path(inventory.plots[0].relative_path); }
 fs::path claim(FarmInventory const& inventory)
 { return file_io::native_path(inventory.roots[0].path) / replot_claim_path(job, 0); }
+std::map<std::string, std::string> saved_bindings;
+std::string const& binding(FarmInventory const& inventory)
+{
+    auto const& root = inventory.roots[0];
+    if (!saved_bindings.contains(root.path)) saved_bindings.emplace(root.path, bind_replot_retirement(root, inventory.plots[0], job, 0, {}));
+    return saved_bindings.at(root.path);
+}
 InventoryFileIdentity take(FarmInventory const& inventory, bool recovering = false)
-{ return claim_replot_source(inventory.roots[0], inventory.plots[0], job, 0, {}, recovering); }
+{ return claim_replot_source(inventory.roots[0], inventory.plots[0], job, 0, binding(inventory), {}, recovering); }
+void confirm(FarmInventory const& inventory)
+{ confirm_replot_retirement(inventory.roots[0], inventory.plots[0], job, 0, binding(inventory)); }
 void remove(FarmInventory const& inventory, std::function<void()> const& gate = [] {})
-{ unlink_replot_claim(inventory.roots[0], inventory.plots[0], job, 0, {}, gate); }
+{
+    unlink_replot_claim(inventory.roots[0], inventory.plots[0], job, 0, binding(inventory), {}, gate);
+    confirm(inventory);
+}
 bool missing(FarmInventory const& inventory)
 { return replot_claim_missing(inventory.roots[0], inventory.plots[0], job, 0); }
 FarmInventory fixture(fs::path const& root, std::string const& name)
@@ -44,27 +67,80 @@ void protect(fs::path const& path)
 void protocol(fs::path const& root)
 {
     auto normal = fixture(root, "normal");
+#ifdef GROW_TEST_WRAP_FSYNC
+    (void)binding(normal);
+    require(!file_io::inspect_link(source(normal).parent_path(), &failed_directory.emplace()), "cannot bind source parent fault");
+    rejects([&] { (void)take(normal); }, "failed rename barrier confirmed the claim");
+    rejects([&] { (void)take(normal, true); }, "claimed revision skipped the failed rename barrier on retry");
+    failed_directory.reset();
+#endif
     require(same_inventory_contents(take(normal), normal.plots[0].identity) && !fs::exists(source(normal)) &&
         read(claim(normal)) == "reviewed source bytes", "claim lost the reviewed native object");
-#ifdef __linux__
     // Replaying the rename needs its original parent as well as the claim directory.
     auto const parent = source(normal).parent_path(), parked = parent.parent_path() / "parked";
     fs::rename(parent, parked);
     rejects([&] { (void)take(normal); }, "recovered a rename while its source parent was unavailable");
     require(read(claim(normal)) == "reviewed source bytes", "unavailable source parent changed the claim");
-    fs::rename(parked, parent);
-#endif
+    fs::create_directory(parent);
+    rejects([&] { (void)take(normal); }, "a new directory at the original parent path confirmed an earlier rename");
+    rejects([&] { remove(normal); }, "a substituted source parent authorized unlink");
+    require(read(claim(normal)) == "reviewed source bytes", "a substituted source parent lost the claim");
+    fs::remove(parent); fs::rename(parked, parent);
     require(same_inventory_contents(take(normal), normal.plots[0].identity), "claim could not recover after reopen");
     rejects([&] { remove(normal, [] { throw std::runtime_error("not ready"); }); }, "unready target authorized retirement");
     require(read(claim(normal)) == "reviewed source bytes", "unready target lost the source claim");
     bool checked = false; remove(normal, [&] { checked = true; });
-    require(checked && replot_claim_missing(normal.roots[0], normal.plots[0], job, 0, true),
+    require(checked && missing(normal),
         "retirement missed its live gate or durable deletion");
 
     auto reused = fixture(root, "reused-public-name"); (void)take(reused);
-    write(source(reused), "unrelated new source"); remove(reused);
-    require(!replot_claim_missing(reused.roots[0], reused.plots[0], job, 0, true) && !fs::exists(claim(reused)) &&
+    write(source(reused), "unrelated new source");
+    rejects([&] { remove(reused); }, "a new public file was credited as an absent source");
+    require(!missing(reused) && !fs::exists(claim(reused)) &&
         read(source(reused)) == "unrelated new source", "retirement credited a reused public name or changed its contents");
+
+    auto removed = fixture(root, "unconfirmed-unlink"); (void)take(removed);
+    unlink_replot_claim(removed.roots[0], removed.plots[0], job, 0, binding(removed), {}, [] {});
+    auto const directory = claim(removed).parent_path(), saved = directory.parent_path() / "original-claims";
+#ifdef GROW_TEST_WRAP_FSYNC
+    require(!file_io::inspect_link(directory, &failed_directory.emplace()), "cannot bind private directory fault");
+    rejects([&] { confirm(removed); }, "failed unlink barrier confirmed retirement");
+#endif
+    fs::rename(directory, saved);
+    rejects([&] { confirm(removed); }, "missing private directory confirmed a pending unlink");
+    protect(directory);
+    rejects([&] { confirm(removed); }, "new empty private directory confirmed an old unlink");
+    fs::remove(directory); fs::rename(saved, directory);
+#ifdef GROW_TEST_WRAP_FSYNC
+    rejects([&] { confirm(removed); }, "restoring the original private directory skipped its pending sync");
+    failed_directory.reset();
+#endif
+    confirm(removed);
+    rejects([&] { (void)bind_replot_retirement(removed.roots[0], removed.plots[0], job, 0, {}); },
+        "a journal without directory evidence adopted absent names after unlink");
+    auto rebound = fixture(root, "claim-directory-replaced"); (void)take(rebound);
+    auto const original_directory = claim(rebound).parent_path(), elsewhere = original_directory.parent_path() / "parked-claims";
+    rejects([&] { (void)bind_replot_retirement(rebound.roots[0], rebound.plots[0], job, 0, {}); },
+        "an existing claim acquired retroactive directory evidence");
+    fs::rename(original_directory, elsewhere); protect(original_directory);
+    fs::rename(elsewhere / claim(rebound).filename(), claim(rebound));
+    rejects([&] { (void)take(rebound, true); }, "the reviewed claim in a substituted directory confirmed the original rename");
+    rejects([&] { remove(rebound); }, "the reviewed claim in a substituted directory was deleted");
+    require(read(claim(rebound)) == "reviewed source bytes", "changed private directory lost the reviewed claim");
+    fs::rename(claim(rebound), elsewhere / claim(rebound).filename()); fs::remove(original_directory);
+    fs::rename(elsewhere, original_directory); (void)take(rebound, true); remove(rebound);
+
+    auto shared = fixture(root, "shared-claim-directory"); auto const farm = source(shared).parent_path().parent_path();
+    fs::create_directory(farm / "other"); write(farm / "other" / "second.plot", "second reviewed source");
+    std::array<fs::path, 1> roots{farm}; shared = scan_farm_inventory(roots);
+    auto const& origin = shared.roots[0]; auto const& first = shared.plots.at(0); auto const& second = shared.plots.at(1);
+    auto const left = bind_replot_retirement(origin, first, job, 0, {});
+    auto const right = bind_replot_retirement(origin, second, job, 1, {});
+    require(left != right, "distinct pending source parents shared their retirement binding");
+    rejects([&] { (void)claim_replot_source(origin, first, job, 0, right, {}); }, "one source used another pending source's directory binding");
+    (void)claim_replot_source(origin, second, job, 1, right, {}); (void)claim_replot_source(origin, first, job, 0, left, {});
+    unlink_replot_claim(origin, second, job, 1, right, {}, [] {}); confirm_replot_retirement(origin, second, job, 1, right);
+    unlink_replot_claim(origin, first, job, 0, left, {}, [] {}); confirm_replot_retirement(origin, first, job, 0, left);
 
     auto remounted = fixture(root, "prospective-device-change");
     if (file_io::has_durable_identity(remounted.roots[0].durable) && file_io::has_durable_identity(remounted.plots[0].identity.durable))
@@ -178,8 +254,9 @@ void interrupted(fs::path const& root, fs::path const& self)
     {
         auto inventory = fixture(root, point); auto const catalog = root / (std::string(point) + ".json");
         write(catalog, farm_inventory_text(inventory));
+        auto const saved = binding(inventory);
 #ifdef _WIN32
-        std::wstring command = quote(self.wstring()) + L" --interrupt " + quote(catalog.wstring()) + L" " + quote(file_io::native_path(point).wstring());
+        std::wstring command = quote(self.wstring()) + L" --interrupt " + quote(catalog.wstring()) + L" " + quote(file_io::native_path(point).wstring()) + L" " + quote(file_io::native_path(saved).wstring());
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
         require(::CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process), "cannot start native retirement crash fixture");
         ::CloseHandle(process.hThread); DWORD const waited = ::WaitForSingleObject(process.hProcess, 30000); DWORD status = 0;
@@ -202,9 +279,10 @@ void interrupted(fs::path const& root, fs::path const& self)
 }
 int main(int argc, char** argv)
 {
-    if (argc == 4 && std::string_view(argv[1]) == "--interrupt")
+    if (argc == 5 && std::string_view(argv[1]) == "--interrupt")
     {
         std::ifstream in(file_io::native_path(argv[2]), std::ios::binary); auto inventory = read_farm_inventory(in);
+        saved_bindings.emplace(inventory.roots[0].path, argv[4]);
 #ifdef _WIN32
         require(!::_putenv_s("XCHPLOT2_GROW_FAILPOINT", argv[3]), "cannot inject native retirement interruption");
 #else

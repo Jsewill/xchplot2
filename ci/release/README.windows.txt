@@ -27,9 +27,9 @@ atomics and a supported live free-memory counter for the selected adapter.
 There is no native Windows ARM64 HIP runtime in AMD's SDK.
 
 Windows support is experimental, including GPU plotting. Grouped construction
-rejects sparse, compressed, encrypted and network-backed storage. The x86_64
-background worker can stop after rapid service restarts; check compute service
-status and compute status after restarting. See the command reference below.
+rejects sparse, compressed, encrypted and network-backed storage. After
+restarting a drained background worker, run xchplot2 compute resume to accept
+new tasks.
 Dependency notices are in licenses/.
 
 First Ctrl-C or Ctrl-Break finishes the current plot; a second aborts.

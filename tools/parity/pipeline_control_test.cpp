@@ -5,6 +5,7 @@
 #include "host/MultiGpuShardBufferPool.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/HostPinnedPool.hpp"
+#include "gpu/MatchDispatch.hpp"
 #include "gpu/TwoPhaseScratch.hpp"
 #include "host/Cancel.hpp"
 #include "host/VramBudget.hpp"
@@ -27,6 +28,56 @@ std::atomic<int> calls{0};
 bool deny_host_reserve = false;
 bool device_boundary = false;
 bool consumer_tiny = false, consumer_full_sort = false;
+
+void match_dispatches()
+{
+    using namespace pos2gpu;
+    for (int k = 18; k <= 28; k += 2) {
+        auto const groups = static_cast<uint32_t>((max_pairs_per_section(k, 2) + 255) / 256);
+        for (int strength = 2; supported_plot_strength(k, strength); ++strength) {
+            for (bool level_zero : {false, true}) {
+                std::array<uint32_t, 16> covered{};
+                unsigned launches = 0;
+                // Start and end inside sections, as a sharded caller can.
+                for_t1_match_dispatch(3, 14, groups, strength - 2, level_zero,
+                    [&](uint32_t first, uint32_t end, uint32_t left, uint32_t count) {
+                        assert(3 <= first && first < end && end <= 14);
+                        assert(count && left < groups && count <= groups - left);
+                        if (level_zero) {
+                            auto const work = (uint64_t{end - first} * count) << (strength - 2);
+                            assert(work <= (1u << 19));
+                        }
+                        for (auto bucket = first; bucket < end; ++bucket) {
+                            assert(covered[bucket] == left);
+                            covered[bucket] += count;
+                        }
+                        ++launches;
+                    });
+                for (unsigned bucket = 3; bucket < 14; ++bucket) assert(covered[bucket] == groups);
+                if (!level_zero || (k <= 24 && strength == 2)) assert(launches == 1);
+                if (level_zero && k == 28 && strength == 2) assert(launches == 11);
+
+                // T2/T3 increase the number of buckets with strength and keep
+                // base AES rounds. Their fused kernel always gets a whole L section.
+                auto const limits = match_dispatch_limits(groups, 0, level_zero);
+                assert(limits.left_groups == groups);
+                uint32_t const end = (4u << strength) - 2;
+                uint32_t next = 3;
+                for_match_buckets(next, end, limits.buckets, [&](uint32_t first, uint32_t count) {
+                    assert(first == next && count && count <= end - first && count <= 65535);
+                    if (level_zero) {
+                        assert(uint64_t{count} * groups <= (1u << 19));
+                        if (k == 28) assert(count == 1);
+                    } else {
+                        assert(count == std::min(end - first, 65535u));
+                    }
+                    next += count;
+                });
+                assert(next == end);
+            }
+        }
+    }
+}
 
 void failed_native_frees()
 {
@@ -174,6 +225,7 @@ int main(int argc, char** argv)
         std::this_thread::sleep_for(std::chrono::seconds{15});
         std::_Exit(1);
     }).detach();
+    match_dispatches();
     failed_native_frees();
     shard_pool_failures();
     std::vector<GpuPipelineConfig> configs(5);

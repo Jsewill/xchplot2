@@ -83,6 +83,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - '{CMakeLists.txt,build.rs}'
               - 'cmake/{TargetSelection,CudaArchitectures,AdaptiveCppDependencies}.cmake'
+              - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
               - 'scripts/build-container.sh'
               - 'scripts/install-deps.sh'
               - 'scripts/test/vram-tiers.sh'
@@ -91,6 +92,7 @@ jobs:
               - 'contrib/pos2-pr118/group-benchmark.py'
             gpu-harness:
               - '.github/workflows/ci.yml'
+              - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
               - 'scripts/test/{gpu-ci,gpu-ci-test,release,vram-tiers}.py'
             group:
               - '.github/workflows/ci.yml'

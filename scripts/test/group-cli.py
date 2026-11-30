@@ -51,9 +51,13 @@ def replot_rpc_fixture(args):
             # Omit the mapped object from a late registry reply after the
             # controller has durably authorized this specific retirement.
             journal = private_record(source.parent, "grow-replot.plan")
-            state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
-            trigger = (published and endpoint == "get_plots" and journal.is_file() and
-                       farming_plan_rows(journal.read_bytes())[3].strip() == state)
+            trigger = False
+            if published and endpoint == "get_plots" and journal.is_file():
+                rows = farming_plan_rows(journal.read_bytes())
+                state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
+                # Version 7 binds both pending states to the original directories.
+                binding = rb' "[0-9a-f]{64}"' if rows[0] == b"ordinary-group-replot-journal-v7\n" else b""
+                trigger = re.fullmatch(state + binding, rows[3].rstrip(b"\n")) is not None
         if trigger:
             old_root = Path(mutation["root"])
             old_fixture = old_root / "fixture.json"
@@ -1851,6 +1855,10 @@ def check(binary, root, reference=None, suite="all"):
     legacy += b"".join(struct.pack(">Q", first_table + 8 * i) for i in range(10)) + bytes(128)
     (inventory_root / "legacy with spaces.plot").write_bytes(legacy)
     (inventory_root / "nested" / "unknown.plot2").write_bytes(b"unknown container")
+    for name in (".xchplot2-work-42", ".xchplot2-index-1rJ2k3"):
+        private = inventory_root / name
+        private.mkdir()
+        (private / "private.plot").write_bytes(legacy)
     inventory_before = snapshot(inventory_root)
     inventory_file = root / "inventory.plan"
     inventory_text = run("plan", "--inventory", inventory_root, "-M", "128M",
@@ -2436,7 +2444,8 @@ def check(binary, root, reference=None, suite="all"):
         manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2-grouped {group} {memo} "
                             f"{json.dumps(str(directory), ensure_ascii=False)} {target.name} {count}\n", encoding="utf-8")
         run(*external, point=point, code=86)
-        work = directory / ".xchplot2-work" / target.name
+        index, = directory.glob(".xchplot2-work-*")
+        work = index / target.name
         assert not target.exists() and (work / "group.partial").is_file()
         if point == "external-handoff-retired":
             assert len(list((work / "retired").iterdir())) == 1
@@ -3306,7 +3315,8 @@ def check_replot(binary, root, reference=None):
         if phase is not None:
             assert rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n",
                                b"ordinary-group-replot-journal-v3\n", b"ordinary-group-replot-journal-v4\n",
-                               b"ordinary-group-replot-journal-v5\n", b"ordinary-group-replot-journal-v6\n")
+                               b"ordinary-group-replot-journal-v5\n", b"ordinary-group-replot-journal-v6\n",
+                               b"ordinary-group-replot-journal-v7\n")
             if rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n"):
                 return "stamp"
             identities = dict(zip(("verified_stage", "published", "ready"), rows[8:11]))
@@ -4358,7 +4368,7 @@ def check_replot(binary, root, reference=None):
     if sync_probe:
         claim, = farm.glob(".xchplot2-retire-*/source-*")
         failed = run(*execute, code=2, sync_fault=(claim.parent, claim))
-        assert "cannot sync retirement claim" in failed.stderr and digest(claim) == source_hash, failed
+        assert "sync retirement claim" in failed.stderr and digest(claim) == source_hash, failed
     run(*execute, point="replot-retirement-claimed", code=86)
     claimed_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
     assert claimed_status["active_sources"][0]["current_native_observation"] == "exact-claimed-object-present"
@@ -4412,6 +4422,18 @@ def check_replot(binary, root, reference=None):
             status = json.loads(run(*reviewed_status).stdout)
             assert status["journal_digest"] == before["journal_digest"] and status["completed_retirements"] == 0
             assert digest(final) == replacement_hash
+        parked = directory / "original private retirement directory"
+        claim.parent.rename(parked)
+        try:
+            claim.parent.mkdir(mode=0o700)
+            failed = run(*execute, code=2)
+            assert "private claim directory changed" in failed.stderr, failed
+            status = json.loads(run(*reviewed_status, code=2).stdout)
+            assert status["journal_digest"] == before["journal_digest"] and status["completed_retirements"] == 0
+            assert digest(final) == replacement_hash
+        finally:
+            claim.parent.rmdir()
+            parked.rename(claim.parent)
     else:
         run(*execute, point="replot-source-unlinked", code=86)
     for point in ("replot-receipt-synced", "replot-handoff-all-staged",
@@ -4779,7 +4801,11 @@ def check_replot(binary, root, reference=None):
             assert (target / "source-mutated").read_text(encoding="utf-8") == change
             failure = (refused.stdout + refused.stderr).lower()
             if change == "replacement":
-                assert list(guarded_farm.glob("*.saved")) and not list(guarded_farm.glob("*.gplot")), failure
+                replacement = Path(planned["batches"][0]["path"])
+                assert replacement.with_suffix(".saved").is_file() and not list(guarded_farm.glob("*.gplot")), failure
+                assert f"expected regular file: {replacement}" in refused.stderr, failure
+                status = json.loads(run("plan", "--status", "--from-plan", guarded_review, "--json", code=2).stdout)
+                assert status["completed_retirements"] == 0, status
             else:
                 assert "reader" in failure or "scope" in failure, failure
             claims = list(guarded_farm.glob(".xchplot2-retire-*/source-*"))
@@ -4996,6 +5022,17 @@ def check_replot(binary, root, reference=None):
     debt_status = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
     assert debt_status["outstanding_predelete_bytes"] == structural_credit and debt_status["active_full_proof_validated"] is None
     assert snapshot(structural_farm) == debt_before, "structural predelete status changed recovery state"
+    private_dir, = structural_farm.glob(".xchplot2-retire-*")
+    parked = directory / "predelete private retirement directory"
+    private_dir.rename(parked)
+    try:
+        refused = run("fill", structural_review, *options, code=2)
+        assert not structural_final.exists(), refused
+        status = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json", code=2).stdout)
+        assert status["journal_digest"] == debt_status["journal_digest"] and status["completed_retirements"] == 0
+        assert status["outstanding_predelete_bytes"] == structural_credit
+    finally:
+        parked.rename(private_dir)
     run("fill", structural_review, *options, point="replot-replacement-verified", code=86)
     verified = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
     assert verified["active_verified_stage"] and verified["active_full_proof_validated"] is False

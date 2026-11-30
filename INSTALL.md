@@ -21,9 +21,11 @@ CUDA build, use the [`cuda-only` installation guide](https://github.com/Jsewill/
 
 ## Binary archives
 
-The v0.14.1 release archives predate the grouped plotting and shared-compute
-commands on `main`. Build from source using the [native](#native-install),
-[container](#container) or [Windows](#windows) instructions for those features.
+Grouped plotting, `plan`, `fill` and shared compute are included in the SYCL
+archives starting with 0.15.0. Choose the archive for your operating system
+and CPU architecture. You can also build from `main` using the
+[native Linux](#native-install), [container](#container) or [Windows](#windows)
+instructions.
 
 Download the combined Linux x86-64 or ARM64 `sycl.tar.gz` archive
 and its `.sha256` file from [GitHub Releases](https://github.com/Jsewill/xchplot2/releases).
