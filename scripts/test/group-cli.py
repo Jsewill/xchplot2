@@ -1900,7 +1900,7 @@ def check(binary, root, reference=None, suite="all"):
         resumed = forecast_rows("fill", "--resume", directory, *forecast_args)[-1]
         assert resumed["new_durable_members"] == 0 and resumed["inherited_members"] == 2
     for subcommand in [("plan",), ("plot",), ("fill",), ("status",), ("pause",), ("drain",), ("resume",), ("retire",), ("grow",), ("batch",),
-                       ("bench",), ("test",), ("verify",), ("devices",), ("parity-check",),
+                       ("bench",), ("test",), ("verify",), ("devices",), ("parity-check",), ("completions",),
                        ("compute",), ("compute", "broker"), ("compute", "join"),
                        *(("compute", command) for command in ("create", "invite", "leave", "plotting", "configure", "status"))]:
         assert "Usage:" in run(*subcommand, "--help").stdout + (root / f"{counter:03d}.log").read_text(encoding="utf-8")
