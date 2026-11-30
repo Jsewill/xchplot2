@@ -773,18 +773,27 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
     return run_gpu_pipeline_impl(cfg, pool, 0, nullptr, &output);
 }
 
-size_t GpuWriterWindow::bytes_for(int k)
+size_t GpuWriterWindow::bytes_for(int k, StreamingTier tier)
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
+#ifdef _WIN32
+    // These tiers keep additional large HIP host allocations live. On Navi 22
+    // two registered k28 writer slots can exhaust the driver's pinning budget.
+    if (tier == StreamingTier::Plain || tier == StreamingTier::Compact) return 0;
+#else
+    (void)tier;
+#endif
     // k28 is the only supported shape with a full fragment table above 2 GiB.
     // AdaptiveCpp exposes HIP's gcnArchName as the SYCL device version.
     if (k == 28) {
         auto const device = sycl_backend::queue().get_device();
+#ifdef __linux__
         // A single k28 drain into a multi-GiB pinned slot can reset the
         // discrete Level Zero engine. Use the bounded registered window and
         // let the CPU own the complete output slot.
         if (device.get_backend() == sycl::backend::level_zero &&
             !device.get_info<sycl::info::device::host_unified_memory>()) return GpuFragmentSink::window_bytes;
+#endif
         if (device.get_backend() == sycl::backend::hip) {
             auto const arch = device.get_info<sycl::info::device::version>();
             if (arch == "gfx1031" || arch.starts_with("gfx1031:"))
@@ -793,6 +802,7 @@ size_t GpuWriterWindow::bytes_for(int k)
     }
 #else
     (void)k;
+    (void)tier;
 #endif
     return 0;
 }
@@ -830,7 +840,7 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
     // flags. Other CUDA errors propagate.
     try {
         GpuBufferPool pool(cfg.k, cfg.strength, cfg.testnet);
-        if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k))
+        if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, StreamingTier::Plain))
             return generate_pageable_once(cfg, &pool, {}, bytes);
         GpuPipelineResult r = run_gpu_pipeline(cfg, pool, /*pinned_index=*/0);
         // Pool (and its pinned buffer) is about to be destroyed, so
@@ -918,7 +928,7 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
     auto const tier = automatic_streaming_tier(cfg.k, cfg.strength, mem.free_bytes);
     scratch.set_tier(tier);
     scratch.twophase_budget_bytes = cfg.twophase_budget_bytes;
-    if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k))
+    if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, tier))
         return generate_pageable_once(cfg, nullptr, scratch, bytes);
     return run_gpu_pipeline_streaming_impl(cfg, /*pinned_dst=*/nullptr,
                                                 /*pinned_capacity=*/0,
@@ -3510,10 +3520,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     uint32_t* d_AB_vals = nullptr;
     uint32_t* d_CD_keys = nullptr;
     uint32_t* d_CD_vals = nullptr;
-    uint32_t* h_AB_keys = nullptr;
-    uint32_t* h_AB_vals = nullptr;
-    uint32_t* h_CD_keys = nullptr;
-    uint32_t* h_CD_vals = nullptr;
 
     if (!t1_match_sliced) {
         s_malloc(stats, d_AB_keys, ab_count * sizeof(uint32_t), "d_t2_AB_keys");
@@ -3537,8 +3543,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_keys_out);
         s_free(stats, d_vals_out);
     } else {
-        // AB merge: read USM-host slices, write device d_AB. Then D2H
-        // to USM-host and free device.
+        // Each merge finishes reading its two host tiles before returning.
+        // Park its output in those consumed ranges and keep the other pair intact.
         s_malloc(stats, d_AB_keys, ab_count * sizeof(uint32_t), "d_t2_AB_keys");
         s_malloc(stats, d_AB_vals, ab_count * sizeof(uint32_t), "d_t2_AB_vals");
         if (ab_count > 0) {
@@ -3546,21 +3552,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 h_keys + t2_tile_off[0], h_vals + t2_tile_off[0], t2_tile_n[0],
                 h_keys + t2_tile_off[1], h_vals + t2_tile_off[1], t2_tile_n[1],
                 d_AB_keys, d_AB_vals, ab_count, q);
-        }
-        h_AB_keys = s_malloc_host<uint32_t>(stats, ab_count * sizeof(uint32_t), "h_AB_keys", q);
-        h_AB_vals = s_malloc_host<uint32_t>(stats, ab_count * sizeof(uint32_t), "h_AB_vals", q);
-        if (ab_count > 0) {
-            // Wait both — the s_free below releases these copies' SOURCE
-            // buffers, so an un-waited copy is a use-after-free.
-            auto e_abk = copy_table(h_AB_keys, d_AB_keys, ab_count);
-            auto e_abv = copy_table(h_AB_vals, d_AB_vals, ab_count);
+            auto e_abk = copy_table(h_keys, d_AB_keys, ab_count);
+            auto e_abv = copy_table(h_vals, d_AB_vals, ab_count);
             e_abk.wait();
             e_abv.wait();
         }
         s_free(stats, d_AB_vals);
         s_free(stats, d_AB_keys);
 
-        // CD merge: same shape.
         s_malloc(stats, d_CD_keys, cd_count * sizeof(uint32_t), "d_t2_CD_keys");
         s_malloc(stats, d_CD_vals, cd_count * sizeof(uint32_t), "d_t2_CD_vals");
         if (cd_count > 0) {
@@ -3568,26 +3567,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 h_keys + t2_tile_off[2], h_vals + t2_tile_off[2], t2_tile_n[2],
                 h_keys + t2_tile_off[3], h_vals + t2_tile_off[3], t2_tile_n[3],
                 d_CD_keys, d_CD_vals, cd_count, q);
-        }
-        h_CD_keys = s_malloc_host<uint32_t>(stats, cd_count * sizeof(uint32_t), "h_CD_keys", q);
-        h_CD_vals = s_malloc_host<uint32_t>(stats, cd_count * sizeof(uint32_t), "h_CD_vals", q);
-        if (cd_count > 0) {
-            // Wait both — s_free below frees the sources (see AB above).
-            auto e_cdk = copy_table(h_CD_keys, d_CD_keys, cd_count);
-            auto e_cdv = copy_table(h_CD_vals, d_CD_vals, cd_count);
+            auto e_cdk = copy_table(h_keys + ab_count, d_CD_keys, cd_count);
+            auto e_cdv = copy_table(h_vals + ab_count, d_CD_vals, cd_count);
             e_cdk.wait();
             e_cdv.wait();
         }
         s_free(stats, d_CD_vals);
         s_free(stats, d_CD_keys);
-
-        // h_keys + h_vals consumed by AB/CD merges — free.
-        if (!scratch.pool) {
-            s_free_host(stats, h_keys, q);
-            s_free_host(stats, h_vals, q);
-        }
-        h_keys = nullptr;
-        h_vals = nullptr;
     }
 
     // d_t2_keys_merged: merged sorted MI for T3 (declared at function top).
@@ -3606,15 +3592,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_CD_keys);
         s_free(stats, d_CD_vals);
     } else {
-        // Final merge from USM-host inputs into device outputs.
         launch_merge_pairs_stable_2way_u32_u32(
-            h_AB_keys, h_AB_vals, ab_count,
-            h_CD_keys, h_CD_vals, cd_count,
+            h_keys, h_vals, ab_count,
+            h_keys + ab_count, h_vals + ab_count, cd_count,
             d_t2_keys_merged, d_merged_vals, t2_count, q);
-        s_free_host(stats, h_AB_keys, q); h_AB_keys = nullptr;
-        s_free_host(stats, h_AB_vals, q); h_AB_vals = nullptr;
-        s_free_host(stats, h_CD_keys, q); h_CD_keys = nullptr;
-        s_free_host(stats, h_CD_vals, q); h_CD_vals = nullptr;
+        if (!scratch.pool) {
+            s_free_host(stats, h_keys, q);
+            s_free_host(stats, h_vals, q);
+        }
+        h_keys = nullptr;
+        h_vals = nullptr;
     }
 
     // Stage 4c (compact only): d_t2_keys_merged is not consumed by the

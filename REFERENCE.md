@@ -3813,6 +3813,12 @@ common commands and options; use this reference for the complete command guide.
   installation guide describes the driver workaround for an `amdgpu`
   `SDMA0` page fault. [RX 6700 XT on Linux](INSTALL.md#radeon-rx-6700-xt-on-linux)
 
+- **Radeon RX 6700 XT on Windows**. At k=28 the Minimal, Pinned and Tiny
+  tiers use a 64 MiB pinned transfer window and keep the writer slots in
+  pageable RAM. If HIP reports a host allocation failure (`hipHostMalloc`)
+  while Windows still shows free RAM, retry with `--drain-slots 1` to
+  reduce the writer's memory use.
+
 - **Hybrid hosts (NVIDIA + AMD/Intel on the same box)**: a single
   binary handles all visible GPUs. `xchplot2 plot --devices gpu`
   spawns a worker per GPU (use `--devices all` to also add a CPU

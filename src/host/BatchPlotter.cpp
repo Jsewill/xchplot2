@@ -1749,7 +1749,7 @@ BatchResult run_batch_slice(PendingPlots entries,
     // once instead of per plot is a significant win on long batches.
     uint64_t* stream_pinned[GpuBufferPool::kNumPinnedBuffers] = {};
     size_t    stream_pinned_cap = 0;
-    auto const writer_window_bytes = GpuWriterWindow::bytes_for(pool_k);
+    auto writer_window_bytes = GpuWriterWindow::bytes_for(pool_k, StreamingTier::Plain);
     std::optional<GpuWriterWindow> writer_window;
     std::array<std::vector<uint64_t>, GpuBufferPool::kNumPinnedBuffers> pageable_slots;
     // B1 (host-RAM disk-offload): how many of those rotating slots this run
@@ -1886,6 +1886,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             using Tier = StreamingTier;
             auto const auto_tier = automatic_streaming_tier(pool_k, pool_strength, mem.free_bytes);
             auto const tier = requested_tier.value_or(auto_tier);
+            writer_window_bytes = GpuWriterWindow::bytes_for(pool_k, tier);
 
             auto tier_name = [](Tier t) -> char const* {
                 return t == Tier::Plain   ? "plain"
@@ -1920,7 +1921,8 @@ BatchResult run_batch_slice(PendingPlots entries,
             // allocation is the mechanism that actually keeps the host alive;
             // this exists to fail before the setup cost rather than during it.
             auto const configured_host_need = [&](Tier which) {
-                auto const pin = tier_host_inputs(pool_k, pool_strength, which, writer_window_bytes);
+                auto const pin = tier_host_inputs(pool_k, pool_strength, which,
+                                                  GpuWriterWindow::bytes_for(pool_k, which));
                 return host_bytes_with_drain_slots(pin.host_required, pin.cap_entries, pin.baseline_slots, pin.pinned_slots);
             };
             uint64_t const host_required = configured_host_need(tier);
@@ -3557,7 +3559,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
             auto const chosen = requested ? *requested : pool_fits ? StreamingTier::Plain :
                 automatic_streaming_tier(k, strength, mem.free_bytes);
-            auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k));
+            auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k, chosen));
             if (!pool_fits && !opts.has_max_host_ram && !opts.auto_host_ram_spill)
                 pin.budget = UINT64_MAX; // streaming workers cannot spill to reach the floor
             host_floors[id] = plan_host_ram_spill(pin).resident;

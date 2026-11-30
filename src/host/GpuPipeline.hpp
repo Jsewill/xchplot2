@@ -552,7 +552,7 @@ void      streaming_free_pinned_uint32(uint32_t* ptr);
 // A single GPU producer shares this pinned transfer window across all slots.
 class GpuWriterWindow {
 public:
-    static size_t bytes_for(int k);
+    static size_t bytes_for(int k, StreamingTier tier);
     explicit GpuWriterWindow(size_t bytes);
     GpuPipelineResult generate(GpuPipelineConfig const&, GpuBufferPool*,
                                StreamingPinnedScratch const&, std::vector<uint64_t>& slot);
