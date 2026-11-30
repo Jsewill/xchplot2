@@ -330,7 +330,9 @@ runtime = str(Path(os.environ["CI_CALLS"]).parent / "lib")
 assert os.environ["LD_LIBRARY_PATH"].split(os.pathsep)[0] == runtime
 with open(os.environ["CI_CALLS"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
-if failure == kind:
+host_cap_case = (kind == "batch" and "--max-host-ram" in sys.argv
+                 and sys.argv[sys.argv.index("--max-host-ram") + 1] == "1M")
+if failure == kind and not host_cap_case:
     sys.exit(17)
 if kind == "bench" and failure in ("boundary-runtime", "daily", "daily-second-proof"):
     reject = sys.argv[sys.argv.index("-n") + 1] == "1"
@@ -375,6 +377,12 @@ if kind == "batch":
         sys.exit(0)
     if failure == "correctness":
         assert int(sys.argv[sys.argv.index("--max-vram") + 1].removesuffix("M")) > 0
+    if host_cap_case:
+        assert sys.argv[sys.argv.index("--tier") + 1] == "tiny"
+        budget = 2 if failure == "wrong-host-budget" else 1
+        print(f"tier tiny at k={row[0]} needs at least 16777216 bytes (16.00 MiB) of host RAM")
+        print(f"The host RAM budget for this worker is {budget << 20} bytes ({budget}.00 MiB)")
+        sys.exit(2)
     if "--temp-dir" in sys.argv and Path(sys.argv[sys.argv.index("--temp-dir") + 1]).is_file():
         if sys.argv[sys.argv.index("--max-host-ram") + 1] == "min":
             print("unrelated failure" if failure == "spill-rejection" else "no spill file can be created")
@@ -441,6 +449,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("daily-second-proof", "group-mixed-k28-s3-proofs-proof-count", "RuntimeError", None),
              ("daily", "complete", None, None),
              ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
+             ("wrong-host-budget", "tiny-host-budget", "RuntimeError", None),
              ("spill-rejection", "index-collection-max-tiny-unusable-spill", "RuntimeError", None),
              ("none", "complete", None, None),
              ("opencl", "complete", None, None),
@@ -511,7 +520,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             if failure == "group-low-budget":
                 assert any(sample["stage"] == "cpu-reference" and sample["max_host_ram"] == "1G" for sample in samples)
                 budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
-                assert set(budgets) == {"1G", "min"}
+                assert set(budgets) == {"1G", "min", "1M"}
             mixed_shapes = [(18, 2), (18, 3), (20, 3)] if suite == "quick" else [(28, 2), (28, 3)]
             standalone = [call for call in calls if call[0] == "test" and "--gpu-all" in call]
             assert len(standalone) == int(suite == "correctness")
@@ -524,7 +533,9 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = 9 * len(vectors)  # Five tiers, four with a spill case.
             device_batches = sum(call[0] == "batch" and "--cpu-workers" not in call for call in calls)
-            assert device_batches == tier_runs + 2 + (3 if group_ran else 0)
+            host_cap_checks = int(suite in ("quick", "correctness"))
+            assert sum(sample["stage"] == "tiny-host-budget" for sample in samples) == host_cap_checks
+            assert device_batches == tier_runs + 2 + host_cap_checks + (3 if group_ran else 0)
             assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + int(group_ran) + len(standalone)
             assert summary["mixed_groups"]["rows"] == [dict(k=k, strength=s, full_proofs_validated=2)
                                                        for k, s in mixed_shapes]

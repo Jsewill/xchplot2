@@ -46,14 +46,12 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <map>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
-#include <sstream>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -2025,25 +2023,17 @@ BatchResult run_batch_slice(PendingPlots entries,
                 // the per-table fallocate be the backstop, rather than
                 // refusing a spill that would have worked.
                 if (avail != 0 && avail < need) {
-                    std::string const detail =
-                        " needs ~" + std::to_string(to_gib(need)).substr(0, 5) +
-                        " GiB in the temp dir '" + spill_dir + "' but only ~" +
-                        std::to_string(to_gib(avail)).substr(0, 5) +
-                        " GiB is free";
+                    auto const detail = "needs " + fmt_alloc_bytes(need) +
+                                        " of free space and has " + fmt_alloc_bytes(avail);
                     if (spill_auto) {
                         auto_blocked_bad_dir = true;
                         auto_ram_dir         = spill_dir;
-                        auto_dir_problem     =
-                            "not enough free space (needs ~" +
-                            std::to_string(to_gib(need)).substr(0, 5) +
-                            " GiB, has ~" +
-                            std::to_string(to_gib(avail)).substr(0, 5) + " GiB)";
+                        auto_dir_problem     = detail;
                         return false;
                     } else {
                         throw std::runtime_error(
-                            log_prefix + " the host-RAM spill for tier " +
-                            tier_name(tier) + " at k=" +
-                            std::to_string(pool_k) + detail +
+                            log_prefix + " temp dir '" + spill_dir + "' for tier " +
+                            tier_name(tier) + " at k=" + std::to_string(pool_k) + " " + detail +
                             ". Set --temp-dir to a directory on a "
                             "filesystem with more room, free space there, or "
                             "raise --max-host-ram so fewer tables spill.");
@@ -2119,18 +2109,21 @@ BatchResult run_batch_slice(PendingPlots entries,
                         auto_unreachable = true;
                         auto_floor_bytes = floor_bytes;
                     } else {
-                        std::ostringstream message;
-                        message << log_prefix << " --max-host-ram " << std::fixed << std::setprecision(2);
-                        if (opts.max_host_ram) message << to_gib(opts.max_host_ram) << " GiB";
-                        else message << "min";
-                        message << " leaves " << to_gib(B ? B : usable_host)
-                                << " GiB available to this worker after reservations. Tier " << tier_name(tier)
-                                << " at k=" << pool_k << " needs at least " << to_gib(floor_bytes)
-                                << " GiB with every routable table spilled. ";
-                        if (opts.max_host_ram && opts.max_host_ram < usable_host) message << "Raise --max-host-ram";
-                        else message << "Free host RAM";
-                        message << " or choose a tier that uses less host RAM.";
-                        throw std::runtime_error(message.str());
+                        auto const worker_budget = B ? B : usable_host;
+                        std::string message = log_prefix + " tier " + tier_name(tier) + " at k=" +
+                            std::to_string(pool_k) + " needs at least " + fmt_alloc_bytes(floor_bytes) +
+                            " of host RAM with every routable table spilled. The host RAM budget for this worker is " +
+                            fmt_alloc_bytes(worker_budget) + " after reservations (--max-host-ram";
+                        if (!opts.max_host_ram) message += " min";
+                        else if (opts.max_host_ram != worker_budget) message += " " + fmt_alloc_bytes(opts.max_host_ram);
+                        message += "). ";
+                        if (opts.max_host_ram && opts.max_host_ram < floor_bytes) {
+                            message += "Raise --max-host-ram";
+                            if (usable_host < floor_bytes) message += " and free host RAM";
+                        } else {
+                            message += "Free host RAM";
+                        }
+                        throw std::runtime_error(message + " or choose a tier that uses less host RAM.");
                     }
                 }
 
@@ -2142,10 +2135,7 @@ BatchResult run_batch_slice(PendingPlots entries,
 
                 if (do_spill) {
                     stream_scratch.spill = plan;
-                    char budget_label[32];
-                    if (B == 0) std::snprintf(budget_label, sizeof(budget_label), "min");
-                    else        std::snprintf(budget_label, sizeof(budget_label),
-                                              "%.2f GiB", to_gib(B));
+                    auto const budget_label = B ? fmt_alloc_bytes(B) : "min";
                     std::string spilled;
                     if (plan.h_t1_meta)  spilled += " h_t1_meta";
                     if (plan.h_t3)       spilled += " h_t3";
@@ -2168,7 +2158,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                         "host peak ~%.2f GiB%s (routable floor ~%.2f GiB); "
                         "~%.1f GiB/plot of temp-dir traffic, ~%.1f GiB of it "
                         "writes\n",
-                        log_prefix.c_str(), spill_auto ? "automatic " : "", budget_label, tier_name(tier), pool_k,
+                        log_prefix.c_str(), spill_auto ? "automatic " : "", budget_label.c_str(), tier_name(tier), pool_k,
                         GpuBufferPool::kNumPinnedBuffers, num_pinned_slots,
                         num_pinned_slots == 1 ? "" : "s", to_gib(drain_freed),
                         spilled.c_str(),
@@ -2222,34 +2212,17 @@ BatchResult run_batch_slice(PendingPlots entries,
                 } else if (auto_unreachable) {
                     why = " Automatic disk-offload cannot close this gap. With every routable "
                           "table spilled at the minimum allowed D2H drain depth, tier " + std::string(tier_name(tier)) +
-                          " still needs ~" +
-                          std::to_string(to_gib(auto_floor_bytes)).substr(0, 5) +
-                          " GiB.";
+                          " still needs " + fmt_alloc_bytes(auto_floor_bytes) + ".";
                 } else if (!opts.auto_host_ram_spill) {
-                    why = " Automatic disk-offload could have run this; it is "
-                          "off because --no-auto-spill "
-                          "is set.";
+                    why = " Automatic disk-offload is disabled by --no-auto-spill.";
                 }
                 throw std::runtime_error(
-                    log_prefix + " tier " + tier_name(tier) + " needs ~" +
-                    std::to_string(to_gib(host_required)).substr(0, 5) +
-                    " GiB of HOST RAM at k=" + std::to_string(pool_k) +
-                    " plus a " +
-                    std::to_string(to_gib(host_reserve)).substr(0, 5) +
-                    " GiB reserve; host reports " +
-                    std::to_string(to_gib(host_free)).substr(0, 5) +
-                    " GiB available of " +
-                    std::to_string(to_gib(host_total)).substr(0, 5) +
-                    " GiB total. This is host memory, not VRAM — and a LOWER "
-                    "--tier costs MORE of it, not less: plain needs the least "
-                    "(~" +
-                    std::to_string(to_gib(configured_host_need(Tier::Plain))).substr(0, 5) +
-                    " GiB), tiny the most (~" +
-                    std::to_string(to_gib(configured_host_need(Tier::Tiny))).substr(0, 5) +
-                    " GiB). The requirement is fixed for PoS2's k=28." + why +
-                    " Otherwise close what else is holding RAM, or plot on a "
-                    "host with more. (--reserve-ram tunes the "
-                    "reserve.)");
+                    log_prefix + " tier " + tier_name(tier) + " at k=" + std::to_string(pool_k) +
+                    " needs " + fmt_alloc_bytes(host_required) + " of host RAM. The host RAM budget for this worker is " +
+                    fmt_alloc_bytes(usable_host) + " after reservations. The host reports " + fmt_alloc_bytes(host_free) +
+                    " available of " + fmt_alloc_bytes(host_total) + " with a reserve of " + fmt_alloc_bytes(host_reserve) +
+                    ". Plain needs " + fmt_alloc_bytes(configured_host_need(Tier::Plain)) + " and Tiny needs " +
+                    fmt_alloc_bytes(configured_host_need(Tier::Tiny)) + "." + why + " Free host RAM or adjust --reserve-ram.");
             }
 
             // Two-phase match candidate scratch (see SyclBackend.hpp): grant

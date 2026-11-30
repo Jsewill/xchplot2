@@ -3774,15 +3774,14 @@ common commands and options; use this reference for the complete command guide.
   otherwise). Use the printed `[N]` index with `--devices N` for
   `plot` / `batch`.
 
-- **"tier X needs ~N GiB of HOST RAM"**, or the plotter is
-  OOM-killed mid-batch: this is host memory, not VRAM, and a *lower*
-  `--tier` costs **more** of it, not less — the ladder buys VRAM with
-  host RAM. Do not respond by forcing a smaller tier. Either give the
-  spill a real disk (`--temp-dir /mnt/nvme/...`, and note `/tmp` is
-  usually tmpfs, which is refused), or free host RAM. The error names
-  the floor the spill can reach, so if it says the gap cannot be
-  closed, the box genuinely needs more RAM for that card. See [Host RAM
-  and disk-offload](#host-ram-and-disk-offload).
+- **A GPU tier exceeds the worker's host RAM budget.** The error shows
+  the tier's requirement and the budget left after reservations. Raise
+  `--max-host-ram` if it limits the worker, or free host RAM if the
+  machine is short. Tiers that fit smaller GPUs can need more host RAM.
+  If spilling can cover the shortfall, select a writable disk-backed
+  directory with `--temp-dir`. The error also reports when the tier
+  still needs more RAM with every eligible table spilled. [Host RAM and
+  disk-offload](#host-ram-and-disk-offload)
 
 - **Integrated Intel Level Zero plotting** can produce invalid plots.
   Automatic plotting and compute offers skip this backend on integrated Intel
