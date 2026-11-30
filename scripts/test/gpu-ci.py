@@ -504,6 +504,14 @@ def main():
                                 command += ["--gpu-trace", "on"]
                             if args.suite in ("correctness", "vram"):
                                 command += ["--max-vram", f"{caps[tier]}M"]
+                            if label == "tiny" and args.suite in ("quick", "correctness"):
+                                run("tiny-host-budget", [*command, "--max-host-ram", "1M"], env, cwd=work,
+                                    expect_error=f"The host RAM budget for this worker is {MIB} bytes (1.00 MiB)")
+                                trace = (logs / "tiny-host-budget.log").read_text(encoding="utf-8", errors="replace")
+                                floor = re.search(r"^\s*tiny: needs (\d+) bytes \(\d+\.\d{2} MiB\) of host RAM$",
+                                                  trace, re.MULTILINE)
+                                if not floor or int(floor[1]) <= MIB or plot.exists():
+                                    raise RuntimeError("tiny-host-budget: expected host-RAM rejection before plotting")
                             if spill:
                                 command += ["--max-host-ram", "min", "--temp-dir", work]
                             elif vector["name"] == "index-collection-max" and tier == "minimal" and tier in info["spill_tiers"]:

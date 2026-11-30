@@ -1715,6 +1715,7 @@ BatchResult run_batch_slice(PendingPlots entries,
     if (!pool_ptr) {
         auto const free = query_device_memory().free_bytes;
         std::string reasons;
+        uint64_t smallest_host_need = UINT64_MAX;
         for (auto tier : native_tiers) {
             if (requested && *requested != tier) continue;
             auto const peak = streaming_base_peak_bytes(k, tier, strength);
@@ -1723,10 +1724,11 @@ BatchResult run_batch_slice(PendingPlots entries,
             auto const plan = plan_host_ram_spill(input);
             std::string reason;
             if (!vram_fits(free, peak, margin))
-                reason = "needs " + std::to_string(vram_peak_with_margin(peak, margin)) + " bytes of VRAM";
-            else if (!plan.meets_budget || plan.resident > available)
-                reason = "needs " + std::to_string(plan.resident) + " bytes of host RAM";
-            else reason = spill_problem(plan);
+                reason = "needs " + fmt_alloc_bytes(vram_peak_with_margin(peak, margin)) + " of VRAM";
+            else if (!plan.meets_budget || plan.resident > available) {
+                reason = "needs " + fmt_alloc_bytes(plan.resident) + " of host RAM";
+                smallest_host_need = std::min(smallest_host_need, plan.resident);
+            } else reason = spill_problem(plan);
             if (!reason.empty()) {
                 reasons += std::string("\n  ") + native_tier_name(tier) + ": " + reason;
                 continue;
@@ -1744,9 +1746,33 @@ BatchResult run_batch_slice(PendingPlots entries,
                     (unsigned long long)(plan.resident >> 20));
             break;
         }
-        if (!workspace) throw InsufficientVramError(log_prefix + " no CUDA streaming tier fits (" +
-            std::to_string(free) + " VRAM bytes available, " + std::to_string(available) +
-            " host bytes available)" + reasons);
+        if (!workspace) {
+            // A zero planner budget requests maximum spill. The worker still has
+            // its measured headroom and its share of the batch's RAM.
+            auto const worker_budget = budget ? budget : available;
+            bool const cap_limits = worker_budget < available;
+            std::string message = log_prefix + " no CUDA streaming tier fits. The VRAM plotting budget is " +
+                                  fmt_alloc_bytes(free) + ".";
+            if (worker_budget == UINT64_MAX)
+                message += " Host RAM availability for this worker is unknown";
+            else
+                message += " The host RAM budget for this worker is " + fmt_alloc_bytes(worker_budget) +
+                           " after reservations";
+            if (opts.has_max_host_ram) {
+                if (!opts.max_host_ram) message += " (--max-host-ram min)";
+                else if (opts.max_host_ram == worker_budget) message += " (--max-host-ram)";
+                else message += " (--max-host-ram " + fmt_alloc_bytes(opts.max_host_ram) + ")";
+            }
+            message += ".";
+            if (cap_limits && available != UINT64_MAX)
+                message += " Before the cap, this worker has " + fmt_alloc_bytes(available) + " available.";
+            if (smallest_host_need != UINT64_MAX) {
+                if (opts.has_max_host_ram && opts.max_host_ram && opts.max_host_ram < smallest_host_need)
+                    message += " Raise --max-host-ram to allow more host RAM.";
+                if (smallest_host_need > available) message += " Increase the host RAM available to this worker.";
+            }
+            throw InsufficientVramError(message + reasons);
+        }
     }
     if (!opts.quiet && !pool_ptr)
         std::fprintf(stderr, "%s streaming tier: %s (%llu MiB device model, %d output slots)\n",

@@ -329,7 +329,9 @@ runtime = str(Path(os.environ["CI_CALLS"]).parent / "lib")
 assert os.environ["LD_LIBRARY_PATH"].split(os.pathsep)[0] == runtime
 with open(os.environ["CI_CALLS"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
-if failure == kind:
+host_cap_case = (kind == "batch" and "--max-host-ram" in sys.argv
+                 and sys.argv[sys.argv.index("--max-host-ram") + 1] == "1M")
+if failure == kind and not host_cap_case:
     sys.exit(17)
 if kind == "bench" and failure in ("boundary-runtime", "daily", "daily-second-proof"):
     reject = sys.argv[sys.argv.index("-n") + 1] == "1"
@@ -387,6 +389,12 @@ if kind == "batch":
         sys.exit(0)
     if failure == "correctness":
         assert int(sys.argv[sys.argv.index("--max-vram") + 1].removesuffix("M")) > 0
+    if host_cap_case:
+        assert sys.argv[sys.argv.index("--tier") + 1] == "tiny"
+        budget = 2 if failure == "wrong-host-budget" else 1
+        print(f"The host RAM budget for this worker is {budget << 20} bytes ({budget}.00 MiB)")
+        print("  tiny: needs 16777216 bytes (16.00 MiB) of host RAM")
+        sys.exit(2)
     if "--temp-dir" in sys.argv and Path(sys.argv[sys.argv.index("--temp-dir") + 1]).is_file():
         if sys.argv[sys.argv.index("--max-host-ram") + 1] == "min":
             attempted = Path(sys.argv[sys.argv.index("--temp-dir") + 1]) / "xchplot2-spill-XXXXXX"
@@ -455,6 +463,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("daily-second-proof", "group-mixed-k28-s3-proofs-proof-count", "RuntimeError", None),
              ("daily", "complete", None, None),
              ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
+             ("wrong-host-budget", "tiny-host-budget", "RuntimeError", None),
              ("spill-rejection", "index-collection-max-minimal-unusable-spill", "RuntimeError", None),
              ("spill-output", "index-collection-max-minimal-unusable-spill", "RuntimeError", None),
              ("zero-spill", "minimal-disk-parity", "RuntimeError", None),
@@ -523,7 +532,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             if failure == "group-low-budget":
                 assert any(sample["stage"] == "cpu-reference" and sample["max_host_ram"] == "1G" for sample in samples)
                 budgets = [call[call.index("--max-host-ram") + 1] for call in calls if call[0] == "batch"]
-                assert set(budgets) == {"1G", "min"}
+                assert set(budgets) == {"1G", "min", "1M"}
             mixed_shapes = [(18, 2), (18, 3), (20, 3)] if suite == "quick" else [(28, 2), (28, 3)]
             standalone = [call for call in calls if call[0] == "test" and "--gpu-all" in call]
             assert len(standalone) == int(suite == "correctness")
@@ -536,7 +545,9 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = (len(ci["TIERS"]) + len(info["spill_tiers"])) * len(vectors)
             device_batches = sum(call[0] == "batch" and "--cpu-workers" not in call for call in calls)
-            assert device_batches == tier_runs + 2 + (5 if group_ran else 0)
+            host_cap_checks = int(suite in ("quick", "correctness"))
+            assert sum(sample["stage"] == "tiny-host-budget" for sample in samples) == host_cap_checks
+            assert device_batches == tier_runs + 2 + host_cap_checks + (5 if group_ran else 0)
             assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + 2 * int(group_ran) + len(standalone)
             assert summary["mixed_groups"]["rows"] == [dict(k=k, strength=s, full_proofs_validated=2)
                                                        for k, s in mixed_shapes]
@@ -582,6 +593,8 @@ if peak != "missing":
     fake.chmod(0o755)
     floor = f"tiny: needs {138 << 20} bytes of VRAM"
     checks = (("100", "100", floor, True), ("139", "139", floor, False), ("missing", "missing", floor, False),
+              ("formatted", "100", floor.replace("bytes", "bytes (138.00 MiB)"), True),
+              ("over-by-one", "100", f"tiny: needs {(138 << 20) + 1} bytes (138.00 MiB) of VRAM", False),
               ("wrong-tier", "100", floor.replace("tiny", "plain"), False),
               ("lower-floor", "100", f"tiny: needs {137 << 20} bytes of VRAM", False))
     for case, peak, reason, success in checks:
