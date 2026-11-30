@@ -1159,12 +1159,15 @@ inline void require_farming_export_path(std::filesystem::path const& output)
         !name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),
         "export filename is reserved for farming job recovery or outputs");
 }
+inline std::filesystem::path farming_replot_directory(FarmingMetadataDirectory const& metadata, std::string const& job)
+{
+    farm_metadata_detail::require(replot_digest(job), "invalid farming metadata job nonce");
+    return metadata.legacy ? metadata.root / (std::string(farm_metadata_detail::legacy_replot_prefix) + job) : metadata.path / ("replot-" + job);
+}
 inline std::filesystem::path farming_replot_directory(std::filesystem::path const& directory,
     std::string const& job, std::optional<bool> legacy = {})
 {
-    farm_metadata_detail::require(replot_digest(job), "invalid farming metadata job nonce");
-    FarmingMetadataDirectory metadata(directory, legacy);
-    return metadata.legacy ? directory / (std::string(farm_metadata_detail::legacy_replot_prefix) + job) : metadata.path / ("replot-" + job);
+    return farming_replot_directory(FarmingMetadataDirectory(directory, legacy), job);
 }
 struct FarmingReplotDirectory
 {
@@ -1172,13 +1175,13 @@ struct FarmingReplotDirectory
     std::filesystem::path path;
     std::unique_ptr<farm::inventory_detail::RootHandle> pin;
     FarmingReplotDirectory(std::filesystem::path const& root, std::string const& job, bool create,
-        std::optional<bool> legacy = {}) : metadata(root, legacy), path(farming_replot_directory(root, job, metadata.legacy))
+        std::optional<bool> legacy = {}) : metadata(root, legacy), path(farming_replot_directory(metadata, job))
     {
         using namespace farm_metadata_detail;
         if (create)
         {
             metadata.create();
-            path = metadata.legacy ? root / (std::string(legacy_replot_prefix) + job) : metadata.path / ("replot-" + job);
+            path = farming_replot_directory(metadata, job);
             create_directory(metadata.legacy ? *metadata.root_pin : *metadata.private_pin, file_io::path_text(path.filename()));
         }
         if (present(path))
