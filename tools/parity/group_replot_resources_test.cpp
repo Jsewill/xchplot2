@@ -32,13 +32,16 @@ int main() try
         require(waiting, "a missing reviewed GPU became spare compute on another card");
     }
     auto const host = profile_detail::host_name(); auto const cpus = profile_detail::logical_cpus();
+    // A CPU quota limits throughput. The declared phase envelopes cover every
+    // lane on which the controller, solver and retained GPU threads can run.
+    auto const affinity = profile_detail::affinity_cpus();
     require(!host.empty() && cpus, "fixture cannot identify actual execution host/affinity");
     auto const directory = fs::temp_directory_path() / ("xchplot2-replot-resources-" + std::to_string(Clock::now().time_since_epoch().count()));
     fs::create_directory(directory);
     struct Remove { fs::path path; ~Remove() { std::error_code error; fs::remove_all(path, error); } } remove{directory};
     auto const device = storage_device(directory); auto const disk = replot_storage_id(device);
     Profile profile; profile.source = "declared-test-envelopes"; profile.producer = "fixture";
-    Resource cpu; cpu.id = "cpu"; cpu.host = host; cpu.kind = ResourceKind::cpu; cpu.capacity = cpus; cpu.capacity_known = true; cpu.conditional_shared = true;
+    Resource cpu; cpu.id = "cpu"; cpu.host = host; cpu.kind = ResourceKind::cpu; cpu.capacity = affinity; cpu.capacity_known = true; cpu.conditional_shared = true;
     Resource ram; ram.id = "ram"; ram.host = host; ram.kind = ResourceKind::host_memory;
     ram.capacity = profile_detail::available_memory(); ram.capacity_known = true;
     Resource storage; storage.id = disk; storage.host = host; storage.kind = ResourceKind::storage; storage.capacity = 1;
@@ -67,8 +70,8 @@ int main() try
 #endif
     native.construction = {service("cpu"), memory(18 * mib), service(disk), service("controller")};
     native.verification = native.construction; native.supervision = {service("cpu"), memory(10 * mib), service(disk), service("controller")};
-    native.construction[0].required_units = native.supervision[0].required_units = std::min<uint64_t>(cpus, 2);
-    native.verification[0].required_units = std::min<uint64_t>(cpus, (native.verification_cpu_threads ? native.verification_cpu_threads : cpus) + 1);
+    native.construction[0].required_units = native.supervision[0].required_units = std::min<uint64_t>(affinity, 2);
+    native.verification[0].required_units = std::min<uint64_t>(affinity, (native.verification_cpu_threads ? native.verification_cpu_threads : affinity) + 1);
     NativeCohort cohort; cohort.max_members = 2;
     cohort.new_farming = {service("cpu"), memory(mib), service(disk), service("controller")};
     cohort.proof_reserve = cohort.new_farming; native.cohorts = {cohort};
@@ -92,6 +95,17 @@ int main() try
             held += demand.resident_units + demand.transient_units;
         require(held == pos2gpu::ComputeSession::memory_bytes + resolved.pool_codec_ram,
             "automatic setup re-estimated an already resolved codec partition from the remaining owner budget");
+        resolved.pool_broker = "127.0.0.1:18444"; resolved.automatic_compute = true; resolved.pool_codec_ram = 192 * mib;
+        resource_detail::Graph graph(automatic);
+        require(!replot_codec_ram(automatic, graph, resolved), "automatic migration charged a codec without a reviewed encoder");
+        ComputeWorkerEnvelope worker; worker.allowed_kinds = compute_encode; automatic.native.compute_workers.push_back(worker);
+        auto resumed = request; resumed.compute_codec_ram_bytes = replot_codec_ram(automatic, graph, resolved);
+        require(resumed.compute_codec_ram_bytes == 96 * mib && replot_execution_options(resolved, resumed).pool_codec_ram == 96 * mib,
+            "resumed migration exceeded the reviewed codec partition when live RAM grew");
+        resolved.pool_codec_ram = 32 * mib;
+        require(replot_codec_ram(automatic, graph, resolved) == 32 * mib, "reviewed codec partition raised a smaller live allocation");
+        resolved.pool_codec_auto = false; resolved.pool_codec_ram = 192 * mib;
+        require(replot_codec_ram(automatic, graph, resolved) == resolved.pool_codec_ram, "reviewed admission lost an explicit codec request");
     }
     for (bool compute : {false, true}) for (uint64_t lanes : {1, 2, 3, 4, 5, 6, 8})
     {
@@ -724,10 +738,10 @@ int main() try
             !replot_local_resources(adaptive, maximum, 64 * mib, cpus, nullptr, 3).ram_bytes,
             "current allocation mixed an impossible full old farm with a future replacement cohort");
         auto opaque = profile; opaque.native.construction[0].required_units = opaque.native.construction[0].work_us = 0;
-        opaque.native.construction[0].reserved_units = cpus;
+        opaque.native.construction[0].reserved_units = std::min<uint64_t>(affinity, opaque.native.max_cpu_threads + 1);
         auto smaller = request; smaller.adaptive_resources = true;
         auto const native_stage = replot_stage(opaque, smaller, {}, 0, true, false, false);
-        require(native_stage.construction[0].reserved_units == std::min<uint64_t>(cpus, smaller.cpu_threads + 1),
+        require(native_stage.construction[0].reserved_units == std::min<uint64_t>(affinity, smaller.cpu_threads + 1),
             "opaque native executor did not release its unused capped CPU partition");
         require(stage.construction[0].required_units == adaptive.native.construction[0].required_units &&
             stage.construction[0].work_us == adaptive.native.construction[0].work_us,
@@ -738,7 +752,7 @@ int main() try
         require(retained_controller.construction[1].resident_units + retained_controller.construction[1].transient_units ==
             limited_ram.ram_bytes + limited_ram.controller_ram_bytes,
             "an allocation ceiling larger than the phase shape released actual controller memory");
-        bounded = opaque; bounded.native.construction[0].reserved_units = std::min<uint64_t>(cpus, 2);
+        bounded = opaque; bounded.native.construction[0].reserved_units = std::min<uint64_t>(affinity, 2);
         auto const retained_cpu = replot_stage(bounded, smaller, {}, 0, true, false, false);
         require(retained_cpu.construction[0].reserved_units == bounded.native.construction[0].reserved_units,
             "a CPU ceiling larger than its phase shape released controller concurrency");
@@ -803,7 +817,7 @@ int main() try
     gpu_profile.native.gpu_compute_resource = "gpu"; gpu_profile.native.gpu_memory_resource = "vram";
     for (auto* phase : {&gpu_profile.native.construction, &gpu_profile.native.verification, &gpu_profile.native.supervision})
     {
-        phase->front().required_units = cpus;
+        phase->front().required_units = affinity;
         Demand held; held.resource = "vram"; held.resident_units = 25; held.bounded = true; phase->push_back(held);
     }
     gpu_profile.native.construction.back().transient_units = 100; gpu_profile.native.construction.push_back(service("gpu"));

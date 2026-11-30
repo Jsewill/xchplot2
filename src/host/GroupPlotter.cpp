@@ -13185,6 +13185,9 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
     uint64_t phase_ram = 0, phase_cpus = 0;
     {
         resource_detail::Graph graph(replot_resources(inputs));
+        // Free RAM can rise after a review. Apply the saved service partition
+        // to both the owner budget and the encoder that will actually run.
+        effective.pool_codec_ram = replot_codec_ram(replot_resources(inputs), graph, effective);
         for (auto const& demand : native.construction)
         {
             auto const& resource = graph.resources[graph.find(demand.resource)];
