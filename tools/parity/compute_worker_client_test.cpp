@@ -1928,7 +1928,7 @@ void adaptive_resources()
         !service.local_generation_offer(28, 18, 1).demand.slots, "local worker offered impossible generation");
     cpus.store(0);
     auto const stopped = service.status(); auto const local = service.local_generation_offer(18, 2, 1);
-    require(!stopped.capacity.cpu_threads && stopped.admission == pool::WorkerAdmission::Paused &&
+    require(!stopped.capacity.cpu_threads && stopped.admission == pool::WorkerAdmission::Paused && stopped.hold == WorkerHold::Resources &&
         !local.capacity.cpu_threads && !local.demand.cpu_threads && !local.demand.slots && !local.max_batch_members,
         "worker advertised a generation lane while every CPU permit was unavailable");
     require(one_cpu.demand.cpu_threads == 1 && one_cpu.demand.host_bytes && local.demand.host_bytes == one_cpu.demand.host_bytes &&
@@ -1938,13 +1938,86 @@ void adaptive_resources()
     rejects([&] { service.generate_local(18, 2, id, [](auto const&, auto) {}, {}); });
     require(!service.status().accepted_tasks, "worker accepted a task while every CPU permit was unavailable");
     ram.store(uint64_t(2) << 30); cpus.store(4); auto const recovered = service.status();
-    require(recovered.capacity == high.capacity && recovered.admission == pool::WorkerAdmission::Accepting &&
+    require(recovered.capacity == high.capacity && recovered.admission == pool::WorkerAdmission::Accepting && recovered.hold == WorkerHold::Unknown &&
         service.local_generation_offer(18, 2, 1).demand.cpu_threads == recovered.capacity.cpu_threads,
         "worker resource offer did not recover without restarting its identity");
+    config.idle_only = true;
+    WorkerService idle(config);
+    auto const starting = idle.status();
+    require(starting.capacity.cpu_threads && starting.waiting_for_idle == true &&
+        starting.admission == pool::WorkerAdmission::Paused && starting.hold == WorkerHold::Idle,
+        "idle-only worker admitted work before observing a quiet interval");
     WorkerConfig automatic; default_worker_resources(automatic);
     require(automatic.capacity.cpu_threads == profile_detail::affinity_cpus() &&
         automatic.capacity.host_bytes == profile_detail::physical_memory(),
         "automatic worker retained a fixed half-host or fixed RAM default");
+}
+
+void authenticated_cpu_capacity()
+{
+    pool_test::Directory directory;
+    auto ca = pool_test::issue(directory.path, "capacity-ca");
+    auto identity = pool_test::issue(directory.path, "capacity-worker", &ca);
+    auto tls = pool_test::tls(ca, identity); tls.timeout_ms = 3000;
+    pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = tls;
+    RunningBroker broker(options); pool::BrokerClient controller(broker.server.endpoint(), tls);
+    WorkerConfig config; config.listen = {"127.0.0.1", 0}; config.tls = tls; config.max_brokers = 1;
+    config.capacity = {1, 1, uint64_t(512) << 20, 0}; config.cpu_scheduler = std::make_shared<CodecScheduler>(1);
+    enum class Sampling { Registration, Changing, Stable };
+    std::atomic<Sampling> sampling{Sampling::Registration}; std::atomic<unsigned> available{1};
+    thread_local bool refreshing = false;
+    config.discover_brokers = [&] { refreshing = true; return std::vector{broker.server.endpoint()}; };
+    config.available_resources = [&, capacity = config.capacity](unsigned)
+    {
+        auto value = capacity;
+        if (sampling == Sampling::Registration) value.cpu_threads = refreshing ? 1 : 0;
+        else if (sampling == Sampling::Changing)
+        {
+            thread_local unsigned reading = 0;
+            value.cpu_threads = reading++ % 3 == 0 ? 1 : 0;
+        }
+        else value.cpu_threads = available.load();
+        return value;
+    };
+    WorkerService service(config); service.start();
+    auto const registered = controller.status().worker_records;
+    require(registered.size() == 1 && registered[0].capacity.cpu_threads == 1 &&
+        registered[0].admission == pool::WorkerAdmission::Accepting, "broker registration mixed two CPU observations");
+    sampling = Sampling::Changing;
+    for (int i = 0; i < 6; ++i)
+    {
+        auto const observed = WorkerService::remote_status(service.endpoint(), tls);
+        require(observed.baseline_host_bytes == observed.hardware.standing_host_bytes, "authenticated status mixed standing memory observations");
+        require(!observed.active.cpu_threads && (observed.capacity.cpu_threads ?
+            observed.admission == pool::WorkerAdmission::Accepting :
+            observed.admission == pool::WorkerAdmission::Paused && observed.hold == WorkerHold::Resources),
+            "authenticated status mixed two CPU observations");
+    }
+    sampling = Sampling::Stable;
+    std::future<void> work;
+    {
+        // CpuWork acquires a service permit before this shared scheduler.
+        CodecScheduler::Lease pressure(config.cpu_scheduler.get());
+        WorkerCancellation cancel; cancel.deadline = Clock::now() + std::chrono::seconds(10);
+        work = std::async(std::launch::async, [&service, cancel]
+        { service.generate_local(18, 2, {}, [](auto const&, auto) {}, cancel); });
+        while (!service.status().active.cpu_threads) { cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        available = 0;
+        auto const held = WorkerService::remote_status(service.endpoint(), tls);
+        require(held.capacity.cpu_threads == 1 && held.active.cpu_threads == 1 && held.hold == WorkerHold::Resources &&
+            held.admission == pool::WorkerAdmission::Paused, "worker lost committed CPUs or admitted new work under pressure");
+        auto const local = service.local_generation_offer(18, 2, 1);
+        require(local.capacity.cpu_threads == 1 && local.demand.host_bytes && !local.demand.cpu_threads &&
+            !local.demand.slots && !local.max_batch_members, "local offer counted a committed CPU as new headroom");
+        for (;;)
+        {
+            auto const records = controller.status().worker_records;
+            if (records.size() == 1 && records[0].capacity.cpu_threads == 1 && records[0].admission == pool::WorkerAdmission::Paused) break;
+            cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        available = 1;
+    }
+    work.get();
 }
 
 void session_memory_ownership()
@@ -2621,7 +2694,7 @@ void status_inspection()
 int main() try
 {
     automatic_pool_growth(true);
-    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
+    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); authenticated_cpu_capacity(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
     std::cout << "client retry ownership, bounded cache and absolute task deadlines passed\n";
     return 0;
 }

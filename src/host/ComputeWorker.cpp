@@ -489,19 +489,18 @@ public:
             changed_.wait_for(lock, std::chrono::milliseconds(50));
         }
     }
-    uint64_t task_capacity(uint64_t* standing = nullptr, std::optional<uint64_t> live_limit = {})
+    uint64_t task_capacity(uint64_t* standing = nullptr, std::optional<uint64_t> live_limit = {},
+                           std::optional<uint64_t> observed_free = {})
     {
         std::lock_guard lock(mutex_);
         if (live_limit) capacity_ = *live_limit;
         if (standing) *standing = add(baseline_, unconfirmed_host_);
         // Shrinking a live limit stops new allocations. Existing leases
         // still belong to their tasks until they release or shrink them.
-        return add(used_ - baseline_, available_locked());
+        return add(used_ - baseline_, available_locked(observed_free));
     }
     std::pair<uint64_t, unsigned> active() const
     { std::lock_guard lock(mutex_); return {used_ - baseline_, slots_}; }
-    uint64_t baseline() const
-    { std::lock_guard lock(mutex_); return add(baseline_, unconfirmed_host_); }
     // A driver free that threw may still own the pages. Keep them charged
     // independently of the generation lease that is about to unwind.
     void hold_unconfirmed_host(uint64_t bytes)
@@ -518,11 +517,11 @@ private:
     std::function<uint64_t()> owned_resident_;
     uint64_t remaining_locked(uint64_t charged) const
     { auto const room = capacity_ - std::min(capacity_, charged); return room - std::min(room, unconfirmed_host_); }
-    uint64_t available_locked() const
+    uint64_t available_locked(std::optional<uint64_t> observed_free = {}) const
     {
         auto const remaining = remaining_locked(used_);
         if (!available_) return remaining;
-        auto const free = available_();
+        auto const free = observed_free ? *observed_free : available_();
         auto const charged = capacity_ - remaining;
         auto const bytes = add(free, owned_resident_ ? std::min(charged, owned_resident_()) : 0);
         // Charge the complete outstanding model until release. Standalone
@@ -1148,6 +1147,7 @@ struct WorkerService::Impl
     mutable std::mutex advertisement_mutex;
     pool::CapacityUpdate advertised_capacity;
     uint64_t advertised_baseline = 0;
+    bool advertised_cpu_available = false;
     bool generation_profiles_changed = false;
     std::atomic<uint64_t> retained_gpu_host{0};
     uint64_t service_baseline = 0;
@@ -1331,11 +1331,13 @@ struct WorkerService::Impl
         if (!config.idle_only) return {};
         return !resource_sampler.idle(offered_cpu.active().first, gpu_enabled);
     }
-    pool::WorkerAdmission effective_admission(std::optional<bool> farming_pressure, std::optional<bool> idle, bool offered = true) const
+    pool::WorkerAdmission effective_admission(std::optional<bool> farming_pressure, std::optional<bool> idle,
+                                              std::optional<bool> cpu_available = {}) const
     {
-        return admission == pool::WorkerAdmission::Accepting && (!offered || farming_pressure.value_or(false) || idle.value_or(false) ||
-            !available_resources(offered_cpu.active().first).cpu_threads) ?
-            pool::WorkerAdmission::Paused : admission;
+        if (admission != pool::WorkerAdmission::Accepting) return admission;
+        if (farming_pressure.value_or(false) || idle.value_or(false)) return pool::WorkerAdmission::Paused;
+        if (!cpu_available) cpu_available = available_resources(offered_cpu.active().first).cpu_threads != 0;
+        return *cpu_available ? pool::WorkerAdmission::Accepting : pool::WorkerAdmission::Paused;
     }
     class Acceptance
     {
@@ -1363,12 +1365,12 @@ struct WorkerService::Impl
     private:
         Impl& owner_;
     };
-    pool::WorkerHardware hardware(uint64_t advertised_task_bytes) const
+    pool::WorkerHardware hardware(uint64_t advertised_task_bytes, uint64_t standing) const
     {
         auto value = physical; value.logical_cpus = profile_detail::affinity_cpus();
         auto const memory = profile_detail::memory_bound();
         value.total_host_bytes = memory.capacity; value.available_host_bytes = memory.available;
-        value.standing_host_bytes = budget->baseline();
+        value.standing_host_bytes = standing;
         if (config.automatic_host_ram)
             value.partition.host_bytes = std::max(memory.capacity, add(value.standing_host_bytes, advertised_task_bytes));
         auto const now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1381,17 +1383,18 @@ struct WorkerService::Impl
         value.compatibility = worker_compatibility(); value.codec_compatibility = worker_compatibility(pool::Kind::Pack);
         value.producer_build = worker_producer_build(); value.durable_control = control_identity.has_value();
         if (!config.tls.cert_file.empty()) value.node_id = pool::certificate_node_id(config.tls.cert_file);
-        value.capacity = current_capacity();
+        auto const sampled = current_capacity();
+        value.capacity = sampled.capacity;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (auto state = gpu_recovery.load(); state && !state->gpu_bytes) value.gpu_recovery = state->cause;
 #endif
-        auto const memory = budget->active(); auto const cpu = offered_cpu.active();
-        value.active = {cpu.first, memory.second, memory.first, gpu_active.load()};
-        value.waiting_cpu = cpu.second; value.baseline_host_bytes = budget->baseline();
+        auto const memory = budget->active();
+        value.active = {sampled.active_cpu, memory.second, memory.first, gpu_active.load()};
+        value.waiting_cpu = sampled.waiting_cpu; value.baseline_host_bytes = sampled.standing;
         value.farming_pressure = resource_sampler.farming_pressure(); value.waiting_for_idle = waiting_for_idle();
         {
             std::lock_guard lock(admission_mutex);
-            value.admission = effective_admission(value.farming_pressure, value.waiting_for_idle, value.capacity.cpu_threads != 0);
+            value.admission = effective_admission(value.farming_pressure, value.waiting_for_idle, sampled.cpu_available);
             value.accepted_tasks = accepted_tasks;
             if (value.admission != pool::WorkerAdmission::Accepting)
                 value.hold = departing ? WorkerHold::Leaving : admission != pool::WorkerAdmission::Accepting ? WorkerHold::Operator :
@@ -1407,7 +1410,7 @@ struct WorkerService::Impl
             }
         }
         value.broker_limit = config.max_brokers; value.broker_transport_bytes = broker_transport_bytes;
-        value.broker_saturated = value.deferred_brokers != 0; value.hardware = hardware(value.capacity.host_bytes); return value;
+        value.broker_saturated = value.deferred_brokers != 0; value.hardware = hardware(value.capacity.host_bytes, sampled.standing); return value;
     }
     WorkerStatus control(WorkerControl operation)
     {
@@ -1447,25 +1450,35 @@ struct WorkerService::Impl
 #endif
         return 0;
     }
-    pool::Resources current_capacity(uint64_t* standing = nullptr) const
+    struct CapacitySnapshot
     {
-        auto capacity = config.capacity;
-        capacity.gpu_bytes = std::max(offered_gpu_bytes(), gpu_active.load());
-        auto const active = offered_cpu.active().first;
+        pool::Resources capacity;
+        unsigned active_cpu;
+        size_t waiting_cpu;
+        bool cpu_available;
+        uint64_t standing = 0;
+    };
+    CapacitySnapshot current_capacity() const
+    {
+        auto const [active, waiting] = offered_cpu.active();
         auto const available = available_resources(active);
+        CapacitySnapshot sampled{config.capacity, active, waiting, available.cpu_threads != 0};
+        auto& capacity = sampled.capacity;
+        capacity.gpu_bytes = std::max(offered_gpu_bytes(), gpu_active.load());
         capacity.cpu_threads = std::min(capacity.cpu_threads, std::max(active, available.cpu_threads));
         // A positive unavailable partition carries no useful generation
         // profile; existing active leases remain represented until release.
         std::optional<uint64_t> limit;
         if (config.automatic_host_ram) limit = config.available_resources ? profile_detail::physical_memory() : resource_sampler.host_capacity();
-        capacity.host_bytes = std::max(uint64_t(1), budget->task_capacity(standing, limit));
-        return capacity;
+        capacity.host_bytes = std::max(uint64_t(1), budget->task_capacity(&sampled.standing, limit, available.host_bytes));
+        return sampled;
     }
     pool::CapacityUpdate capacity_update(std::optional<uint64_t> registered_revision = {}, bool force = false)
     {
         std::lock_guard lock(advertisement_mutex);
-        uint64_t standing;
-        auto const capacity = current_capacity(&standing);
+        auto const sampled = current_capacity();
+        auto const& capacity = sampled.capacity;
+        auto const standing = sampled.standing;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         // Headroom can fall after a successful task, while the worker is
         // idle and no new lease can reach its output-release path.
@@ -1482,6 +1495,8 @@ struct WorkerService::Impl
             advertised_baseline = standing;
             generation_profiles_changed = false;
         }
+        // A held CPU lease can keep capacity unchanged when new headroom disappears.
+        advertised_cpu_available = sampled.cpu_available;
         return advertised_capacity.for_broker(registered_revision.value_or(advertised_capacity.revision));
     }
     unsigned generation_slots(pool::Task const& task) const
@@ -2251,7 +2266,7 @@ struct WorkerService::Impl
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (admitted_context) native_credit = 0;
 #endif
-        auto const capacity = grant ? *grant : current_capacity();
+        auto const capacity = grant ? *grant : current_capacity().capacity;
         unsigned threads = grant ? grant->cpu_threads : std::min(config.generation_threads, capacity.cpu_threads);
         require(threads && threads <= config.capacity.cpu_threads, "generation CPU allowance exceeds worker offer");
         auto const demand = use_gpu ? pool::Resources{threads, 1,
@@ -3029,8 +3044,10 @@ struct WorkerService::Impl
             if (auto zone = value.endpoint.host.find('%'); zone != value.endpoint.host.npos && pool::numeric_host(value.endpoint.host))
                 value.endpoint.host.erase(zone);
         if (!config.server_name.empty()) value.endpoint.server_name = config.server_name;
+        bool cpu_available; uint64_t standing;
         { std::lock_guard lock(advertisement_mutex);
           value.capacity = advertised_capacity.capacity; value.capacity_revision = advertised_capacity.revision;
+          cpu_available = advertised_cpu_available; standing = advertised_baseline;
           if (advertised_capacity.generation_profiles) value.generation_profiles = *advertised_capacity.generation_profiles;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
           if (auto state = gpu_recovery.load(); !value.capacity.gpu_bytes && state && !state->gpu_bytes)
@@ -3045,8 +3062,8 @@ struct WorkerService::Impl
 #endif
         if (gpu_enabled) value.capabilities |= pool::capability(pool::Kind::GenerateGpu);
         auto const pressure = resource_sampler.farming_pressure();
-        { std::lock_guard lock(admission_mutex); value.admission = effective_admission(pressure, waiting_for_idle(), value.capacity.cpu_threads != 0); }
-        value.min_k = 18; value.max_k = 28; value.hardware = hardware(value.capacity.host_bytes); return value;
+        { std::lock_guard lock(admission_mutex); value.admission = effective_admission(pressure, waiting_for_idle(), cpu_available); }
+        value.min_k = 18; value.max_k = 28; value.hardware = hardware(value.capacity.host_bytes, standing); return value;
     }
     void start(std::unique_ptr<pool::Listener> prepared)
     {
@@ -3352,7 +3369,8 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
     impl_->request_gpu_sample();
 #endif
     std::lock_guard lock(impl_->advertisement_mutex);
-    result.capacity = impl_->current_capacity(&result.standing_host_bytes);
+    auto const sampled = impl_->current_capacity();
+    result.capacity = sampled.capacity; result.standing_host_bytes = sampled.standing;
     if (!members || members > impl_->config.max_batch_members || !pos2gpu::supported_plot_parameters(k, strength)) return result;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (auto state = impl_->gpu_recovery.load(); state && !state->gpu_bytes)
@@ -3364,7 +3382,7 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
         return result;
     }
 #endif
-    const unsigned threads = std::min(impl_->config.generation_threads, std::max(1u, result.capacity.cpu_threads));
+    const unsigned threads = sampled.cpu_available ? std::min(impl_->config.generation_threads, result.capacity.cpu_threads) : 1;
     auto const gpu_bytes = impl_->offered_gpu_bytes();
     if (gpu_bytes)
         result.demand = {threads, 1, impl_->generation_host_bytes(k, strength, members, true,
@@ -3374,8 +3392,8 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
         result.cpu_task_overhead = cpu_task_overhead(k, strength, members, impl_->config.max_task_bytes);
         result.demand = cpu_task_grant(k, strength, threads, result.capacity.host_bytes, result.cpu_task_overhead);
     }
-    // As with a GPU waiting for VRAM, retain the minimum RAM cost without offering a slot.
-    if (!result.capacity.cpu_threads) { result.demand.cpu_threads = result.demand.slots = 0; return result; }
+    // Retain the minimum RAM cost and any committed CPUs without offering a new slot.
+    if (!sampled.cpu_available) { result.demand.cpu_threads = result.demand.slots = 0; return result; }
     result.member_host_bytes = add(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), boundary_bytes(k));
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (impl_->gpu_recovery.load()) result.member_host_bytes = add(result.member_host_bytes, worker_gpu::header_bytes);
