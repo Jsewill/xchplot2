@@ -48,18 +48,26 @@
 
 namespace pos2gpu {
 
-namespace {
-
-
-// Format a byte count as "<N> bytes (<N.NN> MB)" for diagnostics. The
-// raw byte count surfaces sub-MiB requests that would otherwise round
-// to "0 MB"; the MB form keeps human readability for the > 1 MiB case.
-inline std::string fmt_alloc_bytes(size_t bytes)
+// Include exact bytes so a small request remains visible alongside MiB.
+std::string fmt_alloc_bytes(size_t bytes)
 {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%zu bytes (%.2f MB)",
+    std::snprintf(buf, sizeof(buf), "%zu bytes (%.2f MiB)",
                   bytes, double(bytes) / (1024.0 * 1024.0));
     return std::string(buf);
+}
+
+namespace {
+
+DeviceMemInfo observed_device_memory()
+{
+    // Initialize the SYCL context before sampling its allocatable headroom.
+    (void)sycl_backend::queue();
+    DeviceMemInfo memory;
+    if (!device_memory_probe(sycl_backend::current_device_id(), memory.free_bytes, memory.total_bytes))
+        throw InsufficientVramError("Cannot query free device memory; refusing an unverified VRAM budget");
+    memory.free_bytes = std::min(memory.free_bytes, memory.total_bytes);
+    return memory;
 }
 
 InsufficientVramError pool_allocation_error(size_t bytes, char const* what,
@@ -200,7 +208,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     // GPU driver/context state, sort scratch, AES T-tables, and other small
     // runtime allocations.
     //
-    // Uses query_device_memory(), which on the NVIDIA path asks the driver via
+    // Uses observed_device_memory(), which on the NVIDIA path asks the driver via
     // cudaMemGetInfo. This gate used to approximate free_b == total_b ("SYCL
     // has no portable free-memory query"), which meant it compared the pool's
     // size against the card's *total* VRAM and ignored the CUDA context, the
@@ -215,7 +223,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         // disagree (256 here, 128 there) for no reason anyone recorded.
         //
         // The margin is NOT an allowance for the CUDA context: free_bytes comes
-        // from cudaMemGetInfo, and query_device_memory() builds the SYCL queue
+        // from cudaMemGetInfo, and observed_device_memory() builds the SYCL queue
         // before calling it, so the ~390 MiB context is already deducted. Nor is
         // it an allowance for unmodelled allocations — required_device is the
         // whole footprint, and the driver agrees to within 8 MiB. It is headroom
@@ -223,22 +231,20 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         // waved us through. See vram_safety_margin() for how sizing it against
         // the wrong quantity got it set to 512 and cost every card 384 MiB.
         size_t const margin = vram_safety_margin();
-        DeviceMemInfo const mem = query_device_memory();
-        size_t const total_b = mem.total_bytes;
-        size_t const free_b = max_device_bytes ? std::min<uint64_t>(mem.free_bytes, max_device_bytes) : mem.free_bytes;
+        auto const mem = observed_device_memory();
+        auto const cap = plot_runtime_options().max_vram;
+        size_t const total_b = cap ? std::min<uint64_t>(mem.total_bytes, cap) : mem.total_bytes;
+        size_t free_b = std::min(mem.free_bytes, total_b);
+        if (max_device_bytes) free_b = std::min<uint64_t>(free_b, max_device_bytes);
         if (!vram_fits(free_b, required_device, margin)) {
             auto const needed = vram_peak_with_margin(required_device, margin);
-            auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
-            InsufficientVramError e(
-                "GpuBufferPool: insufficient device VRAM for k=" +
-                std::to_string(k) + " strength=" + std::to_string(strength) +
-                "; need ~" + std::to_string(to_gib(needed)).substr(0, 5) +
-                " GiB (pool " + std::to_string(to_gib(required_device)).substr(0, 5) +
-                " GiB + " + std::to_string(to_gib(margin)).substr(0, 4) +
-                " GiB runtime), only " +
-                std::to_string(to_gib(free_b)).substr(0, 5) +
-                " GiB free of " + std::to_string(to_gib(total_b)).substr(0, 5) +
-                " GiB total. Falling back to the streaming pipeline.");
+            std::string message = "SYCL pool for k=" + std::to_string(k) + " strength=" +
+                std::to_string(strength) + " needs " + fmt_alloc_bytes(needed) + " including the VRAM margin. ";
+            if (free_b < mem.free_bytes)
+                message += "The plotting limit is " + fmt_alloc_bytes(free_b) + ". ";
+            message += is_cpu_device(sycl_backend::current_device_id()) ? "Host memory reports " : "The runtime reports ";
+            message += fmt_alloc_bytes(mem.free_bytes) + " available of " + fmt_alloc_bytes(mem.total_bytes);
+            InsufficientVramError e(message);
             e.required_bytes = needed;
             e.free_bytes     = free_b;
             e.total_bytes    = total_b;
@@ -930,28 +936,7 @@ size_t vram_safety_margin()
 
 DeviceMemInfo query_device_memory()
 {
-    sycl::queue& q = sycl_backend::queue();
-    DeviceMemInfo info;
-    info.total_bytes =
-        q.get_device().get_info<sycl::info::device::global_mem_size>();
-    // Real free-memory query on the NVIDIA path. Without it free_bytes is just
-    // the device total, so the tier picker sizes against memory the CUDA
-    // context (~390 MB), the display server, and every other process on the
-    // card have already taken — and hands out a tier that cannot fit. This is
-    // what the file-header note refers to: the pool used to call cudaMemGetInfo
-    // directly, and the call was dropped, not replaced, when GpuBufferPool.cu
-    // became GpuBufferPool.cpp and the CUDA runtime became unavailable in a
-    // SYCL-only TU.
-    {
-        size_t f = 0;
-        size_t t = 0;
-        int const ord = sycl_backend::current_device_id();
-        if (!device_memory_probe(ord, f, t))
-            throw InsufficientVramError("Cannot query free device memory; refusing an unverified VRAM budget");
-        info.free_bytes = std::min(f, t);
-        info.total_bytes = t;
-    }
-
+    DeviceMemInfo info = observed_device_memory();
     if (pos2gpu::plot_runtime_options().max_vram) {
         size_t const cap = size_t(pos2gpu::plot_runtime_options().max_vram);
         info.free_bytes  = std::min(info.free_bytes,  cap);
@@ -1112,6 +1097,11 @@ size_t host_memory_reserve()
 
 void host_pinned_reserve_check(size_t bytes, char const* what)
 {
+    host_allocation_reserve_check(bytes, what, "pinned");
+}
+
+void host_allocation_reserve_check(size_t bytes, char const* what, char const* kind)
+{
     size_t free_b = 0, total_b = 0;
     if (!host_memory_probe(free_b, total_b)) return;   // no probe → inert
 
@@ -1121,14 +1111,14 @@ void host_pinned_reserve_check(size_t bytes, char const* what)
     auto const gib = [](size_t b) { return b / double(1ULL << 30); };
     char msg[768];
     std::snprintf(msg, sizeof(msg),
-        "pinned host allocation of %.2f GiB for %s would leave this machine "
+        "%s host allocation of %.2f GiB for %s would leave this machine "
         "under its %.2f GiB reserve — %.2f GiB available of %.2f GiB total. "
         "This is HOST memory, not VRAM: --tier bounds the device peak only, "
         "and a LOWER tier costs MORE host RAM, not less, so it will not help. "
         "The requirement is fixed for PoS2's k=28. Close what else is holding "
         "RAM, or plot on a host with more. "
         "(--reserve-ram overrides the reserve.)",
-        gib(bytes), what, gib(reserve), gib(free_b), gib(total_b));
+        kind, gib(bytes), what, gib(reserve), gib(free_b), gib(total_b));
     throw std::runtime_error(msg);
 }
 

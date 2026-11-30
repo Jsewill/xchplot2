@@ -457,12 +457,16 @@ The helper selects a compatible toolkit for the oldest selected architecture.
 ### Radeon RX 6700 XT on Linux
 
 The RX 6700 XT (`gfx1031`) is outside AMD's [Linux ROCm 7.1.1 Radeon support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.1.1/docs/compatibility/compatibilityrad/native_linux/native_linux_compatibility.html).
-With the x86-64 release and Linux `7.2.15-1-omarchy`, a k=28 single-member
-batch can abort during a device-to-host transfer. The kernel journal reports
-an `amdgpu` page fault on `SDMA0`. The upstream driver report also describes
-silent corruption with small pinned transfers. On that combination, prefix
-the plotting command with `HSA_ENABLE_SDMA=0` to use ROCr's kernel copy path
-for that process. Verify the resulting file with `xchplot2 verify FILE --full`.
+For ordinary k=28 plotting on this architecture, xchplot2 0.15 uses one
+64 MiB pinned transfer window per GPU worker and pageable writer slots.
+The streaming tiers copy intermediate host tables using the GPU's compute
+units. The worker includes its transfer window in host RAM admission.
+
+Earlier builds can abort on Linux `7.2.15-1-omarchy` when the kernel journal
+reports an `amdgpu` page fault on `SDMA0`. If that fault occurs, prefix the
+plotting command with `HSA_ENABLE_SDMA=0` and verify the resulting file with
+`xchplot2 verify FILE --full`. The setting selects ROCr's kernel copy path
+for that process.
 See the [ROCr transfer setting](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.1/api-reference/environment_variables.html)
 and the [upstream Radeon driver report](https://github.com/ROCm/rocm-systems/issues/16406).
 

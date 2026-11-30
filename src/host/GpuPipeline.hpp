@@ -103,7 +103,7 @@ void finish_match_readback(char const* what, Finish finish)
     }
 }
 
-// Optional bounded handoff for consumers that retain a compact representation.
+// Bounded handoff for CPU consumers of sorted GPU fragments.
 // The caller owns a pinned transfer allocation and consumes each tile
 // synchronously before its window is reused. Device drains split the allocation
 // into alternating windows so the next transfer can overlap CPU consumption.
@@ -114,6 +114,7 @@ void finish_match_readback(char const* what, Finish finish)
 // host-sort tiers still need their full-size merge buffer internally. Streaming
 // sink calls must not stop at an intermediate table boundary.
 struct GpuFragmentSink {
+    static constexpr size_t window_bytes = size_t(64) << 20;
     std::span<uint64_t> pinned_window;
     void* context = nullptr;
     void (*consume)(void* context, std::span<uint64_t const> tile,
@@ -546,6 +547,19 @@ void      streaming_free_pinned_uint64(uint64_t* ptr);
 
 uint32_t* streaming_alloc_pinned_uint32(size_t count);
 void      streaming_free_pinned_uint32(uint32_t* ptr);
+
+// Ordinary writers keep one pageable fragment vector per admitted drain slot.
+// A single GPU producer shares this pinned transfer window across all slots.
+class GpuWriterWindow {
+public:
+    static size_t bytes_for(int k);
+    explicit GpuWriterWindow(size_t bytes);
+    GpuPipelineResult generate(GpuPipelineConfig const&, GpuBufferPool*,
+                               StreamingPinnedScratch const&, std::vector<uint64_t>& slot);
+private:
+    size_t entries_;
+    std::unique_ptr<uint64_t, decltype(&streaming_free_pinned_uint64)> pinned_;
+};
 
 // Verify the --host-guard redzones on every live pinned-host
 // allocation, reporting any damage to stderr with the buffer name and the

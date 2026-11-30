@@ -54,17 +54,20 @@ inline uint32_t bucket_of(uint32_t key, int top_bit_offset, int num_top_bits)
 // bandwidth-bound on the H2D, not latency-bound on dispatch.
 constexpr uint64_t kDefaultTileEntries = uint64_t{1} << 21;  // 2M
 
-inline uint64_t pick_tile_n(uint64_t count, uint64_t tile_count)
+inline uint64_t pick_tile_n(uint64_t count, uint64_t tile_count, sycl::queue& q)
 {
-    if (tile_count == 0) {
-        // Caller didn't pick. Default: ~2M entries per tile, but at
-        // least 1 tile. Returns the NUMBER OF TILES, not the entries
-        // per tile (the kernel below divides count by this to get
-        // per-tile entry count).
-        if (count <= kDefaultTileEntries) return 1;
-        return (count + kDefaultTileEntries - 1) / kDefaultTileEntries;
+    uint64_t const default_tiles = count ? 1 + (count - 1) / kDefaultTileEntries : 1;
+    auto tiles = tile_count ? tile_count : default_tiles;
+    auto const device = q.get_device();
+    if (count && device.get_backend() == sycl::backend::level_zero &&
+        !device.get_info<sycl::info::device::host_unified_memory>()) {
+        // Each scatter writes randomly across multiple GiB of pinned system
+        // memory. The B580 reset on a four-million-row spill tile. Bound the
+        // actual work in one submission independently of the disk window.
+        constexpr uint64_t max_scatter_rows = uint64_t{1} << 18;
+        tiles = std::max(tiles, 1 + (count - 1) / max_scatter_rows);
     }
-    return tile_count;
+    return tiles;
 }
 
 inline size_t align8(size_t b) { return (b + 7u) & ~size_t{7u}; }
@@ -105,7 +108,7 @@ void launch_streaming_partition_u32_u64(
     }
 
     size_t const num_buckets   = size_t{1} << num_top_bits;
-    uint64_t const tiles       = pick_tile_n(count, tile_count);
+    uint64_t const tiles       = pick_tile_n(count, tile_count, q);
     uint64_t const tile_size   = (count + tiles - 1) / tiles;
 
     // Layout of d_scratch:
@@ -244,7 +247,7 @@ void launch_streaming_partition_u32_u64(
         uint32_t* const part_keys = h_part_keys;
         uint64_t* const part_vals = h_part_vals;
         uint32_t const* const keys_tile = d_keys_in + tile_off;
-        q.parallel_for(
+        auto scatter = q.parallel_for(
             sycl::nd_range<1>{ global_for(tile_n), kThreads },
             [=](sycl::nd_item<1> it) {
                 uint64_t const i = it.get_global_id(0);
@@ -260,7 +263,9 @@ void launch_streaming_partition_u32_u64(
                 uint32_t const pos = cur.fetch_add(1u);
                 part_keys[pos] = k;
                 part_vals[pos] = v;
-            }).wait();
+            });
+        sycl_backend::finish_copy(q, scatter);
+        check_gpu_output();
     }
 
     scratch_bytes = total_bytes;
@@ -305,7 +310,7 @@ void launch_streaming_partition_u32_u64_u32(
     }
 
     size_t const num_buckets   = size_t{1} << num_top_bits;
-    uint64_t const tiles       = pick_tile_n(count, tile_count);
+    uint64_t const tiles       = pick_tile_n(count, tile_count, q);
     uint64_t const tile_size   = (count + tiles - 1) / tiles;
 
     // Layout of d_scratch:
@@ -444,7 +449,7 @@ void launch_streaming_partition_u32_u64_u32(
         uint64_t* const part_vals  = h_part_vals;
         uint32_t* const part_vals2 = h_part_vals2;
         uint32_t const* const keys_tile = d_keys_in + tile_off;
-        q.parallel_for(
+        auto scatter = q.parallel_for(
             sycl::nd_range<1>{ global_for(tile_n), kThreads },
             [=](sycl::nd_item<1> it) {
                 uint64_t const i = it.get_global_id(0);
@@ -462,7 +467,9 @@ void launch_streaming_partition_u32_u64_u32(
                 part_keys[pos]  = k;
                 part_vals[pos]  = v;
                 part_vals2[pos] = v2;
-            }).wait();
+            });
+        sycl_backend::finish_copy(q, scatter);
+        check_gpu_output();
     }
 
     scratch_bytes = total_bytes;

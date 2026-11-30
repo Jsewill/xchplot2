@@ -1422,7 +1422,7 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
     return {};
 }
 
-HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier)
+HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, size_t writer_window)
 {
     HostRamSpillInputs inputs;
     switch (tier) {
@@ -1432,6 +1432,9 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier)
         case StreamingTier::Tiny:
         case StreamingTier::Pinned: inputs.host_required = streaming_tiny_host_bytes(k, strength); break;
     }
+    // Each pageable writer slot replaces one full-size pinned drain slot.
+    // Only the one window shared by the producer is additional resident RAM.
+    inputs.host_required += writer_window;
     inputs.cap_entries = match_phase_capacity(k, k < 28 ? 2 : k - 26);
     inputs.tier_tiny = tier == StreamingTier::Tiny || tier == StreamingTier::Pinned;
     inputs.tier_streams = tier != StreamingTier::Plain;
@@ -1745,6 +1748,9 @@ BatchResult run_batch_slice(PendingPlots entries,
     // once instead of per plot is a significant win on long batches.
     uint64_t* stream_pinned[GpuBufferPool::kNumPinnedBuffers] = {};
     size_t    stream_pinned_cap = 0;
+    auto const writer_window_bytes = GpuWriterWindow::bytes_for(pool_k);
+    std::optional<GpuWriterWindow> writer_window;
+    std::array<std::vector<uint64_t>, GpuBufferPool::kNumPinnedBuffers> pageable_slots;
     // B1 (host-RAM disk-offload): how many of those rotating slots this run
     // actually uses. The slots buy ONE thing — overlapping plot K's D2H with
     // the file writer draining K-1/K-2. They are not a correctness
@@ -1817,7 +1823,7 @@ BatchResult run_batch_slice(PendingPlots entries,
         }
         // The persistent pool retains the same fragment drain ring as Plain.
         // Choose its depth before allocating any device or pinned buffers.
-        auto pool_host = tier_host_inputs(pool_k, pool_strength, StreamingTier::Plain);
+        auto pool_host = tier_host_inputs(pool_k, pool_strength, StreamingTier::Plain, writer_window_bytes);
         pool_host.budget = opts.has_max_host_ram ? budget_limit : (have_host ? usable_host : UINT64_MAX);
         auto const ring = plan_host_ram_spill(pool_host);
         if (!ring.meets_budget || (have_host && ring.resident > usable_host)) {
@@ -1867,12 +1873,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                 log_prefix.c_str(),
                 e.required_bytes / double(1ULL << 30), e.what());
         } else if (opts.verbose) {
-            std::fprintf(stderr,
-                "%s pool needs %.2f GiB, only %.2f GiB free — using "
-                "streaming pipeline per plot\n",
-                log_prefix.c_str(),
-                e.required_bytes / double(1ULL << 30),
-                e.free_bytes     / double(1ULL << 30));
+            std::fprintf(stderr, "%s %s — using streaming pipeline per plot\n", log_prefix.c_str(), e.what());
         }
         // Prefer the largest tier that fits with its buffer. Pinned is an
         // explicit peer of Tiny; every selection, including overrides, must fit.
@@ -1899,10 +1900,8 @@ BatchResult run_batch_slice(PendingPlots entries,
                 auto const needed = vram_peak_with_margin(required, margin);
                 InsufficientVramError e(
                     log_prefix + " tier " + tier_name(tier) + " needs " +
-                    std::to_string(to_gib(needed)) +
-                    " GiB including the VRAM buffer; only " +
-                    std::to_string(to_gib(mem.free_bytes)) +
-                    " GiB free. Choose a smaller tier or k.");
+                    fmt_alloc_bytes(needed) + " including the VRAM buffer. The plotting budget is " +
+                    fmt_alloc_bytes(mem.free_bytes));
                 e.required_bytes = needed;
                 e.free_bytes = mem.free_bytes;
                 e.total_bytes = mem.total_bytes;
@@ -1920,7 +1919,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             // allocation is the mechanism that actually keeps the host alive;
             // this exists to fail before the setup cost rather than during it.
             auto const configured_host_need = [&](Tier which) {
-                auto const pin = tier_host_inputs(pool_k, pool_strength, which);
+                auto const pin = tier_host_inputs(pool_k, pool_strength, which, writer_window_bytes);
                 return host_bytes_with_drain_slots(pin.host_required, pin.cap_entries, pin.baseline_slots, pin.pinned_slots);
             };
             uint64_t const host_required = configured_host_need(tier);
@@ -2095,7 +2094,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                 // the user actually watches. Track them separately and report
                 // both, or a user who measures 7.26 GiB against a modelled
                 // "5.33 GiB" concludes the tool lied to them.
-                auto pin = tier_host_inputs(pool_k, pool_strength, tier);
+                auto pin = tier_host_inputs(pool_k, pool_strength, tier, writer_window_bytes);
                 pin.budget = B;
 
                 HostRamSpillPlan const sp = plan_host_ram_spill(pin);
@@ -2269,7 +2268,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             if (opts.verbose) {
                 std::fprintf(stderr,
                     "%s streaming tier: %s "
-                    "(%.2f GiB free, %.2f GiB peak, %.2f GiB plain floor)\n",
+                    "(%.2f GiB plotting budget, %.2f GiB peak, %.2f GiB plain floor)\n",
                     log_prefix.c_str(),
                     tier_name(tier),
                     to_gib(mem.free_bytes),
@@ -2295,7 +2294,7 @@ BatchResult run_batch_slice(PendingPlots entries,
         // Only the slots this run will actually rotate through (B1: one under
         // a host-RAM budget). The rest stay null; every free path below is
         // null-guarded and the array is zero-initialised.
-        for (int s = 0; s < num_pinned_slots; ++s) {
+        for (int s = 0; !writer_window_bytes && s < num_pinned_slots; ++s) {
             stream_pinned[s] = streaming_alloc_pinned_uint64(stream_pinned_cap);
             if (!stream_pinned[s]) throw std::runtime_error(
                 log_prefix + " streaming-fallback: pinned D2H buffer allocation failed");
@@ -2364,18 +2363,23 @@ BatchResult run_batch_slice(PendingPlots entries,
             }
         }
     }
+    if (writer_window_bytes) {
+        writer_window.emplace(writer_window_bytes);
+        if (verbose) std::fprintf(stderr, "%s pageable writer: %d slots, %zu MiB pinned transfer window\n",
+            log_prefix.c_str(), num_pinned_slots, writer_window_bytes >> 20);
+    }
     if (verbose && pool_ptr) {
-        double gb = 1.0 / (1024.0 * 1024.0 * 1024.0);
+        double const gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
         std::fprintf(stderr,
-            "%s pool: storage=%.2f GB pair_a=%.2f GB pair_b=%.2f GB "
-            "sort_scratch=%.2f GB pinned=2x%.2f GB "
+            "%s pool: storage=%.2f GiB pair_a=%.2f GiB pair_b=%.2f GiB "
+            "sort_scratch=%.2f GiB %s=%dx%.2f GiB "
             "(Xs scratch aliased in pair_b)\n",
             log_prefix.c_str(),
-            pool_ptr->storage_bytes * gb,
-            pool_ptr->pair_a_bytes  * gb,
-            pool_ptr->pair_b_bytes  * gb,
-            pool_ptr->sort_scratch_bytes * gb,
-            pool_ptr->pinned_bytes       * gb);
+            pool_ptr->storage_bytes * gib,
+            pool_ptr->pair_a_bytes  * gib,
+            pool_ptr->pair_b_bytes  * gib,
+            pool_ptr->sort_scratch_bytes * gib,
+            writer_window ? "pageable" : "pinned", num_pinned_slots, pool_ptr->pinned_bytes * gib);
     }
 
     // Depth = num_pinned_slots - 1. See Channel's comment block above.
@@ -2425,9 +2429,8 @@ BatchResult run_batch_slice(PendingPlots entries,
                 try {
                     std::filesystem::create_directories(private_storage_path(io::native_path(item.entry.out_dir), true));
 
-                    // Fragments are borrowed from the pool's pinned slot; the
-                    // producer is synchronised via the depth-1 channel so that
-                    // slot won't be reused until we're done here.
+                    // The slot gate keeps this fragment view valid through
+                    // compression and publication for either kind of slot.
                     std::uint64_t const plot_bytes = write_plot_file_parallel(
                         full_path,
                         item.result.fragments(),
@@ -2545,7 +2548,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                         local_count - std::size_t(num_pinned_slots) + 1;
                     if (!slot_gate.wait_consumed(need)) break;  // consumer died
                 }
-                if (pool_ptr) {
+                if (writer_window) {
+                    item.result = writer_window->generate(cfg, pool_ptr.get(), stream_scratch, pageable_slots[slot]);
+                } else if (pool_ptr) {
                     // Pool path: rotate pinned slot per plot. The channel
                     // bounds queue depth; the slot_gate wait above is what
                     // guarantees the consumer is done reading this slot.
@@ -2671,12 +2676,8 @@ BatchResult run_batch_slice(PendingPlots entries,
     return res;
 }
 
-// Single-plot multi-GPU dispatch. Each plot in `entries` runs through
-// the sharded pipeline using all of `device_ids` cooperatively.
-// Phase 2.2 implements the Xs phase end-to-end; Phase 2.3+ wires
-// up T1/T2/T3 matches and fragment serialize. The pipeline class
-// throws a clear "Phase 2.3 not yet implemented" message when run()
-// reaches the T1 match step until that phase lands.
+// Split the input and table work across the selected GPUs, gather the sorted
+// fragments, then publish each plot while the next one is generated.
 //
 // Caller invariants (enforced in run_batch before this is called):
 //   - opts.shard_plot is true
@@ -3553,7 +3554,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
             auto const chosen = requested ? *requested : pool_fits ? StreamingTier::Plain :
                 automatic_streaming_tier(k, strength, mem.free_bytes);
-            auto pin = tier_host_inputs(k, strength, chosen);
+            auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k));
             if (!pool_fits && !opts.has_max_host_ram && !opts.auto_host_ram_spill)
                 pin.budget = UINT64_MAX; // streaming workers cannot spill to reach the floor
             host_floors[id] = plan_host_ram_spill(pin).resident;

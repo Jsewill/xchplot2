@@ -3737,27 +3737,28 @@ common commands and options; use this reference for the complete command guide.
   GPUs. Select `--devices cpu` for production on these systems. The numerical
   GPU index remains available for diagnostics.
 
-- **Intel Arc B580 sort hangs**: on Fedora 44 with AdaptiveCpp 25.10 and
-  Intel compute-runtime 26.22, disable direct submission. Apply the workaround to the plotting process:
+- **Intel Arc B580 on Linux**. On Fedora 44 with Intel compute-runtime
+  26.35, use the default driver settings with xchplot2 0.15.0 or later.
+  Earlier builds could lose the device during k28 plotting, including
+  when direct submission was disabled.
+
+  With AdaptiveCpp 25.10 and Intel compute-runtime 26.22 on Fedora 44,
+  a plot can hang during sorting. For that driver and symptom, disable
+  direct submission for the plotting process:
 
   ```bash
   ACPP_VISIBILITY_MASK=ze NEOReadDebugKeys=1 EnableDirectSubmission=0 \
       xchplot2 bench -k 28 --devices 0 -o /scratch
   ```
 
-  These Intel driver settings are not set automatically. Use an up-to-date
-  build for Level Zero disk-spill synchronization and bounded device memory
-  in the Tiny, Pinned and Minimal tiers.
+  If a plot reports device loss, check the kernel journal for an `xe`
+  engine timeout. Use `--devices cpu` or another GPU for production until
+  a k28 plot completes and passes `xchplot2 verify --full` on that system.
 
-  On Fedora 44 with Intel compute-runtime 26.35, k28 plotting on a B580
-  can still report device loss with direct submission disabled. If this
-  happens, check the kernel journal for an `xe` engine timeout. Use
-  `--devices cpu` or another GPU for production until a k28 plot completes
-  and passes `xchplot2 verify --full` on that system.
-
-- **Radeon RX 6700 XT on Linux**. If k=28 plotting aborts and the kernel
-  reports an `amdgpu` page fault on `SDMA0`, see the
-  [RX 6700 XT transfer workaround](INSTALL.md#radeon-rx-6700-xt-on-linux).
+- **Radeon RX 6700 XT on Linux**. Ordinary k=28 plotting uses a 64 MiB
+  pinned transfer window and pageable writer slots on `gfx1031`. The
+  installation guide describes the driver workaround for an `amdgpu`
+  `SDMA0` page fault. [RX 6700 XT on Linux](INSTALL.md#radeon-rx-6700-xt-on-linux)
 
 - **Hybrid hosts (NVIDIA + AMD/Intel on the same box)**: a single
   binary handles all visible GPUs. `xchplot2 plot --devices gpu`

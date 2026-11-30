@@ -33,7 +33,7 @@ namespace
 constexpr uint64_t runtime_host_bytes = uint64_t(1300) << 20;
 // Match the production spill engine's aggregate pinned staging allocation.
 // The device drain splits it into alternating windows without growing the budget.
-constexpr uint64_t transfer_window_bytes = uint64_t(64) << 20;
+constexpr uint64_t transfer_window_bytes = pos2gpu::GpuFragmentSink::window_bytes;
 
 bool locked_host_allocations(sycl::queue const& queue)
 {
@@ -339,7 +339,9 @@ struct GpuProducer::Impl
         }
         auto const required = device_peak(k, strength, selected);
         if (!pos2gpu::vram_fits(memory.free_bytes, required, margin))
-            throw pos2gpu::InsufficientVramError("GPU growth tier peak plus VRAM buffer exceeds free device memory");
+            throw pos2gpu::InsufficientVramError(selected + " tier needs " +
+                pos2gpu::fmt_alloc_bytes(pos2gpu::vram_peak_with_margin(required, margin)) +
+                " including the VRAM buffer. The plotting budget is " + pos2gpu::fmt_alloc_bytes(memory.free_bytes));
         base_device_floor = required + margin;
         twophase_budget_bytes = pos2gpu::vram_scratch_budget(memory.free_bytes, required, margin);
     }

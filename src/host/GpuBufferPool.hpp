@@ -57,6 +57,8 @@
 
 namespace pos2gpu {
 
+std::string fmt_alloc_bytes(size_t bytes);
+
 // Typed exception for the "pool sizing exceeds available device VRAM"
 // case. Callers that want to fall back to the streaming pipeline when
 // the pool does not fit should catch this specifically rather than
@@ -394,5 +396,6 @@ size_t host_memory_reserve();
 // each call re-reads what is actually left, so buffers nobody remembered to
 // count are accounted for by construction.
 void host_pinned_reserve_check(size_t bytes, char const* what);
+void host_allocation_reserve_check(size_t bytes, char const* what, char const* kind);
 
 } // namespace pos2gpu
