@@ -185,6 +185,9 @@ if(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>"
                         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>"
                         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>")
+    # The controller and the test that includes it exceed the standard COFF section limit.
+    set_property(SOURCE src/host/GroupPlotter.cpp tools/parity/compute_pool_owner_test.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS /bigobj)
 endif()
 
 # Default to Release: a plain `cmake -B build -S .` otherwise builds
