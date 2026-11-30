@@ -46,8 +46,11 @@
 #include <cstdint>
 #include <stdexcept>
 #include <optional>
+#include <string>
 
 namespace pos2gpu {
+
+std::string fmt_alloc_bytes(size_t bytes);
 
 // Typed exception for the "pool sizing exceeds available device VRAM"
 // case. Callers that want to fall back to the streaming pipeline when

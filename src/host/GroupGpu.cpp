@@ -248,12 +248,12 @@ struct GpuProducer::Impl
             auto const name = pos2gpu::native_tier_name(tier);
             if (options.tier != "auto" && options.tier != name) continue;
             auto const peak = pos2gpu::streaming_base_peak_bytes(k, tier, strength);
-            if (!pos2gpu::vram_fits(room, peak, margin)) continue;
             selected = name;
-            base_device_floor = peak + margin;
-            return;
+            base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
+            if (pos2gpu::vram_fits(room, peak, margin)) return;
         }
-        throw pos2gpu::InsufficientVramError("GPU growth tier peak plus VRAM buffer exceeds free device memory");
+        throw pos2gpu::InsufficientVramError(selected + " tier needs " + pos2gpu::fmt_alloc_bytes(base_device_floor) +
+            " including the VRAM buffer. The plotting budget is " + pos2gpu::fmt_alloc_bytes(room));
     }
 
     ~Impl()

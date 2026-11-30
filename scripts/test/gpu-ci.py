@@ -472,7 +472,9 @@ def main():
                                 # The manifest is a regular file. Only a plan routing tables to disk needs a directory.
                                 command += ["--temp-dir", manifest, "--no-auto-spill"]
                                 run(f"{label}-unusable-spill", [*command, "--max-host-ram", "min"], env, cwd=work,
-                                    expect_error="no spill file can be created")
+                                    expect_error=str(Path(manifest.name) / "xchplot2-spill-"))
+                                if plot.exists():
+                                    raise RuntimeError(f"{label}: unusable spill directory produced a plot")
                                 command += ram_flags or ["--max-host-ram", "2G"]
                             else:
                                 command += ram_flags
@@ -481,7 +483,8 @@ def main():
                             trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
                             if f"streaming tier: {tier} (" not in trace:
                                 raise RuntimeError(f"{label}: requested GPU tier did not run")
-                            if spill and "-> disk" not in trace and "-> mmap" not in trace:
+                            if spill and not re.search(rf"^\S+ {tier} spill: [1-9]\d* MiB temporary space, "
+                                                       r"\d+ MiB resident host RAM$", trace, re.MULTILINE):
                                 raise RuntimeError(f"{label}: no disk spill was exercised")
                             if not filecmp.cmp(reference, plot, shallow=False):
                                 actual = file_sha256(plot)

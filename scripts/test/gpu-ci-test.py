@@ -261,7 +261,7 @@ with tempfile.TemporaryDirectory(prefix="xchplot2 runtime ") as directory:
             assert command[:2] == [binary, "bench"] and command[command.index("--config") + 1] == os.devnull
             assert env.get(key) == (value if options else os.environ.get(key)) and os.environ.get(key) != value
             reject = command[command.index("--max-vram") + 1] == "265M"
-            stdout.write(b"including the VRAM buffer\n" if reject else b"[batch:gpu0] vram: peak 100 MiB\n")
+            stdout.write(f"tiny: needs {266 << 20} bytes of VRAM\n".encode() if reject else b"[batch:gpu0] vram: peak 100 MiB\n")
             return subprocess.CompletedProcess(command, int(reject))
         with patch.object(sys, "argv", [str(boundary), str(binary), "0", "--logs", str(root), *options, "tiny:10"]), \
              patch.object(subprocess, "run", run_boundary):
@@ -323,7 +323,9 @@ if failure == kind:
     sys.exit(17)
 if kind == "bench" and failure in ("boundary-runtime", "daily", "daily-second-proof"):
     reject = sys.argv[sys.argv.index("-n") + 1] == "1"
-    print("including the VRAM buffer" if reject else "[batch:gpu0] vram: peak 100 MiB")
+    tier = sys.argv[sys.argv.index("--tier") + 1]
+    cap = int(sys.argv[sys.argv.index("--max-vram") + 1].removesuffix("M"))
+    print(f"  {tier}: needs {(cap + 1) << 20} bytes of VRAM" if reject else "[batch:gpu0] vram: peak 100 MiB")
     sys.exit(int(reject))
 if kind == "test":
     if "--gpu-all" in sys.argv and "--gpu-trace" in sys.argv:
@@ -372,11 +374,16 @@ if kind == "batch":
         assert int(sys.argv[sys.argv.index("--max-vram") + 1].removesuffix("M")) > 0
     if "--temp-dir" in sys.argv and Path(sys.argv[sys.argv.index("--temp-dir") + 1]).is_file():
         if sys.argv[sys.argv.index("--max-host-ram") + 1] == "min":
-            print("unrelated failure" if failure == "spill-rejection" else "no spill file can be created")
+            attempted = Path(sys.argv[sys.argv.index("--temp-dir") + 1]) / "xchplot2-spill-XXXXXX"
+            print("unrelated failure" if failure == "spill-rejection" else f"minimal: TempFile: mkstemp({attempted}) failed")
+            if failure == "spill-output":
+                Path(row[8]).write_bytes(b"unexpected plot")
             sys.exit(1)
     tier = sys.argv[sys.argv.index("--tier") + 1]
     print(f"streaming tier: {tier} (")
-    print("-> disk")
+    if "--max-host-ram" in sys.argv and sys.argv[sys.argv.index("--max-host-ram") + 1] == "min":
+        extent = 0 if failure == "zero-spill" else 4
+        print(f"[batch:gpu0] {tier} spill: {extent} MiB temporary space, 1307 MiB resident host RAM")
     k, strength, index, meta, format, group_id, memo, directory, name = Path(sys.argv[2]).read_text().split()
     assert format in ("gplot-v2", "raw-v2") and directory == "."
     params = [k, group_id, strength, index, meta, memo]
@@ -434,6 +441,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("daily", "complete", None, None),
              ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
              ("spill-rejection", "index-collection-max-minimal-unusable-spill", "RuntimeError", None),
+             ("spill-output", "index-collection-max-minimal-unusable-spill", "RuntimeError", None),
+             ("zero-spill", "minimal-disk-parity", "RuntimeError", None),
              ("none", "complete", None, None),
              ("shared-quick", "complete", None, None),
              ("correctness", "complete", None, None),
@@ -542,7 +551,7 @@ import os, sys
 assert sys.argv[1] == "bench" and sys.argv[sys.argv.index("--devices") + 1] == "0"
 assert sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
 if int(sys.argv[sys.argv.index("--max-vram") + 1].removesuffix("M")) < 138:
-    print("tier does not fit, including the VRAM buffer")
+    print(os.environ["CI_FAKE_REJECTION"])
     sys.exit(1)
 assert sys.argv[sys.argv.index("--check-vram") + 1] == "on"
 assert sys.argv[sys.argv.index("-n") + 1] == "3"
@@ -551,11 +560,15 @@ if peak != "missing":
     print(f"[batch:gpu0] vram: peak {peak} MiB of 2000 free")
 ''')
     fake.chmod(0o755)
-    for peak, success in (("100", True), ("139", False), ("missing", False)):
+    floor = f"tiny: needs {138 << 20} bytes of VRAM"
+    checks = (("100", "100", floor, True), ("139", "139", floor, False), ("missing", "missing", floor, False),
+              ("wrong-tier", "100", floor.replace("tiny", "plain"), False),
+              ("lower-floor", "100", f"tiny: needs {137 << 20} bytes of VRAM", False))
+    for case, peak, reason, success in checks:
         result = subprocess.run([str(Path(__file__).with_name("vram-tiers.sh")), str(fake), "0",
-                                 "--logs", root / peak, "--max-host-ram", "2G", "--margin-mib", "128", "tiny:10"],
-            env=dict(os.environ, CI_FAKE_PEAK=peak), capture_output=True, text=True)
+                                 "--logs", root / case, "--max-host-ram", "2G", "--margin-mib", "128", "tiny:10"],
+            env=dict(os.environ, CI_FAKE_PEAK=peak, CI_FAKE_REJECTION=reason), capture_output=True, text=True)
         assert (result.returncode == 0) == success, result.stdout + result.stderr
-        assert (root / peak / "tiny-boundary.log").exists()
+        assert (root / case / "tiny-boundary.log").exists()
     assert (root / "100/tiny-rejection.log").exists()
 print("GPU CI archive, backend, capacity, rounding, environment, and driver-peak checks passed")

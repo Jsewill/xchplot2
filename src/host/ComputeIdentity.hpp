@@ -5,7 +5,8 @@
 #include <filesystem>
 #include <optional>
 #include <utility>
-#include <openssl/types.h>
+
+struct ssl_ctx_st;
 
 namespace group_grow::pool
 {
@@ -157,7 +158,7 @@ std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest co
 PoolIdentity finish_pairing(PairingApplicant const&, std::filesystem::path const&, JoinMode, ComputeDefaults const&,
     std::string const& ca_pem, std::span<uint8_t const> decision, std::span<uint8_t const> policy);
 std::string public_pool_authority(PoolIdentity const&);
-bool load_bundled_tls_identity(TlsOptions const&, SSL_CTX*);
+bool load_bundled_tls_identity(TlsOptions const&, ssl_ctx_st*);
 std::vector<PoolMember> pool_members(PoolIdentity const&);
 void revoke_pool_member(PoolIdentity const&, std::string const& node);
 void export_pool_policy(PoolIdentity const&, std::filesystem::path const&);

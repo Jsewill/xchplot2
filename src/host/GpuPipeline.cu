@@ -244,19 +244,6 @@ inline void s_free_pinned(StreamingStats& s, void* p)
     checked_gpu_free(allocation.mapped(), &GpuCleanupCharges::host, [&] { CHECK(cudaFreeHost(p)); });
 }
 
-// Format a byte count as both raw bytes and decimal MB. The previous
-// `bytes >> 20` form (integer right-shift = truncating divide by 1 MiB)
-// rounded any sub-MiB request down to "0 MB", which masked both the
-// real allocation size and any genuine zero-byte sizing bug at the
-// call site. Use this helper in every error path so a future
-// `requested=0` is unambiguous (raw bytes settles it).
-inline std::string s_fmt_bytes(size_t bytes) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf),
-                  "%zu bytes (%.2f MB)", bytes, bytes / 1048576.0);
-    return std::string(buf);
-}
-
 // Each worker may run more than one adapter on this thread. Devices that
 // lack stream-ordered allocation use exact cudaMalloc allocations throughout.
 inline cudaMemPool_t s_device_pool()
@@ -377,9 +364,9 @@ inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reaso
         throw std::runtime_error(
             std::string("streaming VRAM cap: phase=") + s.phase +
             " alloc=" + reason +
-            " live=" + s_fmt_bytes(s.live) +
-            " + new=" + s_fmt_bytes(bytes) +
-            " would exceed cap=" + s_fmt_bytes(s.cap));
+            " live=" + fmt_alloc_bytes(s.live) +
+            " + new=" + fmt_alloc_bytes(bytes) +
+            " would exceed cap=" + fmt_alloc_bytes(s.cap));
     }
     void* p = nullptr;
     bool use_async = s.pool != nullptr;
@@ -428,7 +415,7 @@ inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reaso
     }
     if (err != cudaSuccess) {
         throw CudaError(err, std::string(use_async ? "cudaMallocFromPoolAsync(" : "cudaMalloc(") + reason +
-            "), phase=" + s.phase + " requested=" + s_fmt_bytes(bytes) + " live=" + s_fmt_bytes(s.live));
+            "), phase=" + s.phase + " requested=" + fmt_alloc_bytes(bytes) + " live=" + fmt_alloc_bytes(s.live));
     }
     try { s.sizes.emplace(p, StreamingStats::Allocation{bytes, use_async}); }
     catch (...) {
@@ -1171,15 +1158,19 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
 {
     auto const room = query_device_memory().free_bytes;
+    auto const margin = vram_safety_margin();
+    size_t needed = 0;
     for (auto tier : native_tiers) {
         auto const peak = streaming_base_peak_bytes(cfg.k, tier, cfg.strength);
-        if (!vram_fits(room, peak, vram_safety_margin())) continue;
+        needed = vram_peak_with_margin(peak, margin);
+        if (!vram_fits(room, peak, margin)) continue;
         NativeStreamingWorkspace workspace(cfg.k, cfg.strength, tier, HostRamSpillPlan{}, room, true);
         if (plot_runtime_options().gpu_trace)
             std::fprintf(stderr, "[xchplot2] streaming tier: %s (standalone)\n", native_tier_name(tier));
         return run_gpu_pipeline_streaming_impl(cfg, nullptr, 0, workspace.scratch());
     }
-    throw InsufficientVramError("No CUDA streaming tier fits the available device memory and VRAM buffer");
+    throw InsufficientVramError("The smallest CUDA streaming tier needs " + fmt_alloc_bytes(needed) +
+        " including the VRAM buffer. The plotting budget is " + fmt_alloc_bytes(room));
 }
 
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
@@ -4357,9 +4348,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         throw std::runtime_error(
             std::string("CUDA VRAM check failed: streaming tier outgrew its "
                         "declared peak — logical peak ") +
-            s_fmt_bytes(stats.peak) + " > declared " +
-            s_fmt_bytes(scratch.expected_peak_bytes) +
-            (have_hw ? " (pool reserved_high " + s_fmt_bytes(hw.reserved) + ")"
+            fmt_alloc_bytes(stats.peak) + " > declared " +
+            fmt_alloc_bytes(scratch.expected_peak_bytes) +
+            (have_hw ? " (pool reserved_high " + fmt_alloc_bytes(hw.reserved) + ")"
                      : "") +
             ". The tier floor is derived from the declared peak, so it is now "
             "too low for this plot.");

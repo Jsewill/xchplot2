@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -60,22 +61,20 @@ size_t vram_safety_margin()
     return plot_runtime_options().vram_margin;
 }
 
-namespace {
-
-// Variadic so the preprocessor doesn't choke on template-argument commas
-// in e.g. cub::DeviceRadixSort::SortPairs<uint32_t, uint32_t>(...).
-#define POOL_CHECK(...) ::pos2gpu::check_cuda((__VA_ARGS__), #__VA_ARGS__)
-
-// Format a byte count as "<N> bytes (<N.NN> MiB)" for diagnostics. The
-// raw byte count surfaces sub-MiB requests that would otherwise round
-// to "0 MiB"; the MiB form keeps human readability for the > 1 MiB case.
-inline std::string fmt_alloc_bytes(size_t bytes)
+// Include exact bytes so a small request remains visible alongside MiB.
+std::string fmt_alloc_bytes(size_t bytes)
 {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%zu bytes (%.2f MiB)",
                   bytes, double(bytes) / (1024.0 * 1024.0));
     return std::string(buf);
 }
+
+namespace {
+
+// Variadic so the preprocessor doesn't choke on template-argument commas
+// in e.g. cub::DeviceRadixSort::SortPairs<uint32_t, uint32_t>(...).
+#define POOL_CHECK(...) ::pos2gpu::check_cuda((__VA_ARGS__), #__VA_ARGS__)
 
 // A different process may consume device memory after admission. Preserve the
 // failed allocation's name, size and CUDA status for the streaming fallback.

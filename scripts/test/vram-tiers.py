@@ -9,6 +9,8 @@ import tempfile
 
 from release import archive_runtime
 
+MIB = 1 << 20
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -50,7 +52,8 @@ def main():
                     result = subprocess.run([*command, *case], env=plotter_env, stdout=output, stderr=subprocess.STDOUT)
                 trace = log.read_text(encoding="utf-8", errors="replace")
                 if reject:
-                    if not result.returncode or "including the VRAM buffer" not in trace:
+                    floor = re.search(rf"^\s*{tier}: needs (\d+) bytes of VRAM$", trace, re.MULTILINE)
+                    if not result.returncode or not floor or not (cap - 1) * MIB < int(floor[1]) <= cap * MIB:
                         raise SystemExit(f"{trace}\nExpected a VRAM-floor rejection for {tier}")
                 else:
                     samples = re.findall(r"^\S+\s+vram: peak\s+(\d+(?:\.\d+)?)\s+MiB\b", trace, re.MULTILINE)
