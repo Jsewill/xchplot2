@@ -1,9 +1,15 @@
+// The SDK's COM declarations use interface before the project headers
+// remove that macro for ordinary C++ identifiers.
+#include <shlobj.h>
+#include <taskschd.h>
+#ifdef interface
+#undef interface
+#endif
 #include "group_commands.hpp"
 #include "compute_output.hpp"
 #include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/WindowsFile.hpp"
-#include <taskschd.h>
 #include <chrono>
 #include <iostream>
 #include <memory>
