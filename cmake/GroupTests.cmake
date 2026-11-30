@@ -1,5 +1,12 @@
 # Construction fixtures shared by the installed build and independent reference.
 include_guard(GLOBAL)
+# These fixtures use GroupMembers' Rust-backed SHA state through the construction headers.
+set(pos2_group_hash_tests
+    pos2_pr118_grow_codec_test pos2_pr118_grow_staging_test pos2_pr118_grow_merge_test
+    pos2_pr118_grow_external_test pos2_pr118_grow_scratch_test pos2_pr118_grow_inventory_test
+    pos2_pr118_grow_retirement_test pos2_pr118_grow_replot_resources_test
+    pos2_pr118_grow_checkpoint_fixture pos2_pr118_grow_checkpoint_compatibility_test)
+
 function(pos2_group_tests upstream_dir grow_include)
     get_filename_component(repo_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
     # Crash fixtures use fork/waitpid; native Windows exercises the installed CLI
@@ -53,8 +60,7 @@ function(pos2_group_tests upstream_dir grow_include)
         target_compile_definitions(pos2_pr118_grow_merge_test PRIVATE GROW_TEST_WRAP_PWRITE=1)
         target_link_options(pos2_pr118_grow_merge_test PRIVATE "-Wl,--wrap=pwrite" "-Wl,--wrap=pread" "-Wl,--wrap=unlink" "-Wl,--wrap=lstat" "-Wl,--wrap=renameat2" "-Wl,--wrap=fsetxattr" "-Wl,--wrap=statvfs")
     endif()
-    foreach(target pos2_pr118_grow_codec_test pos2_pr118_grow_staging_test pos2_pr118_grow_merge_test pos2_pr118_grow_external_test pos2_pr118_grow_scratch_test pos2_pr118_grow_inventory_test pos2_pr118_grow_retirement_test pos2_pr118_grow_replot_resources_test
-                   pos2_pr118_grow_checkpoint_fixture pos2_pr118_grow_checkpoint_compatibility_test
+    foreach(target ${pos2_group_hash_tests}
                    pos2_pr118_stream_checkpoint_fixture pos2_pr118_stream_checkpoint_recovery)
         if(NOT TARGET ${target})
             continue()
@@ -74,10 +80,7 @@ function(pos2_group_tests upstream_dir grow_include)
     if(TARGET pos2_pr118_grow_merge_test)
         target_sources(pos2_pr118_grow_merge_test PRIVATE "${repo_dir}/tools/xchplot2/group_options.cpp")
     endif()
-    foreach(target pos2_pr118_grow_codec_test pos2_pr118_grow_staging_test
-                   pos2_pr118_grow_external_test pos2_pr118_grow_scratch_test pos2_pr118_grow_inventory_test pos2_pr118_grow_retirement_test pos2_pr118_grow_replot_resources_test
-                   pos2_pr118_grow_merge_test pos2_pr118_grow_gpu_output_test pos2_pr118_grow_farming_test
-                   pos2_pr118_grow_checkpoint_fixture pos2_pr118_grow_checkpoint_compatibility_test
+    foreach(target ${pos2_group_hash_tests} pos2_pr118_grow_gpu_output_test pos2_pr118_grow_farming_test
                    pos2_pr118_stream_checkpoint_fixture pos2_pr118_stream_checkpoint_recovery)
         if(NOT TARGET ${target})
             continue()
