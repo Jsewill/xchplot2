@@ -10,7 +10,10 @@
 
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/Cancel.hpp"
 #include "host/CpuPlotMemory.hpp"
+#include "host/GroupFile.hpp"
+#include "gpu/AsyncErrorLog.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,9 +23,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
+#include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -134,11 +140,62 @@ bool file_safety(bool raw)
     entry.raw = raw; entry.plot_index = raw ? 65535 : 0;
     entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.collection);
     entry.out_dir = dir.string(); entry.out_name = path.filename().string();
+    try { pos2gpu::write_manifest(path.string(), {entry}); return false; }
+    catch (std::invalid_argument const&) {}
+    if (std::filesystem::exists(path)) return false;
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);
+    // A failed D2H may leave all of the previous member's valid fragments
+    // in a pinned slot. Compression and the resume header both accept them.
+    auto stale = entry;
+    stale.group_id = derive_group_id(2);
+    stale.plot_id = pos2gpu::plot_id_for_group(stale.group_id, stale.plot_index, stale.collection);
+    bool rejected_copy = false;
+    std::thread failed_gpu([&] {
+        pos2gpu::record_async_error("injected final device copy failure");
+        try { pos2gpu::write_plot_file_parallel(path.string(), fragments, stale); }
+        catch (std::runtime_error const& e) {
+            rejected_copy = std::string_view(e.what()).find("injected final device copy failure") != std::string_view::npos;
+        }
+    });
+    failed_gpu.join();
+    if (!rejected_copy || std::filesystem::exists(path) || pos2gpu::plot_file_matches(path.string(), stale)) return false;
     auto expected = fragments;
     if (!raw) expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
     auto write = [&] { pos2gpu::write_plot_file_parallel(path.string(), fragments, entry); };
+    auto refuses_replacement = [&] {
+        std::ifstream before(path, std::ios::binary);
+        std::string original{std::istreambuf_iterator<char>(before), {}};
+        before.close();
+        try { write(); return false; } catch (std::exception const&) {}
+        std::ifstream after(path, std::ios::binary);
+        return original == std::string(std::istreambuf_iterator<char>(after), {});
+    };
+    { std::ofstream unrelated(path); unrelated << "private recovery manifest\n"; }
+    if (!refuses_replacement()) return false;
+    std::filesystem::remove(path);
     write();
+    // Cancel after the replacement has been flushed. The original file must
+    // keep its identity and the temporary file must be removed.
+    namespace io = group_grow::file_io;
+    io::Stat original{}, kept{};
+    if (io::inspect_link(path, &original, io::FileUse::ordinary)) return false;
+    auto filenames = [&] {
+        std::set<std::filesystem::path> names;
+        for (auto const& file : std::filesystem::directory_iterator(dir)) names.insert(file.path());
+        return names;
+    };
+    auto const before = filenames();
+    try {
+        pos2gpu::write_plot_file_parallel(path.string(), fragments, entry, 1, [&] {
+            for (auto const& file : std::filesystem::directory_iterator(dir))
+                if (!before.contains(file.path()) && std::filesystem::is_regular_file(file.symlink_status()) &&
+                    file.file_size() == static_cast<std::uintmax_t>(original.st_size))
+                    throw pos2gpu::PlotInterrupted{};
+        });
+        return false;
+    } catch (pos2gpu::PlotInterrupted const&) {}
+    if (io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
+    if (filenames() != before) return false;
     std::ifstream in(victim);
     std::string sentinel; std::getline(in, sentinel);
     if (sentinel != "preserve me" || std::filesystem::is_symlink(path)) return false;
@@ -149,6 +206,16 @@ bool file_safety(bool raw)
     if (pos2gpu::plot_file_matches(path.string(), wrong)) return false;
     wrong.memo.clear();
     if (pos2gpu::plot_file_matches(path.string(), wrong)) return false;
+    // Grow keeps this native lock across a publication rename. A competing
+    // ordinary writer must preserve the file while another handle owns it.
+    int const held = io::open_file(path, io::read_only | io::close_on_exec | io::no_follow, 0600, io::FileUse::ordinary);
+    if (held < 0) return false;
+    bool refused = false;
+    if (!io::lock_file(held, io::lock_exclusive | io::lock_nonblocking, io::FileUse::ordinary)) {
+        try { write(); }
+        catch (std::exception const& error) { refused = std::string(error.what()).find("already in use") != std::string::npos; }
+    }
+    if (io::close_file(held) || !refused || pos2gpu::read_plot_file_fragments(path.string()) != expected) return false;
     for (int attempt = 0; attempt < 16; ++attempt) {
         std::exception_ptr errors[2];
         std::thread writers[2];
@@ -167,12 +234,42 @@ bool file_safety(bool raw)
     }
     auto const verification = pos2gpu::verify_plot_file(path.string(), 100, true);
     if (verification.proofs_found == 0 || verification.full_proofs_validated != verification.proofs_found) return false;
+    if (!raw) {
+        constexpr uint64_t memory_bytes = uint64_t(512) << 20;
+        pos2gpu::check_plot_file_structure_bounded(path.string(), memory_bytes);
+        auto const bounded = pos2gpu::verify_plot_file_bounded(path.string(), {100, 1}, memory_bytes);
+        if (bounded.full_proofs_validated != 1 || !bounded.trials || bounded.trials > 100) return false;
+        auto rejects = [](auto operation) {
+            try { operation(); } catch (std::exception const&) { return true; }
+            return false;
+        };
+        if (!rejects([&] { pos2gpu::check_plot_file_structure_bounded(path.string(), 0); })) return false;
+        if (!rejects([&] { pos2gpu::check_plot_file_structure_bounded(path.string(), 1); })) return false;
+        if (!rejects([&] { pos2gpu::check_plot_file_structure_bounded(path.string(), memory_bytes,
+            [] { throw std::runtime_error("cancelled structural check"); }); })) return false;
+        unsigned cancellation_checks = 0;
+        if (!rejects([&] { pos2gpu::check_plot_file_structure_bounded(path.string(), memory_bytes,
+            [&] { if (++cancellation_checks == 2) throw std::runtime_error("cancelled structural check"); }); })) return false;
+        if (!rejects([&] { pos2gpu::verify_plot_file_bounded(path.string(), {100, 1}, 1); })) return false;
+        if (!rejects([&] { pos2gpu::verify_plot_file_bounded(path.string(), {100, 1}, memory_bytes,
+            [] { throw std::runtime_error("cancelled proof sample"); }); })) return false;
+        // A zero tail can decode to the same chunk sizes; production validation
+        // must still reject a noncanonical index instead of accepting padding.
+        { std::ofstream append(path, std::ios::binary | std::ios::app); append.put(0); }
+        if (!rejects([&] { pos2gpu::check_plot_file_structure_bounded(path.string(), memory_bytes); })) return false;
+        if (!rejects([&] { pos2gpu::verify_plot_file_bounded(path.string(), {100, 1}, memory_bytes); })) return false;
+        write();
+    }
     auto corrupt_u64 = [&](std::streamoff offset) {
         std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
         uint64_t const impossible = ~uint64_t{0};
         file.seekp(offset); file.write(reinterpret_cast<char const*>(&impossible), sizeof(impossible));
         file.close();
-        bool const rejected = !pos2gpu::plot_file_matches(path.string(), entry);
+        bool rejected = !pos2gpu::plot_file_matches(path.string(), entry);
+        if (!raw) {
+            try { pos2gpu::check_plot_file_structure_bounded(path.string(), uint64_t(512) << 20); rejected = false; }
+            catch (std::exception const&) {}
+        }
         write();
         return rejected;
     };
@@ -186,12 +283,23 @@ bool file_safety(bool raw)
         file.seekp(4); file.put(1);
     }
     if (pos2gpu::plot_file_matches(path.string(), entry)) return false;
+    if (!refuses_replacement()) return false;
+    std::filesystem::remove(path);
     write();
     auto const size = std::filesystem::file_size(path);
     std::filesystem::resize_file(path, size - 1);
     if (pos2gpu::plot_file_matches(path.string(), entry)) return false;
+    if (!raw) {
+        try { pos2gpu::check_plot_file_structure_bounded(path.string(), uint64_t(512) << 20); return false; }
+        catch (std::exception const&) {}
+    }
+    entry.memo[0] ^= 1;
+    if (!refuses_replacement()) return false;
+    entry.memo[0] ^= 1;
+    write();
+    if (!pos2gpu::plot_file_matches(path.string(), entry)) return false;
     { std::ofstream junk(path); junk << "pos2" << std::string(60, 'x'); }
-    if (pos2gpu::plot_file_matches(path.string(), entry)) return false;
+    if (pos2gpu::plot_file_matches(path.string(), entry) || !refuses_replacement()) return false;
     std::printf("  OK exclusive temp, concurrent writers, resume identity/bounds, and %zu full proofs\n",
                 verification.full_proofs_validated);
     return true;

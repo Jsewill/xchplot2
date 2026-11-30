@@ -10,6 +10,9 @@ on:
       - '.github/workflows/release.yml'
       - 'ci/install-matrix/**'
       - 'ci/release/**'
+      - 'scripts/build-release.ps1'
+      - 'scripts/test/release.py'
+      - 'scripts/test/windows.py'
       - '.github/actionlint.*'
       - '.github/dependabot.yml'
       - '**/*.md'
@@ -108,7 +111,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             cmake ninja-build curl ca-certificates pkg-config \
-            git build-essential
+            git build-essential libssl-dev
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

@@ -6,10 +6,6 @@
 // the deliberate-overrun cases below are the only thing standing behind
 // any conclusion drawn from the guard.
 //
-// HostGuard reads its config once, from the environment, in a function-
-// local static — so this test re-execs itself with XCHPLOT2_HOST_GUARD set
-// rather than trying to reconfigure a live instance.
-//
 // Pure arithmetic over malloc'd memory, no SYCL/GPU — runs anywhere.
 
 #include "host/HostGuard.hpp"
@@ -17,12 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
-#include <vector>
-
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -57,24 +47,11 @@ struct Alloc {
 
 }  // namespace
 
-int main(int argc, char** argv)
+int main()
 {
-    // Re-exec once with the guard enabled (see file header).
-    if (argc < 2 || std::string(argv[1]) != "--armed") {
-#ifdef _WIN32
-        // No guard instance exists yet, so Windows can enable it in-process.
-        _putenv_s("XCHPLOT2_HOST_GUARD", "1");
-#else
-        setenv("XCHPLOT2_HOST_GUARD", "1", 1);
-        std::vector<char*> av{argv[0], const_cast<char*>("--armed"), nullptr};
-        execv(argv[0], av.data());
-        std::perror("execv");
-        return 1;
-#endif
-    }
-
+    pos2gpu::plot_runtime_options().host_guard = true;
     auto& g = pos2gpu::HostGuard::instance();
-    check(g.enabled(),                "guard enables from XCHPLOT2_HOST_GUARD");
+    check(g.enabled(),                "guard enables through its plotting option");
     check(g.pad_bytes() == (1u << 20), "default redzone is 1 MiB per side");
 
     {   // Clean lifetime: no damage, and the user pointer is offset.

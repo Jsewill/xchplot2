@@ -16,50 +16,42 @@ if(DEFINED ENV{RELEASE_TAG} AND NOT "$ENV{RELEASE_TAG}" STREQUAL ""
     message(FATAL_ERROR "Release tag must match v${PROJECT_VERSION}-cuda-only")
 endif()
 
-execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    OUTPUT_VARIABLE _release_revision OUTPUT_STRIP_TRAILING_WHITESPACE
-    COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND "${GIT_EXECUTABLE}" diff --quiet HEAD --
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" RESULT_VARIABLE _release_dirty)
-if(NOT _release_dirty EQUAL 0)
-    string(APPEND _release_revision "-dirty")
-endif()
+set(_release_inventory "${CMAKE_BINARY_DIR}/BUILDINFO.txt.in")
 execute_process(COMMAND rustc --version
     OUTPUT_VARIABLE _release_rust OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY)
-file(WRITE "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+file(WRITE "${_release_inventory}"
     "xchplot2 ${PROJECT_VERSION}\n"
     "Backend: native CUDA\n"
-    "Source: ${_release_revision}\n"
-    "pos2-chip: ${POS2_CHIP_GIT_TAG} (contrib/pos2-solver-candidates.patch applied)\n"
+    "Source: @source_revision@\n"
+    "pos2-chip: ${POS2_CHIP_GIT_TAG} (contrib/pos2-solver-candidates.patch and contrib/pos2-solver-thread-limit.patch applied)\n"
     "System: ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}\n"
     "C++: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\n"
     "CUDA: ${CMAKE_CUDA_COMPILER_VERSION}\n"
     "CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}\n"
     "Rust: ${_release_rust}\n")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-    file(APPEND "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+    file(APPEND "${_release_inventory}"
         "pos2-chip: contrib/pos2-arm-cuda.patch applied (ARM CUDA/MSVC intrinsics)\n")
 endif()
 if(_cccl_arch_patch_applied)
-    file(APPEND "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+    file(APPEND "${_release_inventory}"
         "CCCL: contrib/cccl-arch-list.patch applied to toolkit headers\n")
 endif()
 if(_cccl_patch_applied)
-    file(APPEND "${CMAKE_BINARY_DIR}/BUILDINFO.txt"
+    file(APPEND "${_release_inventory}"
         "CCCL: contrib/cccl-windows-ptx.patch applied to toolkit headers\n")
 endif()
 
 install(TARGETS xchplot2 RUNTIME DESTINATION bin)
-install(FILES "${CMAKE_BINARY_DIR}/BUILDINFO.txt" DESTINATION .)
 if(WIN32)
     install(FILES ci/release/README.windows.txt DESTINATION . RENAME README.txt)
     install(FILES ci/release/microsoft-runtime.txt DESTINATION licenses)
 else()
     install(FILES ci/release/README.txt DESTINATION .)
 endif()
-install(FILES LICENSE DESTINATION licenses)
+install(FILES LICENSE NOTICE DESTINATION licenses)
+install(FILES "${XCHPLOT2_MDNS_DIR}/LICENSE" DESTINATION licenses RENAME mdns.txt)
 install(DIRECTORY "${XCHPLOT2_LICENSE_DIR}/" DESTINATION licenses)
 install(FILES "${POS2_CHIP_DIR}/LICENSE" DESTINATION licenses RENAME pos2-chip.txt)
 install(FILES "${POS2_CHIP_DIR}/lib/fse/LICENSE" DESTINATION licenses RENAME fse.txt)
@@ -81,6 +73,8 @@ set(CPACK_PACKAGE_NAME xchplot2)
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_FILE_NAME "xchplot2-${PROJECT_VERSION}-${_release_system}-${_release_arch}-cuda")
 set(CPACK_PACKAGE_CHECKSUM SHA256)
+set(CPACK_XCHPLOT2_BUILD_DIR "${CMAKE_BINARY_DIR}")
+set(CPACK_POST_BUILD_SCRIPTS "${CMAKE_CURRENT_LIST_DIR}/RecordCandidate.cmake")
 if(NOT MSVC)
     set(CPACK_STRIP_FILES ON)
 endif()

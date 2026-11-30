@@ -110,6 +110,20 @@ pos2gpu::WorkerTimeline make_worker(int dev, double init_s, double warm_s,
 int main()
 {
     bool all_ok = true;
+    {
+        pos2gpu::WorkerTimeline cpu, gpu, compact, unknown;
+        cpu.device_id = pos2gpu::kCpuDeviceId;
+        cpu.pipeline = "cpu";
+        gpu.device_id = compact.device_id = unknown.device_id = 0;
+        gpu.pipeline = "pool";
+        compact.pipeline = "compact";
+        using pos2gpu::matching_bench_pipelines;
+        all_ok &= check(matching_bench_pipelines({cpu, gpu, cpu}, {cpu, cpu, gpu}), "same workers in a different order");
+        all_ok &= check(!matching_bench_pipelines({cpu, gpu, cpu}, {cpu, gpu, gpu}), "worker multiplicity changed");
+        all_ok &= check(!matching_bench_pipelines({cpu, gpu}, {cpu}), "missing worker");
+        all_ok &= check(!matching_bench_pipelines({gpu}, {compact}), "changed GPU pipeline");
+        all_ok &= check(!matching_bench_pipelines({unknown}, {unknown}), "unrecorded pipeline");
+    }
 
     // ---------------------------------------------------------------------
     // 1. Single worker: must be bit-identical to the legacy arithmetic, so

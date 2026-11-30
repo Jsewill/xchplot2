@@ -56,11 +56,8 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           args=(-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON)
-          case "$GPU_BACKEND" in
-            cuda) args+=(-DXCHPLOT2_BUILD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native) ;;
-            hip|level_zero) args+=(-DXCHPLOT2_BUILD_CUDA=OFF -DACPP_TARGETS=generic) ;;
-            *) echo "Unsupported GPU backend: $GPU_BACKEND" >&2; exit 1 ;;
-          esac
+          if [[ $GPU_BACKEND != cuda ]]; then echo "Native CUDA requires the cuda backend" >&2; exit 1; fi
+          args+=(-DCMAKE_CUDA_ARCHITECTURES=native)
           cmake -S . -B "$BUILD_DIR" "${args[@]}" 2>&1 | tee "$LOG_DIR/configure.log"
           cmake --build "$BUILD_DIR" --parallel 4 2>&1 | tee "$LOG_DIR/build.log"
           cp "$BUILD_DIR/CMakeCache.txt" "$LOG_DIR/CMakeCache.txt"

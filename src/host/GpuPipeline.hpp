@@ -16,7 +16,14 @@
 
 #pragma once
 
+#include "gpu/AsyncErrorLog.hpp"
+
+#include <algorithm>
 #include <array>
+#include <future>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -33,7 +40,36 @@ struct GpuPipelineConfig {
     int strength = 2;
     bool testnet = false;
     bool profile = false;   // print per-phase cudaEvent timing breakdown to stderr
+    unsigned host_threads = 0;
+    std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
 };
+
+namespace detail {
+// Native streaming sorts merge disjoint runs at each level. A producer's
+// caller participates in the grant and every spawned merge finishes before
+// any callback error or permit release can expose its buffers to another job.
+template<class Merge>
+void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
+                         std::vector<uint64_t> const& ends, Merge const& merge)
+{
+    for (int width = 1; width < n_tiles; width *= 2) {
+        unsigned const runs = unsigned((n_tiles - 1 + width) / (2 * width));
+        unsigned const lanes = cfg.host_threads ? std::min(cfg.host_threads, runs) : runs;
+        auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
+        auto run = [&](unsigned i) {
+            int const left = int(i) * 2 * width;
+            merge(ends[left], ends[left + width], ends[std::min(left + 2 * width, n_tiles)]);
+        };
+        for (unsigned first = 0; first < runs; first += lanes) {
+            std::vector<std::future<void>> workers;
+            for (unsigned i = first + 1; i < std::min(first + lanes, runs); ++i)
+                workers.emplace_back(std::async(std::launch::async, run, i));
+            run(first);
+            for (auto& worker : workers) worker.get();
+        }
+    }
+}
+} // namespace detail
 
 // T3 fragment ownership depends on which overload produced this result.
 //   run_gpu_pipeline(cfg)                        — t3_fragments_storage owns.
@@ -65,17 +101,165 @@ struct GpuPipelineResult {
     void* d2h_done_event = nullptr;
 };
 
+// A Tiny match bucket can exceed its device staging estimate. Its kernel
+// stops emitting at the supplied limit, so the reported count after overflow
+// is a lower bound. Retry directly into the remaining mapped host output.
+template<class Match, class Copy>
+uint64_t collect_match_bucket(uint64_t staging_capacity, uint64_t remaining, Match match, Copy copy)
+{
+    auto const count = match(false, staging_capacity);
+    if (count > remaining) throw std::runtime_error("GPU match exceeds remaining plot capacity");
+    if (count <= staging_capacity) {
+        copy(count);
+        return count;
+    }
+    auto const direct_count = match(true, remaining);
+    if (direct_count > remaining || direct_count < count)
+        throw std::runtime_error("GPU match retry returned an invalid row count");
+    return direct_count;
+}
+
 // Block until a pipeline result's overlapped D2H has landed in the
 // pinned slot. No-op when d2h_done_event is null.
 void wait_pipeline_d2h(GpuPipelineResult const& result);
+
+// Optional bounded handoff for consumers that retain a compact representation.
+// The caller owns a pinned transfer allocation and consumes each tile
+// synchronously before its window is reused. Device drains split the allocation
+// into alternating windows so the next transfer can overlap CPU consumption.
+// Tiles arrive in canonical fragment order;
+// total_count is constant across callbacks, including an empty callback when no
+// fragments were produced. Exceptions from consume propagate to the caller.
+// Sink overloads return counts only: result.fragments() is empty. Existing
+// host-sort tiers still need their full-size merge buffer internally. Streaming
+// sink calls must not stop at an intermediate table boundary.
+struct GpuFragmentSink {
+    std::span<uint64_t> pinned_window;
+    void* context = nullptr;
+    void (*consume)(void* context, std::span<uint64_t const> tile,
+                    uint64_t total_count) = nullptr;
+
+    void validate() const
+    {
+        if (pinned_window.empty() || !pinned_window.data() || !consume)
+            throw std::invalid_argument("GPU fragment sink requires a pinned window and consumer");
+    }
+
+    // The transfer operation fills a window slice from the given source offset
+    // and finishes before returning. Kept host-only so the bounded handoff and
+    // exception boundary can be checked without a GPU runtime.
+    template <typename Transfer>
+    void drain(uint64_t count, Transfer&& transfer) const
+    {
+        validate();
+        if (count == 0)
+        {
+            consume(context, {}, 0);
+            return;
+        }
+        for (uint64_t offset = 0; offset < count;)
+        {
+            auto const remaining = count - offset;
+            auto const size = remaining < pinned_window.size() ? remaining : pinned_window.size();
+            auto const tile = pinned_window.first(size);
+            transfer(tile, offset);
+            check_gpu_output();
+            consume(context, tile, count);
+            offset += size;
+        }
+    }
+
+    // Submit returns an event with wait_and_throw(). Drain must complete every
+    // submitted transfer, including one whose submission throws before returning
+    // its event. These small operations keep the ownership protocol host-testable.
+    // Only one copy is in flight: wait for this tile, submit the next into the
+    // other window, then consume this tile before its window can be reused.
+    template <typename Submit, typename Drain>
+    void drain_overlapped(uint64_t count, Submit&& submit, Drain&& drain_pending) const
+    {
+        validate();
+        try
+        {
+            if (pinned_window.size() < 2)
+            {
+                drain(count, [&](std::span<uint64_t> tile, uint64_t offset)
+                { submit(tile, offset).wait_and_throw(); });
+                return;
+            }
+            if (count == 0)
+            {
+                consume(context, {}, 0);
+                return;
+            }
+            auto const first = pinned_window.size() / 2;
+            std::array<std::span<uint64_t>, 2> const windows{
+                pinned_window.first(first), pinned_window.subspan(first)};
+            auto tile_at = [&](unsigned slot, uint64_t offset)
+            {
+                auto const remaining = count - offset;
+                return windows[slot].first(remaining < windows[slot].size() ? remaining : windows[slot].size());
+            };
+            using Event = decltype(submit(std::span<uint64_t>{}, uint64_t{}));
+            std::optional<Event> pending;
+            uint64_t offset = 0;
+            unsigned slot = 0;
+            auto current = tile_at(slot, offset);
+            pending.emplace(submit(current, offset));
+            for (;;)
+            {
+                pending->wait_and_throw();
+                check_gpu_output();
+                pending.reset();
+                offset += current.size();
+                auto next = offset < count ? tile_at(slot ^ 1, offset) : std::span<uint64_t>{};
+                if (!next.empty()) pending.emplace(submit(next, offset));
+                consume(context, current, count);
+                if (!pending) break;
+                current = next;
+                slot ^= 1;
+            }
+        }
+        catch (...)
+        {
+            // Keep the original callback/submission/event error, but finish any
+            // queued copy before its source or destination can leave this scope.
+            try { drain_pending(); } catch (...) {}
+            throw;
+        }
+    }
+};
+
+// Independent device destination for a pooled producer whose prior output is
+// still being drained. acquire runs once immediately before final T3 sort; it
+// must finish the destination's previous consumer before returning. The caller
+// owns this non-aliasing device allocation and its VRAM admission. The pipeline
+// finishes every write before returning counts, with no host fragments. A later
+// pipeline may reuse its pool while the caller drains this destination.
+struct GpuDeviceFragmentOutput {
+    void* context = nullptr;
+    std::span<uint64_t> (*acquire)(void* context, uint64_t count) = nullptr;
+
+    void validate() const
+    {
+        if (!acquire)
+            throw std::invalid_argument("GPU device output requires a destination callback");
+    }
+    std::span<uint64_t> destination(uint64_t count) const
+    {
+        validate();
+        auto const result = acquire(context, count);
+        if (!result.data() || result.size() < count)
+            throw std::runtime_error("GPU device output destination is smaller than the fragment count");
+        return result.first(count);
+    }
+};
 
 // One-shot path: allocates a transient pool, runs the pipeline, then copies
 // the pinned T3 fragments into t3_fragments_storage so the result is
 // self-contained after the pool is destroyed.
 //
-// If XCHPLOT2_STREAMING=1 is set in the environment, this routes through
-// run_gpu_pipeline_streaming() instead — useful for exercising the low-VRAM
-// path from unchanged call sites.
+// If the pool exceeds device headroom, select the first streaming tier that
+// fits the same VRAM limit and margin used by batch plotting.
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg);
 
 // Batch path: runs the pipeline writing D2H into pool.h_pinned_t3[pinned_index]
@@ -86,7 +270,11 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg);
 // otherwise throws.
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
                                    GpuBufferPool& pool,
-                                   int pinned_index);
+                                   int pinned_index, std::function<void()> const& acquire_pinned = {});
+GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
+                                   GpuFragmentSink const& sink);
+GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
+                                   GpuDeviceFragmentOutput const& output);
 
 // Streaming path: per-phase cudaMalloc / cudaFree instead of a persistent
 // pool. Targets GPUs where the full pool (~15 GB at k=28) will not fit.
@@ -180,9 +368,25 @@ struct StreamingPinnedScratch {
     // GpuPipeline still routes Tiny through the Minimal code path until
     // the per-Phase wiring lands).
     bool tiny_mode = false;
+
+    // Staged plotting hands the sorted columns and their exact counts to the
+    // next CUDA device. Tiny and Minimal already materialize these columns.
+    bool stop_after_t1_sort = false, start_at_t2_match = false;
+    bool stop_after_t2_sort = false, start_at_t3_match = false;
+    uint64_t t1_count_in = 0, t2_count_in = 0;
+    // Optional receiver-device destinations for the T2 boundary. The ordinary
+    // h_meta and h_t2_xbits remain portable host scratch for the producer.
+    int peer_device = -1;
+    uint64_t* peer_t2_meta = nullptr;
+    uint32_t* peer_t2_xbits = nullptr;
     // Expected logical peak for the optional regression assertion. Zero skips
     // that assertion; allocation admission still derives its cap from the tier.
     uint64_t expected_peak_bytes = 0;
+    // Bytes granted to this producer, including the CUDA safety margin. Zero is automatic.
+    uint64_t device_limit = 0;
+    // A compute worker can credit its own retained device allocations only.
+    // Use exact allocations for isolated grants, outside the process-wide cache.
+    bool use_shared_device_pool = true;
 
     // ---- Host-RAM disk-offload (see host/SpillEngine.hpp) ----
     //
@@ -234,11 +438,14 @@ struct StreamingPinnedScratch {
 
     // Suppress the pipeline's per-plot [spill] chatter (BatchOptions::quiet).
     bool quiet = false;
+    bool check_vram = false;
 };
 
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
                                              uint64_t* pinned_dst,
                                              size_t    pinned_capacity,
+                                             StreamingPinnedScratch const& scratch);
+GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg, GpuFragmentSink const& sink,
                                              StreamingPinnedScratch const& scratch);
 
 // Allocate / free host-pinned memory — thin wrappers around
@@ -250,36 +457,14 @@ void      streaming_free_pinned_uint64(uint64_t* ptr);
 uint32_t* streaming_alloc_pinned_uint32(size_t count);
 void      streaming_free_pinned_uint32(uint32_t* ptr);
 
-// Returns an approximate free-VRAM count on the current CUDA device.
-// Used by BatchPlotter to pick between plain and compact streaming.
+// Free VRAM for the current device, limited by --max-vram.
 size_t streaming_query_free_vram_bytes();
 
-// Hand every block the stream-ordered allocator is caching back to the driver,
-// on the CALLING thread's device (the pool is per-device and the enable flag is
-// thread_local, so call this from the worker that did the allocating).
-//
-// Why this is public rather than an internal detail: the pool's release
-// threshold only takes effect at the NEXT synchronization point, so a caller
-// that finishes a batch and then reads free VRAM — bench's second pass, a
-// supervisor sizing the next job — measures the card while the pool still holds
-// the previous batch's blocks. Measured on a 4090 at k=28 with the card
-// squeezed to ~9 GiB free: 9.06 GiB before, 6.97 GiB after, which is enough to
-// drop the tier picker from plain to compact. Setting the release threshold to
-// 0 does NOT fix it — the release still waits for a sync that has not happened
-// yet. Only an explicit trim does.
-//
-// No-op when the async pool is off (POS2GPU_NO_ASYNC_ALLOC=1, or a device with
-// no memory-pool support). Synchronizes the device, so call it at a batch
-// boundary, never inside a plot.
+// Trim the current device's stream-ordered pool at a batch boundary before
+// sampling free VRAM. Trimming synchronizes outstanding device work.
 void streaming_release_cached_vram();
 
-// Raw cudaMemGetInfo for the given device ordinal. False when the query fails.
-//
-// Deliberately does NOT honour POS2GPU_MAX_VRAM_MB, unlike the query above: this
-// is the driver's own accounting, used by bench's VRAM watchdog to check what a
-// plot really consumed. Feeding it a synthetic cap would make the watchdog
-// measure the pretend card instead of the real one — and the watchdog exists
-// precisely to catch the cases where our model and the driver disagree.
+// Read the driver's free and total bytes, independent of the plotting limit.
 bool streaming_device_memory_probe(int ordinal, size_t& free_b, size_t& total_b);
 
 // Multi-GPU device binding. bind_current_device() calls cudaSetDevice

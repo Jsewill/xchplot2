@@ -60,7 +60,7 @@ def main():
     parser.add_argument("--seed", help="32-byte seed in hex; random by default")
     parser.add_argument("--k", type=int, default=28)
     parser.add_argument("--strength", type=int, default=2)
-    parser.add_argument("--collection", "-g", type=int, default=0, help="shared collection (default: 0)")
+    parser.add_argument("--collection", "-g", type=int, default=0, help="shared collection number (default: 0)")
     parser.add_argument("--plot-index", type=int, default=0, help="first member's index (default: 0)")
     parser.add_argument("--group-size", type=int, required=True, help="members per file")
     parser.add_argument("--files", type=int, default=1, help="files sharing one group ID (default: 1)")

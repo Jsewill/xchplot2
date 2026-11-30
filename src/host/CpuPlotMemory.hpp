@@ -2,17 +2,19 @@
 // and execution on both GPU branches and by standalone compute workers.
 #pragma once
 
+#include "host/PlotParameters.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace pos2gpu::cpu {
 
 inline uint32_t member_bound(unsigned k)
 {
-    if (k < 18 || k > 28 || k % 2) throw std::invalid_argument("unsupported CPU plot k");
+    if (!supported_plot_k(k)) throw std::invalid_argument("unsupported CPU plot k");
     const uint32_t n = uint32_t{1} << k;
     // Same table cardinality envelope as the plot format's reference producer.
     return n + (uint32_t{4} << (k - (8 - (28 - k) / 2)));
@@ -50,7 +52,7 @@ struct Layout {
 
     uint64_t peak_bytes(unsigned strength = 2) const
     {
-        if (strength < 2 || strength > std::min(17u, k - 3)) throw std::invalid_argument("unsupported CPU match strength");
+        if (!supported_plot_strength(k, strength)) throw std::invalid_argument("unsupported CPU match strength");
         // Xs/T1/T2 carry 8/12/16 bytes. T3 emits an 8-byte fragment.
         // All supported sizes have four sections. T1 has four match keys,
         // and T2/T3 use the requested strength.
@@ -73,19 +75,47 @@ struct Layout {
 
 // A worker can receive fewer permits than it offered. Block sizes change at
 // powers of two, so the largest allocation need not use the most lanes.
+inline std::pair<unsigned, uint64_t> member_grant(unsigned k, unsigned threads, unsigned strength, uint64_t bytes)
+{
+    const auto max_lanes = Layout(k, threads).lanes;
+    uint64_t peak = Layout(k, 1).peak_bytes(strength);
+    for (unsigned n = 2; n <= max_lanes; ++n)
+    {
+        auto const next = std::max(peak, Layout(k, n).peak_bytes(strength));
+        if (next > bytes) return {n - 1, peak};
+        peak = next;
+    }
+    return {threads, peak};
+}
+
 inline uint64_t member_peak(unsigned k, unsigned threads = 0, unsigned strength = 2)
 {
-    const auto max_lanes = Layout(k, threads ? threads : std::numeric_limits<unsigned>::max()).lanes;
-    uint64_t peak = 0;
-    for (unsigned n = 1; n <= max_lanes; ++n)
-        peak = std::max(peak, Layout(k, n).peak_bytes(strength));
-    return peak;
+    return member_grant(k, threads ? threads : std::numeric_limits<unsigned>::max(), strength, UINT64_MAX).second;
 }
 
 // The worker also needs its thread runtime and writer/codec bookkeeping.
+inline constexpr uint64_t worker_overhead = uint64_t{128} << 20;
+
 inline uint64_t worker_peak(unsigned k, unsigned threads = 0, unsigned strength = 2)
 {
-    return member_peak(k, threads, strength) + (uint64_t{128} << 20);
+    return member_peak(k, threads, strength) + worker_overhead;
+}
+
+// Include every smaller execution team in the grant, as in member_peak.
+// Keep the one-lane requirement visible when even the smallest task cannot fit.
+inline std::pair<unsigned, uint64_t> worker_grant(unsigned k, unsigned strength, unsigned threads, uint64_t bytes)
+{
+    auto grant = member_grant(k, threads, strength, bytes - std::min(bytes, worker_overhead));
+    grant.second += worker_overhead;
+    return grant;
+}
+
+// Each observation is available host memory plus process RSS. The part of
+// the initial observation outside the physical grant stays reserved.
+inline uint64_t live_worker_budget(uint64_t physical, uint64_t ceiling, uint64_t initial, uint64_t current)
+{
+    uint64_t const reserved = initial - physical;
+    return std::min(ceiling, current - std::min(current, reserved));
 }
 
 } // namespace pos2gpu::cpu

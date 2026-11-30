@@ -38,12 +38,15 @@
 #pragma once
 
 #include "host/SpillEngine.hpp"
+#include "host/GpuCleanup.hpp"
+#include "gpu/CudaError.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace pos2gpu {
 
@@ -52,11 +55,9 @@ struct CudaSpillHostOps final : SpillHostOps {
     // stream, which is what the streaming pipeline uses today.
     cudaStream_t stream = nullptr;
 
-    // Bytes currently handed out as staging, for the caller's host-RAM
-    // accounting. The engine allocates kNumWindows * kStageBytes (64 MiB) and
-    // holds it for the life of the pipeline invocation, no matter how many
-    // tables spill — so this should read 64 MiB, and a number that grows with
-    // the table count means a window leak.
+    // The engine owns the windows. Keep their exact sizes through partial
+    // construction and worker retirement if the CUDA context is lost.
+    std::unordered_map<void*, std::size_t> allocations;
     std::size_t staging_live = 0;
 
     explicit CudaSpillHostOps(cudaStream_t s = nullptr) : stream(s) {}
@@ -69,37 +70,32 @@ struct CudaSpillHostOps final : SpillHostOps {
         // would force the driver to bounce through its own pinned buffer on
         // each one.
         cudaError_t const err = cudaHostAlloc(&p, bytes, cudaHostAllocDefault);
-        if (err != cudaSuccess || !p) {
-            throw std::runtime_error(
-                std::string("cudaHostAlloc(") + (what ? what : "spill staging") +
-                ", " + std::to_string(bytes) + " B) failed: " +
-                cudaGetErrorString(err));
+        if (err != cudaSuccess)
+            throw CudaError(err, std::string("cudaHostAlloc(") + (what ? what : "spill staging") +
+                ", " + std::to_string(bytes) + " B)");
+        try { allocations.emplace(p, bytes); }
+        catch (...) {
+            release_gpu_memory("CUDA spill staging", bytes, &GpuCleanupCharges::host,
+                [&] { check_cuda(cudaFreeHost(p), "free CUDA spill staging"); }, true);
+            throw;
         }
         staging_live += bytes;
         return p;
     }
 
-    void free_staging(void* p) override
+    void free_staging(void* p, bool partial) noexcept override
     {
-        if (p) cudaFreeHost(p);
+        if (!p) return;
+        auto const owned = allocations.extract(p);
+        if (owned) staging_live -= owned.mapped();
+        release_gpu_memory("CUDA spill staging", owned ? owned.mapped() : 0, &GpuCleanupCharges::host,
+            [&] { check_cuda(cudaFreeHost(p), "free CUDA spill staging"); }, partial);
     }
 
     void copy_blocking(void* dst, void const* src, std::size_t bytes) override
     {
-        cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream);
-        if (err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("spill copy_blocking: cudaMemcpyAsync(") +
-                std::to_string(bytes) + " B) failed: " + cudaGetErrorString(err));
-        }
-        // Load-bearing. See the header comment: the caller hands this window
-        // to another thread the moment we return.
-        err = cudaStreamSynchronize(stream);
-        if (err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("spill copy_blocking: cudaStreamSynchronize failed: ") +
-                cudaGetErrorString(err));
-        }
+        check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream), "copy CUDA spill staging");
+        check_cuda(cudaStreamSynchronize(stream), "wait for CUDA spill staging");
     }
 };
 

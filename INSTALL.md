@@ -15,6 +15,10 @@ Download the Linux or Windows x86-64/ARM64 CUDA archive and its `.sha256` file f
 [GitHub Releases](https://github.com/Jsewill/xchplot2/releases).
 Each release contains SYCL and native CUDA packages with the same version;
 choose the `-cuda` package for this branch.
+The 0.15.0 Linux and experimental Windows packages include grouped plotting,
+drive filling, farm migration, and shared CPU/GPU workers. The command
+reference describes [drive layouts](REFERENCE.md#grouped-plotting-and-drive-filling)
+and [worker enrollment](REFERENCE.md#shared-compute).
 On Linux, verify it with `sha256sum -c ARCHIVE.tar.gz.sha256`, replacing `ARCHIVE`
 with the downloaded filename without `.tar.gz`. Extract it, then run
 `./bin/xchplot2 devices` from the extracted directory. Add that `bin`
@@ -26,15 +30,15 @@ and SSE4.1, or an ARMv8-A CPU with crypto extensions. The ARM64 archive
 targets CUDA's Linux SBSA platform. It includes native GPU code for
 Maxwell through Blackwell and the CUDA runtime; no development toolkit is
 needed. Use a compatible NVIDIA driver; 575.57.08+ is recommended for the
-pinned CUDA 12.9.1 build. Compiled architecture coverage does not imply that
-every card has been tested. Check the release notes for hardware qualification.
+pinned CUDA 12.9.1 build. Use `xchplot2 devices --verbose` to inspect the
+adapters and available memory on your machine.
 
 On Windows, compare `(Get-FileHash ARCHIVE.zip -Algorithm SHA256).Hash`
 with the first field in `ARCHIVE.zip.sha256`, then extract the ZIP and run
 `.\bin\xchplot2.exe devices`. See [Windows](#windows) for its requirements.
 
-Each archive includes `BUILDINFO.txt` with source and toolchain versions,
-and `licenses/` with dependency notices. Releases without an archive require
+Run `xchplot2 --version` to identify the installed revision. The `licenses/`
+directory contains dependency notices. Releases without an archive require
 a source build using the instructions below.
 
 ## Requirements
@@ -42,8 +46,13 @@ a source build using the instructions below.
 Requires CUDA Toolkit **12.0+** (12.0 is the floor — `cudaGetDeviceProperties_v2`,
 the v2 ABI we link, and CUDA C++20 dialect all need 12.0; the latest benchmark used 13.3.73), **C++20** host compiler, **CMake ≥ 3.26** (3.26+ knows
 how to drive nvcc 12.5+; lower works for older nvcc), and a Rust
-toolchain from rustup `stable`. The release builds use **Rust 1.98.1**;
-older distro-packaged Rust may not support the locked dependencies.
+toolchain from rustup `stable`. See the [release Rust version](ci/release/rust-toolchain)
+when installing a toolchain for the locked dependencies.
+
+Install the OpenSSL 3 development package for authenticated compute connections
+(`libssl-dev` on Ubuntu or Debian, `openssl-devel` on Fedora or RHEL, and
+`openssl` on Arch). CMake fetches the pinned mdns header for broker discovery.
+A local copy can be selected with `-DXCHPLOT2_MDNS_DIR=/path/to/mdns`.
 
 ### Historical dependency sources
 
@@ -155,21 +164,29 @@ Outputs:
 The CUDA Toolkit + Rust toolchain live inside the image — the host
 only needs an engine plus `nvidia-container-toolkit` for GPU
 pass-through. `scripts/install-container-deps.sh` installs both, then
-`scripts/build-container.sh` probes `nvidia-smi` for the right
-`CUDA_ARCH` and runs `compose build`:
+`scripts/build-container.sh` detects the installed cards with `nvidia-smi`
+and builds the Compose `cuda` service for those architectures. When a target
+predates Turing it selects a CUDA 12.9.1 build and runtime image. With no
+detected card it targets SM 89. Override the target or build concurrency
+when cross-building:
 
 ```bash
 ./scripts/install-container-deps.sh    # one-time: podman + nvidia-container-toolkit + CDI
 ./scripts/build-container.sh           # auto-pins CUDA 12.9 base on pre-Turing rigs
+./scripts/build-container.sh --engine docker --cuda-arch '61;86' --jobs 4
 podman compose run --rm cuda plot -k 28 -n 10 \
     -f <farmer-pk> -c <pool-contract> -o /out
 ```
 
-Plot files land in `./plots/` on the host. `compose.yaml` uses CDI
-shorthand (`devices: - nvidia.com/gpu=all`) so the runtime path is
-podman-first; bare `docker run --gpus all` still works after
-`install-container-deps.sh --engine docker`, but the `docker compose
-run` step won't see the GPU.
+Use `--base-devel IMAGE` and `--base-runtime IMAGE` to select compatible
+build and runtime images, and `--no-cache` to rebuild image layers. A
+direct Compose build accepts `--build-arg CUDA_ARCH='61;86'`,
+`--build-arg BUILD_JOBS=4`, and the `BASE_DEVEL` and `BASE_RUNTIME`
+build arguments. Select a compatible CUDA 12.x base for SM 50 through 72.
+The Compose service requests NVIDIA GPUs through its device reservation.
+It mounts `./plots/` at `/out` and persists settings and state in named
+volumes. With Docker, use `docker compose run --rm cuda` with the same CLI
+arguments.
 
 ## Windows
 
@@ -184,13 +201,16 @@ with CUDA 13.4.2. It contains native code for every GPU architecture reported
 by that toolkit, plus PTX for forward compatibility. CUDA 13 supports Turing
 and newer GPUs. ARM64 GPU execution still requires hardware qualification.
 
-Use NTFS or ReFS for plots, recovery manifests, and spill files. These files
+Use NTFS or ReFS for ordinary plots, recovery manifests, and spill files. These files
 contain private keys; creation requires filesystem support for access control
 lists. Select spill storage with `--temp-dir`. The default configuration is
 `%APPDATA%\xchplot2\config.toml`. Ctrl-C or Ctrl-Break drains the current
 plots; a second signal aborts. Resume with the automatically saved manifest.
-Consult the release notes for tested hardware and drivers. Hosted Windows
-checks exercise the CPU path; GPU qualification requires Windows hardware.
+Grouped plotting, drive filling and growth require uncompressed, unencrypted
+ordinary files on local NTFS. Sparse files and network destinations are
+rejected for group construction. A background compute worker runs through
+Task Scheduler while its user is logged in. After restarting a drained
+worker, run `xchplot2 compute resume` to accept new tasks.
 WSL2 continues to use the Linux instructions.
 
 To build from source, install:
@@ -202,11 +222,17 @@ To build from source, install:
   `stable-x86_64-pc-windows-msvc` toolchain.
 - [CMake 3.26+](https://cmake.org/download/), Ninja, and
   [Git for Windows](https://gitforwindows.org/).
+- OpenSSL 3 for the target architecture. The release helper builds its
+  static libraries with the active Visual Studio environment and native
+  Windows Perl, such as Strawberry Perl.
 
-In the **x64 Native Tools Command Prompt for VS 2022**, run:
+In PowerShell 7.3+ with the VS 2022 x64 developer environment loaded, run:
 
-```cmd
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+```powershell
+./ci/release/build-openssl-windows.ps1
+$openssl = (Resolve-Path build/windows-openssl/install).Path
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 `
+    "-DOPENSSL_ROOT_DIR:PATH=$openssl" -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_MSVC_STATIC_RT=ON
 cmake --build build --parallel 2
 .\build\tools\xchplot2\xchplot2.exe --help
 ctest --test-dir build --output-on-failure
@@ -214,7 +240,7 @@ ctest --test-dir build --output-on-failure
 
 For ARM64, use Visual Studio's ARM64 C++ tools and developer prompt,
 CUDA 13.4.2, and Rust's `stable-aarch64-pc-windows-msvc` toolchain.
-The release build uses CMake 4.4 and Rust 1.98.1.
+The release build uses CMake 4.4 and the [release Rust version](ci/release/rust-toolchain).
 Use the same CMake commands with a GPU architecture supported by that toolkit.
 
 Change `89` to your GPU architecture from the table above. The full CTest

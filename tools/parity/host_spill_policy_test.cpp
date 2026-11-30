@@ -151,6 +151,15 @@ int main()
         check_eq(p.pinned_slots, 3, "forced: 3 slots kept even at min");
         check_eq(p.drain_freed, 0, "forced: no drain credit when none given up");
 
+        check_eq(p.resident, p.floor_bytes, "forced slots constrain the reachable floor");
+        auto single = base(0);
+        single.pinned_slots = 1;
+        single.forced_slots = true;
+        single.budget = single.host_required - 2 * 8 * single.cap_entries;
+        auto const one = plan_host_ram_spill(single);
+        check(one.meets_budget && !one.tables.any(), "a forced small ring fits before spill");
+        check_eq(one.resident, single.budget, "forced small ring is credited once");
+
         // The wrap case: a forced count ABOVE the baseline must not turn into a
         // giant credit and report a peak of zero — the arithmetic failing in
         // the one direction that looks like success.

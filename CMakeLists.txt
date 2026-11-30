@@ -1,5 +1,22 @@
 cmake_minimum_required(VERSION 3.24)
 
+project(pos2-gpu VERSION 0.15.0 LANGUAGES C CXX)
+include(cmake/BuildVersion.cmake)
+
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
+endif()
+
+option(XCHPLOT2_HOST_TESTS_ONLY "Build host tests without GPU toolchains or downloads" OFF)
+if(XCHPLOT2_HOST_TESTS_ONLY)
+    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
+    include(cmake/HostTests.cmake)
+    include(cmake/RegisterTests.cmake)
+    return()
+endif()
+
 # Preflight nvcc-vs-arch compatibility BEFORE project(LANGUAGES ... CUDA),
 # which is what triggers the cryptic "Unsupported gpu architecture
 # 'compute_61'" TryCompile failure when Pascal/Volta meets CUDA 13.x.
@@ -159,7 +176,7 @@ if(_xchplot2_nvcc AND NOT DEFINED CMAKE_CUDA_COMPILER)
 endif()
 unset(_xchplot2_nvcc CACHE)
 
-project(pos2-gpu VERSION 0.14.1 LANGUAGES C CXX CUDA)
+enable_language(CUDA)
 
 if(MSVC)
     # Match the release Rust staticlib's CRT in every CMake configuration.
@@ -293,11 +310,15 @@ foreach(_header Solver.hpp ParallelRadixSort.hpp ProofSolverTimings.hpp)
                    "${_pos2_solver_dir}/solve/${_header}" COPYONLY)
 endforeach()
 find_package(Git REQUIRED)
+# Keep git apply in the copied header trees. Finding the source repository
+# through a parent directory can silently skip these build-local patch paths.
 # Remove an unused ARM header that collides with NVCC and enable MSVC ARM64 AES.
 # Relative includes require one complete header tree, without mixed originals.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
     file(COPY "${POS2_CHIP_DIR}/src/" DESTINATION "${_pos2_solver_dir}")
-    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+        "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+        "${GIT_EXECUTABLE}" apply --ignore-space-change
         "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
         WORKING_DIRECTORY "${_pos2_solver_dir}" COMMAND_ERROR_IS_FATAL ANY)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
@@ -305,7 +326,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
 endif()
 # CCCL 2.x uses long2 for 64-bit PTX operands; Windows long is only 32 bits.
 # Backport NVIDIA's fix to a build-local header, as with the solver below.
-if(WIN32)
+if(WIN32 AND XCHPLOT2_BUILD_CUDA)
     set(_cccl_header_name "cuda/__ptx/instructions/generated/clusterlaunchcontrol.h")
     find_file(_cccl_header "${_cccl_header_name}"
         PATHS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH NO_CACHE)
@@ -316,7 +337,9 @@ if(WIN32)
             set(_cccl_dir "${CMAKE_CURRENT_BINARY_DIR}/cccl-windows")
             configure_file("${_cccl_header}" "${_cccl_dir}/${_cccl_header_name}" COPYONLY)
             execute_process(
-                COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change
+                COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+                    "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+                    "${GIT_EXECUTABLE}" apply --ignore-space-change
                     "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-windows-ptx.patch"
                 WORKING_DIRECTORY "${_cccl_dir}"
                 RESULT_VARIABLE _cccl_patch_result ERROR_VARIABLE _cccl_patch_error)
@@ -330,41 +353,49 @@ if(WIN32)
         endif()
     endif()
 endif()
-# CCCL 2.8 omits a macro needed by CUDA 12.9's complete ARM GPU target list.
-set(_cccl_header_name "cuda/std/__cccl/preprocessor.h")
-find_file(_cccl_arch_header "${_cccl_header_name}"
-    PATHS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH NO_CACHE)
-if(_cccl_arch_header)
-    file(READ "${_cccl_arch_header}" _cccl_text)
-    if(_cccl_text MATCHES "#define _CCCL_PP_SPLICE_WITH_IMPL21" AND
-       NOT _cccl_text MATCHES "#define _CCCL_PP_SPLICE_WITH_IMPL20")
-        message(STATUS "Applying CCCL GPU architecture list fix")
-        set(_cccl_dir "${CMAKE_CURRENT_BINARY_DIR}/cccl-arch-list")
-        configure_file("${_cccl_arch_header}" "${_cccl_dir}/${_cccl_header_name}" COPYONLY)
-        execute_process(
-            COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change
-                "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-arch-list.patch"
-            WORKING_DIRECTORY "${_cccl_dir}"
-            RESULT_VARIABLE _cccl_patch_result ERROR_VARIABLE _cccl_patch_error)
-        if(NOT _cccl_patch_result EQUAL 0)
-            message(FATAL_ERROR "CCCL architecture list patch failed: ${_cccl_patch_error}")
+if(XCHPLOT2_BUILD_CUDA)
+    # CCCL 2.8 omits a macro needed by CUDA 12.9's complete ARM GPU target list.
+    set(_cccl_header_name "cuda/std/__cccl/preprocessor.h")
+    find_file(_cccl_arch_header "${_cccl_header_name}"
+        PATHS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH NO_CACHE)
+    if(_cccl_arch_header)
+        file(READ "${_cccl_arch_header}" _cccl_text)
+        if(_cccl_text MATCHES "#define _CCCL_PP_SPLICE_WITH_IMPL21" AND
+           NOT _cccl_text MATCHES "#define _CCCL_PP_SPLICE_WITH_IMPL20")
+            message(STATUS "Applying CCCL GPU architecture list fix")
+            set(_cccl_dir "${CMAKE_CURRENT_BINARY_DIR}/cccl-arch-list")
+            configure_file("${_cccl_arch_header}" "${_cccl_dir}/${_cccl_header_name}" COPYONLY)
+            execute_process(
+                COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+                    "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+                    "${GIT_EXECUTABLE}" apply --ignore-space-change
+                    "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-arch-list.patch"
+                WORKING_DIRECTORY "${_cccl_dir}"
+                RESULT_VARIABLE _cccl_patch_result ERROR_VARIABLE _cccl_patch_error)
+            if(NOT _cccl_patch_result EQUAL 0)
+                message(FATAL_ERROR "CCCL architecture list patch failed: ${_cccl_patch_error}")
+            endif()
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-arch-list.patch")
+            include_directories(BEFORE "${_cccl_dir}")
+            set(_cccl_arch_patch_applied TRUE)
         endif()
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-arch-list.patch")
-        include_directories(BEFORE "${_cccl_dir}")
-        set(_cccl_arch_patch_applied TRUE)
     endif()
 endif()
-execute_process(
-    COMMAND "${GIT_EXECUTABLE}" apply --ignore-space-change "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
-    WORKING_DIRECTORY "${_pos2_solver_dir}"
-    RESULT_VARIABLE _solver_patch_result
-    ERROR_VARIABLE _solver_patch_error)
-if(NOT _solver_patch_result EQUAL 0)
-    message(FATAL_ERROR "pos2-chip solver patch failed: ${_solver_patch_error}")
-endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch")
+foreach(_solver_patch pos2-solver-candidates.patch pos2-solver-thread-limit.patch)
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
+            "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
+            "${GIT_EXECUTABLE}" apply --ignore-space-change "${CMAKE_CURRENT_SOURCE_DIR}/contrib/${_solver_patch}"
+        WORKING_DIRECTORY "${_pos2_solver_dir}"
+        RESULT_VARIABLE _solver_patch_result
+        ERROR_VARIABLE _solver_patch_error)
+    if(NOT _solver_patch_result EQUAL 0)
+        message(FATAL_ERROR "pos2-chip solver patch failed: ${_solver_patch_error}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/contrib/${_solver_patch}")
+endforeach()
 add_library(pos2_sha256 STATIC "${POS2_CHIP_DIR}/src/pos/sha/sha256.c")
 add_library(pos2_chip_headers INTERFACE)
 target_include_directories(pos2_chip_headers INTERFACE
@@ -407,6 +438,8 @@ add_library(pos2_gpu_cuda_obj OBJECT
     src/gpu/StreamingPartition.cu
     src/gpu/CudaDeviceList.cu
     src/host/GpuBufferPool.cu
+    src/host/MultiGpuPlotPipeline.cu
+    src/host/GroupGpuPacked.cu
     src/host/GpuPipeline.cu
 )
 target_include_directories(pos2_gpu_cuda_obj PRIVATE src)
@@ -455,8 +488,10 @@ add_library(pos2_gpu_host STATIC
     # not duplicates.
     src/host/TempFile.cpp
     src/host/HostRamPolicy.cpp
+    src/host/MultiGpuPipelineParallel.cpp
+    src/host/NativeStreamingWorkspace.cpp
 )
-target_include_directories(pos2_gpu_host PUBLIC src)
+target_include_directories(pos2_gpu_host PUBLIC src PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_libraries(pos2_gpu_host PUBLIC pos2_chip_headers pos2_gpu)
 
 # ----------------------------------------------------------------------------
@@ -506,7 +541,7 @@ add_dependencies(pos2_keygen pos2_keygen_build)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(pos2_keygen INTERFACE pthread dl m)
 elseif(WIN32)
-    target_link_libraries(pos2_keygen INTERFACE ws2_32 userenv bcrypt ntdll advapi32)
+    target_link_libraries(pos2_keygen INTERFACE ws2_32 userenv bcrypt ntdll advapi32 dbghelp synchronization)
 endif()
 
 # xchplot2_cli: the CLI dispatch logic as a static library, with the
@@ -533,6 +568,7 @@ add_library(xchplot2_cli STATIC
     tools/xchplot2/cli.cpp
     tools/xchplot2/cli_devlink.cu
     $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
+xchplot2_target_version(xchplot2_cli)
 target_include_directories(xchplot2_cli PUBLIC tools/xchplot2)
 target_link_libraries(xchplot2_cli PUBLIC pos2_gpu_host pos2_keygen)
 set_target_properties(xchplot2_cli PROPERTIES
@@ -542,6 +578,7 @@ set_target_properties(xchplot2_cli PROPERTIES
 
 # CLI: xchplot2  (the standalone plotter binary, formerly gpu_plotter)
 add_executable(xchplot2 tools/xchplot2/main.cpp)
+xchplot2_record_installed_revision(xchplot2)
 # Wrap the CUDA-bearing static libs in --start-group/--end-group so
 # the linker can rescan to resolve cross-archive references. Since
 # pos2_gpu became an INTERFACE library (the nvlink-dedup fix moved
@@ -557,7 +594,7 @@ if(MSVC)
     target_link_libraries(xchplot2 PRIVATE xchplot2_cli pos2_gpu_host)
 else()
     target_link_libraries(xchplot2 PRIVATE
-        "$<LINK_GROUP:RESCAN,xchplot2_cli,pos2_gpu_host>")
+        "$<LINK_GROUP:RESCAN,xchplot2_cli,xchplot2_groups,pos2_pr118_grow_worker_host,pos2_pr118_grow_network,pos2_gpu_host>")
 endif()
 # pos2-chip's soft_aesenc / soft_aesdec are defined (not just declared)
 # in headers without `inline`, so any TU that includes the chain — both
@@ -569,9 +606,75 @@ endif()
 # exe needs it too once CpuPlotter joined PlotFileWriterParallel as a
 # pos2-chip-including TU.
 if(MSVC)
-    target_link_options(xchplot2 PRIVATE LINKER:/FORCE:MULTIPLE)
+    set(_xchplot2_multiple_definitions LINKER:/FORCE:MULTIPLE)
+    target_link_options(xchplot2 PRIVATE ${_xchplot2_multiple_definitions})
 else()
-    target_link_options(xchplot2 PRIVATE LINKER:--allow-multiple-definition)
+    set(_xchplot2_multiple_definitions LINKER:--allow-multiple-definition)
+    target_link_options(xchplot2 PRIVATE ${_xchplot2_multiple_definitions})
+endif()
+
+if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
+    find_package(Threads REQUIRED)
+    include(cmake/GroupPlotter.cmake)
+    pos2_grow_prepare("${POS2_CHIP_DIR}" _pos2_grow_include)
+    include(cmake/ComputePool.cmake)
+    pos2_pool_targets("${POS2_CHIP_DIR}" "${_pos2_grow_include}")
+
+    add_library(xchplot2_group_gpu OBJECT src/host/GroupGpu.cpp)
+    target_include_directories(xchplot2_group_gpu PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_compile_features(xchplot2_group_gpu PRIVATE cxx_std_20)
+    target_link_libraries(xchplot2_group_gpu PRIVATE pos2_gpu_host)
+    target_compile_definitions(pos2_pr118_grow_worker_host PRIVATE GROW_GPU_BACKEND=1)
+    target_link_libraries(pos2_pr118_grow_worker_host PRIVATE pos2_gpu_host pos2_keygen)
+
+    add_library(xchplot2_groups STATIC src/host/GroupPlotter.cpp src/host/ComputeSession.cpp
+        $<TARGET_OBJECTS:xchplot2_group_gpu>)
+    target_compile_features(xchplot2_groups PRIVATE cxx_std_20)
+    target_compile_definitions(xchplot2_groups PRIVATE
+        XCHPLOT2_GROUP_COMMANDS=1 GROW_GPU_BACKEND=1 GROW_POOL_NETWORK=1)
+    target_include_directories(xchplot2_groups BEFORE PRIVATE
+        "${_pos2_grow_include}" "${POS2_CHIP_DIR}/src" "${POS2_CHIP_DIR}/src/plot"
+        ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(xchplot2_groups PUBLIC pos2_pr118_grow_worker_host pos2_gpu_host pos2_keygen Threads::Threads)
+    pos2_grow_identity(xchplot2_groups "${POS2_CHIP_DIR}" GPU NETWORK)
+    target_sources(xchplot2_cli PRIVATE tools/xchplot2/group_options.cpp tools/xchplot2/group_commands.cpp
+        tools/xchplot2/compute_broker.cpp tools/xchplot2/compute_worker.cpp tools/xchplot2/compute_commands.cpp
+        tools/xchplot2/compute_membership.cpp tools/xchplot2/compute_status.cpp tools/xchplot2/compute_pairing.cpp)
+    if(WIN32)
+        target_sources(xchplot2_cli PRIVATE tools/xchplot2/compute_service_windows.cpp)
+        target_link_libraries(xchplot2_cli PUBLIC taskschd oleaut32 uuid)
+    else()
+        target_sources(xchplot2_cli PRIVATE tools/xchplot2/compute_service.cpp)
+    endif()
+    target_compile_definitions(xchplot2_cli PRIVATE
+        XCHPLOT2_GROUP_COMMANDS=1 GROW_GPU_BACKEND=1 GROW_POOL_NETWORK=1)
+    target_link_libraries(xchplot2_cli PUBLIC xchplot2_groups)
+
+    # Cargo links the same archives and exact TLS libraries selected by CMake.
+    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/group-link.txt"
+        CONTENT "$<TARGET_FILE:OpenSSL::SSL>\n$<TARGET_FILE:OpenSSL::Crypto>\n")
+    include(cmake/GroupTests.cmake)
+    pos2_group_tests("${POS2_CHIP_DIR}" "${_pos2_grow_include}")
+    foreach(target pos2_pr118_grow_codec_test pos2_pr118_grow_staging_test
+                   pos2_pr118_grow_external_test pos2_pr118_grow_scratch_test pos2_pr118_grow_inventory_test pos2_pr118_grow_merge_test
+                   pos2_pr118_grow_checkpoint_fixture pos2_pr118_grow_checkpoint_compatibility_test
+                   pos2_pr118_grow_worker_test pos2_pr118_grow_worker_client_test compute_compatibility_test)
+        if(TARGET ${target})
+            target_link_libraries(${target} PRIVATE pos2_keygen)
+        endif()
+    endforeach()
+    target_link_libraries(pos2_pr118_grow_pool_owner_test PRIVATE pos2_keygen)
+    foreach(target pos2_pr118_grow_worker pos2_pr118_grow_pool_codec_test pos2_pr118_grow_pool_owner_test
+                   compute_compatibility_test compute_compatibility_compatible compute_compatibility_generation
+                   compute_compatibility_task compute_compatibility_codec compute_compatibility_representation)
+        if(NOT TARGET ${target})
+            continue()
+        endif()
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:xchplot2_group_gpu>)
+        target_sources(${target} PRIVATE $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
+        target_link_libraries(${target} PRIVATE pos2_gpu_host)
+        target_link_options(${target} PRIVATE ${_xchplot2_multiple_definitions})
+    endforeach()
 endif()
 
 # Parity tests. Each test gets $<TARGET_OBJECTS:pos2_gpu_cuda_obj>
@@ -588,10 +691,10 @@ foreach(t IN ITEMS aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench
     target_link_libraries(${t} PRIVATE pos2_gpu_host)
 endforeach()
 
-add_executable(plot_file_parity tools/parity/plot_file_parity.cpp
-    $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
-target_link_libraries(plot_file_parity PRIVATE pos2_gpu_host)
-set_target_properties(plot_file_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
+foreach(target plot_file_parity cuda_cooperative_parity)
+    add_executable(${target} tools/parity/${target}.cpp $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
+    target_link_libraries(${target} PRIVATE pos2_gpu_host)
+endforeach()
 
 # bench_stats_test — the multi-worker bench arithmetic (per-worker warmup
 # exclusion, drain-tail truncation, sum-of-rates aggregate). BenchStats.hpp is
@@ -599,82 +702,7 @@ set_target_properties(plot_file_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CM
 # anywhere, with no device present: it is pure arithmetic over synthetic
 # timelines, and it is the only thing standing between a plausible-looking
 # throughput number and a wrong one.
-add_executable(bench_stats_test tools/parity/bench_stats_test.cpp)
-target_include_directories(bench_stats_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(bench_stats_test PRIVATE cxx_std_20)
-set_target_properties(bench_stats_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-
-# numa_topology_test — the sysfs cpulist grammar that decides which cores a CPU
-# worker is pinned to. Same reasoning as bench_stats_test: NumaTopology is free
-# of CUDA deps so this runs on any host, and it covers the multi-socket cpulist
-# shapes ("0-15,32-47") that a single-socket dev box cannot produce and
-# therefore cannot catch by running the real thing.
-add_executable(numa_topology_test
-    tools/parity/numa_topology_test.cpp
-    src/host/NumaTopology.cpp)
-target_include_directories(numa_topology_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(numa_topology_test PRIVATE cxx_std_20)
-set_target_properties(numa_topology_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-
-# ---------------------------------------------------------------------------
-# Host-RAM disk-offload core, ported from the SYCL branch.
-#
-# These five headers/TUs are the parts of that feature with NO backend in them
-# at all: TempFile is pure POSIX, SpillCoverage is interval arithmetic,
-# SpillTileReader is a POD of two function pointers, HostGuard is redzone
-# arithmetic, and SpillEngine reaches the GPU only through SpillHostOps —
-# three virtuals (two staging allocations and one blocking copy). That is why
-# they could be copied across verbatim rather than reimplemented on CUDA.
-#
-# The four tests below are the reason to land them ahead of any call-site
-# wiring: they exercise the engine's ticket protocol, the read guard, the temp
-# files and the canaries with NO device present, so they are unaffected by the
-# k=28 streaming non-determinism that currently blocks byte-parity on this
-# branch. The ticket protocol is the spill's silent-corruption surface — a wait
-# that returns one job early hands back another chunk's bytes over a range
-# SpillCoverage considers written, which no end-to-end plot hash can attribute.
-find_package(Threads REQUIRED)
-
-add_executable(temp_file_test tools/parity/temp_file_test.cpp
-                              src/host/TempFile.cpp)
-target_include_directories(temp_file_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(temp_file_test PRIVATE cxx_std_20)
-set_target_properties(temp_file_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-
-add_executable(spill_engine_test tools/parity/spill_engine_test.cpp
-                                 src/host/TempFile.cpp)
-target_include_directories(spill_engine_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(spill_engine_test PRIVATE cxx_std_20)
-target_link_libraries(spill_engine_test PRIVATE Threads::Threads)
-set_target_properties(spill_engine_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-
-add_executable(spill_coverage_test tools/parity/spill_coverage_test.cpp)
-target_include_directories(spill_coverage_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(spill_coverage_test PRIVATE cxx_std_20)
-set_target_properties(spill_coverage_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-
-add_executable(host_guard_test tools/parity/host_guard_test.cpp)
-target_include_directories(host_guard_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(host_guard_test PRIVATE cxx_std_20)
-set_target_properties(host_guard_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-
-# cuda_spill_ops_test — the engine driven over REAL device memory.
-#
-# The four tests above are device-free, which is what makes them trustworthy
-# right now, but it also means none of them touches the CUDA backing. That
-# backing is the half of a port that actually goes wrong: a direction inferred
-# correctly on the write path and wrongly on the read path, pageable staging
-# where pinned was intended, or a copy that has not landed when copy_blocking
-# returns. This needs a GPU but NOT a plot, so it is unaffected by the k=28
-# streaming non-determinism blocking byte-parity on this branch.
-# host_spill_policy_test — the budget policy, as integers. It used to be inline
-# in BatchPlotter::run() where reaching a branch needed a GPU, a k=28-sized host
-# AND a specific free-RAM reading, so most paths were unreachable by any test.
-add_executable(host_spill_policy_test tools/parity/host_spill_policy_test.cpp
-                                      src/host/HostRamPolicy.cpp)
-target_include_directories(host_spill_policy_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_features(host_spill_policy_test PRIVATE cxx_std_20)
-set_target_properties(host_spill_policy_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
+include(cmake/HostTests.cmake)
 
 add_executable(cuda_spill_ops_test tools/parity/cuda_spill_ops_test.cu
                                    src/host/TempFile.cpp)
@@ -691,18 +719,6 @@ endforeach()
 
 message(STATUS "pos2-gpu configured for CUDA arch(es): ${CMAKE_CUDA_ARCHITECTURES}")
 
-add_executable(vram_budget_test tools/parity/vram_budget_test.cpp)
-target_include_directories(vram_budget_test PRIVATE src)
-target_compile_features(vram_budget_test PRIVATE cxx_std_20)
-
-
-add_executable(cli_host_test tools/parity/cli_host_test.cpp tools/xchplot2/cli.cpp
-    src/host/ConfigFile.cpp src/host/BatchManifest.cpp src/host/NumaTopology.cpp src/host/Cancel.cpp)
-target_include_directories(cli_host_test PRIVATE src keygen-rs/include)
-target_compile_features(cli_host_test PRIVATE cxx_std_20)
-target_link_libraries(cli_host_test PRIVATE Threads::Threads)
-
-
 add_executable(solver_filter_parity tools/parity/solver_filter_parity.cpp)
 target_link_libraries(solver_filter_parity PRIVATE pos2_chip_headers Threads::Threads)
 
@@ -713,23 +729,7 @@ target_link_libraries(gpu_ci_info PRIVATE pos2_gpu_host)
 set_target_properties(gpu_ci_info PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/sanity")
 
-# Keep interactive discovery and CTest on the same executable set.
-include(CTest)
-get_property(_xchplot2_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-foreach(_target IN LISTS _xchplot2_targets)
-    get_target_property(_type ${_target} TYPE)
-    if(WIN32 AND _type STREQUAL "EXECUTABLE")
-        target_sources(${_target} PRIVATE tools/xchplot2/windows.manifest)
-        target_link_libraries(${_target} PRIVATE advapi32 bcrypt)
-    endif()
-    if(_target MATCHES "(_parity|_test)$")
-        set_target_properties(${_target} PROPERTIES
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-        if(BUILD_TESTING)
-            add_test(NAME ${_target} COMMAND $<TARGET_FILE:${_target}>)
-        endif()
-    endif()
-endforeach()
+include(cmake/RegisterTests.cmake)
 
 # Archive packaging is opt-in; ordinary builds need no release tooling.
 option(XCHPLOT2_PACKAGE "Configure binary release packaging" OFF)

@@ -24,8 +24,7 @@ std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts
     }
 
     if (entry.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    const auto cpus = current_thread_cpus();
-    const unsigned threads = cpus.empty() ? std::max(1u, std::thread::hardware_concurrency()) : unsigned(cpus.size());
+    const unsigned threads = std::max(1u, available_cpu_threads());
     const cpu::Layout layout(entry.k, threads);
     if (opts.verbose)
         std::fprintf(stderr, "[batch:cpu] generating k=%d with %u CPU lanes\n", int(entry.k), layout.lanes);
@@ -33,8 +32,9 @@ std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts
         layout.lanes, layout.peak_bytes(entry.strength), [] {
             if (cancel_requested()) throw std::runtime_error("CPU plotting cancelled");
         });
-    const auto path = std::filesystem::path(entry.out_dir) / entry.out_name;
-    return write_plot_file_parallel(path.string(), fragments, entry, layout.lanes);
+    namespace io = group_grow::file_io;
+    auto const path = io::native_path(entry.out_dir) / io::native_path(entry.out_name);
+    return write_plot_file_parallel(io::path_text(path), fragments, entry, layout.lanes, {}, opts.on_plot_visible);
 }
 
 } // namespace pos2gpu

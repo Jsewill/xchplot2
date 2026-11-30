@@ -83,7 +83,7 @@ jobs:
           rm -f /etc/apt/sources.list.d/cuda*.list
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake git curl ca-certificates pkg-config
+            build-essential libssl-dev cmake git curl ca-certificates pkg-config
           rustup_script=$(mktemp)
           curl --proto '=https' --tlsv1.2 -sSfL \
             --retry 5 --retry-delay 10 --retry-all-errors \

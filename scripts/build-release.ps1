@@ -1,6 +1,6 @@
 #requires -Version 7.3
 # Build the native Windows CUDA archive with Visual Studio and CUDA.
-param([string]$BuildDir = 'build/release-windows')
+param([string]$BuildDir = 'build/release-windows', [string]$OpenSSLRoot, [switch]$PackageTargetsOnly)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -24,6 +24,13 @@ New-Item -ItemType Directory -Force $BuildDir | Out-Null
 $BuildDir = (Resolve-Path $BuildDir).Path
 $licenses = Join-Path $BuildDir 'licenses'
 New-Item -ItemType Directory -Force $licenses | Out-Null
+if ($OpenSSLRoot) {
+    $openssl = (Resolve-Path $OpenSSLRoot).Path
+} else {
+    $openssl = Join-Path $BuildDir 'openssl/install'
+    & (Join-Path $PSScriptRoot '../ci/release/build-openssl-windows.ps1') -BuildDir (Join-Path $BuildDir 'openssl')
+}
+Copy-Item (Join-Path $openssl 'openssl-license.txt') (Join-Path $licenses 'openssl.txt')
 # The minimal Windows installer omits the license; use the matching runtime archive.
 if ($arm64) {
     Copy-Item "$env:CUDA_PATH/licenses/cuda_*.txt" $licenses
@@ -56,15 +63,24 @@ if ($arm64) {
     $architectures = (@($supported | ForEach-Object { "$_-real" }) + "$($supported[-1])-virtual") -join ';'
 }
 cmake -S . -B $BuildDir -G Ninja -DCMAKE_BUILD_TYPE=Release `
+    "-DOPENSSL_ROOT_DIR:PATH=$openssl" -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_MSVC_STATIC_RT=ON `
     "-DCMAKE_CUDA_ARCHITECTURES=$architectures" `
     -DCMAKE_CUDA_RUNTIME_LIBRARY=Static -DXCHPLOT2_PACKAGE=ON "-DXCHPLOT2_LICENSE_DIR:PATH=$licenses"
 # Catch host regressions before compiling CUDA for every supported architecture.
 $hostTests = 'bench_stats_test', 'numa_topology_test', 'temp_file_test', 'spill_engine_test', `
     'spill_coverage_test', 'host_guard_test', 'host_spill_policy_test', 'vram_budget_test', `
-    'cli_host_test', 'solver_filter_parity'
-cmake --build $BuildDir --parallel 2 --target $hostTests
+    'cli_host_test', 'solver_filter_parity', 'bounded_proof_sampling_test', 'group_dashboard_console_test', `
+    'group_file_test', 'group_harvester_profile_test', 'group_calibration_process_test', `
+    'group_farm_resources_test', 'group_farm_metadata_test', 'group_compute_resources_test', `
+    'compute_identity_test', 'compute_membership_test', 'compute_discovery_test', 'pos2_pr118_grow_worker_test'
+$jobs = if ($env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL } else { 2 }
+cmake --build $BuildDir --parallel $jobs --target $hostTests
 ctest --test-dir $BuildDir --output-on-failure --no-tests=error `
-    -R ('^(' + ($hostTests -join '|') + ')$')
-cmake --build $BuildDir --parallel 2
+    -R ('^(' + ($hostTests -join '|') + '|compute_(membership|worker)_network_test|compute_worker_gpu_(recovery|capacity)_test)$')
+if ($PackageTargetsOnly) {
+    cmake --build $BuildDir --parallel $jobs --target xchplot2 plot_file_parity
+} else {
+    cmake --build $BuildDir --parallel $jobs
+}
 ctest --test-dir $BuildDir --output-on-failure --no-tests=error -R '^plot_file_parity$'
 cpack --config (Join-Path $BuildDir 'CPackConfig.cmake') -B (Join-Path $BuildDir 'dist')

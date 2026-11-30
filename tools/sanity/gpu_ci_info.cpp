@@ -1,64 +1,38 @@
-// Machine-readable CI inventory and k=28 budgets from the production backend.
-#include "host/GpuBufferPool.hpp"
-#ifdef XCHPLOT2_GPU_CI_SYCL
-#include "gpu/SyclDeviceList.hpp"
-#else
+// Machine-readable qualification data from the native CUDA plotting backend.
 #include "gpu/CudaDeviceList.hpp"
+#include "host/GpuBufferPool.hpp"
+#include "host/HostMemory.hpp"
 #include "host/VramBudget.hpp"
-#include <cuda_runtime_api.h>
-#endif
 
 #include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
 int main(int argc, char** argv)
 {
     try {
-        if (argc != 2)
-            throw std::runtime_error("usage: gpu_ci_info cuda|hip|level_zero");
-        if (std::getenv("POS2GPU_MAX_VRAM_MB"))
-            throw std::runtime_error("CI inventory requires uncapped physical VRAM");
-#ifdef XCHPLOT2_GPU_CI_SYCL
-        auto const devices = pos2gpu::list_gpu_devices();
-#else
+        bool const group_pool = argc == 3 && std::string(argv[2]) == "--group-pool-k18";
+        if ((argc != 2 && !group_pool) || std::string(argv[1]) != "cuda")
+            throw std::runtime_error("usage: gpu_ci_info cuda [--group-pool-k18]");
         auto const query = pos2gpu::list_cuda_devices();
         if (!query.error.empty()) throw std::runtime_error(query.error);
-        auto const& devices = query.devices;
-#endif
-        if (devices.size() != 1)
-            throw std::runtime_error("GPU CI requires exactly one visible GPU; isolate the runner device");
-#ifdef XCHPLOT2_GPU_CI_SYCL
-        std::string const backend = devices.front().backend;
-#else
-        std::string const backend = "cuda";
-#endif
-        if (backend != argv[1])
-            throw std::runtime_error("Expected " + std::string(argv[1]) + ", found " + backend);
-#ifdef XCHPLOT2_GPU_CI_SYCL
-        size_t const free_bytes = pos2gpu::query_device_memory().free_bytes;
-#else
-        size_t free_bytes = 0, total_bytes = 0;
-        auto const status = cudaMemGetInfo(&free_bytes, &total_bytes);
-        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-#endif
-        if (!free_bytes || !devices.front().vram_bytes)
+        if (query.devices.size() != 1)
+            throw std::runtime_error("GPU CI requires exactly one visible CUDA device");
+        auto const& gpu = query.devices.front();
+        auto const memory = pos2gpu::query_device_memory();
+        if (!memory.free_bytes || !memory.total_bytes)
             throw std::runtime_error("GPU memory inventory is empty");
-        std::fprintf(stderr, "GPU: %s (%s)\n", devices.front().name.c_str(), backend.c_str());
-        std::printf("backend=%s\ntotal_bytes=%llu\nfree_bytes=%zu\nmargin_bytes=%zu\n",
-                    backend.c_str(),
-                    static_cast<unsigned long long>(devices.front().vram_bytes),
-                    free_bytes, pos2gpu::vram_safety_margin());
-#ifdef XCHPLOT2_GPU_CI_SYCL
-        std::printf("tiny=%zu\nminimal=%zu\ncompact=%zu\nplain=%zu\n",
-                    pos2gpu::streaming_tiny_peak_bytes(28),
-                    pos2gpu::streaming_minimal_peak_bytes(28),
-                    pos2gpu::streaming_peak_bytes(28),
-                    pos2gpu::streaming_plain_peak_bytes(28));
-        std::printf("pinned=%zu\n", pos2gpu::streaming_pinned_peak_bytes(28));
-        std::printf("spill_tiers=tiny,pinned,minimal,compact\n");
-#else
+        if (group_pool) {
+            auto const pool = pos2gpu::GpuBufferPool::sizing(18);
+            std::printf("pool_bytes=%llu free_bytes=%zu host_available_bytes=%llu\n",
+                static_cast<unsigned long long>(pool.device_bytes()), memory.free_bytes,
+                static_cast<unsigned long long>(group_grow::profile_detail::available_memory()));
+            return 0;
+        }
+        std::fprintf(stderr, "GPU: %s (cuda)\n", gpu.name.c_str());
+        std::printf("backend=cuda\nmemory_kind=%s\ntotal_bytes=%zu\nfree_bytes=%zu\nmargin_bytes=%zu\n",
+                    gpu.host_unified_memory ? "shared" : "dedicated", memory.total_bytes,
+                    memory.free_bytes, pos2gpu::vram_safety_margin());
         using pos2gpu::StreamingTier;
         std::printf("tiny=%zu\nminimal=%zu\ncompact=%zu\nplain=%zu\n",
                     size_t(pos2gpu::streaming_base_peak_bytes(28, StreamingTier::Tiny)),
@@ -68,7 +42,6 @@ int main(int argc, char** argv)
         // HostRamPolicy: Compact uses SpillBuffer; Minimal uses file mappings.
         // Tiny can reduce drain slots, but cannot spill its GPU-visible host data.
         std::printf("spill_tiers=minimal,compact\n");
-#endif
         return 0;
     } catch (std::exception const& e) {
         std::fprintf(stderr, "GPU CI inventory failed: %s\n", e.what());

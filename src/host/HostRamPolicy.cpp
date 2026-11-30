@@ -48,7 +48,8 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     uint64_t const table4 = uint64_t(4) * in.cap_entries;  // h_t2_xbits
     uint64_t const B      = in.budget;                     // 0 == "min"
 
-    uint64_t est            = in.host_required;
+    uint64_t already_freed = slots_freed(in.baseline_slots, in.pinned_slots) * table8;
+    uint64_t est = in.host_required - std::min(in.host_required, already_freed);
     uint64_t routable_total = 0;
 
     // Route LARGEST-FIRST (the 8-B table before the 4-B one) and stop as soon
@@ -118,9 +119,6 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
             --out.pinned_slots;
             est -= std::min<uint64_t>(table8, est);
         }
-    } else {
-        est -= std::min<uint64_t>(
-            slots_freed(in.baseline_slots, out.pinned_slots) * table8, est);
     }
     out.drain_freed =
         slots_freed(in.baseline_slots, out.pinned_slots) * table8;
@@ -129,7 +127,7 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     // slot — the most this policy can do. Independent of the budget, so it is
     // meaningful even when the budget is unreachable.
     uint64_t const reachable =
-        routable_total + slots_freed(in.baseline_slots, 1) * table8;
+        routable_total + slots_freed(in.baseline_slots, in.forced_slots ? in.pinned_slots : 1) * table8;
     out.floor_bytes =
         in.host_required - std::min(reachable, in.host_required);
 
