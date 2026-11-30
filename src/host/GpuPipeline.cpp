@@ -246,7 +246,7 @@ inline void s_free(StreamingStats& s, T*& ptr)
         // also surfaces lost-device errors before the address is recycled.
         auto& q = sycl_backend::queue();
         sycl_backend::finish_queue(q);
-        check_gpu_output();
+        check_gpu_output(s.phase);
         if (s.sizes.empty()) {
             auto* workspace = std::exchange(s.workspace, nullptr);
             checked_gpu_free(s.workspace_bytes, &GpuCleanupCharges::device, [&] { sycl::free(workspace, q); });
@@ -291,11 +291,11 @@ struct SyclSpillHostOps final : SpillHostOps {
         // another D2H copy is in flight. Serialize at the shared boundary.
         if (q->get_device().get_backend() == sycl::backend::level_zero) {
             sycl_backend::finish_queue(*q);
-            check_gpu_output();
+            check_gpu_output(stats->phase);
         }
         auto event = q->memcpy(dst, src, bytes);
         sycl_backend::finish_copy(*q, event);
-        check_gpu_output();
+        check_gpu_output(stats->phase);
     }
 };
 
@@ -372,7 +372,7 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
                          bool source_on_host, GpuFragmentSink const& sink)
 {
     sycl_backend::finish_queue(q);
-    check_gpu_output();
+    check_gpu_output("fragment writer transfer");
     if (source_on_host)
     {
         sink.drain(count, [&](std::span<uint64_t> tile, uint64_t offset)
@@ -390,7 +390,7 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
         struct Copy {
             sycl::queue& queue;
             sycl::event event;
-            void wait_and_throw() { sycl_backend::finish_copy(queue, event); }
+            void wait_and_throw() { sycl_backend::finish_copy(queue, event); check_gpu_output("fragment writer transfer"); }
         };
         return Copy{q, q.memcpy(tile.data(), source + offset, tile.size_bytes())};
     }, [&] { sycl_backend::finish_queue(q); });
@@ -720,7 +720,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         // The async handler records errors instead of throwing. A failed
         // copy can leave a perfectly plausible previous plot in a reused slot.
         sycl_backend::finish_queue(q);
-        check_gpu_output();
+        check_gpu_output("final fragment transfer to the writer");
     }
     end_phase(p_d2h);
 
@@ -780,6 +780,11 @@ size_t GpuWriterWindow::bytes_for(int k)
     // AdaptiveCpp exposes HIP's gcnArchName as the SYCL device version.
     if (k == 28) {
         auto const device = sycl_backend::queue().get_device();
+        // A single k28 drain into a multi-GiB pinned slot can reset the
+        // discrete Level Zero engine. Use the bounded registered window and
+        // let the CPU own the complete output slot.
+        if (device.get_backend() == sycl::backend::level_zero &&
+            !device.get_info<sycl::info::device::host_unified_memory>()) return GpuFragmentSink::window_bytes;
         if (device.get_backend() == sycl::backend::hip) {
             auto const arch = device.get_info<sycl::info::device::version>();
             if (arch == "gfx1031" || arch.starts_with("gfx1031:"))
@@ -1057,7 +1062,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // these table transfers are USM allocations accessible to the GPU.
     auto copy_table = [&]<typename T>(T* to, T const* from, size_t count) {
 #ifdef __linux__
-        if (pageable_output && count)
+        if (pageable_output && device.get_backend() == sycl::backend::hip && count)
             return q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { to[i[0]] = from[i[0]]; });
 #endif
         return q.memcpy(to, from, count * sizeof(T));
@@ -2679,7 +2684,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 "(internal pipeline error)");
         }
         sycl_backend::finish_queue(q);
-        check_gpu_output();
+        check_gpu_output(stats.phase);
         GpuPipelineResult result;
         result.t1_count = t1_count;
         result.t2_count = 0;
@@ -3881,7 +3886,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // this, any straggling async copy could race the receiver's
         // first H2D / read on the same buffer.
         sycl_backend::finish_queue(q);
-        check_gpu_output();
+        check_gpu_output(stats.phase);
 
         report_phases();
         if (stats.verbose) {
@@ -4786,7 +4791,7 @@ t3_match_entry:
     }
     if (!sink) {
         sycl_backend::finish_queue(q);
-        check_gpu_output();
+        check_gpu_output("final fragment transfer to the writer");
     }
     end_phase(p_d2h);
 

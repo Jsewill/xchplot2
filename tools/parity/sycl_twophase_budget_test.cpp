@@ -43,8 +43,9 @@ void readback_and_scratch_errors(sycl::device const& device)
     assert(output == input && !async_error_count());
     {
         ScopedAsyncErrors source(other);
-        try { check_gpu_output(); assert(false); }
+        try { check_gpu_output("final fragment transfer to the writer"); assert(false); }
         catch (std::runtime_error const& e) {
+            assert(std::string_view(e.what()).find("final fragment transfer to the writer") != std::string_view::npos);
             assert(std::string_view(e.what()).find("injected device loss") != std::string_view::npos);
         }
     }

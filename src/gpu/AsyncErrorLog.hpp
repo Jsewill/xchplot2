@@ -225,10 +225,13 @@ inline std::string first_async_error()
     }
 }
 
-inline void check_gpu_output()
+inline void check_gpu_output(std::string_view operation = {})
 {
-    if (async_error_count())
-        throw std::runtime_error("GPU output reported an asynchronous backend error: " + first_async_error());
+    if (async_error_count()) {
+        std::string message = "GPU output reported an asynchronous backend error: " + first_async_error();
+        if (!operation.empty()) { message += " (while completing "; message += operation; message += ')'; }
+        throw std::runtime_error(message);
+    }
 }
 
 }  // namespace pos2gpu

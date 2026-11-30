@@ -265,7 +265,7 @@ void launch_streaming_partition_u32_u64(
                 part_vals[pos] = v;
             });
         sycl_backend::finish_copy(q, scatter);
-        check_gpu_output();
+        check_gpu_output("T1 metadata partition scatter");
     }
 
     scratch_bytes = total_bytes;
@@ -469,7 +469,7 @@ void launch_streaming_partition_u32_u64_u32(
                 part_vals2[pos] = v2;
             });
         sycl_backend::finish_copy(q, scatter);
-        check_gpu_output();
+        check_gpu_output("T2 metadata and xbits partition scatter");
     }
 
     scratch_bytes = total_bytes;
