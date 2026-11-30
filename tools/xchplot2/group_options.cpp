@@ -953,14 +953,13 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
 #else
     else result.progress = !result.quiet && ::isatty(::fileno(stderr)) != 0;
 #endif
-    bool saved_farm = false;
-    if (result.resume && directory_target)
+    result.directory_farm = farm_command || (directory_target &&
+        (!result.group_members || !result.destinations.empty() || result.plan_only || farming_options));
+    if (!result.directory_farm && result.resume && directory_target)
     {
         group_grow::FarmingMetadataDirectory metadata(fs::weakly_canonical(result.target));
-        saved_farm = fs::exists(metadata.path / "grow-farm.plan") || fs::exists(metadata.path / "grow-farm.plan.next");
+        result.directory_farm = fs::exists(metadata.path / "grow-farm.plan") || fs::exists(metadata.path / "grow-farm.plan.next");
     }
-    result.directory_farm = farm_command || (directory_target &&
-        (!result.group_members || !result.destinations.empty() || result.plan_only || farming_options || saved_farm));
     require(!result.group_auto || result.directory_farm, "--group-members auto requires a directory target");
     require(!result.group_members || !result.group_auto, "choose one --group-members value");
     require(!(result.group_members || result.directory_farm) || (result.max_members == 65535 && !result.group && !result.memo &&

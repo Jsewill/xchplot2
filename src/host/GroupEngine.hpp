@@ -21,6 +21,7 @@
 #include <iostream>
 #include <optional>
 #include <syncstream>
+#include <system_error>
 #ifdef __linux__
 #include <sys/ioctl.h>
 #include <linux/falloc.h>
@@ -603,7 +604,7 @@ inline bool extent_map_unavailable(int error)
 inline uint32_t growth_filesystem(int fd)
 {
     struct statfs fs{};
-    require(!::fstatfs(fd, &fs), "cannot inspect construction filesystem");
+    if (::fstatfs(fd, &fs)) throw std::system_error(errno, std::generic_category(), "cannot inspect construction filesystem");
     return uint32_t(fs.f_type);
 }
 inline bool filesystem_can_share_extents(uint32_t type)
@@ -619,7 +620,8 @@ inline bool growth_needs_cow_headroom(int fd)
     struct fiemap query{};
     query.fm_length = 1; query.fm_flags = FIEMAP_FLAG_SYNC;
     if (!::ioctl(fd, FS_IOC_FIEMAP, &query)) return false;
-    require(extent_map_unavailable(errno), "cannot inspect construction extent sharing");
+    int const error = errno;
+    if (!extent_map_unavailable(error)) throw std::system_error(error, std::generic_category(), "cannot inspect construction extent sharing");
     return true;
 }
 
@@ -636,7 +638,8 @@ inline uint64_t possible_shared_prefix(int fd, uint64_t bytes, char const* share
         map->fm_flags = FIEMAP_FLAG_SYNC; map->fm_extent_count = 64;
         if (::ioctl(fd, FS_IOC_FIEMAP, map))
         {
-            require(extent_map_unavailable(errno), unavailable);
+            int const error = errno;
+            if (!extent_map_unavailable(error)) throw std::system_error(error, std::generic_category(), unavailable);
             return filesystem_can_share_extents(growth_filesystem(fd)) ? bytes : 0;
         }
         if (!map->fm_mapped_extents) break;

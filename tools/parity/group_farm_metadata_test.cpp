@@ -39,6 +39,22 @@ void record(fs::path const& path)
 bool disable_exclusive_rename = false, disable_links = false, interrupt_unlink = false, disable_attributes = false;
 std::string no_rename_root;
 bool interrupt_locator = false, occupy_locator = false;
+int probe_error = 0;
+bool fail_probe_sync = false;
+fs::path failed_directory, failed_account_parent;
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd)
+{
+    if (fail_probe_sync || !failed_directory.empty() || !failed_account_parent.empty()) {
+        auto const path = fs::read_symlink("/proc/self/fd/" + std::to_string(fd));
+        if ((fail_probe_sync && path.filename().native().starts_with(".xchplot2-index-")) || path == failed_directory ||
+            (!failed_account_parent.empty() && path.parent_path() == failed_account_parent && path.filename().native().size() == 64 && fs::is_empty(path))) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return __real_fsync(fd);
+}
 extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
 extern "C" int __wrap_renameat2(int a, char const* from, int b, char const* to, unsigned flags)
 {
@@ -46,7 +62,7 @@ extern "C" int __wrap_renameat2(int a, char const* from, int b, char const* to, 
     if (flags == RENAME_NOREPLACE && !no_rename_root.empty()) {
         auto source = fs::path(from);
         if (!source.is_absolute() && a != AT_FDCWD) source = fs::read_symlink("/proc/self/fd/" + std::to_string(a)) / source;
-        if (source.native().starts_with(no_rename_root)) { errno = EINVAL; return -1; }
+        if (source.native().starts_with(no_rename_root)) { errno = probe_error ? probe_error : EINVAL; return -1; }
     }
     return __real_renameat2(a, from, b, to, flags);
 }
@@ -77,6 +93,13 @@ extern "C" int __wrap_fsetxattr(int fd, char const* name, void const* bytes, siz
 void recoverable_publication(fs::path const& directory)
 {
     fs::create_directory(directory);
+    auto const released = directory / "former-claim"; fs::create_directory(released);
+    record(released / "entry"); fs::remove(released / "entry");
+    failed_directory = released;
+    try { publication::remove_empty_directory(released); throw std::runtime_error("group directory writeback was skipped"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EIO, "group cleanup changed the underlying error"); }
+    failed_directory.clear();
+    check(fs::is_directory(released) && publication::remove_empty_directory(released), "failed writeback recycled a group directory");
     disable_exclusive_rename = true;
     auto const unsupported = directory / "unsupported.gplot";
     disable_links = true;
@@ -124,7 +147,22 @@ void recoverable_publication(fs::path const& directory)
             check(owner >= 0 && !::flock(owner, LOCK_EX | LOCK_NB), "cannot acquire group fixture lease");
             rejects([&] { publication::recover(target); }, "recovery changed a locked publisher's group");
             ::close(owner);
-            publication::recover(target);
+            if (name == "compact.gplot" && hide) {
+                auto const copy = directory.parent_path() / "copied-publication";
+                fs::create_directory(copy); fs::copy_file(target, copy / name);
+                auto const alternate = copy / (name + ".partial");
+                fs::create_hard_link(copy / name, alternate);
+                std::array<char, 4096> intent{};
+                auto const bytes = ::getxattr(target.c_str(), publication::linked_move::attribute, intent.data(), intent.size());
+                check(bytes > 0 && !::setxattr(alternate.c_str(), publication::linked_move::attribute, intent.data(), size_t(bytes), XATTR_CREATE),
+                    "could not reproduce a copied publication receipt");
+                rejects([&] { publication::recover(copy / name); }, "a replacement directory adopted the original move");
+                check(fs::equivalent(copy / name, alternate) && intact(alternate), "copy recovery changed an unrelated group");
+                auto const moved = directory.parent_path() / "renamed-publication";
+                fs::rename(directory, moved);
+                publication::recover(moved / name);
+                fs::rename(moved, directory);
+            } else publication::recover(target);
             check(intact(hide ? hidden : target) && !fs::exists(hide ? target : hidden), "recovery used the wrong direction");
         }
         fs::create_hard_link(target, hidden);
@@ -243,6 +281,23 @@ void public_state(fs::path const& scratch)
     fs::create_directory(copied);
     fs::copy(owned.path, copied / ".xchplot2", fs::copy_options::recursive);
     rejects([&] { FarmingMetadataDirectory wrong(copied); }, "copied private records took over a different farm");
+    for (auto const& [source, replacement] : {std::pair{output, copy}, std::pair{secured, copied}}) {
+        rejects([&] { FarmingMetadataDirectory online(replacement, false, true, source); },
+            "an online source authorized a copied farming binding");
+        fs::rename(source, fs::path(source.string() + "-offline"));
+        FarmingMetadataDirectory review(replacement, false, true, source);
+        check(review.relocation && review.relocation->source_identity == (source == output ? initial : before),
+            "relocation review lost the original saved identity");
+        auto const binding = review.relocation->binding;
+        auto const original = farm_metadata_detail::read_location_record(binding, 256 * 1024);
+        check(review.directory_identity() == farm_metadata_detail::native_directory_identity(replacement) &&
+            farm_metadata_detail::read_location_record(binding, 256 * 1024) == original, "read-only review updated the binding");
+        rejects([&] { FarmingMetadataDirectory ordinary(replacement); }, "ordinary lookup inherited a reviewer's access");
+        auto lock = review.lock_relocation(); review.publish_relocation();
+        FarmingMetadataDirectory accepted(replacement);
+        check(accepted.directory_identity() == review.directory_identity() &&
+            farm_metadata_detail::read_location_record(binding, 256 * 1024) != original, "reviewed binding was not published");
+    }
 #ifdef XCHPLOT2_GROUP_MOVE_FAULTS
     auto const share = scratch / "no-exclusive-rename";
     fs::create_directory(share);
@@ -261,6 +316,12 @@ void public_state(fs::path const& scratch)
     for (auto const& entry : fs::directory_iterator(interrupted))
         if (entry.path() != marker && fs::equivalent(entry.path(), marker)) sibling = entry.path();
     check(!sibling.empty(), "read-only lookup removed the temporary locator");
+    auto const receipt = recovering.account_pin->path / farm_metadata_detail::locator_receipt_name;
+    auto const preserved = recovering.account_pin->path / "preserved-receipt";
+    fs::rename(receipt, preserved);
+    rejects([&] { recovering.create(); }, "unrecorded locator aliases were accepted");
+    check(fs::equivalent(sibling, marker), "unrecorded locator aliases changed");
+    fs::rename(preserved, receipt);
     auto const extra = interrupted / "unrelated";
     fs::create_hard_link(marker, extra);
     rejects([&] { recovering.create(); }, "a third locator link was accepted");
@@ -290,6 +351,21 @@ void public_state(fs::path const& scratch)
     occupy_locator = false;
     check(farm_metadata_detail::read_location_record(occupied / ".xchplot2", 8) == "occupied", "competing locator changed");
     auto const unsupported = share / "unsupported"; fs::create_directory(unsupported);
+    probe_error = EIO;
+    try { FarmingMetadataDirectory(unsupported).create(); throw std::runtime_error("journal probe hid an I/O failure"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EIO, "journal probe changed its I/O error"); }
+    probe_error = 0;
+    check(fs::is_empty(unsupported), "failed journal probe left temporary files");
+    fail_probe_sync = true;
+    try { FarmingMetadataDirectory(unsupported).create(); throw std::runtime_error("journal probe skipped its directory writeback"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EIO, "journal probe hid a directory sync failure"); }
+    fail_probe_sync = false;
+    auto remaining = fs::directory_iterator(unsupported);
+    check(remaining != fs::directory_iterator{}, "failed directory writeback recycled the probe");
+    auto const probe = remaining->path();
+    check(probe.filename().native().starts_with(".xchplot2-index-") && fs::is_empty(probe) && ++remaining == fs::directory_iterator{},
+        "failed directory writeback recycled the probe or published farm state");
+    fs::remove(probe);
     auto const farms = account / "xchplot2/farms";
     auto const accounts = std::distance(fs::directory_iterator(farms), fs::directory_iterator{});
     disable_links = true;
@@ -297,6 +373,12 @@ void public_state(fs::path const& scratch)
     disable_links = false;
     check(fs::is_empty(unsupported) && std::distance(fs::directory_iterator(farms), fs::directory_iterator{}) == accounts,
         "failed locator publication leaked its destination or private records");
+    failed_account_parent = farms; disable_links = true;
+    try { FarmingMetadataDirectory(unsupported).create(); throw std::runtime_error("unavailable locator publication succeeded"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EOPNOTSUPP, "failed account cleanup changed the publication error"); }
+    failed_account_parent.clear(); disable_links = false;
+    check(fs::is_empty(unsupported) && std::distance(fs::directory_iterator(farms), fs::directory_iterator{}) == accounts + 1,
+        "failed writeback recycled the private account directory");
     disable_exclusive_rename = true;
     rejects([&] { FarmingMetadataDirectory(unsupported).create(); }, "an incapable account filesystem was admitted");
     disable_exclusive_rename = false;

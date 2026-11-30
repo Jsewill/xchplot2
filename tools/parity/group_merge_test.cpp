@@ -5803,6 +5803,9 @@ void replot_retirement_protocol(fs::path const& root)
 
 #ifdef GROW_TEST_WRAP_PWRITE
     auto swapped = fixture("rename-substitution");
+    // The controller persists the directory binding before it claims the source.
+    // Its portable marker installation can itself use renameat2.
+    (void)binding(swapped);
     retirement_rename_hook = [&](int parent, char const* name, int, char const*)
     {
         require(!::renameat(parent, name, parent, "saved-before-rename"), "cannot inject source substitution");
@@ -5815,6 +5818,7 @@ void replot_retirement_protocol(fs::path const& root)
 
     auto moved_parent = fixture("moved-parent"); auto const moved_root = file_io::native_path(moved_parent.roots[0].path);
     fs::create_directory(moved_root / "other"); write(moved_root / "other" / "source.plot", "unrelated symlink target");
+    (void)binding(moved_parent);
     retirement_rename_hook = [&](int, char const*, int, char const*)
     {
         fs::rename(moved_root / "nested", moved_root / "parked");
@@ -7823,7 +7827,11 @@ void farming_extent_admission(fs::path const& root)
     bool corrupt_replica = false;
     try { (void)discover(); }
     catch (std::runtime_error const& error)
-    { corrupt_replica = std::string(error.what()).find("checksum mismatch") != std::string::npos; }
+    {
+        auto const diagnostic = std::string_view(error.what());
+        corrupt_replica = diagnostic.find("checksum mismatch") != diagnostic.npos &&
+            diagnostic.find(file_io::path_text(replica)) != diagnostic.npos;
+    }
     require(corrupt_replica && contents(locator) == original_replica,
         "later farming replica bypassed its checksum check");
     auto foreign_build = text;

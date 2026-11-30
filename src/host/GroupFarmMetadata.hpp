@@ -341,25 +341,37 @@ inline bool supports_private_records(farm::inventory_detail::RootHandle const& r
     auto const name = file_io::native_path(pattern).filename();
     file_io::Stat held{};
     bool private_records = false;
+    int probe_error = 0;
     {
         farm::inventory_detail::Handle pin(::openat(root.handle.fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         held = farm::inventory_detail::stat(pin);
         if (held.st_uid == ::geteuid() && (held.st_mode & 0777) == 0700) {
             // The first plan, control, progress and locked owner records must
             // appear with one name and must never replace a competing record.
-            farm::inventory_detail::Handle file(::openat(pin.fd, "source", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
-            private_records = !file_io::rename_no_replace_at(pin.fd, "source", pin.fd, "published");
-            int const error = errno;
-            require(!::unlinkat(pin.fd, private_records ? "published" : "source", 0), "cannot remove farming publication probe");
-            if (!private_records && error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP && error != ENOSYS) {
-                (void)::unlinkat(root.handle.fd, name.c_str(), AT_REMOVEDIR);
-                throw fs::filesystem_error("test exclusive farming record publication", root.path, {error, std::generic_category()});
+            int const fd = ::openat(pin.fd, "source", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) probe_error = errno;
+            else {
+                farm::inventory_detail::Handle file(fd);
+                private_records = !file_io::rename_no_replace_at(pin.fd, "source", pin.fd, "published");
+                int const error = errno;
+                if (!private_records && error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP && error != ENOSYS)
+                    probe_error = error;
+                require(!::unlinkat(pin.fd, private_records ? "published" : "source", 0), "cannot remove farming publication probe");
+                // Drain directory-entry writes before these blocks can be
+                // reused for farm records, including on a non-journaled volume.
+                if (file_io::flush(pin.fd, file_io::FileUse::ordinary)) {
+                    int const error = errno;
+                    if (!probe_error && (error == EINVAL || error == ENOTSUP || error == ENOSYS)) return false;
+                    throw fs::filesystem_error("cannot sync the farming probe before removing it", root.path / name,
+                        {probe_error ? probe_error : error, std::generic_category()});
+                }
             }
         }
     }
     file_io::Stat named{};
     require(!::fstatat(root.handle.fd, name.c_str(), &named, AT_SYMLINK_NOFOLLOW) && file_io::same_file(held, named) &&
         !::unlinkat(root.handle.fd, name.c_str(), AT_REMOVEDIR), "private directory probe changed before cleanup");
+    if (probe_error) throw fs::filesystem_error("test exclusive farming record publication", root.path, {probe_error, std::generic_category()});
     return private_records;
 #endif
 }
@@ -500,8 +512,10 @@ inline std::string destination_binding(farm::inventory_detail::RootHandle const&
         // creation time across writes, publication and remount. On exFAT,
         // renaming an entry can change the parent directory's creation time.
         struct statx attributes{};
-        if (!::statx(AT_FDCWD, marker.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BTIME | STATX_TYPE, &attributes) &&
-            (attributes.stx_mask & STATX_BTIME) && S_ISREG(attributes.stx_mode)) {
+        int const result = ::statx(AT_FDCWD, marker.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BTIME | STATX_TYPE, &attributes);
+        if (result && errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP)
+            throw fs::filesystem_error("identify farming recovery file", marker, {errno, std::generic_category()});
+        if (!result && (attributes.stx_mask & STATX_BTIME) && S_ISREG(attributes.stx_mode)) {
             auto const path = file_io::path_text(file_io::resolved_path(root.path));
             // Most checks use the same path. Read the mount table only for
             // initial publication or when the drive reappears elsewhere.
@@ -519,7 +533,8 @@ inline std::string destination_binding(farm::inventory_detail::RootHandle const&
 #endif
     return "native " + native_directory_identity(root.path);
 }
-inline std::string read_bound_identity(farm::inventory_detail::RootHandle const& root, fs::path const& marker, fs::path const& binding)
+inline std::string read_bound_identity(farm::inventory_detail::RootHandle const& root, fs::path const& marker, fs::path const& binding,
+    std::string* unmatched = nullptr)
 {
     auto const record = read_location_record(binding, 256 * 1024);
     auto const split = record.rfind('\n');
@@ -528,9 +543,24 @@ inline std::string read_bound_identity(farm::inventory_detail::RootHandle const&
         std::istringstream location(record.substr(0, split));
         require(bool(location >> std::quoted(original_path) >> std::quoted(original_location)), "invalid farming recovery location");
     }
-    require(split != record.npos && split + 1 < record.size() && record.substr(0, split) == destination_binding(root, marker, original_path, original_location),
-        "farming state does not match " + file_io::path_text(root.path) +
-        ". Restore the original destination and its saved state to resume");
+    require(split != record.npos && split + 1 < record.size(), "invalid farming recovery binding");
+    if (record.substr(0, split) != destination_binding(root, marker, original_path, original_location)) {
+        require(unmatched, "farming state does not match " + file_io::path_text(root.path) +
+            ". Restore the original destination and its saved state to resume");
+        auto const original = record.substr(split + 1);
+        bool recognized = original.size() <= 256 && record.substr(0, split) == "native " + original;
+#ifdef __linux__
+        if (!original_path.empty() && !original_location.empty() && original.size() <= 256) {
+            std::istringstream value(record.substr(0, split));
+            std::string path, location, format; uint32_t type; int64_t seconds; unsigned fraction;
+            recognized = bool(value >> std::quoted(path) >> std::quoted(location) >> format >> type >> seconds >> fraction) &&
+                (value >> std::ws).eof() && format == "fat" && (type == MSDOS_SUPER_MAGIC || type == file_io::exfat_magic) &&
+                fraction < 100 && file_io::native_path(path).is_absolute() && file_io::native_path(location).is_absolute();
+        }
+#endif
+        require(recognized, "unrecognized original farming relocation binding; preserve the farm and its protected recovery records");
+        *unmatched = record;
+    }
     return record.substr(split + 1);
 }
 inline constexpr char directory_binding_name[] = "grow-farm.directory";
@@ -564,7 +594,11 @@ inline std::string location_key(fs::path const& locator, bool finish = false)
     auto const account = account_state_directory(fs::path("farms") / key, false);
     require(!account.empty(), "restore the original private account state to recover the farming locator");
     auto const receipt = account / locator_receipt_name;
-    if (observed.st_nlink == 1 && !present(receipt)) return key; // Native rename needs no receipt.
+    if (!present(receipt)) {
+        require(observed.st_nlink == 1, "this farming locator has an unrecorded hard link; preserve both names "
+            "and restore its original single-link locator and protected account state");
+        return key; // Native rename needs no receipt.
+    }
     farm::inventory_detail::RootHandle root(locator.parent_path());
     (void)read_bound_identity(root, locator, account / "destination");
     farm::inventory_detail::Handle guard(file_io::open_file(receipt, (finish ? file_io::read_write : file_io::read_only) |
@@ -654,18 +688,45 @@ struct FarmingMetadataDirectory
     bool legacy = false, recorded = false;
     std::unique_ptr<farm::inventory_detail::RootHandle> root_pin, private_pin, account_pin;
     std::string account_key, on_volume_identity;
+    struct Relocation
+    {
+        std::filesystem::path source, marker, binding;
+        std::string original, source_identity, target_identity, target_marker;
+        file_io::Stat marker_file{}, binding_file{};
+    };
+    std::unique_ptr<Relocation> relocation;
     bool journal_checked = false;
-    void open_account_state()
+    std::string bind(std::filesystem::path const& marker, std::filesystem::path const& binding,
+        std::filesystem::path const& source)
+    {
+        using namespace farm_metadata_detail;
+        std::string unmatched;
+        auto const previous = read_bound_identity(*root_pin, marker, binding, source.empty() ? nullptr : &unmatched);
+        if (unmatched.empty()) return previous;
+        require(!present(source, file_io::FileUse::ordinary), "old destination is still present; take it offline before relocating its job");
+        auto target = native_directory_identity(root);
+        relocation = std::make_unique<Relocation>(Relocation{source, marker, binding, std::move(unmatched), previous, target, destination_binding(*root_pin, marker)});
+        require(!file_io::inspect_link(marker, &relocation->marker_file, file_io::FileUse::ordinary) &&
+            !file_io::inspect_link(binding, &relocation->binding_file, file_io::FileUse::ordinary) &&
+            file_io::is_regular(relocation->marker_file.st_mode) && relocation->marker_file.st_nlink == 1 &&
+            file_io::is_regular(relocation->binding_file.st_mode) && relocation->binding_file.st_nlink == 1,
+            "farming relocation requires its original single-link records");
+        return target;
+    }
+    void open_account_state(std::filesystem::path const& source = {})
     {
         using namespace farm_metadata_detail;
         account_key = location_key(root / ".xchplot2");
-        auto const account = farm_account_binding(root).first;
+        auto const account = account_state_directory(fs::path("farms") / account_key, false);
+        require(!account.empty(), "this farm requires its original private account state. Restore it and resume");
         account_pin = std::make_unique<farm::inventory_detail::RootHandle>(account);
         path = account / ".xchplot2";
         private_pin = std::make_unique<farm::inventory_detail::RootHandle>(path);
         private_directory(*account_pin, *private_pin);
+        (void)bind(root / ".xchplot2", account / "destination", source);
     }
-    explicit FarmingMetadataDirectory(std::filesystem::path directory, std::optional<bool> selected = {}, bool available = true) :
+    explicit FarmingMetadataDirectory(std::filesystem::path directory, std::optional<bool> selected = {}, bool available = true,
+        std::filesystem::path const& relocation_source = {}) :
         root(std::move(directory)), path(root / ".xchplot2")
     {
         using namespace farm_metadata_detail;
@@ -673,13 +734,13 @@ struct FarmingMetadataDirectory
         root_pin = std::make_unique<farm::inventory_detail::RootHandle>(root);
         file_io::Stat metadata{};
         if (!file_io::inspect_link(path, &metadata, file_io::FileUse::ordinary)) {
-            if (file_io::is_regular(metadata.st_mode)) open_account_state();
+            if (file_io::is_regular(metadata.st_mode)) open_account_state(relocation_source);
             else {
                 private_pin = std::make_unique<farm::inventory_detail::RootHandle>(path);
                 private_directory(*root_pin, *private_pin);
 #ifdef __linux__
                 auto const binding = path / directory_binding_name;
-                if (present(binding)) on_volume_identity = read_bound_identity(*root_pin, binding, binding);
+                if (present(binding)) on_volume_identity = bind(binding, binding, relocation_source);
 #endif
             }
         } else require(errno == ENOENT, "cannot inspect farming metadata directory");
@@ -689,6 +750,21 @@ struct FarmingMetadataDirectory
         require((!recorded || legacy == old) && (!account_pin || !legacy),
             "farming destinations contain conflicting metadata layouts");
         if (legacy) path = root;
+        if (relocation)
+            require(!legacy && !present(path / "grow-replot.plan") && !present(path / "grow-replot.plan.next") &&
+                !present(path / "grow-replot.review"),
+                "a copied migration binding cannot authorize source retirement; restore its original destination");
+    }
+    std::string directory_identity() const
+    {
+        using namespace farm_metadata_detail;
+        if (relocation) { check(); return relocation->target_identity; }
+        if (account_pin) return farm_account_binding(root).second;
+        if (!on_volume_identity.empty()) {
+            auto const binding = path / directory_binding_name;
+            return read_bound_identity(*root_pin, binding, binding);
+        }
+        return native_directory_identity(root);
     }
     void check() const
     {
@@ -699,11 +775,21 @@ struct FarmingMetadataDirectory
         {
             if (account_pin) {
                 same_directory(*account_pin);
-                require(location_key(root / ".xchplot2") == account_key && farm_account_binding(root).first == account_pin->path,
+                require(location_key(root / ".xchplot2") == account_key &&
+                    (relocation || farm_account_binding(root).first == account_pin->path),
                     "private farming account state changed during the operation");
             }
             same_directory(*private_pin); private_directory(account_pin ? *account_pin : *root_pin, *private_pin);
-            if (!on_volume_identity.empty()) {
+            if (relocation) {
+                auto const& move = *relocation;
+                file_io::Stat marker{}, binding{};
+                require(!present(move.source, file_io::FileUse::ordinary) && read_location_record(move.binding, 256 * 1024) == move.original &&
+                    !file_io::inspect_link(move.marker, &marker, file_io::FileUse::ordinary) && marker.st_nlink == 1 &&
+                    file_io::same_file(marker, move.marker_file) && !file_io::inspect_link(move.binding, &binding, file_io::FileUse::ordinary) &&
+                    binding.st_nlink == 1 && file_io::same_file(binding, move.binding_file) &&
+                    destination_binding(*root_pin, move.marker) == move.target_marker && native_directory_identity(root) == move.target_identity,
+                    "farming relocation binding changed during review; preserve the saved job and repeat the relocation");
+            } else if (!on_volume_identity.empty()) {
                 auto const binding = path / directory_binding_name;
                 require(read_bound_identity(*root_pin, binding, binding) == on_volume_identity,
                     "farming destination binding changed during the operation");
@@ -711,6 +797,35 @@ struct FarmingMetadataDirectory
         }
         else require(!present(root / ".xchplot2"), "private farming metadata directory appeared during the operation");
         require(!records(legacy ? root / ".xchplot2" : root), "a conflicting farming metadata layout appeared during the operation");
+    }
+    farm::inventory_detail::Handle lock_relocation() const
+    {
+        farm::inventory_detail::Handle guard(file_io::open_file(relocation->binding, file_io::read_write |
+            file_io::no_follow | file_io::close_on_exec));
+        farm_metadata_detail::require(file_io::same_file(farm::inventory_detail::stat(guard), relocation->binding_file),
+            "farming relocation binding changed before its lock was acquired");
+        farm_metadata_detail::require(!file_io::lock_file(guard.fd, file_io::lock_exclusive | file_io::lock_nonblocking),
+            "another coordinator is relocating this farming binding");
+        check(); return guard;
+    }
+    // Both writer locks are held, the replacement output was audited, and
+    // every successor plan is durable before updating this binding.
+    void publish_relocation()
+    {
+        using namespace farm_metadata_detail;
+        if (!relocation) return;
+        auto const& move = *relocation;
+        check();
+        pos2gpu::PlotOutputTemp file(move.binding, pos2gpu::OutputAccess::private_record);
+        auto const sibling = file_io::native_path(file.path);
+        auto const body = destination_binding(*root_pin, account_pin ? move.marker : sibling) + '\n' + move.target_identity;
+        require(std::fwrite(body.data(), 1, body.size(), file.file) == body.size(), "cannot write reviewed farming relocation");
+        file.sync_and_close(); check();
+        if (file_io::rename_file(sibling, move.binding))
+            throw fs::filesystem_error("publish reviewed farming relocation", move.binding, {errno, std::generic_category()});
+        file.renamed = true;
+        file_io::sync_directory(move.binding.parent_path(), "relocated farming binding", file_io::no_follow, nullptr, file_io::FileUse::ordinary);
+        relocation.reset(); check();
     }
     void create()
     {
@@ -724,7 +839,7 @@ struct FarmingMetadataDirectory
         }
         if (legacy) return;
         if (account_pin) {
-            require(location_key(root / ".xchplot2", true) == account_key, "farm locator changed before resuming");
+            require(location_key(root / ".xchplot2", !relocation) == account_key, "farm locator changed before resuming");
             return;
         }
         if (private_pin || supports_private_records(*root_pin)) {
@@ -753,8 +868,12 @@ struct FarmingMetadataDirectory
             require(supports_private_records(farms),
                 "the account state filesystem must support private files and atomic exclusive rename for farming recovery; "
                 "select a protected local account state directory before starting this farm");
+            require(create_directory(farms, key), "private farming account-state key already exists");
             auto const records = account_state_directory(relative / ".xchplot2", true);
-            auto const binding = records.parent_path() / "destination";
+            auto const account = records.parent_path(), binding = account / "destination";
+            file_io::Stat account_id{}, records_id{};
+            require(!file_io::inspect_link(account, &account_id) && !file_io::inspect_link(records, &records_id),
+                "cannot identify the new private farming account directories");
             auto const marker = root / ".xchplot2";
             pos2gpu::PlotOutputTemp temporary(marker, pos2gpu::OutputAccess::destination);
             std::string const content = std::string(location_header) + key;
@@ -767,13 +886,32 @@ struct FarmingMetadataDirectory
                 "private farming account-state key already exists");
             bool receipt_created = false;
             auto discard_unpublished = [&] {
-                if (receipt_created) fs::remove(records.parent_path() / locator_receipt_name);
-                fs::remove(binding); fs::remove(records); fs::remove(records.parent_path());
+                auto matches = [](fs::path const& path, file_io::Stat const& expected) {
+                    file_io::Stat observed{};
+                    return !file_io::inspect_link(path, &observed) && file_io::same_file(observed, expected);
+                };
+                require(matches(account, account_id) && matches(records, records_id) && read_location_record(binding, 256 * 1024) == record,
+                    "unpublished farming account state changed before cleanup");
+#ifndef _WIN32
+                if (receipt_created) {
+                    auto const receipt = account / locator_receipt_name;
+                    require(read_location_record(receipt, 256) == locator_receipt(named.filename(), original),
+                        "unpublished farming locator receipt changed before cleanup");
+                    fs::remove(receipt);
+                }
+#endif
+                fs::remove(binding); fs::remove(records);
+                file_io::Stat synced{};
+                file_io::sync_directory(account, "unpublished farming account", file_io::no_follow, &synced, file_io::FileUse::ordinary);
+                require(file_io::same_file(account_id, synced) && matches(account, account_id), "unpublished farming account was replaced");
+                fs::remove(account);
+                if (file_io::flush(farms.handle.fd, file_io::FileUse::ordinary))
+                    throw fs::filesystem_error("sync private farming account directory", farms.path, {errno, std::generic_category()});
             };
             bool published;
             try { published = publish_locator(temporary, marker, records.parent_path(), *root_pin, original, receipt_created); }
             catch (...) {
-                if (!temporary.renamed) discard_unpublished();
+                if (!temporary.renamed) try { discard_unpublished(); } catch (...) { /* Preserve the publication error. */ }
                 throw;
             }
             if (!published) discard_unpublished(); // A competing locator won the exclusive publication.

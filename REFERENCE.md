@@ -897,8 +897,11 @@ directory with `robocopy OLD NEW /E /COPY:DATSO`.
 Unfinished construction still requires its original files and scratch
 directories; copying them changes their checked identities.
 For an intentional copy or move to a new directory, keep the output and saved
-job together, take the old path offline, then use `fill -r --relocate OLD NEW`. The new directory locates
-the job; another existing member or `--manifest FILE` can also serve that purpose.
+job together, take the old path offline, then use `fill -r --relocate OLD NEW`.
+Use the member path recorded in the saved plan for `OLD`. An automatically
+discovered mount can retain an earlier member path. The new directory, another
+existing member or `--manifest FILE` can locate the job. Keep the owning
+account's protected records available when moving a farm with a public locator.
 All members must be available after applying the relocation. Replacement
 outputs are audited before the new location is saved.
 

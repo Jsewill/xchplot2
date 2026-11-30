@@ -724,11 +724,11 @@ inline FarmingStateFile read_farming_state(std::filesystem::path const& path, ui
     auto const stamp = stream_state::stamp(path);
     check_farming_state_size(stamp.bytes, memory_limit);
     auto contents = stream_state::read_exact(path, stamp.bytes);
-    require(contents.size() >= 65 && contents.back() == '\n', "invalid farming plan checksum");
+    require(contents.size() >= 65 && contents.back() == '\n', "invalid checksum in saved farming record: " + file_io::path_text(path));
     auto const digest = contents.substr(contents.size() - 65, 64);
     contents.resize(contents.size() - 65);
-    require(digest == stream_state::digest(contents), "farming plan checksum mismatch");
-    require(stream_state::stamp(path) == stamp, "farming plan changed while loading");
+    require(digest == stream_state::digest(contents), "checksum mismatch in saved farming record: " + file_io::path_text(path));
+    require(stream_state::stamp(path) == stamp, "saved farming record changed while loading: " + file_io::path_text(path));
     return {std::move(contents), digest, stamp};
 }
 inline FarmingState parse_farming_state(std::string const& body, uint64_t memory_limit = UINT64_MAX,

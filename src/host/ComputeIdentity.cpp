@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <sstream>
 #include <limits>
+#include <map>
 
 namespace group_grow::pool
 {
@@ -114,9 +115,11 @@ void replace_file(fs::path const& temporary, fs::path const& destination)
     sync_directory(destination.parent_path());
 #endif
 }
-void write_private(fs::path const& path, std::span<uint8_t const> bytes)
+using StagedPoolFiles = std::map<fs::path, file_io::Stat>;
+void write_private(fs::path const& path, std::span<uint8_t const> bytes, StagedPoolFiles* staged = nullptr)
 {
 #ifdef _WIN32
+    (void)staged;
     File file{pos2gpu::create_private_file_handle(path)};
     while (!bytes.empty())
     {
@@ -131,6 +134,7 @@ void write_private(fs::path const& path, std::span<uint8_t const> bytes)
     struct stat status{};
     if (::fstat(file.fd, &status))
         throw fs::filesystem_error("inspect new private pool file", path, {errno, std::generic_category()});
+    if (staged) staged->emplace(path.filename(), status);
     if (!S_ISREG(status.st_mode) || status.st_nlink != 1 || !owner_only(status))
         throw pos2gpu::PrivateStorageUnavailable("cannot protect pool credentials in " + path_text(path.parent_path()) +
             ". Choose a directory that supports owner-only files");
@@ -143,8 +147,8 @@ void write_private(fs::path const& path, std::span<uint8_t const> bytes)
     require(!file_io::flush(file.fd), "cannot sync private pool file");
 #endif
 }
-void write_private(fs::path const& path, std::string const& value)
-{ write_private(path, {reinterpret_cast<uint8_t const*>(value.data()), value.size()}); }
+void write_private(fs::path const& path, std::string const& value, StagedPoolFiles* staged = nullptr)
+{ write_private(path, {reinterpret_cast<uint8_t const*>(value.data()), value.size()}, staged); }
 constexpr uint32_t private_file_limit = 1048576;
 std::string read_private(fs::path const& path, bool allow_missing = false)
 {
@@ -573,23 +577,24 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
     struct stat status{};
     if (held.fd < 0 || ::fstat(held.fd, &status)) {
         int const error = errno;
-        ::rmdir(temporary.c_str());
-        throw fs::filesystem_error("inspect new private pool directory", parent, {error, std::generic_category()});
+        throw fs::filesystem_error("inspect new private pool directory", temporary, {error, std::generic_category()});
     }
     if (!owner_only(status)) {
-        ::rmdir(temporary.c_str());
+        struct stat named{};
+        if (!::lstat(temporary.c_str(), &named) && file_io::same_file(status, named)) ::rmdir(temporary.c_str());
         throw pos2gpu::PrivateStorageUnavailable("cannot protect pool credentials in " + path_text(parent) +
             ". Use the default account directory or choose a location that supports owner-only directories");
     }
 #endif
+    StagedPoolFiles staged;
     try
     {
-        write_private(fs::path(temporary) / "ca.pem", ca);
+        write_private(fs::path(temporary) / "ca.pem", ca, &staged);
         auto encoded = pem(identity.cert.get()) + pem(identity.key.get());
         if (!policy.encoded.empty()) encoded += policy_marker + hex(policy.encoded) + '\n';
-        write_private(fs::path(temporary) / "credentials.pem", encoded);
-        if (!authority.empty()) write_private(fs::path(temporary) / "authority.key", authority);
-        write_private(fs::path(temporary) / "profile", profile(name, node, defaults));
+        write_private(fs::path(temporary) / "credentials.pem", encoded, &staged);
+        if (!authority.empty()) write_private(fs::path(temporary) / "authority.key", authority, &staged);
+        write_private(fs::path(temporary) / "profile", profile(name, node, defaults), &staged);
 #ifdef _WIN32
         pos2gpu::move_private_path(temporary, directory, false);
 #else
@@ -610,11 +615,14 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
 #else
         struct stat named{};
         if (!::lstat(temporary.c_str(), &named) && file_io::same_file(status, named)) {
-            // The parent can be shared. Clean up only this staged directory
-            // and the four filenames a successful setup could have created.
-            for (auto filename : {"profile", "authority.key", "credentials.pem", "ca.pem"})
-                (void)::unlinkat(held.fd, filename, 0);
-            (void)::rmdir(temporary.c_str());
+            // The parent can be shared. Unlink only the files this writer created.
+            for (auto const& [filename, created] : staged)
+                if (!::fstatat(held.fd, filename.c_str(), &named, AT_SYMLINK_NOFOLLOW) && file_io::same_file(created, named))
+                    (void)::unlinkat(held.fd, filename.c_str(), 0);
+            // Preserve the original setup error. If writeback fails, retain
+            // the directory so its blocks cannot be reused with pending entries.
+            if (!file_io::flush(held.fd) && !::lstat(temporary.c_str(), &named) && file_io::same_file(status, named))
+                (void)::rmdir(temporary.c_str());
         }
 #endif
         throw;

@@ -436,7 +436,7 @@ inline std::optional<FarmingProgressFile> load_farming_progress(FarmingMetadataD
     metadata.check(); auto const path = metadata.path / filename;
     if (!present(path)) return std::nullopt;
     auto file = read_farming_state(path, memory_limit); auto progress = parse_farming_progress(file.body, memory_limit);
-    require(native_binding(progress, farming_directory_identity(metadata.root), native), "farming progress destination identity changed");
+    require(native_binding(progress, metadata.directory_identity(), native), "farming progress destination identity changed");
     auto const allocated = farming_progress_allocation(metadata);
     require(stream_state::stamp(path) == file.stamp, "farming progress changed while loading"); metadata.check();
     return FarmingProgressFile{std::move(progress), file.stamp, allocated};

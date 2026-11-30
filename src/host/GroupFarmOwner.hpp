@@ -290,7 +290,7 @@ inline FarmingOwnerHealth observe_farming_owner(FarmingMetadataDirectory const& 
     auto const& identity = state.directories[lane].directory_identity;
     bool const relocated = owner.directory != identity && approved_source && owner.directory == *approved_source;
     require(owner.job == state.job_id && owner.fingerprint == state.fingerprint &&
-        (owner.directory == identity || relocated) && identity == farming_directory_identity(metadata.root),
+        (owner.directory == identity || relocated) && identity == metadata.directory_identity(),
         "farming owner belongs to a different job or native destination");
     farm::inventory_detail::Handle handle(file_io::open_file(path, file_io::read_only | file_io::close_on_exec | file_io::no_follow));
     auto const pinned = farm::inventory_detail::stat(handle);

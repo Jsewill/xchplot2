@@ -1790,6 +1790,33 @@ def check_physical_plot_paths(run, root, keys):
         run("plan", moved, "--exclude-destination", invalid, "--json", code=2)
         run("plan", "--relocate", lexical / name / ".." / "farm", moved, "--json", code=2)
         assert not (lexical / "uncreated").exists()
+    copied = expected / "copied farm"
+    moved.rename(job)
+    binding = job / ".xchplot2" / "grow-farm.directory"
+    if sys.platform == "linux" and binding.parent.is_dir() and not binding.exists():
+        # A farm relocated from owner-only FAT onto a native filesystem keeps
+        # its bound marker. Use the identity from its completed durable grant.
+        progress = farming_plan_rows(private_record(job, "grow-farm.progress").read_bytes())
+        assert progress[0] == b"ordinary-group-farming-progress-v2\n"
+        _, _, identity, _ = shlex.split(progress[2].decode("ascii"))
+        binding.write_text(f"native {identity}\n{identity}", encoding="ascii")
+        binding.chmod(0o600)
+        run("fill", job, "-r", *runtime)
+    shutil.copytree(job, copied)
+    group, = copied.glob("*.gplot")
+    original = digest(group)
+    run("fill", "-r", "--relocate", job, copied, *runtime, code=2)
+    job.rename(moved)
+    run("fill", copied, "-r", *runtime, code=2)
+    copied_binding = copied / ".xchplot2" / "grow-farm.directory"
+    if copied_binding.is_file():
+        prior = copied_binding.read_bytes()
+        run("fill", copied, "-r", "--relocate", job, copied, *runtime, point="farm-plan-all-staged", code=86)
+        assert copied_binding.read_bytes() == prior and digest(group) == original
+        assert private_record(copied, "grow-farm.plan.next").is_file()
+    run("fill", copied, "-r", "--relocate", job, copied, *runtime)
+    run("fill", copied, "-r", *runtime)
+    assert digest(group) == original
 
 
 def check(binary, root, reference=None, suite="all"):
@@ -2605,6 +2632,26 @@ def check(binary, root, reference=None, suite="all"):
     run("plan", *options, "--devices", cpu, "--compute-ca", root / "missing CA", code=2)
     run("plan", *options, "--devices", cpu, "--compute-local", "off", code=2)
     print("PASS local device selection, shared limits, staged recovery and ordinary byte parity", flush=True)
+
+    if sys.platform == "linux":
+        import errno
+        import fcntl
+        clone = root / "reflinked.gplot"
+        try:
+            with grouped_one.open("rb") as original, clone.open("xb") as target:
+                fcntl.ioctl(target, getattr(fcntl, "FICLONE", 0x40049409), original.fileno())
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV, errno.EINVAL):
+                raise
+        else:
+            before = digest(grouped_one)
+            for mode in ("incremental", "staged", "merged"):
+                refused = run("grow", clone, "--max-members", 2, *construction, "--construction", mode, code=2)
+                assert "shared/reflinked target extents" in refused.stderr, refused.stderr
+                assert clone.is_file() and not Path(str(clone) + ".partial").exists()
+                assert digest(clone) == before == digest(grouped_one)
+        finally:
+            clone.unlink(missing_ok=True)
 
     combined, successive = root / "combined.gplot", root / "successive.gplot"
     for copy in (combined, successive):

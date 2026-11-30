@@ -14,6 +14,7 @@
 #ifdef GROW_TEST_WRAP_POOL_EXPORT
 static std::filesystem::path competing_export, uncertain_export, unsupported_rename;
 static std::filesystem::path public_pool_parent;
+static std::filesystem::path refused_pool, failed_staging_directory;
 static bool fail_directory_sync = false;
 extern "C" char* __real_mkdtemp(char*);
 extern "C" char* __wrap_mkdtemp(char* name)
@@ -29,6 +30,9 @@ extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
 extern "C" int __real_fsync(int);
 extern "C" int __wrap_renameat2(int source, char const* from, int destination, char const* to, unsigned flags)
 {
+    if (!refused_pool.empty() && refused_pool == to) {
+        failed_staging_directory = from; refused_pool.clear(); errno = ENOSPC; return -1;
+    }
     if (competing_export == to)
     {
         std::ofstream(to) << "competing writer";
@@ -49,6 +53,9 @@ extern "C" int __wrap_renameat2(int source, char const* from, int destination, c
 extern "C" int __wrap_fsync(int fd)
 {
     struct stat info{};
+    struct stat staged{};
+    if (!failed_staging_directory.empty() && !::fstat(fd, &info) && !::lstat(failed_staging_directory.c_str(), &staged) &&
+        info.st_dev == staged.st_dev && info.st_ino == staged.st_ino) { errno = EIO; return -1; }
     if (fail_directory_sync && !::fstat(fd, &info) && S_ISDIR(info.st_mode))
     {
         fail_directory_sync = false; errno = EIO; return -1;
@@ -138,6 +145,14 @@ void lifecycle()
     rejects([&] { create_pool(exposed / "pool", "public-volume"); });
     require(public_pool_parent.empty() && std::filesystem::is_empty(exposed),
         "private pool credentials were left on a volume that ignored the private directory mode");
+    auto const refused = root / "refused-pool"; refused_pool = refused;
+    try { create_pool(refused, "refused"); throw std::runtime_error("failed pool publication succeeded"); }
+    catch (std::filesystem::filesystem_error const& error) {
+        require(error.code() == std::errc::no_space_on_device, "failed pool cleanup changed the publication error");
+    }
+    require(!failed_staging_directory.empty() && std::filesystem::is_directory(failed_staging_directory) &&
+        std::filesystem::is_empty(failed_staging_directory), "failed writeback recycled the staged credential directory");
+    failed_staging_directory.clear();
 #endif
     auto const initial = read(authority.tls.cert_file);
     rejects([&] { invite_pool(authority, root / "missing" / "first.invite", "first"); });

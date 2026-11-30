@@ -435,7 +435,7 @@ class FarmingUpdateMailbox
 {
     struct Replica
     {
-        std::unique_ptr<FarmingMetadataDirectory> metadata;
+        std::shared_ptr<FarmingMetadataDirectory> metadata;
         int lock = -1;
         ~Replica() { if (lock >= 0) file_io::close_file(lock); }
     };
@@ -684,12 +684,15 @@ class FarmingUpdateMailbox
 public:
     FarmingUpdateMailbox(FarmingState const& state, std::optional<bool> legacy, bool acquire, uint64_t memory = UINT64_MAX,
         std::span<std::filesystem::path const> runtime_paths = {}, std::span<FarmingControlNativeBinding const> control_bindings = {},
-        bool migration = false, std::filesystem::path migration_authority = {}) :
+        bool migration = false, std::filesystem::path migration_authority = {},
+        std::map<std::filesystem::path, std::shared_ptr<FarmingMetadataDirectory>> const& reviewed = {}) :
         state_(state), memory_(memory), migration_(migration), migration_authority_(std::move(migration_authority)), control_bindings_(control_bindings.begin(), control_bindings.end())
     {
         if (!control_bindings_.empty()) (void)farming_control_source_shape(state_, control_bindings_);
         std::map<std::string, std::filesystem::path> ordered;
         require(runtime_paths.empty() || runtime_paths.size() >= state.directories.size(), "farming update runtime bindings are incomplete");
+        require(reviewed.empty() || (!acquire && !migration),
+            "reviewed farming metadata is restricted to read-only ordinary controls");
         bool const has_members = std::any_of(state.directories.begin(), state.directories.end(), farming_member);
         terminal_ = !has_members;
         if (terminal_) return;
@@ -703,10 +706,14 @@ public:
         }
         for (auto const& [identity, root] : ordered)
         {
-            if (!std::filesystem::is_directory(root) || farming_directory_identity(root) != identity) continue;
-            auto metadata = std::make_unique<FarmingMetadataDirectory>(root, legacy);
+            if (!std::filesystem::is_directory(root)) continue;
+            auto const at = reviewed.find(root);
+            auto metadata = at == reviewed.end() ? nullptr : at->second;
+            require(!metadata || metadata->root == root, "reviewed farming controls changed destination");
+            if ((metadata ? metadata->directory_identity() : farming_directory_identity(root)) != identity) continue;
+            if (!metadata) metadata = std::make_shared<FarmingMetadataDirectory>(root, legacy);
             if (!metadata->root_pin || !metadata->recorded) continue;
-            require(farming_directory_identity(root) == identity, "farming update destination changed during discovery");
+            require(metadata->directory_identity() == identity, "farming update destination changed during discovery");
             if (!migration_)
             {
                 auto source = metadata->path / "grow-farm.plan";
