@@ -2797,7 +2797,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             memo_prefix.insert(memo_prefix.end(), farmer_pk.begin(), farmer_pk.end());
             auto const destination = io::resolved_path(output_directory);
             bool unknown_seed_owner = false;
-            auto matches_request = [&](std::vector<pos2gpu::BatchEntry> const& job, std::string const& saved_owner) {
+            auto matches_request = [&](std::vector<pos2gpu::BatchEntry> const& job, std::optional<std::string> const& saved_owner) {
                 if (job.size() != static_cast<size_t>(num) || (grouped_manifest_requested && !job.front().grouped)) return false;
                 for (auto const& e : job) {
                     pos2gpu::check_plot_cancelled();
@@ -2816,23 +2816,25 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     }
                     return true;
                 };
-                if (saved_owner.empty() && (!job.front().grouped || requested_owner.empty() || compute == "off") && matches_seed(base_seed))
-                    return true;
+                if (!saved_owner || saved_owner->empty()) {
+                    if ((!job.front().grouped || requested_owner.empty() || compute == "off") && matches_seed(base_seed)) return true;
+                    if (saved_owner) return false;
+                }
 #ifdef XCHPLOT2_GROUP_COMMANDS
-                if (!job.front().grouped || (!saved_owner.empty() && !requested_owner.empty() && requested_owner != saved_owner))
+                if (!job.front().grouped || (saved_owner && !requested_owner.empty() && requested_owner != *saved_owner))
                     return false;
-                auto owner = saved_owner.empty() ? requested_owner : saved_owner;
+                auto owner = saved_owner.value_or(requested_owner);
                 if (owner.empty()) { enrolled(); owner = enrollment_owner; }
                 if (!owner.empty() && matches_seed(pos2gpu::compute_owner_seed(base_seed, owner))) return true;
                 // Older grouped manifests did not record their storage owner.
                 // A changed enrollment cannot distinguish one from a different seed.
-                if (saved_owner.empty() && requested_owner.empty()) unknown_seed_owner = true;
+                if (!saved_owner && requested_owner.empty()) unknown_seed_owner = true;
 #endif
                 return false;
             };
             auto job_path = io::native_path(manifest_path);
             std::vector<pos2gpu::BatchEntry> entries;
-            std::string seed_owner;
+            std::optional<std::string> seed_owner;
             if (skip_existing) {
                 if (!job_path.empty() && (!have_base_seed || std::filesystem::exists(pos2gpu::private_storage_path(job_path)))) {
                     entries = pos2gpu::parse_manifest(io::path_text(job_path), nullptr, &seed_owner);
@@ -2844,7 +2846,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         auto const name = io::path_text(filename);
                         if (!name.starts_with("xchplot2-job-") || !name.ends_with(".tsv")) return;
                         auto const file = output_directory / filename;
-                        std::string owner;
+                        std::optional<std::string> owner;
                         auto candidate = pos2gpu::read_owned_plot_job(file, owner);
                         if (candidate.empty() || !matches_request(candidate, owner)) return;
                         if (!entries.empty())
@@ -2881,10 +2883,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (group_requested) {
                 parsed_group_options = pos2gpu::group_batch_options(opts, group_arguments(group_options));
                 parsed_group_options.command_started = command_started;
+                if (!recovered) seed_owner.emplace();
                 if (have_base_seed && !recovered) {
                     seed_owner = parsed_group_options.seed_owner.value_or(
                         parsed_group_options.pool_broker.empty() ? "" : parsed_group_options.pool_owner);
-                    if (!seed_owner.empty()) base_seed = pos2gpu::compute_owner_seed(base_seed, seed_owner);
+                    if (!seed_owner->empty()) base_seed = pos2gpu::compute_owner_seed(base_seed, *seed_owner);
                 }
             }
 #endif

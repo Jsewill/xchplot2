@@ -56,18 +56,19 @@ void check(bool ok, char const* what)
 // which is the point of the interface.
 struct MemOps final : pos2gpu::SpillHostOps
 {
-    int live = 0;
+    int live = 0, fail_after = -1;
     std::vector<void*> staging;
 
     void* alloc_staging(std::size_t bytes, char const*) override
     {
+        if (live == fail_after) throw std::bad_alloc();
         void* p = std::malloc(bytes);
         if (!p) throw std::bad_alloc();
         ++live;
         staging.push_back(p);
         return p;
     }
-    void free_staging(void* p) override
+    void free_staging(void* p, bool) noexcept override
     {
         if (!p) return;
         staging.erase(std::remove(staging.begin(), staging.end(), p), staging.end());
@@ -390,6 +391,12 @@ int main()
                   "the engine holds exactly kNumWindows staging windows");
         }
         check(ops.live == 0, "every staging window is returned on destruction");
+        ops.fail_after = 1;
+        bool refused = false;
+        try { SpillEngine eng(ops, true); }
+        catch (std::bad_alloc const&) { refused = true; }
+        check(refused && ops.live == 0,
+              "second staging allocation failure returns the first window and propagates");
     }
 
     // The optional readback check must report the exact differing byte.

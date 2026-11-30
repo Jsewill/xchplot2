@@ -28,7 +28,7 @@
 //       all consumers.
 //
 // Distributed sort destination assignment stays uniform (the
-// `bucket_of_u32` formula in SortDistributed.cpp). Phase 2.4a
+// proportional active-key ranges in SortDistributedPeer.hpp). Phase 2.4a
 // introduced weighted bucket assignment for the match phases but did
 // NOT propagate to the sort destination — that's deliberate, because
 // the host-bounce replication makes the match input the same on
@@ -747,21 +747,19 @@ void MultiGpuPlotPipeline::run_t1_phase()
     std::uint64_t const sort_cap = t1_per_shard_share + t1_per_shard_share / 4 + 1024;
     std::vector<ShardUsm<std::uint32_t>> d_t1_mi_sorted  (N);
     std::vector<ShardUsm<std::uint64_t>> d_t1_meta_sorted(N);
-    for (std::size_t s = 0; s < N; ++s) {
-        sycl::queue& q = *shards_[s].queue;
-        d_t1_mi_sorted  [s] = allocate_shard_usm<std::uint32_t>(sort_cap, q, "shard match buffer");
-        d_t1_meta_sorted[s] = allocate_shard_usm<std::uint64_t>(sort_cap, q, "shard match buffer");
-    }
-
     std::vector<DistributedSortPairsU32U64Shard> sort_shards(N);
     for (std::size_t s = 0; s < N; ++s) {
-        sort_shards[s].queue        = shards_[s].queue;
+        sycl::queue& q = *shards_[s].queue;
+        auto const receive_cap = std::min(t1_cap[s], sort_cap);
+        d_t1_mi_sorted  [s] = allocate_shard_usm<std::uint32_t>(receive_cap, q, "shard match buffer");
+        d_t1_meta_sorted[s] = allocate_shard_usm<std::uint64_t>(receive_cap, q, "shard match buffer");
+        sort_shards[s].queue        = &q;
         sort_shards[s].keys_in      = d_t1_mi_unsorted[s].get();
         sort_shards[s].vals_in      = d_t1_meta_unsorted[s].get();
         sort_shards[s].count        = shard_count[s];
         sort_shards[s].keys_out     = d_t1_mi_sorted[s].get();
         sort_shards[s].vals_out     = d_t1_meta_sorted[s].get();
-        sort_shards[s].out_capacity = sort_cap;
+        sort_shards[s].out_capacity = receive_cap;
         sort_shards[s].out_count    = 0;
         sort_shards[s].pool         = shards_[s].pool;
     }
@@ -1065,16 +1063,14 @@ void MultiGpuPlotPipeline::run_t2_phase()
     std::vector<ShardUsm<std::uint32_t>> d_t2_mi_sorted   (N);
     std::vector<ShardUsm<std::uint64_t>> d_t2_meta_sorted (N);
     std::vector<ShardUsm<std::uint32_t>> d_t2_xbits_sorted(N);
-    for (std::size_t s = 0; s < N; ++s) {
-        sycl::queue& q = *shards_[s].queue;
-        d_t2_mi_sorted   [s] = allocate_shard_usm<std::uint32_t>(sort_cap, q, "shard match buffer");
-        d_t2_meta_sorted [s] = allocate_shard_usm<std::uint64_t>(sort_cap, q, "shard match buffer");
-        d_t2_xbits_sorted[s] = allocate_shard_usm<std::uint32_t>(sort_cap, q, "shard match buffer");
-    }
-
     std::vector<DistributedSortPairsU32U64U32Shard> sort_shards(N);
     for (std::size_t s = 0; s < N; ++s) {
-        sort_shards[s].queue        = shards_[s].queue;
+        sycl::queue& q = *shards_[s].queue;
+        auto const receive_cap = std::min(t2_cap[s], sort_cap);
+        d_t2_mi_sorted   [s] = allocate_shard_usm<std::uint32_t>(receive_cap, q, "shard match buffer");
+        d_t2_meta_sorted [s] = allocate_shard_usm<std::uint64_t>(receive_cap, q, "shard match buffer");
+        d_t2_xbits_sorted[s] = allocate_shard_usm<std::uint32_t>(receive_cap, q, "shard match buffer");
+        sort_shards[s].queue        = &q;
         sort_shards[s].keys_in      = d_t2_mi_unsorted[s].get();
         sort_shards[s].vals_a_in    = d_t2_meta_unsorted[s].get();
         sort_shards[s].vals_b_in    = d_t2_xbits_unsorted[s].get();
@@ -1082,7 +1078,7 @@ void MultiGpuPlotPipeline::run_t2_phase()
         sort_shards[s].keys_out     = d_t2_mi_sorted[s].get();
         sort_shards[s].vals_a_out   = d_t2_meta_sorted[s].get();
         sort_shards[s].vals_b_out   = d_t2_xbits_sorted[s].get();
-        sort_shards[s].out_capacity = sort_cap;
+        sort_shards[s].out_capacity = receive_cap;
         sort_shards[s].out_count    = 0;
         sort_shards[s].pool         = shards_[s].pool;
     }
@@ -1387,34 +1383,22 @@ void MultiGpuPlotPipeline::run_t3_phase()
     std::uint64_t t3_total = 0;
     for (auto c : shard_count) t3_total += c;
 
-    // out_capacity must hold this shard's bucket share after the
-    // distributed sort redistributes by value range. With N shards and
-    // a well-distributed bucket function (top log2(N) bits of
-    // [begin_bit, end_bit)), each shard receives ~t3_total/N items —
-    // proof_fragments are derived hashes, the standard deviation is
-    // O(sqrt(t3_total/N)) and lands well under 1% by k=22. Sizing each
-    // output buffer to t3_total (the previous setting) over-allocates
-    // by N×: at k=28 with N=2 that's ~22 GB per shard, past the 20 GB
-    // RTX 4000 Ada VRAM budget. 25% slack covers any bucket imbalance
-    // we'd realistically see; the Peer / HostBounce path's
-    // recv_count > out_capacity check still throws cleanly on
-    // pathological inputs.
+    // Each receiver gets a proportional fragment-key range. Reserve its
+    // expected share with slack, then bound receipt by both ping-pong buffers.
     std::uint64_t const per_shard_share = (t3_total + N - 1) / N;
     std::uint64_t const sort_cap = per_shard_share + per_shard_share / 4 + 1024;
     std::vector<ShardUsm<std::uint64_t>> d_t3_frags_sorted(N);
-    for (std::size_t s = 0; s < N; ++s) {
-        sycl::queue& q = *shards_[s].queue;
-        d_t3_frags_sorted[s] = allocate_shard_usm<std::uint64_t>(sort_cap, q, "shard match buffer");
-    }
-
     std::vector<DistributedSortKeysU64Shard> sort_shards(N);
     for (std::size_t s = 0; s < N; ++s) {
-        sort_shards[s].queue        = shards_[s].queue;
+        sycl::queue& q = *shards_[s].queue;
+        auto const receive_cap = std::min(t3_cap[s], sort_cap);
+        d_t3_frags_sorted[s] = allocate_shard_usm<std::uint64_t>(receive_cap, q, "shard match buffer");
+        sort_shards[s].queue        = &q;
         sort_shards[s].keys_in      =
             reinterpret_cast<std::uint64_t*>(d_t3_unsorted[s].get());
         sort_shards[s].count        = shard_count[s];
         sort_shards[s].keys_out     = d_t3_frags_sorted[s].get();
-        sort_shards[s].out_capacity = sort_cap;
+        sort_shards[s].out_capacity = receive_cap;
         sort_shards[s].out_count    = 0;
         sort_shards[s].pool         = shards_[s].pool;
     }

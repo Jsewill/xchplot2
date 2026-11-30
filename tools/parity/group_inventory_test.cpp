@@ -25,6 +25,49 @@ std::vector<uint8_t> legacy(bool compressed)
 }
 void write(fs::path const& file, std::vector<uint8_t> const& bytes)
 { std::ofstream out(file, std::ios::binary); out.write(reinterpret_cast<char const*>(bytes.data()), bytes.size()); require(bool(out), "fixture write failed"); }
+void migration_inventory(fs::path const& area)
+{
+    std::string const job(64, 'd');
+    auto const modern = area / "current", old = area / "legacy";
+    fs::create_directories(modern); fs::create_directory(old);
+    fs::path stage, legacy_work;
+    {
+        FarmingReplotDirectory workspace(modern, job, true);
+        stage = workspace.path / "stage-0.building"; write(stage, legacy(false));
+        write(workspace.metadata.path / "grow-farm.owner", {1});
+        std::ofstream(old / "grow-replot.plan") << "ordinary-group-replot-journal-v8\n";
+        FarmingReplotDirectory previous(old, job, true, true); legacy_work = previous.path;
+        write(previous.path / "local", {1});
+    }
+    auto const legacy_stage = old / (".xchplot2-stage-" + job + "-0.building");
+    write(legacy_stage, legacy(false));
+    fs::create_directory(legacy_stage.string() + ".external");
+    write(fs::path(legacy_stage.string() + ".external") / "checkpoint", {1});
+    fs::create_directory(modern / ".xchplot2-archive");
+    write(modern / ".xchplot2-archive" / "user.plot", legacy(false));
+    write(old / "grow-farm.owner", legacy(false)); // A user's file at a legacy control name.
+    write(legacy_stage.string() + ".backup", legacy(false));
+    write(old / (".xchplot2-stage-" + std::string(64, 'e') + "-0.building"), legacy(false));
+    std::array<fs::path, 2> roots{modern, old};
+    auto catalog = scan_farm_inventory(roots);
+    require(catalog.plots.size() == 4 && std::all_of(catalog.plots.begin(), catalog.plots.end(),
+        [](auto const& plot) { return plot.header_validated; }), "inventory hid user data or counted private migration artifacts");
+    require_public_inventory(catalog, {});
+    for (auto const& path : {stage.parent_path(), legacy_work, fs::path(legacy_stage.string() + ".external")})
+    {
+        std::array<fs::path, 1> private_root{path};
+        rejects([&] { (void)scan_farm_inventory(private_root); }, "explicit inventory entered a private migration workspace");
+    }
+    for (auto const& path : {stage, legacy_stage})
+    {
+        auto const root = path == stage ? 0 : 1;
+        auto entry = observe_inventory_file(catalog.roots[root], path.lexically_relative(roots[root]).generic_string());
+        entry.root = root; catalog.plots.push_back(std::move(entry));
+        rejects([&] { require_public_inventory(catalog, {}); }, "an older catalog retained a private stage as a farm workload");
+        catalog.plots.pop_back();
+    }
+    fs::remove_all(area);
+}
 void durable_native_identity(fs::path const& directory)
 {
     using file_io::DurableIdentity;
@@ -160,6 +203,27 @@ void inventory(fs::path const& directory)
     require(physical.names.contains("cpu:reader-host") && physical.names.contains("memory:target-host") &&
         scaffold.native.output_resources.empty() && !scaffold.native.source_resources.empty() && !scaffold.native.bounded,
         "preparation lost established topology or invented a bounded output selection");
+    {
+        auto distinct = setup;
+        auto empty = setup.roots.front(); empty.storage.filesystem = "empty-destination";
+        empty.storage.drives = {"empty-drive"}; distinct.roots.push_back(empty);
+        auto metadata = InventoryPlot{}; metadata.root = distinct.roots.size() - 1;
+        metadata.status = "non-plot"; metadata.reason = "reviewed inventory input"; distinct.plots.push_back(metadata);
+        auto prepare = [&] {
+            uint64_t const opaque = replot_nonplot(distinct.plots.back()) ? 1 : 2;
+            distinct.resource_template = make_inventory_resource_template(distinct, {{"known-header", 3}, {"protected-unknown", opaque}}, bindings);
+            return prepare_farm_inventory_resources(distinct, bindings);
+        };
+        auto preparation = prepare();
+        require(distinct.resource_template->native.source_resources == scaffold.native.source_resources &&
+            std::none_of(preparation.missing.begin(), preparation.missing.end(), [](auto const& need)
+            { return need.path == "farm_resources.native.source_resources"; }), "an empty destination acquired source supervision");
+        distinct.plots.back().status = "protected"; distinct.plots.back().workload_id = "protected-unknown";
+        prepare();
+        auto const& sources = distinct.resource_template->native.source_resources;
+        require(std::find(sources.begin(), sources.end(), "storage:empty-destination") != sources.end(),
+            "source supervision lost a destination containing opaque user data");
+    }
     for (auto const& workload : scaffold.workloads)
     {
         require(!workload.bounded && workload.cost == CostKind::unknown, "preparation invented foreign service bounds");
@@ -1569,6 +1633,6 @@ int main(int argc, char** argv)
 {
     if (argc > 1 && std::string_view(argv[1]) == "--root-path") return fake_adapter(argc, argv);
     auto root = fs::temp_directory_path() / ("xchplot2-inventory-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); inventory(root); large_catalog(root); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
+    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); migration_inventory(root / "migration"); inventory(root); large_catalog(root); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
     catch (std::exception const& error) { fs::remove_all(root); std::cerr << error.what() << '\n'; return 1; }
 }

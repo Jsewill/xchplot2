@@ -46,6 +46,7 @@ def publication_sync_environment(out):
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,18 @@ def publication_sync_environment(out):
 #include <unistd.h>
 
 static _Thread_local int synced_for_close = -1;
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
+{
+    static unsigned attempt;
+    const char *fail = getenv("BATCH_THREAD_REFUSAL");
+    if (fail && syscall(SYS_gettid) == getpid()) {
+        fprintf(stderr, "batch thread attempt %u\n", ++attempt);
+        if (attempt == strtoul(fail, NULL, 10)) return EAGAIN;
+    }
+    int (*original)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) = dlsym(RTLD_NEXT, "pthread_create");
+    return original(thread, attr, fn, arg);
+}
 
 int fsync(int fd)
 {
@@ -112,11 +125,35 @@ int remove(const char *path)
                 (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
 
 
-def check_publication_sync(binary, out, farmer):
-    preload = publication_sync_environment(out)
-    if not preload:
+def check_batch_thread_startup(binary, out, probe):
+    manifest = out / "worker-team.tsv"
+    manifest.write_text("".join(f'18 2 0 0 gplot-v2 {bytes([i + 1] * 32).hex()} {"00" * 112} . m{i}.gplot\n'
+                                for i in range(3)), encoding="utf-8")
+    def run(refusal):
+        directory = out / f"worker-team-{refusal}"
+        directory.mkdir()
+        result = subprocess.run([binary, "batch", manifest, "--config", os.devnull, "--compute", "off",
+                                 "--devices", "cpu", "--cpu-workers", "2", "--no-progress", "--verbose"],
+                                env=dict(probe, BATCH_THREAD_REFUSAL=str(refusal)), cwd=directory,
+                                capture_output=True, text=True, encoding="utf-8", timeout=90)
+        return result, sorted(directory.glob("*.gplot"))
+    healthy, plots = run(0)
+    assert healthy.returncode == 0 and len(plots) == 3, healthy
+    # The compression pool starts before the batch team. Discover its size
+    # on this machine, and exercise the first and second team arrivals.
+    _, multi, startup = healthy.stderr.partition("[batch] multi-device:")
+    if not multi:  # CPU admission may allow only one worker.
         return
-    probe = dict(os.environ, **preload)
+    attempts = [line.split()[-1] for line in startup.splitlines() if line.startswith("batch thread attempt ")]
+    assert len(attempts) >= 2, healthy
+    for attempt in attempts[:2]:
+        failed, plots = run(attempt)
+        assert failed.returncode == 2 and f"batch thread attempt {attempt}\n" in failed.stderr, failed
+        assert os.strerror(errno.EAGAIN) in failed.stderr and not plots, failed
+    print("Batch worker startup propagated the resource error before publication", flush=True)
+
+
+def check_publication_sync(binary, out, farmer, probe):
     bench = out / "bench cleanup"
     bench.mkdir()
     unrelated = bench / "unrelated"
@@ -605,7 +642,11 @@ def main(cancel_signal):
                     row = next(line for line in job.read_text(encoding="utf-8").splitlines()
                                if line and not line.startswith("#")).rsplit(' "', 2)[0]
                     check_publication_paths(binary, out, row, common)
-                    check_publication_sync(binary, out, farmer)
+                    preload = publication_sync_environment(out)
+                    if preload:
+                        probe = dict(os.environ, **preload)
+                        check_batch_thread_startup(binary, out, probe)
+                        check_publication_sync(binary, out, farmer, probe)
                     work = out / "batch limits"
                     work.mkdir()
                     manifest = work / "limits.tsv"

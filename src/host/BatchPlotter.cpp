@@ -4153,10 +4153,19 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     std::vector<BatchResult>         per_worker(N);
     std::vector<std::exception_ptr>  per_worker_exc(N);
     std::vector<std::exception_ptr>  admission_refusals(N);
-    std::vector<std::thread>         workers;
+    // Admit the first row only after the whole team exists. If creating a
+    // thread throws, the startup lock releases before the jthreads join.
+    std::mutex startup_mutex;
+    bool team_ready = false;
+    std::vector<std::jthread> workers;
     workers.reserve(N);
+    std::unique_lock startup_lock(startup_mutex);
     for (size_t i = 0; i < N; ++i) {
         workers.emplace_back([&, i]() {
+            {
+                std::lock_guard lock(startup_mutex);
+                if (!team_ready) return;
+            }
             try {
                 per_worker[i] = run_batch_slice(
                     entries, opts, device_ids[i],
@@ -4185,6 +4194,8 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
             live.rate_changed.notify_all();
         });
     }
+    team_ready = true;
+    startup_lock.unlock();
     for (auto& t : workers) t.join();
 
     // Propagate the first worker exception after every worker has

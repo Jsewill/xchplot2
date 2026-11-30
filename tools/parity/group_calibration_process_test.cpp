@@ -275,6 +275,30 @@ int direct(std::string const& mode)
 #endif
     }
     auto bytes = budget();
+#ifdef __linux__
+    if (mode == "--direct-data-cap")
+    {
+        using namespace group_grow::profile_detail;
+        auto const used = linux_status_bytes("/proc/self/status", "VmData:");
+        struct rlimit limit{};
+        check(used && !::getrlimit(RLIMIT_DATA, &limit), "cannot inspect inherited data limit");
+        limit.rlim_cur = std::min(limit.rlim_cur, rlim_t(*used + allowance / 4 + 1));
+        size_t const reserved = allowance / 16;
+        check(limit.rlim_cur > *used + reserved && !::setrlimit(RLIMIT_DATA, &limit), "cannot install fixture data limit");
+        long const page = ::sysconf(_SC_PAGESIZE);
+        check(page > 0, "cannot inspect fixture page size");
+        auto const usable_limit = limit.rlim_cur - limit.rlim_cur % rlim_t(page);
+        auto const before = memory_bound();
+        check(before.observed && before.capacity <= usable_limit && before.available <= usable_limit - *used,
+            "planner ignored existing data mappings under the soft data limit");
+        void* mapping = ::mmap(nullptr, reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(mapping != MAP_FAILED, "cannot reserve writable data pages");
+        auto const after = memory_bound();
+        check(after.available <= usable_limit - *used - reserved, "untouched writable pages escaped the data limit");
+        check(!::munmap(mapping, reserved), "cannot release data mapping");
+        return 0;
+    }
+#endif
 #ifndef _WIN32
     if (mode == "--direct-cap")
     {
@@ -653,6 +677,9 @@ int main(int argc, char** argv) try
     bounded = limits; bounded.cancelled = [] { return true; };
     rejected([&] { (void)process::run_worker(input, 1, bounded); });
     check(launch_direct("--direct-cap") == 0, "direct hidden process memory cap failed");
+#ifdef __linux__
+    check(launch_direct("--direct-data-cap") == 0, "process data limit did not constrain plot memory");
+#endif
 #ifdef _WIN32
     check(launch_direct("--direct-job-memory") == 0, "shared Windows job memory-cap fixture failed");
 #endif

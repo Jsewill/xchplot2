@@ -9,7 +9,16 @@ using namespace group_grow::farm;
 namespace fs = std::filesystem;
 #ifdef GROW_TEST_WRAP_FSYNC
 static std::optional<file_io::Stat> failed_directory;
+static std::optional<file_io::Stat> missing_directory_handle;
 static fs::path surviving_link;
+extern "C" int __real_name_to_handle_at(int, char const*, struct file_handle*, int*, int);
+extern "C" int __wrap_name_to_handle_at(int fd, char const* path, struct file_handle* handle, int* mount, int flags)
+{
+    file_io::Stat actual{};
+    if (missing_directory_handle && !file_io::inspect_fd(fd, &actual) && file_io::same_file(*missing_directory_handle, actual))
+    { errno = EOPNOTSUPP; return -1; }
+    return __real_name_to_handle_at(fd, path, handle, mount, flags);
+}
 extern "C" int __real_renameat(int from, char const* old_name, int to, char const* new_name);
 extern "C" int __wrap_renameat(int from, char const* old_name, int to, char const* new_name)
 {
@@ -75,7 +84,13 @@ void protect(fs::path const& path)
 void protocol(fs::path const& root)
 {
     auto normal = fixture(root, "normal");
+    check_replot_retirement_support(normal.roots[0], source(normal).parent_path());
 #ifdef GROW_TEST_WRAP_FSYNC
+    require(!file_io::inspect_link(source(normal).parent_path(), &missing_directory_handle.emplace()), "cannot select unsupported parent fixture");
+    rejects([&] { check_replot_retirement_support(normal.roots[0], source(normal).parent_path()); },
+        "source root capability admitted an unsupported nested source parent");
+    missing_directory_handle.reset();
+    require(!fs::exists(claim(normal).parent_path()), "retirement preflight created a private workspace");
     (void)binding(normal);
     require(!file_io::inspect_link(source(normal).parent_path(), &failed_directory.emplace()), "cannot bind source parent fault");
     rejects([&] { (void)take(normal); }, "failed rename barrier confirmed the claim");
@@ -288,11 +303,19 @@ std::wstring quote(std::wstring const& value)
 #endif
 void interrupted(fs::path const& root, fs::path const& self)
 {
-    for (auto const* point : {"replot-source-renamed", "replot-before-unlink", "replot-removal-sealed", "replot-source-replaced", "replot-source-unlinked"})
+    std::vector<std::string> scenarios{"replot-source-renamed", "replot-before-unlink", "replot-removal-sealed",
+        "replot-source-replaced", "replot-last-link-recorded", "replot-source-unlinked"};
+#ifdef GROW_TEST_WRAP_FSYNC
+    scenarios.push_back("interrupted-with-backup");
+#endif
+    for (auto const& scenario : scenarios)
     {
-        auto inventory = fixture(root, point); auto const catalog = root / (std::string(point) + ".json");
+        bool const with_link = scenario == "interrupted-with-backup";
+        auto const* point = with_link ? "replot-source-replaced" : scenario.c_str();
+        auto inventory = fixture(root, scenario); auto const catalog = root / (scenario + ".json");
         write(catalog, farm_inventory_text(inventory));
         auto const saved = binding(inventory);
+        auto const retained = root / "backup.plot";
 #ifdef _WIN32
         std::wstring command = quote(self.wstring()) + L" --interrupt " + quote(catalog.wstring()) + L" " + quote(file_io::native_path(point).wstring()) + L" " + quote(file_io::native_path(saved).wstring());
         STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
@@ -304,14 +327,54 @@ void interrupted(fs::path const& root, fs::path const& self)
 #else
         auto const child = ::fork(); require(child >= 0, "cannot fork retirement crash fixture");
         if (!child)
-        { ::setenv("XCHPLOT2_GROW_FAILPOINT", point, 1); (void)take(inventory); remove(inventory); std::_Exit(1); }
+        {
+#ifdef GROW_TEST_WRAP_FSYNC
+            if (with_link) surviving_link = retained;
+#endif
+            ::setenv("XCHPLOT2_GROW_FAILPOINT", point, 1); (void)take(inventory); remove(inventory); std::_Exit(1);
+        }
         int status = 0; require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 86,
             "retirement missed its durability boundary");
 #endif
-        bool const removed = std::string_view(point) == "replot-source-replaced" || std::string_view(point) == "replot-source-unlinked";
+        bool const removed = scenario == "replot-last-link-recorded" || scenario == "replot-source-unlinked";
         require(!fs::exists(source(inventory)) && missing(inventory) == removed, "crash recovery confused claimed and deleted objects");
         auto const& origin = inventory.roots[0]; auto const& plot = inventory.plots[0];
         ReplotCandidateProgress progress{ReplotRetirement::claimed, false, saved};
+        if (std::string_view(point) == "replot-source-replaced")
+        {
+            auto const inspect = [&] { (void)check_replot_retirement_directories(origin, plot, job, 0, progress); };
+            rejects(inspect, "an interrupted replacement credited an unobserved last link");
+            rejects([&] { confirm(inventory); }, "unobserved last link confirmed retirement");
+            {
+                retirement_detail::Directories held(origin, plot, job, false);
+                retirement_detail::Removal removal(held, plot, 0, false);
+                require(removal.replaced() && removal.anchor.starts_with("pending-"), "missing interrupted marker fixture");
+                fs::rename(pos2gpu::private_storage_path(removal.path / removal.anchor),
+                    pos2gpu::private_storage_path(removal.path / ("receipt-" + removal.anchor.substr(8))));
+            }
+            rejects(inspect, "a legacy marker credited an unobserved last link");
+            progress.unlink = ReplotUnlink::replacement;
+            {
+                retirement_detail::Directories held(origin, plot, job, false);
+                retirement_detail::Removal removal(held, plot, 0, false);
+                removal.erase(removal.slot);
+                rejects(inspect, "partial v8 marker cleanup and its old observation credited a last link");
+                removal.erase(removal.anchor);
+            }
+            rejects(inspect, "a v8 observation alone credited a last link after marker cleanup");
+            rejects([&] { confirm_replot_retirement(origin, plot, job, 0, saved, progress.unlink); },
+                "retirement confirmed a missing source on a historical v8 observation");
+            if (with_link)
+            {
+                file_io::Stat info{};
+                require(!file_io::inspect_link(retained, &info) && uint64_t(info.st_ino) == plot.identity.stamp.inode &&
+                    read(retained) == "reviewed source bytes", "interruption damaged the surviving original");
+                fs::rename(retained, claim(inventory));
+                inspect(); (void)take(inventory, true); remove(inventory);
+                require(missing(inventory), "restoring the original inode could not complete an interrupted retirement");
+            }
+            continue;
+        }
         auto const location = check_replot_retirement_directories(origin, plot, job, 0, progress);
         require(location.sealed == (std::string_view(point) == "replot-removal-sealed") && location.receipt == removed,
             "interrupted removal did not distinguish its source from its exact marker");
@@ -322,11 +385,19 @@ void interrupted(fs::path const& root, fs::path const& self)
                 "another surviving source acquired a removal receipt");
             require(read(parked) == "reviewed source bytes", "missing sealed source recovery changed the surviving object");
             fs::rename(parked, held);
+            retirement_detail::Directories directories(origin, plot, job, false);
+            retirement_detail::Removal removal(directories, plot, 0, false);
+            // Model replay of the marker rename with the source replacement
+            // rolled back before their common directory barrier.
+            removal.rename_marker(removal.anchor, removal.observed);
         }
         if (!removed) { if (!location.sealed) (void)take(inventory); remove(inventory); }
         else confirm(inventory);
         clear_replot_removal_receipt(origin, plot, job, 0, saved);
         require(missing(inventory), "recovered retirement retained its source");
+        progress.unlink = ReplotUnlink::last_link;
+        (void)check_replot_retirement_directories(origin, plot, job, 0, progress);
+        confirm_replot_retirement(origin, plot, job, 0, saved, progress.unlink);
     }
 }
 }

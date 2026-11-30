@@ -27,11 +27,12 @@
 
 namespace pos2gpu {
 
-// hipMemGetInfo reads the calling thread's bound adapter.
-struct HipMemoryProbe {
-    int (*get_device)(int*);
-    int (*set_device)(int);
-    int (*mem_get_info)(std::size_t*, std::size_t*);
+// CUDA and HIP both read the calling thread's currently bound adapter.
+template<class Status>
+struct RuntimeMemoryProbe {
+    Status (*get_device)(int*);
+    Status (*set_device)(int);
+    Status (*mem_get_info)(std::size_t*, std::size_t*);
 
     bool read(int ordinal, std::size_t& free_bytes, std::size_t& total_bytes) const
     {
@@ -41,7 +42,7 @@ struct HipMemoryProbe {
         if (switch_device && (!set_device || set_device(ordinal) != 0)) return false;
 
         std::size_t free = 0, total = 0;
-        int const result = mem_get_info(&free, &total);
+        auto const result = mem_get_info(&free, &total);
         if (switch_device && set_device(previous) != 0) return false;
         if (result != 0 || !total || free > total) return false;
         free_bytes = free;

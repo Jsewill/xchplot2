@@ -56,8 +56,9 @@ def replot_rpc_fixture(args):
                 rows = farming_plan_rows(journal.read_bytes())
                 state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
                 # Version 7 binds both pending states to the original directories.
-                binding = rb' "[0-9a-f]{64}"' if rows[0] in (b"ordinary-group-replot-journal-v7\n", b"ordinary-group-replot-journal-v8\n") else b""
-                if rows[0] == b"ordinary-group-replot-journal-v8\n" and mutation["when"] == "claimed":
+                recorded = rows[0] in (b"ordinary-group-replot-journal-v8\n", b"ordinary-group-replot-journal-v9\n")
+                binding = rb' "[0-9a-f]{64}"' if recorded or rows[0] == b"ordinary-group-replot-journal-v7\n" else b""
+                if recorded and mutation["when"] == "claimed":
                     binding += b" 0"
                 trigger = re.fullmatch(state + binding, rows[3].rstrip(b"\n")) is not None
         if trigger:
@@ -595,21 +596,22 @@ def check_farm_guided_plans(run, command, verify, root):
     if sys.platform.startswith("linux"):
         import resource
 
-        def cap_address_space():
-            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        def cap_memory(which):
+            soft, hard = resource.getrlimit(which)
             ceiling = min(value for value in (2 << 30, soft, hard) if value != resource.RLIM_INFINITY)
-            resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+            resource.setrlimit(which, (ceiling, ceiling))
 
         options = [*admission, "-k", 28, "--capacity-bytes", "4G", "--json"]
-        for action in (["plan"], ["plan", "--max-host-ram", "16G"], ["fill", "--plan-only"],
-                       ["fill", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]):
-            result = subprocess.run(command(*action, *options), preexec_fn=cap_address_space,
-                                    capture_output=True, text=True, encoding="utf-8", timeout=60)
-            assert result.returncode == 2, (action[0], result.stdout, result.stderr)
-            plan = json.loads(result.stdout)
-            assert plan["farming_feasible"] and plan["construction_ram"] == "insufficient", plan
-            assert "available host memory" in plan["infeasibility_reason"]
-            assert not list(directory.rglob("grow-farm.plan*"))
+        for which in (resource.RLIMIT_AS, resource.RLIMIT_DATA):
+            for action in (["plan"], ["plan", "--max-host-ram", "16G"], ["fill", "--plan-only"],
+                           ["fill", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]):
+                result = subprocess.run(command(*action, *options), preexec_fn=lambda: cap_memory(which),
+                                        capture_output=True, text=True, encoding="utf-8", timeout=60)
+                assert result.returncode == 2, (which, action, result.stdout, result.stderr)
+                plan = json.loads(result.stdout)
+                assert plan["farming_feasible"] and plan["construction_ram"] == "insufficient", plan
+                assert "available host memory" in plan["infeasibility_reason"]
+                assert not list(directory.rglob("grow-farm.plan*"))
     assert not list(directory.iterdir())
     blocked_fill = root / "raw construction RAM"
     blocked_fill.mkdir()
@@ -1661,6 +1663,25 @@ def check_farm(run, command, verify, root):
 def check_plot_membership_recovery(run, root, keys):
     enrollment = root / "resume enrollment"
     plain = ["plot", "-k", 18, *keys, "--devices", "cpu", "-M", "512M", "--compute-directory", enrollment, "--quiet"]
+    shared = root / "local grouped recovery"
+    local = [*plain, "-o", shared, "--group-members", 1, "--compute", "off"]
+    first = Path(run(*local, "-S", SEED).stdout.strip())
+    first_job, = shared.glob("*.tsv")
+    second = Path(run(*local, "-S", "bb" * 32).stdout.strip())
+    second_job, = set(shared.glob("*.tsv")) - {first_job}
+    saved_first = first_job.read_bytes()
+    first_job.unlink()
+    before = snapshot(shared)
+    assert Path(run(*local, "-S", SEED, "--resume").stdout.strip()) == first
+    assert first != second and first_job.read_bytes() == saved_first
+    first_job.unlink()
+    assert snapshot(shared) == before
+    saved = second_job.read_bytes()
+    local_header = b"# xchplot2 seed-scope local\n"
+    assert local_header in saved
+    second_job.write_bytes(saved.replace(local_header, b""))
+    assert "restore the original manifest" in run(*local, "-S", SEED, "--resume", code=2).stderr
+    assert not first_job.exists() and first.is_file() and second.is_file()
     originals = []
     for name, seed in (("unseeded", []), ("seeded", ["-S", SEED])):
         directory = root / ("ordinary " + name)
@@ -3336,7 +3357,8 @@ def check_replot(binary, root, reference=None):
             assert rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n",
                                b"ordinary-group-replot-journal-v3\n", b"ordinary-group-replot-journal-v4\n",
                                b"ordinary-group-replot-journal-v5\n", b"ordinary-group-replot-journal-v6\n",
-                               b"ordinary-group-replot-journal-v7\n", b"ordinary-group-replot-journal-v8\n")
+                               b"ordinary-group-replot-journal-v7\n", b"ordinary-group-replot-journal-v8\n",
+                               b"ordinary-group-replot-journal-v9\n")
             if rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n"):
                 return "stamp"
             identities = dict(zip(("verified_stage", "published", "ready"), rows[8:11]))
@@ -4457,7 +4479,7 @@ def check_replot(binary, root, reference=None):
             parked.rename(claim.parent)
     else:
         run(*execute, point="replot-source-unlinked", code=86)
-    for point in ("replot-receipt-synced", "replot-handoff-all-staged",
+    for point in ("replot-removal-cleaned", "replot-receipt-synced", "replot-handoff-all-staged",
                   "replot-handoff-one-published", "replot-handoff-complete"):
         run(*execute, point=point, code=86)
         assert digest(final) == replacement_hash

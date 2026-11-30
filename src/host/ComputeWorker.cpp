@@ -67,6 +67,7 @@ pool::GenerationOutput generation_output(Operation operation)
 }
 enum class DataKind : uint8_t { Prelude = 1, Boundaries = 2, Words = 3, Contributions = 4, Encoded = 5, FreshManifest = 6 };
 constexpr uint8_t status_with_gpu_recovery = 4; // optional read-only V8 control
+constexpr uint8_t status_with_hold = 5;
 enum class WorkerError : uint8_t { Permanent = 0, Unsupported = 1, Transport = 2, Stale = 3 };
 constexpr char task_deadline_expired[] = "worker task deadline expired";
 bool phase_timing()
@@ -117,7 +118,7 @@ void write_worker_status(pool::Writer& out, WorkerStatus const& value)
     out.u64(value.broker_transport_bytes); out.u8(value.broker_saturated);
     pool::write_worker_hardware(out, value.hardware);
 }
-WorkerStatus read_worker_status(pool::Reader& in, bool recovery = false)
+WorkerStatus read_worker_status(pool::Reader& in, uint8_t detail = 0)
 {
     WorkerStatus value; value.identity = in.string(64); value.node_id = in.string(64); value.instance = in.string(64); value.admission = pool::WorkerAdmission(in.u8());
     value.compatibility = in.string(256); value.codec_compatibility = in.string(256); value.producer_build = in.string(128);
@@ -128,7 +129,12 @@ WorkerStatus read_worker_status(pool::Reader& in, bool recovery = false)
     value.broker_limit = in.u64(); value.known_brokers = in.u64(); value.healthy_brokers = in.u64(); value.deferred_brokers = in.u64();
     value.broker_transport_bytes = in.u64(); auto const saturated = in.u8(); require(saturated <= 1, "invalid worker saturation flag");
     value.broker_saturated = saturated; value.hardware = pool::read_worker_hardware(in);
-    if (recovery) value.gpu_recovery = pool::worker_diagnostic(in.string(240));
+    if (detail) value.gpu_recovery = pool::worker_diagnostic(in.string(240));
+    if (detail == status_with_hold)
+    {
+        value.hold = WorkerHold(in.u8());
+        require(value.hold <= WorkerHold::Leaving, "invalid worker hold reason");
+    }
     in.finish(); return value;
 }
 // Validate packed values in chunk order while retaining just the last word
@@ -293,9 +299,13 @@ class ResourceSampler
 {
     struct Harvester
     {
+        farm::HarvesterAdapterOptions options;
         farm::FarmingLogSampler log;
         uint64_t deadline_ns;
         FarmingServiceHistory history;
+        Clock::time_point next_config_check = Clock::now() + std::chrono::milliseconds(250);
+        Harvester(farm::HarvesterAdapterOptions selected, uint64_t deadline)
+            : options(std::move(selected)), log(options, true), deadline_ns(deadline) {}
     };
     std::unique_ptr<Harvester> harvester_;
     farm::Profile profile_;
@@ -328,10 +338,8 @@ public:
     void select_harvester(std::filesystem::path const& root, unsigned deadline_ms)
     {
         farm::HarvesterAdapterOptions options; options.root = profile_detail::chia_root(root);
-        farm::FarmingLogSampler log(options, true);
-        if (log.path().empty()) return;
         auto const deadline = deadline_ms ? uint64_t(deadline_ms) * 1000000 : uint64_t(FarmingConfig{}.deadline_seconds * 1e9L);
-        harvester_ = std::make_unique<Harvester>(Harvester{std::move(log), deadline, {}});
+        harvester_ = std::make_unique<Harvester>(std::move(options), deadline);
         (void)farming_pressure(); // Establish the live append cursor before offering work.
     }
     std::optional<bool> farming_pressure()
@@ -339,6 +347,11 @@ public:
         if (!harvester_) return {};
         std::lock_guard lock(mutex_);
         auto& reader = *harvester_; auto const now = Clock::now();
+        if (now >= reader.next_config_check)
+        {
+            reader.next_config_check = now + std::chrono::milliseconds(250);
+            if (reader.log.refresh_local_configuration(reader.options)) reader.history = {};
+        }
         reader.log.sample(now, std::chrono::system_clock::now(),
             [&](FarmingServiceRecord const& record) { reader.history.add(record, reader.deadline_ns); });
         return reader.history.window(now).lookup_pressure;
@@ -1368,7 +1381,15 @@ struct WorkerService::Impl
         value.active = {cpu.first, memory.second, memory.first, gpu_active.load()};
         value.waiting_cpu = cpu.second; value.baseline_host_bytes = budget->baseline();
         value.farming_pressure = resource_sampler.farming_pressure(); value.waiting_for_idle = waiting_for_idle();
-        { std::lock_guard lock(admission_mutex); value.admission = effective_admission(value.farming_pressure, value.waiting_for_idle, value.capacity.cpu_threads != 0); value.accepted_tasks = accepted_tasks; }
+        {
+            std::lock_guard lock(admission_mutex);
+            value.admission = effective_admission(value.farming_pressure, value.waiting_for_idle, value.capacity.cpu_threads != 0);
+            value.accepted_tasks = accepted_tasks;
+            if (value.admission != pool::WorkerAdmission::Accepting)
+                value.hold = departing ? WorkerHold::Leaving : admission != pool::WorkerAdmission::Accepting ? WorkerHold::Operator :
+                    value.farming_pressure.value_or(false) ? WorkerHold::Farming : value.waiting_for_idle.value_or(false) ?
+                    WorkerHold::Idle : WorkerHold::Resources;
+        }
         { std::lock_guard lock(brokers_mutex); value.known_brokers = brokers.size(); value.deferred_brokers = deferred_brokers;
           for (auto const& broker : brokers) value.healthy_brokers += broker->healthy; }
         value.broker_limit = config.max_brokers; value.broker_transport_bytes = broker_transport_bytes;
@@ -2712,7 +2733,7 @@ struct WorkerService::Impl
         {
             pool::Reader in(frame.payload); require(in.u32() == pool::protocol_version, "incompatible worker control protocol");
             auto const operation = in.u8(); in.finish(); WorkerStatus value;
-            if (!operation || operation == status_with_gpu_recovery) value = status();
+            if (!operation || operation == status_with_gpu_recovery || operation == status_with_hold) value = status();
             else
             {
                 bool const same_identity = config.tls.membership_directory.empty() ?
@@ -2722,7 +2743,8 @@ struct WorkerService::Impl
                 value = control(WorkerControl(operation));
             }
             pool::Writer out(channel.max_frame_bytes()); write_worker_status(out, value);
-            if (operation == status_with_gpu_recovery) out.string(value.gpu_recovery);
+            if (operation == status_with_gpu_recovery || operation == status_with_hold) out.string(value.gpu_recovery);
+            if (operation == status_with_hold) out.u8(uint8_t(value.hold));
             channel.send(pool::Message::Reply, out.data());
         }
         catch (std::exception const& error)
@@ -3128,6 +3150,18 @@ bool WorkerService::owns(pool::Lease const& lease) const
 { return lease.worker_instance == impl_->instance && lease.task.compatibility == worker_compatibility(lease.task.kind); }
 WorkerStatus WorkerService::status() const { return impl_->status(); }
 WorkerStatus WorkerService::control(WorkerControl operation) { return impl_->control(operation); }
+char const* worker_hold_name(WorkerHold hold)
+{
+    switch (hold)
+    {
+    case WorkerHold::Operator: return "operator-control";
+    case WorkerHold::Farming: return "farming-pressure";
+    case WorkerHold::Idle: return "waiting-for-idle";
+    case WorkerHold::Resources: return "resource-availability";
+    case WorkerHold::Leaving: return "worker-leaving";
+    default: return "unknown";
+    }
+}
 WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::TlsOptions const& tls, std::string const& expected_peer)
 {
     auto channel = pool::Channel::connect(endpoint, tls, expected_peer); pool::Writer request(tls.max_frame_bytes);
@@ -3135,24 +3169,28 @@ WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::
     auto frame = channel.receive(); if (frame.type == pool::Message::Error) throw_worker_error(frame.payload);
     require(frame.type == pool::Message::Reply, "invalid worker control response"); pool::Reader in(frame.payload); auto value = read_worker_status(in);
     require(value.identity == channel.peer_identity() && value.node_id == channel.peer_node_id(), "worker status identity differs from authenticated peer");
-    // Older workers implement only the original read-only snapshot. Request
-    // the optional diagnostic only for a GPU partition that actually went away.
-    if (value.hardware.partition.gpu_bytes && !value.capacity.gpu_bytes)
+    // Request optional observations only when the original snapshot needs
+    // an explanation. Older workers can still report effective admission.
+    auto detail_status = [&](uint8_t operation) -> std::optional<WorkerStatus>
     {
-        pool::Writer detail(tls.max_frame_bytes); detail.u32(pool::protocol_version); detail.u8(status_with_gpu_recovery);
+        pool::Writer detail(tls.max_frame_bytes); detail.u32(pool::protocol_version); detail.u8(operation);
         auto observation = pool::Channel::connect(endpoint, tls, value.identity);
         require(observation.peer_identity() == value.identity && observation.peer_node_id() == value.node_id,
-            "worker changed during GPU status observation");
+            "worker changed during status observation");
         observation.send(pool::Message::Control, detail.data()); auto reply = observation.receive();
         if (reply.type == pool::Message::Reply)
         {
-            pool::Reader data(reply.payload); auto updated = read_worker_status(data, true);
+            pool::Reader data(reply.payload); auto updated = read_worker_status(data, operation);
             require(value.identity == updated.identity && value.instance == updated.instance && value.node_id == updated.node_id,
-                "worker changed during GPU status observation");
+                "worker changed during status observation");
             return updated;
         }
-        require(reply.type == pool::Message::Error, "invalid worker GPU status response");
-    }
+        require(reply.type == pool::Message::Error, "invalid worker status response"); return {};
+    };
+    if (value.admission != pool::WorkerAdmission::Accepting)
+        if (auto updated = detail_status(status_with_hold)) return *updated;
+    if (value.hardware.partition.gpu_bytes && !value.capacity.gpu_bytes)
+        if (auto updated = detail_status(status_with_gpu_recovery)) return *updated;
     return value;
 }
 WorkerStatus WorkerService::remote_control(pool::Endpoint const& endpoint, pool::TlsOptions const& tls, WorkerControl operation,
@@ -4354,8 +4392,16 @@ public:
         auto registry = retry.registry.lock();
         require(!registry || registry == lifetime_, "compute retry identity belongs to another live client");
         require(!registry || !retry.state || retry.task_id == identity.task_id, "cannot retarget a compute retry identity");
-        if (registry && retry.session == session && retry.state)
-        { retry.state->touched = sequence_; return retry.state; }
+        auto select = [&](std::shared_ptr<TaskState> const& state)
+        {
+            if (!state->sequence)
+            {
+                require(sequence_ < UINT64_MAX, "compute client task sequence exhausted");
+                state->sequence = ++sequence_;
+            }
+            state->touched = sequence_; return state;
+        };
+        if (registry && retry.session == session && retry.state) return select(retry.state);
         auto key = session + '/' + identity.task_id;
         auto found = states_.find(key);
         if (found == states_.end())
@@ -4369,13 +4415,10 @@ public:
                 require(oldest != states_.end(), "too many concurrent compute retry identities");
                 states_.erase(oldest);
             }
-            require(sequence_ < UINT64_MAX, "compute client task sequence exhausted");
-            auto state = std::make_shared<TaskState>(); state->sequence = ++sequence_; state->touched = sequence_;
-            found = states_.emplace(std::move(key), std::move(state)).first;
+            found = states_.emplace(std::move(key), std::make_shared<TaskState>()).first;
         }
         retry.registry = lifetime_; retry.session = session; retry.task_id = identity.task_id; retry.state = found->second;
-        retry.state->touched = sequence_;
-        return retry.state;
+        return select(retry.state);
     }
 private:
     std::mutex mutex_;
@@ -5062,7 +5105,14 @@ struct WorkerClient::Impl
             state = task_states.acquire(identity, held->peer->session->retry_id);
             task.sequence = state->sequence; task.attempt = std::max(identity.attempt, state->next_attempt);
             require(task.attempt < UINT64_MAX, "compute task attempt exhausted"); state->next_attempt = task.attempt + 1;
-            submitted = true; lease = acquire();
+            submitted = true;
+            try { lease = acquire(); }
+            catch (pool::TaskTableFull const&)
+            {
+                // The broker rejected this new row before consuming its sequence.
+                // Other tasks may be admitted before our next submission.
+                submitted = false; state->sequence = 0; state->next_attempt = task.attempt;
+            }
         };
         auto change_broker = [&](bool disconnected)
         {
@@ -5094,7 +5144,7 @@ struct WorkerClient::Impl
                 try
                 {
                     try { submit(false); } catch (pool::StaleOwnerSession const&) { submit(true); }
-                    return true;
+                    if (submitted) return true;
                 }
                 catch (pool::TransientTransport const&) { cancel.check(); failure = std::current_exception(); disconnected = true; }
             }
@@ -5117,7 +5167,7 @@ struct WorkerClient::Impl
                 {
                     // No worker owns this queued broker request. Withdraw it
                     // before passing the same plot identities to a private lane.
-                    try { cleanup_control().cancel(session, task.task_id, task.attempt); }
+                    if (submitted) try { cleanup_control().cancel(session, task.task_id, task.attempt); }
                     catch (pool::TransientTransport const&) {} // Unstarted grants expire at the broker.
                     return {};
                 }
@@ -5129,7 +5179,7 @@ struct WorkerClient::Impl
                     auto const routes = broker_routes();
                     if (std::find(routes.begin(), routes.end(), held->peer) == routes.end())
                     {
-                        try { cleanup_control().cancel(session, task.task_id, task.attempt); }
+                        if (submitted) try { cleanup_control().cancel(session, task.task_id, task.attempt); }
                         catch (pool::TransientTransport const&) {}
                         submitted = false; session = {}; held.reset();
                         if (!select_broker()) return {};
@@ -5171,6 +5221,7 @@ struct WorkerClient::Impl
                     next_hint = Clock::now() + std::chrono::seconds(1);
                 }
                 cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (!submitted) { submit_selected(); continue; }
                 try { lease = acquire(); }
                 catch (pool::StaleOwnerSession const&) { submit(true); }
                 catch (pool::TransientTransport const&) { if (!change_broker(true)) throw; }

@@ -336,11 +336,16 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
     options.capacity.cpu_threads = options.capacity.slots = 1;
     pool_test::Directory farm;
     options.local_harvester = farm.path;
-    std::filesystem::create_directory(farm.path / "config");
-    std::ofstream(farm.path / "config/config.yaml") << "self_hostname: localhost\nlogging: &logging\n  log_stdout: False\n"
-        "  log_filename: worker.log\nharvester:\n  num_threads: 1\n  plot_directories: []\n  logging: *logging\n";
-    std::ofstream(farm.path / "worker.log").close();
     WorkerService service(options); service.start();
+    std::filesystem::create_directory(farm.path / "config");
+    std::string log_name = "worker.log";
+    auto select_log = [&]
+    {
+        std::ofstream(farm.path / "config/config.yaml") << "self_hostname: localhost\nlogging: &logging\n  log_stdout: False\n"
+            "  log_filename: " << log_name << "\nharvester:\n  num_threads: 1\n  plot_directories: []\n  logging: *logging\n";
+        std::ofstream(farm.path / log_name).close();
+    };
+    select_log();
     auto endpoint = service.endpoint();
     require(WorkerService::remote_status(endpoint, other).admission == pool::WorkerAdmission::Accepting,
         "authenticated member could not read worker status");
@@ -352,17 +357,18 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
     auto append_lookup = [&](std::string_view seconds, unsigned count)
     {
         auto const epoch = std::time(nullptr); auto const local = *std::localtime(&epoch);
-        std::ofstream log(farm.path / "worker.log", std::ios::app);
+        std::ofstream log(farm.path / log_name, std::ios::app);
         while (count--) log << std::put_time(&local, "%Y-%m-%dT%H:%M:%S")
             << ".000 chia.harvester.harvester: INFO     1 plots were eligible for farming challenge. Time: "
             << seconds << " s. Total 10 plots\n";
     };
-    auto await_offer = [&](bool pressured)
+    auto await_offer = [&](bool pressured, bool append = false)
     {
         auto const expected = pressured ? pool::WorkerAdmission::Paused : pool::WorkerAdmission::Accepting;
         auto const until = Clock::now() + std::chrono::seconds(5);
         while (Clock::now() < until)
         {
+            if (append) append_lookup(pressured ? "6.000" : "0.100", 1);
             auto status = service.status(); auto page = owner.status();
             if (status.farming_pressure == pressured && status.admission == expected && !page.worker_records.empty() &&
                 page.worker_records.front().admission == expected) return;
@@ -370,13 +376,16 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
         }
         throw std::runtime_error("worker failed to update its own broker offer from current harvester lookups");
     };
-    append_lookup("6.000", 1); append_lookup("0.100", 1); await_offer(true);
-    require(WorkerService::remote_status(endpoint, other).admission == pool::WorkerAdmission::Paused,
+    await_offer(true, true);
+    require(WorkerService::remote_status(endpoint, other).hold == WorkerHold::Farming,
         "authenticated status missed the worker's temporary farming hold");
     rejects([&] { service.generate_local(18, 2, {}, [](auto const&, auto) {}); });
     if (enrollment) require(pool::load_worker_intent(*enrollment) == pool::WorkerIntent::Active,
         "live farming observations overwrote saved worker intent");
-    append_lookup("0.100", 20); await_offer(false);
+    log_name = "replacement.log"; select_log();
+    await_offer(false, true);
+    append_lookup("6.000", 16); await_offer(true);
+    append_lookup("0.100", 128); await_offer(false);
     pool::Task task; task.task_id = pool::random_token(); task.compatibility = worker_compatibility(pool::Kind::Pack); task.kind = pool::Kind::Pack;
     task.k = 18; task.strength = 2; task.work_units = payload.data().size(); task.chunk_count = 1; task.max_output_bytes = 4096;
     task.resources = {1, 1, add(multiply(payload.data().size(), 20), ChunkCodec::estimate_work(18, 0, 0)), 0};
@@ -397,6 +406,8 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
     if (enrollment) require(pool::load_worker_intent(*enrollment) == pool::WorkerIntent::Paused, "pause was acknowledged before saving intent");
     require(paused.admission == pool::WorkerAdmission::Paused && paused.accepted_tasks == 1 && paused.active.host_bytes == busy.active.host_bytes,
         "pause discarded accepted work or released its memory accounting");
+    require(WorkerService::remote_status(endpoint, other).hold == WorkerHold::Operator,
+        "authenticated status did not distinguish operator pause from a farming hold");
     std::array<uint8_t, 32> id{};
     rejects([&] { service.generate_local(18, 2, id, [](auto const&, auto) {}); });
     auto draining = WorkerService::remote_control(endpoint, tls, WorkerControl::Drain);

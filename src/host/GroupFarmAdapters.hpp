@@ -1314,6 +1314,17 @@ public:
         catch (std::exception const&) { path_.clear(); }
     }
     std::filesystem::path const& path() const { return path_; }
+    // A standalone worker follows its explicitly selected local reader. Keep
+    // the live cursor across equivalent configuration rewrites.
+    bool refresh_local_configuration(HarvesterAdapterOptions const& options)
+    {
+        try { if (!path_.empty() && stream_state::stamp(config_) == config_stamp_) return false; }
+        catch (std::exception const&) {}
+        FarmingLogSampler updated(options, true);
+        if (updated.path_ == path_ && updated.config_identity_ == config_identity_)
+        { config_stamp_ = updated.config_stamp_; return false; }
+        *this = std::move(updated); return true;
+    }
     std::optional<uint64_t> sample(Clock::time_point now = Clock::now(),
         std::chrono::system_clock::time_point wall = std::chrono::system_clock::now(),
         std::function<void(FarmingServiceRecord const&)> const& observe = {})

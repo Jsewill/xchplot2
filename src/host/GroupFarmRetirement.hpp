@@ -108,6 +108,13 @@ inline void rename_claim(int fd, int directory, std::string const& name, bool re
 #if defined(__linux__) || defined(_WIN32)
 namespace retirement_detail
 {
+inline file_io::DurableIdentity directory_identity(int fd)
+{
+    file_io::DurableIdentity identity;
+    inventory_detail::require(!file_io::capture_durable_identity(fd, &identity),
+        "cannot establish a persistent native identity for the retirement directories");
+    return identity;
+}
 // Keep both namespaces pinned through their operations. A retry must match
 // the identities captured before the first rename, including after unlink.
 struct Directories
@@ -139,12 +146,7 @@ struct Directories
     {
         std::ostringstream out;
         for (auto fd : {parent.handle.fd, claims.fd})
-        {
-            file_io::DurableIdentity identity;
-            inventory_detail::require(!file_io::capture_durable_identity(fd, &identity),
-                "cannot establish a persistent native identity for the retirement directories");
-            write_replot_native_identity(out, identity);
-        }
+            write_replot_native_identity(out, directory_identity(fd));
         return stream_state::digest(out.str());
     }
     void matches(std::string const& saved) const
@@ -192,7 +194,7 @@ struct Removal
 {
     std::filesystem::path path;
     inventory_detail::Handle directory;
-    std::string slot, anchor, staged;
+    std::string slot, anchor, staged, observed;
     Removal(Directories const& held, InventoryPlot const& plot, uint64_t source, bool create) :
         path(held.root.path / held.claim_directory / farm_metadata_detail::group_work_directory), slot(replot_claim_name(source))
     {
@@ -203,7 +205,12 @@ struct Removal
         inventory_detail::require(!file_io::capture_durable_identity(directory.fd, &native), "cannot bind private removal workspace");
         std::ostringstream evidence; evidence << held.claim_directory << ' ' << slot << ' ' << held.binding() << ' ' << std::quoted(plot.relative_path);
         write_replot_native_identity(evidence, native); inventory_detail::write_identity(evidence, plot.identity);
-        anchor = "receipt-" + stream_state::digest(evidence.str()); staged = "apply-" + slot;
+        auto const digest = stream_state::digest(evidence.str());
+        // A legacy receipt at the slot proves replacement only. An older
+        // prepared marker may still be used when its source is present.
+        auto const legacy = "receipt-" + digest;
+        anchor = inspect(legacy) ? legacy : "pending-" + digest;
+        observed = "last-link-" + digest; staged = "apply-" + slot;
     }
     std::optional<file_io::Stat> inspect(std::string const& name) const
     {
@@ -216,15 +223,34 @@ struct Removal
 #endif
         inventory_detail::require(errno == ENOENT, "cannot inspect private removal entry"); return {};
     }
-    bool matches_marker(std::string const& name) const
+    bool matches_marker(std::string const& name, std::string const& marker) const
     {
-        auto const entry = inspect(name), token = inspect(anchor);
+        auto const entry = inspect(name), token = inspect(marker);
         return entry && token && file_io::is_regular(token->st_mode) && !token->st_size &&
             token->st_nlink == 2 && file_io::same_file(*entry, *token);
     }
-    bool receipt() const { return matches_marker(slot) && !inspect(staged); }
+    bool replaced() const { return matches_marker(slot, anchor) && !inspect(staged) && !inspect(observed); }
+    bool receipt() const { return matches_marker(slot, observed) && !inspect(staged) && !inspect(anchor); }
+    void rename_marker(std::string const& from, std::string const& to, bool replace = false) const
+    {
+#ifdef _WIN32
+        HANDLE const marker = pos2gpu::create_private_file_handle(path / from, GENERIC_READ | DELETE, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH);
+        int const fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(marker), _O_RDONLY | _O_BINARY);
+        if (fd < 0) { ::CloseHandle(marker); throw std::runtime_error("cannot pin removal marker"); }
+        inventory_detail::Handle token(fd);
+        rename_claim(token.fd, directory.fd, to, replace);
+#else
+        int const rc = replace ? ::renameat(directory.fd, from.c_str(), directory.fd, to.c_str()) :
+            ::renameat2(directory.fd, from.c_str(), directory.fd, to.c_str(), RENAME_NOREPLACE);
+        inventory_detail::require(!rc, "cannot rename the private removal marker");
+#endif
+    }
     void prepare(Directories const& held)
     {
+        // A failed directory barrier can leave the marker rename visible
+        // with its staged link and the reviewed source still in the slot.
+        // The caller has pinned that source and will check its links again.
+        if (!inspect(anchor) && matches_marker(staged, observed)) rename_marker(observed, anchor);
         if (!inspect(anchor))
         {
 #ifdef _WIN32
@@ -248,7 +274,7 @@ struct Removal
             inventory_detail::require(!::linkat(directory.fd, anchor.c_str(), directory.fd, staged.c_str(), 0), "cannot stage private removal marker");
 #endif
         }
-        inventory_detail::require(matches_marker(staged), "private removal marker changed");
+        inventory_detail::require(!inspect(observed) && matches_marker(staged, anchor), "private removal marker changed");
         sync_directory(directory.fd, path, "prepared removal marker");
         sync_directory(held.claims.fd, path.parent_path(), "private removal workspace");
     }
@@ -267,6 +293,13 @@ inline void confirm_unlinked(Directories const& directories, std::string const& 
     directories.recheck();
     inventory_detail::require(!exists(directories.claims.fd, claim), "retirement claim reappeared before confirming deletion");
 }
+[[noreturn]] inline void unconfirmed_last_link(Directories const& directories, std::string const& claim)
+{
+    throw std::runtime_error("cannot confirm the source lost its last native link. Preserve the journal and markers. "
+        "If a hard link to the original file survives, move it to " +
+        file_io::path_text(directories.root.path / directories.claim_directory / claim) +
+        " and resume. Without the original inode or confirmed evidence, this retirement remains pending");
+}
 inline void require_unmoved_source(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job, uint64_t source)
 {
     inventory_detail::RootHandle origin(file_io::native_path(root.path)); origin.matches(root);
@@ -282,6 +315,25 @@ struct ReplotClaimLocation
     std::string relative;
     bool sealed = false, receipt = false;
 };
+inline void check_replot_retirement_support(InventoryRoot const& root, std::filesystem::path const& parent)
+{
+#if defined(__linux__) || defined(_WIN32)
+    inventory_detail::RootHandle origin(file_io::native_path(root.path)); origin.matches(root);
+    // The claim and removal workspaces will be children of this source root.
+    // Check the real handles without creating private names during planning.
+    (void)retirement_detail::directory_identity(origin.handle.fd);
+    if (parent != origin.path)
+    {
+        inventory_detail::RootHandle directory(parent);
+        (void)retirement_detail::directory_identity(directory.handle.fd);
+        inventory_detail::require(inventory_detail::stat(directory.handle).st_dev == inventory_detail::stat(origin.handle).st_dev,
+            "retirement source parent is outside the selected source filesystem");
+    }
+#else
+    (void)root; (void)parent;
+    throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
+#endif
+}
 inline std::string bind_replot_retirement(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job,
     uint64_t source, InventoryLimits const& limits)
 {
@@ -317,6 +369,11 @@ inline ReplotClaimLocation check_replot_retirement_directories(InventoryRoot con
         retirement_detail::exists(directories.claims.fd, removal.slot);
     if (removal.inspect(removal.slot))
     {
+        if (removal.replaced())
+        {
+            if (!named) retirement_detail::unconfirmed_last_link(directories, removal.slot);
+            return result;
+        }
         inventory_detail::require(!named, "original source or claim reappeared during removal");
         result.receipt = removal.receipt();
         if (!result.receipt) {
@@ -324,8 +381,8 @@ inline ReplotClaimLocation check_replot_retirement_directories(InventoryRoot con
             result.relative = directories.claim_directory + '/' + farm_metadata_detail::group_work_directory + '/' + removal.slot;
         }
     }
-    else inventory_detail::require(named || progress.unlink_observed,
-        "source and claim disappeared without a recorded unlink. Preserve the journal and locate the claimed source before resuming");
+    else if (!named && progress.unlink != ReplotUnlink::last_link)
+        retirement_detail::unconfirmed_last_link(directories, removal.slot);
     return result;
 #else
     (void)root; (void)plot; (void)job; (void)source; (void)progress;
@@ -395,7 +452,7 @@ inline bool replot_claim_missing(InventoryRoot const& root, InventoryPlot const&
 #endif
 }
 inline void confirm_replot_retirement(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job,
-    uint64_t source, std::string const& binding, bool unlink_observed = false)
+    uint64_t source, std::string const& binding, ReplotUnlink evidence = ReplotUnlink::none)
 {
 #if defined(__linux__) || defined(_WIN32)
     retirement_detail::Directories directories(root, plot, job, false); directories.matches(binding);
@@ -405,13 +462,13 @@ inline void confirm_replot_retirement(InventoryRoot const& root, InventoryPlot c
         inventory_detail::require(removal.receipt(), "the sealed source still occupies its private removal slot");
         retirement_detail::sync_directory(removal.directory.fd, removal.path, "retired source directory");
     }
-    else inventory_detail::require(unlink_observed, "the source has no removal marker or recorded unlink");
+    else if (evidence != ReplotUnlink::last_link) retirement_detail::unconfirmed_last_link(directories, removal.slot);
     retirement_detail::confirm_unlinked(directories, replot_claim_name(source));
     inventory_detail::require(!retirement_detail::exists(directories.parent.handle.fd, directories.basename),
         "a retired source reappeared; preserve the new file and inspect the migration");
     grow_failpoint("replot-source-unlinked");
 #else
-    (void)root; (void)plot; (void)job; (void)source; (void)binding; (void)unlink_observed;
+    (void)root; (void)plot; (void)job; (void)source; (void)binding; (void)evidence;
     throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");
 #endif
 }
@@ -426,11 +483,11 @@ inline void clear_replot_removal_receipt(InventoryRoot const& root, InventoryPlo
         inventory_detail::require(removal.receipt(), "unexpected file in confirmed retirement slot");
         removal.erase(removal.slot);
     }
-    if (auto token = removal.inspect(removal.anchor))
+    if (auto token = removal.inspect(removal.observed))
     {
         inventory_detail::require(file_io::is_regular(token->st_mode) && !token->st_size && token->st_nlink == 1 && !removal.inspect(removal.staged),
             "unexpected surviving retirement marker");
-        removal.erase(removal.anchor);
+        removal.erase(removal.observed);
     }
     if (removal.directory.fd >= 0) retirement_detail::sync_directory(removal.directory.fd, removal.path, "retirement marker cleanup");
 #endif
@@ -444,7 +501,8 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     auto const claim = replot_claim_path(job, source), name = replot_claim_name(source);
     auto const sealed = directories.claim_directory + '/' + farm_metadata_detail::group_work_directory + '/' + name;
     retirement_detail::Removal removal(directories, plot, source, true);
-    bool const moved = removal.inspect(name).has_value();
+    bool const restored = removal.replaced();
+    bool const moved = !restored && removal.inspect(name).has_value();
     inventory_detail::require(!moved || !retirement_detail::exists(directories.claims.fd, name), "source occupies both private removal names");
     {
         auto const& current = moved ? sealed : claim;
@@ -455,6 +513,7 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
         inventory_detail::require(pin.matches_claim(current, limits), "retirement claim changed during live readiness checks");
         grow_failpoint("replot-before-unlink");
         if (check_replacement) check_replacement();
+        if (restored) removal.rename_marker(name, removal.staged);
         removal.prepare(directories);
         if (!moved)
         {
@@ -477,17 +536,8 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     if (check_replacement) check_replacement();
     directories.recheck(); pin.recheck_parent(sealed);
     inventory_detail::require(pin.matches_claim(sealed, limits), "sealed source changed before retirement");
-    inventory_detail::require(removal.matches_marker(removal.staged), "private removal marker changed before retirement");
-#ifdef _WIN32
-    HANDLE const marker = pos2gpu::create_private_file_handle(removal.path / removal.staged, GENERIC_READ | DELETE, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH);
-    int const fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(marker), _O_RDONLY | _O_BINARY);
-    if (fd < 0) { ::CloseHandle(marker); throw std::runtime_error("cannot pin removal marker"); }
-    inventory_detail::Handle token(fd);
-    retirement_detail::rename_claim(token.fd, removal.directory.fd, name, true);
-#else
-    inventory_detail::require(!::renameat(removal.directory.fd, removal.staged.c_str(), removal.directory.fd, name.c_str()),
-        "cannot replace sealed retirement source with its marker");
-#endif
+    inventory_detail::require(removal.matches_marker(removal.staged, removal.anchor), "private removal marker changed before retirement");
+    removal.rename_marker(removal.staged, name, true);
     grow_failpoint("replot-source-replaced");
 #ifdef _WIN32
     FILE_STANDARD_INFO unlinked{};
@@ -497,20 +547,13 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     file_io::Stat unlinked{};
     bool const gone = !file_io::inspect_fd(pin.source_fd(), &unlinked) && !unlinked.st_nlink;
 #endif
-    inventory_detail::require(removal.receipt(), "missing native receipt for the removed source");
-    if (!gone)
-    {
-        // The pinned file cannot attest its last unlink. Put the marker back
-        // into its prepared state so a retry cannot credit the rejected attempt.
-#ifdef _WIN32
-        retirement_detail::rename_claim(token.fd, removal.directory.fd, removal.staged);
-#else
-        inventory_detail::require(!::renameat2(removal.directory.fd, name.c_str(), removal.directory.fd, removal.staged.c_str(), RENAME_NOREPLACE),
-            "cannot withdraw the unconfirmed removal marker");
-#endif
-        retirement_detail::sync_directory(removal.directory.fd, removal.path, "withdrawn retirement marker");
-        throw std::runtime_error("cannot confirm the source lost its last native link. Preserve the journal and locate the surviving source");
-    }
+    if (!gone) retirement_detail::unconfirmed_last_link(directories, name);
+    inventory_detail::require(removal.replaced(), "missing marker for the replaced source");
+    removal.rename_marker(removal.anchor, removal.observed);
+    // Both renames are in this directory. Recovery can replay its barrier
+    // only after the observed marker and its link at the slot agree.
+    retirement_detail::sync_directory(removal.directory.fd, removal.path, "retired source directory");
+    grow_failpoint("replot-last-link-recorded");
 #else
     (void)root; (void)plot; (void)job; (void)source; (void)binding; (void)limits; (void)before_unlink; (void)check_replacement;
     throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");

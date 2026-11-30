@@ -250,8 +250,8 @@ class HardwareTelemetry
             add("Owner CPU  collecting interval   budget " + std::to_string(cpus) + " threads");
         auto mib = [](uint64_t bytes) { return std::to_string(bytes / (1024 * 1024)) + " MiB"; };
         add("Owner RAM  " + (rss ? mib(*rss) + " resident" : "resident unknown") + "   plotting cap " + mib(ram));
-        auto const available = profile_detail::available_memory();
-        if (available) add("Available host memory  " + mib(available));
+        auto const host_memory = profile_detail::memory_bound();
+        if (host_memory.observed) add("Available host memory  " + mib(host_memory.available));
 #ifdef __linux__
         std::map<std::string, Io> next;
         struct ControllerTraffic

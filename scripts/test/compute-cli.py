@@ -774,6 +774,10 @@ def check(binary, root, service_manager=False):
                              for job in broker["jobs"] if job["owner_id"] == name and job["state"] == "queued"), None)
             request = until(generation_request)
             assert request["kind"] == kind, request
+            if label == "gpu":
+                report = json.loads(pool.run([binary, "status", folder, "--live", "--json", "--config", os.devnull]).stdout)["compute"]
+                assert report["scope"] == "active-job" and report["generation_backend"] == "gpu", report
+                assert report["brokers_observed"] == 1 and not report["compatible_accepting_generation_workers"], report
             owner.stop()
         fill = pool.Process([*fill_command(destination, "fill-owner"), "--quiet"], root / "two-pool-fill.log")
         services.append(fill)
@@ -1105,6 +1109,7 @@ def check(binary, root, service_manager=False):
                 assert picker.wait(timeout=5) == 1
                 saved = status("fill-owner")
                 assert not saved["plotting_source"] and not saved["additional_pools"][0]["plotting_source"], saved
+                assert {broker["pool_id"] for broker in saved["brokers"]} == {saved["worker_pool_id"]}, saved
             finally:
                 if picker.poll() is None:
                     picker.kill()

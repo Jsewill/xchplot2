@@ -95,6 +95,26 @@ struct FarmInventory
     std::optional<ResourcePreparation> resource_preparation;
     bool complete = false;
 };
+inline bool replot_nonplot(InventoryPlot const& plot)
+{
+    // Only a reviewed classification can remove an ordinary file from farm accounting.
+    return !plot.header_validated && plot.status == "non-plot" && !plot.reason.empty();
+}
+inline std::set<size_t> inventory_workload_roots(FarmInventory const& inventory)
+{
+    std::set<size_t> roots;
+    for (auto const& plot : inventory.plots) if (!replot_nonplot(plot)) roots.insert(plot.root);
+    return roots;
+}
+inline std::vector<std::string> inventory_source_resources(FarmInventory const& inventory, resource_detail::Graph const& graph)
+{
+    std::set<size_t> physical;
+    for (auto index : inventory_workload_roots(inventory))
+        physical.insert(graph.find("storage:" + inventory.roots.at(index).storage.filesystem));
+    std::vector<std::string> resources;
+    for (auto index : physical) resources.push_back(graph.resources[index].id);
+    return resources;
+}
 namespace inventory_detail
 {
 inline void RootHandle::matches(InventoryRoot const& root) const
@@ -144,8 +164,73 @@ inline std::chrono::steady_clock::time_point catalog_deadline(InventoryLimits co
     require(available > 0 && milliseconds <= uint64_t(available), "farm catalog deadline exceeds the monotonic clock range");
     return now + std::chrono::milliseconds(milliseconds);
 }
-// A bind mount can expose a claimed file or directory without a private
-// component in the visible path. Read the mount roots once per inventory.
+// Legacy destinations mixed private records with user data in the root.
+// A filename prefix alone is insufficient to omit one of those files.
+inline bool legacy_record(fs::path const& path, std::string_view type)
+{
+    file_io::Stat info{};
+    if (file_io::inspect_link(path, &info) || !file_io::is_regular(info.st_mode)) return false;
+    try { return saved_plan_header(path).starts_with(type); }
+    catch (std::runtime_error const&) { return false; } // Retain unproven data as an ordinary inventory entry.
+}
+inline bool legacy_inventory_entry(fs::path const& path)
+{
+    auto const name = writer_filename(path);
+    constexpr std::string_view prefix = ".xchplot2-stage-";
+    if (name.starts_with(prefix))
+    {
+        auto tail = std::string_view(name).substr(prefix.size());
+        auto const job = tail.substr(0, 64);
+        if (!replot_digest(job) || tail.size() <= 65 || tail[64] != '-') return false;
+        tail.remove_prefix(65);
+        uint64_t batch = 0;
+        auto const number = std::from_chars(tail.data(), tail.data() + tail.size(), batch);
+        if (number.ec != std::errc{} || (tail.front() == '0' && number.ptr != tail.data() + 1)) return false;
+        tail.remove_prefix(size_t(number.ptr - tail.data()));
+        if (!tail.starts_with(".building")) return false;
+        tail.remove_prefix(std::string_view(".building").size());
+        if (!tail.empty() && tail != ".partial" && tail != ".external" &&
+            !(tail.starts_with(".external.retired-") && replot_digest(tail.substr(std::string_view(".external.retired-").size())))) return false;
+        // The old stage lives beside user files. Require its matching private
+        // job directory and a typed migration journal on this destination.
+        auto const parent = path.parent_path();
+        for (auto journal : {"grow-replot.plan", "grow-replot.plan.next"})
+        {
+            auto const record = parent / journal;
+            if (legacy_record(record, "ordinary-group-replot-journal-v"))
+            {
+                try { return bool(FarmingReplotDirectory(parent, std::string(job), false, true).pin); }
+                catch (std::runtime_error const&) { return false; }
+            }
+        }
+        return false;
+    }
+    if (!farming_control_filename(name)) return false;
+    std::string_view type;
+    if (name == "grow-farm.plan" || name == "grow-farm.plan.next") type = "ordinary-group-farming-v";
+    else if (name == "grow-farm.heartbeat") type = "ordinary-group-farming-heartbeat-v";
+    else if (name == "grow-farm.owner") type = "ordinary-group-farming-owner-v";
+    else if (name == "grow-farm.progress") type = "ordinary-group-farming-progress-v";
+    else if (name == "grow-farm.update.controls" || name == "grow-farm.update.controls.next") type = "ordinary-group-farming-controls-v";
+    else if (name == "grow-farm.update" || name.starts_with("grow-farm.update-") || name.starts_with("grow-farm.update."))
+        type = "ordinary-group-farming-update-";
+    else if (name == "grow-replot.plan" || name == "grow-replot.plan.next") type = "ordinary-group-replot-journal-v";
+    else if (name == "grow-replot.review") type = "ordinary-group-replot-job-v";
+    else return false;
+    return legacy_record(path, type);
+}
+inline bool legacy_stage_namespace(fs::path const& path)
+{
+    auto current = path.root_path();
+    for (auto const& part : path.relative_path())
+    {
+        current /= part;
+        if (writer_filename(part).starts_with(".xchplot2-stage-") && legacy_inventory_entry(current)) return true;
+    }
+    return false;
+}
+// A bind mount can expose a private entry without its namespace in the
+// visible path. Read the mount roots once per inventory.
 class PrivateWorkPaths
 {
     std::set<fs::path::string_type> mounts_;
@@ -176,7 +261,7 @@ public:
         require(budget >= workspace, "farm inventory mount inspection exceeds its memory budget");
         budget -= workspace;
         visit_farming_mounts(mounts, [&](auto, auto, auto const&, fs::path const& root, fs::path const& point, auto const&) {
-            if (!farm_metadata_detail::private_work_namespace(root, true) || mounted(point)) return;
+            if (mounted(point) || (!farm_metadata_detail::private_work_namespace(root, true) && !legacy_stage_namespace(root))) return;
             uint64_t const charge = sizeof(std::string) + 8 * sizeof(void*) + 2 * (point.native().size() + 1);
             require(retained_ <= budget && charge < budget - retained_, "private mount aliases exceed the farm inventory memory budget");
             mounts_.insert(point.native()); retained_ += charge;
@@ -196,15 +281,18 @@ public:
     bool contains(fs::path const& path) const
     {
         auto const absolute = file_io::normalized_absolute(path);
-        if (aliased(absolute) || farm_metadata_detail::private_work_namespace(absolute)) return true;
+        auto private_path = [&](fs::path const& value) {
+            return aliased(value) || farm_metadata_detail::private_work_namespace(value) || legacy_stage_namespace(value);
+        };
+        if (private_path(absolute)) return true;
         auto const resolved = file_io::resolved_path(absolute);
-        return resolved != absolute && (aliased(resolved) || farm_metadata_detail::private_work_namespace(resolved));
+        return resolved != absolute && private_path(resolved);
     }
     bool source(fs::path const& path)
     {
         auto const parent = path.parent_path();
         if (last_parent_ != parent) { last_private_ = contains(parent); last_parent_ = parent; }
-        return last_private_ || mounted(path);
+        return last_private_ || mounted(path) || legacy_inventory_entry(path);
     }
 };
 inline bool hex(std::string const& text, size_t bytes)
@@ -756,6 +844,21 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
 inline FarmInventory parse_farm_inventory(std::string const& text, InventoryLimits const& limits = {})
 { std::istringstream in(text); return read_farm_inventory(in, limits); }
 
+inline void require_public_inventory(FarmInventory const& inventory, InventoryLimits const& limits, uint64_t budget = UINT64_MAX)
+{
+    using namespace inventory_detail;
+    auto const until = catalog_deadline(limits, inventory.plots.size());
+    PrivateWorkPaths work(limits, budget);
+    for (auto const& root : inventory.roots)
+        require(!work.contains(file_io::native_path(root.path)), "saved inventory includes a private farm workspace. Inventory the public farm roots again");
+    for (auto const& plot : inventory.plots)
+    {
+        check(limits, until);
+        require(!work.source(file_io::native_path(inventory.roots.at(plot.root).path) / file_io::native_path(plot.relative_path)),
+            "saved inventory includes private farm bookkeeping or staging. Capture a fresh inventory of the public plots before reviewing this migration");
+    }
+}
+
 // These are the selected adapters' physical-host declarations, after their
 // authenticated observations. Peer addresses are deliberately not accepted.
 struct FarmResourceBindings
@@ -818,9 +921,7 @@ inline Profile make_inventory_resource_template(FarmInventory const& inventory,
     }
     auto& native = result.native; native.host = inventory.host; native.service_hosts = bindings.target_hosts;
     if (inventory.network.available) native.k = inventory.network.plot_size;
-    for (auto const& resource : graph.resources) if (resource.kind == ResourceKind::storage) native.source_resources.push_back(resource.id);
-    // The inventory roots are source paths, not an implicit output/scratch
-    // selection. Populate only CPU/RAM and source supervision edges we know.
+    native.source_resources = inventory_source_resources(inventory, graph);
     auto local = [&](std::vector<Demand>& values)
     { for (auto const& id : {"cpu:" + inventory.host, "memory:" + inventory.host}) { Demand demand; demand.resource = id; values.push_back(std::move(demand)); } };
     local(native.construction); local(native.verification); local(native.supervision);
@@ -879,11 +980,13 @@ inline ResourcePreparation prepare_farm_inventory_resources(FarmInventory const&
     }
     Graph graph(profile);
     std::set<size_t> source_resources;
-    for (auto const& root : inventory.roots)
+    auto const workload_roots = inventory_workload_roots(inventory);
+    for (size_t i = 0; i < inventory.roots.size(); ++i)
     {
+        auto const& root = inventory.roots[i];
         auto const id = "storage:" + root.storage.filesystem;
         fact("inventory.storage[" + id + "]", root.path, "observed", "native-filesystem-and-drive-topology",
-            "Local source filesystem path; drive aliases describe observed sharing, and unknown topology remains conservatively shared.");
+            "Inventoried filesystem path. Drive aliases identify observed sharing and unknown topology remains conservatively shared.");
         bool covered = graph.names.contains(id);
         if (covered)
         {
@@ -892,7 +995,7 @@ inline ResourcePreparation prepare_farm_inventory_resources(FarmInventory const&
             auto alias = [&](std::string const& name) { auto at = graph.names.find(name); return at != graph.names.end() && at->second == index; };
             if (root.storage.drives.empty()) covered = covered && alias("storage:unknown:" + inventory.host);
             else for (auto const& drive : root.storage.drives) covered = covered && alias("drive:" + drive);
-            if (covered) source_resources.insert(index);
+            if (covered && workload_roots.contains(i)) source_resources.insert(index);
         }
         if (!covered) result.missing.push_back({"physical-bindings", "farm_resources.resources",
             "Bind " + id + " and its observed drive aliases to this local physical storage resource; a new label cannot supply additional capacity."});
@@ -900,7 +1003,7 @@ inline ResourcePreparation prepare_farm_inventory_resources(FarmInventory const&
     std::set<size_t> declared_sources;
     for (auto const& id : profile.native.source_resources) declared_sources.insert(graph.find(id));
     if (declared_sources != source_resources) result.missing.push_back({"physical-bindings", "farm_resources.native.source_resources",
-        "Map all inventoried source filesystems (including shared drive aliases) to the reviewed source supervision scope; inventory does not select output or scratch mappings."});
+        "Map the inventoried roots containing farm workloads and their shared drive aliases to source supervision. Output and scratch have separate mappings."});
     bool remote = std::any_of(bindings.target_hosts.begin(), bindings.target_hosts.end(), [&](auto const& item) { return item.second != inventory.host; });
     for (auto const& [workload, hosts] : bindings.workload_hosts)
     { (void)workload; remote = remote || std::any_of(hosts.begin(), hosts.end(), [&](auto const& host) { return host != inventory.host; }); }
@@ -982,6 +1085,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
                 check(limits, deadline); std::string const relative_name = current.empty() ? name : current + '/' + name;
                 auto const path = root.path / file_io::native_path(relative_name);
                 if (private_work.mounted(path)) continue;
+                if (legacy_inventory_entry(path)) continue;
                 bounded_text(relative_name); file_io::Stat info{};
 #ifndef _WIN32
                 bool const inspected = !::fstatat(directory.fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW);

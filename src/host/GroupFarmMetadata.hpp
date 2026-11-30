@@ -82,6 +82,7 @@ inline constexpr char group_work_directory[] = ".xchplot2-work";
 inline constexpr std::string_view group_index_prefix = ".xchplot2-work-";
 inline constexpr std::string_view group_index_staging_prefix = ".xchplot2-index-";
 inline constexpr std::string_view replot_retirement_prefix = ".xchplot2-retire-";
+inline constexpr std::string_view legacy_replot_prefix = ".xchplot2-replot-";
 inline std::string group_index_name()
 {
 #ifdef _WIN32
@@ -188,7 +189,7 @@ inline std::string group_work_spelling(std::string name)
     }
     return canonical;
 }
-enum class GroupWork { none, index, staging, retirement };
+enum class GroupWork { none, index, staging, retirement, metadata };
 inline GroupWork group_work_kind(fs::path const& path, bool enumerated = false)
 {
     auto name = file_io::path_text(enumerated ? path.filename() : native_group_component(path));
@@ -209,14 +210,16 @@ inline GroupWork group_work_kind(fs::path const& path, bool enumerated = false)
         std::error_code ec;
         return fs::equivalent(pos2gpu::private_storage_path(path), pos2gpu::private_storage_path(path.parent_path() / canonical), ec);
     };
+    if (matches(".xchplot2")) return GroupWork::metadata;
     if (matches(group_work_spelling(name))) return GroupWork::index;
     auto const separator = name.rfind('-');
     if (separator == name.npos) return GroupWork::none;
     auto const suffix = std::string_view(name).substr(separator + 1);
     if (suffix.size() == 64 && suffix.find_first_not_of("0123456789abcdefABCDEF") == suffix.npos) {
-        std::string canonical(replot_retirement_prefix);
-        for (auto c : suffix) canonical += c >= 'A' && c <= 'F' ? char(c + ('a' - 'A')) : c;
-        if (matches(canonical)) return GroupWork::retirement;
+        std::string id;
+        for (auto c : suffix) id += c >= 'A' && c <= 'F' ? char(c + ('a' - 'A')) : c;
+        if (matches(std::string(replot_retirement_prefix) + id)) return GroupWork::retirement;
+        if (matches(std::string(legacy_replot_prefix) + id)) return GroupWork::metadata;
     }
     constexpr std::string_view alphanumeric = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     auto const generated = [&](std::string_view tail) { return tail.size() == 6 && tail.find_first_not_of(alphanumeric) == tail.npos; };
@@ -352,19 +355,13 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
             current /= component;
             auto const native = farm_metadata_detail::native_group_component(current);
             auto const kind = farm_metadata_detail::group_work_kind(current.parent_path() / native, true);
-            if (farm_metadata_detail::reserved_component(native) || kind != farm_metadata_detail::GroupWork::none) return true;
+            if (farm_metadata_detail::reserved_component(native) || (kind != farm_metadata_detail::GroupWork::none &&
+                (kind != farm_metadata_detail::GroupWork::metadata || standalone_writer))) return true;
             auto const spelling = file_io::path_text(native);
             if (spelling.find('~') != spelling.npos || spelling.starts_with('.')) {
                 std::error_code ec;
                 if (std::filesystem::equivalent(pos2gpu::private_storage_path(current),
                     pos2gpu::private_storage_path(current.parent_path() / ".xchplot2"), ec)) return true;
-            }
-            if (standalone_writer)
-            {
-                auto const name = writer_filename(native);
-                if (name == ".xchplot2") return true;
-                constexpr std::string_view prefix = ".xchplot2-replot-";
-                if (name.starts_with(prefix) && replot_digest(std::string_view(name).substr(prefix.size()))) return true;
             }
         }
         return false;
@@ -496,7 +493,7 @@ inline std::filesystem::path farming_replot_directory(std::filesystem::path cons
 {
     farm_metadata_detail::require(replot_digest(job), "invalid farming metadata job nonce");
     bool const old = legacy.value_or(false);
-    if (legacy) return old ? directory / (".xchplot2-replot-" + job) : directory / ".xchplot2" / ("replot-" + job);
+    if (legacy) return old ? directory / (std::string(farm_metadata_detail::legacy_replot_prefix) + job) : directory / ".xchplot2" / ("replot-" + job);
     FarmingMetadataDirectory metadata(directory);
     return farming_replot_directory(directory, job, metadata.legacy);
 }

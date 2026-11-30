@@ -331,7 +331,7 @@ public:
     explicit ProgressReporter(Arguments const& args, std::string const& job = {}) : args_(args)
     {
         if (args.parent_progress) { state = args.parent_progress; return; }
-        if (!job.empty()) feed_.emplace(job);
+        if (!job.empty()) { feed_.emplace(job); observe_compute(args); }
         if ((!args.progress && !feed_) || args.command.empty()) return;
         state = std::make_shared<ProgressRegistry>();
         thread_ = std::thread([this]
@@ -501,6 +501,22 @@ public:
         });
     }
     void assembled(uint64_t count) { if (state) state->members.store(count); }
+    void observe_compute(Arguments const& args)
+    {
+#if defined(XCHPLOT2_GROUP_COMMANDS) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        if (!feed_ || args.pool_broker == "auto") return;
+        group_grow::DashboardFeed::Compute value;
+        value.pooled = !args.pool_broker.empty();
+        if (args.automatic_compute) value.directory = args.pool_directory;
+        value.pinned = value.pooled && (!args.compute_session || pos2gpu::pinned_compute_broker(args));
+        if (value.pinned || (args.compute_session && args.compute_session->hosts_broker())) value.broker = args.pool_broker;
+        value.private_devices = args.local_compute || !args.local_devices.empty();
+        value.backend = args.backend;
+        std::lock_guard lock(mutex_); feed_->set_compute(value);
+#else
+        (void)args;
+#endif
+    }
     void observe_bandwidth(group_grow::ScratchPool const& scratch)
     {
         if (!state) return;
@@ -809,10 +825,10 @@ std::optional<uint64_t> available_host_bytes()
 {
     auto const bound = group_grow::profile_detail::memory_bound();
 #ifdef _WIN32
-    require(bound.capacity, "cannot inspect available host memory");
+    require(bound.observed, "cannot inspect available host memory");
 #endif
     // A measured zero is exhausted headroom, not an unavailable observation.
-    if (bound.capacity) return bound.available;
+    if (bound.observed) return bound.available;
     return {};
 }
 
@@ -11105,11 +11121,6 @@ group_grow::farm::HarvesterAdapterOptions replot_source_adapter(Arguments const&
     auto const table = replot_adapter_table(args);
     return table.routes.empty() ? replot_adapter(args) : group_grow::farm::resolve_source(table, root, plot);
 }
-bool replot_nonplot(group_grow::farm::InventoryPlot const& plot)
-{
-    // This is an explicit reviewed classification, never a filename heuristic.
-    return !plot.header_validated && plot.status == "non-plot" && !plot.reason.empty();
-}
 using ReplotMetadataFile = std::pair<fs::path, stream_state::Stamp>;
 void replot_destination_coverage(Arguments const& args, group_grow::farm::FarmInventory const& inventory,
     fs::path const& destination, std::span<ReplotMetadataFile const> metadata,
@@ -11456,7 +11467,11 @@ group_grow::farm::FarmInventory prepare_replot_setup(Arguments const& args)
     if (!args.farming_profile_path.empty()) profile_stamp = stream_state::stamp(args.farming_profile_path);
     FarmInventory inventory;
     if (args.replot_inventory.empty()) inventory = inspect_farm_inventory(args);
-    else { auto file = replot_text_file(args.replot_inventory); inventory = read_farm_inventory(file, limits); }
+    else
+    {
+        auto file = replot_text_file(args.replot_inventory); inventory = read_farm_inventory(file, limits);
+        require_public_inventory(inventory, limits);
+    }
     auto const adapters = replot_adapter_table(args); std::vector<ResourcePreparationFact> facts;
     std::string reader_error;
     try
@@ -11621,6 +11636,8 @@ group_grow::farm::FarmInventory prepare_replot_setup(Arguments const& args)
     if ((!imported && args.farming_resource_settings.empty()) || profile.adaptive)
     {
         auto selected = args; pos2gpu::configure_group_compute(selected);
+        if (!imported && args.farming_resource_settings.empty())
+            native.source_resources = inventory_source_resources(inventory, resource_detail::Graph(profile));
         configure_adaptive_resources(profile, selected, config);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (profile.native.backend == "gpu" && profile.native.compute_owner_identity.empty())
@@ -12068,16 +12085,9 @@ ReplotInputs load_replot_review(Arguments const& args)
             "private migration job is outside its saved destinations");
     }
     auto const limits = replot_inventory_limits(args);
-    auto const until = group_grow::farm::inventory_detail::catalog_deadline(limits, result.review.sources.size());
-    group_grow::farm::inventory_detail::PrivateWorkPaths private_work(limits, args.max_ram / 2 - result.memory_bytes);
+    group_grow::farm::require_public_inventory(result.inventory, limits, args.max_ram / 2 - result.memory_bytes);
     for (auto index : result.review.sources)
-    {
-        group_grow::farm::inventory_detail::check(limits, until);
         require(index < result.inventory.plots.size(), "replot review selects an absent inventory entry");
-        auto const& plot = result.inventory.plots[size_t(index)];
-        require(!private_work.source(file_io::native_path(result.inventory.roots.at(plot.root).path) / file_io::native_path(plot.relative_path)),
-            "saved migration selects a private workspace or retirement claim. Preserve the owning migration and review its public sources again");
-    }
     group_grow::farm::validate_inventory_coverage(result.resources, replot_inventory_counts(result.inventory));
     return result;
 }
@@ -12463,7 +12473,11 @@ ReplotInputs make_replot_review(Arguments const& args)
     auto supplied_resources = replot_setup_resources(args);
     if (!supplied_resources && args.farming_resource_settings.empty()) result.inventory = prepare_replot_setup(args);
     else if (args.replot_inventory.empty()) result.inventory = inspect_farm_inventory(args);
-    else { auto file = replot_text_file(args.replot_inventory); result.inventory = read_farm_inventory(file, limits); }
+    else
+    {
+        auto file = replot_text_file(args.replot_inventory); result.inventory = read_farm_inventory(file, limits);
+        require_public_inventory(result.inventory, limits);
+    }
     require(result.inventory.complete, "replot requires a complete inventory of the selected farm");
     auto const adapters = replot_adapter_table(args);
     if (!adapters.routes.empty())
@@ -13031,9 +13045,7 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
     auto const limits = replot_inventory_limits(args);
     ReplotSupervision supervision{controller, target_readiness_supervision_bytes(limits), 1, product(limits.timeout_ms, 1000)};
     supervision.allow_missing_roots = inputs.allow_missing_roots;
-    std::set<size_t> source_roots;
-    for (auto const& plot : inputs.inventory.plots) if (!replot_nonplot(plot)) source_roots.insert(plot.root);
-    for (auto index : source_roots)
+    for (auto index : inventory_workload_roots(inputs.inventory))
     {
         auto const& root = inputs.inventory.roots.at(index);
         if (!inputs.allow_missing_roots || replot_root_available(root)) supervision.source_roots.push_back(file_io::native_path(root.path));
@@ -13238,6 +13250,23 @@ ReplotAssessment assess_replot_review(Arguments const& args, ReplotInputs& input
             return fs::exists(group_grow::farming_metadata_path(path, "grow-replot.plan")) ||
                 fs::exists(group_grow::farming_metadata_path(path, "grow-replot.plan.next"));
         });
+        if (!recovering)
+        {
+            auto const limits = replot_inventory_limits(args);
+            auto const until = inventory_detail::catalog_deadline(limits, inputs.review.sources.size());
+            fs::path last_parent;
+            size_t last_root = SIZE_MAX;
+            for (auto index : inputs.review.sources)
+            {
+                inventory_detail::check(limits, until);
+                auto const& plot = inputs.inventory.plots.at(size_t(index));
+                auto const& root = inputs.inventory.roots.at(plot.root);
+                auto const parent = (file_io::native_path(root.path) / inventory_detail::relative(plot.relative_path)).parent_path();
+                if (last_root != plot.root || last_parent != parent)
+                    check_replot_retirement_support(root, parent);
+                last_parent = parent; last_root = plot.root;
+            }
+        }
         // A saved in-progress engine owns physical scratch grants and output
         // allocation. Its exact recovery is admitted below the private journal
         // gate; a fresh-grant forecast must not replace that saved ownership.
@@ -14203,12 +14232,29 @@ StatusDiagnosis farming_status_diagnosis(std::string const& state, std::string c
 struct StatusComputeObservation
 {
     StatusDiagnosis diagnosis;
+    std::string scope = "machine-settings", generation = "any";
     bool complete = true;
 #if defined(XCHPLOT2_GROUP_COMMANDS) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     std::optional<pos2gpu::ComputeInspection> live;
 #endif
 };
-StatusComputeObservation inspect_status_compute(Arguments const& args, std::chrono::steady_clock::time_point deadline)
+struct ActiveJobCompute
+{
+    std::set<uint64_t> processes;
+    std::optional<group_grow::DashboardFeed::Compute> selection;
+    bool unknown = false;
+    void observe(std::string const& job, group_grow::FarmingOwnerHealth const& owner)
+    {
+        if (unknown || !owner.lock_held || owner.last_state == "stopped") return;
+        if (!owner.local_process_proven || !owner.heartbeat_current) { unknown = true; return; }
+        if (!processes.insert(owner.local_pid).second) return;
+        auto scope = processes.size() <= 16 ? group_grow::DashboardFeed::read_compute(job, owner) : std::nullopt;
+        if (!scope || (selection && *selection != *scope)) unknown = true;
+        else selection = std::move(scope);
+    }
+};
+StatusComputeObservation inspect_status_compute(Arguments const& args, std::chrono::steady_clock::time_point deadline,
+    ActiveJobCompute const& active = {})
 {
     StatusComputeObservation result;
     result.diagnosis.status = "not-queried";
@@ -14218,12 +14264,54 @@ StatusComputeObservation inspect_status_compute(Arguments const& args, std::chro
     result.diagnosis.next = "use status --live for a bounded authenticated compute observation";
     if (!args.status_live) return result;
 #if defined(XCHPLOT2_GROUP_COMMANDS) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-    result.live = pos2gpu::inspect_group_compute(args, deadline); check_cancel(args);
+    auto query = args;
+    std::string hosted;
+    auto const broker = args.compute_settings.find("--compute-broker");
+    bool const requested_route = broker != args.compute_settings.end();
+    bool const requested_directory = args.compute_settings.contains("--compute-directory");
+    if (active.selection && !active.unknown)
+    {
+        auto const& job = *active.selection;
+        query.backend_set = true; query.backend = job.backend;
+        result.generation = job.backend == "gpu" || job.backend == "cpu" ? job.backend : "any";
+        bool const override = (requested_directory && query.pool_directory != job.directory) ||
+            (requested_route && (!job.pinned || broker->second != job.broker)) || query.compute_mode == "off";
+        result.scope = override ? "status-override" : "active-job";
+        if (!requested_directory) query.pool_directory = job.directory;
+        if (!override)
+        {
+            query.local_compute = job.private_devices;
+            if (!job.pooled) { query.compute_mode = "off"; query.local_compute = false; }
+            else if (job.directory.empty())
+            {
+                result.complete = false; result.diagnosis.status = "unavailable";
+                result.diagnosis.condition = "the active coordinator uses explicit TLS credentials";
+                result.diagnosis.evidence = "current local coordinator selection";
+                result.diagnosis.next = "inspect its broker using a matching enrollment and --compute-directory";
+                return result;
+            }
+            else if (job.pinned)
+            { query.pool_broker = job.broker; query.compute_settings["--compute-broker"] = job.broker; }
+            else hosted = job.broker;
+        }
+    }
+    else if (requested_route || requested_directory) result.scope = "status-override";
+    result.live = pos2gpu::inspect_group_compute(query, deadline, hosted); check_cancel(args);
     auto const& live = *result.live;
     result.complete = live.complete; result.diagnosis.status = live.status;
     result.diagnosis.blocking = live.blocking; result.diagnosis.condition = live.reason;
     result.diagnosis.evidence = live.brokers ? "worker registries from the selected authenticated brokers" :
         "selected local compute settings; no authenticated broker registry was observed";
+    if (result.scope == "active-job") result.diagnosis.evidence += "; current local coordinator selection";
+    else
+    {
+        result.diagnosis.evidence += result.scope == "status-override" ? "; status command selection" : "; machine compute settings";
+        if (active.unknown || active.selection)
+        {
+            result.diagnosis.evidence += "; this observation does not establish the running job's compute availability";
+            result.diagnosis.blocking = false;
+        }
+    }
     if (live.direct_workers) result.diagnosis.evidence += "; workers also answered authenticated direct discovery queries";
     result.diagnosis.unknowns = live.unknowns; result.diagnosis.next = live.next_action;
 #else
@@ -14265,6 +14353,11 @@ void print_status_compute(std::ostream& out, StatusComputeObservation const& val
 {
     if (json) { out << "{\"diagnosis\":"; print_status_diagnosis(out, value.diagnosis, true); }
     else { out << "Compute "; print_status_diagnosis(out, value.diagnosis, false); }
+    if (value.diagnosis.status != "not-queried")
+    {
+        if (json) out << ",\"scope\":" << json_string(value.scope) << ",\"generation_backend\":" << json_string(value.generation);
+        else out << "  Compute observation: " << value.scope << "   generation: " << value.generation << '\n';
+    }
 #if defined(XCHPLOT2_GROUP_COMMANDS) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     if (value.live)
     {
@@ -14745,7 +14838,9 @@ int print_farming_status_once(Arguments args)
             "inspect the update observation error and retry status before changing the saved policy";
     }
     auto compute_args = args; compute_args.max_ram = observation_memory;
-    auto compute = inspect_status_compute(compute_args, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.status_timeout_ms));
+    ActiveJobCompute active_compute;
+    if (args.status_live) for (auto const& destination : destinations) active_compute.observe(state.job_id, destination.owner);
+    auto compute = inspect_status_compute(compute_args, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.status_timeout_ms), active_compute);
     incomplete = incomplete || !compute.complete;
     if (args.status_live && !diagnosis.blocking && (compute.diagnosis.blocking || !compute.complete)) diagnosis = compute.diagnosis;
     else if (args.status_live) diagnosis.unknowns = compute.diagnosis.unknowns + "; ordinary farming services are not inspected by farm status";
@@ -20646,6 +20741,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         auto controls = farming_control_view(saved.present ? saved.state.farm : review.farm, {});
         std::string coordinator_activity = "not-recorded", coordinator_status = "not-recorded";
         std::optional<FarmingOwnerHealth> local_owner;
+        ActiveJobCompute active_compute;
         if (saved.present)
         {
             auto const policy = replot_control_policy(saved.state.farm);
@@ -20661,6 +20757,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 try { if (saved.replicas[lane].available) owner = observe_farming_owner(*saved.replicas[lane].metadata, policy, lane, args.max_ram); else owner.status = "unavailable"; }
                 catch (std::exception const&) { owner.status = "unavailable"; }
                 if (args.dashboard && owner.local_process_proven && !local_owner) local_owner = owner;
+                if (args.status_live) active_compute.observe(review.farm.job_id, owner);
                 if (owner.lock_held && owner.heartbeat_current) { coordinator_activity = owner.last_state; coordinator_status = owner.status; }
                 else if (coordinator_status == "not-recorded" && owner.status != "not-recorded") { coordinator_activity = owner.last_state; coordinator_status = owner.status; }
                 if (lane) owners << ',';
@@ -20678,6 +20775,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 auto const policy = replot_authority_owner_policy(saved.state.farm, file_io::native_path(saved.state.authority_directory));
                 auto const owner = observe_farming_owner(*saved.authority->metadata, policy, 0, args.max_ram);
                 if (args.dashboard && owner.local_process_proven) local_owner = owner;
+                if (args.status_live) active_compute.observe(review.farm.job_id, owner);
                 if (owner.lock_held && owner.heartbeat_current) { coordinator_activity = owner.last_state; coordinator_status = owner.status; }
             }
             catch (std::exception const&) { coordinator_status = "controller-observation-unavailable"; }
@@ -20764,7 +20862,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         auto compute_args = args;
         require(inputs.memory_bytes < args.max_ram, "live status has no retained inspection memory allowance");
         compute_args.max_ram = (args.max_ram - inputs.memory_bytes) / 8;
-        auto compute = inspect_status_compute(compute_args, live_deadline);
+        auto compute = inspect_status_compute(compute_args, live_deadline, active_compute);
         bool const live_complete = !args.status_live || (services.complete && compute.complete);
         if (args.status_live)
         {
@@ -22429,6 +22527,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         bind_replot_compute(effective, replot_resources(inputs));
         if (effective.automatic_compute)
             effective.compute_session = std::make_shared<pos2gpu::ComputeSession>(effective);
+        migration_progress.observe_compute(effective);
     }
 #endif
     TargetServiceExpectation service; service.farmer_public_key = group_tools::hex(keys.farmer);
@@ -23597,7 +23696,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             bool const active = progress.state == ReplotRetirement::active;
             if (active) recheck_replot_source(args, root, plot);
             progress.directory_binding = bind_replot_retirement(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args));
-            if (!journal.state.bound_retirements) persist([](auto& state) { state.bound_retirements = state.recorded_unlinks = true; });
+            if (!journal.state.bound_retirements) persist([](auto& state)
+            { state.bound_retirements = true; state.unlink_protocol = ReplotUnlink::last_link; });
             progress.state = ReplotRetirement::claim_intent;
             if (active) progress.predelete = predelete;
             save_progress(progress);
@@ -23609,6 +23709,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         }
         bool const intent = progress.state == ReplotRetirement::claim_intent;
         auto location = check_replot_retirement_directories(root, plot, review.farm.job_id, source_index, progress);
+        if (journal.state.unlink_protocol != ReplotUnlink::last_link)
+            persist([](auto& state) { state.unlink_protocol = ReplotUnlink::last_link; });
         if (intent || !replot_claim_missing(root, plot, review.farm.job_id, source_index))
         {
             file_io::Stat held{};
@@ -23623,14 +23725,12 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 save_progress(progress);
                 grow_failpoint("replot-retirement-claimed");
             }
-            if (!journal.state.recorded_unlinks) persist([](auto& state) { state.recorded_unlinks = true; });
             unlink_replot_claim(root, plot, review.farm.job_id, source_index, progress.directory_binding, replot_inventory_limits(args), authorize, check_replacement);
-            location.receipt = true;
         }
-        require(location.receipt || progress.unlink_observed, "cannot credit a missing retirement claim without a recorded unlink");
-        confirm_replot_retirement(root, plot, review.farm.job_id, source_index, progress.directory_binding, progress.unlink_observed);
-        if (!progress.unlink_observed) { progress.unlink_observed = true; save_progress(progress); }
+        confirm_replot_retirement(root, plot, review.farm.job_id, source_index, progress.directory_binding, progress.unlink);
+        if (progress.unlink != ReplotUnlink::last_link) { progress.unlink = ReplotUnlink::last_link; save_progress(progress); }
         clear_replot_removal_receipt(root, plot, review.farm.job_id, source_index, progress.directory_binding);
+        grow_failpoint("replot-removal-cleaned");
         save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress.predelete});
         record_retired(source_index);
     };

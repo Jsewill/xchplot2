@@ -39,7 +39,7 @@ private:
 class AdditionalPlottingPools
 {
 public:
-    enum class Use { Plotting, JobInspection, AllEnrollments };
+    enum class Use { Plotting, JobInspection, ComputeStatus };
     explicit AdditionalPlottingPools(std::filesystem::path directory, Use = Use::Plotting);
     ~AdditionalPlottingPools();
     std::vector<group_grow::pool::OwnerBrokerRoute> brokers(std::vector<group_grow::pool::OwnerBrokerRoute>* direct_workers = nullptr);
@@ -90,7 +90,8 @@ struct ComputeInspection
 // authenticated worker registrations and admission intent. No owner session,
 // lease, service, saved-policy import or compute executor is created. The
 // caller shares one deadline with any other live diagnostics.
-ComputeInspection inspect_group_compute(GroupOptions const&, std::chrono::steady_clock::time_point deadline);
+ComputeInspection inspect_group_compute(GroupOptions const&, std::chrono::steady_clock::time_point deadline,
+    std::string const& hosted_broker = {});
 // Probe selected brokers off the construction path. A temporary owner requests
 // capacity hints for the pending member shapes without acquiring a lease.
 bool selected_plotting_worker_available(GroupOptions const&, std::set<std::pair<uint8_t, uint8_t>> shapes);
@@ -118,6 +119,7 @@ public:
     void offer_local(group_grow::WorkerConfig);
     std::shared_ptr<group_grow::WorkerService> local_worker() const;
     std::vector<group_grow::pool::OwnerBrokerRoute> owner_brokers() const;
+    bool hosts_broker() const;
     std::unique_ptr<PoolPairings> pairing_authority() const;
     // Total partition, including service baseline, only while this session
     // owns the worker identity and its startup/live allocations.

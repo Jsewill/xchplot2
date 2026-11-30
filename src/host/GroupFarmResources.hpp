@@ -491,16 +491,17 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
     require(request.standing_gpu_bytes == (request.backend == "gpu" && !request.compute_enabled ? n.standing_gpu_bytes : 0) &&
             (profile.adaptive || request.backend != "gpu" || request.compute_enabled || request.standing_gpu_bytes),
             "GPU migration requires a reviewed standing native GPU residency bound");
-    auto mappings = [&](std::vector<std::string> const& actual, std::vector<std::string> const& saved)
+    auto mappings = [&](std::vector<std::string> const& actual, std::vector<std::string> const& saved, char const* mismatch)
     {
         require(actual.size() <= max_resources && saved.size() <= max_resources, "too many native physical mappings");
         std::set<size_t> expected, observed;
         for (auto const& id : saved) expected.insert(graph.find(id));
         for (auto const& id : actual) observed.insert(graph.find(id));
-        require(expected == observed, "native physical output or scratch mapping differs from resource envelope");
+        require(expected == observed, mismatch);
     };
-    mappings(request.output_resources, n.output_resources); mappings(request.scratch_resources, n.scratch_resources);
-    mappings(request.source_resources, n.source_resources);
+    mappings(request.output_resources, n.output_resources, "native physical output mapping differs from resource envelope");
+    mappings(request.scratch_resources, n.scratch_resources, "native physical scratch mapping differs from resource envelope");
+    mappings(request.source_resources, n.source_resources, "native physical source mapping differs from resource envelope");
     std::optional<size_t> selected_gpu, selected_vram;
     if (request.gpu_bytes || request.verification_gpu_bytes || request.standing_gpu_bytes)
     {
@@ -2503,18 +2504,6 @@ inline std::optional<uint64_t> proof_cpu_ns(SupervisedProcess const& process)
         value.tv_sec < 0 || value.tv_nsec < 0 || value.tv_nsec >= 1000000000) return {};
     return add(multiply(uint64_t(value.tv_sec), 1000000000), uint64_t(value.tv_nsec));
 }
-inline std::optional<uint64_t> kib_field(std::string const& path, std::string_view field)
-{
-    std::ifstream input(path); if (!input) return {};
-    auto const text = profile_detail::read_text(input, 65536); std::istringstream lines(text); std::string line;
-    while (std::getline(lines, line)) if (line.starts_with(field))
-    {
-        std::istringstream fields(line.substr(field.size())); uint64_t value; std::string unit, extra;
-        if (fields >> value >> unit && unit == "kB" && !(fields >> extra)) return multiply(value, 1024);
-        return {};
-    }
-    return {};
-}
 #endif
 } // namespace resource_detail
 
@@ -2559,7 +2548,7 @@ public:
         auto const child_before = proof ? private_working_set(proof->handle) : std::optional<uint64_t>{};
         auto const memory = profile_detail::memory_bound();
         host_capacity_ = memory.capacity;
-        if (host_capacity_) available = memory.available;
+        if (memory.observed) available = memory.available;
         if (active || observe_parent_memory)
         {
             auto const private_after = private_working_set();
@@ -2604,19 +2593,19 @@ public:
 #elif defined(__linux__)
         // Bracket the available-memory observation. Credit only private
         // anonymous pages observed at both sides, never file RSS/page cache.
-        auto const anon_before = active || observe_parent_memory ? kib_field("/proc/self/status", "RssAnon:") : std::optional<uint64_t>{};
+        auto const anon_before = active || observe_parent_memory ? profile_detail::linux_status_bytes("/proc/self/status", "RssAnon:") : std::optional<uint64_t>{};
         auto const child_path = proof ? "/proc/" + std::to_string(proof->pid) + "/status" : std::string{};
-        auto const child_before = proof ? kib_field(child_path, "RssAnon:") : std::optional<uint64_t>{};
+        auto const child_before = proof ? profile_detail::linux_status_bytes(child_path, "RssAnon:") : std::optional<uint64_t>{};
         auto const memory = profile_detail::memory_bound();
         available = memory.available; host_capacity_ = memory.capacity;
         if (active || observe_parent_memory)
         {
-            auto const anon_after = kib_field("/proc/self/status", "RssAnon:");
+            auto const anon_after = profile_detail::linux_status_bytes("/proc/self/status", "RssAnon:");
             if (anon_before && anon_after) own_anon_ = std::min(*anon_before, *anon_after);
         }
         if (proof)
         {
-            auto const child_after = kib_field(child_path, "RssAnon:");
+            auto const child_after = profile_detail::linux_status_bytes(child_path, "RssAnon:");
             if (!child_before || !child_after) throw ProcessObservationUnavailable();
             child_anon_ = std::min(*child_before, *child_after);
         }

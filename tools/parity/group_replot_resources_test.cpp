@@ -296,17 +296,34 @@ int main() try
                     "pending active and queued directory bindings did not survive restart");
                 rejects([&] { (void)advance(bound, [&](auto& state) { state.retirements[0].directory_binding = first; }); },
                     "active intent rebound the directories before rename");
-                auto recorded = advance(bound, [](auto& state) { state.recorded_unlinks = true; });
+                auto recorded = advance(bound, [](auto& state) { state.unlink_protocol = ReplotUnlink::replacement; });
                 rejects([&] { (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; }); },
                     "queued claim credited an unlink absent from its journal");
-                rejects([&] { (void)advance(recorded, [](auto& state) { state.retirements[0].unlink_observed = true; }); },
+                rejects([&] { (void)advance(recorded, [](auto& state) { state.retirements[0].unlink = ReplotUnlink::replacement; }); },
                     "unmoved source acquired unlink evidence");
-                recorded = advance(recorded, [](auto& state) { state.queued[0].retirements[0].unlink_observed = true; });
+                recorded = advance(recorded, [](auto& state) { state.queued[0].retirements[0].unlink = ReplotUnlink::replacement; });
                 auto const witnessed = replot_journal_text(recorded);
                 recorded = parse_replot_journal(witnessed, 64 * mib);
                 require(witnessed.starts_with("ordinary-group-replot-journal-v8\n") && replot_journal_text(recorded) == witnessed &&
-                    recorded.queued[0].retirements[0].unlink_observed, "queued unlink observation did not survive restart");
+                    recorded.queued[0].retirements[0].unlink == ReplotUnlink::replacement, "legacy queued replacement observation did not survive restart");
                 (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; });
+                // A v8 coordinator may have issued weak observations in both lanes.
+                recorded = advance(recorded, [](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
+                recorded = advance(recorded, [](auto& state) { state.retirements[0].unlink = ReplotUnlink::replacement; });
+                rejects([&] { (void)advance(recorded, [](auto& state) {
+                    state.unlink_protocol = ReplotUnlink::last_link;
+                    state.queued[0].retirements[0].unlink = ReplotUnlink::last_link;
+                }); }, "upgrading the journal silently converted a pending replacement into last-link evidence");
+                recorded = advance(recorded, [](auto& state) { state.unlink_protocol = ReplotUnlink::last_link; });
+                recorded = advance(recorded, [](auto& state) { state.retirements[0].unlink = ReplotUnlink::last_link; });
+                auto const attested = replot_journal_text(recorded);
+                recorded = parse_replot_journal(attested, 64 * mib);
+                require(attested.starts_with("ordinary-group-replot-journal-v9\n") && attested == replot_journal_text(recorded) &&
+                    recorded.retirements[0].unlink == ReplotUnlink::last_link && recorded.queued[0].retirements[0].unlink == ReplotUnlink::replacement,
+                    "last-link attestation changed another candidate's historical evidence");
+                rejects([&] { (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; }); },
+                    "a historical replacement retired another pending source after protocol upgrade");
+                (void)advance(recorded, [](auto& state) { state.retirements[0] = {ReplotRetirement::retired, true}; });
                 bound = advance(bound, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; });
                 bound = advance(bound, [](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
                 bound = advance(bound, [](auto& state) { state.retirements[0] = {ReplotRetirement::retired, true}; });

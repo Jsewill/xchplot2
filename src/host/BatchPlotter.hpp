@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -318,13 +319,13 @@ void validate_batch_entry(BatchEntry const& entry);
 void validate_batch_output_name(std::string const& name);
 void check_unique_batch_outputs(std::vector<BatchEntry> const& entries);
 std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job = nullptr,
-    std::string* seed_owner = nullptr);
+    std::optional<std::string>* seed_owner = nullptr);
 // Automatic discovery ignores other users' private manifests.
-std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::string& seed_owner);
+std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::optional<std::string>& seed_owner);
 // Publish a job manifest before plotting (owner-only on POSIX). Never replaces a
 // different job; an identical existing manifest is safe to reuse.
 void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries,
-    std::string const& seed_owner = {});
+    std::optional<std::string> const& seed_owner = {});
 
 // Run the staggered pipeline. Producer/consumer share a queue of depth 1.
 // The first plot pays the full GPU+FSE cost; subsequent plots overlap.

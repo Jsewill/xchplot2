@@ -265,6 +265,8 @@ struct WorkerConfig
 };
 
 enum class WorkerControl : uint8_t { Pause = 1, Drain, Resume };
+enum class WorkerHold : uint8_t { Unknown, Operator, Farming, Idle, Resources, Leaving };
+char const* worker_hold_name(WorkerHold);
 struct WorkerStatus
 {
     std::string identity, node_id, instance;
@@ -281,6 +283,7 @@ struct WorkerStatus
     std::string gpu_recovery;
     pool::WorkerHardware hardware;
     std::optional<bool> farming_pressure, waiting_for_idle;
+    WorkerHold hold = WorkerHold::Unknown;
 };
 struct WorkerTaskAdmission
 {

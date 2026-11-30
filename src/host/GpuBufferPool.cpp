@@ -51,10 +51,6 @@ namespace pos2gpu {
 namespace {
 
 
-// Allocate `bytes` of device memory on `q` and check for null. The cap-and-
-// throw helpers in GpuPipeline.cu are streaming-pipeline specific; the pool
-// just allocates worst-case sizes once at construction so a one-line wrap
-// suffices.
 // Format a byte count as "<N> bytes (<N.NN> MB)" for diagnostics. The
 // raw byte count surfaces sub-MiB requests that would otherwise round
 // to "0 MB"; the MB form keeps human readability for the > 1 MiB case.
@@ -66,60 +62,16 @@ inline std::string fmt_alloc_bytes(size_t bytes)
     return std::string(buf);
 }
 
-// AdaptiveCpp's CUDA allocator throws sycl::exception on cudaMalloc
-// failure (e.g. "cuda_allocator: cudaMalloc() failed (error code =
-// CUDA:2)" for cudaErrorMemoryAllocation). Older / non-CUDA backends
-// may instead return nullptr. Cover both paths with one diagnostic
-// shape so callers see "sycl::malloc_device(d_pair_a, 4690 MB) failed:
-// <underlying>" regardless of which branch fired. This also catches
-// the throw synchronously so the async error handler doesn't log the
-// same CUDA error a second time after caller cleanup.
-inline void* sycl_alloc_device_or_throw(size_t bytes, sycl::queue& q,
-                                        char const* what)
+InsufficientVramError pool_allocation_error(size_t bytes, char const* what,
+                                             std::string const& detail)
 {
-    // Throws InsufficientVramError, NOT a plain runtime_error, so a pool that
-    // does not fit FALLS BACK to the streaming pipeline instead of killing the
-    // run. It used to be fatal, which quietly made the whole graceful-
-    // degradation design conditional on the free-VRAM estimate being right.
-    //
-    // It cannot be right in general. On Level Zero there was no free-memory
-    // query at all until the Sysman probe below, so the picker sized against
-    // the device TOTAL; and even a perfect reading is stale the moment another
-    // process allocates. The estimate steers the choice; the allocation is the
-    // only thing that actually knows. Being wrong has to be survivable rather
-    // than prevented, or every backend without a memory counter is one
-    // compositor away from a fatal run.
-    //
-    // Caveat: only the pool's EAGER buffers get this treatment for free. A
-    // failure in ensure_pair_a() / ensure_pinned() happens mid-plot, past the
-    // point where switching pipelines is possible, and stays an error — just a
-    // better-typed one.
-    auto fail = [&](std::string detail) -> InsufficientVramError {
-        // The driver can also enqueue this allocation error. Deliver it
-        // before trying a smaller tier, preserving any independent fault.
-        sycl_backend::finish_queue(q);
-        clear_worker_allocation_error();
-        check_gpu_output();
-        InsufficientVramError e(
-            std::string("sycl::malloc_device(") + what + ", " +
-            fmt_alloc_bytes(bytes) + ") " + std::move(detail) +
-            ". Likely transient OOM — check for other GPU consumers, or set "
-            "--max-vram lower if VRAM is shared with a "
-            "display/compositor.");
-        e.required_bytes  = bytes;
-        e.from_allocation = true;
-        return e;
-    };
-    void* p = nullptr;
-    try {
-        p = sycl_backend::malloc_device(bytes, q);
-    } catch (sycl::exception const& e) {
-        if (is_gpu_device_loss(e.what()) ||
-            (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) && !is_gpu_allocation_error(e.what()))) throw;
-        throw fail(std::string("failed: ") + e.what());
-    }
-    if (!p) throw fail("returned null (out of device memory)");
-    return p;
+    InsufficientVramError error(
+        std::string("sycl::malloc_device(") + what + ", " + fmt_alloc_bytes(bytes) + ") " + detail +
+        ". Likely transient OOM — check for other GPU consumers, or set "
+        "--max-vram lower if VRAM is shared with a display/compositor.");
+    error.required_bytes = bytes;
+    error.from_allocation = true;
+    return error;
 }
 
 inline void* sycl_alloc_host_or_throw(size_t bytes, sycl::queue& q,
@@ -306,21 +258,23 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
             xs_temp_bytes/1e9, sort_scratch_bytes/1e9, pinned_bytes/1e9);
     }
 
-    // Wrap allocations so a mid-sequence failure (e.g. d_pair_b OOM after
-    // d_storage + d_pair_a have already succeeded) frees the pre-allocated
-    // buffers instead of leaking ~10 GB of device VRAM and ~7 GB of host
-    // pinned memory per failed pool ctor across a batch retry loop.
+    // Streaming can recover a refusal during construction. Attribute the
+    // driver's queued malloc error before any sibling dispatches it.
+    auto allocate = [&](size_t bytes, char const* what) {
+        auto* ptr = sycl_backend::try_device_allocation(q, [&] { return sycl::malloc_device(bytes, q); });
+        if (!ptr) throw pool_allocation_error(bytes, what, "failed (out of device memory)");
+        return ptr;
+    };
     try {
-        d_storage      = sycl_alloc_device_or_throw(storage_bytes,      q, "d_storage");
+        d_storage      = allocate(storage_bytes,      "d_storage");
         // d_pair_a is allocated lazily in ensure_pair_a(), called by
         // run_gpu_pipeline's pool path right after submitting Xs gen
         // — the malloc_device then overlaps with Xs GPU execution.
         // Saves ~400-500 ms on first-plot wall vs eager alloc; batch
         // plots 2+ are unaffected (fast-path pointer lookup).
-        d_pair_b       = sycl_alloc_device_or_throw(pair_b_bytes,       q, "d_pair_b");
-        d_sort_scratch = sycl_alloc_device_or_throw(sort_scratch_bytes, q, "d_sort_scratch");
-        d_counter      = static_cast<uint64_t*>(
-            sycl_alloc_device_or_throw(sizeof(uint64_t),                q, "d_counter"));
+        d_pair_b       = allocate(pair_b_bytes,       "d_pair_b");
+        d_sort_scratch = allocate(sort_scratch_bytes, "d_sort_scratch");
+        d_counter      = static_cast<uint64_t*>(allocate(sizeof(uint64_t), "d_counter"));
         // h_pinned_t3[] is allocated lazily in ensure_pinned(); see
         // the header comment for why. Single-plot runs only ever
         // touch slot 0 so the other two 2.2 GB malloc_host calls
@@ -337,7 +291,21 @@ void* GpuBufferPool::ensure_pair_a()
     std::lock_guard<std::mutex> lk(pair_a_mu_);
     if (d_pair_a) return d_pair_a;
     sycl::queue& q = sycl_backend::queue();
-    d_pair_a = sycl_alloc_device_or_throw(pair_a_bytes, q, "d_pair_a");
+    // Generation is already in flight. A failure here fences its output.
+    std::string detail;
+    try {
+        d_pair_a = sycl_backend::malloc_device(pair_a_bytes, q);
+    } catch (sycl::exception const& e) {
+        if (is_gpu_device_loss(e.what()) ||
+            (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) && !is_gpu_allocation_error(e.what()))) throw;
+        detail = e.what();
+    }
+    if (!d_pair_a) {
+        sycl_backend::finish_queue(q);
+        check_gpu_output();
+        throw pool_allocation_error(pair_a_bytes, "d_pair_a",
+                                    detail.empty() ? "returned null (out of device memory)" : "failed: " + detail);
+    }
     return d_pair_a;
 }
 
@@ -730,6 +698,7 @@ bool hip_query_device_memory(int device_ordinal,
 #endif
     if (!handle) return false;
 
+    using HipMemoryProbe = RuntimeMemoryProbe<int>;
     static HipMemoryProbe const probe{
         reinterpret_cast<decltype(HipMemoryProbe::get_device)>(runtime_symbol(handle, "hipGetDevice")),
         reinterpret_cast<decltype(HipMemoryProbe::set_device)>(runtime_symbol(handle, "hipSetDevice")),
@@ -749,7 +718,7 @@ bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
     auto const memory = group_grow::profile_detail::memory_bound();
     free_bytes = memory.available;
     total_bytes = memory.capacity;
-    return total_bytes != 0;
+    return memory.observed;
 }
 
 }  // namespace

@@ -255,8 +255,10 @@ struct SyclSpillHostOps final : SpillHostOps {
     void* alloc_staging(std::size_t bytes, char const* what) override {
         return s_malloc_host_raw(*stats, bytes, what, *q);
     }
-    void free_staging(void* p) override {
-        s_free_host(*stats, p, *q);
+    void free_staging(void* p, bool partial) noexcept override {
+        auto const owned = stats->host_ptrs.extract(p);
+        release_gpu_memory("spill staging window", owned ? owned.mapped() : 0, &GpuCleanupCharges::host,
+            [&] { sycl::free(pos2gpu::host_guard_disarm(p, "spill staging window"), *q); }, partial);
     }
     // .wait() is load-bearing, not defensive: the queue is out-of-order, and
     // the caller hands this window straight to an I/O thread.

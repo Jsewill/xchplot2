@@ -51,60 +51,15 @@ namespace pos2gpu {
 
 namespace {
 
-// Map a u32 key to a destination shard 0..N-1 such that the buckets
-// are in sort order (items in bucket k all sort before items in
-// bucket k+1). Splits the [0, 2^bits) value-space of the active sort
-// bits into N equal ranges where bits = end_bit - begin_bit.
-//
-// For begin_bit=0, end_bit=32 the active range is the full key. For
-// partial-range sorts (end_bit < 32 or begin_bit > 0) the bucket is
-// computed against the active bits only — the inactive high/low bits
-// don't affect sort order, so they don't affect bucket assignment
-// either.
-std::size_t bucket_of_u32(std::uint32_t key, std::size_t N,
-                          int begin_bit, int end_bit)
+// Receivers overwrite the input arrays before the local sort. Check each
+// destination before allocating its host bounce or writing into any shard.
+void check_receive_capacity(char const* operation, std::size_t shard,
+                            std::uint64_t count, std::uint64_t capacity)
 {
-    int const bits = end_bit - begin_bit;
-    if (bits >= 32) {
-        return (static_cast<std::uint64_t>(key) *
-                static_cast<std::uint64_t>(N)) >> 32;
-    }
-    std::uint32_t const mask  = (1u << bits) - 1u;
-    std::uint32_t const value = (key >> begin_bit) & mask;
-    return (static_cast<std::uint64_t>(value) *
-            static_cast<std::uint64_t>(N)) >> bits;
-}
-
-// u64 analogue. For active-bit ranges <= 32 we work in 32 bits; for
-// > 32 we use the upper 32 bits to define buckets (equivalent to
-// splitting [0, 2^bits) into N ranges, since the upper portion
-// dominates sort order for pos2-chip's u64 sorts).
-std::size_t bucket_of_u64(std::uint64_t key, std::size_t N,
-                          int begin_bit, int end_bit)
-{
-    int const bits = end_bit - begin_bit;
-    if (bits >= 64) {
-        std::uint32_t const hi = static_cast<std::uint32_t>(key >> 32);
-        return (static_cast<std::uint64_t>(hi) *
-                static_cast<std::uint64_t>(N)) >> 32;
-    }
-    if (bits > 32) {
-        // Active range straddles the 32-bit boundary; use the top
-        // (bits - 32) bits relative to begin_bit as the discriminator.
-        // Those bits live at positions [begin_bit + 32, end_bit), so the
-        // right shift is begin_bit + 32 — NOT begin_bit + (bits-32),
-        // which would extract a slice from the middle of the value range
-        // and break the value-range-partition invariant the fragment
-        // phase relies on (concatenating shards in shard-id order has
-        // to produce a globally non-decreasing stream).
-        int const shift = begin_bit + 32;
-        std::uint64_t const hi_mask = (1ull << (bits - 32)) - 1ull;
-        std::uint64_t const value = (key >> shift) & hi_mask;
-        return (value * static_cast<std::uint64_t>(N)) >> (bits - 32);
-    }
-    std::uint64_t const mask  = (1ull << bits) - 1ull;
-    std::uint64_t const value = (key >> begin_bit) & mask;
-    return (value * static_cast<std::uint64_t>(N)) >> bits;
+    if (count > capacity)
+        throw std::runtime_error(std::string(operation) + ": shard " + std::to_string(shard) +
+            " received " + std::to_string(count) + " elements but its out_capacity is only " +
+            std::to_string(capacity));
 }
 
 // Peer staging lasts for one transfer phase. Host bounce and local sort
@@ -142,13 +97,7 @@ using detail::launch_scatter_u32_u64u32;
 using detail::launch_scatter_u64_keys;
 using detail::exclusive_scan_u32;
 
-namespace {
-
-// (Peer-path bucket_of_u32_dev / bucket_of_u64_dev / count + scatter
-// kernels live in SortDistributedPeer.cpp; the using-decls above
-// expose them in this namespace.)
-[[maybe_unused]] inline void _peer_split_marker() {}
-} // namespace
+using detail::sort_bucket;
 
 void launch_sort_pairs_u32_u32_distributed(
     void* d_temp_storage,
@@ -168,6 +117,7 @@ void launch_sort_pairs_u32_u32_distributed(
         // Fast path: delegate to single-shard sort. Output count equals
         // input count by definition (no scatter, no bucket split).
         DistributedSortPairsShard& s = shards[0];
+        if (d_temp_storage) check_receive_capacity(__func__, 0, s.count, s.out_capacity);
         launch_sort_pairs_u32_u32(
             d_temp_storage, temp_bytes,
             s.keys_in, s.keys_out, s.vals_in, s.vals_out,
@@ -265,6 +215,7 @@ void launch_sort_pairs_u32_u32_distributed(
             for (std::size_t s = 0; s < N; ++s) {
                 recv_count[d] += h_counts[s][d];
             }
+            check_receive_capacity(__func__, d, recv_count[d], shards[d].out_capacity);
         }
 
         // Per (src, dst): D2D memcpy from source's per-d staging
@@ -272,14 +223,6 @@ void launch_sort_pairs_u32_u32_distributed(
         // keys_in/vals_in at the dst-running offset for source s.
         for (std::size_t d = 0; d < N; ++d) {
             DistributedSortPairsShard& sd = shards[d];
-            if (recv_count[d] > sd.out_capacity) {
-                throw std::runtime_error(std::string(
-                    "launch_sort_pairs_u32_u32_distributed[Peer]: shard ")
-                    + std::to_string(d) + " received "
-                    + std::to_string(recv_count[d])
-                    + " elements but its out_capacity is only "
-                    + std::to_string(sd.out_capacity));
-            }
             sd.out_count = recv_count[d];
 
             std::uint32_t recv_off = 0;
@@ -369,7 +312,7 @@ void launch_sort_pairs_u32_u32_distributed(
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
                 auto* counts_s = counts_src_dst[s].data();
                 for (std::size_t i = 0; i < c; ++i) {
-                    std::size_t const d = bucket_of_u32(
+                    std::size_t const d = sort_bucket(
                         host_keys[s][i], N, begin_bit, end_bit);
                     ++counts_s[d];
                 }
@@ -388,6 +331,7 @@ void launch_sort_pairs_u32_u32_distributed(
             off += counts_src_dst[s][d];
         }
         recv_count[d] = off;
+        check_receive_capacity(__func__, d, off, shards[d].out_capacity);
     }
 
     // Allocate per-receiver pinned recv buffers (worst case is the
@@ -412,7 +356,7 @@ void launch_sort_pairs_u32_u32_distributed(
                 for (std::size_t i = 0; i < c; ++i) {
                     std::uint32_t const k = host_keys[s][i];
                     std::uint32_t const v = host_vals[s][i];
-                    std::size_t const d = bucket_of_u32(k, N, begin_bit, end_bit);
+                    std::size_t const d = sort_bucket(k, N, begin_bit, end_bit);
                     std::size_t const idx = dest_offset[s][d]++;
                     recv_keys[d][idx] = k;
                     recv_vals[d][idx] = v;
@@ -431,7 +375,7 @@ void launch_sort_pairs_u32_u32_distributed(
     // ---- Steps 3 & 4 (parallelised across receivers) -----------------
     // Old: for d=0..N-1 { H2D; wait; sort; wait; free }
     //   → only one GPU active at a time during the slowest step (sort).
-    // New: capacity check + scratch sizing (CPU); then parallel H2D
+    // New: scratch sizing (CPU); then parallel H2D
     //   submission + global drain; then parallel sort submission +
     //   global drain; then per-shard scratch free.
     // The two global drains preserve the H2D-before-sort ordering on
@@ -440,16 +384,6 @@ void launch_sort_pairs_u32_u32_distributed(
     for (std::size_t d = 0; d < N; ++d) {
         DistributedSortPairsShard& sd = shards[d];
         std::size_t const cd = recv_count[d];
-        if (cd > sd.out_capacity) {
-            throw std::runtime_error(std::string(
-                "launch_sort_pairs_u32_u32_distributed: shard ")
-                + std::to_string(d) + " received " + std::to_string(cd)
-                + " elements but its out_capacity is only "
-                + std::to_string(sd.out_capacity)
-                + ". Sizing must allow each shard to receive up to "
-                "the total input count in the worst case (skewed input "
-                "distribution).");
-        }
         sd.out_count = cd;
         if (cd == 0) continue;
         launch_sort_pairs_u32_u32(
@@ -513,6 +447,7 @@ void launch_sort_keys_u64_distributed(
 
     if (shards.size() == 1) {
         DistributedSortKeysU64Shard& s = shards[0];
+        if (d_temp_storage) check_receive_capacity(__func__, 0, s.count, s.out_capacity);
         launch_sort_keys_u64(
             d_temp_storage, temp_bytes,
             s.keys_in, s.keys_out,
@@ -583,18 +518,11 @@ void launch_sort_keys_u64_distributed(
         std::vector<std::uint64_t> recv_count(N, 0);
         for (std::size_t d = 0; d < N; ++d) {
             for (std::size_t s = 0; s < N; ++s) recv_count[d] += h_counts[s][d];
+            check_receive_capacity(__func__, d, recv_count[d], shards[d].out_capacity);
         }
 
         for (std::size_t d = 0; d < N; ++d) {
             DistributedSortKeysU64Shard& sd = shards[d];
-            if (recv_count[d] > sd.out_capacity) {
-                throw std::runtime_error(std::string(
-                    "launch_sort_keys_u64_distributed[Peer]: shard ")
-                    + std::to_string(d) + " received "
-                    + std::to_string(recv_count[d])
-                    + " elements but out_capacity is "
-                    + std::to_string(sd.out_capacity));
-            }
             sd.out_count = recv_count[d];
 
             std::uint32_t recv_off = 0;
@@ -658,7 +586,7 @@ void launch_sort_keys_u64_distributed(
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
                 auto* counts_s = counts_src_dst[s].data();
                 for (std::size_t i = 0; i < c; ++i) {
-                    std::size_t const d = bucket_of_u64(
+                    std::size_t const d = sort_bucket(
                         host_keys[s][i], N, begin_bit, end_bit);
                     ++counts_s[d];
                 }
@@ -677,6 +605,7 @@ void launch_sort_keys_u64_distributed(
             off += counts_src_dst[s][d];
         }
         recv_count[d] = off;
+        check_receive_capacity(__func__, d, off, shards[d].out_capacity);
     }
 
     std::vector<std::uint64_t*> recv_keys(N, nullptr);
@@ -693,7 +622,7 @@ void launch_sort_keys_u64_distributed(
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
                 for (std::size_t i = 0; i < c; ++i) {
                     std::uint64_t const k = host_keys[s][i];
-                    std::size_t const d = bucket_of_u64(k, N, begin_bit, end_bit);
+                    std::size_t const d = sort_bucket(k, N, begin_bit, end_bit);
                     recv_keys[d][dest_offset[s][d]++] = k;
                 }
             });
@@ -710,13 +639,6 @@ void launch_sort_keys_u64_distributed(
     for (std::size_t d = 0; d < N; ++d) {
         DistributedSortKeysU64Shard& sd = shards[d];
         std::size_t const cd = recv_count[d];
-        if (cd > sd.out_capacity) {
-            throw std::runtime_error(std::string(
-                "launch_sort_keys_u64_distributed: shard ")
-                + std::to_string(d) + " received " + std::to_string(cd)
-                + " elements but its out_capacity is only "
-                + std::to_string(sd.out_capacity));
-        }
         sd.out_count = cd;
         if (cd == 0) continue;
         launch_sort_keys_u64(
@@ -807,6 +729,7 @@ void launch_sort_pairs_u32_u64_distributed(
     // indices. Same temp_bytes contract as the single-shard sort.
     if (shards.size() == 1) {
         DistributedSortPairsU32U64Shard& s = shards[0];
+        if (d_temp_storage) check_receive_capacity(__func__, 0, s.count, s.out_capacity);
         sycl::queue& q = *s.queue;
 
         std::size_t sort_scratch_bytes = 0;
@@ -904,18 +827,11 @@ void launch_sort_pairs_u32_u64_distributed(
         std::vector<std::uint64_t> recv_count(N, 0);
         for (std::size_t d = 0; d < N; ++d) {
             for (std::size_t s = 0; s < N; ++s) recv_count[d] += h_counts[s][d];
+            check_receive_capacity(__func__, d, recv_count[d], shards[d].out_capacity);
         }
 
         for (std::size_t d = 0; d < N; ++d) {
             DistributedSortPairsU32U64Shard& sd = shards[d];
-            if (recv_count[d] > sd.out_capacity) {
-                throw std::runtime_error(std::string(
-                    "launch_sort_pairs_u32_u64_distributed[Peer]: shard ")
-                    + std::to_string(d) + " received "
-                    + std::to_string(recv_count[d])
-                    + " elements but out_capacity is "
-                    + std::to_string(sd.out_capacity));
-            }
             sd.out_count = recv_count[d];
 
             std::uint32_t recv_off = 0;
@@ -995,7 +911,7 @@ void launch_sort_pairs_u32_u64_distributed(
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
                 auto* counts_s = counts_src_dst[s].data();
                 for (std::size_t i = 0; i < c; ++i) {
-                    std::size_t const d = bucket_of_u32(
+                    std::size_t const d = sort_bucket(
                         host_keys[s][i], N, begin_bit, end_bit);
                     ++counts_s[d];
                 }
@@ -1014,6 +930,7 @@ void launch_sort_pairs_u32_u64_distributed(
             off += counts_src_dst[s][d];
         }
         recv_count[d] = off;
+        check_receive_capacity(__func__, d, off, shards[d].out_capacity);
     }
 
     std::vector<std::uint32_t*> recv_keys(N, nullptr);
@@ -1033,7 +950,7 @@ void launch_sort_pairs_u32_u64_distributed(
                 for (std::size_t i = 0; i < c; ++i) {
                     std::uint32_t const k = host_keys[s][i];
                     std::uint64_t const v = host_vals[s][i];
-                    std::size_t const d = bucket_of_u32(k, N, begin_bit, end_bit);
+                    std::size_t const d = sort_bucket(k, N, begin_bit, end_bit);
                     std::size_t const idx = dest_offset[s][d]++;
                     recv_keys[d][idx] = k;
                     recv_vals[d][idx] = v;
@@ -1048,22 +965,13 @@ void launch_sort_pairs_u32_u64_distributed(
         pool.clear_host_slot("ds_host_vals_a");
     }
 
-    // Step 3 & 4 — parallelised across receivers (capacity check + scratch
+    // Step 3 & 4 — parallelised across receivers (scratch
     // sizing first; parallel scratch alloc; parallel H2D submit + global
     // drain; parallel local-sort submit + global drain).
     std::vector<std::size_t> scratch_bytes(N, 0);
     for (std::size_t d = 0; d < N; ++d) {
         DistributedSortPairsU32U64Shard& sd = shards[d];
         std::size_t const cd = recv_count[d];
-        if (cd > sd.out_capacity) {
-            throw std::runtime_error(std::string(
-                "launch_sort_pairs_u32_u64_distributed: shard ")
-                + std::to_string(d) + " received " + std::to_string(cd)
-                + " elements but its out_capacity is only "
-                + std::to_string(sd.out_capacity)
-                + ". Sizing must allow each shard to receive up to the "
-                "total input count in the worst case.");
-        }
         sd.out_count = cd;
         if (cd == 0) continue;
         launch_sort_pairs_u32_u32(
@@ -1158,6 +1066,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
 
     if (shards.size() == 1) {
         DistributedSortPairsU32U64U32Shard& s = shards[0];
+        if (d_temp_storage) check_receive_capacity(__func__, 0, s.count, s.out_capacity);
         sycl::queue& q = *s.queue;
 
         std::size_t sort_scratch_bytes = 0;
@@ -1258,18 +1167,11 @@ void launch_sort_pairs_u32_u64u32_distributed(
         std::vector<std::uint64_t> recv_count(N, 0);
         for (std::size_t d = 0; d < N; ++d) {
             for (std::size_t s = 0; s < N; ++s) recv_count[d] += h_counts[s][d];
+            check_receive_capacity(__func__, d, recv_count[d], shards[d].out_capacity);
         }
 
         for (std::size_t d = 0; d < N; ++d) {
             DistributedSortPairsU32U64U32Shard& sd = shards[d];
-            if (recv_count[d] > sd.out_capacity) {
-                throw std::runtime_error(std::string(
-                    "launch_sort_pairs_u32_u64u32_distributed[Peer]: shard ")
-                    + std::to_string(d) + " received "
-                    + std::to_string(recv_count[d])
-                    + " elements but out_capacity is "
-                    + std::to_string(sd.out_capacity));
-            }
             sd.out_count = recv_count[d];
 
             std::uint32_t recv_off = 0;
@@ -1353,7 +1255,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
                 std::size_t const c = static_cast<std::size_t>(shards[s].count);
                 auto* counts_s = counts_src_dst[s].data();
                 for (std::size_t i = 0; i < c; ++i) {
-                    std::size_t const d = bucket_of_u32(
+                    std::size_t const d = sort_bucket(
                         host_keys[s][i], N, begin_bit, end_bit);
                     ++counts_s[d];
                 }
@@ -1372,6 +1274,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
             off += counts_src_dst[s][d];
         }
         recv_count[d] = off;
+        check_receive_capacity(__func__, d, off, shards[d].out_capacity);
     }
 
     std::vector<std::uint32_t*> recv_keys(N, nullptr);
@@ -1394,7 +1297,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
                     std::uint32_t const k  = host_keys[s][i];
                     std::uint64_t const va = host_va  [s][i];
                     std::uint32_t const vb = host_vb  [s][i];
-                    std::size_t const d = bucket_of_u32(k, N, begin_bit, end_bit);
+                    std::size_t const d = sort_bucket(k, N, begin_bit, end_bit);
                     std::size_t const idx = dest_offset[s][d]++;
                     recv_keys[d][idx] = k;
                     recv_va  [d][idx] = va;
@@ -1416,15 +1319,6 @@ void launch_sort_pairs_u32_u64u32_distributed(
     for (std::size_t d = 0; d < N; ++d) {
         DistributedSortPairsU32U64U32Shard& sd = shards[d];
         std::size_t const cd = recv_count[d];
-        if (cd > sd.out_capacity) {
-            throw std::runtime_error(std::string(
-                "launch_sort_pairs_u32_u64u32_distributed: shard ")
-                + std::to_string(d) + " received " + std::to_string(cd)
-                + " elements but its out_capacity is only "
-                + std::to_string(sd.out_capacity)
-                + ". Sizing must allow each shard to receive up to the "
-                "total input count in the worst case.");
-        }
         sd.out_count = cd;
         if (cd == 0) continue;
         launch_sort_pairs_u32_u32(

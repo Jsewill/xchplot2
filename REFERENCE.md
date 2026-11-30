@@ -67,8 +67,11 @@ plot parameters, count, and output directory must match. The saved job selects
 its plotting engine even if the machine's compute enrollment has changed.
 Devices and memory settings can change. Resuming an unseeded job requires
 its original manifest, whether selected automatically or with `--manifest`.
-A fixed `--seed` can reconstruct missing manifests
-when used with the original storage owner and plotting options.
+A fixed `--seed` can reconstruct missing manifests when used with the
+original storage owner and plotting options. New grouped manifests identify
+whether their seed was local or owner-scoped. An older grouped manifest in a
+shared directory can leave its owner ambiguous. In that case, select the
+original manifest path with `--manifest FILE`.
 An ordinary run without `--resume` starts a new job.
 
 Paths that pass through a directory link or junction followed by `..` use
@@ -813,7 +816,13 @@ xchplot2 status migration.plan --live --harvester local-migration.json --json
 Reports distinguish saved intent, current observations, unavailable checks and
 remaining unknowns, with the affected work and next action. Compute inspection
 checks enrollment expiry and counts compatible accepting workers registered
-with the job's selected brokers. It also reports workers that answered a
+with the job's selected brokers. On a running local fill, the coordinator
+supplies its current enrollment, broker selection and requested generation
+backend. A GPU-only fill counts workers offering GPU generation. JSON reports
+the observation scope as `active-job`, `status-override` or `machine-settings`.
+When the coordinator's selection is unavailable, the report identifies the
+settings used for the observation. Resuming a fill can select different compute.
+Inspection also reports workers that answered a
 direct query after LAN discovery. A worker can answer before registering
 with a dedicated or per-job broker. A worker registered at several brokers
 counts once for each task kind that a compatible route accepts. Inspection
@@ -906,10 +915,11 @@ After the refresh and plot sync finish, confirm the new `group_size` in
 
 `-M`/`--max-host-ram SIZE` bounds modeled construction, producer, transport and
 codec buffers across the job. When omitted, planning and plotting use the
-available host RAM. On Linux this includes cgroup limits and the process's
-remaining virtual address space under `ulimit -v`. Clean,
-inactive file cache that can be reclaimed inside those limits counts toward
-available RAM. Dirty pages and pages awaiting writeback stay charged. On
+available host RAM. On Linux, xchplot2 respects cgroup limits and the remaining
+room under both the process's virtual address space (`ulimit -v`) and data
+segment (`ulimit -d`) limits. Clean, inactive file cache that can be reclaimed
+inside those limits counts toward available RAM. Dirty pages and pages
+awaiting writeback stay charged. On
 Windows the budget includes available commit and the memory limits of the
 process and its immediate job object. xchplot2 carries those limits into
 the workers it launches. If another application starts xchplot2 inside
@@ -2059,13 +2069,26 @@ and `stage-N.building` files with their construction sidecars under
 `.xchplot2-replot-JOB/` artifacts and `.xchplot2-stage-JOB-N.building` paths.
 Source claims remain under `.xchplot2-retire-JOB/` in the source root.
 Farm inventories and migration reviews exclude these private directories.
+Capture a fresh inventory if an older catalog included private records or
+unpublished stages. Only roots containing plot or opaque workloads enter
+source supervision. Empty replacement drives and scratch paths have their
+own resource mappings.
 Before claiming a source, the journal binds its parent and the private claim
 directory to their native filesystem and object identities. Retirement requires
 generation-bearing directory handles on Linux or local NTFS file IDs on
-Windows. To retire a claimed source, the migration moves it into a private
-workspace and atomically replaces it with a marker bound to that source and
-job. Resume uses the surviving source or marker to finish an interrupted
-retirement, including a failed directory sync.
+Windows. Planning checks the selected source roots and parents for that
+support before saving a new migration. To retire a claimed source, the
+migration moves it into a private workspace and atomically replaces it with
+a marker bound to that source and job. It records a separate receipt after
+the pinned source reports zero remaining hard links. Resume can finish from
+the sealed source or the confirmed last-link receipt.
+If interruption leaves only a replacement marker or an older journal's
+replacement observation, retirement credit stays pending. Preserve the
+journal and markers. If a backup hard link survived, move the original inode
+back to the claim path in the error and resume. The active source also lists
+its `claim_path` in `xchplot2 status PLAN --json`. A copy has a different
+native identity. Without the original inode or confirmed last-link evidence,
+the pending retirement requires inspection.
 If either directory moved, restore the original directory to its recorded path.
 An older pending retirement can acquire this binding while the exact reviewed
 source is still at its original name. If the source has already been claimed or
@@ -2630,9 +2653,13 @@ On a worker that also farms, run `xchplot2 compute join --harvester local`.
 `--chia-root DIR` selects its local Chia configuration. The worker holds new
 tasks while its recent lookup p95 reaches half the farming deadline. The
 default deadline is eight seconds and `--farming-deadline-ms N` sets another.
+If the configuration or log appears after startup, monitoring begins at the
+current end of the log. Changes to the selected root's configuration can move
+monitoring to a new local log during the same run.
 Fast zero-eligible challenges are excluded from this pressure estimate.
 Accepted tasks finish. Each broker sees that worker as paused, and the
-worker's foreground output shows the lookup pressure. When the tail recovers
+worker's foreground output shows the lookup pressure. Live status reports the
+reason when the worker can confirm it. When the tail recovers
 or observations expire, the worker returns to its configured admission state.
 
 On Windows and Linux, a compute worker that detects a lost GPU withdraws its
@@ -2727,9 +2754,10 @@ restarted draining worker is drained until explicitly resumed. Controls on
 unmanaged workers using explicit TLS files last only for that process. Status
 reports this distinction. Use `--worker HOST:PORT` to query or control a worker
 when discovery is unavailable. Explicit endpoints select the services to
-query. By default, status checks enrolled plotting pools and the saved
+query. By default, status checks selected plotting pools and the saved
 broker addresses for the worker's selected pool. Worker controls use that
 pool's routes. Both can discover additional addresses when LAN discovery is on.
+Use `compute status --pool ID` to query an inactive enrollment explicitly.
 `--limit` bounds each broker section (default 128, maximum 4096);
 `--timeout-ms` bounds network queries, including hostname resolution
 (default 5000). A timed-out operating system lookup can finish in the
@@ -3080,7 +3108,9 @@ generation tasks.
 Workers may arrive or leave while jobs run. Lost or expired work is retried
 without publishing incomplete results. Available local compute permits
 fallback during broker outages. A storage-only job waits within its task
-deadline, then reports failure while preserving recovery state. Broker
+deadline. If a broker's task table is full, the owner can use another selected
+broker with an eligible worker. A pinned request waits for its broker to
+admit it. Expired requests preserve recovery state. Broker
 restarts fence old leases; plot commits remain on their storage owners.
 Stopping a job also stops any broker and executor it owns. Other local jobs
 can take over the executor and retry unfinished work.

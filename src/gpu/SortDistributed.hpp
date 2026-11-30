@@ -60,8 +60,9 @@ enum class DistributedSortTransport {
 // cross-shard exchange (Phase 2.1+) without taking ownership.
 //
 // Same in/out ping-pong contract as the single-shard sort:
-// keys_in / vals_in are scratch on input — they get clobbered. The
-// result lands in keys_out / vals_out.
+// The exchange receives into keys_in / vals_in, then the local sort
+// writes keys_out / vals_out. out_capacity is the number of received
+// elements that fit in every input and output array on this shard.
 struct DistributedSortPairsShard {
     sycl::queue* queue;
 
@@ -71,7 +72,7 @@ struct DistributedSortPairsShard {
 
     std::uint32_t* keys_out;
     std::uint32_t* vals_out;
-    std::uint64_t  out_capacity;   // max elements this shard's output can hold
+    std::uint64_t  out_capacity;
 
     // Filled by the implementation post-sort:
     std::uint64_t  out_count;      // actual elements placed in this shard's output

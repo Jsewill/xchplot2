@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -467,6 +468,54 @@ bool run_keys_n2(uint32_t seed, uint64_t total, pos2gpu::DistributedSortTranspor
     return ok;
 }
 
+bool run_fragment_boundaries(int begin_bit, int end_bit, pos2gpu::DistributedSortTransport transport)
+{
+    using namespace pos2gpu;
+    constexpr size_t n = 7;
+    auto& q = sycl_backend::queue();
+    std::array<ShardBufferPool, n> buffers;
+    std::vector<DistributedSortKeysU64Shard> shards(n);
+    std::array<std::array<uint64_t, 2>, n> expected;
+    auto const mask = UINT64_MAX >> (64 - (end_bit - begin_bit));
+    // First and last active key of every proportional range, including the
+    // carry at a non-power-of-two boundary. Leave inactive bits set.
+    auto first = [&](size_t s) {
+        return (mask / n) * s + ((mask % n + 1) * s + n - 1) / n;
+    };
+    auto encode = [&](uint64_t key) { return (key << begin_bit) | ~(mask << begin_bit); };
+    for (size_t s = 0; s < n; ++s)
+        expected[s] = {encode(first(s)), encode(s + 1 == n ? mask : first(s + 1) - 1)};
+
+    for (size_t s = 0; s < n; ++s) {
+        buffers[s].attach(&q);
+        auto* in = buffers[s].ensure<uint64_t>("keys in", 2);
+        auto* out = buffers[s].ensure<uint64_t>("keys out", 2);
+        std::array<uint64_t, 2> input{expected[(s + 1) % n][1], expected[(s + 2) % n][0]};
+        q.memcpy(in, input.data(), sizeof(input)).wait();
+        shards[s] = {&q, in, input.size(), out, input.size(), 0, &buffers[s]};
+    }
+    size_t scratch = 0;
+    auto* execute = reinterpret_cast<void*>(uintptr_t{1});
+    // The last shard cannot receive both keys. No destination may have
+    // overwritten the source keys when we retry with its actual capacity.
+    --shards.back().out_capacity;
+    try {
+        launch_sort_keys_u64_distributed(execute, scratch, shards, begin_bit, end_bit, transport);
+        return false;
+    } catch (std::runtime_error const& error) {
+        if (std::string_view(error.what()).find("out_capacity") == std::string_view::npos) throw;
+    }
+    ++shards.back().out_capacity;
+    launch_sort_keys_u64_distributed(execute, scratch, shards, begin_bit, end_bit, transport);
+    for (size_t s = 0; s < n; ++s) {
+        std::array<uint64_t, 2> received;
+        if (shards[s].out_count != received.size()) return false;
+        q.memcpy(received.data(), shards[s].keys_out, sizeof(received)).wait();
+        if (received != expected[s]) return false;
+    }
+    return true;
+}
+
 bool run_wide_retry(pos2gpu::DistributedSortTransport transport, bool xbits)
 {
     using namespace pos2gpu;
@@ -547,6 +596,14 @@ int main()
     }
     all_ok = run_pairs_n2(31u, 16384, Transport::Peer) && all_ok;
     all_ok = run_keys_n2(31u, 16384, Transport::Peer) && all_ok;
+    for (auto transport : {Transport::HostBounce, Transport::Peer}) {
+        for (auto [begin, end] : {std::pair{0, 36}, std::pair{4, 60}, std::pair{0, 64}}) {
+            bool const ok = run_fragment_boundaries(begin, end, transport);
+            std::printf("%s fragment key ranges [%d,%d) peer=%d\n",
+                        ok ? "PASS" : "FAIL", begin, end, transport == Transport::Peer);
+            all_ok = ok && all_ok;
+        }
+    }
     for (auto transport : {Transport::HostBounce, Transport::Peer}) for (bool xbits : {false, true}) {
         bool const ok = run_wide_retry(transport, xbits);
         std::printf("%s wide receiver retry peer=%d xbits=%d\n", ok ? "PASS" : "FAIL", transport == Transport::Peer, xbits);

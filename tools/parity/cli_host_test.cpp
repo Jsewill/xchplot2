@@ -806,13 +806,17 @@ int main(int argc, char** argv)
         std::thread competing([&] { left = save_owner("left"); });
         bool const right = save_owner("right");
         competing.join();
-        std::string winner;
+        std::optional<std::string> winner;
         assert(left != right && pos2gpu::parse_manifest(owner_job, nullptr, &winner) == std::vector{scoped});
-        assert(winner == (left ? "left" : "right") && save_owner(winner) && !save_owner("") && !save_owner(left ? "right" : "left"));
+        assert(winner == (left ? "left" : "right") && save_owner(*winner) && !save_owner("") && !save_owner(left ? "right" : "left"));
         auto const long_job = dir / std::string(250, 'm');
         pos2gpu::write_manifest(group_grow::file_io::path_text(long_job), {scoped}, winner);
         assert(pos2gpu::parse_manifest(group_grow::file_io::path_text(long_job), nullptr, &winner) == std::vector{scoped});
         assert(std::filesystem::remove(pos2gpu::private_storage_path(long_job)));
+        auto const legacy = (dir / "legacy-local.tsv").string();
+        pos2gpu::write_manifest(legacy, {scoped});
+        pos2gpu::write_manifest(legacy, {scoped}, std::string{});
+        assert(pos2gpu::parse_manifest(legacy, nullptr, &winner) == std::vector{scoped} && !winner);
     }
     for (bool grouped : {false, true}) {
         auto output = entry;

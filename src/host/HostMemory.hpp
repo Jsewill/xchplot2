@@ -4,8 +4,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <string_view>
 #ifdef __linux__
 #include <sys/resource.h>
 #endif
@@ -19,7 +22,7 @@
 
 namespace group_grow::profile_detail
 {
-struct HostMemoryBound { uint64_t capacity = 0, available = 0; };
+struct HostMemoryBound { uint64_t capacity = 0, available = 0; bool observed = false; };
 #ifdef _WIN32
 struct WindowsJobMemory
 {
@@ -80,6 +83,26 @@ inline std::optional<uint64_t> linux_address_space_bytes()
     return pages * uint64_t(page);
 }
 
+inline std::optional<uint64_t> linux_status_bytes(std::string const& path, std::string_view field)
+{
+    std::ifstream input(path);
+    std::string key;
+    while (input >> key)
+    {
+        if (key == field)
+        {
+            std::string line, unit, extra;
+            std::getline(input, line);
+            std::istringstream fields(line);
+            uint64_t kib = 0;
+            if (fields >> kib >> unit && unit == "kB" && !(fields >> extra) && kib <= UINT64_MAX / 1024) return kib * 1024;
+            return {};
+        }
+        input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return {};
+}
+
 inline uint64_t clean_inactive_file(std::filesystem::path const& directory, bool unified)
 {
     // The inactive file LRU excludes swap-backed shmem and unevictable pages.
@@ -123,7 +146,7 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
 #ifdef _WIN32
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
     if (!::GlobalMemoryStatusEx(&memory)) return result;
-    result = {memory.ullTotalPhys, memory.ullAvailPhys};
+    result = {memory.ullTotalPhys, memory.ullAvailPhys, true};
     if (!process_limits) return result;
     result.capacity = std::min(result.capacity, uint64_t(memory.ullTotalPageFile));
     result.available = std::min({result.capacity, result.available, uint64_t(memory.ullAvailPageFile),
@@ -154,20 +177,26 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
         }
         if (result.capacity && result.available) break;
     }
+    result.observed = result.capacity != 0;
     if (!process_limits) return result;
     visit_cgroup_ancestors("memory", [&](auto const& directory, bool unified) {
         tighten_memory_bound(result, directory, unified);
     });
-    struct rlimit address_space{};
-    if (::getrlimit(RLIMIT_AS, &address_space)) { result.available = 0; return result; }
-    if (address_space.rlim_cur != RLIM_INFINITY)
-    {
-        // File mappings and reserved virtual pages also count against RLIMIT_AS.
-        auto const limit = uint64_t(address_space.rlim_cur);
+    auto apply_process_limit = [&](auto resource, auto usage) {
+        struct rlimit bound{};
+        if (::getrlimit(resource, &bound)) { result.available = 0; return; }
+        if (bound.rlim_cur == RLIM_INFINITY) return;
+        long const page = ::sysconf(_SC_PAGESIZE);
+        if (page <= 0) { result.available = 0; return; }
+        auto const limit = uint64_t(bound.rlim_cur) - uint64_t(bound.rlim_cur) % uint64_t(page);
         result.capacity = std::min(result.capacity, limit);
-        auto const mapped = linux_address_space_bytes().value_or(limit);
-        result.available = std::min(result.available, limit - std::min(limit, mapped));
-    }
+        auto const used = usage().value_or(limit);
+        result.available = std::min(result.available, limit - std::min(limit, used));
+    };
+    // RLIMIT_AS charges every mapping. RLIMIT_DATA charges the process's
+    // writable private data mappings, including plot buffers before first touch.
+    apply_process_limit(RLIMIT_AS, linux_address_space_bytes);
+    apply_process_limit(RLIMIT_DATA, [] { return linux_status_bytes("/proc/self/status", "VmData:"); });
 #endif
     return result;
 }

@@ -448,7 +448,7 @@ template<class Select, class Visit> void for_each_entry(fs::path const& director
         auto const entry = directory / name;
         auto const kind = farm_metadata_detail::group_work_kind(entry, true);
         if (kind == farm_metadata_detail::GroupWork::staging || kind == farm_metadata_detail::GroupWork::retirement) return;
-        if (kind == farm_metadata_detail::GroupWork::none) { visit(entry, entry); return; }
+        if (kind != farm_metadata_detail::GroupWork::index) { visit(entry, entry); return; }
         auto scan = [&](fs::path const& key) {
             auto const target = directory / key;
             if ((single.empty() || !same_entry(entry / key, entry / single.filename())) && !select(target)) return;

@@ -174,6 +174,11 @@ struct AdditionalPlottingPools::Impl
     std::vector<pool::PoolIdentity> members;
     std::vector<pool::PoolEnrollmentIssue> issues;
     std::map<std::vector<std::string>, std::unique_ptr<pool::ComputeDiscovery>> browsers;
+    bool selected(pool::PoolIdentity const& member) const
+    {
+        return member.defaults.plotting_source ||
+            (use == Use::ComputeStatus && primary && member.pool_id == primary->defaults.worker_pool);
+    }
     pool::ComputeDiscovery& browser(std::vector<std::string> const& interfaces)
     {
         auto found = browsers.find(interfaces);
@@ -197,12 +202,13 @@ struct AdditionalPlottingPools::Impl
         issues.clear();
         try { primary = pool::load_pool(directory); }
         catch (std::exception const& e) { primary.reset(); issues.push_back({{}, e.what()}); }
-        try { members = use == Use::AllEnrollments ? pool::additional_enrollments(directory, issues) : pool::additional_plotting_pools(directory, issues); }
+        try { members = use == Use::ComputeStatus ? pool::additional_enrollments(directory, issues) : pool::additional_plotting_pools(directory, issues); }
         catch (std::exception const& e) { members.clear(); issues.push_back({{}, e.what()}); }
         stamp = modified;
         std::set<std::vector<std::string>> needed;
         for (auto const& member : members)
         {
+            if (!selected(member)) continue;
             if (member.certificate_expired || member.authority_expired)
             { issues.push_back({member.pool_id, "expired compute enrollment"}); continue; }
             if (!member.defaults.discovery) continue;
@@ -227,7 +233,7 @@ std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers(std::vector
     std::vector<pool::OwnerBrokerRoute> routes;
     for (auto const& member : impl_->members)
     {
-        if (member.certificate_expired || member.authority_expired) continue;
+        if (!impl_->selected(member) || member.certificate_expired || member.authority_expired) continue;
         if (!member.defaults.broker.empty())
         {
             auto endpoint = pool::parse_endpoint(member.defaults.broker); endpoint.server_name = member.server_name;
@@ -376,7 +382,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
             "--offer-backend conflicts with the selected local devices");
         args.pool_offer_cpus = pool::capped_offer(args.pool_offer_cpus, std::max<uint64_t>(1, workers - 1));
         auto host = args.max_ram;
-        if (auto const bound = group_grow::profile_detail::memory_bound(); bound.capacity)
+        if (auto const bound = group_grow::profile_detail::memory_bound(); bound.observed)
         {
             auto const session = args.automatic_compute ? ComputeSession::memory_bytes : 0;
             host = std::min(host, bound.available - std::min(bound.available, session));
@@ -542,7 +548,8 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
     cap_offer(); fit_private_task();
 }
 
-ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline)
+ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::steady_clock::time_point deadline,
+    std::string const& hosted_broker)
 {
     using Clock = std::chrono::steady_clock;
     ComputeInspection result;
@@ -641,6 +648,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         }
         auto route = args.pool_broker;
         if (route.empty() && identity) route = identity->defaults.broker;
+        if (use_primary && !pinned && !hosted_broker.empty()) primary_route(pool::parse_endpoint(hosted_broker));
         if (use_primary && !route.empty() && route != "auto") primary_route(pool::parse_endpoint(route));
         result.discovery = "not requested; explicit broker selected";
         std::unique_ptr<pool::ComputeDiscovery> discovery;
@@ -690,9 +698,14 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             uint64_t youngest_ms = UINT64_MAX, compatible = 0, accepting = 0;
             std::optional<pool::WorkerAdmission> admission;
             bool mixed = false, mismatch = false;
+            pool::Endpoint held_endpoint;
+            size_t broker_index = 0;
+            group_grow::WorkerHold hold = group_grow::WorkerHold::Unknown;
         };
         std::map<std::pair<std::string, std::string>, WorkerRoutes> workers;
         auto const generation_kinds = pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::GenerateGpu);
+        auto const required_generation = args.backend_set && args.backend == "cpu" ? pool::capability(pool::Kind::GenerateCpu) :
+            args.backend_set && args.backend == "gpu" ? pool::capability(pool::Kind::GenerateGpu) : generation_kinds;
         auto const codec_kind = pool::capability(pool::Kind::Pack);
         auto const generation_contract = group_grow::worker_compatibility(pool::Kind::GenerateAny);
         auto const codec_contract = group_grow::worker_compatibility(pool::Kind::Pack);
@@ -765,7 +778,16 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                         "broker inspection exceeded its bounded status page");
                     remaining -= unsigned(page.worker_records.size()); cursor = page.next_cursor;
                     for (auto const& worker : page.worker_records)
+                    {
                         record_worker(worker, worker.capabilities, worker.seen_ms);
+                        auto found = workers.find({worker.identity, worker.instance});
+                        if (worker.admission != pool::WorkerAdmission::Accepting && found != workers.end())
+                        {
+                            auto& routes = found->second;
+                            routes.held_endpoint = worker.endpoint; routes.held_endpoint.server_name = endpoint.server_name;
+                            routes.broker_index = i;
+                        }
+                    }
                     if (cursor && !remaining) issue(address, "worker listing truncated at the bounded row limit");
                 } while (cursor && remaining);
             }
@@ -789,6 +811,8 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                 uint64_t capabilities = pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::Pack);
                 if (worker.hardware.partition.gpu_bytes) capabilities |= pool::capability(pool::Kind::GenerateGpu);
                 record_worker(worker, capabilities, {});
+                auto found = workers.find({worker.identity, worker.instance});
+                if (found != workers.end()) found->second.hold = worker.hold;
             }
             catch (std::exception const& error) { issue(address, error.what()); }
         }
@@ -799,7 +823,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             auto& worker = result.worker_resources[routes.row];
             worker.capabilities = routes.compatible;
             compatible_kinds |= routes.compatible;
-            worker.accepts_generation = routes.accepting & generation_kinds;
+            worker.accepts_generation = routes.accepting & required_generation;
             worker.accepts_codec = routes.accepting & codec_kind;
             result.accepting_generation += worker.accepts_generation; result.accepting_codec += worker.accepts_codec;
             result.incompatible += routes.mismatch;
@@ -826,17 +850,52 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             result.reason = "the authenticated brokers currently report no registered workers";
             result.next_action = "inspect compute service status on the enrolled worker machines and restore the intended worker connection";
         }
-        else if (!(compatible_kinds & generation_kinds) || !(compatible_kinds & codec_kind))
+        else if (!(compatible_kinds & required_generation) || !(compatible_kinds & codec_kind))
         {
             result.status = result.incompatible ? "incompatible-workers" : "work-capability-unavailable"; result.blocking = !private_devices;
-            result.reason = "the observed worker capabilities and contracts do not cover this build's generation and encoding work";
-            result.next_action = "use compatible worker generation and codec contracts, then retry status --live; producer build differences alone do not block compatible contracts";
+            auto const generation = required_generation == generation_kinds ? "generation" :
+                args.backend == "gpu" ? "GPU generation" : "CPU generation";
+            result.reason = !(compatible_kinds & required_generation) ?
+                std::string("no registered worker offers compatible ") + generation : "no registered worker offers compatible encoding";
+            result.next_action = "connect a worker offering the required task kind and compute contract, then retry status --live";
         }
         else if (!result.accepting_generation || !result.accepting_codec)
         {
             result.status = "admission-closed"; result.blocking = !private_devices;
-            result.reason = "compatible workers were observed, but pause/drain settings leave generation or encoding tasks without an accepting worker";
-            result.next_action = "use compute resume on the intended worker machine when it should accept new work; accepted tasks keep their reservations";
+            result.reason = "compatible workers currently hold new work.";
+            result.next_action.clear();
+            using group_grow::WorkerHold;
+            std::set<WorkerHold> holds;
+            auto const missing = (result.accepting_generation ? 0 : required_generation) | (result.accepting_codec ? 0 : codec_kind);
+            size_t remaining = workers.size();
+            for (auto const& [key, routes] : workers)
+            {
+                auto const until = pool::route_deadline(deadline, remaining--);
+                if (!(routes.compatible & missing)) continue;
+                auto hold = routes.hold;
+                if (hold == WorkerHold::Unknown && routes.held_endpoint.port && !expired()) try
+                {
+                    auto bounded = brokers[routes.broker_index].tls; bounded.deadline = until;
+                    auto current = group_grow::WorkerService::remote_status(routes.held_endpoint, bounded, key.first);
+                    if (current.instance == key.second) hold = current.hold;
+                }
+                catch (std::exception const&) {} // The registry proves the hold, not its cause.
+                holds.insert(hold);
+            }
+            auto describe = [&](WorkerHold hold, char const* reason, char const* action)
+            {
+                if (!holds.contains(hold)) return;
+                result.reason += ' '; result.reason += reason;
+                if (!result.next_action.empty()) result.next_action += ' ';
+                result.next_action += action;
+            };
+            describe(WorkerHold::Farming, "A worker reports slow farming lookups.", "Let farming lookups recover. This hold clears automatically as slow observations recover or expire.");
+            describe(WorkerHold::Idle, "A worker is waiting for its host to become idle.", "Idle lending resumes automatically when the host is quiet.");
+            describe(WorkerHold::Resources, "A worker is waiting for available resources.", "Check the worker's available CPUs and resource limits.");
+            describe(WorkerHold::Leaving, "A worker is leaving the pool.", "Connect an available worker.");
+            describe(WorkerHold::Operator, "An operator paused or drained a worker.", "Use compute resume on that worker when it should accept new work.");
+            if (holds.empty()) holds.insert(WorkerHold::Unknown);
+            describe(WorkerHold::Unknown, "A worker's hold reason is unknown.", "Inspect the worker with compute status --verbose or check its foreground output.");
         }
         else
         {
@@ -1098,6 +1157,7 @@ void ComputeSession::offer_local(group_grow::WorkerConfig config) { impl_->offer
 std::shared_ptr<group_grow::WorkerService> ComputeSession::local_worker() const
 { std::lock_guard lock(impl_->mutex); return impl_->worker; }
 std::vector<pool::OwnerBrokerRoute> ComputeSession::owner_brokers() const { return impl_->owner_routes(); }
+bool ComputeSession::hosts_broker() const { return bool(impl_->broker); }
 std::unique_ptr<PoolPairings> ComputeSession::pairing_authority() const
 {
     if (!impl_->identity.can_invite) return {};

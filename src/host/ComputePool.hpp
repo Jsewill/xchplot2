@@ -43,6 +43,7 @@ inline constexpr uint64_t default_codec_task_bytes = uint64_t(64) << 20;
 inline constexpr uint32_t codec_window_header_bytes = 4, codec_chunk_header_bytes = 18;
 enum class FailureCode : uint8_t { UnsupportedResources = 1, RefusedBeforeBegin };
 class CapacityReserved : public std::runtime_error { using std::runtime_error::runtime_error; };
+class TaskTableFull : public std::runtime_error { using std::runtime_error::runtime_error; };
 class UnsupportedResources : public std::runtime_error
 {
 public:
@@ -412,10 +413,11 @@ private:
     struct Connections;
     std::vector<uint8_t> call_profiles(std::span<GenerationProfile const>, std::function<Writer(bool)> const&,
         std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr);
+    enum class Request { Mutation, Observation, Acquisition };
     std::vector<uint8_t> call(Writer const&, std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr,
-        bool read_only = false);
+        Request = Request::Mutation);
     std::vector<uint8_t> observe(Writer const& writer, std::string* peer_identity = nullptr)
-    { return call(writer, peer_identity, nullptr, true); }
+    { return call(writer, peer_identity, nullptr, Request::Observation); }
     Endpoint endpoint_;
     TlsOptions tls_;
     std::shared_ptr<Connections> connections_;

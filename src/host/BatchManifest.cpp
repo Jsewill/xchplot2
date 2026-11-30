@@ -76,6 +76,7 @@ namespace {
 
 constexpr char plot_job_header[] = "# xchplot2 PoS2 1.0 job manifest; contains private plot keys";
 constexpr std::string_view seed_owner_header = "# xchplot2 seed-owner-hex";
+constexpr std::string_view local_seed_header = "# xchplot2 seed-scope local";
 
 namespace fs = std::filesystem;
 namespace io = group_grow::file_io;
@@ -905,16 +906,16 @@ void check_unique_batch_outputs(std::vector<BatchEntry> const& entries)
     check_batch_paths(entries);
 }
 
-static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const& path, bool* saved_plot_job, std::string* seed_owner)
+static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const& path, bool* saved_plot_job, std::optional<std::string>* seed_owner)
 {
     if (saved_plot_job) *saved_plot_job = false;
-    if (seed_owner) seed_owner->clear();
+    if (seed_owner) seed_owner->reset();
     auto const name = io::native_path(path);
     auto const manifest = resolved_batch_path(name);
 
     std::vector<BatchEntry> out;
     std::string line;
-    std::string owner;
+    std::optional<std::string> owner;
     size_t line_no = 0;
     while (std::getline(in, line)) {
         check_plot_cancelled();
@@ -924,14 +925,17 @@ static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const
         if (line[first] == '#') {
             auto const comment = std::string_view(line).substr(first, line.find_last_not_of(" \t\r") - first + 1);
             if (saved_plot_job && out.empty() && comment == plot_job_header) *saved_plot_job = true;
-            if (comment.starts_with(seed_owner_header) &&
+            if (comment == local_seed_header) {
+                if (!out.empty() || owner) throw std::invalid_argument("invalid seed scope in job manifest: " + path);
+                owner.emplace();
+            } else if (comment.starts_with(seed_owner_header) &&
                 (comment.size() == seed_owner_header.size() || comment[seed_owner_header.size()] == ' ')) {
                 auto encoded = comment.substr(seed_owner_header.size());
                 if (!encoded.empty()) encoded.remove_prefix(1);
                 std::vector<uint8_t> bytes;
-                if (!out.empty() || !owner.empty() || encoded.size() > 256 || !parse_hex(encoded, bytes) || bytes.empty())
+                if (!out.empty() || owner || encoded.size() > 256 || !parse_hex(encoded, bytes) || bytes.empty())
                     throw std::invalid_argument("invalid seed owner in job manifest: " + path);
-                owner.assign(bytes.begin(), bytes.end());
+                owner.emplace(bytes.begin(), bytes.end());
             }
             continue;
         }
@@ -978,14 +982,14 @@ static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const
     return out;
 }
 
-std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job, std::string* seed_owner)
+std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job, std::optional<std::string>* seed_owner)
 {
     std::ifstream in(private_storage_path(io::native_path(path)));
     if (!in) throw std::runtime_error("cannot open manifest: " + path);
     return read_manifest(in, path, saved_plot_job, seed_owner);
 }
 
-std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::string& seed_owner)
+std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::optional<std::string>& seed_owner)
 {
     auto file = open_owned_manifest(path);
     if (file.fd < 0) return {};
@@ -993,10 +997,10 @@ std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, s
     return read_manifest(in, io::path_text(path), nullptr, &seed_owner);
 }
 
-void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries, std::string const& seed_owner)
+void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries, std::optional<std::string> const& seed_owner)
 {
     if (entries.empty()) throw std::invalid_argument("cannot save an empty plot job");
-    if (seed_owner.size() > 128) throw std::invalid_argument("invalid seed owner in job manifest");
+    if (seed_owner && seed_owner->size() > 128) throw std::invalid_argument("invalid seed owner in job manifest");
     auto const name = io::native_path(path);
     auto const directory_lock = group_grow::lock_unmanaged_group_output(name);
     auto hex = [](std::span<uint8_t const> bytes) {
@@ -1010,8 +1014,10 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     std::ostringstream data;
     auto const manifest = resolved_batch_path(name);
     data << plot_job_header << '\n';
-    if (!seed_owner.empty())
-        data << seed_owner_header << ' ' << hex({reinterpret_cast<uint8_t const*>(seed_owner.data()), seed_owner.size()}) << '\n';
+    if (seed_owner) {
+        if (seed_owner->empty()) data << local_seed_header << '\n';
+        else data << seed_owner_header << ' ' << hex({reinterpret_cast<uint8_t const*>(seed_owner->data()), seed_owner->size()}) << '\n';
+    }
     for (auto const& e : entries) {
         check_plot_cancelled();
         validate_batch_entry(e);
@@ -1050,9 +1056,12 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     }
     if (existing) {
         bool saved_job = false;
-        std::string saved_owner;
-        if (!fs::is_regular_file(storage) || parse_manifest(path, &saved_job, &saved_owner) != entries ||
-            !saved_job || saved_owner != seed_owner)
+        std::optional<std::string> saved_owner;
+        bool const identical = fs::is_regular_file(storage) && parse_manifest(path, &saved_job, &saved_owner) == entries && saved_job;
+        // A matching legacy job already contains the exact local identities.
+        // Reusing it retains the original manifest bytes and provenance.
+        bool const same_scope = saved_owner == seed_owner || (!saved_owner && seed_owner && seed_owner->empty());
+        if (!identical || !same_scope)
             throw std::runtime_error("existing manifest does not match this plot job: " + path +
                 "; use --resume or choose another --manifest path");
     }

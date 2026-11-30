@@ -125,7 +125,7 @@ inline ReplotMemoryObservation replot_memory_observation()
     auto owned = []() -> std::optional<uint64_t>
     {
 #ifdef __linux__
-        return resource_detail::kib_field("/proc/self/status", "RssAnon:");
+        return profile_detail::linux_status_bytes("/proc/self/status", "RssAnon:");
 #elif defined(_WIN32)
         return resource_detail::private_working_set();
 #else

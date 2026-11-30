@@ -47,6 +47,7 @@ using Clock = std::chrono::steady_clock;
 constexpr char broker_restarted[] = "broker restarted; open a new owner session";
 void require(bool value, char const* message) { if (!value) throw std::runtime_error(message); }
 enum class ErrorCode : uint8_t { Invalid = 1, StaleOwner = 2, StaleDelivery = 3, StaleLease = 4 };
+constexpr char task_table_full[] = "broker task capacity is full";
 enum class BeginResult : uint8_t { Stale, Running, AwaitingAdmission };
 enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute, PairingList, PairingDecision, Epoch };
 constexpr size_t max_pairing_requests = 16;
@@ -255,7 +256,7 @@ void BrokerClient::disconnect_idle()
         require(!slot.busy, "broker control request is still active");
     for (auto& slot : shared.slots) if (slot.peer.lock() == connections_) slot.channel.close();
 }
-std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_identity, std::string* peer_node_id, bool read_only)
+std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_identity, std::string* peer_node_id, Request request)
 {
     require(writer.data().size() <= 65536, "broker request is too large");
     auto const started = Clock::now();
@@ -305,7 +306,7 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
             {
                 // An idle channel can be reclaimed after the EOF probe. Only
                 // observations can repeat after an ambiguous send or reply.
-                if (!read_only || Clock::now() >= until) throw;
+                if (request != Request::Observation || Clock::now() >= until) throw;
                 slot->channel.close();
                 std::lock_guard guard(shared.mutex); ++shared.metrics.requests; shared.metrics.request_bytes += writer.data().size();
             }
@@ -338,6 +339,10 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
         if (code == ErrorCode::StaleOwner) throw StaleOwnerSession("compute broker: " + message);
         if (code == ErrorCode::StaleDelivery) throw StaleDelivery("compute broker: " + message);
         if (code == ErrorCode::StaleLease) throw StaleLease("compute broker: " + message);
+        // V8 brokers refuse a full table before creating the row or consuming
+        // its sequence. Only that authenticated Acquire response proves it safe to resubmit.
+        if (request == Request::Acquisition && code == ErrorCode::Invalid && message == task_table_full)
+            throw TaskTableFull("compute broker: " + message);
         if (message == "unknown broker operation") throw UnknownOperation("compute broker: " + message);
         if (message == "broker resource accounting underflow") throw CapacityReserved("compute broker: " + message);
         if (message == "invalid generation resource profile" || message == "independent members require a GPU profile")
@@ -420,7 +425,7 @@ std::optional<Lease> BrokerClient::acquire(OwnerSession const& owner, Task const
     }
     writer.u32(remaining); writer.u32(backlog);
     std::string peer, node; std::vector<uint8_t> bytes;
-    try { bytes = call(writer, &peer, &node); }
+    try { bytes = call(writer, &peer, &node, Request::Acquisition); }
     catch (UnknownOperation const&)
     {
         if (!finite) throw;
@@ -1842,7 +1847,7 @@ struct BrokerServer::Impl
             if (it == jobs.end())
             {
                 require(task.sequence > source.highest_sequence, "stale task sequence");
-                require(make_room(), "broker task capacity is full");
+                require(make_room(), task_table_full);
                 source.highest_sequence = task.sequence;
                 require(next_status_id != UINT64_MAX, "broker diagnostic sequence exhausted");
                 Job job; job.status_id = ++next_status_id; job.owner = owner_key(identity, session.owner_id); job.requested = task; job.touched = Clock::now();

@@ -155,6 +155,8 @@ void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
     std::cout << ",\"producer_build\":"; string(value.producer_build);
     std::cout << ",\"durable_control\":" << (value.durable_control ? "true" : "false");
     std::cout << ",\"admission\":"; string(pool::admission_name(value.admission));
+    if (value.admission != pool::WorkerAdmission::Accepting)
+    { std::cout << ",\"hold_reason\":"; string(group_grow::worker_hold_name(value.hold)); }
     if (!value.gpu_recovery.empty()) { std::cout << ",\"gpu_recovery\":"; string(value.gpu_recovery); }
     std::cout << ",\"capacity\":"; resources(value.capacity);
     std::cout << ",\"active\":"; resources(value.active);
@@ -202,6 +204,8 @@ void worker_text(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
             << "  Brokers: " << value.healthy_brokers << " healthy, " << value.known_brokers << '/' << value.broker_limit
             << " registered, " << value.deferred_brokers << " deferred; " << value.broker_transport_bytes << " reserved transport bytes";
     std::cout << '\n';
+    if (value.admission != pool::WorkerAdmission::Accepting)
+        std::cout << "  New work held: " << group_grow::worker_hold_name(value.hold) << '\n';
     if (!value.gpu_recovery.empty()) std::cout << "  GPU recovering: " << value.gpu_recovery << '\n';
     std::cout << "  Worker control setting " << (value.durable_control ? "survives service restarts." : "lasts only for this process (explicit TLS credentials without enrollment).") << '\n';
     if (verbose) std::cout << "  Generation: " << value.compatibility << "; codec: " << value.codec_compatibility
@@ -383,13 +387,14 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     auto const worker_pool_id = identity->defaults.worker_pool.empty() ? identity->pool_id : identity->defaults.worker_pool;
     if (!selector.empty() || control || explicit_workers) identity = selected_worker_pool(*identity, selector);
     auto const& limits = control || explicit_workers ? local : identity->defaults;
-    if (!explicit_endpoints && !identity->defaults.broker.empty()) brokers.push_back(pool::parse_endpoint(identity->defaults.broker));
+    bool const query_primary = control || !selector.empty() || identity->defaults.plotting_source || identity->pool_id == worker_pool_id;
+    if (!explicit_endpoints && query_primary && !identity->defaults.broker.empty()) brokers.push_back(pool::parse_endpoint(identity->defaults.broker));
     auto const deadline = Clock::now() + std::chrono::milliseconds(timeout);
     auto const discovery_until = Clock::now() + std::chrono::milliseconds(std::min(2000u, timeout / 2));
     std::optional<AdditionalPlottingPools> additional;
-    if (!control && !explicit_endpoints && selector.empty()) additional.emplace(directory, AdditionalPlottingPools::Use::AllEnrollments);
+    if (!control && !explicit_endpoints && selector.empty()) additional.emplace(directory, AdditionalPlottingPools::Use::ComputeStatus);
     std::string discovery_status = explicit_endpoints ? "explicit endpoints selected" : "discovery disabled";
-    if (!explicit_endpoints && limits.discovery)
+    if (!explicit_endpoints && query_primary && limits.discovery)
     {
         pool::DiscoveryOptions options; options.pool_id = identity->pool_id; options.node_id = identity->node_id;
         options.name = identity->name; options.server_name = identity->server_name; options.interfaces = limits.interfaces;
@@ -583,6 +588,16 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 auto action = command == "pause" ? group_grow::WorkerControl::Pause : command == "drain" ?
                     group_grow::WorkerControl::Drain : group_grow::WorkerControl::Resume;
                 value = group_grow::WorkerService::remote_control(endpoint, bounded, action, value.identity); ++changed;
+                if (value.admission != pool::WorkerAdmission::Accepting)
+                {
+                    if (action != group_grow::WorkerControl::Resume) value.hold = group_grow::WorkerHold::Operator;
+                    else try
+                    {
+                        auto observed = group_grow::WorkerService::remote_status(endpoint, bounded, value.identity);
+                        if (observed.instance == value.instance) value = std::move(observed);
+                    }
+                    catch (std::exception const&) {} // The control was already acknowledged.
+                }
             }
             live_workers.insert(worker); ++authenticated;
             if (json) { if (comma) std::cout << ','; comma = true; worker_json(endpoint, value, route.pool_id); }

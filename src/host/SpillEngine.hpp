@@ -91,7 +91,7 @@ struct SpillHostOps {
     // Host-visible staging window, `bytes` long. Pinned in the real
     // implementation; the name is for the allocation-tracking stats.
     virtual void* alloc_staging(std::size_t bytes, char const* what) = 0;
-    virtual void  free_staging(void* p) = 0;
+    virtual void  free_staging(void* p, bool partial) noexcept = 0;
 
     // Blocking copy between a device allocation and a staging window, either
     // direction. Both pointers are readable/writable by the implementation.
@@ -261,22 +261,22 @@ struct SpillEngine {
         : ops(&ops_), quiet(quiet_)
     {
         num_io_threads = pos2gpu::plot_runtime_options().spill_io_threads;
-        for (int i = 0; i < kNumWindows; ++i) {
-            win[i] = static_cast<uint8_t*>(
-                ops->alloc_staging(kStageBytes, "h_spill_stage_window"));
+        io_threads.reserve(num_io_threads);
+        try {
+            for (auto& window : win)
+                window = static_cast<uint8_t*>(
+                    ops->alloc_staging(kStageBytes, "h_spill_stage_window"));
+            for (int i = 0; i < num_io_threads; ++i)
+                io_threads.emplace_back([this] { worker_loop(); });
+        } catch (...) {
+            stop(true);
+            throw;
         }
-        for (int i = 0; i < num_io_threads; ++i)
-            io_threads.emplace_back([this] { worker_loop(); });
     }
 
     ~SpillEngine() {
         try { drain(); } catch (...) { /* destructor: swallow late I/O errors */ }
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            stopping = true;
-            cv_work.notify_all();
-        }
-        for (auto& t : io_threads) if (t.joinable()) t.join();
+        stop(false);
         if (!quiet) {
             double const gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
             uint64_t const w = bytes_written.load(std::memory_order_relaxed);
@@ -291,13 +291,24 @@ struct SpillEngine {
             std::fprintf(stderr,
                 "[spill] verify: %llu chunks round-tripped clean\n",
                 (unsigned long long)verified_chunks);
-        for (int i = 0; i < kNumWindows; ++i)
-            if (win[i]) ops->free_staging(win[i]);
     }
 
     SpillEngine(SpillEngine const&)            = delete;
     SpillEngine& operator=(SpillEngine const&) = delete;
 
+private:
+    void stop(bool partial) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stopping = true;
+        }
+        cv_work.notify_all();
+        for (auto& t : io_threads) t.join();
+        for (auto* window : win)
+            if (window) ops->free_staging(window, partial);
+    }
+
+public:
     // ---- completion bookkeeping (call with `mtx` held) ----
 
     // Has this specific ticket completed? Not "has anything at least this

@@ -336,14 +336,14 @@ void test_windows_hip_worker()
           "Windows HIP: oversubscription leaves zero headroom");
 }
 
-void test_hip_device_selection()
+void test_runtime_device_selection()
 {
     static int bound, get_error, fail_set, read_error, queries, switches;
     static size_t target_free, target_total;
     bound = get_error = read_error = queries = switches = 0;
     fail_set = -1;
     target_free = MiB; target_total = 2 * MiB;
-    pos2gpu::HipMemoryProbe const probe{
+    pos2gpu::RuntimeMemoryProbe<int> const probe{
         [](int* previous) { *previous = bound; return get_error; },
         [](int device) {
             ++switches;
@@ -359,35 +359,37 @@ void test_hip_device_selection()
         }};
     size_t free = 0, total = 0;
     check(probe.read(1, free, total) && free == target_free && total == target_total &&
-          bound == 0 && queries == 1 && switches == 2, "HIP: query the target and restore the caller's adapter");
-    auto rejected = [&](pos2gpu::HipMemoryProbe api, int reads) {
+          bound == 0 && queries == 1 && switches == 2, "CUDA/HIP: query the target and restore the caller's adapter");
+    auto rejected = [&](pos2gpu::RuntimeMemoryProbe<int> api, int reads) {
         queries = 0;
         free = 11; total = 22;
         return !api.read(1, free, total) && free == 11 && total == 22 && queries == reads;
     };
     auto api = probe;
     api.get_device = nullptr;
-    check(rejected(api, 0), "HIP: missing device getter cannot establish the target");
+    check(rejected(api, 0), "CUDA/HIP: missing device getter cannot establish the target");
     get_error = 1;
-    check(rejected(probe, 0), "HIP: failed device getter cannot credit the current adapter");
-    get_error = 0;
+    check(rejected(probe, 0), "CUDA/HIP: failed device getter cannot credit the current adapter");
+    get_error = 0; bound = -1;
+    check(rejected(probe, 0), "CUDA/HIP: an invalid original ordinal cannot be restored");
+    bound = 0;
     api = probe; api.set_device = nullptr;
-    check(rejected(api, 0), "HIP: missing device setter prevents a required switch");
+    check(rejected(api, 0), "CUDA/HIP: missing device setter prevents a required switch");
     fail_set = 1;
-    check(rejected(probe, 0), "HIP: failed target switch cannot credit the current adapter");
+    check(rejected(probe, 0), "CUDA/HIP: failed target switch cannot credit the current adapter");
     fail_set = 0;
-    check(rejected(probe, 1), "HIP: refuse a result if restoring the previous adapter failed");
+    check(rejected(probe, 1), "CUDA/HIP: refuse a result if restoring the previous adapter failed");
     bound = 0; fail_set = -1; read_error = 1;
-    check(rejected(probe, 1) && bound == 0, "HIP: restore the caller's adapter after a failed query");
+    check(rejected(probe, 1) && bound == 0, "CUDA/HIP: restore the caller's adapter after a failed query");
     read_error = 0; bound = 1; switches = 0; target_free = 0;
     check(api.read(1, free, total) && !free && total == target_total && !switches,
-          "HIP: the bound target needs no setter, including under full memory pressure");
+          "CUDA/HIP: the bound target needs no setter, including under full memory pressure");
     api = probe; api.mem_get_info = nullptr;
-    check(rejected(api, 0), "HIP: missing memory query");
+    check(rejected(api, 0), "CUDA/HIP: missing memory query");
     target_free = target_total + 1;
-    check(rejected(probe, 1), "HIP: free exceeds total");
+    check(rejected(probe, 1), "CUDA/HIP: free exceeds total");
     target_free = target_total = 0;
-    check(rejected(probe, 1), "HIP: invalid zero total");
+    check(rejected(probe, 1), "CUDA/HIP: invalid zero total");
 }
 
 } // namespace
@@ -402,7 +404,7 @@ int main()
     test_unknown_global_mem();
     test_integrated_memory();
     test_windows_hip_worker();
-    test_hip_device_selection();
+    test_runtime_device_selection();
 #if defined(CL_DEVICE_IL_VERSION) && defined(CL_DEVICE_GLOBAL_FREE_MEMORY_AMD)
     test_opencl();
 #endif

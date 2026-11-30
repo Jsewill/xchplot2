@@ -944,6 +944,54 @@ void network_deadlines()
     auto mismatched_key = tls; mismatched_key.key_file = pool_test::utf8_path(other_key.key_file);
     rejects([&] { pool::validate_tls_credentials(mismatched_key); });
     {
+        auto const member = pool::create_pool(directory.path / "task-table", "storage");
+        pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = member.tls; options.max_tasks = 1;
+        RunningBroker first(options), second(options);
+        auto primary = first.server.endpoint(), alternate = second.server.endpoint();
+        primary.server_name = alternate.server_name = member.server_name;
+        WorkerConfig worker; worker.listen = {"127.0.0.1", 0}; worker.brokers = {primary, alternate}; worker.tls = member.tls;
+        worker.server_name = member.server_name;
+        worker.capacity = {1, 1, uint64_t(512) << 20, 0}; worker.available_resources = pool_test::fixed_resources(worker.capacity);
+        WorkerService service(worker); service.start();
+        pool::BrokerClient full(primary, member.tls); auto blocker = full.open_owner("queued-gpu");
+        pool::Task gpu; gpu.kind = pool::Kind::GenerateGpu; gpu.task_id = "no-gpu"; gpu.resources.host_bytes = 1;
+        gpu.compatibility = worker_compatibility();
+        require(!full.acquire(blocker, gpu), "CPU worker accepted the GPU task");
+        WorkerClientConfig config; config.broker = primary; config.tls = member.tls; config.owner_id = "pinned";
+        config.generation_kind = pool::Kind::GenerateCpu; config.task_timeout_ms = 5000;
+        WorkerClient pinned(config);
+        std::array<uint8_t, 32> id{};
+        auto generate = [&](WorkerClient& client, WorkerCancellation cancel = {})
+        {
+            size_t tiles = 0;
+            client.generate_packed(18, 2, {&id, 1}, [&](auto const&, auto) { ++tiles; }, cancel);
+            return tiles;
+        };
+        auto short_wait = deadline(); bool expired = false;
+        try { (void)generate(pinned, short_wait); }
+        catch (WorkerTaskTimeout const&) { expired = true; }
+        require(expired && Clock::now() >= short_wait.deadline && full.status().queued == 1,
+            "full task table ended a pinned request early or displaced the queued GPU job");
+        std::atomic<bool> add_alternate{false};
+        config.owner_id = "movable"; config.owner_brokers = [&]
+        {
+            std::vector<pool::OwnerBrokerRoute> routes{{primary, member.tls}};
+            if (add_alternate.load()) routes.push_back({alternate, member.tls});
+            return routes;
+        };
+        WorkerClient movable(config);
+        auto waiting = std::async(std::launch::async, [&] { return generate(pinned); });
+        auto moving = std::async(std::launch::async, [&] { return generate(movable); });
+        require(moving.wait_for(std::chrono::milliseconds(150)) != std::future_status::ready,
+            "remote-only request returned while its only broker was full");
+        add_alternate.store(true);
+        auto const received = moving.get();
+        require(received && full.status().queued == 1 && waiting.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready,
+            "an alternate did not serve the request while the pinned job waited");
+        full.cancel(blocker, gpu.task_id, gpu.attempt);
+        require(waiting.get() == received, "pinned request did not complete when the task slot reopened");
+    }
+    {
         pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = tls;
         options.max_owners = 1;
         auto broker = std::make_unique<RunningBroker>(options);
@@ -2439,8 +2487,9 @@ void status_inspection()
     offer.compatibility = worker_compatibility(); offer.codec_compatibility = worker_compatibility(pool::Kind::Pack);
     offer.admission = pool::WorkerAdmission::Paused; control.register_worker(offer);
     auto paused = inspect();
-    require(paused.status == "admission-closed" && paused.paused == 1 && !paused.accepting_generation && !paused.accepting_codec && paused.next_action.find("compute resume") != std::string::npos,
-        "paused compatible workers appeared open to new work or lacked a concrete resume action");
+    require(paused.status == "admission-closed" && paused.paused == 1 && !paused.accepting_generation && !paused.accepting_codec &&
+        paused.reason.find("unknown") != std::string::npos && paused.next_action.find("compute resume") == std::string::npos,
+        "a registry-only pause was attributed to an unobserved operator action");
     control.worker_admission(offer.instance, pool::WorkerAdmission::Drained);
     auto drained = inspect();
     require(drained.status == "admission-closed" && drained.drained == 1 && !drained.accepting_generation,
@@ -2449,6 +2498,11 @@ void status_inspection()
     auto accepting = inspect(); auto after = control.status();
     require(accepting.status == "compatible-workers-observed" && accepting.accepting_generation == 1 && accepting.accepting_codec == 1 &&
         !after.owners && !after.jobs, "status inspection created owner sessions/tasks or failed to report compatible admission");
+    args.backend_set = true; args.backend = "gpu";
+    auto gpu_only = inspect();
+    require(gpu_only.blocking && !gpu_only.accepting_generation && gpu_only.accepting_codec == 1 &&
+        gpu_only.reason.find("GPU generation") != std::string::npos, "a CPU-only offer appeared to accept a GPU-only job");
+    args.backend_set = false;
     control.unregister_worker(offer.instance);
     offer.admission = pool::WorkerAdmission::Accepting;
     offer.capabilities |= pool::capability(pool::Kind::GenerateGpu);
