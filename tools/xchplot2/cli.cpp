@@ -316,11 +316,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    `cmake --build <build-dir>` first. Useful for post-refactor\n"
         << "    regression screening.\n"
         << "  " << prog << " devices\n"
-        << "    List every visible CUDA GPU device + the host CPU plotter\n"
-        << "    with id, name, backend, capacity, and which sort path the\n"
-        << "    runtime dispatcher will route a worker to (CUB on cuda-\n"
-        << "    backend devices when this build links CUB, otherwise SortSycl).\n"
-        << "    Use the printed [N] / [cpu] index with --devices in plot/batch.\n"
+        << "    List visible CUDA GPUs and host CPU nodes with their capacity.\n"
+        << "    Add -v for backend and GPU sort details. Use the listed IDs with\n"
+        << "    --devices, for example --devices 0,cpu0.\n"
         << "  " << prog << " completions <bash|zsh|fish>\n"
         << "    Print a shell completion script to stdout.\n"
         << "\n"
@@ -3336,7 +3334,6 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l adapti
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l host-guard -r -a 'on off' -d 'Host guard'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l allow-ram-temp -r -a 'on off' -d 'Allow ram temp'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l pipeline-peer-copy -r -a 'on off' -d 'Pipeline peer copy'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l -r -a 'on off' -d 'Sycl cpu test'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l firewall -r -a 'firewalld ufw windows' -d 'Firewall command syntax'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l from -r -d 'Permitted peer or subnet'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l zone -r -d 'Firewalld LAN zone'

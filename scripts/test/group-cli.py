@@ -1988,7 +1988,10 @@ def check(binary, root, reference=None, suite="all"):
     for mode in ("--status", "--metadata-only", "--calibrate"):
         run("plan", mode, inventory_file, "--farm-adapter-timeout-ms", 120000, code=2)
     for shell in ("bash", "zsh", "fish"):
-        assert "farm-adapter-timeout-ms" in run("completions", shell).stdout
+        completions = run("completions", shell).stdout
+        assert "farm-adapter-timeout-ms" in completions
+        if shell == "fish":
+            assert not re.search(r" -[ls]\s+(?:-|$)", completions, re.MULTILINE), "fish completion has an unnamed option"
     unprojected = root / "unprojected-migration.plan"
     run("plan", inventory_root, "--replot", inventory_file, "--save-plan", unprojected,
         "--compute", "off", code=2)
