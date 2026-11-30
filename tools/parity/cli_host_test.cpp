@@ -762,6 +762,24 @@ int main(int argc, char** argv)
         group_grow::file_io::normalized_absolute(unc).native() == unc.native() &&
         group_grow::file_io::normalized_absolute(native_unc).native() == native_unc.native() &&
         pos2gpu::windows_dos_path(native_unc).native() == unc.native());
+    auto const drive = dir.root_name().native();
+    if (drive.size() == 2 && drive[1] == L':') {
+        auto const relative = std::filesystem::path(drive.substr(0, 1) + L"$") / dir.relative_path();
+        auto const shared = std::filesystem::path(L"\\\\localhost") / relative;
+        std::error_code error;
+        if (std::filesystem::is_directory(shared, error)) {
+            auto a = entry, b = entry;
+            a.out_dir = group_grow::file_io::path_text(shared / L"future");
+            b.out_dir = group_grow::file_io::path_text(std::filesystem::path(L"\\\\?\\UNC\\localhost") / relative / L"future");
+            b.out_name = "another.gplot";
+            pos2gpu::check_unique_batch_outputs({a, b});
+            b.out_name = a.out_name;
+            bool duplicate = false;
+            try { pos2gpu::check_unique_batch_outputs({a, b}); }
+            catch (std::invalid_argument const&) { duplicate = true; }
+            assert(duplicate);
+        }
+    }
     PSID owner = nullptr;
     PACL acl = nullptr;
     PSECURITY_DESCRIPTOR security = nullptr;

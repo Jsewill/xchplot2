@@ -81,6 +81,16 @@ constexpr std::string_view local_seed_header = "# xchplot2 seed-scope local";
 namespace fs = std::filesystem;
 namespace io = group_grow::file_io;
 
+bool batch_path_root(fs::path const& path)
+{
+#ifdef _WIN32
+    // A UNC share is a filesystem root. Its server alone cannot be opened.
+    auto const& name = path.native();
+    if (!name.empty() && windows_share_root_length(name) == name.size()) return true;
+#endif
+    return path == path.root_path();
+}
+
 fs::path resolved_batch_path(fs::path const& path)
 {
 #ifdef _WIN32
@@ -612,9 +622,9 @@ struct BatchPathNames {
             return cached->second;
         };
         for (auto const& path : paths) {
-            if (path == path.root_path()) continue;
+            if (batch_path_root(path)) continue;
             auto parent = path.parent_path(), relative = path.filename();
-            while (parent != parent.root_path() && !fs::exists(private_storage_path(parent, true))) {
+            while (!batch_path_root(parent) && !fs::exists(private_storage_path(parent, true))) {
                 relative = parent.filename() / relative; parent = parent.parent_path();
             }
             if (auto* group = scope(parent)) {
@@ -681,7 +691,7 @@ void check_batch_paths(std::vector<BatchEntry> const& entries, fs::path const& m
     std::vector<std::pair<fs::path, fs::path>> outputs;
     std::vector<fs::path> retired_prefixes;
     auto add_parents = [&](fs::path path) {
-        while (!path.empty() && directories.insert(path).second) path = path.parent_path();
+        while (!path.empty() && directories.insert(path).second && !batch_path_root(path)) path = path.parent_path();
     };
     auto output_pair = [&](fs::path const& named, fs::path const& resolved) {
         names.insert(named); names.insert(resolved);
