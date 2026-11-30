@@ -367,6 +367,7 @@ public:
     template <typename Receive>
     std::optional<AppendResult> append_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
     Result resume(Members members, MemberBatchHash const* hash = nullptr);
+    int& publication_handle() { return fd_; }
     void confirm_identity();
     Stats const& stats() const { return stats_; }
     // Set between operations. Backward rewriting reports the first durably

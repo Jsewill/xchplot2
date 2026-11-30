@@ -1011,9 +1011,7 @@ inline std::string writer_filename(std::filesystem::path const& path)
 }
 inline bool farming_control_filename(std::string_view name)
 {
-#ifdef _WIN32
     if (name == ".xchplot2.directory.lock") return true;
-#endif
     return name.starts_with("grow-farm.") || name.starts_with("grow-replot.");
 }
 inline bool farming_metadata_namespace(std::filesystem::path const& directory, bool standalone_writer = false)
@@ -1130,7 +1128,86 @@ inline bool require_unmanaged_group_output(std::filesystem::path const& path)
     return require_unmanaged_group_directory(file_io::absolute_path(path).parent_path(),
         name.starts_with("grow-group-"), path);
 }
-inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesystem::path const& path)
+struct FarmingOutputLock : farm::inventory_detail::Handle
+{
+    using Handle::Handle;
+    farm::inventory_detail::Handle sentinel;
+};
+inline void check_farming_directory_lock(int directory, farm::inventory_detail::Handle const& sentinel)
+{
+#ifdef __linux__
+    if (sentinel.fd >= 0) {
+        file_io::Stat held{}, named{};
+        farm_metadata_detail::require(!::fstat(sentinel.fd, &held) &&
+            !::fstatat(directory, ".xchplot2.directory.lock", &named, AT_SYMLINK_NOFOLLOW) &&
+            file_io::same_file(held, named) && file_io::is_regular(held.st_mode) && held.st_nlink == 1 && !held.st_size,
+            "NFS writer lock changed. Preserve the directory and restore its original .xchplot2.directory.lock");
+    }
+#endif
+}
+#ifdef __linux__
+inline int lock_nfs_farming_directory(int directory, int flags, file_io::FileUse use, farm::inventory_detail::Handle& sentinel)
+{
+    using farm_metadata_detail::require;
+    file_io::Stat parent{};
+    if (::fstat(directory, &parent)) return -1;
+    require(!(parent.st_mode & 0022) || (parent.st_mode & S_ISVTX),
+        "protect the NFS plotting directory against changes by other accounts, or set its sticky bit before sharing it with writers");
+    bool const exclusive = flags & file_io::lock_exclusive;
+    int const open_flags = (exclusive ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int fd = ::openat(directory, ".xchplot2.directory.lock", open_flags | O_CREAT | O_EXCL, 0666);
+    if (fd < 0 && errno == EEXIST) fd = ::openat(directory, ".xchplot2.directory.lock", open_flags);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(),
+        "open .xchplot2.directory.lock on the NFS export. Grant the plotting account access to this regular file");
+    farm::inventory_detail::Handle held(fd);
+    check_farming_directory_lock(directory, held);
+    if (file_io::lock_file(fd, flags, use)) { int error = errno; held = {}; errno = error; return -1; }
+    check_farming_directory_lock(directory, held);
+    sentinel = std::move(held);
+    return 0;
+}
+#endif
+inline int lock_farming_directory(int directory, int flags, file_io::FileUse use, farm::inventory_detail::Handle& sentinel)
+{
+#ifdef __linux__
+    using namespace farm_metadata_detail;
+    struct statfs filesystem{};
+    if (::fstatfs(directory, &filesystem)) return -1;
+    if (filesystem.f_type == NFS_SUPER_MAGIC) {
+        // Linux keeps directory flock local even on NFSv4 mounts that send
+        // regular-file locks to the server. Every controller must use the
+        // same persistent regular file on this export.
+        auto const mount = farming_mount_id(directory);
+        std::ifstream records("/proc/self/mountinfo");
+        std::string const id = std::to_string(mount.value_or(0)) + ' ';
+        std::array<char, farming_mount_record_bytes> line;
+        bool remote = false;
+        while (mount && records.good()) {
+            records.getline(line.data(), line.size());
+            std::string_view row(line.data());
+            if (records.fail() && !records.eof()) {
+                if (row.starts_with(id)) break;
+                records.clear(); records.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); continue;
+            }
+            if (!row.starts_with(id)) continue;
+            auto const sep = row.find(" - ");
+            if (sep != row.npos) {
+                std::istringstream fields{std::string(row.substr(sep + 3))}; std::string type, device, options;
+                if (fields >> type >> device >> options) {
+                    options = ',' + options + ',';
+                    remote = (type == "nfs" || type == "nfs4") && options.find(",nolock,") == options.npos &&
+                        (options.find(",local_lock=none,") != options.npos || options.find(",local_lock=posix,") != options.npos);
+                }
+            }
+            break;
+        }
+        require(remote, "NFS plotting needs server-managed file locks. Mount the export with local_lock=none or run the writer on the storage server");
+        return lock_nfs_farming_directory(directory, flags, use, sentinel);
+    }
+#endif
+    return file_io::lock_file(directory, flags, use);
+}
+inline FarmingOutputLock lock_unmanaged_group_output(std::filesystem::path const& path)
 {
     using namespace farm_metadata_detail;
     // A saved ordinary farm already reserves its own names. Independent
@@ -1141,8 +1218,8 @@ inline farm::inventory_detail::Handle lock_unmanaged_group_output(std::filesyste
     auto const use = file_io::FileUse::ordinary;
     int const fd = file_io::open_file(root, file_io::read_only | file_io::directory | file_io::no_follow | file_io::close_on_exec, 0600, use);
     require(fd >= 0, "destination directory must exist");
-    farm::inventory_detail::Handle pin(fd);
-    require(!file_io::lock_file(fd, file_io::lock_shared | file_io::lock_nonblocking, use),
+    FarmingOutputLock pin(fd);
+    require(!lock_farming_directory(fd, file_io::lock_shared | file_io::lock_nonblocking, use, pin.sentinel),
         "destination directory is in use by a farming coordinator");
     file_io::Stat held{}, current{};
     require(!file_io::inspect_fd(fd, &held, use) && !file_io::inspect_link(root, &current, use) && file_io::same_file(held, current),

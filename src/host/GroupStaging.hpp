@@ -553,6 +553,7 @@ public:
     // Only final contribution emission consumes input; sizing and rejected
     // admission keep the full batch available to the caller.
     void consumed(std::function<void(uint64_t)> callback) { consumed_ = std::move(callback); }
+    int& publication_handle() { return fd_; }
     void confirm_identity()
     {
         check_path(); require(size() <= config_.capacity_bytes && identity_.bytes <= config_.capacity_bytes &&

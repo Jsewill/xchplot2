@@ -405,6 +405,7 @@ public:
             "merged worker grant exceeds memory admission");
         arena_.config.workers = workers;
     }
+    int& publication_handle() { return arena_.publication_handle(); }
     void confirm_identity() { arena_.confirm(); confirmed_ = true; }
     AppendResult append(Members members);
     Result finish();

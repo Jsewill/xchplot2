@@ -296,7 +296,7 @@ inline FarmingOwnerHealth observe_farming_owner(FarmingMetadataDirectory const& 
     auto const pinned = farm::inventory_detail::stat(handle);
     require(uint64_t(pinned.st_dev) == saved.stamp.device && uint64_t(pinned.st_ino) == saved.stamp.inode && pinned.st_nlink == 1,
         "farming owner changed before its lock observation");
-    if (file_io::lock_file(handle.fd, file_io::lock_exclusive | file_io::lock_nonblocking))
+    if (file_io::lock_file(handle.fd, file_io::lock_shared | file_io::lock_nonblocking))
     { require(errno == EWOULDBLOCK || errno == EAGAIN || errno == EBUSY, "cannot observe farming owner lock"); result.lock_held = true; }
     handle = farm::inventory_detail::Handle{};
     result.checked = true; result.instance = owner.instance; result.host = owner.host;

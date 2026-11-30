@@ -86,6 +86,7 @@ public:
     }
 
     explicit MergeState(std::string path, Config cfg, bool resume, std::optional<Identity> initial);
+    int& publication_handle() { return fd_; }
     ~MergeState();
     MergeState(MergeState const&) = delete;
     MergeState& operator=(MergeState const&) = delete;

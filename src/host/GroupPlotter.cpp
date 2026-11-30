@@ -4399,6 +4399,13 @@ struct Construction
         same_saved(saved, identity()); confirm_identity(); ++automatic_merges;
         if (report) std::cerr << path << ": automatic construction selected merged\n";
     }
+    int* publication_handle()
+    {
+        if (external) return &external->publication_handle();
+        if (merged) return &merged->publication_handle();
+        if (staged) return &staged->publication_handle();
+        return &incremental->publication_handle();
+    }
     void confirm_identity(bool writing = false)
     {
         auto confirm = [&]
@@ -4429,8 +4436,9 @@ struct Construction
                     "shared/reflinked target extents require explicit unsharing before growth. Make an independent copy with cp --reflink=never",
                     "cannot inspect published group extent sharing before growth");
                 unchanged(held, path);
+                pinned = {};
 #endif
-                publication::hide(path); confirm();
+                publication::hide(path, publication_handle()); confirm();
             }
             else if (confirm_recovered_private_name)
             {
@@ -4462,7 +4470,7 @@ struct Construction
             (!external || external_released), "only a finished group with retired checkpoints can be published");
         group_grow::grow_failpoint("publication-ready");
         group_grow::ConstructionTiming timing;
-        publication::publish(path);
+        publication::publish(path, publication_handle());
         auto const& header = identity().header;
         timing.finish("publish", header.group_id, header.meta_group, path, 0, header.group_size);
         group_grow::grow_failpoint("publication-renamed");
@@ -7082,9 +7090,8 @@ void check_outputs(fs::path const& directory, std::span<Output const> outputs, u
 }
 struct DirectoryBusy : std::runtime_error
 { DirectoryBusy() : std::runtime_error("rollover directory is already in use; wait for its current writer to finish") {} };
-struct DirectoryLock
+struct DirectoryLock : group_grow::FarmingOutputLock
 {
-    int fd = -1;
     fs::path path;
     uint64_t device = 0, inode = 0;
     explicit DirectoryLock(fs::path value) : path(std::move(value))
@@ -7092,22 +7099,19 @@ struct DirectoryLock
         fd = file_io::open_file(path.c_str(), file_io::read_only | file_io::directory | file_io::close_on_exec | file_io::no_follow);
         require(fd >= 0, "cannot open rollover destination directory");
         file_io::Stat info{};
-        if (file_io::lock_file(fd, file_io::lock_exclusive | file_io::lock_nonblocking) != 0)
+        if (group_grow::lock_farming_directory(fd, file_io::lock_exclusive | file_io::lock_nonblocking, file_io::FileUse::group, sentinel) != 0)
         {
             int const error = errno;
-            file_io::close_file(fd);
-            fd = -1;
             if (error == EWOULDBLOCK || error == EAGAIN || error == EBUSY) throw DirectoryBusy{};
             throw std::runtime_error("cannot lock rollover destination directory");
         }
-        if (file_io::inspect_fd(fd, &info))
-        { file_io::close_file(fd); fd = -1; throw std::runtime_error("cannot inspect rollover destination directory"); }
+        require(!file_io::inspect_fd(fd, &info), "cannot inspect rollover destination directory");
         device = info.st_dev;
         inode = info.st_ino;
     }
-    ~DirectoryLock() { if (fd >= 0) file_io::close_file(fd); }
     void check() const
     {
+        group_grow::check_farming_directory_lock(fd, sentinel);
         file_io::Stat info{};
         require(file_io::inspect_link(path.c_str(), &info) == 0 && file_io::is_directory(info.st_mode) &&
                     uint64_t(info.st_dev) == device && uint64_t(info.st_ino) == inode,
@@ -16242,7 +16246,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 publication_directories); }, farm->state.job_id,
             farm->metadata_directories.empty() ? std::optional<bool>{} : farm->metadata_directories.front()->legacy};
     }
-    std::map<fs::path, group_grow::farm::inventory_detail::Handle> named_locks;
+    std::map<fs::path, group_grow::FarmingOutputLock> named_locks;
     if (!farm) for (auto const& path : paths)
     {
         auto [at, first] = named_locks.try_emplace(file_io::resolved_path(path.parent_path()));
@@ -25097,6 +25101,7 @@ int run_farming(Arguments args)
     auto attached = [&]
     {
         if (!queued.empty() && !control_command) return print_queued_farming_update(args, queued);
+        require(job.saved.has_value(), "the destination is already in use by another writer. Wait for it to finish or publish its farming plan, then repeat the command");
         if (!args.quiet && !args.json)
             std::cerr << (args.policy_only && control_command ? "[fill] control intent recorded; showing saved progress.\n" :
                 "[fill] the saved job already has a coordinator; showing its current progress.\n");
