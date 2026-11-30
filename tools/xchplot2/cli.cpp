@@ -320,11 +320,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    `cmake --build <build-dir>` first. Useful for post-refactor\n"
         << "    regression screening.\n"
         << "  " << prog << " devices\n"
-        << "    List every visible SYCL GPU device + the host CPU plotter\n"
-        << "    with id, name, backend, capacity, and which sort path the\n"
-        << "    runtime dispatcher will route a worker to (CUB on cuda-\n"
-        << "    backend devices when this build links CUB, otherwise SortSycl).\n"
-        << "    Use the printed [N] / [cpu] index with --devices in plot/batch.\n"
+        << "    List visible SYCL GPUs and host CPU nodes with their capacity.\n"
+        << "    Add -v for backend and GPU sort details. Use the listed IDs with\n"
+        << "    --devices, for example --devices 0,cpu0.\n"
         << "  " << prog << " completions <bash|zsh|fish>\n"
         << "    Print a shell completion script to stdout.\n"
         << "\n"
@@ -1615,7 +1613,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         // the runtime dispatcher will route a worker on this device
         // to (CUB on cuda-backend queues when this build links the
         // CUB sort path; SortSycl otherwise — see SortDispatch.cpp).
-        // Use the printed `[gpu0]` / `[cpu0]` index with `--devices`.
+        // GPU rows show numeric indices; CPU rows show cpu0, cpu1, etc.
         auto devices = pos2gpu::list_gpu_devices();
         auto const cpu_nodes = pos2gpu::available_numa_nodes();
         // "1 CPU" was hard-coded, which a multi-socket host makes a lie — it
