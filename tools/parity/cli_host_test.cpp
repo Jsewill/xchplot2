@@ -342,7 +342,7 @@ int main(int argc, char** argv)
     put(config, "");
     assert(cli({"--config", config.string()}) != 0);
     assert(cli({"--unknown", "--config", config.string()}) != 0);
-    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check"}) {
+    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check", "completions"}) {
         int const calls_before_help = batch_calls;
         auto const [code, help] = capture({command, "--help", "--config", config.string()});
         assert(code == 0 && help.starts_with("Usage:") && help.find(command) != std::string::npos);
@@ -353,7 +353,7 @@ int main(int argc, char** argv)
     assert(cli({"plot", "--farmer-pk", "--help", "--config", config.string()}) != 0);
     assert(cli({"verify", "unused.gplot", "--trials", "--help", "--config", config.string()}) != 0);
     put(config, "[defaults]\nverbose=true\nquiet=false\n");
-    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check"})
+    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check", "completions"})
         assert(capture({command, "--config", config.string(), "--help"}).first == 0);
     assert(capture({"--config", config.string(), "batch", "--help"}).first == 0);
     assert(capture({"compute", "--config", config.string(), "--help"}).first == 0);

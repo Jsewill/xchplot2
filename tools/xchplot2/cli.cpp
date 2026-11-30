@@ -360,6 +360,10 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
 void print_command_help(char const* prog, std::string_view command, std::ostream& out = std::cout)
 {
     out << "Usage: " << prog << ' ' << command;
+    if (command == "completions") {
+        out << " <bash|zsh|fish>\nWrite the completion script for the selected shell to standard output.\n";
+        return;
+    }
     if (command == "plot")
         out << " -f FARMER_KEY -c POOL_ADDRESS [OPTIONS]\n"
             "Create plots and save a resumable job. Farming uses k=28; other sizes are test-only.\n"
@@ -426,13 +430,13 @@ bool command_help(char const* prog, std::string_view command, std::string_view o
 bool has_command_help(std::string_view command)
 {
     return command == "plot" || command == "batch" || command == "bench" || command == "test" ||
-        command == "verify" || command == "devices" || command == "parity-check";
+        command == "verify" || command == "devices" || command == "parity-check" || command == "completions";
 }
 
 bool known_config_section(std::string_view section)
 {
     if (!section.starts_with("compute."))
-        return section == "defaults" || section == "compute" || section == "completions" ||
+        return section == "defaults" || section == "compute" ||
             has_command_help(section) || pos2gpu::is_group_command(section);
 
     section.remove_prefix(std::string_view("compute.").size());
@@ -2947,9 +2951,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         //   xchplot2 completions zsh  > _xchplot2 + add to fpath
         //   xchplot2 completions fish > ~/.config/fish/completions/xchplot2.fish
         if (argc < 3) {
-            std::cerr << "Error: xchplot2 completions <bash|zsh|fish>\n";
+            print_command_help(argv[0], mode, std::cerr);
             return 1;
         }
+        if (command_help(argv[0], mode, argv[2])) return 0;
         std::string const shell = argv[2];
         if (shell == "bash") {
             std::cout << R"(# bash completion for xchplot2 — source this from ~/.bashrc:
