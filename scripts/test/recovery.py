@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check process cancellation and durable recovery with real CPU plots."""
 import ctypes
+import errno
 import filecmp
 import hashlib
 import json
@@ -415,6 +416,45 @@ def check_publication_paths(binary, out, row, common):
     assert hashlib.sha256(target.read_bytes()).digest() == expected
 
 
+def check_manifest_owner(args, job):
+    def resume(*extra):
+        return subprocess.run([*args, "--resume", *extra], capture_output=True, text=True, encoding="utf-8", timeout=90)
+
+    saved = job.read_bytes()
+    try:
+        job.write_bytes(b"invalid manifest\n")
+        for options in ((), ("--manifest", job)):
+            refused = resume(*options)
+            assert refused.returncode == 2 and "manifest line" in refused.stderr, refused
+    finally:
+        job.write_bytes(saved)
+    if os.name != "posix":
+        return
+    if os.geteuid():
+        mode = job.stat().st_mode & 0o777
+        try:
+            job.chmod(0)
+            refused = resume()
+            assert refused.returncode == 2 and "cannot open manifest" in refused.stderr, refused
+        finally:
+            job.chmod(mode)
+        return
+    foreign = job.with_name("xchplot2-job-other.tsv")
+    try:
+        foreign.write_bytes(b"invalid manifest\n")
+        foreign.chmod(0o600)
+        try:
+            os.chown(foreign, 65534, -1)
+        except OSError as error:
+            if error.errno not in (errno.EPERM, errno.EINVAL, errno.ENOTSUP):
+                raise
+            return  # Some containers map only the test user.
+        assert resume().returncode == 0
+        assert resume("--manifest", foreign).returncode == 2
+    finally:
+        foreign.unlink()
+
+
 def main(cancel_signal):
     windows = os.name == "nt"
     label = "Windows Ctrl-Break" if windows else signal.Signals(cancel_signal).name
@@ -494,6 +534,7 @@ def main(cancel_signal):
                 assert set(result.stdout.splitlines()) == expected
                 assert job.read_bytes() == saved
                 assert all(hashlib.sha256(Path(p).read_bytes()).hexdigest() == h for p, h in hashes.items())
+                check_manifest_owner(args, job)
                 print(f"{label}: drained current plots; resume preserved keys and completed files")
 
                 failed = sorted(expected)[0]

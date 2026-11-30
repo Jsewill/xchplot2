@@ -144,6 +144,69 @@ inline std::chrono::steady_clock::time_point catalog_deadline(InventoryLimits co
     require(available > 0 && milliseconds <= uint64_t(available), "farm catalog deadline exceeds the monotonic clock range");
     return now + std::chrono::milliseconds(milliseconds);
 }
+// A bind mount can expose a claimed file or directory without a private
+// component in the visible path. Read the mount roots once per inventory.
+class PrivateWorkPaths
+{
+    std::set<fs::path::string_type> mounts_;
+    uint64_t retained_ = 0;
+    fs::path last_parent_;
+    bool last_private_ = false;
+    bool aliased(fs::path const& path) const
+    {
+        if (mounts_.empty()) return false;
+        auto current = path;
+        while (!mounted(current))
+        {
+            auto parent = current.parent_path();
+            if (parent == current) return false;
+            current = std::move(parent);
+        }
+        return true;
+    }
+public:
+#ifdef __linux__
+    void read_mounts(std::istream& mounts, InventoryLimits const& limits, uint64_t budget)
+    {
+        auto const deadline = catalog_deadline(limits, 0);
+        budget = std::min(budget, limits.memory_bytes / 2);
+        // Reserve space for the row buffer, tokenization and decoded paths
+        // while the retained aliases share the caller's remaining grant.
+        constexpr uint64_t workspace = 4 * farming_mount_record_bytes;
+        require(budget >= workspace, "farm inventory mount inspection exceeds its memory budget");
+        budget -= workspace;
+        visit_farming_mounts(mounts, [&](auto, auto, auto const&, fs::path const& root, fs::path const& point, auto const&) {
+            if (!farm_metadata_detail::private_work_namespace(root, true) || mounted(point)) return;
+            uint64_t const charge = sizeof(std::string) + 8 * sizeof(void*) + 2 * (point.native().size() + 1);
+            require(retained_ <= budget && charge < budget - retained_, "private mount aliases exceed the farm inventory memory budget");
+            mounts_.insert(point.native()); retained_ += charge;
+        }, [&] { check(limits, deadline); });
+    }
+#endif
+    explicit PrivateWorkPaths(InventoryLimits const& limits = {}, uint64_t budget = UINT64_MAX)
+    {
+#ifdef __linux__
+        std::ifstream mounts("/proc/self/mountinfo");
+        require(mounts.is_open(), "cannot inspect mounts for private migration sources");
+        read_mounts(mounts, limits, budget);
+#endif
+    }
+    uint64_t memory_bytes() const { return retained_; }
+    bool mounted(fs::path const& path) const { return !mounts_.empty() && mounts_.contains(path.native()); }
+    bool contains(fs::path const& path) const
+    {
+        auto const absolute = file_io::normalized_absolute(path);
+        if (aliased(absolute) || farm_metadata_detail::private_work_namespace(absolute)) return true;
+        auto const resolved = file_io::resolved_path(absolute);
+        return resolved != absolute && (aliased(resolved) || farm_metadata_detail::private_work_namespace(resolved));
+    }
+    bool source(fs::path const& path)
+    {
+        auto const parent = path.parent_path();
+        if (last_parent_ != parent) { last_private_ = contains(parent); last_parent_ = parent; }
+        return last_private_ || mounted(path);
+    }
+};
 inline bool hex(std::string const& text, size_t bytes)
 { return text.size() == bytes * 2 && text.find_first_not_of("0123456789abcdef") == text.npos; }
 inline stream_state::Stamp stamp(file_io::Stat const& s)
@@ -319,9 +382,10 @@ class InventorySourcePin
     inventory_detail::RootHandle root_handle_;
     inventory_detail::SourceHandle source_;
 public:
-    InventorySourcePin(InventoryRoot const& root, InventoryPlot const& plot, InventoryLimits const& limits = {}, std::string current_relative = {}, bool retirement = false)
+    InventorySourcePin(InventoryRoot const& root, InventoryPlot const& plot, InventoryLimits const& limits = {}, std::string current_relative = {}, bool retirement = false,
+        bool share_delete = false)
         : root_(root), plot_(plot), root_handle_(file_io::native_path(root.path)),
-          source_(root_handle_, current_relative.empty() ? plot.relative_path : current_relative, retirement)
+          source_(root_handle_, current_relative.empty() ? plot.relative_path : current_relative, retirement, share_delete)
     {
         inventory_detail::validate_limits(limits); root_handle_.matches(root_);
         auto const current = inventory_detail::observe_handle(source_.handle, current_relative.empty() ? plot.relative_path : current_relative, limits);
@@ -856,9 +920,12 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
     uint64_t retained = memory(result), enumerated = 0;
     std::map<std::pair<uint64_t, uint64_t>, size_t> roots;
     std::map<std::pair<uint64_t, uint64_t>, size_t> files;
+    require(retained < limits.memory_bytes / 2, "farm inventory roots exceed its memory budget");
+    PrivateWorkPaths const private_work(limits, limits.memory_bytes / 2 - retained);
+    retained += private_work.memory_bytes();
     for (auto const& path : paths)
     {
-        require(!farm_metadata_detail::group_work_namespace(path), "cannot inventory a private group working directory");
+        require(!private_work.contains(path), "cannot inventory a private group working directory or migration retirement claim");
         check(limits, deadline); RootHandle root(path); auto const info = stat(root.handle);
         require(roots.emplace(std::pair{uint64_t(info.st_dev), uint64_t(info.st_ino)}, result.roots.size()).second,
             "farm inventory contains duplicate root identities");
@@ -913,6 +980,8 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
             for (auto const& name : names)
             {
                 check(limits, deadline); std::string const relative_name = current.empty() ? name : current + '/' + name;
+                auto const path = root.path / file_io::native_path(relative_name);
+                if (private_work.mounted(path)) continue;
                 bounded_text(relative_name); file_io::Stat info{};
 #ifndef _WIN32
                 bool const inspected = !::fstatat(directory.fd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW);
@@ -921,7 +990,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
 #endif
                 if (inspected && file_io::is_directory(info.st_mode))
                 {
-                    if (farm_metadata_detail::group_work_component(root.path / file_io::native_path(relative_name), true)) continue;
+                    if (farm_metadata_detail::group_work_kind(path, true) != farm_metadata_detail::GroupWork::none) continue;
                     auto const selected = roots.find({uint64_t(info.st_dev), uint64_t(info.st_ino)});
                     if (selected != roots.end())
                     {

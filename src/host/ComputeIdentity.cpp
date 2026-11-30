@@ -1214,6 +1214,13 @@ std::string ComputeDefaults::local_broker_host() const
         if (broker == endpoint_text({host, broker_port})) return host;
     return {};
 }
+Endpoint ComputeDefaults::worker_listener() const
+{
+    Endpoint listen{"::", worker_port};
+    for (size_t i = 0; i + 1 < worker_arguments.size(); i += 2)
+        if (worker_arguments[i] == "--listen") listen = parse_endpoint(worker_arguments[i + 1]);
+    return listen;
+}
 void configure_local_broker(PoolIdentity const& pool, BrokerListener const& listener, bool select)
 {
     PoolLock lock(pool.directory);

@@ -1761,6 +1761,7 @@ set_target_properties(gpu_ci_info PROPERTIES
 
 add_executable(sycl_twophase_budget_test tools/parity/sycl_twophase_budget_test.cpp)
 target_include_directories(sycl_twophase_budget_test PRIVATE src)
+target_link_libraries(sycl_twophase_budget_test PRIVATE Threads::Threads)
 x2_add_sycl_to_target(TARGET sycl_twophase_budget_test
                      SOURCES tools/parity/sycl_twophase_budget_test.cpp)
 

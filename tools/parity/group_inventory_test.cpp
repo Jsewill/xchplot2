@@ -195,6 +195,30 @@ void inventory(fs::path const& directory)
     rejects([&] { (void)scan_farm_inventory(split_roots, tiny); }, "total entry bound restarted at each root");
     fs::remove_all(empty_tree); fs::remove_all(directory / "other-empty-tree");
     tiny = {}; tiny.cancelled = [] { return true; }; rejects([&] { (void)scan_farm_inventory(roots, tiny); }, "cancellation was ignored");
+#ifdef __linux__
+    {
+        auto const secret = "/.xchplot2-retire-" + std::string(64, 'd');
+        auto row = [&](std::string const& point) { return "2 1 8:1 " + secret + " " + point + " rw - ext4 dev rw\n"; };
+        std::string const ordinary = "1 0 8:1 / / rw - overlay dev lowerdir=" + std::string(4 * farming_mount_record_bytes, 'x') + '\n';
+        inventory_detail::PrivateWorkPaths index; auto const base = index.memory_bytes();
+        std::istringstream first(ordinary + row("/hidden-claim") + row("/hidden-claim"));
+        index.read_mounts(first, {}, UINT64_MAX);
+        require(index.source("/hidden-claim/source") && index.mounted("/hidden-claim") && !index.source("/hidden-claim-sibling/source"),
+            "private mount lookup crossed a path boundary or lost a mount after long filesystem options");
+        auto const charged = index.memory_bytes();
+        require(charged > base, "private mount alias used no retained inventory memory");
+        std::istringstream extra(row("/another-claim"));
+        rejects([&] { index.read_mounts(extra, {}, 4 * farming_mount_record_bytes + charged); },
+            "another private mount exceeded the remaining inventory memory grant");
+        unsigned checks = 0; InventoryLimits stop; stop.cancelled = [&] { return ++checks == 3; };
+        std::istringstream long_row(ordinary + row("/missed"));
+        rejects([&] { index.read_mounts(long_row, stop, UINT64_MAX); }, "private mount scan ignored cancellation inside a long record");
+        require(!index.mounted("/missed"), "mount inspection continued past cancellation");
+        stop.timeout_ms = 1; stop.cancelled = [] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); return false; };
+        std::istringstream expired(row("/expired"));
+        rejects([&] { index.read_mounts(expired, stop, UINT64_MAX); }, "private mount scan ignored its operation deadline");
+    }
+#endif
     rejects([&] { (void)inventory_detail::catalog_deadline({}, 100001); }, "catalog allowance ignored the entry bound");
     auto malicious = observed; malicious.plots[0].relative_path = "../outside";
     rejects([&] { (void)farm_inventory_text(malicious); }, "parent path escaped inventory root");

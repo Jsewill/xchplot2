@@ -180,6 +180,32 @@ void shard_pool_failures()
     }
     assert(sycl::allocations.empty());
 }
+
+void optional_scratch_failures()
+{
+    using namespace pos2gpu::sycl_backend;
+    using Failure = sycl::allocation_failure;
+    sycl::queue q;
+    set_twophase_budget(q, 812);
+    for (auto failure : {Failure::null, Failure::exception, Failure::device_loss, Failure::invalid}) {
+        sycl::fail_allocation = failure;
+        sycl::successful_before_failure = 2;
+        bool const recoverable = failure == Failure::null || failure == Failure::exception;
+        try {
+            assert(!acquire_twophase_scratch(q, 100) && recoverable);
+        } catch (sycl::exception const& error) {
+            assert(!recoverable);
+            assert(std::string_view(error.what()).find(failure == Failure::device_loss ?
+                "CUDA_ERROR_ILLEGAL_ADDRESS" : "CUDA:1") != std::string_view::npos);
+        }
+        assert(!twophase_bytes_held(q) && sycl::allocations.empty());
+        sycl::fail_allocation = Failure::none;
+        assert(acquire_twophase_scratch(q, 100));
+        release_twophase_scratch(q);
+        set_twophase_budget(q, 812);
+    }
+    release_twophase_scratch(q);
+}
 }
 namespace pos2gpu {
 void bind_current_device(int id) { bound_device = id; }
@@ -227,6 +253,7 @@ int main(int argc, char** argv)
     }).detach();
     match_dispatches();
     failed_native_frees();
+    optional_scratch_failures();
     shard_pool_failures();
     std::vector<GpuPipelineConfig> configs(5);
     for (auto& c : configs) c.k = 18;

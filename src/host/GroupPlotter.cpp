@@ -12067,7 +12067,17 @@ ReplotInputs load_replot_review(Arguments const& args)
             file_io::normalized_absolute(group_grow::replot_authority_directory(result.digest) / ".xchplot2/grow-replot.review") == private_review),
             "private migration job is outside its saved destinations");
     }
-    for (auto index : result.review.sources) require(index < result.inventory.plots.size(), "replot review selects an absent inventory entry");
+    auto const limits = replot_inventory_limits(args);
+    auto const until = group_grow::farm::inventory_detail::catalog_deadline(limits, result.review.sources.size());
+    group_grow::farm::inventory_detail::PrivateWorkPaths private_work(limits, args.max_ram / 2 - result.memory_bytes);
+    for (auto index : result.review.sources)
+    {
+        group_grow::farm::inventory_detail::check(limits, until);
+        require(index < result.inventory.plots.size(), "replot review selects an absent inventory entry");
+        auto const& plot = result.inventory.plots[size_t(index)];
+        require(!private_work.source(file_io::native_path(result.inventory.roots.at(plot.root).path) / file_io::native_path(plot.relative_path)),
+            "saved migration selects a private workspace or retirement claim. Preserve the owning migration and review its public sources again");
+    }
     group_grow::farm::validate_inventory_coverage(result.resources, replot_inventory_counts(result.inventory));
     return result;
 }
@@ -12520,18 +12530,25 @@ ReplotInputs make_replot_review(Arguments const& args)
         sum(group_grow::farm::farm_inventory_memory(result.inventory), group_grow::farm::profile_memory(result.resources)));
     require(retained_selection < args.max_ram / 2,
         "migration source selection and retained inventory exceed --max-host-ram");
-    std::vector<uint64_t> candidates; candidates.reserve(result.inventory.plots.size()); auto const source_roots = replot_source_roots(args, result.inventory);
-    FarmingPathExclusions const exclusions(args.excluded_destinations);
-    for (size_t index = 0; index < result.inventory.plots.size(); ++index)
+    auto const until = inventory_detail::catalog_deadline(limits, result.inventory.plots.size());
+    auto const ranking_grant = args.max_ram / 2 - retained_selection;
+    auto const index_bytes = product(result.inventory.plots.size(), sizeof(uint64_t));
+    require(index_bytes < ranking_grant, "migration source indices exceed their bounded memory grant");
+    std::vector<uint64_t> candidates; candidates.reserve(result.inventory.plots.size());
     {
-        auto const& plot = result.inventory.plots[index];
-        auto const path = file_io::native_path(result.inventory.roots.at(plot.root).path) / file_io::native_path(plot.relative_path);
-        if (source_roots.at(plot.root) && replot_source_candidate(plot) && !exclusions.contains(path))
-            candidates.push_back(index);
+        auto const source_roots = replot_source_roots(args, result.inventory);
+        FarmingPathExclusions const exclusions(args.excluded_destinations);
+        inventory_detail::PrivateWorkPaths private_work(limits, ranking_grant - index_bytes);
+        for (size_t index = 0; index < result.inventory.plots.size(); ++index)
+        {
+            inventory_detail::check(limits, until);
+            auto const& plot = result.inventory.plots[index];
+            auto const path = file_io::native_path(result.inventory.roots.at(plot.root).path) / file_io::native_path(plot.relative_path);
+            if (source_roots.at(plot.root) && replot_source_candidate(plot) && !private_work.source(path) && !exclusions.contains(path))
+                candidates.push_back(index);
+        }
     }
     require(!candidates.empty(), "selected inventory roots have no supported PoS1 retirement candidates");
-    auto const ranking_grant = args.max_ram / 2 - retained_selection;
-    require(product(candidates.capacity(), sizeof(uint64_t)) < ranking_grant, "migration source indices exceed their bounded memory grant");
     candidates = limit_replot_sources(args, result.inventory, rank_replot_sources(result.resources, result.inventory, candidates, ranking_grant,
         args.replot_max_source_files ? args.replot_max_source_files : uint64_t(replot_maximum_batch_sources), args.replot_max_source_bytes));
     require(!candidates.empty(), "replot source limits do not select any whole eligible old files");
@@ -12539,7 +12556,6 @@ ReplotInputs make_replot_review(Arguments const& args)
     // selector. An explicit zero retains replacement-first operation.
     if (!args.reclaim_before_set) for (auto index : candidates)
         review.reclaim_before_bytes = sum(review.reclaim_before_bytes, result.inventory.plots.at(size_t(index)).identity.allocated_bytes);
-    auto const until = inventory_detail::catalog_deadline(limits, result.inventory.plots.size());
     for (auto index : candidates)
     {
         auto const& plot = result.inventory.plots.at(size_t(index));
@@ -14206,8 +14222,9 @@ StatusComputeObservation inspect_status_compute(Arguments const& args, std::chro
     auto const& live = *result.live;
     result.complete = live.complete; result.diagnosis.status = live.status;
     result.diagnosis.blocking = live.blocking; result.diagnosis.condition = live.reason;
-    result.diagnosis.evidence = live.checked ? "current authenticated broker registrations; discovery alone is not compute availability" :
-        "selected local compute settings; no authenticated live broker observation";
+    result.diagnosis.evidence = live.brokers ? "worker registries from the selected authenticated brokers" :
+        "selected local compute settings; no authenticated broker registry was observed";
+    if (live.direct_workers) result.diagnosis.evidence += "; workers also answered authenticated direct discovery queries";
     result.diagnosis.unknowns = live.unknowns; result.diagnosis.next = live.next_action;
 #else
     (void)deadline; result.complete = false;
@@ -14229,11 +14246,14 @@ group_grow::DashboardFrame status_dashboard(StatusDiagnosis const& diagnosis, St
     if (compute.live)
     {
         auto const& live=*compute.live;
+        frame.add(Frame::workers,std::to_string(live.registered_workers)+" broker-registered   "+
+            std::to_string(live.direct_workers)+" observed directly");
         frame.add(Frame::workers,std::to_string(live.accepting_generation)+" accepting generation   "+
             std::to_string(live.paused)+" paused   "+std::to_string(live.draining)+" draining");
         for (auto const& worker : live.worker_resources)
         {
-            frame.add(Frame::workers,worker.host+"   "+worker.gpu_identity+"   "+worker.admission,
+            frame.add(Frame::workers,std::string(worker.registered ? "Broker-registered" : "Direct observation only")+"   "+
+                worker.host+"   "+worker.gpu_identity+"   "+worker.admission,
                 worker.identity+"   "+std::to_string(worker.slots)+" slots offered");
             if (!worker.gpu_recovery.empty()) frame.add(Frame::workers,"GPU recovering",worker.gpu_recovery);
         }
@@ -14254,10 +14274,12 @@ void print_status_compute(std::ostream& out, StatusComputeObservation const& val
             out << ",\"configured\":" << (live.configured ? "true" : "false") << ",\"authenticated_observation\":" << (live.checked ? "true" : "false")
                 << ",\"complete\":" << (live.complete ? "true" : "false") << ",\"observed_at_unix_ms\":" << live.observed_at_unix_ms
                 << ",\"brokers_observed\":" << live.brokers << ",\"workers_observed\":" << live.workers
+                << ",\"registered_workers\":" << live.registered_workers << ",\"directly_observed_workers\":" << live.direct_workers
                 << ",\"oldest_worker_registration_age_ms\":" << live.oldest_worker_registration_age_ms
                 << ",\"compatible_accepting_generation_workers\":" << live.accepting_generation
                 << ",\"compatible_accepting_codec_workers\":" << live.accepting_codec << ",\"paused_workers\":" << live.paused
                 << ",\"draining_workers\":" << live.draining << ",\"drained_workers\":" << live.drained
+                << ",\"mixed_admission_workers\":" << live.mixed_admission
                 << ",\"contract_mismatch_workers\":" << live.incompatible << ",\"discovery\":" << json_string(live.discovery)
                 << ",\"certificate_expired\":" << (live.certificate_expired ? "true" : "false")
                 << ",\"authority_expired\":" << (live.authority_expired ? "true" : "false")
@@ -14266,7 +14288,19 @@ void print_status_compute(std::ostream& out, StatusComputeObservation const& val
                 << ",\"worker_pool_id\":" << json_string(live.worker_pool_id)
                 << ",\"local_worker_intent\":" << json_string(live.local_worker_intent)
                 << ",\"local_worker_intent_action\":" << json_string(live.local_worker_intent_action)
-                << ",\"issues\":[";
+                << ",\"worker_observations\":[";
+            for (size_t i = 0; i < live.worker_resources.size(); ++i)
+            {
+                auto const& worker = live.worker_resources[i];
+                if (i) out << ',';
+                out << "{\"identity\":" << json_string(worker.identity) << ",\"instance\":" << json_string(worker.instance)
+                    << ",\"host\":" << json_string(worker.host) << ",\"admission\":" << json_string(worker.admission)
+                    << ",\"registered\":" << (worker.registered ? "true" : "false")
+                    << ",\"observed_directly\":" << (worker.observed_directly ? "true" : "false")
+                    << ",\"accepts_registered_generation\":" << (worker.accepts_generation ? "true" : "false")
+                    << ",\"accepts_registered_codec\":" << (worker.accepts_codec ? "true" : "false") << '}';
+            }
+            out << "],\"issues\":[";
             for (size_t i = 0; i < live.issues.size(); ++i)
             { if (i) out << ','; out << "{\"endpoint\":" << json_string(live.issues[i].endpoint) << ",\"reason\":" << json_string(live.issues[i].reason) << '}'; }
             out << ']';
@@ -14281,20 +14315,25 @@ void print_status_compute(std::ostream& out, StatusComputeObservation const& val
         }
         else
         {
-            out << "  Authenticated broker observation: " << (live.checked ? "yes" : "no") << "; " << (live.complete ? "complete" : "partial")
+            out << "  Authenticated broker observation: " << (live.brokers ? "yes" : "no") << "; " << (live.complete ? "complete" : "partial")
                 << "; observed at " << live.observed_at_unix_ms << " Unix milliseconds\n"
-                << "  Broker registrations: " << live.workers << " workers across " << live.brokers << " brokers; accepting compatible generation "
+                << "  Authenticated direct worker observations: " << live.direct_workers << '\n'
+                << "  Broker registrations: " << live.registered_workers << " workers across " << live.brokers << " brokers; accepting compatible generation "
                 << live.accepting_generation << ", encoding " << live.accepting_codec << "; paused " << live.paused
                 << ", draining " << live.draining << ", drained " << live.drained << ", contract mismatch " << live.incompatible << '\n'
                 << "  Oldest observed worker registration: " << live.oldest_worker_registration_age_ms << " milliseconds since broker contact\n"
                 << "  Discovery: " << live.discovery << '\n';
+            if (live.mixed_admission) out << "  Workers with different admission across brokers: " << live.mixed_admission << '\n';
             if (!live.certificate_expires.empty()) out << "  Certificate expires: " << live.certificate_expires << (live.certificate_expired ? " (renewal required)" : "") << '\n';
             if (!live.authority_expires.empty()) out << "  Pool authority expires: " << live.authority_expires << (live.authority_expired ? " (re-enrollment required)" : "") << '\n';
             if (!live.service_lifecycle.empty()) out << "  Service lifecycle: " << live.service_lifecycle << '\n';
             if (!live.worker_pool_id.empty()) out << "  Saved local worker intent for pool " << live.worker_pool_id.substr(0, 12)
                 << ": " << live.local_worker_intent << "  " << live.local_worker_intent_action << '\n';
-            for (auto const& worker : live.worker_resources) if (!worker.gpu_recovery.empty())
-                out << "  " << worker.host << " GPU recovering: " << worker.gpu_recovery << '\n';
+            for (auto const& worker : live.worker_resources)
+            {
+                if (!worker.registered) out << "  Direct observation only: " << worker.host << "  " << worker.identity << '\n';
+                if (!worker.gpu_recovery.empty()) out << "  " << worker.host << " GPU recovering: " << worker.gpu_recovery << '\n';
+            }
             for (auto const& issue : live.issues) out << "  " << issue.endpoint << ": " << issue.reason << '\n';
         }
     }
@@ -14928,7 +14967,7 @@ void print_farming_choice_json(std::ostream& out, group_grow::FarmingConfig cons
 std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(Arguments const& args) const
 {
     using namespace group_grow;
-    if (args.compute_mode != "off" || args.backend != "cpu" || (!args.max_ram_set && !args.pool_offer_ram_limit) ||
+    if (args.compute_mode != "off" || args.backend != "cpu" ||
         !args.fixtures.empty() || args.protected_resources || migration_managed || !all_replicas) return {};
     auto const workers = args.workers ? unsigned(args.workers) : std::max(1u, profile_detail::logical_cpus());
     Backend producer; producer.mode = "cpu";
@@ -14940,7 +14979,12 @@ std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(
         producer.pool_retained = Backend::pool_client_bytes(args);
     }
 #endif
-    FarmingRun::ConstructionRam ram{0, args.max_ram};
+    FarmingRun::ConstructionRam ram{0, args.max_ram, args.max_ram_set ? "--max-host-ram" : "available host memory"};
+    if (auto const live = available_host_bytes(); live && *live < ram.budget)
+    {
+        ram.budget = *live;
+        ram.option = "available host memory";
+    }
     // One destination can run alone with one codec worker and a singleton
     // batch. Further scratch, live headroom and concurrent work are priced at fill.
     auto const fixed = sum(metadata, CodecScheduler::memory_bytes(workers));
@@ -20442,19 +20486,20 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 if (progress.state == ReplotRetirement::retired && !replot_lane_completed(saved.state, saved.state.batch)) retired = sum(retired, 1);
                 if (progress.predelete && !saved.state.ready) debt = sum(debt, plot.identity.allocated_bytes);
                 auto const original = file_io::native_path(root.path) / file_io::native_path(plot.relative_path);
-                auto const claim = file_io::native_path(root.path) / replot_claim_path(review.farm.job_id, index);
+                auto claim = file_io::native_path(root.path) / replot_claim_path(review.farm.job_id, index);
                 std::string observed, issue;
                 try
                 {
                     inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
-                    check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress);
+                    auto const location = check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress);
+                    claim = file_io::native_path(root.path) / file_io::native_path(location.relative);
                     bool const original_present = retirement_detail::exists(pin.handle.fd, plot.relative_path);
-                    bool const claim_present = retirement_detail::exists(pin.handle.fd, replot_claim_path(review.farm.job_id, index));
+                    bool const claim_present = retirement_detail::exists(pin.handle.fd, location.relative);
                     if (original_present && claim_present) throw std::runtime_error("original source and private claim both exist; preserve both objects");
                     if (claim_present)
                     {
                         auto directory = retirement_detail::private_directory(pin.handle.fd, replot_claim_directory(review.farm.job_id), false);
-                        InventorySourcePin object(root, plot, replot_inventory_limits(args), replot_claim_path(review.farm.job_id, index));
+                        InventorySourcePin object(root, plot, replot_inventory_limits(args), location.relative);
                         observed = "exact-claimed-object-present";
                     }
                     else if (original_present)
@@ -20549,8 +20594,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 try
                 {
                     inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
-                    auto const claim = replot_claim_path(review.farm.job_id, index);
-                    check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress);
+                    auto const claim = check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress).relative;
                     bool const original = retirement_detail::exists(pin.handle.fd, plot.relative_path), claimed = retirement_detail::exists(pin.handle.fd, claim);
                     require(!original || !claimed, "queued source and claim both exist");
                     if (progress.state == ReplotRetirement::retired) require(!original && !claimed, "queued retired source or claim reappeared");
@@ -21304,8 +21348,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
             continue;
         }
         inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
-        auto const relative = replot_claim_path(review.farm.job_id, index);
-        check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress);
+        auto const relative = check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress).relative;
         bool const original = retirement_detail::exists(pin.handle.fd, plot.relative_path), claimed = retirement_detail::exists(pin.handle.fd, relative);
         require(!original || !claimed, "source and claim both exist; preserve both objects before revalidation");
         if (progress.state == ReplotRetirement::retired)
@@ -23554,7 +23597,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             bool const active = progress.state == ReplotRetirement::active;
             if (active) recheck_replot_source(args, root, plot);
             progress.directory_binding = bind_replot_retirement(root, plot, review.farm.job_id, source_index, replot_inventory_limits(args));
-            if (!journal.state.bound_retirements) persist([](auto& state) { state.bound_retirements = true; });
+            if (!journal.state.bound_retirements) persist([](auto& state) { state.bound_retirements = state.recorded_unlinks = true; });
             progress.state = ReplotRetirement::claim_intent;
             if (active) progress.predelete = predelete;
             save_progress(progress);
@@ -23565,23 +23608,29 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             }
         }
         bool const intent = progress.state == ReplotRetirement::claim_intent;
+        auto location = check_replot_retirement_directories(root, plot, review.farm.job_id, source_index, progress);
         if (intent || !replot_claim_missing(root, plot, review.farm.job_id, source_index))
         {
             file_io::Stat held{};
             bool const claimed = !file_io::inspect_link(file_io::native_path(root.path) / file_io::native_path(claim), &held);
             if (intent) recheck_replot_source(args, root, plot, claimed ? claim : "");
             // A durable claimed revision can survive a rolled-back rename.
-            if (intent || !claimed) authorize();
-            (void)claim_replot_source(root, plot, review.farm.job_id, source_index, progress.directory_binding, replot_inventory_limits(args), !intent, check_replacement);
+            if (!location.sealed && (intent || !claimed)) authorize();
+            if (!location.sealed) (void)claim_replot_source(root, plot, review.farm.job_id, source_index, progress.directory_binding, replot_inventory_limits(args), !intent, check_replacement);
             if (intent)
             {
                 progress.state = ReplotRetirement::claimed;
                 save_progress(progress);
                 grow_failpoint("replot-retirement-claimed");
             }
+            if (!journal.state.recorded_unlinks) persist([](auto& state) { state.recorded_unlinks = true; });
             unlink_replot_claim(root, plot, review.farm.job_id, source_index, progress.directory_binding, replot_inventory_limits(args), authorize, check_replacement);
+            location.receipt = true;
         }
-        confirm_replot_retirement(root, plot, review.farm.job_id, source_index, progress.directory_binding);
+        require(location.receipt || progress.unlink_observed, "cannot credit a missing retirement claim without a recorded unlink");
+        confirm_replot_retirement(root, plot, review.farm.job_id, source_index, progress.directory_binding, progress.unlink_observed);
+        if (!progress.unlink_observed) { progress.unlink_observed = true; save_progress(progress); }
+        clear_replot_removal_receipt(root, plot, review.farm.job_id, source_index, progress.directory_binding);
         save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress.predelete});
         record_retired(source_index);
     };
@@ -23851,12 +23900,12 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             {
                 auto const index = review.sources.at(size_t(plan.first_source) + source); auto const& plot = inventory.plots.at(size_t(index));
                 auto const& root = inventory.roots.at(plot.root); auto const& pending = progress.at(source);
-                check_replot_retirement_directories(root, plot, review.farm.job_id, index, pending);
+                auto const location = check_replot_retirement_directories(root, plot, review.farm.job_id, index, pending);
                 if (pending.state == ReplotRetirement::claimed && replot_claim_missing(root, plot, review.farm.job_id, index)) continue;
                 std::string relative;
                 if (pending.state != ReplotRetirement::active)
                 {
-                    file_io::Stat held{}; auto const claim = replot_claim_path(review.farm.job_id, index);
+                    file_io::Stat held{}; auto const& claim = location.relative;
                     if (!file_io::inspect_link(file_io::native_path(root.path) / claim, &held)) relative = claim;
                     else { require(errno == ENOENT, "cannot inspect queued source retirement claim"); relative = plot.relative_path; }
                 }
@@ -24220,14 +24269,14 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     // its retired update. Existing free space already includes
                     // that deletion; only the pending resource-count transition is
                     // projected until retire() records it and the reader unloads.
-                    check_replot_retirement_directories(root, plot, review.farm.job_id, source_index, progress);
+                    auto const location = check_replot_retirement_directories(root, plot, review.farm.job_id, source_index, progress);
                     if (progress.state == ReplotRetirement::claimed &&
                         replot_claim_missing(root, plot, review.farm.job_id, source_index)) continue;
                     std::string current;
                     if (progress.state != ReplotRetirement::active)
                     {
                         current = plot.relative_path;
-                        file_io::Stat held{}; auto const claimed = replot_claim_path(review.farm.job_id, source_index);
+                        file_io::Stat held{}; auto const& claimed = location.relative;
                         if (!file_io::inspect_link(file_io::native_path(root.path) / file_io::native_path(claimed), &held)) current = claimed;
                         else require(errno == ENOENT, "cannot inspect projected retirement claim");
                     }

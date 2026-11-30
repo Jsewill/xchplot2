@@ -45,7 +45,7 @@ function(pos2_group_tests upstream_dir grow_include)
         "${upstream_dir}/src/pos/sha/sha256.c")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(pos2_pr118_grow_retirement_test PRIVATE GROW_TEST_WRAP_FSYNC=1)
-        target_link_options(pos2_pr118_grow_retirement_test PRIVATE "-Wl,--wrap=fsync")
+        target_link_options(pos2_pr118_grow_retirement_test PRIVATE "-Wl,--wrap=fsync" "-Wl,--wrap=renameat")
         target_compile_definitions(pos2_pr118_grow_external_test PRIVATE GROW_TEST_WRAP_PWRITE=1)
         target_link_options(pos2_pr118_grow_external_test PRIVATE "-Wl,--wrap=pwrite" "-Wl,--wrap=pread"
             "-Wl,--wrap=POS2_FSE_compress_usingCTable" "-Wl,--wrap=fsetxattr" "-Wl,--wrap=renameat2" "-Wl,--wrap=fsync")

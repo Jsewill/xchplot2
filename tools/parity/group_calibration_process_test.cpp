@@ -291,6 +291,19 @@ int direct(std::string const& mode)
         struct rlimit actual{}; check(!::getrlimit(RLIMIT_AS, &actual), "cannot read back fixture limit");
         check(cap.enforced_bytes == uint64_t(soft) && actual.rlim_cur == soft && actual.rlim_max == soft,
             "calibration raised an inherited soft or hard address-space limit");
+#ifdef __linux__
+        auto const bound = group_grow::profile_detail::memory_bound();
+        check(bound.capacity && bound.capacity <= uint64_t(soft) && bound.available <= uint64_t(soft) - cap.baseline_bytes,
+            "planner ignored mapped pages or the soft address-space limit");
+        size_t const reserved = size_t(std::min<uint64_t>(allowance / 16, (uint64_t(soft) - cap.baseline_bytes) / 2));
+        check(reserved, "fixture has no address space to reserve");
+        auto reservation = ::mmap(nullptr, reserved, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(reservation != MAP_FAILED, "cannot reserve uncommitted address space");
+        auto const after = group_grow::profile_detail::memory_bound();
+        check(after.available <= uint64_t(soft) - cap.baseline_bytes - reserved,
+            "planner treated uncommitted mappings as available address space");
+        check(!::munmap(reservation, reserved), "cannot release address-space reservation");
+#endif
         errno = 0; auto mapping = ::mmap(nullptr, size_t(cap.enforced_bytes), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         check(mapping == MAP_FAILED && errno == ENOMEM, "allocation escaped the hard calibration address-space cap");
         return 0;

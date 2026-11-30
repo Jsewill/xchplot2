@@ -167,7 +167,7 @@ struct AdditionalPlottingPools::Impl
 {
     using Clock = std::chrono::steady_clock;
     std::filesystem::path directory;
-    bool all_enrollments = false;
+    Use use = Use::Plotting;
     Clock::time_point next_scan{}, reload_profiles{};
     std::optional<std::filesystem::file_time_type> stamp;
     std::optional<pool::PoolIdentity> primary;
@@ -179,6 +179,7 @@ struct AdditionalPlottingPools::Impl
         auto found = browsers.find(interfaces);
         if (found != browsers.end()) return *found->second;
         pool::DiscoveryOptions options; options.interfaces = interfaces;
+        options.browse_workers = use == Use::JobInspection;
         auto added = browsers.emplace(interfaces, std::make_unique<pool::ComputeDiscovery>(std::move(options)));
         return *added.first->second;
     }
@@ -196,7 +197,7 @@ struct AdditionalPlottingPools::Impl
         issues.clear();
         try { primary = pool::load_pool(directory); }
         catch (std::exception const& e) { primary.reset(); issues.push_back({{}, e.what()}); }
-        try { members = all_enrollments ? pool::additional_enrollments(directory, issues) : pool::additional_plotting_pools(directory, issues); }
+        try { members = use == Use::AllEnrollments ? pool::additional_enrollments(directory, issues) : pool::additional_plotting_pools(directory, issues); }
         catch (std::exception const& e) { members.clear(); issues.push_back({{}, e.what()}); }
         stamp = modified;
         std::set<std::vector<std::string>> needed;
@@ -213,14 +214,14 @@ struct AdditionalPlottingPools::Impl
         std::erase_if(browsers, [&](auto const& item) { return !needed.contains(item.first); });
     }
 };
-AdditionalPlottingPools::AdditionalPlottingPools(std::filesystem::path directory, bool all_enrollments) : impl_(std::make_unique<Impl>())
-{ impl_->directory = std::move(directory); impl_->all_enrollments = all_enrollments; impl_->refresh(); }
+AdditionalPlottingPools::AdditionalPlottingPools(std::filesystem::path directory, Use use) : impl_(std::make_unique<Impl>())
+{ impl_->directory = std::move(directory); impl_->use = use; impl_->refresh(); }
 AdditionalPlottingPools::~AdditionalPlottingPools() = default;
 std::optional<pool::PoolIdentity> const& AdditionalPlottingPools::primary() const { return impl_->primary; }
 std::vector<pool::PoolIdentity> const& AdditionalPlottingPools::members() const { return impl_->members; }
 std::vector<pool::PoolEnrollmentIssue> const& AdditionalPlottingPools::issues() const { return impl_->issues; }
 bool AdditionalPlottingPools::browsing() const { return !impl_->browsers.empty(); }
-std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers()
+std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers(std::vector<pool::OwnerBrokerRoute>* direct_workers)
 {
     impl_->refresh();
     std::vector<pool::OwnerBrokerRoute> routes;
@@ -236,9 +237,11 @@ std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers()
         {
             for (auto const& service : impl_->browsers.at(member.defaults.interfaces)->services())
             {
-                if (service.role != "broker" || service.pool_id != member.pool_id) continue;
+                if (service.pool_id != member.pool_id) continue;
                 auto endpoint = service.endpoint; endpoint.server_name = member.server_name;
-                routes.push_back({std::move(endpoint), member.tls, service.instance, member.pool_id});
+                if (service.role == "broker") routes.push_back({std::move(endpoint), member.tls, service.instance, member.pool_id});
+                else if (direct_workers && service.role == "worker" && direct_workers->size() <= 128)
+                    direct_workers->push_back({std::move(endpoint), member.tls, service.instance, member.pool_id});
             }
         }
     }
@@ -612,7 +615,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         require(args.max_ram > pool::BrokerClient::memory_bytes(1) + (4ULL << 20),
             "compute inspection transport and bounded records exceed the available host memory");
         std::vector<pool::OwnerBrokerRoute> brokers;
-        std::vector<pool::Endpoint> direct_workers;
+        std::vector<pool::OwnerBrokerRoute> direct_workers;
         std::optional<AdditionalPlottingPools> additional;
         auto server_name = args.pool_server_name.empty() && identity ? identity->server_name : args.pool_server_name;
         auto primary_route = [&](pool::Endpoint endpoint, std::string instance = {})
@@ -621,7 +624,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             brokers.push_back({std::move(endpoint), tls, std::move(instance), identity ? identity->pool_id : std::string{}});
         };
         bool const pinned = pinned_compute_broker(args);
-        if (identity && !pinned) additional.emplace(identity->directory);
+        if (identity && !pinned) additional.emplace(identity->directory, AdditionalPlottingPools::Use::JobInspection);
         bool use_primary = !identity || identity->defaults.plotting_source || pinned;
         if (identity && use_primary && (identity->authority_expired || identity->certificate_expired))
         {
@@ -656,13 +659,13 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             if (service.role == "broker") primary_route(service.endpoint, service.instance);
             else if (service.role == "worker")
             {
-                if (direct_workers.size() == 128) { issue("", "worker discovery exceeded the bounded endpoint listing"); break; }
-                direct_workers.push_back(service.endpoint);
+                auto endpoint = service.endpoint; endpoint.server_name = server_name;
+                direct_workers.push_back({std::move(endpoint), tls, service.instance, identity->pool_id});
             }
         }
         if (additional)
         {
-            for (auto peer : additional->brokers())
+            for (auto peer : additional->brokers(&direct_workers))
             {
                 peer.tls.read_only_membership = true; peer.tls.max_frame_bytes = tls.max_frame_bytes;
                 peer.tls.timeout_ms = tls.timeout_ms; peer.tls.deadline = deadline;
@@ -680,37 +683,58 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             }
         }
         if (brokers.size() > 128) { brokers.resize(128); issue("", "broker discovery exceeded the bounded endpoint listing"); }
-        std::set<std::string> endpoints, workers;
-        bool generation_compatible = false, codec_compatible = false;
+        std::set<std::string> endpoints;
+        struct WorkerRoutes
+        {
+            size_t row;
+            uint64_t youngest_ms = UINT64_MAX, compatible = 0, accepting = 0;
+            std::optional<pool::WorkerAdmission> admission;
+            bool mixed = false, mismatch = false;
+        };
+        std::map<std::pair<std::string, std::string>, WorkerRoutes> workers;
+        auto const generation_kinds = pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::GenerateGpu);
+        auto const codec_kind = pool::capability(pool::Kind::Pack);
         auto const generation_contract = group_grow::worker_compatibility(pool::Kind::GenerateAny);
         auto const codec_contract = group_grow::worker_compatibility(pool::Kind::Pack);
         require(!generation_contract.empty() && !codec_contract.empty(), "this build has no shared compute contract identities");
-        auto record_worker = [&](auto const& worker, pool::WorkerHardware const& hardware, uint64_t capabilities, uint64_t age_ms)
+        auto record_worker = [&](auto const& worker, uint64_t offered, std::optional<uint64_t> registration_age)
         {
-            if (workers.size() >= 128 && !workers.contains(worker.identity + ':' + worker.instance))
-            { issue("", "worker listing exceeded the bounded combined row limit"); return; }
-            result.oldest_worker_registration_age_ms = std::max(result.oldest_worker_registration_age_ms, age_ms);
-            if (!workers.insert(worker.identity + ':' + worker.instance).second) return;
-            ++result.workers;
-            result.worker_resources.push_back({worker.identity, worker.instance, hardware.host, hardware.gpu_identity,
+            auto key = std::pair{worker.identity, worker.instance};
+            if (workers.size() >= 128 && !workers.contains(key)) { issue("", "worker listing exceeded the bounded combined row limit"); return; }
+            auto [at, added] = workers.try_emplace(std::move(key), WorkerRoutes{result.worker_resources.size()});
+            if (added) { result.worker_resources.emplace_back(); ++result.workers; }
+            auto& routes = at->second;
+            auto& row = result.worker_resources[routes.row];
+            uint64_t const compatible = (worker.compatibility == generation_contract ? offered & generation_kinds : 0) |
+                (worker.codec_compatibility == codec_contract ? offered & codec_kind : 0);
+            if (registration_age)
+            {
+                // Each broker receives admission changes and refreshed offers
+                // independently. Keep acceptance paired with its own contract.
+                routes.compatible |= compatible;
+                if (worker.admission == pool::WorkerAdmission::Accepting) routes.accepting |= compatible;
+                routes.mismatch |= compatible != (offered & (generation_kinds | codec_kind));
+                if (!routes.admission) routes.admission = worker.admission;
+                else routes.mixed |= *routes.admission != worker.admission;
+                if (!row.registered) { row.registered = true; ++result.registered_workers; }
+                result.oldest_worker_registration_age_ms = std::max(result.oldest_worker_registration_age_ms, *registration_age);
+                // Keep one physical partition, from the youngest registration.
+                if (!added && *registration_age >= routes.youngest_ms) return;
+                routes.youngest_ms = *registration_age;
+            }
+            else
+            {
+                // A direct worker can supply hardware for setup before the
+                // plotting job starts its broker. It contributes no job route.
+                if (!row.observed_directly) { row.observed_directly = true; ++result.direct_workers; }
+                if (!added) return;
+            }
+            auto const& hardware = worker.hardware;
+            row = {worker.identity, worker.instance, hardware.host, hardware.gpu_identity,
                 pool::admission_name(worker.admission), hardware.partition.cpu_threads, hardware.partition.slots,
                 hardware.partition.host_bytes, hardware.partition.gpu_bytes, hardware.standing_host_bytes,
-                hardware.logical_cpus, hardware.total_host_bytes, hardware.available_host_bytes, hardware.total_gpu_bytes, capabilities,
-                hardware.observed_at_unix_ms, worker.gpu_recovery});
-            bool const offers_generation = capabilities & (pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::GenerateGpu));
-            bool const offers_codec = capabilities & pool::capability(pool::Kind::Pack);
-            bool const generation = offers_generation && worker.compatibility == generation_contract;
-            bool const codec = offers_codec && worker.codec_compatibility == codec_contract;
-            result.worker_resources.back().capabilities =
-                (generation ? capabilities & (pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::GenerateGpu)) : 0) |
-                (codec ? pool::capability(pool::Kind::Pack) : 0);
-            generation_compatible = generation_compatible || generation; codec_compatible = codec_compatible || codec;
-            if ((offers_generation && !generation) || (offers_codec && !codec)) ++result.incompatible;
-            if (worker.admission == pool::WorkerAdmission::Accepting)
-            { if (generation) ++result.accepting_generation; if (codec) ++result.accepting_codec; }
-            else if (worker.admission == pool::WorkerAdmission::Paused) ++result.paused;
-            else if (worker.admission == pool::WorkerAdmission::Draining) ++result.draining;
-            else if (worker.admission == pool::WorkerAdmission::Drained) ++result.drained;
+                hardware.logical_cpus, hardware.total_host_bytes, hardware.available_host_bytes, hardware.total_gpu_bytes, compatible,
+                hardware.observed_at_unix_ms, worker.gpu_recovery, row.registered, row.observed_directly};
         };
         std::set<std::pair<std::string, std::string>> authenticated_brokers;
         for (size_t i = 0; i < brokers.size(); ++i)
@@ -723,7 +747,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             try
             {
                 pool::BrokerClient base(endpoint, broker.tls, 1);
-                auto client = base.with_deadline(pool::route_deadline(deadline, brokers.size() - i + direct_workers.size()));
+                auto client = base.with_deadline(pool::route_deadline(deadline, brokers.size() - i));
                 uint64_t cursor = 0; unsigned remaining = 128;
                 do
                 {
@@ -741,51 +765,68 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                         "broker inspection exceeded its bounded status page");
                     remaining -= unsigned(page.worker_records.size()); cursor = page.next_cursor;
                     for (auto const& worker : page.worker_records)
-                    {
-                        record_worker(worker, worker.hardware, worker.capabilities, worker.seen_ms);
-                    }
+                        record_worker(worker, worker.capabilities, worker.seen_ms);
                     if (cursor && !remaining) issue(address, "worker listing truncated at the bounded row limit");
                 } while (cursor && remaining);
             }
             catch (std::exception const& error) { issue(address, error.what()); }
         }
+        bool const registry_complete = result.complete;
+        if (direct_workers.size() > 128) { direct_workers.resize(128); issue("", "worker discovery exceeded the bounded endpoint listing"); }
         endpoints.clear();
         for (size_t i = 0; i < direct_workers.size(); ++i)
         {
-            auto endpoint = direct_workers[i];
-            auto const address = pool::endpoint_text(endpoint);
-            if (!endpoints.insert(address).second) continue;
+            auto const& direct = direct_workers[i];
+            auto const address = pool::endpoint_text(direct.endpoint);
+            if (!endpoints.insert(direct.pool_id + ':' + address).second) continue;
             if (expired()) { issue(address, "overall live inspection time budget exhausted"); break; }
-            endpoint.server_name = args.pool_server_name.empty() && identity ? identity->server_name : args.pool_server_name;
             try
             {
-                auto bounded = tls; bounded.deadline = pool::route_deadline(deadline, direct_workers.size() - i);
-                auto worker = group_grow::WorkerService::remote_status(endpoint, bounded);
+                auto bounded = direct.tls; bounded.read_only_membership = true; bounded.max_frame_bytes = tls.max_frame_bytes;
+                bounded.timeout_ms = tls.timeout_ms; bounded.deadline = pool::route_deadline(deadline, direct_workers.size() - i);
+                auto worker = group_grow::WorkerService::remote_status(direct.endpoint, bounded);
                 result.checked = true;
                 uint64_t capabilities = pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::Pack);
                 if (worker.hardware.partition.gpu_bytes) capabilities |= pool::capability(pool::Kind::GenerateGpu);
-                record_worker(worker, worker.hardware, capabilities, 0);
+                record_worker(worker, capabilities, {});
             }
             catch (std::exception const& error) { issue(address, error.what()); }
         }
-        if (!result.checked)
+        uint64_t compatible_kinds = 0;
+        for (auto const& [identity, routes] : workers)
+        {
+            if (!routes.admission) continue;
+            auto& worker = result.worker_resources[routes.row];
+            worker.capabilities = routes.compatible;
+            compatible_kinds |= routes.compatible;
+            worker.accepts_generation = routes.accepting & generation_kinds;
+            worker.accepts_codec = routes.accepting & codec_kind;
+            result.accepting_generation += worker.accepts_generation; result.accepting_codec += worker.accepts_codec;
+            result.incompatible += routes.mismatch;
+            if (routes.mixed) { worker.admission = "varies by broker"; ++result.mixed_admission; }
+            else if (*routes.admission == pool::WorkerAdmission::Paused) ++result.paused;
+            else if (*routes.admission == pool::WorkerAdmission::Draining) ++result.draining;
+            else if (*routes.admission == pool::WorkerAdmission::Drained) ++result.drained;
+        }
+        if (!result.brokers)
         {
             result.status = "unavailable"; result.complete = false;
-            result.reason = brokers.empty() ? "no running broker or worker route was observed; a future automatic session is not current availability" :
-                "no selected broker supplied an authenticated live observation";
-            result.next_action = "use compute service status and inspect the saved broker route, enrollment and network; retry status --live";
+            result.reason = "no selected broker supplied an authenticated worker registry";
+            result.next_action = brokers.empty() && use_primary && !pinned && (route.empty() || route == "auto") ?
+                "an automatic plotting job can start its broker and workers can then register; check status --live while the job is running" :
+                "use compute service status and inspect the saved broker route, enrollment and network; retry status --live";
         }
-        else if (!result.complete)
+        else if (!registry_complete)
         {
             result.status = "partial"; result.reason = "the bounded live observation is incomplete; unobserved capacity remains unknown";
         }
-        else if (!result.workers)
+        else if (!result.registered_workers)
         {
             result.status = "no-workers"; result.blocking = !private_devices;
             result.reason = "the authenticated brokers currently report no registered workers";
             result.next_action = "inspect compute service status on the enrolled worker machines and restore the intended worker connection";
         }
-        else if (!generation_compatible || !codec_compatible)
+        else if (!(compatible_kinds & generation_kinds) || !(compatible_kinds & codec_kind))
         {
             result.status = result.incompatible ? "incompatible-workers" : "work-capability-unavailable"; result.blocking = !private_devices;
             result.reason = "the observed worker capabilities and contracts do not cover this build's generation and encoding work";

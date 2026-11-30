@@ -56,7 +56,9 @@ def replot_rpc_fixture(args):
                 rows = farming_plan_rows(journal.read_bytes())
                 state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
                 # Version 7 binds both pending states to the original directories.
-                binding = rb' "[0-9a-f]{64}"' if rows[0] == b"ordinary-group-replot-journal-v7\n" else b""
+                binding = rb' "[0-9a-f]{64}"' if rows[0] in (b"ordinary-group-replot-journal-v7\n", b"ordinary-group-replot-journal-v8\n") else b""
+                if rows[0] == b"ordinary-group-replot-journal-v8\n" and mutation["when"] == "claimed":
+                    binding += b" 0"
                 trigger = re.fullmatch(state + binding, rows[3].rstrip(b"\n")) is not None
         if trigger:
             old_root = Path(mutation["root"])
@@ -590,6 +592,24 @@ def check_farm_guided_plans(run, command, verify, root):
         assert "construction is blocked" in run("plan", *bounded, "-v", code=2).stdout
     fits = json.loads(run("plan", *admission, "-k", 18, "-M", "512M", "--capacity-bytes", "64M", "--json").stdout)
     assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
+    if sys.platform.startswith("linux"):
+        import resource
+
+        def cap_address_space():
+            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            ceiling = min(value for value in (2 << 30, soft, hard) if value != resource.RLIM_INFINITY)
+            resource.setrlimit(resource.RLIMIT_AS, (ceiling, ceiling))
+
+        options = [*admission, "-k", 28, "--capacity-bytes", "4G", "--json"]
+        for action in (["plan"], ["plan", "--max-host-ram", "16G"], ["fill", "--plan-only"],
+                       ["fill", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]):
+            result = subprocess.run(command(*action, *options), preexec_fn=cap_address_space,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=60)
+            assert result.returncode == 2, (action[0], result.stdout, result.stderr)
+            plan = json.loads(result.stdout)
+            assert plan["farming_feasible"] and plan["construction_ram"] == "insufficient", plan
+            assert "available host memory" in plan["infeasibility_reason"]
+            assert not list(directory.rglob("grow-farm.plan*"))
     assert not list(directory.iterdir())
     blocked_fill = root / "raw construction RAM"
     blocked_fill.mkdir()
@@ -3316,7 +3336,7 @@ def check_replot(binary, root, reference=None):
             assert rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n",
                                b"ordinary-group-replot-journal-v3\n", b"ordinary-group-replot-journal-v4\n",
                                b"ordinary-group-replot-journal-v5\n", b"ordinary-group-replot-journal-v6\n",
-                               b"ordinary-group-replot-journal-v7\n")
+                               b"ordinary-group-replot-journal-v7\n", b"ordinary-group-replot-journal-v8\n")
             if rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n"):
                 return "stamp"
             identities = dict(zip(("verified_stage", "published", "ready"), rows[8:11]))
@@ -4416,8 +4436,9 @@ def check_replot(binary, root, reference=None):
     if sync_probe:
         reviewed_status = ("plan", "--status", "--from-plan", successor_file, "--json")
         before = json.loads(run(*reviewed_status).stdout)
+        removal = claim.parent / ".xchplot2-work"
         for _ in range(2):
-            failed = run(*execute, code=2, sync_fault=(claim.parent, claim), sync_absent=True)
+            failed = run(*execute, code=2, sync_fault=(removal, removal / ("apply-" + claim.name)), sync_absent=True)
             assert "sync retired source directory" in failed.stderr and not source.exists() and not claim.exists(), failed
             status = json.loads(run(*reviewed_status).stdout)
             assert status["journal_digest"] == before["journal_digest"] and status["completed_retirements"] == 0
@@ -4818,8 +4839,10 @@ def check_replot(binary, root, reference=None):
                     private_job = directory / "claimed source intrusion.tsv"
                     private_job.write_text(f'18 2 0 0 raw-v2 {"12" * 32} "" {json.dumps(str(claim.parent), ensure_ascii=False)} "{claim.name}"\n',
                                            encoding="utf-8")
+                    before = snapshot(claim.parent)
                     refusal = run("batch", private_job, "--devices", "cpu", "--compute", "off", code=2)
-                    assert "migration-managed directory" in refusal.stderr and digest(claim) == guarded_hash
+                    assert "manifest line 1: output directory is in the reserved .xchplot2 metadata or group workspace directories" in refusal.stderr, refusal.stderr
+                    assert digest(claim) == guarded_hash and snapshot(claim.parent) == before, "raw batch changed a private retirement claim"
             assert not private_record(guarded_farm, "grow-farm.plan").exists()
     print("PASS source reader checks and mapped replacement preservation before claim and unlink", flush=True)
 

@@ -12,6 +12,7 @@ import platform
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,13 +26,29 @@ MASKS = {"cuda": "cuda", "hip": "hip", "level_zero": "ze", "opencl": "ocl"}
 
 
 @contextmanager
-def gpu_lock():
+def gpu_lock(path=Path("/tmp/xchplot2-gpu-qualification.lock")):
     if os.name != "nt":
         import fcntl
-        descriptor = os.open("/tmp/xchplot2-gpu-ci.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            descriptor = os.open(path, flags)
+        except FileNotFoundError:
+            # Publish the read-only inode after setting its mode. A restrictive
+            # umask or concurrent first use cannot leave another UID locked out.
+            with tempfile.NamedTemporaryFile(dir=path.parent) as staged:
+                os.fchmod(staged.fileno(), 0o444)
+                try:
+                    os.link(staged.name, path)
+                except FileExistsError:
+                    pass
+                descriptor = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError(f"GPU qualification lock must be a regular file: {path}")
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
             yield
+        finally:
+            os.close(descriptor)
         return
 
     # The global named mutex also covers runners in separate Windows login sessions.

@@ -53,7 +53,23 @@ namespace pos2gpu::sycl_backend {
 // why. This is the only place that writes the log.
 inline void async_error_handler(sycl::exception_list exns, std::string_view backend) noexcept
 {
+    // The allocation lock excludes other application mallocs. If the runtime
+    // reports several matching failures we cannot identify the optional one.
+    std::exception_ptr refusal;
+    if (delivering_allocation_refusal) {
+        for (auto const& ep : exns) {
+            try { std::rethrow_exception(ep); }
+            catch (sycl::exception const& e) {
+                if (is_device_allocation_refusal(e, backend)) {
+                    if (refusal) { refusal = nullptr; break; }
+                    refusal = ep;
+                }
+            }
+            catch (...) {}
+        }
+    }
     for (std::exception_ptr const& ep : exns) {
+        if (ep == refusal) continue;
         try { std::rethrow_exception(ep); }
         catch (sycl::exception const& e) {
             std::fprintf(stderr, "[sycl async] %s\n", e.what());
@@ -90,15 +106,6 @@ inline auto queue_error_handler(sycl::device const& device)
     };
 }
 
-// AdaptiveCpp removes errors from its process-wide list before invoking the
-// queue handler. Serialize that short delivery so another completing worker
-// cannot see the list empty before its own log has received the fault.
-inline std::mutex& async_dispatch_mutex()
-{
-    static std::mutex mutex;
-    return mutex;
-}
-
 // Queue destruction dispatches the same errors, including for transient
 // queues used by grouped transfers and explicit sharding.
 struct QueueDeleter {
@@ -115,23 +122,17 @@ QueuePtr make_queue(Args&&... args)
     return QueuePtr(new sycl::queue(std::forward<Args>(args)...));
 }
 
-inline void deliver_async_errors(sycl::queue& q)
-{
-    std::lock_guard lock(async_dispatch_mutex());
-    q.throw_asynchronous();
-}
-
 inline void finish_queue(sycl::queue& q)
 {
     q.wait();
     deliver_async_errors(q);
 }
 
-inline void finish_copy(sycl::event& event)
+inline void finish_copy(sycl::queue& q, sycl::event& event)
 {
     event.wait();
-    std::lock_guard lock(async_dispatch_mutex());
-    event.wait_and_throw();
+    // AdaptiveCpp's event does not retain the submitting queue's handler.
+    deliver_async_errors(q);
 }
 
 // Per-thread target device id. A worker thread sets this once at startup
@@ -370,7 +371,7 @@ inline uint32_t* aes_tables_device(sycl::queue& q)
         sT_host[2 * 256 + i] = pos2gpu::aes_tables::T2[i];
         sT_host[3 * 256 + i] = pos2gpu::aes_tables::T3[i];
     }
-    std::shared_ptr<uint32_t> tables(sycl::malloc_device<uint32_t>(4 * 256, q),
+    std::shared_ptr<uint32_t> tables(sycl_backend::malloc_device<uint32_t>(4 * 256, q),
         [context](uint32_t* p) {
             try { if (p) sycl::free(p, context); }
             catch (std::exception const& e) { record_async_error(e.what()); }

@@ -387,7 +387,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     auto const deadline = Clock::now() + std::chrono::milliseconds(timeout);
     auto const discovery_until = Clock::now() + std::chrono::milliseconds(std::min(2000u, timeout / 2));
     std::optional<AdditionalPlottingPools> additional;
-    if (!control && !explicit_endpoints && selector.empty()) additional.emplace(directory, true);
+    if (!control && !explicit_endpoints && selector.empty()) additional.emplace(directory, AdditionalPlottingPools::Use::AllEnrollments);
     std::string discovery_status = explicit_endpoints ? "explicit endpoints selected" : "discovery disabled";
     if (!explicit_endpoints && limits.discovery)
     {
@@ -522,7 +522,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 << ", RAM (bytes) " << automatic(local.host_bytes) << ", VRAM (bytes) " << automatic(local.gpu_bytes)
                 << ", task slots " << automatic(local.slots) << ", broker limit " << local.max_brokers
                 << "\nListener ports: broker " << identity->defaults.broker_port << ", worker "
-                << automatic(limits.worker_port) << "\nInterfaces:";
+                << automatic(worker_selected ? local.worker_listener().port : local.worker_port) << "\nInterfaces:";
             if (limits.interfaces.empty()) std::cout << " active LAN interfaces";
             else for (auto const& interface : limits.interfaces) std::cout << ' ' << interface;
             std::cout << '\n';

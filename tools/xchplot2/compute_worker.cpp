@@ -385,13 +385,6 @@ void stop_lending(pool::PoolIdentity& primary)
     stopped_defaults.worker_lifetime = Lifetime::Stopped;
     pool::configure_pool(primary, stopped_defaults); primary.defaults = std::move(stopped_defaults);
 }
-pool::Endpoint saved_listener(pool::ComputeDefaults const& defaults)
-{
-    auto const& arguments = defaults.worker_arguments;
-    for (size_t i = 0; i + 1 < arguments.size(); i += 2)
-        if (arguments[i] == "--listen") return pool::parse_endpoint(arguments[i + 1]);
-    return {"::", defaults.worker_port};
-}
 bool current_worker_at(pool::PoolIdentity const& primary, pool::Endpoint endpoint)
 {
     auto member = pool::saved_worker_pool(primary);
@@ -408,7 +401,7 @@ bool current_worker_at(pool::PoolIdentity const& primary, pool::Endpoint endpoin
 }
 std::unique_ptr<pool::Listener> replacement_listener(pool::PoolIdentity const& primary, group_grow::WorkerConfig const& config)
 {
-    auto const previous = saved_listener(primary.defaults);
+    auto const previous = primary.defaults.worker_listener();
     auto const& wanted = config.listen;
     // Wildcards and hostnames can cover several sockets on the old port.
     // Wait for all of them before binding a replacement on that port.

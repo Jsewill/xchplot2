@@ -21,10 +21,34 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 
 namespace pos2gpu {
+
+// hipMemGetInfo reads the calling thread's bound adapter.
+struct HipMemoryProbe {
+    int (*get_device)(int*);
+    int (*set_device)(int);
+    int (*mem_get_info)(std::size_t*, std::size_t*);
+
+    bool read(int ordinal, std::size_t& free_bytes, std::size_t& total_bytes) const
+    {
+        int previous = -1;
+        if (!mem_get_info || !get_device || get_device(&previous) != 0 || previous < 0) return false;
+        bool const switch_device = ordinal >= 0 && ordinal != previous;
+        if (switch_device && (!set_device || set_device(ordinal) != 0)) return false;
+
+        std::size_t free = 0, total = 0;
+        int const result = mem_get_info(&free, &total);
+        if (switch_device && set_device(previous) != 0) return false;
+        if (result != 0 || !total || free > total) return false;
+        free_bytes = free;
+        total_bytes = total;
+        return true;
+    }
+};
 
 inline std::optional<unsigned> windows_hip_worker_node(std::uint32_t mask, unsigned node_count)
 {

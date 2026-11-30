@@ -2494,19 +2494,72 @@ void status_inspection()
         observer.pool_directory = pool_test::utf8_path(member.directory);
         auto const found = inspect_group_compute(observer, Clock::now() + std::chrono::seconds(3));
         auto const idle = service.status();
-        if (!found.checked || found.status != "compatible-workers-observed" || found.workers != 1)
+        if (!found.checked || found.status != "unavailable" || found.direct_workers != 1)
         {
             std::cerr << "unbrokered inspection: " << found.status << "; " << found.reason << "; discovery=" << found.discovery
                 << "; workers=" << found.workers << "; brokers=" << found.brokers << '\n';
             for (auto const& issue : found.issues) std::cerr << issue.endpoint << ": " << issue.reason << '\n';
         }
-        require(found.checked && found.status == "compatible-workers-observed" && !found.brokers && found.workers == 1 &&
+        require(found.checked && found.status == "unavailable" && !found.brokers && found.workers == 1 &&
+            found.direct_workers == 1 && !found.registered_workers && !found.accepting_generation && !found.accepting_codec &&
             found.worker_resources.size() == 1 && found.worker_resources.front().identity == pool::certificate_identity(member.tls.cert_file) &&
             found.worker_resources.front().host == profile_detail::host_name() &&
             found.worker_resources.front().host_bytes == worker.capacity.host_bytes &&
             found.worker_resources.front().cpus == worker.capacity.cpu_threads &&
             !idle.accepted_tasks && !idle.known_brokers && !idle.active.cpu_threads && !idle.active.slots && !idle.active.host_bytes,
             "unbrokered discovery failed to authenticate hardware scope or started owner/task work");
+        pool::BrokerOptions selected; selected.listen = {"127.0.0.1", 0}; selected.tls = member.tls;
+        RunningBroker registry(selected);
+        settings.broker = pool::endpoint_text(registry.server.endpoint());
+        pool::configure_pool(member, settings);
+        auto observe = [&] { return inspect_group_compute(observer, Clock::now() + std::chrono::seconds(3)); };
+        auto detached = observe();
+        require(detached.complete && detached.blocking && detached.status == "no-workers" && detached.brokers == 1 &&
+            detached.direct_workers == 1 && !detached.registered_workers && !detached.accepting_generation,
+            "a directly observed worker masked an empty selected broker");
+        offer.instance = idle.instance; offer.endpoint = {"127.0.0.1", service.endpoint().port, member.server_name};
+        auto route = registry.server.endpoint(); route.server_name = member.server_name;
+        pool::BrokerClient(route, member.tls).register_worker(offer);
+        auto registered = observe();
+        require(registered.complete && !registered.blocking && registered.workers == 1 && registered.registered_workers == 1 &&
+            registered.direct_workers == 1 && registered.accepting_generation == 1 && registered.accepting_codec == 1,
+            "worker observed directly and through the selected broker did not count as one registered worker");
+        auto primary = pool::create_pool(directory.path / "plotting-host", "additional observer");
+        pool::set_plotting_source(primary, primary, false);
+        auto invitation = directory.path / "observe-additional.invite";
+        pool::invite_pool(member, invitation, "additional plotting host");
+        auto source = pool::join_pool(invitation, primary.directory, pool::JoinMode::AddPool, settings);
+        pool::set_plotting_source(primary, source, true);
+        observer.pool_directory = pool_test::utf8_path(primary.directory);
+        auto additional = observe();
+        require(additional.complete && additional.brokers == 1 && additional.registered_workers == 1 &&
+            additional.direct_workers == 1 && additional.accepting_generation == 1,
+            "inspection lost the selected additional pool's registration or direct worker observation");
+        RunningBroker alternate(selected);
+        auto second_route = alternate.server.endpoint(); second_route.server_name = member.server_name;
+        pool::BrokerClient first(route, member.tls), second(second_route, member.tls);
+        second.register_worker(offer);
+        announcement.role = "broker"; announcement.listeners = alternate.server.bound_endpoints();
+        pool::ComputeDiscovery advertise_broker(announcement);
+        for (bool first_accepts : {false, true})
+        {
+            auto open = pool::WorkerAdmission::Accepting, closed = pool::WorkerAdmission::Paused;
+            first.worker_admission(offer.instance, first_accepts ? open : closed);
+            second.worker_admission(offer.instance, first_accepts ? closed : open);
+            auto mixed = observe();
+            require(mixed.complete && mixed.status == "compatible-workers-observed" && mixed.brokers == 2 &&
+                mixed.workers == 1 && mixed.registered_workers == 1 && mixed.direct_workers == 1 &&
+                mixed.accepting_generation == 1 && mixed.accepting_codec == 1 && mixed.mixed_admission == 1 &&
+                !mixed.paused && mixed.worker_resources.front().admission == "varies by broker",
+                "registration order hid a compatible accepting route or counted the worker twice");
+        }
+        second.unregister_worker(offer.instance);
+        offer.compatibility = "different-generation"; second.register_worker(offer);
+        first.worker_admission(offer.instance, pool::WorkerAdmission::Paused);
+        auto mismatch = observe();
+        require(mismatch.complete && mismatch.status == "admission-closed" && mismatch.blocking && !mismatch.accepting_generation &&
+            mismatch.accepting_codec == 1 && mismatch.incompatible == 1 && mismatch.mixed_admission == 1,
+            "an accepting incompatible route borrowed a generation contract from a paused broker registration");
     }
 }
 } // namespace

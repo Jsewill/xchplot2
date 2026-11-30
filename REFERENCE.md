@@ -60,8 +60,9 @@ If plotting is interrupted while preparing identities, rerun the original
 command. Once the complete manifest has been saved, use `--resume`.
 
 Repeat the same `plot` command with `-r`/`--resume` (or `--skip-existing`) to
-recover its saved job, including when no `--seed` was supplied. If several
-saved jobs match, select one with `--manifest FILE`. The original keys,
+recover its saved job, including when no `--seed` was supplied. In a shared
+output directory, automatic resume reads only the current user's manifests.
+If several saved jobs match, select one with `--manifest FILE`. The original keys,
 plot parameters, count, and output directory must match. The saved job selects
 its plotting engine even if the machine's compute enrollment has changed.
 Devices and memory settings can change. Resuming an unseeded job requires
@@ -384,9 +385,10 @@ resource details; `--json` emits the machine-readable report. An infeasible
 layout reports its reason and exits unsuccessfully. `--help` shows the common workflow;
 `--help-all` includes recovery, tuning and shared-compute options.
 
-For CPU-only local construction with `--compute off` and an explicit RAM
-budget, a preview also checks the minimum space for one producer and one
-destination workspace. An insufficient budget returns an unsuccessful status
+For CPU-only local construction with `--compute off`, a preview checks
+whether available host memory can hold one producer and one destination
+workspace. An explicit `--max-host-ram` can lower this budget.
+An insufficient budget returns an unsuccessful status
 even when the farming layout fits. A fresh `fill` checks that budget before
 saving its job plan. JSON reports the layout in
 `farming_feasible` and the RAM check in `construction_ram`. A value of
@@ -810,8 +812,12 @@ xchplot2 status migration.plan --live --harvester local-migration.json --json
 (`100..60000`, default `5000`).
 Reports distinguish saved intent, current observations, unavailable checks and
 remaining unknowns, with the affected work and next action. Compute inspection
-checks enrollment expiry, compatible advertised workers and admission state;
-it does not start services, acquire leases or import membership policies. Use a
+checks enrollment expiry and counts compatible accepting workers registered
+with the job's selected brokers. It also reports workers that answered a
+direct query after LAN discovery. A worker can answer before registering
+with a dedicated or per-job broker. A worker registered at several brokers
+counts once for each task kind that a compatible route accepts. Inspection
+does not start services, acquire leases or import membership policies. Use a
 direct `--compute-broker HOST:PORT` if discovery is unavailable. The live
 query deadline includes hostname resolution. Exact task admission remains an
 execution check. `--compute off` disables shared-compute inspection.
@@ -900,7 +906,8 @@ After the refresh and plot sync finish, confirm the new `group_size` in
 
 `-M`/`--max-host-ram SIZE` bounds modeled construction, producer, transport and
 codec buffers across the job. When omitted, planning and plotting use the
-available host RAM. On Linux this includes process cgroup limits. Clean,
+available host RAM. On Linux this includes cgroup limits and the process's
+remaining virtual address space under `ulimit -v`. Clean,
 inactive file cache that can be reclaimed inside those limits counts toward
 available RAM. Dirty pages and pages awaiting writeback stay charged. On
 Windows the budget includes available commit and the memory limits of the
@@ -2051,15 +2058,20 @@ and `stage-N.building` files with their construction sidecars under
 `.xchplot2/replot-JOB/` in each relevant destination. Existing jobs retain their original top-level journals,
 `.xchplot2-replot-JOB/` artifacts and `.xchplot2-stage-JOB-N.building` paths.
 Source claims remain under `.xchplot2-retire-JOB/` in the source root.
+Farm inventories and migration reviews exclude these private directories.
 Before claiming a source, the journal binds its parent and the private claim
 directory to their native filesystem and object identities. Retirement requires
 generation-bearing directory handles on Linux or local NTFS file IDs on
-Windows. If a directory sync fails, resume retries against the saved directories
-before recording the deletion, including when the claimed name has disappeared.
+Windows. To retire a claimed source, the migration moves it into a private
+workspace and atomically replaces it with a marker bound to that source and
+job. Resume uses the surviving source or marker to finish an interrupted
+retirement, including a failed directory sync.
 If either directory moved, restore the original directory to its recorded path.
 An older pending retirement can acquire this binding while the exact reviewed
 source is still at its original name. If the source has already been claimed or
 removed without a saved binding, preserve the job and any claim for inspection.
+If an older job lost both source names before recording its removal, preserve
+the journal and locate the original claimed file before resuming.
 Ordinary construction recovery files remain beside their output file, and
 directory locks retain their existing paths.
 Resume a direct job with `xchplot2 fill DIR`, or an exported review with
@@ -2879,8 +2891,11 @@ LAN with older builds, supply an advertised address scoped for the plotting host
 
 Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
 enabled. On each machine, `compute firewall` prints commands for its saved
-ports, inbound role (`broker`, `worker`, or `both`) and the peer addresses or
-LAN subnet you permit.
+listeners, inbound role (`broker`, `worker`, or `both`) and the peer addresses
+or LAN subnet you permit. A worker's saved `compute join --listen HOST:PORT`
+takes precedence over `--worker-port` across service restarts. A specific
+bind address limits the worker TCP rules to that address and its address
+family. Regenerate the rules if a listener hostname changes address.
 
 ```bash
 # Broker host with its LAN interface in the FedoraServer zone
@@ -2891,7 +2906,9 @@ xchplot2 compute firewall --firewall ufw --interface enp3s0 --role worker --from
 
 On Windows, `compute firewall --firewall windows --role worker --from 192.168.1.0/24`
 prints source-scoped PowerShell rules. Add `--interface "Ethernet 2"` to limit
-them to a named adapter. Review the commands and run them in an elevated shell.
+them to a named adapter. When the saved configuration uses an interface index
+or `lo`, the command prints the corresponding Windows adapter alias. Review
+the commands and run them in an elevated shell.
 The firewalld commands add both
 runtime and permanent rules. The UFW commands use the selected or saved
 interfaces. Use `--discovery off` for direct routes without mDNS, and repeat

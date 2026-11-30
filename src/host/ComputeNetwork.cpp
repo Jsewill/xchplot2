@@ -309,11 +309,9 @@ template<class Match> bool socket_interface(SocketHandle fd, Match match, bool* 
     };
     return visit_interface_addresses(inspect);
 }
-bool allowed_interface_address(auto const& item, int family, TlsOptions const& options)
-{
-    auto const& names = options.listen_interfaces;
-    if (names.empty() && !options.listen_lan) return true;
 #ifdef _WIN32
+std::string interface_alias(IP_ADAPTER_ADDRESSES const& item)
+{
     std::string friendly;
     if (item.FriendlyName)
     {
@@ -321,6 +319,15 @@ bool allowed_interface_address(auto const& item, int family, TlsOptions const& o
         if (size > 0 && size <= 1024)
         { friendly.resize(size_t(size)); ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, item.FriendlyName, -1, friendly.data(), size, nullptr, nullptr); friendly.pop_back(); }
     }
+    return friendly;
+}
+#endif
+bool allowed_interface_address(auto const& item, int family, TlsOptions const& options)
+{
+    auto const& names = options.listen_interfaces;
+    if (names.empty() && !options.listen_lan) return true;
+#ifdef _WIN32
+    auto const friendly = interface_alias(item);
     bool const lan = options.listen_lan && item.OperStatus == IfOperStatusUp && !(item.Flags & IP_ADAPTER_NO_MULTICAST) &&
         item.IfType != IF_TYPE_SOFTWARE_LOOPBACK && item.IfType != IF_TYPE_PPP && item.IfType != IF_TYPE_TUNNEL;
     auto index = std::to_string(family == AF_INET6 ? item.Ipv6IfIndex : item.IfIndex);
@@ -978,6 +985,14 @@ bool Channel::readable() const
 {
     Channel const* channel = this; return first_readable({&channel, 1}) == 0;
 }
+static size_t first_ready_socket(std::span<PollFd> items)
+{
+    int result;
+    do { result = poll_sockets(items.data(), items.size(), 0); } while (result < 0 && interrupted(socket_error()));
+    transport_require(result >= 0, "network readiness poll failed");
+    if (result) for (size_t i = 0; i < items.size(); ++i) if (items[i].revents) return i;
+    return items.size();
+}
 size_t Channel::first_readable(std::span<Channel const* const> channels)
 {
     require(channels.size() <= 4096, "too many channels in readiness poll");
@@ -985,14 +1000,12 @@ size_t Channel::first_readable(std::span<Channel const* const> channels)
     for (size_t i = 0; i < channels.size(); ++i)
     {
         require(channels[i] && channels[i]->impl_, "network channel is closed");
-        if (SSL_pending(channels[i]->impl_->ssl)) return i;
+        // Preserve queue order when a later channel has a buffered TLS frame
+        // and an earlier one is readable on the underlying socket.
+        if (SSL_pending(channels[i]->impl_->ssl)) return first_ready_socket(std::span(items).first(i));
         items[i] = {channels[i]->impl_->fd, POLLIN, 0};
     }
-    int result;
-    do { result = poll_sockets(items.data(), channels.size(), 0); } while (result < 0 && interrupted(socket_error()));
-    transport_require(result >= 0, "network readiness poll failed");
-    if (result) for (size_t i = 0; i < channels.size(); ++i) if (items[i].revents) return i;
-    return channels.size();
+    return first_ready_socket(std::span(items).first(channels.size()));
 }
 bool Channel::peer_closed()
 {
@@ -1168,6 +1181,13 @@ Listener::Listener(Endpoint const& endpoint, TlsOptions const& options, unsigned
     if (wildcard || impl_->bound.size() == 1) impl_->endpoint = impl_->bound.front();
 }
 Listener::~Listener() = default;
+bool Listener::pending() const
+{
+    return std::any_of(impl_->sockets.begin(), impl_->sockets.end(), [](auto const& socket) {
+        PollFd item{socket.value, POLLIN, 0};
+        return first_ready_socket({&item, 1}) == 0;
+    });
+}
 Channel Listener::accept(unsigned poll_ms)
 {
     require(poll_ms, "network accept poll must be positive");
@@ -1222,6 +1242,55 @@ bool numeric_host(std::string const& value)
 }
 std::string endpoint_text(Endpoint const& endpoint)
 { return (endpoint.host.find(':') == endpoint.host.npos ? endpoint.host : '[' + endpoint.host + ']') + ':' + std::to_string(endpoint.port); }
+#ifdef _WIN32
+std::string windows_firewall_alias(std::string const& selected)
+{
+    // The worker accepts an adapter name, interface index or "lo". A
+    // PowerShell firewall rule accepts the adapter's friendly name.
+    TlsOptions options; options.listen_interfaces = {selected};
+    std::string alias;
+    visit_interface_addresses([&](auto const& adapter, sockaddr const* address) {
+        if (!address || (address->sa_family != AF_INET && address->sa_family != AF_INET6) ||
+            !allowed_interface_address(adapter, address->sa_family, options)) return false;
+        alias = interface_alias(adapter); return !alias.empty();
+    });
+    if (!alias.empty()) return alias;
+    require(selected != "lo" && !selected.starts_with('{') && selected.find_first_not_of("0123456789") != selected.npos,
+        "cannot resolve the saved Windows interface to an adapter alias; select an exact alias with compute firewall --interface");
+    return selected;
+}
+#endif
+std::vector<ListenerAddress> listener_addresses(Endpoint const& endpoint, Deadline until)
+{
+    initialize_sockets();
+    auto addresses = resolve_endpoint(endpoint, until);
+    std::vector<ListenerAddress> result;
+    for (auto item = addresses.get(); item; item = item->ai_next)
+    {
+        if ((item->ai_family != AF_INET && item->ai_family != AF_INET6) || item->ai_addrlen > sizeof(sockaddr_storage)) continue;
+        sockaddr_storage address{}; std::memcpy(&address, item->ai_addr, item->ai_addrlen);
+        auto const scope = item->ai_family == AF_INET6 ? reinterpret_cast<sockaddr_in6 const&>(address).sin6_scope_id : 0;
+        ListenerAddress bind{numeric_address(address, scope), {}};
+        if (auto zone = bind.host.find('%'); zone != bind.host.npos)
+        {
+            bind.host.resize(zone);
+            visit_interface_addresses([&](auto const& adapter, sockaddr const*) {
+#ifdef _WIN32
+                if (adapter.Ipv6IfIndex == scope) bind.interface_name = interface_alias(adapter);
+#else
+                if (::if_nametoindex(adapter.ifa_name) == scope) bind.interface_name = adapter.ifa_name;
+#endif
+                return !bind.interface_name.empty();
+            });
+            require(!bind.interface_name.empty(), "cannot determine the interface for the link-local worker listener");
+        }
+        if (!bind.host.empty() && std::none_of(result.begin(), result.end(), [&](auto const& found)
+            { return found.host == bind.host && found.interface_name == bind.interface_name; }))
+            result.push_back(std::move(bind));
+    }
+    require(!result.empty(), "cannot resolve the saved worker listener");
+    return result;
+}
 template<class Select> static std::string local_route(Endpoint const& endpoint, Deadline until, Select select)
 {
     initialize_sockets();

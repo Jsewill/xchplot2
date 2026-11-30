@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -98,6 +99,13 @@ int main()
             auto tls = pool_test::tls(ca, node);
             tls.share_on({"lo"});
             Listener listener({"localhost", 0}, tls);
+#ifdef _WIN32
+            DWORD index = 0;
+            auto const alias = windows_firewall_alias("lo");
+            if (::GetBestInterface(htonl(INADDR_LOOPBACK), &index) != NO_ERROR || !index ||
+                windows_firewall_alias(std::to_string(index)) != alias || windows_firewall_alias(alias) != alias)
+                throw std::runtime_error("Windows firewall rules lost the saved loopback adapter alias or interface index");
+#endif
             auto bound = listener.bound_endpoints();
             for (auto const& route : bound)
             {

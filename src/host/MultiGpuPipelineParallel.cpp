@@ -5,6 +5,7 @@
 #include "host/MultiGpuPipelineParallel.hpp"
 
 #include "gpu/SyclBackend.hpp"
+#include "gpu/SyclAllocation.hpp"
 #include "host/GpuBufferPool.hpp"   // host_pinned_reserve_check
 #include "host/HostPinnedPool.hpp"
 #include "host/Cancel.hpp"
@@ -340,9 +341,9 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
 
         if (peer_copy) {
             buf.h_t2_meta     = static_cast<std::uint64_t*>(
-                sycl::malloc_device(cap * sizeof(std::uint64_t), q));
+                sycl_backend::malloc_device(cap * sizeof(std::uint64_t), q));
             buf.h_t2_xbits    = static_cast<std::uint32_t*>(
-                sycl::malloc_device(cap * sizeof(std::uint32_t), q));
+                sycl_backend::malloc_device(cap * sizeof(std::uint32_t), q));
         } else {
             buf.h_t2_meta     = static_cast<std::uint64_t*>(
                 sycl::malloc_host(cap * sizeof(std::uint64_t), q));
@@ -602,7 +603,7 @@ try
         }
         std::string detail = "out of memory";
         try {
-            void* ptr = on_device ? sycl::malloc_device(bytes, alloc_q) : sycl::malloc_host(bytes, alloc_q);
+            void* ptr = on_device ? sycl_backend::malloc_device(bytes, alloc_q) : sycl::malloc_host(bytes, alloc_q);
             if (ptr) return ptr;
         } catch (sycl::exception const& e) {
             if (is_gpu_device_loss(e.what()) ||

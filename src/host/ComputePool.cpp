@@ -255,7 +255,7 @@ void BrokerClient::disconnect_idle()
         require(!slot.busy, "broker control request is still active");
     for (auto& slot : shared.slots) if (slot.peer.lock() == connections_) slot.channel.close();
 }
-std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_identity, std::string* peer_node_id)
+std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_identity, std::string* peer_node_id, bool read_only)
 {
     require(writer.data().size() <= 65536, "broker request is too large");
     auto const started = Clock::now();
@@ -292,14 +292,30 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
     {
         if (replace) slot->channel.close();
         if (slot->channel && slot->channel.peer_closed()) slot->channel.close();
+        auto exchange = [&]
+        {
+            slot->channel.reset_deadline(until);
+            slot->channel.send(Message::Control, writer.data()); frame = slot->channel.receive();
+        };
+        if (slot->channel)
+        {
+            { std::lock_guard guard(shared.mutex); ++shared.metrics.reused; }
+            try { exchange(); }
+            catch (TransientTransport const&)
+            {
+                // An idle channel can be reclaimed after the EOF probe. Only
+                // observations can repeat after an ambiguous send or reply.
+                if (!read_only || Clock::now() >= until) throw;
+                slot->channel.close();
+                std::lock_guard guard(shared.mutex); ++shared.metrics.requests; shared.metrics.request_bytes += writer.data().size();
+            }
+        }
         if (!slot->channel)
         {
             slot->channel = Channel::connect(endpoint, connections_->creator_tls, {}, until);
             { std::lock_guard guard(shared.mutex); ++shared.metrics.connections; }
+            exchange();
         }
-        else { std::lock_guard guard(shared.mutex); ++shared.metrics.reused; }
-        slot->channel.reset_deadline(until);
-        slot->channel.send(Message::Control, writer.data()); frame = slot->channel.receive();
         if (peer_identity) *peer_identity = slot->channel.peer_identity();
         if (peer_node_id) *peer_node_id = slot->channel.peer_node_id();
     }
@@ -341,7 +357,7 @@ uint64_t BrokerClient::memory_bytes(unsigned channels)
 }
 std::vector<PairingRequest> BrokerClient::pairing_requests(std::string const& pool_id)
 {
-    Writer out; out.u32(protocol_version); out.u8(uint8_t(Operation::PairingList)); auto data = call(out); Reader in(data);
+    Writer out; out.u32(protocol_version); out.u8(uint8_t(Operation::PairingList)); auto data = observe(out); Reader in(data);
     auto count = in.u8(); require(count <= max_pairing_requests, "invalid pending pairing count");
     std::vector<PairingRequest> result;
     for (unsigned i = 0; i < count; ++i) result.push_back(read_pairing_request(in.bytes(pairing_request_limit), pool_id));
@@ -362,7 +378,7 @@ std::string BrokerClient::epoch(std::string* broker_identity)
 {
     try
     {
-        auto bytes = call(request(Operation::Epoch), broker_identity); Reader in(bytes); auto value = in.string(64); in.finish();
+        auto bytes = observe(request(Operation::Epoch), broker_identity); Reader in(bytes); auto value = in.string(64); in.finish();
         require(!value.empty(), "broker omitted its epoch"); return value;
     }
     catch (UnknownOperation const&) { return {}; }
@@ -374,7 +390,7 @@ bool BrokerClient::matches_epoch(std::string const& epoch, std::string const& br
     auto probe = request(Operation::GenerationHint);
     write_session(probe, {{}, {}, epoch, 0}); write_task(probe, {});
     std::string peer;
-    try { (void)call(probe, &peer); }
+    try { (void)observe(probe, &peer); }
     catch (BrokerRestarted const&) { return false; }
     catch (StaleOwnerSession const&) { return peer == broker_identity; }
     throw std::runtime_error("broker accepted an empty owner token");
@@ -443,7 +459,7 @@ std::optional<std::pair<std::string, Kind>> BrokerClient::finite_packed_route(Ow
     if (!api->finite.load()) return {};
     auto writer = request(Operation::FinitePackedRoute); write_session(writer, owner); write_task(writer, task);
     std::vector<uint8_t> bytes;
-    try { bytes = call(writer); }
+    try { bytes = observe(writer); }
     catch (UnknownOperation const&) { api->finite.store(false); return {}; }
     Reader reader(bytes); auto const identity = reader.string(64);
     if (identity.empty()) { reader.finish(); return {}; }
@@ -457,7 +473,7 @@ std::optional<PublicationRoute> BrokerClient::publication_route(OwnerSession con
     if (!api->publication.load()) return {};
     auto writer = request(Operation::PublicationRoute); write_session(writer, owner); write_task(writer, task);
     std::vector<uint8_t> bytes;
-    try { bytes = call(writer); }
+    try { bytes = observe(writer); }
     catch (UnknownOperation const&) { api->publication.store(false); return {}; }
     Reader in(bytes); PublicationRoute route; route.identity = in.string(64);
     if (route.identity.empty()) { in.finish(); return {}; }
@@ -476,7 +492,7 @@ uint32_t BrokerClient::generation_hint(OwnerSession const& owner, Task const& ta
     {
         auto writer = request(op); write_session(writer, owner); write_task(writer, task);
         if (availability) writer.string(codec);
-        return call(writer);
+        return observe(writer);
     };
     auto const api = connections_->generation_api.load();
     bool routes = roster && api->routes.load();
@@ -700,7 +716,7 @@ BrokerStatusPage BrokerClient::status(StatusRequest const& query)
     auto page = [&](Operation op)
     {
         auto writer = request(op); writer.u8(uint8_t(query.section)); writer.u64(query.cursor); writer.u32(query.limit);
-        return call(writer, &result.identity);
+        return observe(writer, &result.identity);
     };
     auto const api = connections_->generation_api.load();
     bool recovery = query.section == StatusSection::Workers && api->gpu_recovery.load();
@@ -959,6 +975,7 @@ struct BrokerServer::Impl
     struct IdleChannel { Channel channel; Clock::time_point touched; };
     std::deque<IdleChannel> idle_channels;
     size_t connections = 0;
+    bool prefer_new_connection = false;
     Clock::time_point next_maintenance{};
     std::map<std::string, Worker> workers;
     std::map<std::string, Owner> owners;
@@ -2400,7 +2417,7 @@ std::vector<Endpoint> BrokerServer::bound_endpoints() const { return impl_->list
 void BrokerServer::serve_once()
 {
     Channel channel;
-    bool counted = false, reusable = false;
+    bool counted = false, reusable = false, yield_connection = false;
     try
     {
         {
@@ -2417,13 +2434,25 @@ void BrokerServer::serve_once()
                 channels[count++] = &it->channel; ++it;
             }
             auto const ready = Channel::first_readable(std::span(channels).first(count));
-            if (ready < count)
+            bool const pending = count && (ready == count || impl_->prefer_new_connection) && impl_->listener.pending();
+            bool const full = impl_->connections == impl_->options.max_connections;
+            if (ready < count && (!pending || (full && ready == 0)))
             {
                 auto selected = impl_->idle_channels.begin() + ready;
                 channel = std::move(selected->channel); impl_->idle_channels.erase(selected); counted = true;
+                // The oldest channel already has a request. Deliver its reply
+                // before releasing the slot to the waiting connection.
+                yield_connection = pending && full;
+                impl_->prefer_new_connection = true;
             }
-            if (!channel && impl_->connections < impl_->options.max_connections)
-            { ++impl_->connections; counted = true; }
+            else if (!full || pending)
+            {
+                // Recycle the least recently used idle channel only on demand.
+                // Close it before accepting, even with a one-connection limit.
+                if (full) impl_->idle_channels.pop_front();
+                else ++impl_->connections;
+                counted = true; impl_->prefer_new_connection = false;
+            }
         }
         if (!counted) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); return; }
         if (!channel) channel = impl_->listener.accept(2);
@@ -2437,6 +2466,7 @@ void BrokerServer::serve_once()
             try { reply = impl_->poll_pairing(frame.payload); }
             catch (std::exception const& error) { reply.u8(uint8_t(PairingReply::Error)); reply.string(std::string(error.what()).substr(0, 240)); }
             channel.send(Message::Pairing, reply.data());
+            channel.close();
             std::lock_guard lock(impl_->mutex); --impl_->connections; return;
         }
         require(frame.type == Message::Control, "broker requires a control frame");
@@ -2457,8 +2487,8 @@ void BrokerServer::serve_once()
         catch (...) { reusable = false; }
     }
     std::lock_guard lock(impl_->mutex);
-    if (channel && reusable) impl_->idle_channels.push_back({std::move(channel), Clock::now()});
-    else if (counted) --impl_->connections;
+    if (channel && reusable && !yield_connection) impl_->idle_channels.push_back({std::move(channel), Clock::now()});
+    else if (counted) { channel.close(); --impl_->connections; }
 }
 void BrokerServer::serve(std::atomic<bool> const& stop, std::function<void()> const& ready)
 {

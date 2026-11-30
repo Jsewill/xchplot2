@@ -821,6 +821,83 @@ bool parse_hex_array32(std::string const& s, std::array<uint8_t, 32>& out)
     return true;
 }
 
+using ManifestHandle = group_grow::farm::inventory_detail::Handle;
+
+ManifestHandle open_owned_manifest(fs::path const& path)
+{
+    auto fail = [&] { throw std::runtime_error("cannot open manifest: " + io::path_text(path)); };
+#ifdef _WIN32
+    // The owner of a generated manifest can read its owner SID even when
+    // denied file data. Its protected DACL denies READ_CONTROL to other users.
+    auto const name = private_storage_path(path);
+    auto open_owned = [&](DWORD flags) -> ManifestHandle {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        HANDLE metadata = ::CreateFileW(name.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, flags, nullptr);
+        if (metadata == INVALID_HANDLE_VALUE) {
+            if (::GetLastError() == ERROR_ACCESS_DENIED) return {};
+            fail();
+        }
+        struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } close{metadata};
+        PSID owner = nullptr; PSECURITY_DESCRIPTOR descriptor = nullptr;
+        DWORD const result = ::GetSecurityInfo(metadata, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &descriptor);
+        struct Release { PSECURITY_DESCRIPTOR value; ~Release() { if (value) ::LocalFree(value); } } release{descriptor};
+        if (result != ERROR_SUCCESS || !owner) fail();
+        static PrivateFileSecurity const user;
+        if (!::EqualSid(owner, user.sid())) return {};
+        HANDLE file = ::ReOpenFile(metadata, GENERIC_READ, FILE_SHARE_READ, flags | FILE_FLAG_OVERLAPPED);
+        if (file == INVALID_HANDLE_VALUE) fail();
+        int const fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(file), _O_RDONLY | _O_BINARY);
+        if (fd < 0) { ::CloseHandle(file); fail(); }
+        return ManifestHandle(fd);
+    };
+    auto held = open_owned(FILE_FLAG_OPEN_REPARSE_POINT);
+    if (held.fd >= 0) {
+        FILE_ATTRIBUTE_TAG_INFO attributes{};
+        if (!::GetFileInformationByHandleEx(io::handle(held.fd), FileAttributeTagInfo, &attributes, sizeof(attributes))) fail();
+        // The owned entry stays pinned against replacement while opening its target.
+        if (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) held = open_owned(0);
+    }
+    if (held.fd < 0) return {};
+#else
+    io::Stat entry{};
+    if (io::inspect_link(path, &entry)) fail();
+    if (entry.st_uid != ::geteuid()) return {};
+    if (S_ISLNK(entry.st_mode) && io::inspect_path(path, &entry)) fail();
+    if (entry.st_uid != ::geteuid()) return {};
+    if (!io::is_regular(entry.st_mode)) fail();
+    int const fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) fail();
+    ManifestHandle held(fd);
+#endif
+    io::Stat actual{};
+    if (io::inspect_fd(held.fd, &actual, io::FileUse::ordinary) || !io::is_regular(actual.st_mode)) fail();
+#ifndef _WIN32
+    if (actual.st_uid != ::geteuid()) return {};
+    if (!io::same_file(entry, actual)) fail();
+#endif
+    return held;
+}
+
+// Keep the owner-checked file open throughout parsing in a shared directory.
+class ManifestInput : public std::streambuf
+{
+    int fd_;
+    io::Offset offset_ = 0;
+    char buffer_[8192];
+    int_type underflow() override
+    {
+        io::Count count;
+        do { count = io::read_at(fd_, buffer_, sizeof(buffer_), offset_); } while (count < 0 && errno == EINTR);
+        if (count < 0) throw std::runtime_error("failed to read job manifest");
+        if (!count) return traits_type::eof();
+        offset_ += count; setg(buffer_, buffer_, buffer_ + count);
+        return traits_type::to_int_type(*gptr());
+    }
+public:
+    explicit ManifestInput(int fd) : fd_(fd) {}
+};
+
 } // namespace
 
 void check_unique_batch_outputs(std::vector<BatchEntry> const& entries)
@@ -828,13 +905,11 @@ void check_unique_batch_outputs(std::vector<BatchEntry> const& entries)
     check_batch_paths(entries);
 }
 
-std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job, std::string* seed_owner)
+static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const& path, bool* saved_plot_job, std::string* seed_owner)
 {
     if (saved_plot_job) *saved_plot_job = false;
     if (seed_owner) seed_owner->clear();
     auto const name = io::native_path(path);
-    std::ifstream in(private_storage_path(name));
-    if (!in) throw std::runtime_error("cannot open manifest: " + path);
     auto const manifest = resolved_batch_path(name);
 
     std::vector<BatchEntry> out;
@@ -901,6 +976,21 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
     check_batch_paths(out, manifest);
     if (seed_owner) *seed_owner = std::move(owner);
     return out;
+}
+
+std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job, std::string* seed_owner)
+{
+    std::ifstream in(private_storage_path(io::native_path(path)));
+    if (!in) throw std::runtime_error("cannot open manifest: " + path);
+    return read_manifest(in, path, saved_plot_job, seed_owner);
+}
+
+std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::string& seed_owner)
+{
+    auto file = open_owned_manifest(path);
+    if (file.fd < 0) return {};
+    ManifestInput buffer(file.fd); std::istream in(&buffer);
+    return read_manifest(in, io::path_text(path), nullptr, &seed_owner);
 }
 
 void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries, std::string const& seed_owner)

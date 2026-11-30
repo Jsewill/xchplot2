@@ -151,7 +151,7 @@ inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reaso
             " + new=" + s_fmt_bytes(bytes) +
             " would exceed cap=" + s_fmt_bytes(s.cap));
     }
-    void* p = sycl::malloc_device(bytes, sycl_backend::queue());
+    void* p = sycl_backend::malloc_device(bytes, sycl_backend::queue());
     if (!p) {
         throw std::runtime_error(
             std::string("sycl::malloc_device(") + reason + "): null — phase=" +
@@ -291,7 +291,7 @@ uint64_t read_match_count(sycl::queue& q, uint64_t const* device_count, char con
     uint64_t count = 0;
     finish_match_readback(what, [&] {
         auto copy = q.memcpy(&count, device_count, sizeof(count));
-        sycl_backend::finish_copy(copy);
+        sycl_backend::finish_copy(q, copy);
     });
     return count;
 }
@@ -357,10 +357,11 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
     sink.drain_overlapped(count, [&](std::span<uint64_t> tile, uint64_t offset)
     {
         struct Copy {
+            sycl::queue& queue;
             sycl::event event;
-            void wait_and_throw() { sycl_backend::finish_copy(event); }
+            void wait_and_throw() { sycl_backend::finish_copy(queue, event); }
         };
-        return Copy{q.memcpy(tile.data(), source + offset, tile.size_bytes())};
+        return Copy{q, q.memcpy(tile.data(), source + offset, tile.size_bytes())};
     }, [&] { sycl_backend::finish_queue(q); });
 }
 
@@ -3961,7 +3962,7 @@ t3_match_entry:
             h_t3_offsets.resize(num_buckets_t3 + 1);
             finish_match_readback("T3 bucket offsets", [&] {
                 auto copy = q.memcpy(h_t3_offsets.data(), d_t3_match_temp, h_t3_offsets.size() * sizeof(uint64_t));
-                sycl_backend::finish_copy(copy);
+                sycl_backend::finish_copy(q, copy);
             });
         }
 

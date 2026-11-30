@@ -143,7 +143,7 @@ inline std::string_view queue_error_backend(std::string_view message) noexcept
     if (has({"CUDA:", "cuda_", "cudaError", "CUDA_ERROR_"})) return "cuda";
     if (has({"HIP:", "hip_", "hipError"})) return "hip";
     if (has({"ze:", "ze_", "ZE_RESULT_"})) return "level_zero";
-    if (has({"ocl:", "ocl_", "CL_OUT_OF_"})) return "opencl";
+    if (has({"ocl:", "ocl_", "CL:", "CL_OUT_OF_"})) return "opencl";
     return {};
 }
 

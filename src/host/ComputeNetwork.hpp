@@ -202,6 +202,7 @@ public:
     // Polling accept returns an empty channel on timeout, allowing shutdown.
     // Each accepted handshake and each frame has one absolute deadline.
     Channel accept(unsigned poll_ms = 250);
+    bool pending() const;
     Endpoint endpoint() const;
     // Numeric addresses and the common port for successful binds.
     std::vector<Endpoint> bound_endpoints() const;
@@ -218,6 +219,16 @@ std::string certificate_identity(std::string const& cert_file);
 void validate_tls_credentials(TlsOptions const&);
 std::string certificate_node_id(std::string const& cert_file);
 std::string endpoint_text(Endpoint const&);
+#ifdef _WIN32
+std::string windows_firewall_alias(std::string const& saved_interface);
+#endif
+struct ListenerAddress
+{
+    std::string host, interface_name;
+};
+// Resolve the configured bind for printed firewall rules without opening a
+// listener. A scoped IPv6 address carries its interface separately.
+std::vector<ListenerAddress> listener_addresses(Endpoint const&, std::chrono::steady_clock::time_point deadline);
 inline Endpoint parse_endpoint(std::string const& value)
 {
     auto require = [](bool ok, char const* message) { if (!ok) throw std::runtime_error(message); };

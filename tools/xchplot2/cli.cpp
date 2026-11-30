@@ -2845,8 +2845,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         if (!name.starts_with("xchplot2-job-") || !name.ends_with(".tsv")) return;
                         auto const file = output_directory / filename;
                         std::string owner;
-                        auto candidate = pos2gpu::parse_manifest(io::path_text(file), nullptr, &owner);
-                        if (!matches_request(candidate, owner)) return;
+                        auto candidate = pos2gpu::read_owned_plot_job(file, owner);
+                        if (candidate.empty() || !matches_request(candidate, owner)) return;
                         if (!entries.empty())
                             throw std::invalid_argument("multiple matching jobs; select --manifest FILE or run batch FILE --resume");
                         entries = std::move(candidate);

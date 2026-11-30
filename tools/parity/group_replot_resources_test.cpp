@@ -296,6 +296,17 @@ int main() try
                     "pending active and queued directory bindings did not survive restart");
                 rejects([&] { (void)advance(bound, [&](auto& state) { state.retirements[0].directory_binding = first; }); },
                     "active intent rebound the directories before rename");
+                auto recorded = advance(bound, [](auto& state) { state.recorded_unlinks = true; });
+                rejects([&] { (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; }); },
+                    "queued claim credited an unlink absent from its journal");
+                rejects([&] { (void)advance(recorded, [](auto& state) { state.retirements[0].unlink_observed = true; }); },
+                    "unmoved source acquired unlink evidence");
+                recorded = advance(recorded, [](auto& state) { state.queued[0].retirements[0].unlink_observed = true; });
+                auto const witnessed = replot_journal_text(recorded);
+                recorded = parse_replot_journal(witnessed, 64 * mib);
+                require(witnessed.starts_with("ordinary-group-replot-journal-v8\n") && replot_journal_text(recorded) == witnessed &&
+                    recorded.queued[0].retirements[0].unlink_observed, "queued unlink observation did not survive restart");
+                (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; });
                 bound = advance(bound, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; });
                 bound = advance(bound, [](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
                 bound = advance(bound, [](auto& state) { state.retirements[0] = {ReplotRetirement::retired, true}; });

@@ -33,6 +33,7 @@
 
 #include "host/PlotRuntimeOptions.hpp"
 #include "gpu/Sort.cuh"
+#include "gpu/SyclAllocation.hpp"
 #include "gpu/PipelineKernels.cuh"  // launch_init_u32_identity, launch_gather_u64
 
 #include <sycl/sycl.hpp>
@@ -326,12 +327,15 @@ void radix_pass_pairs_u32(
                 &scan_alloc_cache(), q.get_device());
             // Argument order differs from the internal entry point this
             // forwards to: the public exclusive_scan takes init BEFORE the op.
-            acpp::algorithms::exclusive_scan(
+            std::shared_lock allocation(sycl_backend::allocation_mutex());
+            auto scan = acpp::algorithms::exclusive_scan(
                 q, scratch_alloc,
                 tile_hist, tile_hist + scan_size,
                 tile_offsets,
                 uint32_t{0},
-                sycl::plus<uint32_t>{}).wait();
+                sycl::plus<uint32_t>{});
+            allocation.unlock();
+            scan.wait();
         } else {
             exclusive_scan_u32(q, tile_hist, tile_offsets, scan_size, block_sums);
         }
@@ -452,12 +456,15 @@ void radix_pass_keys_u64(
                 &scan_alloc_cache(), q.get_device());
             // Argument order differs from the internal entry point this
             // forwards to: the public exclusive_scan takes init BEFORE the op.
-            acpp::algorithms::exclusive_scan(
+            std::shared_lock allocation(sycl_backend::allocation_mutex());
+            auto scan = acpp::algorithms::exclusive_scan(
                 q, scratch_alloc,
                 tile_hist, tile_hist + scan_size,
                 tile_offsets,
                 uint32_t{0},
-                sycl::plus<uint32_t>{}).wait();
+                sycl::plus<uint32_t>{});
+            allocation.unlock();
+            scan.wait();
         } else {
             exclusive_scan_u32(q, tile_hist, tile_offsets, scan_size, block_sums);
         }
@@ -753,8 +760,8 @@ void launch_segmented_sort_pairs_u32_u32_sycl(
         // option: malloc/free per segment. SYCL's malloc_device on
         // the fallback path runs on non-NVIDIA queues which often
         // route through OCL — malloc per call is fine perf-wise.)
-        uint32_t* scratch_keys = sycl::malloc_device<uint32_t>(n, q);
-        uint32_t* scratch_vals = sycl::malloc_device<uint32_t>(n, q);
+        uint32_t* scratch_keys = sycl_backend::malloc_device<uint32_t>(n, q);
+        uint32_t* scratch_vals = sycl_backend::malloc_device<uint32_t>(n, q);
         // Both are inputs to the sort below; wait each (out-of-order queue).
         auto e_sk = q.memcpy(scratch_keys, keys_in + start, n * sizeof(uint32_t));
         auto e_sv = q.memcpy(scratch_vals, vals_in + start, n * sizeof(uint32_t));

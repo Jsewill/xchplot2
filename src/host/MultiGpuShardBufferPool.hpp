@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include "gpu/SyclAllocation.hpp"
 #include "host/GpuBufferPool.hpp"   // host_pinned_reserve_check
 #include "host/GpuCleanup.hpp"
 
@@ -77,7 +78,7 @@ ShardUsm<T> allocate_shard_usm(std::uint64_t count, sycl::queue& queue, char con
     if (count > SIZE_MAX / sizeof(Element)) throw std::bad_array_new_length();
     auto const bytes = static_cast<std::size_t>(count) * sizeof(Element);
     if (host) host_pinned_reserve_check(bytes, label);
-    auto* ptr = host ? sycl::malloc_host(bytes, queue) : sycl::malloc_device(bytes, queue);
+    auto* ptr = host ? sycl::malloc_host(bytes, queue) : sycl_backend::malloc_device(bytes, queue);
     if (!ptr) throw std::runtime_error(std::string("cannot allocate ") + std::to_string(bytes) + " bytes for " + label);
     return ShardUsm<T>(static_cast<T*>(ptr), {&queue, bytes, host});
 }

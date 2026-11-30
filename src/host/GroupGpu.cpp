@@ -97,6 +97,7 @@ struct OutputWallTimings
 
 struct TimedCopyEvent
 {
+    sycl::queue& queue;
     sycl::event event;
     OutputWallTimings& wall;
     bool profile_event;
@@ -104,7 +105,7 @@ struct TimedCopyEvent
     {
         {
             AddWallTime const timing(wall.transfer_wait_ns, wall.enabled);
-            pos2gpu::sycl_backend::finish_copy(event);
+            pos2gpu::sycl_backend::finish_copy(queue, event);
         }
         if (profile_event)
         {
@@ -255,12 +256,12 @@ struct GpuProducer::Impl
                     // This optional allocation must not turn an otherwise
                     // admitted pooled run into CPU/streaming fallback when a
                     // concurrent GPU tenant takes the extra headroom.
+                    pos2gpu::sycl_backend::QueuePtr candidate_queue;
                     try
                     {
                         // Construct the optional queue before allocating its
                         // slot, so queue failure has no device allocation to
                         // unwind. Both failures leave the serial pool usable.
-                        pos2gpu::sycl_backend::QueuePtr candidate_queue;
                         if (profile)
                         {
                             try
@@ -271,17 +272,28 @@ struct GpuProducer::Impl
                                                         sycl::property::queue::enable_profiling{}});
                                 copy_event_profiling = true;
                             }
-                            catch (sycl::exception const&) {}
+                            catch (sycl::exception const& e) { if (pos2gpu::is_gpu_device_loss(e.what())) throw; }
                         }
                         if (!candidate_queue)
                             candidate_queue = pos2gpu::sycl_backend::make_queue(queue->get_context(),
                                 queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(queue->get_device()),
                                 sycl::property::queue::in_order{});
-                        auto* candidate_output = sycl::malloc_device<uint64_t>(capacity, *queue);
+                    }
+                    catch (std::exception const& e) { if (pos2gpu::is_gpu_device_loss(e.what())) throw; }
+                    if (candidate_queue)
+                    {
+                        auto allocate = [&](size_t count) {
+                            return pos2gpu::sycl_backend::try_device_allocation(*queue, [&] {
+                                return sycl::malloc_device<uint64_t>(count, *queue);
+                            });
+                        };
+                        auto release = [&](uint64_t* ptr) {
+                            pos2gpu::release_gpu_memory("GPU device output", capacity * sizeof(uint64_t),
+                                &pos2gpu::GpuCleanupCharges::device, [&] { sycl::free(ptr, *queue); }, true);
+                        };
+                        std::unique_ptr<uint64_t, decltype(release)> candidate_output(allocate(capacity), release);
                         if (candidate_output)
                         {
-                            device_output = candidate_output;
-                            copy_queue = std::move(candidate_queue);
                             // Reserve the slot and the lazy pair_a together,
                             // then grant only the remaining match scratch.
                             twophase_budget_bytes = overlap_budget;
@@ -293,20 +305,17 @@ struct GpuProducer::Impl
                             {
                                 uint64_t const words = (transfer_capacity() + 1) / 2;
                                 uint64_t const packed_budget = overlap_budget - words * sizeof(uint64_t);
-                                try
+                                device_packed = allocate(words);
+                                if (device_packed)
                                 {
-                                    device_packed = sycl::malloc_device<uint64_t>(words, *queue);
-                                    if (device_packed)
-                                    {
-                                        packed_scratch_words = words;
-                                        twophase_budget_bytes = packed_budget;
-                                    }
+                                    packed_scratch_words = words;
+                                    twophase_budget_bytes = packed_budget;
                                 }
-                                catch (std::exception const&) {}
                             }
+                            device_output = candidate_output.release();
+                            copy_queue = std::move(candidate_queue);
                         }
                     }
-                    catch (std::exception const&) {}
                 }
                 selected = "pool";
                 return;
@@ -870,7 +879,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                         throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
                     (void)detail::launch_validate_packed_fragments(impl->k, impl->device_output, count,
                                                                   impl->device_packed, queue);
-                    TimedCopyEvent metadata{queue.memcpy(impl->transfer.get(), impl->device_packed,
+                    TimedCopyEvent metadata{queue, queue.memcpy(impl->transfer.get(), impl->device_packed,
                         layout.metadata_words * sizeof(uint64_t)), wall, impl->copy_event_profiling};
                     wall.bytes += layout.metadata_words * sizeof(uint64_t);
                     metadata.wait_and_throw();
@@ -924,7 +933,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                         AddWallTime const timing(wall.submit_ns, wall.enabled);
                         auto event = queue.memcpy(tile.data(), impl->device_packed, tile.size_bytes());
                         wall.bytes += tile.size_bytes();
-                        return TimedCopyEvent{std::move(event), wall, impl->copy_event_profiling};
+                        return TimedCopyEvent{queue, std::move(event), wall, impl->copy_event_profiling};
                     }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
                     if (pos2gpu::async_error_count())
                         throw std::runtime_error("GPU compact output reported an asynchronous backend error: " +
@@ -958,7 +967,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                 AddWallTime const timing(wall.submit_ns, wall.enabled);
                 auto event = queue.memcpy(tile.data(), impl->device_output + offset, tile.size_bytes());
                 wall.bytes += tile.size_bytes();
-                return TimedCopyEvent{std::move(event), wall, impl->copy_event_profiling};
+                return TimedCopyEvent{queue, std::move(event), wall, impl->copy_event_profiling};
             }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
             // The production handler records asynchronous errors rather than
             // throwing from the callback. Never publish completion after one.

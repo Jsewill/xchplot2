@@ -36,6 +36,7 @@ struct ComputeDefaults
     bool plotting_source = false; // This pool can supply workers to plotting jobs started here.
     PairingPolicy broker_policy = PairingPolicy::Open, join_policy = PairingPolicy::Open;
     std::string local_broker_host() const;
+    Endpoint worker_listener() const;
     bool operator==(ComputeDefaults const&) const = default;
 };
 struct BrokerListener

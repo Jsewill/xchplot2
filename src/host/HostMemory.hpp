@@ -6,6 +6,9 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -68,6 +71,15 @@ inline bool inherit_windows_job_memory(JOBOBJECT_EXTENDED_LIMIT_INFORMATION& chi
 }
 #endif
 #ifdef __linux__
+inline std::optional<uint64_t> linux_address_space_bytes()
+{
+    std::ifstream input("/proc/self/statm");
+    uint64_t pages = 0;
+    long const page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || !(input >> pages) || pages > UINT64_MAX / uint64_t(page)) return {};
+    return pages * uint64_t(page);
+}
+
 inline uint64_t clean_inactive_file(std::filesystem::path const& directory, bool unified)
 {
     // The inactive file LRU excludes swap-backed shmem and unevictable pages.
@@ -142,10 +154,20 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
         }
         if (result.capacity && result.available) break;
     }
-    if (process_limits)
-        visit_cgroup_ancestors("memory", [&](auto const& directory, bool unified) {
-            tighten_memory_bound(result, directory, unified);
-        });
+    if (!process_limits) return result;
+    visit_cgroup_ancestors("memory", [&](auto const& directory, bool unified) {
+        tighten_memory_bound(result, directory, unified);
+    });
+    struct rlimit address_space{};
+    if (::getrlimit(RLIMIT_AS, &address_space)) { result.available = 0; return result; }
+    if (address_space.rlim_cur != RLIM_INFINITY)
+    {
+        // File mappings and reserved virtual pages also count against RLIMIT_AS.
+        auto const limit = uint64_t(address_space.rlim_cur);
+        result.capacity = std::min(result.capacity, limit);
+        auto const mapped = linux_address_space_bytes().value_or(limit);
+        result.available = std::min(result.available, limit - std::min(limit, mapped));
+    }
 #endif
     return result;
 }

@@ -273,6 +273,25 @@ if os.name == "nt":
     print("Windows qualification lock, archive, runtime paths and VRAM boundary checks passed")
     sys.exit(0)  # The failure-injection executables below use POSIX shebangs.
 
+import fcntl
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "qualification.lock"
+    mask = os.umask(0o077)
+    try:
+        with ci["gpu_lock"](path), path.open("rb") as second:
+            assert path.stat().st_mode & 0o777 == 0o444
+            try:
+                fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("concurrent GPU qualification acquired the lock")
+    finally:
+        os.umask(mask)
+    with path.open("rb") as second:
+        fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
 # Exercise real qualification failure paths without GPU execution.
 with tempfile.TemporaryDirectory(prefix="xchplot2-result-check-") as directory:
     root = Path(directory)

@@ -81,6 +81,7 @@ inline uint64_t handle_memory(fs::path const& path)
 inline constexpr char group_work_directory[] = ".xchplot2-work";
 inline constexpr std::string_view group_index_prefix = ".xchplot2-work-";
 inline constexpr std::string_view group_index_staging_prefix = ".xchplot2-index-";
+inline constexpr std::string_view replot_retirement_prefix = ".xchplot2-retire-";
 inline std::string group_index_name()
 {
 #ifdef _WIN32
@@ -187,7 +188,7 @@ inline std::string group_work_spelling(std::string name)
     }
     return canonical;
 }
-enum class GroupWork { none, index, staging };
+enum class GroupWork { none, index, staging, retirement };
 inline GroupWork group_work_kind(fs::path const& path, bool enumerated = false)
 {
     auto name = file_io::path_text(enumerated ? path.filename() : native_group_component(path));
@@ -212,6 +213,11 @@ inline GroupWork group_work_kind(fs::path const& path, bool enumerated = false)
     auto const separator = name.rfind('-');
     if (separator == name.npos) return GroupWork::none;
     auto const suffix = std::string_view(name).substr(separator + 1);
+    if (suffix.size() == 64 && suffix.find_first_not_of("0123456789abcdefABCDEF") == suffix.npos) {
+        std::string canonical(replot_retirement_prefix);
+        for (auto c : suffix) canonical += c >= 'A' && c <= 'F' ? char(c + ('a' - 'A')) : c;
+        if (matches(canonical)) return GroupWork::retirement;
+    }
     constexpr std::string_view alphanumeric = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     auto const generated = [&](std::string_view tail) { return tail.size() == 6 && tail.find_first_not_of(alphanumeric) == tail.npos; };
     bool const ascii_stage = generated(suffix);
@@ -232,16 +238,13 @@ inline GroupWork group_work_kind(fs::path const& path, bool enumerated = false)
     });
     return staging ? GroupWork::staging : GroupWork::none;
 }
-inline bool group_work_component(fs::path const& path, bool enumerated = false)
-{ return group_work_kind(path, enumerated) != GroupWork::none; }
-inline bool group_work_namespace(fs::path const& path)
+inline bool private_work_namespace(fs::path const& path, bool enumerated = false)
 {
-    auto const resolved = file_io::resolved_path(path);
-    auto current = resolved.root_path();
-    for (auto const& part : resolved.relative_path())
+    auto current = path.root_path();
+    for (auto const& part : path.relative_path())
     {
         current /= part;
-        if (group_work_component(current)) return true;
+        if (group_work_kind(current, enumerated) != GroupWork::none) return true;
     }
     return false;
 }
@@ -348,8 +351,8 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
         {
             current /= component;
             auto const native = farm_metadata_detail::native_group_component(current);
-            if (farm_metadata_detail::reserved_component(native) ||
-                farm_metadata_detail::group_work_component(current.parent_path() / native, true)) return true;
+            auto const kind = farm_metadata_detail::group_work_kind(current.parent_path() / native, true);
+            if (farm_metadata_detail::reserved_component(native) || kind != farm_metadata_detail::GroupWork::none) return true;
             auto const spelling = file_io::path_text(native);
             if (spelling.find('~') != spelling.npos || spelling.starts_with('.')) {
                 std::error_code ec;
@@ -360,8 +363,8 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
             {
                 auto const name = writer_filename(native);
                 if (name == ".xchplot2") return true;
-                for (std::string_view prefix : {".xchplot2-replot-", ".xchplot2-retire-"})
-                    if (name.starts_with(prefix) && replot_digest(std::string_view(name).substr(prefix.size()))) return true;
+                constexpr std::string_view prefix = ".xchplot2-replot-";
+                if (name.starts_with(prefix) && replot_digest(std::string_view(name).substr(prefix.size()))) return true;
             }
         }
         return false;

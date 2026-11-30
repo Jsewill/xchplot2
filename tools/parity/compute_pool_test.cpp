@@ -2013,9 +2013,62 @@ void persistent_control(BrokerOptions options, TlsOptions const& owner_tls, TlsO
     require(small_worker.metrics().request_bytes > small_frames.max_frame_bytes,
         "small data frames did not exercise independent control profile bounds");
 }
+void saturated_control(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& first_tls, TlsOptions const& second_tls)
+{
+    options.control_threads = 1; options.max_workers = 2;
+    for (unsigned limit : {1u, 2u})
+    {
+        options.max_connections = limit;
+        RunningBroker running(options); auto endpoint = running.server.endpoint();
+        BrokerClient first(endpoint, first_tls), second(endpoint, second_tls), owner(endpoint, owner_tls);
+        auto a = offer("first", 49504), b = offer("second", 49505);
+        first.register_worker(a);
+        require(first.heartbeat(a.instance, a.capacity_revision) && first.metrics().connections == 1,
+            "broker discarded an idle channel without demand for another connection");
+        second.register_worker(b);
+        require(owner.status().workers == 2, "persistent worker channels blocked a new status client");
+        auto session = owner.open_owner("saturated");
+        auto lease = owner.acquire(session, task("generate"));
+        require(bool(lease), "persistent workers blocked owner submission");
+        auto& worker = lease->worker_instance == a.instance ? first : second;
+        require(worker.begin(*lease, lease->owner_identity), "worker could not reconnect to start its lease");
+        worker.renew(*lease); worker.finish(*lease);
+        require(first.heartbeat(a.instance, a.capacity_revision) && second.heartbeat(b.instance, b.capacity_revision) &&
+            owner.status().workers == 2, "connection rotation lost a worker registration");
+        auto snapshots = [&]
+        {
+            for (unsigned i = 0; i < 8; ++i)
+            {
+                BrokerClient status(endpoint, owner_tls, 1);
+                require(!status.epoch().empty() && status.status().workers == 2,
+                    "a competing status query could not finish on the bounded broker");
+            }
+        };
+        auto competing = std::async(std::launch::async, snapshots);
+        snapshots(); competing.get();
+    }
+}
 void control_faults(BrokerOptions options, TlsOptions const& client_tls)
 {
     using Clock = std::chrono::steady_clock;
+    {
+        Listener listener({"127.0.0.1", 0}, options.tls); BrokerClient client(listener.endpoint(), client_tls);
+        auto epoch = random_token();
+        auto peer = std::async(std::launch::async, [&]
+        {
+            Writer reply; reply.string(epoch);
+            auto warm = listener.accept(1000);
+            require(warm && warm.receive().type == Message::Control, "missing initial epoch query");
+            warm.send(Message::Reply, reply.data());
+            require(warm.receive().type == Message::Control, "missing reused epoch query");
+            warm.close();
+            auto fresh = listener.accept(1000);
+            require(fresh && fresh.receive().type == Message::Control, "read-only query did not reconnect");
+            fresh.send(Message::Reply, reply.data());
+        });
+        require(client.epoch() == epoch && client.epoch() == epoch, "read-only query lost a reclaimed control channel");
+        peer.get();
+    }
     {
         options.idle_ms = 20;
         RunningBroker running(options); BrokerClient client(running.server.endpoint(), client_tls);
@@ -2472,6 +2525,7 @@ int main() try
     idle_lending_fairness(options, a_tls, b_tls, tls(ca, wa));
     brief_idle_preserves_debt(options, a_tls, b_tls, tls(ca, wa));
     persistent_control(options, a_tls, tls(ca, wa));
+    saturated_control(options, a_tls, tls(ca, wa), tls(ca, wb));
     control_faults(options, a_tls);
     stale_delivery(options, a_tls, tls(ca, wa));
     compact_heartbeat(options, a_tls, tls(ca, wa));

@@ -412,7 +412,10 @@ private:
     struct Connections;
     std::vector<uint8_t> call_profiles(std::span<GenerationProfile const>, std::function<Writer(bool)> const&,
         std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr);
-    std::vector<uint8_t> call(Writer const&, std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr);
+    std::vector<uint8_t> call(Writer const&, std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr,
+        bool read_only = false);
+    std::vector<uint8_t> observe(Writer const& writer, std::string* peer_identity = nullptr)
+    { return call(writer, peer_identity, nullptr, true); }
     Endpoint endpoint_;
     TlsOptions tls_;
     std::shared_ptr<Connections> connections_;

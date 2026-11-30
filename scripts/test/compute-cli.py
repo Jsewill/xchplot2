@@ -224,6 +224,24 @@ def check(binary, root, service_manager=False):
             run("offline-worker", "join", "--background", env=environment)
             own = status("offline-worker", "--worker", endpoint)
             assert own["worker_lifetime"] == "background" and own["workers"][0]["node_id"] == own["node_id"] and not own["brokers"]
+            run("offline-worker", "configure", "--worker-port", 0, "--interface", "lo")
+            run("offline-worker", "service", "restart", env=environment)
+            own = status("offline-worker", "--worker", endpoint)
+            assert own["defaults"]["worker_port"] == 0 and own["workers"][0]["endpoint"] == endpoint
+            invalid = run("offline-worker", "join", "--background", "--listen", "127.0.0.1:0", env=environment, code=1)
+            assert "nonzero port" in invalid.stderr
+            port = endpoint.rsplit(":", 1)[1]
+            def firewall(*args, code=0):
+                return run("offline-worker", "firewall", *args, "--quiet", code=code).stdout
+            worker = ("--role", "worker", "--from", "127.0.0.1")
+            assert firewall("--firewall", "ufw", *worker).strip() == f"sudo ufw allow in on lo proto tcp from 127.0.0.1 to 127.0.0.1 port {port}"
+            assert not firewall("--firewall", "ufw", "--role", "worker", "--from", "::1", code=1)
+            rules = firewall("--firewall", "firewalld", "--zone", "test", *worker)
+            assert rules.count(f'destination address="127.0.0.1" port port="{port}" protocol="tcp"') == 2
+            rules = firewall("--firewall", "windows", "--role", "both", "--from", "127.0.0.1", "--interface", "Plot LAN")
+            assert rules.count("New-NetFirewallRule") == 2 and rules.count("-InterfaceAlias 'Plot LAN'") == 2
+            assert f"-LocalPort {port} -RemoteAddress '127.0.0.1' -LocalAddress '127.0.0.1'" in rules
+            assert f"-LocalPort {own['defaults']['broker_port']} -RemoteAddress '127.0.0.1' -InterfaceAlias" in rules
         finally:
             # Each generated service is owned by a disposable node ID.
             for name, role in (("offline-worker", "worker"), ("setup-broker", "broker")):

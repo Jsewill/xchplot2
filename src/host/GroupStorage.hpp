@@ -770,8 +770,9 @@ struct FarmingDestinationDiscovery
     std::vector<std::pair<std::filesystem::path, std::string>> skipped;
 };
 
+inline constexpr size_t farming_mount_record_bytes = 65536;
 template<typename Visit>
-inline void visit_farming_mounts(std::istream& mounts, Visit visit)
+inline void visit_farming_mounts(std::istream& mounts, Visit visit, std::function<void()> const& check = {})
 {
     auto decode = [](std::string const& mount)
     {
@@ -789,14 +790,28 @@ inline void visit_farming_mounts(std::istream& mounts, Visit visit)
         }
         return file_io::native_path(decoded);
     };
-    for (std::string line; std::getline(mounts, line);)
+    // The identifying fields include two octal-escaped Linux paths. The
+    // trailing filesystem-specific options can be much larger (e.g. overlay).
+    std::array<char, farming_mount_record_bytes> line;
+    while (mounts.good())
     {
-        std::istringstream row(line);
+        if (check) check();
+        mounts.getline(line.data(), line.size());
+        if (!mounts.gcount()) break;
+        bool continued = mounts.fail() && !mounts.eof() && !mounts.bad();
+        std::istringstream row(line.data());
         uint64_t id, parent; std::string device, root, mount, options;
-        require(bool(row >> id >> parent >> device >> root >> mount >> options), "cannot parse mounted filesystem list");
+        require(bool(row >> id >> parent >> device >> root >> mount >> options) && !(continued && row.eof()),
+            "cannot parse mounted filesystem list");
         visit(id, parent, device, decode(root), decode(mount), options);
+        while (continued)
+        {
+            if (check) check();
+            mounts.clear(); mounts.getline(line.data(), line.size());
+            continued = mounts.fail() && !mounts.eof() && !mounts.bad();
+        }
     }
-    require(!mounts.bad(), "cannot read mounted filesystem list");
+    require(mounts.eof() && !mounts.bad(), "cannot read mounted filesystem list");
 }
 inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& mounts,
     std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr)

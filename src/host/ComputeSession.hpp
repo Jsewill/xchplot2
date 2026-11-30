@@ -39,9 +39,10 @@ private:
 class AdditionalPlottingPools
 {
 public:
-    explicit AdditionalPlottingPools(std::filesystem::path directory, bool all_enrollments = false);
+    enum class Use { Plotting, JobInspection, AllEnrollments };
+    explicit AdditionalPlottingPools(std::filesystem::path directory, Use = Use::Plotting);
     ~AdditionalPlottingPools();
-    std::vector<group_grow::pool::OwnerBrokerRoute> brokers();
+    std::vector<group_grow::pool::OwnerBrokerRoute> brokers(std::vector<group_grow::pool::OwnerBrokerRoute>* direct_workers = nullptr);
     std::vector<group_grow::pool::OwnerBrokerRoute> plotting_brokers(group_grow::pool::Endpoint const& primary_endpoint = {},
         bool host_broker = false, group_grow::pool::PoolIdentity const* initial = nullptr,
         group_grow::pool::ComputeDiscovery const* discovery = nullptr);
@@ -69,6 +70,8 @@ struct ComputeInspection
         uint64_t cpus = 0, slots = 0, host_bytes = 0, gpu_bytes = 0, standing_host_bytes = 0;
         uint64_t logical_cpus = 0, total_host_bytes = 0, available_host_bytes = 0, total_gpu_bytes = 0, capabilities = 0, observed_at_unix_ms = 0;
         std::string gpu_recovery;
+        bool registered = false, observed_directly = false;
+        bool accepts_generation = false, accepts_codec = false;
     };
     struct Broker { std::string identity, host; };
     std::string status = "not-queried", reason, next_action, unknowns, discovery = "not-queried";
@@ -78,7 +81,8 @@ struct ComputeInspection
     std::vector<Worker> worker_resources;
     std::vector<Broker> broker_resources;
     uint64_t observed_at_unix_ms = 0, brokers = 0, workers = 0, oldest_worker_registration_age_ms = 0;
-    uint64_t accepting_generation = 0, accepting_codec = 0, paused = 0, draining = 0, drained = 0, incompatible = 0;
+    uint64_t registered_workers = 0, direct_workers = 0;
+    uint64_t accepting_generation = 0, accepting_codec = 0, paused = 0, draining = 0, drained = 0, mixed_admission = 0, incompatible = 0;
     bool configured = false, checked = false, complete = true, blocking = false;
     bool certificate_expired = false, authority_expired = false;
 };

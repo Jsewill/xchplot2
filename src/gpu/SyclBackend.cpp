@@ -24,7 +24,7 @@ void validate_kernel_dispatch(sycl::queue& q)
     constexpr std::size_t   N        = 16;
     constexpr std::uint32_t kPattern = 0xDEADBEEFu;
 
-    std::uint32_t* d = sycl::malloc_device<std::uint32_t>(N, q);
+    std::uint32_t* d = sycl_backend::malloc_device<std::uint32_t>(N, q);
     if (!d) {
         throw std::runtime_error(
             "[selftest] sycl::malloc_device(16 * u32) returned null. "

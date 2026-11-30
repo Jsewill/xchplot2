@@ -14,6 +14,7 @@ struct device {
 struct queue {
     unsigned* waits = nullptr;
     void wait() { if (waits) ++*waits; }
+    void throw_asynchronous() {}
 };
 enum class errc { runtime, memory_allocation };
 inline errc make_error_code(errc code) { return code; }
@@ -22,8 +23,9 @@ struct exception : std::runtime_error {
     errc type = errc::runtime;
     errc code() const { return type; }
 };
-enum class allocation_failure { none, null, exception, device_loss };
+enum class allocation_failure { none, null, exception, device_loss, invalid };
 inline allocation_failure fail_allocation = allocation_failure::none;
+inline unsigned successful_before_failure = 0;
 inline thread_local int bound_device = 0;
 inline bool simulate_buffers = false;
 inline std::mutex allocation_mutex;
@@ -32,11 +34,14 @@ inline std::map<void*, allocation> allocations;
 inline void* fail_free = nullptr;
 inline void* allocate(std::size_t n, bool device)
 {
-    if (fail_allocation == allocation_failure::exception) {
-        exception failure("injected allocation failure"); failure.type = errc::memory_allocation; throw failure;
+    if (fail_allocation != allocation_failure::none && !successful_before_failure) {
+        if (fail_allocation == allocation_failure::null) return nullptr;
+        auto message = fail_allocation == allocation_failure::device_loss ? "CUDA_ERROR_ILLEGAL_ADDRESS" :
+                       fail_allocation == allocation_failure::invalid ? "cudaMalloc failed (error code = CUDA:1)" :
+                       "injected allocation failure";
+        exception failure(message); failure.type = errc::memory_allocation; throw failure;
     }
-    if (fail_allocation == allocation_failure::device_loss) throw exception("CUDA_ERROR_ILLEGAL_ADDRESS");
-    if (fail_allocation == allocation_failure::null) return nullptr;
+    if (successful_before_failure) --successful_before_failure;
     // The simulated k28 pipeline writes a single fragment per plot. Charge
     // the full request to its device while materializing just that fragment.
     auto* p = std::malloc(simulate_buffers && n > sizeof(std::uint64_t) ? sizeof(std::uint64_t) : n);

@@ -541,7 +541,7 @@ struct ComputeDiscovery::Impl
             std::string role;
             if (record_name.ends_with('.' + std::string(broker_service))) role = "broker";
             else if (record_name.ends_with('.' + std::string(worker_service))) role = "worker";
-            if (role.empty() || (options.pool_id.empty() && role != "broker") || (klass & 0x7fff) != MDNS_CLASS_IN ||
+            if (role.empty() || (options.pool_id.empty() && !options.browse_workers && role != "broker") || (klass & 0x7fff) != MDNS_CLASS_IN ||
                 (type != MDNS_RECORDTYPE_SRV && type != MDNS_RECORDTYPE_TXT)) continue;
             auto key = record_name + '|' + source;
             std::lock_guard lock(mutex);

@@ -48,15 +48,15 @@ struct Handle
 inline file_io::Stat stat(Handle const& handle)
 { file_io::Stat result{}; require(!file_io::inspect_fd(handle.fd, &result), "cannot inspect farm inventory handle"); return result; }
 #ifdef _WIN32
-inline Handle windows_open(fs::path const& path, bool directory, bool retirement = false)
+inline Handle windows_open(fs::path const& path, bool directory, bool retirement = false, bool share_delete = false)
 {
     // Held ancestors deny delete/rename. Held files also deny writes, so an
     // adapter observes the same object throughout its bounded operation.
     // A retirement directory needs flush access. Only the source file needs
     // DELETE access for a handle-relative rename or disposition.
     DWORD const access = GENERIC_READ | (retirement ? GENERIC_WRITE : 0) | (retirement && !directory ? DELETE : 0);
-    HANDLE native = ::CreateFileW(path.c_str(), access,
-        directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    HANDLE native = ::CreateFileW(pos2gpu::private_storage_path(path, directory).c_str(), access,
+        (directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ) | (share_delete ? FILE_SHARE_DELETE : 0), nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED) |
             (retirement ? FILE_FLAG_WRITE_THROUGH : 0), nullptr);
     if (native == INVALID_HANDLE_VALUE)
@@ -131,7 +131,7 @@ struct SourceHandle
 #ifdef _WIN32
     std::vector<Handle> ancestors;
 #endif
-    SourceHandle(RootHandle const& root, std::string const& name, bool retirement = false)
+    SourceHandle(RootHandle const& root, std::string const& name, bool retirement = false, bool share_delete = false)
     {
         auto const value = relative(name);
         basename = file_io::path_text(value.filename());
@@ -139,7 +139,7 @@ struct SourceHandle
         auto current = root.path;
         for (auto const& part : value.parent_path()) { current /= part; ancestors.push_back(windows_open(current, true)); }
         parent = windows_open(current, true);
-        handle = windows_open(root.path / value, false, retirement);
+        handle = windows_open(root.path / value, false, retirement, share_delete);
 #else
         parent = Handle(::fcntl(root.handle.fd, F_DUPFD_CLOEXEC, 3));
         for (auto const& part : value.parent_path())

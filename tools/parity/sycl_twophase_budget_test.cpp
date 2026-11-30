@@ -1,7 +1,120 @@
 #undef NDEBUG
-#include "gpu/TwoPhaseScratch.hpp"
+#include "gpu/SyclBackend.hpp"
+#include "host/GpuPipeline.hpp"
+#include <hipSYCL/runtime/error.hpp>
 #include <cassert>
 #include <limits>
+#include <thread>
+
+namespace {
+using namespace pos2gpu;
+namespace rt = hipsycl::rt;
+
+void device_oom(char const* origin)
+{
+    rt::register_error({origin, __FILE__, __LINE__},
+        rt::error_info("OUT_OF_DEVICE_MEMORY", rt::error_type::memory_allocation_error));
+}
+
+void readback_and_scratch_errors(sycl::device const& device)
+{
+    using namespace sycl_backend;
+    auto const backend = std::string_view(backend_name(device.get_backend()));
+    ScopedAsyncErrors reader(std::make_shared<AsyncErrorLog>());
+    ActiveGpuOutput reading(backend);
+    auto q = make_queue(device, queue_error_handler(device));
+    auto other = std::make_shared<AsyncErrorLog>();
+    bool const use_cuda = backend == "level_zero";
+    WorkerErrorRegistration other_worker(*other, use_cuda ? "cuda" : "level_zero", {});
+    other->generating.store(true);
+    auto lose_other_device = [&] {
+        auto const code = use_cuda ? rt::error_code("CUDA", 700) : rt::error_code("ze", 1879048193);
+        rt::register_error(__acpp_here(), rt::error_info("injected device loss", code));
+    };
+
+    uint64_t const input = 19;
+    uint64_t output = 0;
+    auto* word = sycl::malloc_device<uint64_t>(1, *q);
+    assert(word);
+    q->memcpy(word, &input, sizeof(input)).wait();
+    auto copy = q->memcpy(&output, word, sizeof(output));
+    lose_other_device();
+    finish_match_readback("T2 match count", [&] { finish_copy(*q, copy); });
+    assert(output == input && !async_error_count());
+    {
+        ScopedAsyncErrors source(other);
+        try { check_gpu_output(); assert(false); }
+        catch (std::runtime_error const& e) {
+            assert(std::string_view(e.what()).find("injected device loss") != std::string_view::npos);
+        }
+    }
+    assert(other->count == 1 && !other->device_loss.empty());
+    sycl::free(word, *q);
+
+    // A sibling that uses the same backend must not inherit a recoverable
+    // scratch refusal. Pending real losses still reach their own producer.
+    AsyncErrorLog sibling;
+    WorkerErrorRegistration same_backend(sibling, std::string(backend), {});
+    sibling.generating = true;
+    assert(!try_device_allocation(*q, [&] {
+        device_oom("raw_allocate");
+        std::thread competing_allocator([&] {
+            assert(!sycl_backend::allocation_mutex().try_lock_shared());
+            auto const oom = use_cuda ? rt::error_code("CUDA", 2) : rt::error_code("ze", 1879048195);
+            rt::register_error({"raw_allocate", __FILE__, __LINE__},
+                rt::error_info("independent allocator failed", oom, rt::error_type::memory_allocation_error));
+            lose_other_device();
+        });
+        competing_allocator.join();
+        return false;
+    }));
+    assert(!async_error_count() && !sibling.count && other->count == 3);
+
+    // A resource error from a different operation may share the exact
+    // type, native code and delivery list with the refused malloc.
+    try {
+        try_device_allocation(*q, [&] {
+            device_oom("raw_allocate");
+            device_oom("raw_free");
+            return false;
+        });
+        assert(false);
+    } catch (std::runtime_error const& error) {
+        assert(std::string_view(error.what()).find("raw_free") != std::string_view::npos);
+    }
+    assert(async_error_count() == 1 && sibling.count == 1);
+}
+
+void preexisting_allocation_error(sycl::device const& device)
+{
+    using namespace sycl_backend;
+    ScopedAsyncErrors reader(std::make_shared<AsyncErrorLog>());
+    auto q = make_queue(device, queue_error_handler(device));
+    bool attempted = false;
+    device_oom("raw_allocate");
+    try {
+        try_device_allocation(*q, [&] { attempted = true; return false; });
+        assert(false);
+    } catch (std::runtime_error const&) {}
+    assert(!attempted && async_error_count() == 1);
+}
+
+void ambiguous_allocation_errors(sycl::device const& device)
+{
+    using namespace sycl_backend;
+    ScopedAsyncErrors reader(std::make_shared<AsyncErrorLog>());
+    auto q = make_queue(device, queue_error_handler(device));
+    try {
+        try_device_allocation(*q, [&] {
+            device_oom("raw_allocate");
+            device_oom("raw_allocate");
+            return false;
+        });
+        assert(false);
+    } catch (std::runtime_error const&) {}
+    assert(async_error_count() == 2);
+}
+}
 
 int main()
 {
@@ -23,4 +136,7 @@ int main()
     release_twophase_scratch(q);
     assert(twophase_bytes_held(q) == 0);
     assert(twophase_map().find(&q) == twophase_map().end());
+    readback_and_scratch_errors(q.get_device());
+    preexisting_allocation_error(q.get_device());
+    ambiguous_allocation_errors(q.get_device());
 }

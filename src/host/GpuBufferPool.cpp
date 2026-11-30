@@ -112,7 +112,7 @@ inline void* sycl_alloc_device_or_throw(size_t bytes, sycl::queue& q,
     };
     void* p = nullptr;
     try {
-        p = sycl::malloc_device(bytes, q);
+        p = sycl_backend::malloc_device(bytes, q);
     } catch (sycl::exception const& e) {
         if (is_gpu_device_loss(e.what()) ||
             (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) && !is_gpu_allocation_error(e.what()))) throw;
@@ -712,10 +712,6 @@ bool hip_query_device_memory(int device_ordinal,
                              size_t& free_bytes,
                              size_t& total_bytes)
 {
-    using MemGetInfoFn = int (*)(size_t*, size_t*);
-    using SetDeviceFn  = int (*)(int);
-    using GetDeviceFn  = int (*)(int*);
-
 #ifdef _WIN32
     void* const handle = retained_hip_runtime();
 #else
@@ -734,29 +730,11 @@ bool hip_query_device_memory(int device_ordinal,
 #endif
     if (!handle) return false;
 
-    static auto const mem_get_info =
-        reinterpret_cast<MemGetInfoFn>(runtime_symbol(handle, "hipMemGetInfo"));
-    static auto const set_device =
-        reinterpret_cast<SetDeviceFn>(runtime_symbol(handle, "hipSetDevice"));
-    static auto const get_device =
-        reinterpret_cast<GetDeviceFn>(runtime_symbol(handle, "hipGetDevice"));
-    if (!mem_get_info) return false;
-
-    int  prev     = 0;
-    bool switched = false;
-    if (device_ordinal >= 0 && get_device && set_device
-        && get_device(&prev) == 0 && prev != device_ordinal) {
-        if (set_device(device_ordinal) != 0) return false;
-        switched = true;
-    }
-    size_t f = 0, t = 0;
-    int const rc = mem_get_info(&f, &t);       // hipSuccess == 0
-    if (switched) set_device(prev);
-    if (rc != 0 || t == 0) return false;
-
-    free_bytes  = f;
-    total_bytes = t;
-    return true;
+    static HipMemoryProbe const probe{
+        reinterpret_cast<decltype(HipMemoryProbe::get_device)>(runtime_symbol(handle, "hipGetDevice")),
+        reinterpret_cast<decltype(HipMemoryProbe::set_device)>(runtime_symbol(handle, "hipSetDevice")),
+        reinterpret_cast<decltype(HipMemoryProbe::mem_get_info)>(runtime_symbol(handle, "hipMemGetInfo"))};
+    return probe.read(device_ordinal, free_bytes, total_bytes);
 }
 
 } // namespace

@@ -73,10 +73,12 @@ namespace pos2gpu {
 
 namespace {
 
-void finish_shard_match_counts(std::vector<sycl::event>& copies, char const* what)
+void finish_shard_match_counts(std::vector<MultiGpuShardContext> const& shards,
+                              std::vector<sycl::event>& copies, char const* what)
 {
     finish_match_readback(what, [&] {
-        for (auto& copy : copies) sycl_backend::finish_copy(copy);
+        for (std::size_t s = 0; s < copies.size(); ++s)
+            sycl_backend::finish_copy(*shards[s].queue, copies[s]);
     });
 }
 
@@ -706,7 +708,7 @@ void MultiGpuPlotPipeline::run_t1_phase()
             cnt_evts[s] = shards_[s].queue->memcpy(
                 &shard_count[s], d_t1_count[s].get(), sizeof(std::uint64_t));
         }
-        finish_shard_match_counts(cnt_evts, "T1 match count");
+        finish_shard_match_counts(shards_, cnt_evts, "T1 match count");
     }
     for (std::size_t s = 0; s < N; ++s) {
         if (shard_count[s] > t1_cap[s]) {
@@ -1025,7 +1027,7 @@ void MultiGpuPlotPipeline::run_t2_phase()
             cnt_evts[s] = shards_[s].queue->memcpy(
                 &shard_count[s], d_t2_count[s].get(), sizeof(std::uint64_t));
         }
-        finish_shard_match_counts(cnt_evts, "T2 match count");
+        finish_shard_match_counts(shards_, cnt_evts, "T2 match count");
     }
     for (std::size_t s = 0; s < N; ++s) {
         if (shard_count[s] > t2_cap[s]) {
@@ -1354,7 +1356,7 @@ void MultiGpuPlotPipeline::run_t3_phase()
             cnt_evts[s] = shards_[s].queue->memcpy(
                 &shard_count[s], d_t3_count[s].get(), sizeof(std::uint64_t));
         }
-        finish_shard_match_counts(cnt_evts, "T3 match count");
+        finish_shard_match_counts(shards_, cnt_evts, "T3 match count");
     }
     for (std::size_t s = 0; s < N; ++s) {
         if (shard_count[s] > t3_cap[s]) {

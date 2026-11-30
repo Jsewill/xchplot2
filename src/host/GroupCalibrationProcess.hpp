@@ -234,14 +234,9 @@ inline MemoryCap install_memory_cap(uint64_t bytes)
     check(usage.PrivateUsage <= enforced, "inherited calibration memory cap is below startup commitment");
     return {"windows-process-commit", bytes, uint64_t(enforced), uint64_t(usage.PrivateUsage)};
 #elif defined(__linux__)
-    unsigned long long pages = 0;
-    {
-        std::ifstream input("/proc/self/statm");
-        check(bool(input >> pages), "cannot inspect calibration address-space baseline");
-    }
-    long const page_bytes = ::sysconf(_SC_PAGESIZE);
-    check(page_bytes > 0 && pages <= UINT64_MAX / uint64_t(page_bytes), "invalid calibration address-space baseline");
-    uint64_t const baseline = uint64_t(pages) * uint64_t(page_bytes);
+    auto const mapped = profile_detail::linux_address_space_bytes();
+    check(mapped.has_value(), "cannot inspect calibration address-space baseline");
+    uint64_t const baseline = *mapped;
     struct rlimit inherited{}; check(!::getrlimit(RLIMIT_AS, &inherited), "cannot inspect calibration address-space limit");
     uint64_t enforced = bytes;
     if (inherited.rlim_cur != RLIM_INFINITY) enforced = std::min(enforced, uint64_t(inherited.rlim_cur));
