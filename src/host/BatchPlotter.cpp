@@ -46,6 +46,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <functional>
 #include <memory>
@@ -2116,16 +2117,18 @@ BatchResult run_batch_slice(PendingPlots entries,
                         auto_unreachable = true;
                         auto_floor_bytes = floor_bytes;
                     } else {
-                        throw std::runtime_error(
-                            log_prefix + " host-RAM budget " +
-                            std::to_string(to_gib(B)).substr(0, 5) +
-                            " GiB is unreachable for tier " + tier_name(tier) +
-                            " at k=" + std::to_string(pool_k) +
-                            ": the lowest floor with every routable table "
-                            "spilled is ~" +
-                            std::to_string(to_gib(floor_bytes)).substr(0, 5) +
-                            " GiB. Raise --max-host-ram, choose a higher "
-                            "--tier, or route more buffers.");
+                        std::ostringstream message;
+                        message << log_prefix << " --max-host-ram " << std::fixed << std::setprecision(2);
+                        if (opts.max_host_ram) message << to_gib(opts.max_host_ram) << " GiB";
+                        else message << "min";
+                        message << " leaves " << to_gib(B ? B : usable_host)
+                                << " GiB available to this worker after reservations. Tier " << tier_name(tier)
+                                << " at k=" << pool_k << " needs at least " << to_gib(floor_bytes)
+                                << " GiB with every routable table spilled. ";
+                        if (opts.max_host_ram && opts.max_host_ram < usable_host) message << "Raise --max-host-ram";
+                        else message << "Free host RAM";
+                        message << " or choose a tier that uses less host RAM.";
+                        throw std::runtime_error(message.str());
                     }
                 }
 
