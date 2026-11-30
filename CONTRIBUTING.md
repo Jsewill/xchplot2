@@ -344,6 +344,11 @@ rejected). The *what* is in the diff.
 
 ## Scope of changes
 
+- Select storage operations by the capabilities of the mounted filesystem.
+  Use a safe fallback when an optimization such as preallocation is unavailable.
+  If an operation cannot preserve an existing plot, a private key, or recoverable
+  state, leave the data intact and tell the user which path or option to change.
+  Exercise interruption and resume when changing how files are published.
 - Keep unrelated refactors out of correctness or performance commits.
 - Performance changes should cite before/after numbers on a named GPU
   at a specified `k`.

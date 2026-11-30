@@ -37,6 +37,13 @@
 enum class DirectoryFailure { none, sync, close, unsupported_sync };
 static DirectoryFailure directory_failure = DirectoryFailure::none;
 static int exclusive_rename_error = 0;
+static std::string unsupported_link_target;
+extern "C" int __real_link(char const*, char const*);
+extern "C" int __wrap_link(char const* from, char const* to)
+{
+    if (unsupported_link_target == to) { errno = EOPNOTSUPP; return -1; }
+    return __real_link(from, to);
+}
 extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
 extern "C" int __wrap_renameat2(int from, char const* old_name, int to, char const* new_name, unsigned flags)
 {
@@ -873,6 +880,15 @@ int main(int argc, char** argv)
         put(source, "different");
         assert(io::publish_temporary_file(source, target) && errno == EEXIST &&
                std::filesystem::file_size(target) == 8 && std::filesystem::file_size(source) == 9);
+        unsupported_link_target = (dir / "unsupported-publication.tsv").string();
+        bool actionable = false;
+        try { pos2gpu::write_manifest(unsupported_link_target, {entry}); }
+        catch (std::filesystem::filesystem_error const& error) {
+            actionable = error.code() == std::errc::operation_not_supported &&
+                std::string(error.what()).find("--manifest location") != std::string::npos;
+        }
+        assert(actionable && !std::filesystem::exists(unsupported_link_target));
+        unsupported_link_target.clear();
         exclusive_rename_error = EIO;
         assert(io::publish_temporary_file(source, dir / "unpublished-target") && errno == EIO &&
                !std::filesystem::exists(dir / "unpublished-target"));

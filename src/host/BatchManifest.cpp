@@ -1072,7 +1072,14 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         if (io::publish_temporary_file(io::native_path(temporary.path), name)) ec = {errno, std::generic_category()};
         else temporary.renamed = true;
 #endif
-        if (ec && ec != std::errc::file_exists) throw fs::filesystem_error("publish job manifest", name, ec);
+        if (ec && ec != std::errc::file_exists) {
+            char const* action = "publish job manifest";
+#ifndef _WIN32
+            if (ec == std::errc::operation_not_supported || ec == std::errc::function_not_supported || ec == std::errc::operation_not_permitted)
+                action = "cannot publish the job manifest here. Choose a private --manifest location with exclusive rename or hard links";
+#endif
+            throw fs::filesystem_error(action, name, ec);
+        }
         existing = bool(ec);
     }
     if (existing) {

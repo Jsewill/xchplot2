@@ -599,9 +599,15 @@ size_t write_plot_file_parallel(
 #ifndef _WIN32
     check_parent();
 #endif
-    if (io::publish_temporary_file(io::native_path(temporary.path), io::native_path(filename), target.fd >= 0))
-        throw std::filesystem::filesystem_error("publish complete plot", io::native_path(filename),
-            {errno, std::generic_category()});
+    if (io::publish_temporary_file(io::native_path(temporary.path), io::native_path(filename), target.fd >= 0)) {
+        int const error = errno;
+        char const* action = "publish complete plot";
+#ifndef _WIN32
+        if (target.fd < 0 && (error == ENOTSUP || error == ENOSYS || error == EPERM))
+            action = "cannot publish the complete plot here. Choose a writable destination with exclusive rename or hard links";
+#endif
+        throw std::filesystem::filesystem_error(action, io::native_path(filename), {error, std::generic_category()});
+    }
     temporary.renamed = true;
     publish_lock.unlock();
     if (on_visible) on_visible(entry, written);
