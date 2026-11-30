@@ -1843,6 +1843,9 @@ Existing declarations are preserved. Shared physical resources are counted once.
 Unknown network costs, GPU residency and foreign farming service bounds remain
 explicit setup requirements; observed idle capacity cannot supply those bounds.
 Missing mappings or grants beyond the reviewed envelope block admission.
+On resume, automatic remote encoding uses the available RAM within the saved
+local service budget. A pool with generation-only workers can still supply
+members. An explicit `--compute-codec-ram` must fit the reviewed budget.
 Protected migration gives the owner/client/codec and the worker independent
 CPU gates. Its reviewed envelope reserves both workloads in full, so a local
 offer may exceed `--workers` when physical capacity and complete phase bounds

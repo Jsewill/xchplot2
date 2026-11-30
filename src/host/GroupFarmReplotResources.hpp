@@ -120,6 +120,22 @@ inline void configure_adaptive_resources(Profile& profile, pos2gpu::GroupOptions
     profile.gate.max_cpu_busy_permille = 850;
     validate(profile);
 }
+inline uint64_t replot_codec_ram(Profile const& profile, resource_detail::Graph const& graph, pos2gpu::GroupOptions const& args)
+{
+    if (!args.pool_codec_auto || args.pool_broker.empty() || !args.pool_codec_ram) return args.pool_codec_ram;
+    auto const& native = profile.native;
+    if (std::none_of(native.compute_workers.begin(), native.compute_workers.end(),
+        [](auto const& worker) { return worker.allowed_kinds & compute_encode; })) return 0;
+    uint64_t service_ram = 0;
+    for (auto const& demand : native.compute_services)
+    {
+        auto const& resource = graph.resources[graph.find(demand.resource)];
+        if (resource.host == native.host && resource.kind == ResourceKind::host_memory)
+            service_ram = resource_detail::add(service_ram, resource_detail::add(demand.resident_units, demand.transient_units));
+    }
+    auto const session = args.automatic_compute ? pos2gpu::ComputeSession::memory_bytes : 0;
+    return std::min(args.pool_codec_ram, service_ram - std::min(service_ram, session));
+}
 inline ReplotMemoryObservation replot_memory_observation()
 {
     auto owned = []() -> std::optional<uint64_t>
@@ -415,6 +431,7 @@ inline pos2gpu::GroupOptions replot_execution_options(pos2gpu::GroupOptions cons
 #endif
     result.pool_offer_ram = request.compute_offer_ram_bytes; result.pool_offer_cpus = request.compute_offer_cpu_threads;
     result.pool_offer_vram = request.compute_offer_gpu_bytes;
+    result.pool_codec_ram = request.compute_codec_ram_bytes;
     result.compute_worker_reservation = request.compute_worker_reservation;
     if (!request.compute_offer_backend.empty()) result.pool_offer_backend = request.compute_offer_backend;
     result.batch = request.batch_members; result.backend = request.backend; result.backend_set = true;
