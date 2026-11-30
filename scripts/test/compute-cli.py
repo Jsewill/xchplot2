@@ -26,6 +26,19 @@ pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
 
 
+def check_lending_admission(worker, idle_only=False):
+    state = (worker["admission"], worker.get("hold_reason"))
+    active, capacity = worker["active"]["cpus"], worker["capacity"]["cpus"]
+    assert worker["authenticated"] and 0 <= active <= capacity, worker
+    if state == ("paused", "waiting-for-idle"):
+        assert idle_only, worker
+    elif state == ("accepting", None):
+        assert capacity > 0, worker
+    else:
+        # Under pressure the worker retains only its already committed CPUs.
+        assert state == ("paused", "resource-availability") and capacity == active, worker
+
+
 def check_unselected_seed_scopes(binary, root):
     def produce(command, name, enrollment, *options):
         directory = root / (command + "-" + name)
@@ -515,8 +528,9 @@ def check(binary, root, service_manager=False):
             assert observed["defaults"]["cpus"] == 4 and observed["defaults"]["lend_when"] == default, observed
             assert observed["defaults"]["max_brokers"] == 2 and observed["workers"][0]["broker_limit"] == brokers, observed
             assert observed["worker_lend_when"] == effective, observed
-            assert observed["workers"][0]["hardware"]["partition"]["cpus"] == offer, observed
-            assert observed["workers"][0]["admission"] == ("paused" if effective == "idle" else "accepting"), observed
+            lending = observed["workers"][0]
+            assert lending["hardware"]["partition"]["cpus"] == offer and 0 <= lending["capacity"]["cpus"] <= offer, lending
+            check_lending_admission(lending, idle_only=effective == "idle")
             assert "Selected worker lending policy: " + effective in run("open-worker", "status", "--worker", address, "-v").stdout
             run("open-worker", "leave")
             session.finish()
@@ -990,7 +1004,10 @@ def check(binary, root, service_manager=False):
         for action, state in (("pause", "paused"), ("drain", "drained"), ("resume", "accepting")):
             change = json.loads(run("capped-fallback", action, "--json", "--timeout-ms", 2000).stdout)
             assert change["changed"] == 1 and change["workers"][0]["instance"] == selected["instance"], change
-            assert change["workers"][0]["admission"] == state, change
+            if action == "resume":
+                check_lending_admission(change["workers"][0])
+            else:
+                assert (change["workers"][0]["admission"], change["workers"][0]["hold_reason"]) == (state, "operator-control"), change
         pinned = json.loads(run("capped-fallback", "pause", "--broker", offline, "--json", "--timeout-ms", 100, code=1).stdout)
         assert not pinned["changed"] and not pinned["workers"], pinned
         run("capped-fallback", "leave")
@@ -1668,9 +1685,7 @@ def check(binary, root, service_manager=False):
             assert "not lending to that pool" in run("setup-worker", "leave", "--pool", first_pool).stdout
             for observation in (resumed, status("setup-worker", "--worker", address)["workers"][0]):
                 assert observation["pool_id"] == second_pool
-                assert (observation["admission"], observation.get("hold_reason")) in {
-                    ("accepting", None), ("paused", "resource-availability")
-                }, observation
+                check_lending_admission(observation)
         finally:
             selected.stop()
         run("setup-worker", "join", "--background", "--pool", first_pool[:12], env=environment)
