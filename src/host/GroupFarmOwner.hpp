@@ -255,8 +255,9 @@ inline uint64_t farming_owner_allocation(FarmingMetadataDirectory const& metadat
 inline void admit_farming_owner_record(FarmingMetadataDirectory const& metadata, uint64_t reserved, uint64_t headroom,
     std::string const& contents)
 {
+    if (metadata.separate_record_volume()) headroom = 0;
     auto const used = farming_owner_allocation(metadata); file_io::Space space{};
-    require(!file_io::space_path(metadata.root, &space) && space.f_frsize && space.f_bavail <= UINT64_MAX / space.f_frsize,
+    require(!file_io::space_path(metadata.record_volume(), &space) && space.f_frsize && space.f_bavail <= UINT64_MAX / space.f_frsize,
         "cannot inspect farming owner metadata allowance");
     auto const replacement = farming_update_aligned(contents.size(), space.f_frsize);
     require(used <= reserved && replacement <= reserved - used, "farming owner replacement exceeds its reserved metadata allowance");
@@ -265,9 +266,10 @@ inline void admit_farming_owner_record(FarmingMetadataDirectory const& metadata,
 }
 inline void check_farming_owner_allowance(FarmingMetadataDirectory const& metadata, uint64_t reserved, uint64_t headroom)
 {
+    if (metadata.separate_record_volume()) headroom = 0;
     require(farming_owner_allocation(metadata) <= reserved, "farming owner allocation exceeded its metadata grant");
     file_io::Space space{};
-    require(!file_io::space_path(metadata.root, &space) && space.f_frsize && space.f_bavail <= UINT64_MAX / space.f_frsize &&
+    require(!file_io::space_path(metadata.record_volume(), &space) && space.f_frsize && space.f_bavail <= UINT64_MAX / space.f_frsize &&
         space.f_bavail * space.f_frsize >= headroom, "farming owner publication consumed declared filesystem headroom");
 }
 struct FarmingOwnerHealth
@@ -333,7 +335,7 @@ inline void handoff_farming_owner(FarmingMetadataDirectory const& metadata, Farm
     if (!farm_metadata_detail::present(path)) return;
     require(farming_owner_memory_bound(metadata.root) < memory_limit, "farming owner native handoff exceeds --max-host-ram");
     file_io::Space alignment{};
-    require(!file_io::space_path(metadata.root, &alignment) && reserved_bytes >= farming_owner_reservation(alignment.f_frsize),
+    require(!file_io::space_path(metadata.record_volume(), &alignment) && reserved_bytes >= farming_owner_reservation(alignment.f_frsize),
         "farming owner native handoff lacks its reserved metadata allowance");
     auto health = observe_farming_owner(metadata, state, lane, memory_limit, source_identity);
     for (unsigned retry = 0; health.lock_held && retry < 3; ++retry)
@@ -400,7 +402,7 @@ public:
     {
         using namespace farming_owner_detail;
         require(farming_owner_memory_bound(metadata.root) < memory_limit, "farming owner exceeds its retained-memory allowance");
-        file_io::Space space{}; require(!file_io::space_path(metadata.root, &space), "cannot inspect farming owner metadata alignment");
+        file_io::Space space{}; require(!file_io::space_path(metadata.record_volume(), &space), "cannot inspect farming owner metadata alignment");
         require(reserved_ >= farming_owner_reservation(space.f_frsize),
             "saved job has no farming owner metadata allowance; review plan --upgrade-job before enabling live ownership observations");
         metadata_.create(); metadata_.check();
@@ -445,7 +447,7 @@ public:
             }
             require(!file_io::flush(handle.fd), "cannot sync farming owner record"); metadata_.check();
             require(farming_owner_allocation(metadata_) <= reserved_, "staged farming owner exceeded its metadata grant");
-            require(!file_io::rename_file(file_io::native_path(temporary), path, farm_metadata_detail::present(path)), "cannot publish farming owner record");
+            rename_farming_record(file_io::native_path(temporary), path, farm_metadata_detail::present(path));
             owner_handle_ = std::move(handle); stream_state::sync_path(metadata_.path, true); metadata_.check();
             publish_heartbeat("running");
             thread_ = std::thread([this]

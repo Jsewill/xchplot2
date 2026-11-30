@@ -5,6 +5,9 @@
 #include <map>
 #include <stdexcept>
 #include <utility>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 namespace group_grow::publication
 {
@@ -78,28 +81,59 @@ inline bool traditional_sibling(fs::path const& target, std::string_view suffix)
         !farm_metadata_detail::casefold_directory(parent);
 }
 
+// On FAT the mount determines access to plot payloads, including their
+// in-progress form. External checkpoints and retired records remain private.
+inline bool public_plot_directory(farm::inventory_detail::RootHandle const& parent)
+{
+#ifdef __linux__
+    struct statfs filesystem{};
+    if (::fstatfs(parent.handle.fd, &filesystem))
+        throw fs::filesystem_error("inspect group workspace filesystem", parent.path, {errno, std::generic_category()});
+    auto const type = uint32_t(filesystem.f_type);
+    return type == MSDOS_SUPER_MAGIC || type == file_io::exfat_magic;
+#elif defined(_WIN32)
+    DWORD flags = 0;
+    if (!::GetVolumeInformationByHandleW(file_io::handle(parent.handle.fd), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0))
+        throw fs::filesystem_error("inspect group workspace permissions", parent.path, {int(::GetLastError()), std::system_category()});
+    return !(flags & FILE_PERSISTENT_ACLS);
+#else
+    (void)parent; return false;
+#endif
+}
 inline std::optional<farm::inventory_detail::RootHandle> private_child(farm::inventory_detail::RootHandle const& owner,
-    fs::path const& name, bool create, bool* created = nullptr)
+    fs::path const& name, bool create, bool* created = nullptr, bool payload = false)
 {
     using namespace farm_metadata_detail;
     auto const path = owner.path / name;
     if (create) {
-        bool const made = create_directory(owner, file_io::path_text(name));
+        bool made;
+#ifdef _WIN32
+        if (payload && public_plot_directory(owner)) {
+            made = ::CreateDirectoryW(pos2gpu::private_storage_path(path, true).c_str(), nullptr);
+            require(made || ::GetLastError() == ERROR_ALREADY_EXISTS, "cannot create destination plot key");
+            require(!file_io::flush(owner.handle.fd), "cannot sync destination plot key");
+        } else
+#endif
+        made = create_directory(owner, file_io::path_text(name));
         if (created) *created = made;
     }
     else if (!present(path)) return {};
     farm::inventory_detail::RootHandle result(pos2gpu::private_storage_path(path, true));
-    private_directory(owner, result);
+    if (payload && public_plot_directory(owner))
+        require(farm::inventory_detail::stat(owner.handle).st_dev == farm::inventory_detail::stat(result.handle).st_dev,
+            "group plot key must remain on its destination filesystem");
+    else private_directory(owner, result);
     return result;
 }
 
-// Only the index of requested names is public. Each account controls its own
-// index, and every target and its contents retain the original private access.
+// Each account publishes an index of its requested names. Private records
+// retain owner-only access even when the volume controls plot permissions.
 inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::RootHandle const& destination, bool create)
 {
     auto const name = farm_metadata_detail::group_index_name();
     auto const path = pos2gpu::private_storage_path(destination.path / name, true);
     auto const parent = farm::inventory_detail::stat(destination.handle);
+    bool const volume_access = public_plot_directory(destination);
 #ifndef _WIN32
     // Some mounts enforce one owner and permission mask for every directory.
     // A private index is sufficient when its destination is itself private.
@@ -107,9 +141,13 @@ inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::Roo
 #endif
     if (create && !farm_metadata_detail::present(path)) {
 #ifdef _WIN32
-        pos2gpu::PrivateFileSecurity security(true);
-        require(::CreateDirectoryW(path.c_str(), &security.attributes) || ::GetLastError() == ERROR_ALREADY_EXISTS,
-            "cannot create group filename index");
+        if (volume_access)
+            require(::CreateDirectoryW(path.c_str(), nullptr) || ::GetLastError() == ERROR_ALREADY_EXISTS, "cannot create group filename index");
+        else
+        {
+            pos2gpu::PrivateFileSecurity security(true);
+            require(::CreateDirectoryW(path.c_str(), &security.attributes) || ::GetLastError() == ERROR_ALREADY_EXISTS, "cannot create group filename index");
+        }
 #else
         // The caller's umask may remove search permission. Publish only a
         // completely initialized index so concurrent readers can look up names.
@@ -123,12 +161,27 @@ inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::Roo
                 !file_io::remove_directory(pattern);
         };
         try {
-            farm_metadata_detail::private_directory(destination, staged);
-            if (::fchmod(staged.handle.fd, 0755))
+            if (!volume_access) farm_metadata_detail::private_directory(destination, staged);
+            if (!volume_access && ::fchmod(staged.handle.fd, 0755))
                 require(private_destination && (errno == EPERM || errno == EOPNOTSUPP), "cannot make group filename index searchable");
             require(!file_io::flush(staged.handle.fd), "cannot sync group filename index");
             if (file_io::rename_file(fs::path(pattern), path, false)) {
-                require(errno == EEXIST, "cannot publish group filename index");
+                int const error = errno;
+                if (error == ENOTSUP || error == ENOSYS || error == EINVAL)
+                {
+                    // The staged index is empty. mkdir publishes an exclusive
+                    // empty name even on volumes without no-replace rename.
+                    // A concurrent lookup denied by umask stops and can retry.
+                    if (!::mkdirat(destination.handle.fd, name.c_str(), 0755)) {
+                        farm::inventory_detail::Handle fresh(::openat(destination.handle.fd, name.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY));
+                        if (!volume_access) {
+                            auto const native = farm::inventory_detail::stat(fresh);
+                            require(native.st_uid == ::geteuid() && native.st_dev == parent.st_dev, "new group filename index changed");
+                            require(!::fchmod(fresh.fd, 0755) || (private_destination && (errno == EPERM || errno == ENOTSUP)), "cannot make group filename index searchable");
+                        }
+                        require(!file_io::flush(fresh.fd), "cannot sync group filename index");
+                    } else require(errno == EEXIST, "cannot create group filename index");
+                } else require(error == EEXIST, "cannot publish group filename index");
                 require(discard(), "cannot remove unused group filename index");
             }
         } catch (...) { (void)discard(); throw; }
@@ -139,10 +192,10 @@ inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::Roo
     require(held.st_dev == parent.st_dev,
         "group filename index must remain on its destination filesystem");
 #ifdef _WIN32
-    pos2gpu::validate_private_file_handle(file_io::handle(index.handle.fd), true, true);
+    if (!volume_access) pos2gpu::validate_private_file_handle(file_io::handle(index.handle.fd), true, true);
 #else
-    require(held.st_uid == ::geteuid() && ((held.st_mode & 0777) == 0755 ||
-        (private_destination && (held.st_mode & 0777) == 0700)),
+    require(volume_access || (held.st_uid == ::geteuid() && ((held.st_mode & 0777) == 0755 ||
+        (private_destination && (held.st_mode & 0777) == 0700))),
         "group filename index must be owned by this user and searchable in a shared destination");
 #endif
     if (create) require(!file_io::flush(destination.handle.fd), "cannot sync group filename index");
@@ -179,7 +232,7 @@ inline void check_other_indexes(fs::path const& target, fs::path const& selected
 // filename as a directory key so aliases follow the destination filesystem's
 // own lookup rules even when the final file is absent.
 inline std::optional<farm::inventory_detail::RootHandle> pin_work_directory(fs::path const& target, bool create,
-    ManifestIndexes* manifest = nullptr)
+    ManifestIndexes* manifest = nullptr, bool payload = false)
 {
     using namespace farm_metadata_detail;
     auto const work = work_directory(target);
@@ -196,7 +249,7 @@ inline std::optional<farm::inventory_detail::RootHandle> pin_work_directory(fs::
     }
     auto index = open_index(destination, create);
     bool made = false;
-    auto key = private_child(index, target.filename(), create, &made);
+    auto key = private_child(index, target.filename(), create, &made, payload || !create);
     if (create) try {
         // Publish our name before checking again. Two accounts racing on
         // the same native name cannot both pass this second inspection.
@@ -353,6 +406,11 @@ inline std::optional<std::string> existing_sibling(fs::path const& target, std::
     file_io::Stat nested{};
     if (!file_io::inspect_link(work, &nested, use))
     {
+        if (private_name != "group.partial" && public_plot_directory(*key))
+        {
+            farm::inventory_detail::RootHandle index(key->path.parent_path());
+            farm_metadata_detail::private_directory(index, *key);
+        }
         require(old,
             "conflicting group working files; preserve both and resolve the conflict before resuming");
         info = nested;
@@ -370,7 +428,7 @@ inline std::string sibling(fs::path const& target, std::string_view suffix, std:
     if (auto found = existing_sibling(target, suffix, private_name, info, use, create ? nullptr : manifest)) return *found;
     if (traditional_sibling(target, suffix))
         return file_io::path_text(target) + std::string(suffix);
-    if (create) (void)pin_work_directory(target, true);
+    if (create) (void)pin_work_directory(target, true, nullptr, private_name == "group.partial");
     return file_io::path_text(work_directory(target) / private_name);
 }
 // An ordinary manifest can reserve the public names of an already visible
@@ -457,6 +515,11 @@ template<class Select, class Visit> void for_each_entry(fs::path const& director
                 require(same_entry(pin->path.parent_path(), entry), "conflicting private group workspace");
                 pos2gpu::for_each_private_entry(pin->path, [&](fs::path const& child) {
                     auto const part = file_io::path_text(child);
+                    if ((part == "external" || part == "retired") && public_plot_directory(*pin))
+                    {
+                        farm::inventory_detail::RootHandle index(entry);
+                        farm_metadata_detail::private_directory(index, *pin);
+                    }
                     auto logical = target;
                     if (part == "group.partial") logical += ".partial";
                     else if (part == "external") logical += ".external";
@@ -504,7 +567,7 @@ template<class Path> std::string path(Path const& value)
     auto const private_name = existing_sibling(target, ".partial", "group.partial", staged);
     if (!private_name) return name;
     require(file_io::inspect_link(name, &final) && errno == ENOENT,
-        "both the group output and its .partial file exist; preserve both and resolve the conflict before resuming");
+        "both the group output and its .partial file exist; resume the original writer to finish an interrupted move, or preserve both files and resolve the conflict");
     return *private_name;
 }
 template<class Path> bool pending(Path const& value)
@@ -539,17 +602,176 @@ template<class Path> int remove(Path const& value) noexcept
     }
     catch (...) { errno = EINVAL; return -1; }
 }
-template<class Path> int open(Path const& value, int flags, bool private_output = false, unsigned mode = 0600)
+#ifdef __linux__
+// An interrupted link/unlink move leaves two names for the same file. The
+// inode receipt binds its direction to both pinned directory entries. Other
+// hard links, including an unmarked pair at these exact paths, are conflicts.
+namespace linked_move
 {
-    auto name = path(value);
-    if (private_output && (flags & file_io::create))
+inline constexpr char attribute[] = "user.xchplot2.group-move";
+using farm::inventory_detail::Handle;
+struct Entry
+{
+    fs::path path;
+    Handle directory;
+    file_io::Stat owner;
+    explicit Entry(fs::path name) : path(std::move(name)),
+        directory(::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)),
+        owner(farm::inventory_detail::stat(directory)) {}
+    std::optional<file_io::Stat> inspect() const
     {
         file_io::Stat info{};
-        if (!file_io::inspect_link(name, &info)) { errno = EEXIST; return -1; }
-        if (errno != ENOENT) return -1;
-        name = partial(value, true);
+        if (!::fstatat(directory.fd, path.filename().c_str(), &info, AT_SYMLINK_NOFOLLOW)) return info;
+        if (errno == ENOENT) return {};
+        throw fs::filesystem_error("inspect group move entry", path, {errno, std::generic_category()});
     }
-    return file_io::open_file(name, flags, mode);
+    void check() const
+    {
+        file_io::Stat named{};
+        require(!file_io::inspect_link(path.parent_path(), &named) && file_io::same_file(owner, named),
+            "group publication directory changed: " + file_io::path_text(path.parent_path()));
+    }
+    std::string identity() const
+    {
+        auto const name = path.filename().native();
+        return std::to_string(owner.st_dev) + ' ' + std::to_string(owner.st_ino) + ' ' + std::to_string(name.size()) + ':' + name;
+    }
+};
+inline std::string receipt(Entry const& from, Entry const& to, file_io::Stat const& file)
+{
+    return "xchplot2.group-move.1 " + std::to_string(file.st_dev) + ' ' + std::to_string(file.st_ino) + ' ' +
+        std::to_string(file.st_size) + ' ' + std::to_string(file.st_mtim.tv_sec) + ' ' + std::to_string(file.st_mtim.tv_nsec) +
+        '\n' + from.identity() + '\n' + to.identity();
+}
+inline std::string read_receipt(int fd, size_t bound)
+{
+    std::string value(bound, '\0');
+    auto const n = ::fgetxattr(fd, attribute, value.data(), bound);
+    if (n < 0 && (errno == ENODATA || errno == ENOTSUP)) return {};
+    require(n > 0, "cannot read the group publication receipt; preserve the output and its .partial file");
+    value.resize(size_t(n)); return value;
+}
+inline void finish(Entry const& from, Entry const& to, Handle const& file, file_io::Stat const& held)
+{
+    from.check(); to.check();
+    auto check_file = [&](file_io::Stat const& named) {
+        require(file_io::is_regular(named.st_mode) && file_io::same_file(held, named) && held.st_size == named.st_size &&
+            held.st_mtim.tv_sec == named.st_mtim.tv_sec && held.st_mtim.tv_nsec == named.st_mtim.tv_nsec,
+            "group publication entry changed; preserve both names and inspect the saved job");
+    };
+    auto source = from.inspect(), destination = to.inspect();
+    if (source) check_file(*source);
+    if (destination) check_file(*destination);
+    require((source || destination) && farm::inventory_detail::stat(file).st_nlink == unsigned(bool(source)) + unsigned(bool(destination)),
+        "group publication has an unexpected hard link; preserve all entries");
+    if (!destination)
+    {
+        // Bind the new name to the opened inode. Reopening the source by its
+        // public name here could link a substituted file into the destination.
+        auto const pinned = "/proc/self/fd/" + std::to_string(file.fd);
+        int result = ::linkat(AT_FDCWD, pinned.c_str(), to.directory.fd, to.path.filename().c_str(), AT_SYMLINK_FOLLOW);
+        if (result && (errno == ENOENT || errno == ENOTDIR || errno == EACCES))
+            result = ::linkat(file.fd, "", to.directory.fd, to.path.filename().c_str(), AT_EMPTY_PATH);
+        if (result) {
+            auto const error = errno;
+            if (error == EEXIST) throw fs::filesystem_error("group publication destination is occupied", to.path, {error, std::generic_category()});
+            throw fs::filesystem_error("this destination needs exclusive rename or same-filesystem hard links to publish groups; use a supported destination", to.path, {error, std::generic_category()});
+        }
+    }
+    require(!file_io::flush(to.directory.fd), "cannot sync the new group publication name; resume the original command");
+    from.check(); to.check();
+    destination = to.inspect(); require(destination.has_value(), "new group publication name disappeared"); check_file(*destination);
+    if (source) {
+        source = from.inspect();
+        require(source && source->st_nlink == 2 && destination->st_nlink == 2, "group publication links changed; preserve both names");
+        check_file(*source);
+        require(!::unlinkat(from.directory.fd, from.path.filename().c_str(), 0), "cannot remove the previous group name; resume the original command");
+    }
+    require(!file_io::flush(from.directory.fd), "cannot sync the previous group name; resume the original command");
+    from.check(); to.check(); destination = to.inspect();
+    require(!from.inspect() && destination && destination->st_nlink == 1, "group publication name changed before completion");
+    check_file(*destination);
+    // Some network clients resolve metadata operations using the dentry of
+    // the open handle. Reopen the surviving name after unlinking its sibling.
+    Handle completed(::openat(to.directory.fd, to.path.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    check_file(farm::inventory_detail::stat(completed));
+    if (::fremovexattr(completed.fd, attribute) && errno != ENODATA)
+        throw fs::filesystem_error("remove completed group publication receipt", to.path, {errno, std::generic_category()});
+    if (file_io::flush(completed.fd))
+        throw fs::filesystem_error("sync completed group publication receipt", to.path, {errno, std::generic_category()});
+}
+inline void check_owner(Entry const& from, Entry const& to, file_io::Stat const& file)
+{
+    auto const trusted = [](file_io::Stat const& dir) {
+        return (dir.st_uid == ::geteuid() || dir.st_uid == 0) && (!(dir.st_mode & 0022) || (dir.st_mode & S_ISVTX));
+    };
+    require(file.st_uid == ::geteuid() && !(file.st_mode & 0022) && trusted(from.owner) && trusted(to.owner),
+        "this filesystem lacks exclusive rename; use an owner-controlled or sticky directory with an owner-writable group file");
+}
+inline void move(fs::path const& source, fs::path const& destination, file_io::Stat const& before)
+{
+    Entry from(source), to(destination);
+    Handle file(::openat(from.directory.fd, source.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    auto const held = farm::inventory_detail::stat(file);
+    require(file_io::same_file(before, held) && file_io::is_regular(held.st_mode) && held.st_nlink == 1,
+        "group publication source changed before the move");
+    if (to.inspect()) throw fs::filesystem_error("group publication destination is occupied", destination, std::make_error_code(std::errc::file_exists));
+    check_owner(from, to, held);
+    auto const intent = receipt(from, to, held);
+    if (::fsetxattr(file.fd, attribute, intent.data(), intent.size(), XATTR_CREATE)) {
+        int const error = errno;
+        if (error != EEXIST) throw fs::filesystem_error("this destination needs exclusive rename or user extended attributes and hard links to publish groups; use a supported destination", source, {error, std::generic_category()});
+        require(read_receipt(file.fd, intent.size()) == intent, "group publication receipt changed; resume the original command");
+    }
+    require(!file_io::flush(file.fd), "cannot sync group publication receipt");
+    finish(from, to, file, held);
+}
+// A normal directory can contain a large number of completed plots. A
+// writer scans their concrete names for receipts before looking up alternate
+// checkpoint names or opening exclusive recovery handles.
+inline bool marked(fs::path const& path)
+{
+    auto const size = ::lgetxattr(path.c_str(), attribute, nullptr, 0);
+    if (size < 0 && (errno == ENOENT || errno == ENODATA || errno == ENOTSUP)) return false;
+    if (size < 0) throw fs::filesystem_error("inspect group publication receipt", path, {errno, std::generic_category()});
+    return true;
+}
+inline void recover(fs::path const& requested)
+{
+    auto const target = destination_path(requested);
+    file_io::Stat staged{}, final{};
+    auto work = existing_sibling(target, ".partial", "group.partial", staged);
+    bool const published = !file_io::inspect_link(target, &final);
+    require(published || errno == ENOENT, "cannot inspect the group publication destination");
+    if (!work && !published) return;
+    if (work && published && !file_io::same_file(staged, final)) return; // Ordinary collision diagnostics preserve both files.
+    auto const& observed = work ? staged : final;
+    if (!file_io::is_regular(observed.st_mode)) return;
+    auto const opened = work ? file_io::native_path(*work) : target;
+    Handle file(::open(opened.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+    auto const held = farm::inventory_detail::stat(file);
+    require(file_io::same_file(observed, held), "group publication changed before recovery");
+    // A volume without xattrs simply has no link-based move to complete.
+    auto const receipt_size = ::fgetxattr(file.fd, attribute, nullptr, 0);
+    if (receipt_size < 0 && (errno == ENODATA || errno == ENOTSUP)) return;
+    require(receipt_size > 0 && receipt_size <= 65536, "cannot inspect group publication receipt");
+    require(!file_io::lock_file(file.fd, file_io::lock_exclusive | file_io::lock_nonblocking), "group publication is already in use");
+    Entry visible(target), hidden(work ? file_io::native_path(*work) : file_io::native_path(partial(target)));
+    auto const intent = read_receipt(file.fd, size_t(receipt_size)), publish = receipt(hidden, visible, held), hide = receipt(visible, hidden, held);
+    require(intent == publish || intent == hide, "the group publication receipt no longer matches these files and directories; preserve both names");
+    auto const& from = intent == publish ? hidden : visible;
+    auto const& to = intent == publish ? visible : hidden;
+    check_owner(from, to, held); finish(from, to, file, held);
+}
+} // namespace linked_move
+#endif
+inline void recover(fs::path const& target)
+{
+#ifdef __linux__
+    linked_move::recover(target);
+#else
+    (void)target;
+#endif
 }
 
 inline void rename(std::string const& from, std::string const& to)
@@ -581,8 +803,20 @@ inline void rename(std::string const& from, std::string const& to)
     auto const destination_id = destination_pin.fd < 0 ? source_id : farm::inventory_detail::stat(destination_pin);
     check(source_id, source);
     if (destination_pin.fd >= 0) check(destination_id, destination);
+#ifdef _WIN32
+    // FAT can assign a new directory-slot file identifier at rename. Keep the
+    // source object open so its post-rename identity still binds the live name.
+    farm::inventory_detail::Handle payload(file_io::open_file(from, file_io::read_only | file_io::no_follow | file_io::close_on_exec));
+    auto held_payload = farm::inventory_detail::stat(payload);
+    require(file_io::same_file(before, held_payload), "group output changed before publication: " + from);
+#endif
     if (file_io::rename_file(from, to, false)) {
         int const error = errno;
+#ifdef __linux__
+        if (error == ENOSYS || error == ENOTSUP || error == EINVAL)
+            linked_move::move(file_io::native_path(from), file_io::native_path(to), before);
+        else
+#endif
         throw fs::filesystem_error("rename group output without replacing an occupied path",
             file_io::native_path(from), file_io::native_path(to), {error, std::generic_category()});
     }
@@ -591,11 +825,71 @@ inline void rename(std::string const& from, std::string const& to)
     file_io::sync_and_close(std::exchange(source_pin.fd, -1), source, "group publication directory");
     check(source_id, source);
     if (source != destination) check(destination_id, destination);
+#ifdef _WIN32
+    held_payload = farm::inventory_detail::stat(payload);
+    auto const& published_id = held_payload;
+#else
+    auto const& published_id = before;
+#endif
     require(!file_io::inspect_link(to, &after) && file_io::is_regular(after.st_mode) && after.st_nlink == 1 &&
-        file_io::same_file(before, after) && before.st_size == after.st_size &&
-        before.st_mtim.tv_sec == after.st_mtim.tv_sec && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec,
+        file_io::same_file(published_id, after) && before.st_size == after.st_size &&
+        file_io::modified_time(before).tv_sec == file_io::modified_time(after).tv_sec &&
+        file_io::modified_time(before).tv_nsec == file_io::modified_time(after).tv_nsec,
         "group output changed during publication: " + to);
 }
+#ifdef __linux__
+// Check the actual mount before constructing a group. Some network mounts
+// report the server's filesystem type but reject its exclusive rename flags.
+// Both empty probe names are outside the durable checkpoint namespace.
+inline void check_publication_support(fs::path const& target)
+{
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        pos2gpu::PlotOutputTemp probe(target, pos2gpu::OutputAccess::destination);
+        auto const source = file_io::native_path(probe.path), destination = file_io::native_path(probe.path + "p");
+        file_io::Stat held{};
+        require(!file_io::inspect_fd(::fileno(probe.file), &held), "cannot inspect the group publication probe");
+        probe.renamed = true; // Cleanup below accepts only the inode we opened.
+        auto discard = [&](fs::path const& name) {
+            file_io::Stat existing{};
+            if (file_io::inspect_link(name, &existing)) return errno == ENOENT;
+            return !file_io::same_file(held, existing) || !file_io::unlink_file(name);
+        };
+        try { rename(probe.path, file_io::path_text(destination)); }
+        catch (fs::filesystem_error const& error) {
+            (void)discard(source); (void)discard(destination);
+            if (error.code() == std::errc::file_exists) continue;
+            throw;
+        }
+        catch (...) { (void)discard(source); (void)discard(destination); throw; }
+        require(discard(destination), "cannot release the group publication probe");
+        return;
+    }
+    throw std::runtime_error("cannot find an unoccupied name to check group publication in " + file_io::path_text(target.parent_path()));
+}
+#endif
+template<class Path> int open(Path const& value, int flags, bool private_output = false, unsigned mode = 0600)
+{
+    auto name = path(value);
+    if (private_output && (flags & file_io::create))
+    {
+        file_io::Stat info{};
+        if (!file_io::inspect_link(name, &info)) { errno = EEXIST; return -1; }
+        if (errno != ENOENT) return -1;
+#ifdef __linux__
+        check_publication_support(destination_path(file_io::native_path(value)));
+#endif
+        name = partial(value, true);
+    }
+    int const fd = file_io::open_file(name, flags, mode, file_io::FileUse::group_plot);
+#ifdef _WIN32
+    if (fd < 0 && errno == EOVERFLOW) {
+        file_io::check_named_group_id(name.parent_path());
+        file_io::check_named_group_id(name);
+    }
+#endif
+    return fd;
+}
+
 template<class Path> void hide(Path const& value)
 {
     auto const target = destination_path(file_io::native_path(value));

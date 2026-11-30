@@ -84,8 +84,8 @@ public:
     //    at table setup with the size that could not be reserved.
     //
     // Unwritten ranges still read as zeros, so SpillCoverage stays load-bearing.
-    // Linux filesystems without fallocate support retain the grow-on-demand
-    // behavior. Windows reserves allocation space and sets the end of file.
+    // Streamed writes can grow on demand when native reservation is unavailable.
+    // Mappings must have backing storage before the first page is touched.
     // Real allocation failures throw before a mapping or write begins.
     void preallocate(std::uint64_t bytes);
 
@@ -136,6 +136,7 @@ public:
     static std::string dir_problem(std::string const& dir);
 
 private:
+    bool try_preallocate(std::uint64_t bytes);
     // Raise high_water_ to `end` if it is above the current mark. Concurrent
     // pwrite_at callers all run this, so the plain `if (end > hw) hw = end`
     // it replaces was a read-modify-write race the moment the spill engine

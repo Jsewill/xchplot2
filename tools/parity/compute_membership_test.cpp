@@ -12,18 +12,33 @@
 #endif
 
 #ifdef GROW_TEST_WRAP_POOL_EXPORT
-static std::filesystem::path competing_export, uncertain_export;
+static std::filesystem::path competing_export, uncertain_export, unsupported_rename;
+static std::filesystem::path public_pool_parent;
 static bool fail_directory_sync = false;
-extern "C" int __real_link(char const*, char const*);
+extern "C" char* __real_mkdtemp(char*);
+extern "C" char* __wrap_mkdtemp(char* name)
+{
+    auto result = __real_mkdtemp(name);
+    if (result && !public_pool_parent.empty() && std::filesystem::path(result).parent_path() == public_pool_parent) {
+        public_pool_parent.clear();
+        if (::chmod(result, 0777)) std::terminate();
+    }
+    return result;
+}
+extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
 extern "C" int __real_fsync(int);
-extern "C" int __wrap_link(char const* from, char const* to)
+extern "C" int __wrap_renameat2(int source, char const* from, int destination, char const* to, unsigned flags)
 {
     if (competing_export == to)
     {
         std::ofstream(to) << "competing writer";
         competing_export.clear();
     }
-    int const result = __real_link(from, to);
+    if (unsupported_rename == to)
+    {
+        unsupported_rename.clear(); errno = EOPNOTSUPP; return -1;
+    }
+    int const result = __real_renameat2(source, from, destination, to, flags);
     if (!result && uncertain_export == to)
     {
         fail_directory_sync = true;
@@ -116,13 +131,27 @@ void lifecycle()
 {
     pool_test::Directory directory; auto root = directory.path / std::filesystem::path(u8"membership-\u03bb-\u5b58"); std::filesystem::create_directory(root);
     auto authority = create_pool(root / "authority", "authority");
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    auto const exposed = root / "public-volume";
+    std::filesystem::create_directory(exposed);
+    public_pool_parent = exposed;
+    rejects([&] { create_pool(exposed / "pool", "public-volume"); });
+    require(public_pool_parent.empty() && std::filesystem::is_empty(exposed),
+        "private pool credentials were left on a volume that ignored the private directory mode");
+#endif
     auto const initial = read(authority.tls.cert_file);
     rejects([&] { invite_pool(authority, root / "missing" / "first.invite", "first"); });
     require(read(authority.tls.cert_file) == initial && !std::filesystem::exists(authority.directory / "invitation.pending"),
         "failed invitation export consumed a membership or blocked further issuance");
     auto const invitation = root / "first.invite";
     rejects([&] { invite_pool(authority, authority.directory / "invitation.pending", "first"); });
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    unsupported_rename = invitation;
+#endif
     invite_pool(authority, invitation, "first");
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    require(unsupported_rename.empty(), "invitation did not exercise hard-link publication");
+#endif
     auto const response = read(invitation), issued = read(authority.tls.cert_file);
     invite_pool(authority, invitation, "first");
     rejects([&] { invite_pool(authority, invitation, "other"); });
@@ -164,7 +193,7 @@ void lifecycle()
     }
 #ifdef GROW_TEST_WRAP_POOL_EXPORT
     auto const occupied = root / "competing.renewal";
-    competing_export = occupied;
+    competing_export = unsupported_rename = occupied;
     rejects([&] { sign_pool_renewal(authority, root / "first.request", occupied); });
     require(read(occupied) == "competing writer" && !std::filesystem::exists(signing) &&
         pool_policy(authority.tls.membership_directory) == old_policy, "a racing export changed membership or blocked issuance");

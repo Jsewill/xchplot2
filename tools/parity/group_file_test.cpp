@@ -50,6 +50,28 @@ struct Directory
 };
 int main() try
 {
+#ifdef _WIN32
+    uint64_t first_index = 0, second_index = 0;
+    require(io::refs_group_inode(0, 1794, first_index) && io::refs_group_inode(0, 1795, second_index) &&
+        first_index != second_index && first_index == (uint64_t(1794) << 32) &&
+        !io::refs_group_inode(first_index, 0, second_index) && !io::refs_group_inode(0, uint64_t(UINT32_MAX) + 1, second_index),
+        "ReFS group IDs lost high bits or accepted a colliding oversized word");
+    bool actionable = false;
+    try { io::require_group_id_width(!io::refs_group_inode(0, uint64_t(UINT32_MAX) + 1, first_index), L"wide-refs-file"); }
+    catch (std::runtime_error const& error) {
+        std::string_view text(error.what());
+        actionable = text.find("wide-refs-file") != text.npos && text.find("another directory or volume") != text.npos &&
+            text.find("single-member") != text.npos;
+    }
+    require(actionable, "the grouped ReFS identity error lacks the output and recovery alternatives");
+
+    io::Stat ordinary{}, grouped{};
+    ordinary.st_ino_high = grouped.st_ino_high = 1794;
+    grouped.st_ino = first_index; grouped.packed_group_inode = true;
+    require(io::same_file(ordinary, grouped), "ordinary and grouped inspections disagree on the same complete ReFS ID");
+    ordinary.st_ino = first_index;
+    require(!io::same_file(ordinary, grouped), "distinct ReFS file IDs compared equal");
+#endif
     Directory directory; auto const target = directory.path / fs::path(u8"positioned-\u00e9.dat");
     auto const flags = io::read_write | io::create | io::exclusive | io::no_follow | io::close_on_exec;
     File file(io::open_file(target, flags));
@@ -71,6 +93,10 @@ int main() try
     require(!io::resize_file(file.fd, 4096), "native file extension failed");
     io::Stat extended{}; require(!io::inspect_fd(file.fd, &extended) && extended.st_size == 4096 && extended.st_blocks >= allocated.st_blocks,
         "extending EOF released preflight allocation");
+#ifdef _WIN32
+    require(io::confirm_truncated_allocation(file.fd, 4096) != 0 && errno == ENOTSUP,
+        "truncation witness accepted excess preflight clusters");
+#endif
     std::array<uint8_t, 4096> first{}, second{}; first.fill(0x51); second.fill(0xb2);
     auto a = std::async(std::launch::async, [&] { require(io::write_at(file.fd, first.data(), first.size(), 0) == first.size(), "first positioned write failed"); });
     auto b = std::async(std::launch::async, [&] { require(io::write_at(file.fd, second.data(), second.size(), first.size()) == second.size(), "second positioned write failed"); });
@@ -92,6 +118,17 @@ int main() try
     require(!io::inspect_link(target, &before_close), "cannot inspect synced construction metadata");
     require(before_close.st_size == first.size() && before_close.st_blocks < allocated.st_blocks,
         "truncation retained excess preflight allocation or changed EOF");
+#ifdef _WIN32
+    require(io::confirm_truncated_allocation(file.fd, first.size()) == 0,
+        "truncation witness rejected released preflight clusters");
+    {
+        File partial(io::open_file(directory.path / "short-final-cluster", flags));
+        size_t const bytes = first.size() - 1;
+        require(io::write_file(partial.fd, first.data(), bytes) == bytes && !io::resize_file(partial.fd, bytes) && !io::flush(partial.fd) &&
+            !io::confirm_truncated_allocation(partial.fd, bytes) && io::confirm_truncated_allocation(partial.fd, bytes - 1) != 0,
+            "truncation witness lost the exact EOF or rejected a partial final cluster");
+    }
+#endif
     file.close();
     require(!io::inspect_link(target, &after_close), "cannot inspect closed construction metadata");
     same_metadata(before_close, after_close);

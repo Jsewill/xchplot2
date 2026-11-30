@@ -2813,11 +2813,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     if (!matches_request(entries, seed_owner))
                         throw std::invalid_argument("manifest does not match the requested keys, seed, plot parameters, or output directory");
                 } else if (job_path.empty() && std::filesystem::exists(pos2gpu::private_storage_path(output_directory))) {
-                    pos2gpu::for_each_private_entry(output_directory, [&](auto const& filename) {
+                    auto find_saved_job = [&](std::filesystem::path const& directory) {
+                      pos2gpu::for_each_private_entry(directory, [&](auto const& filename) {
                         pos2gpu::check_plot_cancelled();
                         auto const name = io::path_text(filename);
                         if (!name.starts_with("xchplot2-job-") || !name.ends_with(".tsv")) return;
-                        auto const file = output_directory / filename;
+                        auto const file = directory / filename;
                         std::optional<std::string> owner;
                         auto candidate = pos2gpu::read_owned_plot_job(file, owner);
                         if (candidate.empty() || !matches_request(candidate, owner)) return;
@@ -2826,7 +2827,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         entries = std::move(candidate);
                         job_path = file;
                         seed_owner = std::move(owner);
-                    });
+                      });
+                    };
+                    find_saved_job(output_directory);
+                    auto const state = pos2gpu::private_plot_job_directory(output_directory, false);
+                    if (!state.empty()) find_saved_job(state);
                 }
                 if (entries.empty() && (!have_base_seed || unknown_seed_owner))
                     throw std::invalid_argument("no saved job matches this request; restore the original manifest and use --manifest FILE, or start a new job without --resume");
@@ -2878,7 +2883,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 job_path = output_directory / ("xchplot2-job-" + bytes_to_hex(entries.front().plot_id)
                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
                     + (group_requested ? "-m" + std::to_string(group_members) : "") + (testnet ? "-testnet" : "") + ".tsv");
-            pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner);
+            try { pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner); }
+            catch (pos2gpu::PrivateStorageUnavailable const&) {
+                if (!manifest_path.empty() || recovered)
+                    throw std::runtime_error("cannot protect the private job manifest at " + io::path_text(job_path) +
+                        ". Select an owner-only location with --manifest FILE, or omit --manifest for a new job to use the default location");
+                job_path = pos2gpu::private_plot_job_directory(output_directory, true) / job_path.filename();
+                pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner);
+            }
             if (!plot_quiet)
                 std::cerr << "[plot] " << (recovered ? "resuming" : "saved")
                           << " job: " << io::path_text(job_path)

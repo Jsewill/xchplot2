@@ -1,4 +1,5 @@
 #include "host/GroupFarmRetirement.hpp"
+#include <future>
 #include <iostream>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -10,13 +11,22 @@ namespace fs = std::filesystem;
 #ifdef GROW_TEST_WRAP_FSYNC
 static std::optional<file_io::Stat> failed_directory;
 static std::optional<file_io::Stat> missing_directory_handle;
+static int directory_handle_error = EOPNOTSUPP;
+static bool deny_receipt_link = false;
 static fs::path surviving_link;
+extern "C" int __real_linkat(int, char const*, int, char const*, int);
+extern "C" int __wrap_linkat(int from, char const* old_name, int to, char const* new_name, int flags)
+{
+    if (deny_receipt_link && std::string_view(new_name).starts_with("apply-source-"))
+    { errno = EOPNOTSUPP; return -1; }
+    return __real_linkat(from, old_name, to, new_name, flags);
+}
 extern "C" int __real_name_to_handle_at(int, char const*, struct file_handle*, int*, int);
 extern "C" int __wrap_name_to_handle_at(int fd, char const* path, struct file_handle* handle, int* mount, int flags)
 {
     file_io::Stat actual{};
     if (missing_directory_handle && !file_io::inspect_fd(fd, &actual) && file_io::same_file(*missing_directory_handle, actual))
-    { errno = EOPNOTSUPP; return -1; }
+    { errno = directory_handle_error; return -1; }
     return __real_name_to_handle_at(fd, path, handle, mount, flags);
 }
 extern "C" int __real_renameat(int from, char const* old_name, int to, char const* new_name);
@@ -87,8 +97,12 @@ void protocol(fs::path const& root)
     check_replot_retirement_support(normal.roots[0], source(normal).parent_path());
 #ifdef GROW_TEST_WRAP_FSYNC
     require(!file_io::inspect_link(source(normal).parent_path(), &missing_directory_handle.emplace()), "cannot select unsupported parent fixture");
-    rejects([&] { check_replot_retirement_support(normal.roots[0], source(normal).parent_path()); },
-        "source root capability admitted an unsupported nested source parent");
+    check_replot_retirement_support(normal.roots[0], source(normal).parent_path());
+    directory_handle_error = EIO;
+    if (file_io::has_durable_identity(normal.roots[0].durable))
+        rejects([&] { check_replot_retirement_support(normal.roots[0], source(normal).parent_path()); },
+            "real source directory I/O failure was accepted as an optional capability");
+    directory_handle_error = EOPNOTSUPP;
     missing_directory_handle.reset();
     require(!fs::exists(claim(normal).parent_path()), "retirement preflight created a private workspace");
     (void)binding(normal);
@@ -288,6 +302,87 @@ void protocol(fs::path const& root)
         "claim substitution damaged either object");
 #endif
 }
+#ifdef GROW_TEST_WRAP_FSYNC
+void directory_markers(fs::path const& root)
+{
+    auto inventory = fixture(root, "without-export-handles");
+    auto const& origin = inventory.roots[0]; auto const& plot = inventory.plots[0];
+    auto const parent = source(inventory).parent_path();
+    require(!file_io::inspect_link(parent, &missing_directory_handle.emplace()), "cannot inject missing export handle");
+    failed_directory = missing_directory_handle;
+    rejects([&] { (void)binding(inventory); }, "failed initial marker barrier authorized retirement");
+    require(read(source(inventory)) == "reviewed source bytes" && !fs::exists(claim(inventory)), "failed marker install moved the plot");
+    failed_directory.reset();
+    deny_receipt_link = true;
+    rejects([&] { (void)binding(inventory); }, "missing receipt hard-link support authorized retirement");
+    require(read(source(inventory)) == "reviewed source bytes" && !fs::exists(claim(inventory)), "missing hard-link support moved the plot");
+    deny_receipt_link = false;
+    auto const saved = binding(inventory);
+    missing_directory_handle.reset();
+    std::string marker;
+    {
+        retirement_detail::Directories held(origin, plot, job, false); held.matches(saved);
+        require(held.marked, "changed export capability forgot the recorded private marker binding");
+        marker = held.marker_name;
+    }
+    (void)take(inventory);
+    auto const original = parent.parent_path() / "unmounted";
+    fs::rename(parent, original); fs::copy(original, parent, fs::copy_options::recursive);
+    rejects([&] { (void)take(inventory, true); }, "a copied source directory and marker replayed the original rename");
+    fs::remove_all(parent / marker);
+    fs::create_directory_symlink(original / marker, parent / marker);
+    rejects([&] { (void)take(inventory, true); }, "a symbolic link to the real marker authorized a replacement directory");
+    require(read(claim(inventory)) == "reviewed source bytes", "directory substitution damaged the claim");
+    fs::remove_all(parent); fs::rename(original, parent); (void)take(inventory, true);
+    unlink_replot_claim(origin, plot, job, 0, saved, {}, [] {});
+    auto const removal = claim(inventory).parent_path() / farm_metadata_detail::group_work_directory;
+    auto const parked = removal.parent_path() / "original-removal";
+    fs::rename(removal, parked); fs::create_directory(removal);
+    for (auto const& entry : fs::directory_iterator(parked))
+    {
+        auto target = removal / entry.path().filename();
+        if (entry.is_directory()) fs::copy(entry.path(), target, fs::copy_options::recursive);
+        else fs::create_hard_link(entry.path(), target);
+    }
+    fs::permissions(removal, fs::perms::owner_all);
+    rejects([&] { confirm(inventory); }, "a substituted removal workspace credited a previous unlink");
+    fs::remove_all(removal); fs::rename(parked, removal);
+    require(!file_io::inspect_link(removal, &failed_directory.emplace()), "cannot inject a removal barrier failure");
+    rejects([&] { confirm(inventory); }, "a failed marker-backed removal barrier credited a previous unlink");
+    failed_directory.reset(); confirm(inventory);
+    clear_replot_removal_receipt(origin, plot, job, 0, saved);
+    require(missing(inventory), "marker-backed retirement lost a durable confirmation");
+
+    auto const flat = root / "marker-in-source-root"; fs::create_directory(flat);
+    write(flat / "source.plot", "source at the selected root");
+    require(!file_io::inspect_link(flat, &missing_directory_handle.emplace()), "cannot remove the root export handle");
+    std::array<fs::path, 1> roots{flat};
+    auto flat_inventory = scan_farm_inventory(roots);
+    (void)take(flat_inventory); remove(flat_inventory);
+    require(scan_farm_inventory(roots).plots.empty(), "an active retirement marker became a public inventory workload");
+    missing_directory_handle.reset();
+
+    auto simultaneous = fixture(root, "simultaneous-marker-install");
+    auto install = [&]
+    {
+        retirement_detail::Directories held(simultaneous.roots[0], simultaneous.plots[0], job, true);
+        return held.marker_binding(true);
+    };
+    auto first = std::async(std::launch::async, install);
+    auto second = std::async(std::launch::async, install);
+    auto const expected = first.get();
+    require(expected == second.get(), "simultaneous marker installs recorded different directory objects");
+    retirement_detail::Directories held(simultaneous.roots[0], simultaneous.plots[0], job, false);
+    held.matches(expected);
+    auto const identity = source(simultaneous).parent_path() / held.marker_name / "identity";
+    auto const copied = root / "copied-marker";
+    fs::copy_file(identity, copied); fs::rename(copied, identity);
+    rejects([&] { (void)held.marker_binding(true); }, "reinstall adopted a copied marker after its file identifier changed");
+    fs::remove(identity); require(!::mkfifo(identity.c_str(), 0600), "cannot create non-file marker fixture");
+    rejects([&] { (void)held.marker_binding(false); }, "a pipe was accepted as a durable marker");
+    require(read(source(simultaneous)) == "reviewed source bytes", "invalid markers changed the public plot");
+}
+#endif
 #ifdef _WIN32
 std::wstring quote(std::wstring const& value)
 {
@@ -416,7 +511,11 @@ int main(int argc, char** argv)
     }
     auto const root = fs::temp_directory_path() / ("xchplot2-retirement-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
-        fs::create_directory(root); protocol(root); interrupted(root, fs::absolute(file_io::native_path(argv[0])));
+        fs::create_directory(root); protocol(root);
+#ifdef GROW_TEST_WRAP_FSYNC
+        directory_markers(root);
+#endif
+        interrupted(root, fs::absolute(file_io::native_path(argv[0])));
         pos2gpu::discard_private_tree(root);
         require(!fs::exists(root), "cannot clean up retirement fixture");
         std::cout << "native retirement tests passed\n"; return 0;

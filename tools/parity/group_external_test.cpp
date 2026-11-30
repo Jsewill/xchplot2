@@ -1,9 +1,48 @@
 #include "host/GroupExternal.hpp"
+#include "host/GroupStaging.hpp"
 #include <iostream>
 #include <sys/wait.h>
 using namespace group_grow;
 namespace fs = std::filesystem;
 #ifdef GROW_TEST_WRAP_PWRITE
+std::atomic<bool> reject_native_reservation{false};
+std::atomic<bool> reject_posix_reservation{false};
+std::atomic<int> extent_error{0};
+std::atomic<bool> low_copy_space{false}, queried_existing_extents{false};
+extern "C" int __real_ioctl(int, unsigned long, void*);
+extern "C" int __wrap_ioctl(int fd, unsigned long request, void* value)
+{
+    if (request == FS_IOC_FIEMAP && extent_error) {
+        if (static_cast<struct fiemap*>(value)->fm_extent_count) queried_existing_extents = true;
+        errno = extent_error; return -1;
+    }
+    return __real_ioctl(fd, request, value);
+}
+extern "C" int __real_fstatfs(int, struct statfs*);
+extern "C" int __wrap_fstatfs(int fd, struct statfs* filesystem)
+{
+    int const result = __real_fstatfs(fd, filesystem);
+    if (!result && extent_error) filesystem->f_type = V9FS_MAGIC;
+    return result;
+}
+extern "C" int __real_fstatvfs(int, struct statvfs*);
+extern "C" int __wrap_fstatvfs(int fd, struct statvfs* space)
+{
+    int const result = __real_fstatvfs(fd, space);
+    if (!result && low_copy_space && queried_existing_extents) space->f_bavail = 1;
+    return result;
+}
+extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t bytes);
+extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t bytes)
+{
+    return reject_posix_reservation ? EOPNOTSUPP : __real_posix_fallocate(fd, offset, bytes);
+}
+extern "C" int __real_fallocate(int fd, int mode, off_t offset, off_t bytes);
+extern "C" int __wrap_fallocate(int fd, int mode, off_t offset, off_t bytes)
+{
+    if (reject_native_reservation) { errno = EOPNOTSUPP; return -1; }
+    return __real_fallocate(fd, mode, offset, bytes);
+}
 std::atomic<bool> fail_next_write{false};
 std::atomic<bool> fail_next_codec{false};
 std::atomic<bool> interrupt_next_write{false};
@@ -2890,8 +2929,12 @@ try
         io_trace(std::string(argv[1]) == "--io-trace-enabled"); std::cout << "external I/O tracing tests passed\n"; return 0;
     }
     bool const independent_io_only = argc == 3 && std::string(argv[1]) == "--independent-io-only";
-    require(argc == 1 || independent_io_only || (argc == 2 && (std::string(argv[1]) == "--terminal-input-only" || std::string(argv[1]) == "--native-identity-only" || std::string(argv[1]) == "--farm-io-only" || std::string(argv[1]) == "--retirement-only" || std::string(argv[1]) == "--windows-only" || std::string(argv[1]) == "--planning-only" || std::string(argv[1]) == "--checkpoints-only" || std::string(argv[1]) == "--bulk-checkpoints-only" || std::string(argv[1]) == "--prepared-input-only" || std::string(argv[1]) == "--contribution-input-only")),
-        "usage: grow-external-test [--terminal-input-only|--native-identity-only|--farm-io-only|--retirement-only|--windows-only|--planning-only|--checkpoints-only|--bulk-checkpoints-only|--prepared-input-only|--contribution-input-only|--independent-io-only SCRATCH_PARENT]");
+    bool const reservation_only = argc == 2 && std::string(argv[1]) == "--reservation-only";
+    require(argc == 1 || independent_io_only || reservation_only || (argc == 2 && (std::string(argv[1]) == "--terminal-input-only" || std::string(argv[1]) == "--native-identity-only" || std::string(argv[1]) == "--farm-io-only" || std::string(argv[1]) == "--retirement-only" || std::string(argv[1]) == "--windows-only" || std::string(argv[1]) == "--planning-only" || std::string(argv[1]) == "--checkpoints-only" || std::string(argv[1]) == "--bulk-checkpoints-only" || std::string(argv[1]) == "--prepared-input-only" || std::string(argv[1]) == "--contribution-input-only")),
+        "usage: grow-external-test [--reservation-only|--terminal-input-only|--native-identity-only|--farm-io-only|--retirement-only|--windows-only|--planning-only|--checkpoints-only|--bulk-checkpoints-only|--prepared-input-only|--contribution-input-only|--independent-io-only SCRATCH_PARENT]");
+#ifndef GROW_TEST_WRAP_PWRITE
+    require(!reservation_only, "reservation fault injection requires syscall wrapper support");
+#endif
     if (independent_io_only)
     {
 #ifdef GROW_TEST_WRAP_PWRITE
@@ -2921,9 +2964,72 @@ try
     auto const scratch_parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(scratch_parent);
     std::string pattern = (scratch_parent / "external-test-XXXXXX").string(); require(::mkdtemp(pattern.data()), "cannot create test directory");
     fs::path const root(pattern); fs::create_directory(root / "scratch-a"); fs::create_directory(root / "scratch-b");
-    auto raw = members(retirement_only || windows_only ? 2 : 8); Members input(raw);
+    auto raw = members(retirement_only || windows_only || reservation_only ? 2 : 8); Members input(raw);
     { Engine engine((root / "reference").string(), config(), false, initial_identity()); engine.confirm_identity(); require(engine.append(input).accepted, "reference append rejected"); }
     auto const reference = contents(root / "reference"); auto ext = external(root);
+#ifdef GROW_TEST_WRAP_PWRITE
+    if (argc == 1 || reservation_only)
+    {
+        reject_native_reservation = true;
+        {
+            Engine engine((root / "portable-reserve").string(), config(), false, initial_identity());
+            engine.confirm_identity();
+            require(engine.append(input.subspan(0, 1)).accepted, "incremental reservation fallback rejected a fresh group");
+            auto const previous = contents(root / "portable-reserve");
+            extent_error = EINVAL; low_copy_space = true; queried_existing_extents = false;
+            bool refused = false;
+            try { (void)engine.append(input.subspan(1)); }
+            catch (std::exception const& error) { refused = std::string_view(error.what()).find("space for a copy") != std::string_view::npos; }
+            require(refused && contents(root / "portable-reserve") == previous,
+                "unknown extent sharing with insufficient copy space changed the committed group");
+            low_copy_space = false; extent_error = EIO; refused = false;
+            try { (void)engine.append(input.subspan(1)); }
+            catch (std::exception const& error) { refused = std::string_view(error.what()).find("cannot inspect existing file sharing") != std::string_view::npos; }
+            require(refused && contents(root / "portable-reserve") == previous, "hard extent-map error changed the committed group");
+            extent_error = ENOTTY;
+            require(engine.append(input.subspan(1)).accepted, "admitted unknown-sharing group could not grow");
+            extent_error = 0;
+        }
+        require(contents(root / "portable-reserve") == reference, "reservation fallback changed committed group bytes");
+        extent_error = EINVAL; low_copy_space = true; queried_existing_extents = true;
+        auto check_rejection = [&](auto& engine, fs::path const& path) {
+            engine.confirm_identity();
+            auto const result = engine.append(input.subspan(0, 1));
+            require(!result.accepted && result.reason.find("copy-on-write workspace exceeds available space") != std::string::npos &&
+                !fs::file_size(path), "storage shortage did not return a recoverable construction admission result");
+        };
+        {
+            auto const path = root / "limited-staging";
+            StagingEngine engine(path.string(), config(), false, initial_identity()); check_rejection(engine, path);
+        }
+        {
+            auto const path = root / "limited-merge";
+            MergeEngine engine(path.string(), config(), false, initial_identity()); check_rejection(engine, path);
+        }
+        extent_error = 0; low_copy_space = false;
+        auto const segment = root / "portable-segment";
+        external_detail::Descriptor file(file_io::open_file(segment, file_io::create | file_io::exclusive | file_io::read_write));
+        extent_error = EINVAL;
+        require(growth_needs_cow_headroom(file.fd), "reopened construction missed an unreported backing filesystem");
+        extent_error = 0;
+        std::array<uint8_t, 4> const header{17, 38, 74, 159};
+        external_detail::write(file.fd, 0, header);
+        external_detail::reserve_file(file.fd, 8192);
+        auto const data = contents(segment);
+        require(data.size() == 8192 && std::equal(header.begin(), header.end(), data.begin()),
+            "external reservation fallback lost the segment header or extent");
+        reject_posix_reservation = true;
+        auto cancelled = config(); cancelled.cancelled = [] { return true; };
+        bool interrupted = false;
+        try { external_detail::reserve_file(file.fd, 16384, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
+        catch (ConstructionInterrupted const&) { interrupted = true; }
+        require(interrupted && contents(segment) == data, "cancelled reservation changed its segment or lost its interruption");
+        reject_posix_reservation = false;
+        reject_native_reservation = false;
+    }
+    if (reservation_only)
+    { fs::remove_all(root); std::cout << "filesystem reservation fallback tests passed\n"; return 0; }
+#endif
     if (argc == 1 || (argc == 2 && std::string(argv[1]) == "--terminal-input-only")) terminal_inputs(root, raw, ext, reference);
     if (argc == 2 && std::string(argv[1]) == "--terminal-input-only")
     { fs::remove_all(root); std::cout << "external resident final batch tests passed\n"; return 0; }

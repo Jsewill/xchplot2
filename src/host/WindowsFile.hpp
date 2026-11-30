@@ -1,6 +1,12 @@
 #pragma once
 
 #include <filesystem>
+#include <stdexcept>
+
+namespace pos2gpu {
+enum class OutputAccess { private_record, destination };
+struct PrivateStorageUnavailable : std::runtime_error { using std::runtime_error::runtime_error; };
+}
 
 // Windows counterpart of mkstemp's exclusive creation and owner-only access.
 #ifdef _WIN32
@@ -32,6 +38,18 @@ inline bool windows_namespace_path(std::filesystem::path const& path)
     auto const& name = path.native();
     auto separator = [](wchar_t c) { return c == L'\\' || c == L'/'; };
     return (name.size() >= 2 && separator(name[0]) && separator(name[1])) || name.starts_with(L"\\??\\");
+}
+
+inline size_t windows_share_root_length(std::wstring_view path)
+{
+    auto const unc = path.starts_with(L"\\\\?\\UNC\\") ? 8u : path.starts_with(L"\\\\") &&
+        !path.starts_with(L"\\\\?\\") && !path.starts_with(L"\\\\.\\") ? 2u : 0u;
+    if (!unc) return 0;
+    auto const server = path.find_first_of(L"\\/", unc);
+    if (server == path.npos || server == unc || server + 1 == path.size()) return 0;
+    auto const share = path.find_first_of(L"\\/", server + 1);
+    if (share == server + 1) return 0;
+    return share == path.npos ? path.size() : share + 1;
 }
 
 inline std::filesystem::path full_windows_path(std::filesystem::path const& path)
@@ -191,16 +209,26 @@ private:
     }
 };
 
-inline void validate_private_file_handle(HANDLE file, bool directory, bool name_index = false)
+inline bool persistent_file_acls(HANDLE file)
+{
+    DWORD flags = 0;
+    if (!::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0))
+        throw std::system_error(int(::GetLastError()), std::system_category(), "inspect storage permissions");
+    return flags & FILE_PERSISTENT_ACLS;
+}
+
+inline void validate_private_file_handle(HANDLE file, bool directory, bool name_index = false,
+                                        OutputAccess access = OutputAccess::private_record)
 {
     BY_HANDLE_FILE_INFORMATION information{};
     if (file == INVALID_HANDLE_VALUE || ::GetFileType(file) != FILE_TYPE_DISK || !::GetFileInformationByHandle(file, &information) ||
         bool(information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != directory ||
         (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
         throw std::runtime_error("private storage must be a regular file or directory, without reparse points");
-    DWORD volume_flags = 0;
-    if (!::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &volume_flags, nullptr, 0) || !(volume_flags & FILE_PERSISTENT_ACLS))
-        throw std::runtime_error("private files require an ACL-capable filesystem (NTFS/ReFS)");
+    if (!persistent_file_acls(file)) {
+        if (access == OutputAccess::destination) return;
+        throw PrivateStorageUnavailable("this filesystem cannot protect private records with owner-only permissions");
+    }
     PrivateFileSecurity security; PSID owner = nullptr; PACL acl = nullptr; PSECURITY_DESCRIPTOR descriptor = nullptr;
     auto error = ::GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &descriptor);
     struct Cleanup { PSECURITY_DESCRIPTOR value; ~Cleanup() { if (value) ::LocalFree(value); } } cleanup{descriptor};
@@ -226,9 +254,8 @@ inline void validate_private_file_handle(HANDLE file, bool directory, bool name_
     if (name_index && !public_names) throw std::runtime_error("group filename index must allow other users to look up names");
 }
 
-inline HANDLE create_private_file_handle(std::filesystem::path const& path, DWORD access = GENERIC_READ | GENERIC_WRITE,
-                                        DWORD creation = CREATE_NEW, DWORD flags = 0,
-                                        DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+inline HANDLE create_storage_file_handle(std::filesystem::path const& path, DWORD access, DWORD creation,
+                                         DWORD flags, DWORD sharing, OutputAccess permissions)
 {
     if (path.filename().native().find(L':') != std::wstring::npos)
         throw std::invalid_argument("alternate data streams are not supported: " + path.string());
@@ -241,9 +268,16 @@ inline HANDLE create_private_file_handle(std::filesystem::path const& path, DWOR
         auto const error = ::GetLastError();
         throw std::filesystem::filesystem_error("open private file", path, {static_cast<int>(error), std::system_category()});
     }
-    try { validate_private_file_handle(file, false); }
+    try { validate_private_file_handle(file, false, false, permissions); }
     catch (...) { ::CloseHandle(file); if (creation == CREATE_NEW) ::DeleteFileW(native.c_str()); throw; }
     return file;
+}
+
+inline HANDLE create_private_file_handle(std::filesystem::path const& path, DWORD access = GENERIC_READ | GENERIC_WRITE,
+                                        DWORD creation = CREATE_NEW, DWORD flags = 0,
+                                        DWORD sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+{
+    return create_storage_file_handle(path, access, creation, flags, sharing, OutputAccess::private_record);
 }
 
 inline HANDLE open_private_directory(std::filesystem::path const& path, DWORD access = 0)
@@ -303,7 +337,7 @@ inline void move_private_path(std::filesystem::path const& source, std::filesyst
     throw std::filesystem::filesystem_error("publish private storage", source, destination, {static_cast<int>(error), std::system_category()});
 }
 
-inline int create_private_temp(std::string& path, DWORD flags = 0)
+inline int create_storage_temp(std::string& path, DWORD flags, OutputAccess permissions)
 {
     std::string const prefix = path.substr(0, path.size() - 6); // caller's XXXXXX template
     std::random_device random;
@@ -311,7 +345,7 @@ inline int create_private_temp(std::string& path, DWORD flags = 0)
         path = prefix + std::to_string((std::uint64_t(random()) << 32) | random());
         auto const native = private_storage_path(std::filesystem::path(reinterpret_cast<char8_t const*>(path.c_str())));
         HANDLE file;
-        try { file = create_private_file_handle(native, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, flags, FILE_SHARE_DELETE); }
+        try { file = create_storage_file_handle(native, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, flags, FILE_SHARE_DELETE, permissions); }
         catch (std::system_error const& error) { if (error.code().value() == ERROR_FILE_EXISTS || error.code().value() == ERROR_ALREADY_EXISTS) continue; throw; }
         struct Cleanup {
             HANDLE file;
@@ -329,6 +363,11 @@ inline int create_private_temp(std::string& path, DWORD flags = 0)
         return fd;
     }
     throw std::runtime_error("cannot create a unique temporary file: " + path);
+}
+
+inline int create_private_temp(std::string& path, DWORD flags = 0)
+{
+    return create_storage_temp(path, flags, OutputAccess::private_record);
 }
 
 } // namespace pos2gpu

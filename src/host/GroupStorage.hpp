@@ -22,6 +22,7 @@
 #endif
 #ifdef __linux__
 #include <linux/btrfs.h>
+#include <linux/magic.h>
 #include <sys/sysmacros.h>
 #endif
 
@@ -44,13 +45,15 @@ inline void require_disk_scratch(std::filesystem::path const& directory)
 #elif defined(_WIN32)
     file_io::Stat value{};
     require(!file_io::inspect_link(directory, &value) && file_io::is_directory(value.st_mode),
-        "external scratch requires a local, uncompressed NTFS directory without reparse points");
+        "external scratch requires a writable disk directory with verifiable file identity and allocation");
 #else
     (void)directory;
 #endif
 }
 inline uint64_t filesystem_file_bound(uint64_t type, uint64_t block_bytes)
 {
+    // FAT12/16/32 store a file's byte length in a 32-bit directory field.
+    if (type == 0x4d44) return UINT32_MAX;
     // Linux ext4_max_size() leaves one block below the 32-bit extent limit.
     // This is an upper bound, not a promise about inode features, quotas or
     // free space; physical allocation admission still runs for every change.
@@ -70,6 +73,14 @@ inline uint64_t maximum_file_bytes(std::string const& path)
     struct statfs filesystem{};
     require(!::statfs(path.c_str(), &filesystem), "cannot inspect destination file-size limit");
     limit = filesystem_file_bound(uint64_t(filesystem.f_type), uint64_t(filesystem.f_bsize));
+#elif defined(_WIN32)
+    auto const native = pos2gpu::private_storage_path(file_io::native_path(path));
+    std::wstring volume(32768, L'\0');
+    wchar_t filesystem[32]{};
+    require(::GetVolumePathNameW(native.c_str(), volume.data(), DWORD(volume.size())) &&
+        ::GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, nullptr, filesystem, DWORD(std::size(filesystem))),
+        "cannot inspect destination file-size limit");
+    if (std::wstring_view(filesystem) == L"FAT" || std::wstring_view(filesystem) == L"FAT32") limit = UINT32_MAX;
 #endif
 #ifndef _WIN32
     struct rlimit resource{};
@@ -706,46 +717,26 @@ private:
     }
 };
 
-// Paths and Linux device numbers can change across boots. Pair the persistent
-// filesystem identity with the directory's native file ID when recovering a job.
+// FAT directory inode numbers are assigned as entries are read. An existing
+// protected binding in the farm or in its owner's account recovers the native
+// identity saved when the job started. Retirement verifies its sources separately.
 inline std::string farming_directory_identity(std::filesystem::path const& path)
 {
-    file_io::Stat info{};
-    require(!file_io::inspect_path(path.c_str(), &info) && file_io::is_directory(info.st_mode),
-        "cannot identify farming destination directory");
-    std::ostringstream value;
+    file_io::Stat locator{};
+    auto const metadata = path / ".xchplot2";
+    if (!file_io::inspect_link(metadata, &locator, file_io::FileUse::ordinary)) {
+        if (file_io::is_regular(locator.st_mode)) return farm_metadata_detail::farm_account_binding(path).second;
 #ifdef __linux__
-    struct statfs filesystem{};
-    require(!::statfs(path.c_str(), &filesystem), "cannot identify farming destination filesystem");
-    value << std::hex << uint64_t(filesystem.f_type) << ':';
-    if (unsigned(filesystem.f_type) == 0x9123683eu)
-    {
-        // Btrfs statfs IDs can include the current device number. Its UUID and
-        // subvolume ID retain the directory identity across mount cycles.
-        int const fd = file_io::open_file(path.c_str(), file_io::read_only | file_io::directory | file_io::close_on_exec);
-        require(fd >= 0, "cannot open farming destination directory");
-        struct Close { int fd; ~Close() { file_io::close_file(fd); } } close{fd};
-        struct btrfs_ioctl_fs_info_args btrfs{};
-        struct btrfs_ioctl_get_subvol_info_args subvolume{};
-        require(!::ioctl(fd, BTRFS_IOC_FS_INFO, &btrfs) && !::ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO, &subvolume),
-            "cannot identify farming destination subvolume");
-        for (auto byte : btrfs.fsid) value << std::setw(2) << std::setfill('0') << unsigned(byte);
-        value << ':' << subvolume.treeid;
-    }
-    else for (auto byte : std::as_bytes(std::span(&filesystem.f_fsid, 1)))
-        value << std::setw(2) << std::setfill('0') << std::to_integer<unsigned>(byte);
-#elif defined(_WIN32)
-    std::wstring mount(32768, L'\0');
-    std::array<wchar_t, 64> name{};
-    require(::GetVolumePathNameW(path.c_str(), mount.data(), DWORD(mount.size())) &&
-        ::GetVolumeNameForVolumeMountPointW(mount.c_str(), name.data(), DWORD(name.size())),
-        "cannot identify farming destination volume");
-    value << file_io::path_text(std::filesystem::path(name.data()));
-#else
-    value << uint64_t(info.st_dev);
+        auto const binding = metadata / farm_metadata_detail::directory_binding_name;
+        if (file_io::is_directory(locator.st_mode) && locator.st_uid == ::geteuid() && !(locator.st_mode & 0077) &&
+            farm_metadata_detail::present(binding)) {
+            farm::inventory_detail::RootHandle root(path), records(metadata);
+            farm_metadata_detail::private_directory(root, records);
+            return farm_metadata_detail::read_bound_identity(root, binding, binding);
+        }
 #endif
-    value << ':' << uint64_t(info.st_ino);
-    return value.str();
+    }
+    return farm_metadata_detail::native_directory_identity(path);
 }
 
 inline bool farming_mount_within(std::filesystem::path const& mount, std::filesystem::path const& root)
@@ -770,49 +761,6 @@ struct FarmingDestinationDiscovery
     std::vector<std::pair<std::filesystem::path, std::string>> skipped;
 };
 
-inline constexpr size_t farming_mount_record_bytes = 65536;
-template<typename Visit>
-inline void visit_farming_mounts(std::istream& mounts, Visit visit, std::function<void()> const& check = {})
-{
-    auto decode = [](std::string const& mount)
-    {
-        std::string decoded;
-        for (size_t i = 0; i < mount.size(); ++i)
-        {
-            if (mount[i] == '\\' && i + 3 < mount.size() &&
-                mount[i + 1] >= '0' && mount[i + 1] <= '7' && mount[i + 2] >= '0' && mount[i + 2] <= '7' &&
-                mount[i + 3] >= '0' && mount[i + 3] <= '7')
-            {
-                decoded.push_back(char((mount[i + 1] - '0') * 64 + (mount[i + 2] - '0') * 8 + mount[i + 3] - '0'));
-                i += 3;
-            }
-            else decoded.push_back(mount[i]);
-        }
-        return file_io::native_path(decoded);
-    };
-    // The identifying fields include two octal-escaped Linux paths. The
-    // trailing filesystem-specific options can be much larger (e.g. overlay).
-    std::array<char, farming_mount_record_bytes> line;
-    while (mounts.good())
-    {
-        if (check) check();
-        mounts.getline(line.data(), line.size());
-        if (!mounts.gcount()) break;
-        bool continued = mounts.fail() && !mounts.eof() && !mounts.bad();
-        std::istringstream row(line.data());
-        uint64_t id, parent; std::string device, root, mount, options;
-        require(bool(row >> id >> parent >> device >> root >> mount >> options) && !(continued && row.eof()),
-            "cannot parse mounted filesystem list");
-        visit(id, parent, device, decode(root), decode(mount), options);
-        while (continued)
-        {
-            if (check) check();
-            mounts.clear(); mounts.getline(line.data(), line.size());
-            continued = mounts.fail() && !mounts.eof() && !mounts.bad();
-        }
-    }
-    require(mounts.eof() && !mounts.bad(), "cannot read mounted filesystem list");
-}
 inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& mounts,
     std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr)
 {
@@ -839,11 +787,7 @@ class FarmingPathExclusions
     std::set<Location> protected_;
     static Location location(Mount const& mount, Path const& path)
     {
-        require(farming_mount_within(path, mount.point), "farm mount changed while checking exclusions");
-        auto const suffix = path.lexically_relative(mount.point);
-        auto root = suffix == "." ? mount.root : mount.root / suffix;
-        if (root != root.root_path() && root.filename().empty()) root = root.parent_path();
-        return {mount.device, std::move(root)};
+        return {mount.device, farming_path_on_mount(path, mount.point, mount.root)};
     }
     Location location(Path const& path) const
     {
@@ -854,17 +798,9 @@ class FarmingPathExclusions
             if (fd >= 0)
             {
                 struct Close { int fd; ~Close() { ::close(fd); } } close{fd};
-                std::ifstream info("/proc/self/fdinfo/" + std::to_string(fd));
-                for (std::string field; info >> field;)
-                {
-                    if (field == "mnt_id:")
-                    {
-                        uint64_t id; require(bool(info >> id) && mounts_.contains(id), "farm mount changed while checking exclusions");
-                        return location(mounts_.at(id), path);
-                    }
-                    info.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-                }
-                throw std::runtime_error("cannot identify farm mount while checking exclusions");
+                auto const id = farming_mount_id(fd);
+                require(id && mounts_.contains(*id), "cannot identify farm mount while checking exclusions");
+                return location(mounts_.at(*id), path);
             }
             require((errno == ENOENT || errno == ENOTDIR) && parent != parent.root_path(), "cannot inspect path for farm exclusions");
         }
@@ -984,11 +920,21 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
         struct statfs filesystem{};
         if (::statfs(path.c_str(), &filesystem)) { skip("cannot inspect mounted filesystem"); continue; }
         if (ram_backed_filesystem(uint64_t(filesystem.f_type))) { skip("RAM-backed filesystem"); continue; }
-        // These are suggestions for persistent local plot storage. Explicit
-        // destinations still go through the normal filesystem validation.
-        if (unsigned(filesystem.f_type) != 0xef53u && unsigned(filesystem.f_type) != 0x58465342u &&
-            unsigned(filesystem.f_type) != 0x9123683eu && unsigned(filesystem.f_type) != 0x5346544eu)
-        { skip("unsupported filesystem for automatic discovery"); continue; }
+        // A block-backed mount can store plots independently of its format.
+        // Btrfs can report an anonymous device, and mounted shares need no
+        // local block device. Include shares when their scope was requested.
+        auto const type = uint32_t(filesystem.f_type);
+        file_io::Stat info{};
+        if (file_io::inspect_path(*canonical, &info)) { skip("cannot inspect mount device"); continue; }
+        auto const device = std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev));
+        std::error_code error;
+        bool const block = fs::exists(fs::path("/sys/dev/block") / device, error);
+        constexpr uint32_t ntfs_magic = 0x5346544e, zfs_magic = 0x2fc12fc1;
+        bool const local = type == EXT4_SUPER_MAGIC || type == XFS_SUPER_MAGIC || type == BTRFS_SUPER_MAGIC ||
+            type == ntfs_magic || type == zfs_magic || type == F2FS_SUPER_MAGIC ||
+            type == MSDOS_SUPER_MAGIC || type == file_io::exfat_magic;
+        if (!block && !local && !(scope && filesystem.f_blocks > 0))
+        { skip("storage backing could not be selected automatically. Specify its directory to use it"); continue; }
         if (::access(path.c_str(), W_OK | X_OK)) { skip("mount directory is not writable and searchable"); continue; }
         candidates.push_back(*canonical);
     }
@@ -1003,10 +949,8 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
     do
     {
         auto const kind = ::GetDriveTypeW(volume.data());
-        std::array<wchar_t, 32> filesystem{};
         DWORD flags = 0;
-        bool const inspected = ::GetVolumeInformationW(volume.data(), nullptr, 0, nullptr, nullptr, &flags,
-            filesystem.data(), DWORD(filesystem.size()));
+        bool const inspected = ::GetVolumeInformationW(volume.data(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0);
         DWORD length = 0;
         (void)::GetVolumePathNamesForVolumeNameW(volume.data(), nullptr, 0, &length);
         require(length <= 1024 * 1024, "mounted volume path list exceeds its bound");
@@ -1023,7 +967,6 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
             else if (kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE) reason = "unsupported drive type for automatic discovery";
             else if (!inspected) reason = "cannot inspect mounted filesystem";
             else if (flags & FILE_READ_ONLY_VOLUME) reason = "read-only volume";
-            else if (std::wstring_view(filesystem.data()) != L"NTFS") reason = "automatic discovery requires NTFS";
             if (!reason.empty()) result.skipped.emplace_back(*canonical, std::move(reason));
             else candidates.push_back(*canonical);
         }
@@ -1055,7 +998,8 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
 inline std::vector<std::filesystem::path> farming_destination_candidates(std::filesystem::path const& under = {})
 {
     auto result = farming_destination_discovery(under);
-    require(under.empty() || !result.selected.empty(), "no writable supported mounted storage at or below " + file_io::path_text(under));
+    require(under.empty() || !result.selected.empty(), "no eligible writable data volume is mounted at or below " +
+        file_io::path_text(under) + ". Supply a destination directory directly or use -v for discovery details");
     return std::move(result.selected);
 }
 

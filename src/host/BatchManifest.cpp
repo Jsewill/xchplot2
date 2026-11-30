@@ -390,8 +390,11 @@ void windows_names(fs::path const& directory, fs::path const& parent, std::map<s
     // new ones, so existing entries above always used the native lookup.
     std::random_device random;
     auto const probe = directory / ("xchplot2-names-" + std::to_string(random()) + "-" + std::to_string(random()));
-    create_private_directory(probe);
     auto const storage = private_storage_path(probe, true);
+    group_grow::farm::inventory_detail::Handle volume(io::open_file(directory, io::read_only | io::directory | io::no_follow, 0600, io::FileUse::ordinary));
+    if (persistent_file_acls(io::handle(volume.fd))) create_private_directory(probe);
+    else if (!::CreateDirectoryW(storage.c_str(), nullptr))
+        throw fs::filesystem_error("create batch filename comparison", probe, {int(::GetLastError()), std::system_category()});
     HANDLE pin = ::CreateFileW(storage.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
@@ -400,7 +403,7 @@ void windows_names(fs::path const& directory, fs::path const& parent, std::map<s
         throw fs::filesystem_error("open batch filename comparison directory", probe, {int(error), std::system_category()});
     }
     struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } guard{pin};
-    validate_private_file_handle(pin, true);
+    validate_private_file_handle(pin, true, false, OutputAccess::destination);
     auto const witness = windows_entry(probe);
     if (!witness) throw std::runtime_error("cannot identify batch filename comparison directory: " + io::path_text(probe));
     if (!*witness->cAlternateFileName) return;
@@ -415,13 +418,14 @@ void windows_names(fs::path const& directory, fs::path const& parent, std::map<s
     };
     check_short_names(parent, missing, [&](std::string const& name) {
         auto const file = probe / io::native_path(name);
-        Close temporary{create_private_file_handle(file, FILE_READ_ATTRIBUTES | DELETE, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE)};
+        Close temporary{create_storage_file_handle(file, FILE_READ_ATTRIBUTES | DELETE, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OutputAccess::destination)};
         auto const entry = windows_entry(file);
         if (!entry) throw std::runtime_error("cannot identify batch filename comparison: " + io::path_text(file));
         return io::path_text(entry->cAlternateFileName);
     }, [&](std::string const& name) {
-        markers.push_back(create_private_file_handle(probe / io::native_path(name), FILE_READ_ATTRIBUTES | DELETE,
-            CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE));
+        markers.push_back(create_storage_file_handle(probe / io::native_path(name), FILE_READ_ATTRIBUTES | DELETE,
+            CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OutputAccess::destination));
         return lookup(name).value();
     }, lookup);
 }
@@ -449,7 +453,7 @@ void native_names(fs::path const& directory, fs::path const& parent, std::map<st
             }
         } else if (parent == directory && errno != ENOENT) throw fs::filesystem_error("inspect batch filename", directory / name, {errno, std::generic_category()});
         auto& key_name = missing[name]; key_name = name;
-        if ((fat || opaque) && name.ends_with('.')) probe = true;
+        if (name.ends_with('.')) probe = true;
         if (ascii(name)) {
             for (char& c : key_name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
             if (!folded) {
@@ -527,7 +531,8 @@ void native_names(fs::path const& directory, fs::path const& parent, std::map<st
             // occupied ordinal or a hashed tail may still depend on history
             // that this driver cannot enumerate in a comparison directory.
             for (auto const& [name, key] : missing) if (name.find('~') != name.npos && key == name && possible->includes(name))
-                throw std::invalid_argument("cannot exclude a generated batch short name on this filesystem: " + io::path_text(parent / name));
+                throw std::invalid_argument("the destination does not expose its generated short names. "
+                    "Choose a filename without '~' for " + io::path_text(parent / name));
         }
     });
     for (auto& [name, key] : missing) names.at(name) = std::move(key);
@@ -574,7 +579,11 @@ struct BatchPathNames {
                 auto& result = scopes[{uint64_t(info.st_dev), uint64_t(info.st_ino), 0}];
                 result.folded = folded.value_or(false);
                 result.fat = type == MSDOS_SUPER_MAGIC;
-                result.opaque = !result.fat && group_grow::farm_metadata_detail::may_have_short_names(type);
+                // exFAT stores a single long filename. OverlayFS uses ordinary
+                // or Unicode-casefolded lookups for new entries. Both can still
+                // need the native case and trailing-dot comparisons above.
+                result.opaque = !result.fat && type != io::exfat_magic && type != OVERLAYFS_SUPER_MAGIC &&
+                    group_grow::farm_metadata_detail::may_have_short_names(type);
 #else
             {
                 HANDLE const file = ::CreateFileW(private_storage_path(parent, true).c_str(), FILE_READ_ATTRIBUTES,
@@ -824,7 +833,7 @@ bool parse_hex_array32(std::string const& s, std::array<uint8_t, 32>& out)
 
 using ManifestHandle = group_grow::farm::inventory_detail::Handle;
 
-ManifestHandle open_owned_manifest(fs::path const& path)
+ManifestHandle open_owned_manifest(fs::path const& path, bool require_private = false)
 {
     auto fail = [&] { throw std::runtime_error("cannot open manifest: " + io::path_text(path)); };
 #ifdef _WIN32
@@ -873,9 +882,13 @@ ManifestHandle open_owned_manifest(fs::path const& path)
 #endif
     io::Stat actual{};
     if (io::inspect_fd(held.fd, &actual, io::FileUse::ordinary) || !io::is_regular(actual.st_mode)) fail();
-#ifndef _WIN32
+#ifdef _WIN32
+    if (require_private) validate_private_file_handle(io::handle(held.fd), false);
+#else
     if (actual.st_uid != ::geteuid()) return {};
     if (!io::same_file(entry, actual)) fail();
+    if (require_private && (actual.st_mode & 0077))
+        throw PrivateStorageUnavailable("existing private job manifest is accessible to other users: " + io::path_text(path));
 #endif
     return held;
 }
@@ -997,6 +1010,16 @@ std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, s
     return read_manifest(in, io::path_text(path), nullptr, &seed_owner);
 }
 
+std::filesystem::path private_plot_job_directory(std::filesystem::path const& destination, bool create)
+{
+    // A path hash only indexes candidates. The reader independently verifies
+    // every saved row's full output directory, input parameters and plot ID.
+    auto const resolved = io::path_text(io::resolved_path(destination));
+    uint64_t scope = 14695981039346656037ull;
+    for (unsigned char byte : resolved) { scope ^= byte; scope *= 1099511628211ull; }
+    return group_grow::farm_metadata_detail::account_state_directory(fs::path("plot-jobs") / std::to_string(scope), create);
+}
+
 void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries, std::optional<std::string> const& seed_owner)
 {
     if (entries.empty()) throw std::invalid_argument("cannot save an empty plot job");
@@ -1035,7 +1058,7 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     auto const storage = private_storage_path(name);
     bool existing = fs::is_regular_file(storage);
     if (!existing) {
-        PlotOutputTemp temporary(name);
+        PlotOutputTemp temporary(name, OutputAccess::private_record);
         auto const text = data.str();
         if (std::fwrite(text.data(), 1, text.size(), temporary.file) != text.size())
             throw std::runtime_error("cannot write manifest: " + path);
@@ -1045,11 +1068,9 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
 #ifdef _WIN32
         try { move_private_path(io::native_path(temporary.path), name, false); temporary.renamed = true; }
         catch (fs::filesystem_error const& error) { ec = error.code(); }
-#elif defined(__linux__) || defined(__APPLE__)
-        if (io::rename_file(temporary.path, path, false)) ec = {errno, std::generic_category()};
-        else temporary.renamed = true;
 #else
-        fs::create_hard_link(io::native_path(temporary.path), name, ec);
+        if (io::publish_temporary_file(io::native_path(temporary.path), name)) ec = {errno, std::generic_category()};
+        else temporary.renamed = true;
 #endif
         if (ec && ec != std::errc::file_exists) throw fs::filesystem_error("publish job manifest", name, ec);
         existing = bool(ec);
@@ -1057,7 +1078,10 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     if (existing) {
         bool saved_job = false;
         std::optional<std::string> saved_owner;
-        bool const identical = fs::is_regular_file(storage) && parse_manifest(path, &saved_job, &saved_owner) == entries && saved_job;
+        auto file = open_owned_manifest(name, true);
+        if (file.fd < 0) throw std::runtime_error("existing job manifest belongs to another user: " + path);
+        ManifestInput buffer(file.fd); std::istream input(&buffer);
+        bool const identical = read_manifest(input, path, &saved_job, &saved_owner) == entries && saved_job;
         // A matching legacy job already contains the exact local identities.
         // Reusing it retains the original manifest bytes and provenance.
         bool const same_scope = saved_owner == seed_owner || (!saved_owner && seed_owner && seed_owner->empty());

@@ -123,8 +123,9 @@ inline int capture_durable_identity(int fd, DurableIdentity* out)
     result.handle_type = uint32_t(handle->handle_type);
     result.object = identity_hex({handle->f_handle, handle->handle_bytes});
 #elif defined(_WIN32)
-    // inspect_fd above enforces local NTFS and rejects reparse points and
-    // unsupported native attributes before either identity can be captured.
+    // Group transport can also open other providers. Only a local NTFS
+    // object can acquire the existing persistent NTFS identity scheme.
+    if (!ntfs(handle(fd))) return -1;
     FILE_ID_INFO native{};
     if (!::GetFileInformationByHandleEx(handle(fd), FileIdInfo, &native, sizeof(native))) return failed();
     std::wstring path(32768, L'\0');

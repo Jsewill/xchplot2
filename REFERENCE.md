@@ -51,17 +51,21 @@ On a host that is short of RAM for the tier its GPU lands on, add
 (`--max-host-ram` to bound it explicitly, `--no-auto-spill` to turn it
 off) — see [Host RAM and disk-offload](#host-ram-and-disk-offload).
 
-Before plotting starts, `plot` saves the prepared identities and keys in an
-`xchplot2-job-*.tsv` manifest in the output directory. Use `--manifest FILE`
-to choose its location. Each new job keeps its own manifest; another job
-cannot overwrite it. Manifests contain private plot keys and are created
-with owner-only permissions on Linux and protected owner-only ACLs on Windows.
+Before plotting starts, `plot` saves the prepared identities and private keys
+in an owner-only `xchplot2-job-*.tsv` manifest. It normally lives in the
+output directory. If that filesystem cannot protect the manifest, xchplot2
+prints its path under `$XDG_STATE_HOME/xchplot2/plot-jobs` on Linux
+(default `~/.local/state/xchplot2/plot-jobs`) or
+`%LOCALAPPDATA%\xchplot2\plot-jobs` on Windows. Each job keeps its own
+manifest. Use `--manifest FILE` to choose a location that supports private
+files.
 If plotting is interrupted while preparing identities, rerun the original
 command. Once the complete manifest has been saved, use `--resume`.
 
 Repeat the same `plot` command with `-r`/`--resume` (or `--skip-existing`) to
 recover its saved job, including when no `--seed` was supplied. In a shared
-output directory, automatic resume reads only the current user's manifests.
+output directory, automatic resume checks the current user's saved manifests
+in that directory and in account storage.
 If several saved jobs match, select one with `--manifest FILE`. The original keys,
 plot parameters, count, and output directory must match. The saved job selects
 its plotting engine even if the machine's compute enrollment has changed.
@@ -224,7 +228,9 @@ When a working name exceeds the filesystem's component limit, xchplot2
 keeps it under `.xchplot2-work-<owner>/<requested filename>/` on the same
 destination. `<owner>` is the account's numeric user ID on Linux or security
 identifier on Windows. In a shared destination, other accounts can look up
-reserved filenames while each checkpoint remains private to its owner.
+reserved filenames. Working plot data uses the destination's permissions on
+FAT and exFAT. Job records that require private access stay in the account's
+private state directory when the destination cannot protect them.
 Linux directories with case folding enabled also use this layout so alternate
 spellings find the same checkpoint during construction. Older jobs resume in
 `.xchplot2-work/`.
@@ -232,8 +238,12 @@ If that directory belongs to another account and a new plot could use the
 same checkpoint, have its owner check the saved job before continuing.
 An older sibling checkpoint whose name exceeds the limit under an alternate
 spelling can require the original name from the manifest. When the group is
-complete, xchplot2 renames it to the requested name without copying the data
-or replacing an occupied file.
+complete, xchplot2 publishes the requested name without copying the data or
+replacing an occupied file. On Linux filesystems without exclusive rename,
+group publication uses a hard link and a user extended attribute to recover
+the move after interruption. Use an owner-controlled or sticky output
+directory on such mounts. If the mount lacks these features, choose another
+destination before constructing the group.
 `grow` also removes the final name while extending a file.
 Resume interrupted growth with `grow` on the original final path. Use the
 saved `fill` job to change its reserved outputs. Independent plot filenames
@@ -306,10 +316,14 @@ the old file.
 ## Grouped plotting and drive filling
 
 These commands are included in normal Linux Cargo, CMake and container builds,
-and in experimental native Windows CMake builds. Windows grouped construction
-requires local NTFS volumes with ordinary, uncompressed, unencrypted files;
-ReFS, network volumes and sparse files are rejected. Native Windows support
-remains experimental; see the [platform limitations](INSTALL.md#windows).
+and in experimental native Windows CMake builds. Group construction needs
+ordinary, uncompressed, unencrypted files, consistent file identifiers,
+shared locking, and durable publication. FAT32 limits each output file to
+4 GiB minus one byte. On ReFS, each 64-bit word of the native file identifier
+must fit 32 bits for grouped checkpoints. For a larger identifier, choose
+another directory or volume for construction. Windows network shares must
+support native file identity, byte-range locks and write-through renames.
+See the [Windows installation guide](INSTALL.md#windows).
 Windows retains compact retirement records beside completed external jobs
 for recovery. Keep them with the output until recovery is no longer needed.
 Unknown disk topology is scheduled conservatively. Windows NVMe destinations
@@ -453,9 +467,14 @@ algorithm and representation checks. Legacy plans and checkpoints retain their
 original-build requirement.
 
 With no directories, `plan` lists candidate mounted data volumes with available
-space and detected media type. It excludes system mounts, RAM filesystems,
-read-only volumes and unsupported filesystems. These are suggestions; select
-the intended directories explicitly before filling them.
+space and detected media type. Discovery skips system, RAM-backed and
+read-only mounts. On Linux it recognizes block-backed mounts regardless
+of format. Use `--discover-drives DIR` to include other writable mounts
+that report capacity, including network shares beneath a directory. You can supply a writable
+destination directly even when it does not appear in automatic discovery.
+The planner sizes each group to its destination’s file-size limit, including
+when you supply a higher `--group-members` limit. On FAT32 an individual file
+can hold up to 4 GiB minus one byte. Other destinations keep their own limits.
 Ordinary `plan` and `fill` accept up to 1,024 destination directories in one
 job. Positional paths and nonempty entries from all path lists share that
 limit. Drive and configuration discovery also limit the combined selection
@@ -501,9 +520,18 @@ per filesystem; `--leave-free SIZE` leaves space free (default 64 MiB).
 `--headroom-bytes` remains an alias.
 Sizes accept bytes or suffixes such as `512M` and `14G`.
 
-New jobs keep a private, checksummed `.xchplot2/grow-farm.plan` in every member
-directory with the seed, farmer/pool identity, complete destination list, limits
-and farming profile. Each copy describes the whole job. New jobs store shared
+New jobs keep a private, checksummed `grow-farm.plan` for every member
+directory. Each copy contains the seed, farmer and pool identity, destination
+list, limits and farming profile. On a destination that supports owner-only
+files and atomic rename without replacement, its usual path is
+`.xchplot2/grow-farm.plan`. Other destinations store a small `.xchplot2` locator next to the
+plots. Its matching protected records live under the current account’s
+`xchplot2/farms` state directory. Keep both the locator and the private
+account records when backing up a farm. On Linux, the account state directory
+can be selected with `XDG_STATE_HOME` and must support private files and
+atomic rename without replacement. A destination without exclusive rename
+uses a regular-file hard link to publish its locator. Resume with the member directory or
+the saved plan path printed by `fill` using the account that owns it. New jobs store shared
 storage settings and the resolved farming configuration once within each copy; the
 capacity allowance includes recovery files and space for their replacements.
 Keep these files with the outputs; the seed derives private plot keys
@@ -617,8 +645,8 @@ All original destinations must be available for expansion. A new revision is
 saved across the members before new plotting starts; interrupted publication
 is completed with ordinary `fill -r`.
 
-Use `--discover-drives DIR` to select writable supported local filesystems mounted
-at or below a directory, at any depth. The option is repeatable and combines
+Use `--discover-drives DIR` to select eligible writable mounts at or below
+a directory, at any depth. The option is repeatable and combines
 with explicit destinations or `--extend`. It reads the operating system's
 mount list; ordinary subdirectories are not treated as additional drives.
 Aliases of the same mounted directory are deduplicated. Shared filesystems
@@ -891,9 +919,9 @@ Incremental growth reads existing chunks during sizing and encoding. Separate
 requests for 73 and 74 each require a rewrite. `--batch-members` can also
 limit how many additions fit in one rewrite.
 Use `plot` to create a new named job, or `fill` to manage a directory layout.
-On Linux, in-place growth requires private data extents. Use
-`cp --reflink=never` when making a copy to grow on a filesystem that supports
-reflinks.
+On Linux, use `cp --reflink=never` when making a copy to grow. Growth refuses
+extents reported as shared. A filesystem that cannot report sharing needs
+enough free space to copy the existing file and keep its recovery workspace.
 
 If Chia's harvester loaded the file before growth, check the `group_size`
 for its filename with `chia rpc harvester get_plots`. The hardfork-testnet
@@ -949,6 +977,10 @@ admission and the resources it holds. Use `--construction incremental`,
 `staged`, `merged` or `external` to select a specific method.
 A fresh `--construction external` job needs `--temp-dir PATH` or permission
 to use destination scratch. Both `plan` and `fill --plan-only` check that choice.
+Incremental growth and external construction can reserve space with ordinary file
+writes when a filesystem lacks native preallocation. The additional writes can
+increase plotting time. If a forced merge cannot reserve its workspace, use
+`--construction incremental`.
 `--batch-members N` bounds construction batches independently of the
 final file membership. `--member-storage compact|raw` selects retained
 fragments; compact is the default.
@@ -2072,10 +2104,15 @@ unpublished stages. Only roots containing plot or opaque workloads enter
 source supervision. Empty replacement drives and scratch paths have their
 own resource mappings.
 Before claiming a source, the journal binds its parent and the private claim
-directory to their native filesystem and object identities. Retirement requires
-generation-bearing directory handles on Linux or local NTFS file IDs on
-Windows. Planning checks the selected source roots and parents for that
-support before saving a new migration. To retire a claimed source, the
+directory to their native filesystem and object identities. When persistent
+directory handles are unavailable, `fill --replot` creates private
+`.xchplot2-retire-*` markers in the source parent, the claim directory and
+its removal workspace. Keep these markers with their original directories
+when reconnecting storage or resuming a migration. The filesystem must
+support private directories, hard links, atomic moves and directory sync.
+If it cannot prepare the markers, the source remains at its original name.
+Use `fill` without `--replot` on a destination with free space to build new
+plots while retaining the originals. To retire a claimed source, the
 migration moves it into a private workspace and atomically replaces it with
 a marker bound to that source and job. It records a separate receipt after
 the pinned source reports zero remaining hard links. Resume can finish from
@@ -2943,7 +2980,10 @@ The saved setup is in `$XDG_CONFIG_HOME/xchplot2/compute`, falling back to
 `$HOME/.config/xchplot2/compute`; Windows instead defaults to
 `%LOCALAPPDATA%\xchplot2\compute` when `XDG_CONFIG_HOME` is unset.
 `compute ... --directory DIR` or plotting's
-`--compute-directory DIR` selects another setup. Preserve it for recovery:
+`--compute-directory DIR` selects another setup. Pool credentials and
+exported invitations require a location that enforces owner-only access.
+You can keep the default setup when your plot destination is a shared volume.
+Preserve the setup for recovery:
 the stable node identity scopes fixed seeds, so the same supplied seed on two
 enrolled plotting machines creates different plot identities. New scoped
 plot manifests record their storage owner so `plot --resume` can check a
@@ -3590,9 +3630,9 @@ Notes:
   tables go as file-backed mappings instead: those bytes leave the
   dangerous class but stay resident until the kernel needs them back, so
   they still show in RSS. Where the two differ, the log reports both.
-- Linux unlinks temporary files at creation. Windows opens them with
-  delete-on-close. Filesystems that support preallocation can report an
-  out-of-space error when the table is created.
+- Linux unlinks temporary files at creation. Windows uses delete-on-close.
+  Streamed writes can grow the file on filesystems without preallocation.
+  Mapped scratch needs a filesystem that can back the writable range.
 
 ## Lower-level subcommands
 

@@ -8907,7 +8907,9 @@ int main(int argc, char** argv) try
     external_batch_selection();
     phase_worker_demand();
     replot_diagnostics();
-    require(filesystem_file_bound(0xef53, 4096) == uint64_t(UINT32_MAX) * 4096 &&
+    require(filesystem_file_bound(0x4d44, 32768) == UINT32_MAX &&
+        filesystem_file_bound(0x2011bab0, 32768) == uint64_t(INT64_MAX) &&
+        filesystem_file_bound(0xef53, 4096) == uint64_t(UINT32_MAX) * 4096 &&
         filesystem_file_bound(0x9123683e, 4096) == uint64_t(INT64_MAX), "filesystem file-size admission differs");
     auto name = (fs::temp_directory_path() / "xchplot2-merge-XXXXXX").string();
     require(::mkdtemp(name.data()), "cannot create merge test directory");

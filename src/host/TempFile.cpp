@@ -2,6 +2,7 @@
 // TempFile.cpp — see header for design.
 
 #include "host/TempFile.hpp"
+#include "host/FileReservation.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -237,15 +238,23 @@ std::uint64_t TempFile::free_space(std::string const& dir)
 
 void TempFile::preallocate(std::uint64_t bytes)
 {
-    if (bytes == 0 || fd_ < 0) return;
+    (void)try_preallocate(bytes);
+}
+
+bool TempFile::try_preallocate(std::uint64_t bytes)
+{
+    if (bytes == 0 || fd_ < 0) return true;
 #if defined(_WIN32)
     if (bytes > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()))
         throw std::runtime_error("TempFile::preallocate: size exceeds the file offset range");
     HANDLE const file = reinterpret_cast<HANDLE>(::_get_osfhandle(fd_));
     FILE_STANDARD_INFO current{};
-    if (!::GetFileInformationByHandleEx(file, FileStandardInfo, &current, sizeof(current)))
-        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
-                               "TempFile::preallocate: " + path_);
+    auto unavailable = [&] {
+        auto const error = ::GetLastError();
+        if (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION || error == ERROR_INVALID_PARAMETER) return false;
+        throw std::system_error(static_cast<int>(error), std::system_category(), "reserve spill file " + path_);
+    };
+    if (!::GetFileInformationByHandleEx(file, FileStandardInfo, &current, sizeof(current))) return unavailable();
     // FileAllocationInfo can truncate EOF. Reservation must preserve existing data.
     FILE_ALLOCATION_INFO allocation{};
     allocation.AllocationSize.QuadPart = std::max({static_cast<LONGLONG>(bytes),
@@ -254,15 +263,19 @@ void TempFile::preallocate(std::uint64_t bytes)
     end.EndOfFile.QuadPart = std::max(static_cast<LONGLONG>(bytes), current.EndOfFile.QuadPart);
     if (!::SetFileInformationByHandle(file, FileAllocationInfo, &allocation, sizeof(allocation))
         || !::SetFileInformationByHandle(file, FileEndOfFileInfo, &end, sizeof(end)))
-        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(),
-                               "TempFile::preallocate(" + std::to_string(bytes) + "): " + path_);
+        return unavailable();
+    return true;
 #elif defined(__linux__)
-    if (::fallocate(fd_, 0, 0, static_cast<off_t>(bytes)) == 0) return;
+    if (bytes > std::uint64_t(std::numeric_limits<off_t>::max()))
+        throw std::system_error(EFBIG, std::generic_category(), "reserve spill file " + path_);
+    int status;
+    do { status = ::fallocate(fd_, 0, 0, static_cast<off_t>(bytes)); } while (status && errno == EINTR);
+    if (!status) return true;
     int const e = errno;
     // Not every filesystem implements it (network mounts, some FUSE, older
     // kernels). That is not an error — the file just grows on demand as it
     // always did, so degrade quietly rather than refusing to spill.
-    if (e == EOPNOTSUPP || e == ENOSYS || e == EINVAL) return;
+    if (unsupported_reservation(e)) return false;
     throw std::runtime_error(
         "TempFile::preallocate(" + std::to_string(bytes) + ") failed on " +
         path_ + ": " + std::strerror(e) +
@@ -271,7 +284,7 @@ void TempFile::preallocate(std::uint64_t bytes)
               "to a directory on a filesystem with more free space."
             : ""));
 #else
-    (void)bytes;   // no portable non-zeroing preallocation; grow on demand
+    return false;
 #endif
 }
 
@@ -282,39 +295,38 @@ void* TempFile::map(std::size_t bytes)
             "TempFile::map: already mapped (one mapping per TempFile)");
     }
     if (bytes == 0) return nullptr;
-    // Reserve the blocks before mapping. ftruncate alone gives a SPARSE file,
-    // and writing to a mapped page that the filesystem then cannot back
-    // raises SIGBUS — a bare crash, mid-plot, with nothing in the log to say
-    // the disk filled up. Reserving up front turns that into a plain ENOSPC
-    // error here, before the mapping exists. Quietly does nothing where
-    // fallocate is unsupported, which is the old (sparse) behaviour.
-    preallocate(bytes);
+    // A sparse extension can SIGBUS on the first store after the disk fills.
+    // Reserve the mapping before use, preserving data beyond a shorter view.
+    std::string const context = "map " + std::to_string(bytes) + " spill bytes on " + path_;
+    if (!try_preallocate(bytes)) {
+        try {
+            if (!reserve_private_file(fd_, bytes, [this](auto offset, auto data, auto size) { pwrite_at(offset, data, size); }))
+                throw std::runtime_error("filesystem could not confirm the reserved blocks");
+        } catch (std::exception const& error) {
+            throw std::runtime_error(context + ": " + error.what() + ". Select a --temp-dir with allocatable disk space");
+        }
+    }
+    auto mapping_error = [&](std::error_code error, bool unsupported) {
+        return std::system_error(error, context + (unsupported ? ". Select a --temp-dir that supports writable file mapping" : ""));
+    };
 #ifdef _WIN32
     HANDLE const file = reinterpret_cast<HANDLE>(::_get_osfhandle(fd_));
     HANDLE const mapping = ::CreateFileMappingW(file, nullptr, PAGE_READWRITE,
         static_cast<DWORD>(std::uint64_t(bytes) >> 32), static_cast<DWORD>(bytes), nullptr);
-    if (!mapping)
-        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "TempFile::map");
+    auto win_error = [&](DWORD error) {
+        return mapping_error({int(error), std::system_category()}, error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION);
+    };
+    if (!mapping) throw win_error(::GetLastError());
     void* p = ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
     DWORD const error = ::GetLastError();
     ::CloseHandle(mapping); // the view retains the mapping until unmap()
-    if (!p) throw std::system_error(static_cast<int>(error), std::system_category(), "TempFile::map");
+    if (!p) throw win_error(error);
 #else
-    // Size the file so the whole mapping is backed — touching a mapped
-    // page past EOF would raise SIGBUS otherwise.
-    if (::ftruncate(fd_, static_cast<off_t>(bytes)) != 0) {
-        int const e = errno;
-        throw std::runtime_error(
-            "TempFile::ftruncate(" + std::to_string(bytes) + ") failed: " +
-            std::strerror(e));
-    }
     void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
                      MAP_SHARED, fd_, 0);
     if (p == MAP_FAILED) {
         int const e = errno;
-        throw std::runtime_error(
-            "TempFile::mmap(" + std::to_string(bytes) + ") failed: " +
-            std::strerror(e));
+        throw mapping_error({e, std::generic_category()}, e == ENODEV || e == EOPNOTSUPP || e == ENOSYS);
     }
 #endif
     map_       = p;

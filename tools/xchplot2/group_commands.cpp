@@ -70,7 +70,7 @@ void command_help_all(std::string_view command)
     if (command != "grow") std::cout <<
         "  --paths-from FILE        literal destination paths, one per line; - reads stdin\n"
         "  --paths0-from FILE       NUL-delimited destination paths; - reads stdin\n"
-        "  --discover-drives DIR    select supported mounted storage at or below DIR; repeatable\n"
+        "  --discover-drives DIR    select writable data volumes mounted at or below DIR; repeatable\n"
         "  --mounts-under DIR       alias for --discover-drives\n"
         "  --discover-farm          merge plot directories from configured Chia-family readers\n"
         "  --farm-config PATH...    additional reader roots or config.yaml files\n"
@@ -309,7 +309,7 @@ void command_help(std::string_view command, bool all)
 #endif
     std::cout <<
         "  --harvester local|FILE    use this harvester or a profile from another machine\n"
-        "  --discover-drives DIR    select supported mounted storage at or below DIR, at any depth\n"
+        "  --discover-drives DIR    select writable data volumes mounted at or below DIR, at any depth\n"
         "  --discover-farm          include configured farm directories; automatic with a fresh --replot scan\n"
         "  --farm-config PATH...    additional Chia-family reader roots or config.yaml files\n"
         "  --exclude-destination DIR...  protect paths from output, scratch and retirement\n"

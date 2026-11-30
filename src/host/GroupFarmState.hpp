@@ -696,11 +696,21 @@ inline std::filesystem::path stage_farming_state(std::filesystem::path const& pa
     contents += digest + '\n';
     return stage_farming_state(path, contents);
 }
+inline void rename_farming_record(std::filesystem::path const& pending, std::filesystem::path const& path, bool replace)
+{
+    if (!file_io::rename_file(pending, path, replace)) return;
+    int const error = errno;
+    if (!replace && (error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP))
+        throw std::filesystem::filesystem_error("this saved farming journal needs atomic exclusive rename; "
+            "preserve the plan and its .next files and restore its record filesystem with exclusive rename support", path,
+            {error, std::generic_category()});
+    throw std::filesystem::filesystem_error("publish farming record", path, {error, std::generic_category()});
+}
 inline void publish_farming_state(std::filesystem::path const& pending, std::filesystem::path const& path, bool replace)
 {
     // The controller holds all member directory locks, checks the parent
     // revision, and stages every copy before replacing any published copy.
-    require(!file_io::rename_file(pending, path, replace), "cannot publish farming plan");
+    rename_farming_record(pending, path, replace);
     stream_state::sync_path(path.parent_path(), true);
     grow_failpoint("farm-plan-published");
 }

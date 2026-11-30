@@ -8,25 +8,38 @@
 
 namespace pos2gpu {
 
-// Plot files and their job manifests both publish a flushed, owner-only
-// sibling. Its name must fit even when the destination uses a full component.
+// Publish from an exclusive sibling, including when the final name fills a component.
+// Check the actual permissions before writing material from a private job.
 struct PlotOutputTemp {
     std::string path;
     std::FILE* file = nullptr;
     bool renamed = false;
 
-    explicit PlotOutputTemp(std::filesystem::path const& destination) {
+    PlotOutputTemp(std::filesystem::path const& destination, OutputAccess permissions) {
         using namespace group_grow::file_io;
         // The exclusive temporary name can never be the requested destination.
         auto const pattern = destination.filename().native().starts_with('.') ?
             "plot.partial.XXXXXX" : ".partial.XXXXXX";
         path = path_text(destination.parent_path() / pattern);
 #ifdef _WIN32
-        int const fd = create_private_temp(path);
+        int const fd = create_storage_temp(path, 0, permissions);
 #else
         int const fd = ::mkstemp(path.data());
 #endif
         if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary file for " + path_text(destination));
+#ifndef _WIN32
+        if (permissions == OutputAccess::private_record) {
+            struct stat actual{};
+            int const observed = ::fstat(fd, &actual);
+            int const error = errno;
+            if (observed || actual.st_uid != ::geteuid() || (actual.st_mode & 0077)) {
+                close_file(fd);
+                remove();
+                if (observed) throw std::system_error(error, std::generic_category(), "inspect private file " + path);
+                throw PrivateStorageUnavailable("this filesystem cannot protect private records with owner-only permissions");
+            }
+        }
+#endif
 #ifdef _WIN32
         file = ::_fdopen(fd, "wb");
 #else
@@ -55,7 +68,7 @@ struct PlotOutputTemp {
         int const result = ::_commit(fd);
 #else
         int const fd = ::fileno(file);
-        int const result = ::fsync(fd);
+        int const result = io::flush(fd, io::FileUse::ordinary);
 #endif
         if (result) throw std::system_error(errno, std::generic_category(), "sync " + path);
 #ifdef _WIN32

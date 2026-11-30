@@ -4,6 +4,7 @@
 #pragma once
 #include "host/GroupFarmInventory.hpp"
 #include "host/GroupFarmMigration.hpp"
+#include "host/Random.hpp"
 #ifdef _WIN32
 #include <winternl.h>
 #endif
@@ -108,12 +109,117 @@ inline void rename_claim(int fd, int directory, std::string const& name, bool re
 #if defined(__linux__) || defined(_WIN32)
 namespace retirement_detail
 {
-inline file_io::DurableIdentity directory_identity(int fd)
+inline std::optional<file_io::DurableIdentity> directory_identity(int fd)
 {
     file_io::DurableIdentity identity;
-    inventory_detail::require(!file_io::capture_durable_identity(fd, &identity),
-        "cannot establish a persistent native identity for the retirement directories");
-    return identity;
+    if (!file_io::capture_durable_identity(fd, &identity)) return identity;
+    int const error = errno;
+    if (error == ENOTSUP || error == ENOSYS || error == ENOTTY || error == EINVAL ||
+        error == EACCES || error == EPERM) return {};
+    throw std::system_error(error, std::generic_category(), "inspect native retirement directory identity");
+}
+inline void sync_directory(int fd, std::filesystem::path const& path, char const* description);
+inline std::filesystem::path pinned_directory(int fd)
+{
+#ifdef _WIN32
+    return handle_path(fd);
+#else
+    // The final component of no-follow directory opens must be a directory.
+    return std::filesystem::path("/proc/self/fd") / std::to_string(fd) / ".";
+#endif
+}
+inline std::string marker_object(file_io::Stat const& value)
+{
+    std::ostringstream out; out << uint64_t(value.st_dev) << ' ' << uint64_t(value.st_ino);
+#ifdef _WIN32
+    inventory_detail::require(value.st_ino || value.st_ino_high, "filesystem supplied no retirement object identifier");
+    out << ' ' << value.st_ino_high;
+#else
+    inventory_detail::require(value.st_ino, "filesystem supplied no retirement object identifier");
+#endif
+    return out.str() + '\n';
+}
+inline void install_directory_marker(int claims, std::filesystem::path const& record)
+{
+    std::array<uint8_t, 32> random{};
+    pos2gpu::read_random_bytes(random.data(), random.size());
+    auto const nonce = group_tools::hex(random);
+    auto const staging = pinned_directory(claims) / ("binding-" + nonce);
+    inventory_detail::Handle temporary(file_io::open_file(staging, file_io::create | file_io::exclusive |
+        file_io::read_write | file_io::no_follow | file_io::close_on_exec));
+    try
+    {
+        // Record the ID before the move. A provider that changes it on
+        // rename cannot recover a reviewed file by its saved native identity.
+        auto const text = marker_object(inventory_detail::stat(temporary)) + nonce;
+        size_t offset = 0;
+        while (offset < text.size())
+        {
+            auto const count = file_io::write_at(temporary.fd, text.data() + offset, text.size() - offset, offset);
+            if (count < 0 && errno == EINTR) continue;
+            inventory_detail::require(count > 0, "cannot write private retirement directory marker"); offset += size_t(count);
+        }
+        file_io::sync_and_close(std::exchange(temporary.fd, -1), staging, "private retirement directory marker");
+        if (!file_io::rename_file(staging, record, false)) return;
+        if (errno != EEXIST) throw std::filesystem::filesystem_error("publish private retirement directory marker", record, {errno, std::generic_category()});
+        if (file_io::unlink_file(staging)) throw std::filesystem::filesystem_error("remove prepared directory marker", staging, {errno, std::generic_category()});
+    }
+    catch (...)
+    {
+        (void)file_io::unlink_file(staging);
+        throw;
+    }
+}
+
+// An immutable nonce belongs to a private child of the actual directory.
+// The child's own change time also binds it to its parent: moving the child
+// itself changes that stamp. Moving the whole plot directory leaves it intact.
+inline void write_directory_marker(std::ostream& out, inventory_detail::Handle const& owner,
+    std::filesystem::path const& path, std::string const& name, int claims, bool install)
+{
+    if (!install) inventory_detail::require(exists(owner.fd, name),
+        "retirement directory marker is missing from " + file_io::path_text(path) + ". Restore the original directory with its marker and resume");
+    auto marker = private_directory(owner.fd, name, install);
+    auto const record = pinned_directory(marker.fd) / "identity";
+    // Prepare outside the marker. Only the winning rename changes its
+    // directory stamp, including during concurrent initial installation.
+    if (install && !exists(marker.fd, "identity")) install_directory_marker(claims, record);
+#ifdef _WIN32
+    inventory_detail::Handle token(file_io::open_file(record, file_io::read_only | file_io::close_on_exec | file_io::no_follow));
+#else
+    inventory_detail::Handle token(::openat(marker.fd, "identity", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+#endif
+    auto const file = inventory_detail::stat(token);
+    auto const identity = marker_object(file);
+    inventory_detail::require(file_io::is_regular(file.st_mode) && file.st_size == int64_t(identity.size() + 64),
+        "retirement directory marker changed. Restore its original private directory and resume");
+#ifdef _WIN32
+    pos2gpu::validate_private_file_handle(file_io::handle(token.fd), false);
+#else
+    inventory_detail::require(file.st_uid == ::geteuid() && !(file.st_mode & 0077), "retirement directory marker is not private");
+#endif
+    std::string contents(identity.size() + 64, '\0');
+    size_t offset = 0;
+    while (offset < contents.size())
+    {
+        auto const count = file_io::read_at(token.fd, contents.data() + offset, contents.size() - offset, offset);
+        if (count < 0 && errno == EINTR) continue;
+        inventory_detail::require(count > 0, "cannot read retirement directory marker"); offset += size_t(count);
+    }
+    inventory_detail::require(contents.starts_with(identity) && replot_digest(std::string_view(contents).substr(identity.size())),
+        "the retirement marker was copied, replaced, or its file identifier changed across rename. Keep the source plots on this filesystem");
+    if (install)
+    {
+        sync_directory(marker.fd, path / name, "private retirement directory marker");
+        sync_directory(owner.fd, path, "retirement directory marker entry");
+    }
+    auto const child = inventory_detail::stat(marker);
+    auto const current = private_directory(owner.fd, name, false);
+    file_io::Stat named{};
+    inventory_detail::require(file_io::same_file(child, inventory_detail::stat(current)) &&
+        !file_io::inspect_link(record, &named) && file_io::same_file(file, named), "retirement directory marker changed during inspection");
+    out << marker_object(inventory_detail::stat(owner)) << marker_object(child)
+        << child.st_ctim.tv_sec << ' ' << child.st_ctim.tv_nsec << ' ' << contents << '\n';
 }
 // Keep both namespaces pinned through their operations. A retry must match
 // the identities captured before the first rename, including after unlink.
@@ -121,6 +227,8 @@ struct Directories
 {
     InventoryRoot const& reviewed;
     std::string claim_directory, basename;
+    std::string marker_name, selected;
+    bool marked = false;
     inventory_detail::RootHandle root, parent;
     inventory_detail::Handle claims;
 
@@ -132,6 +240,7 @@ struct Directories
         inventory_detail::require(!inventory_detail::PrivateWorkPaths().source(parent.path / inventory_detail::relative(plot.relative_path).filename()),
             "a private workspace or retirement claim cannot be a migration source");
         claims = private_directory(root.handle.fd, claim_directory, create);
+        marker_name = replot_claim_directory(stream_state::digest("retirement directory marker " + job));
     }
     void recheck() const
     {
@@ -141,17 +250,59 @@ struct Directories
         inventory_detail::require(file_io::same_file(inventory_detail::stat(parent.handle), inventory_detail::stat(current.handle)) &&
             file_io::same_file(inventory_detail::stat(claims), inventory_detail::stat(directory)),
             "retirement source parent or private claim directory changed. Restore the original directories and resume");
+        if (marked) inventory_detail::require(marker_binding(false) == selected,
+            "retirement directory marker changed. Restore the original directories and resume");
     }
-    std::string binding() const
+    std::string native_binding() const
     {
         std::ostringstream out;
         for (auto fd : {parent.handle.fd, claims.fd})
-            write_replot_native_identity(out, directory_identity(fd));
+        {
+            auto identity = directory_identity(fd); if (!identity) return {};
+            write_replot_native_identity(out, *identity);
+        }
         return stream_state::digest(out.str());
     }
-    void matches(std::string const& saved) const
+    std::string marker_binding(bool install) const
     {
-        inventory_detail::require(replot_digest(saved) && binding() == saved,
+        auto const name = farm_metadata_detail::group_work_directory;
+        auto removal = private_directory(claims.fd, name, install);
+        auto const path = root.path / claim_directory;
+        std::ostringstream out; out << "retirement directory markers v1\n";
+        write_directory_marker(out, parent.handle, parent.path, marker_name, claims.fd, install);
+        write_directory_marker(out, claims, path, marker_name, claims.fd, install);
+        write_directory_marker(out, removal, path / name, marker_name, claims.fd, install);
+        return stream_state::digest(out.str());
+    }
+    void select(bool install)
+    {
+        if (!selected.empty()) return;
+        if (!exists(claims.fd, marker_name))
+        {
+            selected = native_binding();
+            if (!selected.empty() && (!install ||
+                directory_identity(private_directory(claims.fd, farm_metadata_detail::group_work_directory, true).fd))) return;
+        }
+        try { selected = marker_binding(install); }
+        catch (std::exception const& error)
+        {
+            if (!install) throw;
+            throw std::runtime_error("cannot prepare private retirement markers for " + file_io::path_text(parent.path) +
+                ". Check write permissions, free space and support for private files, hard links and directory sync, then resume: " + error.what());
+        }
+        marked = true;
+    }
+    void matches(std::string const& saved)
+    {
+        inventory_detail::require(replot_digest(saved), "invalid retirement directory binding");
+        selected = native_binding();
+        if (selected != saved)
+        {
+            inventory_detail::require(exists(claims.fd, marker_name),
+                "retirement source parent or private claim directory changed. Restore the original directories and resume");
+            selected = marker_binding(false); marked = true;
+        }
+        inventory_detail::require(selected == saved,
             "retirement source parent or private claim directory changed. Restore the original directories and resume");
         recheck();
     }
@@ -195,16 +346,22 @@ struct Removal
     std::filesystem::path path;
     inventory_detail::Handle directory;
     std::string slot, anchor, staged, observed;
-    Removal(Directories const& held, InventoryPlot const& plot, uint64_t source, bool create) :
+    Removal(Directories& held, InventoryPlot const& plot, uint64_t source, bool create) :
         path(held.root.path / held.claim_directory / farm_metadata_detail::group_work_directory), slot(replot_claim_name(source))
     {
         auto const name = farm_metadata_detail::group_work_directory;
         if (!create && !exists(held.claims.fd, name)) return;
         directory = private_directory(held.claims.fd, name, create);
-        file_io::DurableIdentity native;
-        inventory_detail::require(!file_io::capture_durable_identity(directory.fd, &native), "cannot bind private removal workspace");
-        std::ostringstream evidence; evidence << held.claim_directory << ' ' << slot << ' ' << held.binding() << ' ' << std::quoted(plot.relative_path);
-        write_replot_native_identity(evidence, native); inventory_detail::write_identity(evidence, plot.identity);
+        held.select(false);
+        std::ostringstream evidence; evidence << held.claim_directory << ' ' << slot << ' ' << held.selected << ' ' << std::quoted(plot.relative_path);
+        if (held.marked) evidence << "retirement directory markers v1\n";
+        else
+        {
+            auto identity = directory_identity(directory.fd);
+            inventory_detail::require(identity.has_value(), "restore native object-handle access to the original private removal workspace and resume");
+            write_replot_native_identity(evidence, *identity);
+        }
+        inventory_detail::write_identity(evidence, plot.identity);
         auto const digest = stream_state::digest(evidence.str());
         // A legacy receipt at the slot proves replacement only. An older
         // prepared marker may still be used when its source is present.
@@ -319,8 +476,9 @@ inline void check_replot_retirement_support(InventoryRoot const& root, std::file
 {
 #if defined(__linux__) || defined(_WIN32)
     inventory_detail::RootHandle origin(file_io::native_path(root.path)); origin.matches(root);
-    // The claim and removal workspaces will be children of this source root.
-    // Check the real handles without creating private names during planning.
+    // Probe the actual directories without creating any private names during
+    // planning. Missing object handles are provisioned with markers only while
+    // the original source is still pinned at its reviewed name.
     (void)retirement_detail::directory_identity(origin.handle.fd);
     if (parent != origin.path)
     {
@@ -345,11 +503,27 @@ inline std::string bind_replot_retirement(InventoryRoot const& root, InventoryPl
     InventorySourcePin pin(root, plot, limits);
     retirement_detail::Directories directories(root, plot, job, true);
     directories.matches_source_parent(pin.source_parent_fd(), false);
-    auto const binding = directories.binding();
+    directories.select(true);
+    if (directories.marked)
+    {
+        // Check the actual receipt hard-link and durability operations while
+        // the source is still public, including on unfamiliar filesystems.
+        try
+        {
+            retirement_detail::Removal removal(directories, plot, source, true);
+            removal.prepare(directories);
+        }
+        catch (std::exception const& error)
+        {
+            throw std::runtime_error("cannot prepare retirement on the source filesystem. Check support for hard links and directory sync, "
+                "then resume. To build new plots while retaining the originals, use fill without --replot on a destination with free space: " +
+                std::string(error.what()));
+        }
+    }
     retirement_detail::sync_directory(directories.root.handle.fd, directories.root.path, "private retirement directory entry");
     directories.recheck(); pin.recheck_parent(plot.relative_path);
     inventory_detail::require(!retirement_detail::exists(directories.claims.fd, replot_claim_name(source)), "retirement claim already exists");
-    return binding;
+    return directories.selected;
 #else
     (void)root; (void)plot; (void)job; (void)source; (void)limits;
     throw std::runtime_error("migration retirement requires a supported native handle-bound claim protocol");

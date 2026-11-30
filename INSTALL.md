@@ -201,14 +201,16 @@ with CUDA 13.4.2. It contains native code for every GPU architecture reported
 by that toolkit, plus PTX for forward compatibility. CUDA 13 supports Turing
 and newer GPUs. ARM64 GPU execution still requires hardware qualification.
 
-Use NTFS or ReFS for ordinary plots, recovery manifests, and spill files. These files
-contain private keys; creation requires filesystem support for access control
-lists. Select spill storage with `--temp-dir`. The default configuration is
-`%APPDATA%\xchplot2\config.toml`. Ctrl-C or Ctrl-Break drains the current
-plots; a second signal aborts. Resume with the automatically saved manifest.
-Grouped plotting, drive filling and growth require uncompressed, unencrypted
-ordinary files on local NTFS. Sparse files and network destinations are
-rejected for group construction. A background compute worker runs through
+Choose a writable output volume. On a destination such as exFAT, Windows
+applies the volume's access rules to plot files and keeps private job records
+under `%LOCALAPPDATA%\xchplot2`. Use ACL-capable storage for an explicitly
+selected private manifest and spill. Select spill storage with `--temp-dir`.
+The default configuration is `%APPDATA%\xchplot2\config.toml`. Ctrl-C or
+Ctrl-Break drains the current plots. A second signal aborts. Resume with the
+automatically saved manifest. Grouped construction needs reliable identity,
+locking and write-through publication. See the
+[grouped storage limits](REFERENCE.md#grouped-plotting-and-drive-filling).
+A background compute worker runs through
 Task Scheduler while its user is logged in. After restarting a drained
 worker, run `xchplot2 compute resume` to accept new tasks.
 WSL2 continues to use the Linux instructions.

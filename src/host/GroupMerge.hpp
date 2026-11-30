@@ -907,8 +907,10 @@ inline AppendResult MergeEngine::append(Members members)
             "merged final chunk exceeds codec/window admission"; return result;
     }
     planning.finish(); PhaseTimer encoding(arena_.stats, WorkPhase::encode, config().progress);
-    if (!arena_.active) arena_.initialize(arena_.state, plan.peak);
-    else { arena_.restore_extent(); arena_.reserve(std::max(plan.peak, arena_.state.storage_bytes)); }
+    char const* reason;
+    if (!arena_.active) reason = arena_.initialize(arena_.state, plan.peak);
+    else { arena_.restore_extent(); reason = arena_.reserve(std::max(plan.peak, arena_.state.storage_bytes)); }
+    if (reason) return {false, false, plan.canonical, plan.peak, reason, {}};
     auto& state = arena_.state;
     require(state.run_count < MergeState::max_runs, "balanced merge run limit exceeded");
     // Provisional packets use only blocks free in the committed map. Until

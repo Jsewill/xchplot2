@@ -4,6 +4,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupEngine.hpp"
+#include "host/FileReservation.hpp"
 #include "host/GroupStorage.hpp"
 #include "host/GroupWriter.hpp"
 #include "host/GroupPolicy.hpp"
@@ -548,21 +549,6 @@ struct Descriptor
     Descriptor(Descriptor const&) = delete;
     Descriptor& operator=(Descriptor const&) = delete;
 };
-inline void reserve_file(int fd, uint64_t bytes, IOContext context = {})
-{
-#if defined(__linux__) || defined(_WIN32)
-    auto permit = context.governor ? context.governor->acquire(fd, 0,
-        context.runtime ? std::function<void()>([&] { context.runtime->check_running(); }) : std::function<void()>{}) : DiskIoGovernor::Permit{};
-    auto const begin = std::chrono::steady_clock::now(); int status;
-    do { status = file_io::allocate_file(fd, 0, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
-    int const error = status ? errno : 0;
-    permit.complete(0, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()));
-    require(!status, "cannot physically reserve external construction space: " + std::string(std::strerror(error)));
-#else
-    (void)fd; (void)bytes; (void)context;
-    throw std::runtime_error("external construction requires supported native physical allocation");
-#endif
-}
 inline void evict(int fd)
 {
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
@@ -597,6 +583,38 @@ inline void write(int fd, uint64_t offset, std::span<uint8_t const> bytes, Stats
         if (context.service) context.service->written_bytes += uint64_t(n);
         offset += uint64_t(n); bytes = bytes.subspan(size_t(n));
     }
+}
+inline void reserve_file(int fd, uint64_t bytes, IOContext context = {})
+{
+#if defined(__linux__) || defined(_WIN32)
+    auto permit = context.governor ? context.governor->acquire(fd, 0,
+        context.runtime ? std::function<void()>([&] { context.runtime->check_running(); }) : std::function<void()>{}) : DiskIoGovernor::Permit{};
+    auto const begin = std::chrono::steady_clock::now(); int status;
+    do { status = file_io::allocate_file(fd, 0, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
+    int const error = status ? errno : 0;
+    permit.complete(0, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count()));
+    if (!status) return;
+    if (pos2gpu::unsupported_reservation(error))
+    {
+        try
+        {
+            if (pos2gpu::reserve_private_file(fd, bytes, [&](uint64_t offset, auto data, size_t count) {
+                if (context.runtime) context.runtime->check_running();
+                write(fd, offset, {data, count}, nullptr, context);
+            })) return;
+        }
+        catch (std::system_error const& failure)
+        {
+            throw std::runtime_error("cannot reserve " + std::string(context.role) + " construction space: " + failure.what());
+        }
+        throw std::runtime_error("cannot confirm physical space for " + std::string(context.role) +
+            ". Select a destination or --temp-dir that supports reserving disk blocks");
+    }
+    throw std::runtime_error("cannot physically reserve external construction space: " + std::string(std::strerror(error)));
+#else
+    (void)fd; (void)bytes; (void)context;
+    throw std::runtime_error("external construction requires supported native physical allocation");
+#endif
 }
 inline void read(int fd, uint64_t offset, std::span<uint8_t> bytes, Stats* stats = nullptr, IOContext context = {})
 {
