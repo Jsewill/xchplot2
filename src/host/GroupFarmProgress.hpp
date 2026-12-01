@@ -512,7 +512,18 @@ inline void retire_farming_progress(FarmingMetadataDirectory const& metadata, Fa
     metadata.check(); auto const path = metadata.path / filename;
     require(native_binding(file.progress, farming_directory_identity(metadata.root), native) && stream_state::stamp(path) == file.stamp,
         "farming progress changed before retirement");
-    require(!file_io::unlink_file(path), "cannot retire incorporated farming progress");
+#ifdef _WIN32
+    int const error = file_io::unlink_file_if(path, [&](file_io::Stat const& held) noexcept {
+        return stream_state::stamp(held) == file.stamp;
+    }) ? errno : 0;
+    require(error != EAGAIN, "farming progress changed before retirement");
+    if (error == EBUSY) throw std::filesystem::filesystem_error(
+        "cannot retire incorporated farming progress while it is open. Close the program holding the record and resume the fill",
+        path, {error, std::generic_category()});
+#else
+    int const error = file_io::unlink_file(path) ? errno : 0;
+#endif
+    if (error) throw std::filesystem::filesystem_error("cannot retire incorporated farming progress", path, {error, std::generic_category()});
     remove_unpublished(metadata); stream_state::sync_path(metadata.path, true); metadata.check();
 }
 } // namespace group_grow
