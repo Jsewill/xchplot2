@@ -3123,6 +3123,8 @@ def check(binary, root, reference=None, suite="all"):
     # An offline member cannot commit an incomplete preparation. Once the
     # grants are published, its peer may finish only its saved assignments
     # while retaining the exact global policy until both members return.
+    # Disable shared scratch so either drive can use its grant independently
+    # of which one received the first construction checkpoint.
     for point in ("farm-plan-before-publication", "farm-plan-all-staged", "initialized"):
         interrupted = farm / point
         interrupted.mkdir()
@@ -3130,8 +3132,8 @@ def check(binary, root, reference=None, suite="all"):
         left.mkdir()
         right.mkdir()
         run("fill", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 1,
-            "--max-groups", 1, *construction, "--construction", "incremental", "--quiet", left, right,
-            point=point, code=86)
+            "--max-groups", 1, *construction, "--construction", "incremental", "--destination-temp", "off",
+            "--quiet", left, right, point=point, code=86)
         if point == "farm-plan-before-publication":
             # The controller failpoint follows joined staging. Remove one
             # copy to retain recovery coverage for a partially staged job.
@@ -3685,8 +3687,8 @@ def check_replot(binary, root, reference=None):
     assert prepared.is_file() and prepared.stat().st_mode & 0o077 == 0 and not private_record(direct, "grow-replot.plan").exists()
     assert digest(direct / "legacy.plot") == source_hash and (snapshot(farm), snapshot(excluded)) == (unchanged[0], unchanged[2])
     prepared_hash = digest(prepared)
-    for command in ("plan", "fill"):
-        refused = run(command, *direct_args, "--replot-delete-ahead", "off", code=2)
+    for operation in ("plan", "fill"):
+        refused = run(operation, *direct_args, "--replot-delete-ahead", "off", code=2)
         assert "exceeding the requested --replot-delete-ahead off" in refused.stderr
         assert digest(prepared) == prepared_hash and digest(direct / "legacy.plot") == source_hash
         assert not private_record(direct, "grow-replot.plan").exists()
