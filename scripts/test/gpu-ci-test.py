@@ -251,7 +251,11 @@ with tempfile.TemporaryDirectory(prefix="xchplot2 runtime ") as directory:
     build.mkdir()
     host_env = ci["test_environment"](os.environ, "opencl")
     binary = ci["executable"](root / "package $env{PATH}/bin/xchplot2")
-    runtime = ci["archive_runtime"](host_env, binary)
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    # The boundary command resolves the executable before locating its DLLs.
+    # A temporary directory can have a short name or point through a junction.
+    runtime = ci["archive_runtime"](host_env, binary.resolve())
     key, value = next(iter(runtime.items()))
     child = root / "check environment.py"
     child.write_text("import os, sys\n"
@@ -271,7 +275,8 @@ with tempfile.TemporaryDirectory(prefix="xchplot2 runtime ") as directory:
     boundary = Path(__file__).with_name("vram-tiers.py")
     for options in ([], ["--archive-runtime"]):
         def run_boundary(command, *, stdout, stderr, env):
-            assert command[:2] == [binary, "bench"] and command[command.index("--config") + 1] == os.devnull
+            assert command[0].samefile(binary) and command[1] == "bench"
+            assert command[command.index("--config") + 1] == os.devnull
             assert env.get(key) == (value if options else os.environ.get(key)) and os.environ.get(key) != value
             reject = command[command.index("--max-vram") + 1] == "137M"
             stdout.write(b"including the VRAM buffer\n" if reject else b"[batch:gpu0] vram: peak 100 MiB\n")
@@ -328,7 +333,7 @@ import json, os, sys
 from pathlib import Path
 kind = sys.argv[1]
 failure = os.environ["CI_FAIL"]
-runtime = str(Path(os.environ["CI_CALLS"]).parent / "lib")
+runtime = str(Path(os.environ["CI_CALLS"]).resolve().parent / "lib")
 assert os.environ["LD_LIBRARY_PATH"].split(os.pathsep)[0] == runtime
 with open(os.environ["CI_CALLS"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
@@ -409,7 +414,7 @@ if kind == "verify":
     ctest.write_text('''#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
-runtime = str(Path(os.environ["CI_CALLS"]).parent / "lib")
+runtime = str(Path(os.environ["CI_CALLS"]).resolve().parent / "lib")
 assert runtime not in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
 if os.environ["ACPP_VISIBILITY_MASK"] == "ocl":
     assert sys.argv[sys.argv.index("-LE") + 1] == "^cuda-required$"
