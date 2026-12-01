@@ -61,14 +61,45 @@ struct PreparedWriteBarrier
     std::mutex mutex; std::condition_variable ready;
     bool armed = false, blocked = false, released = false, timed_out = false;
 } prepared_write_barrier;
-struct SummaryWriteObserver
+struct SummaryGateObserver
 {
     std::mutex mutex;
-    std::condition_variable ready;
-    std::string namespace_name;
-    uint64_t bytes = 0;
-    bool armed = false;
-} summary_write_observer;
+    std::shared_ptr<std::recursive_mutex> gate;
+    std::string scratch_run, directory;
+    uint64_t scratch_bytes = 0;
+    bool scratch_locked = false, manifest_unlocked = false, manifest_written = false, directory_synced = false;
+
+    // A zero count denotes fsync. Check from a different thread because the
+    // production writer may already own its recursive target gate.
+    void observe(int fd, size_t count = 0, off_t offset = 0)
+    {
+        std::lock_guard lock(mutex);
+        if (!gate) return;
+        std::array<char, PATH_MAX> path{};
+        auto const descriptor = "/proc/self/fd/" + std::to_string(fd);
+        auto const n = ::readlink(descriptor.c_str(), path.data(), path.size());
+        if (n <= 0) return;
+        std::string_view const name(path.data(), size_t(n));
+        bool const scratch = (!count || offset >= 64) && name.find(scratch_run) != name.npos;
+        bool const manifest = count && name.starts_with(directory + "/checkpoint.partial.");
+        bool const installed = !count && name == directory;
+        if (!scratch && !manifest && !installed) return;
+        bool const available = std::async(std::launch::async, [&] {
+            return std::unique_lock(*gate, std::try_to_lock).owns_lock();
+        }).get();
+        if (scratch)
+        {
+            scratch_bytes += count;
+            scratch_locked |= !available;
+        }
+        else
+        {
+            manifest_unlocked |= available;
+            if (manifest) manifest_written = true;
+            if (installed && manifest_written) directory_synced = true;
+        }
+    }
+} summary_gate_observer;
 struct SummaryReadObserver
 {
     std::mutex mutex;
@@ -209,6 +240,7 @@ extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd)
 {
     hold_shared_storage(fd, true);
+    summary_gate_observer.observe(fd);
     if (slow_next_sync.exchange(false)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     {
         std::lock_guard lock(segment_sync_failure.mutex); auto& state = segment_sync_failure;
@@ -259,18 +291,7 @@ extern "C" ssize_t __wrap_pwrite(int fd, void const* bytes, size_t count, off_t 
             if (name.find(state.path) != std::string_view::npos) state.payload = true;
         }
     }
-    {
-        std::lock_guard lock(summary_write_observer.mutex); auto& state = summary_write_observer;
-        if (state.armed && offset >= 64)
-        {
-            std::array<char, PATH_MAX> path{};
-            auto const descriptor = "/proc/self/fd/" + std::to_string(fd);
-            auto const n = ::readlink(descriptor.c_str(), path.data(), path.size());
-            std::string_view const name(path.data(), n > 0 ? size_t(n) : 0);
-            if (name.find(state.namespace_name + "/run-1-") != std::string_view::npos)
-            { state.bytes += count; state.ready.notify_all(); }
-        }
-    }
+    summary_gate_observer.observe(fd, count, offset);
     {
         std::unique_lock lock(target_pipeline_barrier.mutex); auto& state = target_pipeline_barrier;
         if (state.armed && !offset) state.enabled = true;
@@ -322,19 +343,22 @@ extern "C" ssize_t __wrap_pwrite(int fd, void const* bytes, size_t count, off_t 
 }
 #endif
 
+struct CaptureIoTrace
+{
+    std::ostringstream output;
+    std::streambuf* previous;
+    bool previous_timing;
+    explicit CaptureIoTrace(bool enabled) : previous(std::cerr.rdbuf(output.rdbuf())),
+        previous_timing(std::exchange(pos2gpu::plot_runtime_options().phase_timing, enabled)) {}
+    ~CaptureIoTrace() { std::cerr.rdbuf(previous); pos2gpu::plot_runtime_options().phase_timing = previous_timing; }
+};
+
 void io_trace(bool enabled)
 {
-    pos2gpu::plot_runtime_options().phase_timing = enabled;
     std::string pattern = (fs::temp_directory_path() / "grow io trace-XXXXXX").string();
     external_detail::Descriptor file(::mkstemp(pattern.data()));
     struct Cleanup { std::string path; ~Cleanup() { ::unlink(path.c_str()); } } cleanup{pattern};
-    std::ostringstream output;
-    struct Capture
-    {
-        std::streambuf* previous;
-        explicit Capture(std::streambuf* buffer) : previous(std::cerr.rdbuf(buffer)) {}
-        ~Capture() { std::cerr.rdbuf(previous); }
-    } capture(output.rdbuf());
+    CaptureIoTrace trace(enabled);
     std::string const owner = "trace owner";
     std::array<uint8_t, 4> bytes{1, 2, 3, 4}, read{};
     Stats stats; size_t expected_writes = 0;
@@ -377,7 +401,7 @@ void io_trace(bool enabled)
         + 1
 #endif
         ) && stats.read_bytes == bytes.size(), "tracing changed successful byte counters");
-    auto const text = output.str();
+    auto const text = trace.output.str();
     if (!enabled) { require(text.empty(), "disabled I/O tracing emitted diagnostics"); return; }
     size_t writes = 0, reads = 0, syncs = 0, locks = 0, errors = 0, interrupts = 0;
     std::istringstream lines(text); std::string line;
@@ -873,26 +897,34 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
                 "bulk sync recovery changed ordinary bytes or retained owned scratch");
         }
     }
-    // Scratch metadata must finish while another target owner holds its gate;
-    // only publication of the small manifest waits for that resource.
     auto const gated_path = root / "bulk-gated";
     ext.target_gate = std::make_shared<std::recursive_mutex>();
     ExternalEngine engine(gated_path.string(), config(), ext, false, initial_identity()); engine.confirm_identity();
+    auto& observed = summary_gate_observer;
     {
-        std::lock_guard lock(summary_write_observer.mutex); auto& state = summary_write_observer;
-        state.namespace_name = ".xchplot2-external-" + ownership_token(gated_path); state.bytes = 0; state.armed = true;
+        std::lock_guard lock(observed.mutex);
+        observed.scratch_run = "/.xchplot2-external-" + ownership_token(gated_path) + "/run-1-";
+        observed.directory = fs::canonical(gated_path.string() + ".external").string();
+        observed.scratch_bytes = 0;
+        observed.scratch_locked = observed.manifest_unlocked = observed.manifest_written = observed.directory_synced = false;
+        observed.gate = ext.target_gate;
     }
-    std::unique_lock gate(*ext.target_gate);
-    auto operation = std::async(std::launch::async, [&] { return engine.append(input.subspan(0, 1)).accepted; });
-    bool observed;
     {
-        std::unique_lock lock(summary_write_observer.mutex); auto& state = summary_write_observer;
-        observed = state.ready.wait_for(lock, std::chrono::seconds(5), [&] { return state.bytes == table_bytes; });
+        CaptureIoTrace trace(true);
+        require(engine.append(input.subspan(0, 1)).accepted, "gated bulk summary fixture rejected");
+        auto const events = trace.output.str();
+        auto const finished = events.rfind("op=fsync role=checkpoint_summary ");
+        auto const acquired = events.find("op=target_lock role=target_gate ");
+        require(finished != events.npos && acquired != events.npos && finished < acquired,
+            "target manifest gate acquired before bulk scratch summary was durable");
     }
-    bool const waiting = operation.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready;
-    gate.unlock(); bool const accepted = operation.get();
-    { std::lock_guard lock(summary_write_observer.mutex); summary_write_observer.armed = false; }
-    require(observed && waiting && accepted, "bulk summary scratch I/O waited for the target manifest gate");
+    {
+        std::lock_guard lock(observed.mutex); observed.gate.reset();
+        require(observed.scratch_bytes == table_bytes && !observed.scratch_locked,
+            "bulk summary scratch writes or sync held the target manifest gate");
+        require(observed.manifest_written && observed.directory_synced &&
+            !observed.manifest_unlocked, "target manifest write or publication sync escaped the gate");
+    }
     engine.finish(); require(engine.release_completed(), "gated bulk summary retained scratch files");
 #endif
 }
@@ -2944,10 +2976,12 @@ try
 #ifndef GROW_TEST_WRAP_PWRITE
     require(!reservation_only, "reservation fault injection requires syscall wrapper support");
 #endif
+    // Production resolves the scratch roots used in manifest bounds and native fd paths.
+    auto const executable_parent = fs::canonical(fs::absolute(argv[0]).parent_path());
     if (independent_io_only)
     {
 #ifdef GROW_TEST_WRAP_PWRITE
-        auto const output_parent = fs::absolute(argv[0]).parent_path(), scratch_parent = fs::canonical(argv[2]);
+        auto const& output_parent = executable_parent; auto const scratch_parent = fs::canonical(argv[2]);
         require(fs::is_directory(scratch_parent), "independent I/O scratch parent must be a directory");
         require_disk_scratch(output_parent); require_disk_scratch(scratch_parent);
         auto const target = storage_device(output_parent), source = storage_device(scratch_parent);
@@ -2970,7 +3004,7 @@ try
     bool const windows_only = argc == 2 && std::string(argv[1]) == "--windows-only";
     bool const planning_only = argc == 2 && std::string(argv[1]) == "--planning-only";
     bool const checkpoints_only = argc == 2 && std::string(argv[1]) == "--checkpoints-only";
-    auto const scratch_parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(scratch_parent);
+    auto const& scratch_parent = executable_parent; require_disk_scratch(scratch_parent);
     std::string pattern = (scratch_parent / "external-test-XXXXXX").string(); require(::mkdtemp(pattern.data()), "cannot create test directory");
     fs::path const root(pattern); fs::create_directory(root / "scratch-a"); fs::create_directory(root / "scratch-b");
     auto raw = members(retirement_only || windows_only || reservation_only ? 2 : 8); Members input(raw);
