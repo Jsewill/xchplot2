@@ -635,16 +635,21 @@ std::filesystem::path pool_directory()
 {
 #ifdef _WIN32
     auto value = ::_wgetenv(L"XDG_CONFIG_HOME");
-    if (value && *value) return fs::path(value) / "xchplot2/compute";
+    if (value && fs::path(value).is_absolute()) return fs::path(value) / "xchplot2/compute";
     value = ::_wgetenv(L"LOCALAPPDATA");
-    require(value && *value, "LOCALAPPDATA or XDG_CONFIG_HOME is required for saved compute setup");
-    return fs::path(value) / "xchplot2/compute";
+    if (value && fs::path(value).is_absolute()) return fs::path(value) / "xchplot2/compute";
 #else
     auto value = std::getenv("XDG_CONFIG_HOME");
-    if (value && *value) return fs::path(value) / "xchplot2/compute";
-    value = std::getenv("HOME"); require(value && *value, "HOME or XDG_CONFIG_HOME is required for saved compute setup");
-    return fs::path(value) / ".config/xchplot2/compute";
+    if (value && fs::path(value).is_absolute()) return fs::path(value) / "xchplot2/compute";
+    value = std::getenv("HOME");
+    if (value && fs::path(value).is_absolute()) return fs::path(value) / ".config/xchplot2/compute";
 #endif
+    return {};
+}
+void require_pool_directory(fs::path const& directory)
+{
+    require(!directory.empty(), "no per-account directory for saved compute setup; specify --directory DIR "
+        "(--compute-directory DIR on plotting commands)");
 }
 static bool private_directory_exists(fs::path const& directory)
 {
@@ -715,6 +720,7 @@ static PoolIdentity read_profile(fs::path const& directory)
 }
 static fs::path enrollment_directory(fs::path const& path)
 {
+    require_pool_directory(path);
 #ifdef _WIN32
     auto directory = pos2gpu::full_windows_path(path);
 #else

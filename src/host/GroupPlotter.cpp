@@ -25478,9 +25478,9 @@ int run_farming(Arguments args)
                 else checked_pool_selection.reset();
                 initial_offer_shape.reset();
             }
-            if (!use_selected_compute && !shapes.empty())
+            auto directory = args.pool_directory.empty() ? group_grow::pool::pool_directory() : file_io::native_path(args.pool_directory);
+            if (!use_selected_compute && !shapes.empty() && !directory.empty())
             {
-                auto directory = args.pool_directory.empty() ? group_grow::pool::pool_directory() : file_io::native_path(args.pool_directory);
                 // Enrollment publishes profiles atomically and touches the primary directory for a changed selection.
                 first_pool_selected = [directory, shapes, &probed_shapes, &checked_pool_selection, &check_pool_workers, &selected_workers, &args, cancelled, worker_probe_interval] {
                     using Clock = std::chrono::steady_clock;

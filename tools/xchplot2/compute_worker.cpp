@@ -716,6 +716,7 @@ int pos2gpu::run_compute_worker(int argc, char** argv) try
     }
     options.output.validate();
     if (command == "leave") return leave_pool(options);
+    pool::require_pool_directory(options.directory);
     if (command == "run" || command == "worker") return service_worker(options);
     require(command == "join", "unknown compute worker command");
     return join_pool(std::move(options));
