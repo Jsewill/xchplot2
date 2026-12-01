@@ -574,8 +574,9 @@ size_t write_plot_file_parallel(
         auto const bytes = group_index.asBytes();
         write(bytes.data(), bytes.size());
     }
-    io::Stat written{};
-    temporary.sync_and_close(on_visible ? &written : nullptr);
+    PublishedPlotFile written;
+    if (on_visible) temporary.sync_for_publication(written);
+    else temporary.sync_and_close();
 
     // Serialize ordinary replacements in this process. Grow and other
     // processes use the native file lock, including across final -> .partial.
@@ -610,8 +611,11 @@ size_t write_plot_file_parallel(
         throw std::filesystem::filesystem_error(action, io::native_path(filename), {error, std::generic_category()});
     }
     temporary.renamed = true;
+#ifdef _WIN32
+    written.confirm_fat_rename(io::native_path(filename));
+#endif
     publish_lock.unlock();
-    if (on_visible) on_visible(entry, written);
+    if (on_visible) on_visible(entry, std::move(written));
 #ifndef _WIN32
     // Windows rename_file already publishes with write-through.
     io::sync_and_close(std::exchange(directory_lock.fd, -1), parent, "plot publication directory");
