@@ -308,6 +308,14 @@ archives and checksums are present and the extracted archives have been
 qualified on the supported GPUs. Do not rebuild between qualification and
 publication.
 
+To reissue a published version, run the full `Binary release` workflow
+manually at each candidate commit and qualify the retained archives before
+moving either tag. On updates to existing tags for a published release, the
+workflow checks that a successful manual run at the tagged commit still has
+the Linux and Windows packages and their qualification tools for both host
+architectures. It skips rebuilding and attaching files when that check passes.
+Replace the public archives and checksums with the exact qualified files.
+
 The workflow runs host tests and tests the extracted archive on Ubuntu 22.04
 without a GPU toolkit. Run `scripts/test/release.py ARCHIVE.tar.gz` to repeat
 the archive, CPU plotting, and full-proof check. On a CUDA host, use the exact
