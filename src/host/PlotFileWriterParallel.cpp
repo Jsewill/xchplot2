@@ -612,7 +612,7 @@ size_t write_plot_file_parallel(
     }
     temporary.renamed = true;
 #ifdef _WIN32
-    written.confirm_fat_rename(io::native_path(filename));
+    written.confirm_rename(io::native_path(filename));
 #endif
     publish_lock.unlock();
     if (on_visible) on_visible(entry, std::move(written));

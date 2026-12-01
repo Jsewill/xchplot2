@@ -9,20 +9,19 @@
 
 namespace pos2gpu {
 
-// A benchmark removes only the regular file its writer published. Windows FAT
-// file IDs identify directory slots, so keep the original object on those volumes.
+// A benchmark removes only the regular file its writer published.
 struct PublishedPlotFile {
     group_grow::file_io::Stat info{};
 #ifdef _WIN32
     struct Close { void operator()(void* file) const { ::CloseHandle(file); } };
     using Handle = std::unique_ptr<void, Close>;
-    Handle fat_file;
+    Handle guarded_file;
 
-    void confirm_fat_rename(std::filesystem::path const& path) {
-        if (!fat_file) return;
+    void confirm_rename(std::filesystem::path const& path) {
+        if (!guarded_file) return;
         namespace io = group_grow::file_io;
         io::Stat held{}, named{};
-        if (io::inspect_handle(fat_file.get(), &held, io::FileUse::ordinary) ||
+        if (io::inspect_handle(guarded_file.get(), &held, io::FileUse::ordinary) ||
             io::inspect_link(path, &named, io::FileUse::ordinary))
             throw std::filesystem::filesystem_error("inspect published plot", path, {errno, std::generic_category()});
         // FAT can assign a different file ID to this same object at the final name.
@@ -40,9 +39,9 @@ struct PublishedPlotFile {
     bool matches(group_grow::file_io::Stat const& current) const {
         namespace io = group_grow::file_io;
 #ifdef _WIN32
-        if (fat_file) {
+        if (guarded_file) {
             io::Stat held{};
-            if (io::inspect_handle(fat_file.get(), &held, io::FileUse::ordinary) || !io::same_file(held, current)) return false;
+            if (io::inspect_handle(guarded_file.get(), &held, io::FileUse::ordinary) || !io::same_file(held, current)) return false;
         }
 #endif
         return io::same_file(info, current) && same_write_stamp(current);
@@ -117,8 +116,7 @@ private:
 #endif
         if (result) throw std::system_error(errno, std::generic_category(), "sync " + path);
 #ifdef _WIN32
-        // The final last-write time is available after the writer closes.
-        // Keep a metadata-only handle to the same file across that close.
+        // Retain the writer's object while closing its writable handle.
         PublishedPlotFile::Handle metadata;
         if (identity) {
             HANDLE held = ::ReOpenFile(io::handle(fd), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
@@ -133,22 +131,31 @@ private:
         if (std::fclose(std::exchange(file, nullptr)))
             throw std::system_error(errno, std::generic_category(), "close " + path);
 #ifdef _WIN32
+        bool legacy_id = false;
+        if (identity && io::inspect_handle(metadata.get(), identity, io::FileUse::ordinary, nullptr, &legacy_id))
+            throw std::system_error(errno, std::generic_category(), "identify " + path);
         if (output) {
             wchar_t name[64]{};
             if (!::GetVolumeInformationByHandleW(metadata.get(), nullptr, 0, nullptr, nullptr, nullptr, name, 64))
                 throw std::system_error(int(::GetLastError()), std::system_category(), "identify filesystem for benchmark cleanup at " + path);
             std::wstring_view filesystem(name);
-            if (filesystem == L"FAT" || filesystem == L"FAT32" || filesystem == L"exFAT") {
-                // FAT timestamps may miss an in-place edit within one tick.
-                // Allow reads and renames while the benchmark owns this plot.
-                HANDLE held = ::ReOpenFile(metadata.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+            if (legacy_id || filesystem == L"FAT" || filesystem == L"FAT32" || filesystem == L"exFAT") {
+                // FAT has coarse timestamps. Some legacy providers finalize the
+                // write time only after the last handle closes, even a reader.
+                // Keep a reader on this same object through benchmark cleanup.
+                auto const native = private_storage_path(io::native_path(path));
+                HANDLE held = ::CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
                 if (held == INVALID_HANDLE_VALUE)
                     throw std::system_error(int(::GetLastError()), std::system_category(), "protect benchmark plot " + path);
-                output->fat_file.reset(held);
+                output->guarded_file.reset(held);
+                io::Stat guarded{};
+                if (io::inspect_handle(held, &guarded, io::FileUse::ordinary))
+                    throw std::system_error(errno, std::generic_category(), "identify protected benchmark plot " + path);
+                if (!io::same_file(*identity, guarded) || !output->same_write_stamp(guarded))
+                    throw std::runtime_error("Plot output changed before publication: " + path);
             }
         }
-        if (identity && io::inspect_handle(metadata.get(), identity, io::FileUse::ordinary))
-            throw std::system_error(errno, std::generic_category(), "identify " + path);
 #else
         (void)output;
 #endif
