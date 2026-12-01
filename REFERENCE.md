@@ -2347,9 +2347,13 @@ identity persists so returning workers can recognize the pool. For these
 automatically created pools, an ordinary fill keeps the same plot identities
 as local-only execution with the same seed and keys. Explicitly enrolled
 hosts and explicit `--compute-owner-id` settings use the storage owner's
-namespace. Existing jobs retain their saved owner and seed. A host with a
-saved enrollment uses the pools it has selected for plotting. Withdrawing
-them leaves the host's selection empty.
+namespace. Existing jobs retain their saved owner and seed. A pool created by
+an ordinary fill supplies workers to ordinary fills by default. To use it for
+`plot`, `batch`, or `grow`, run `xchplot2 compute plotting add-pool ID` on the
+plotting host. A previously local migration review keeps its local execution.
+Shared migrations use the broker and worker reservations in their review and
+check explicit compute choices against them. Withdrawing all plotting pools
+leaves the host's selection empty.
 Use `--compute off` on a job to use local devices exclusively, or
 `--compute-local off` to generate members on pool workers. If another
 machine already hosts the pool, `compute plotting add-pool ID` selects it
@@ -2627,7 +2631,10 @@ subsequent `compute join` selects. Use `compute status` to see the saved
 worker mode and live registrations.
 From the plotting dashboard, press `a`, then `b`. Select a pool and press
 Enter to see its worker command. Press `s` to add or remove the pool as a
-plotting source on this machine. New enrollments follow the policies of both ends.
+plotting source on this machine. During other plotting jobs, `s` can select
+a pool marked **ordinary fills only** for all plotting jobs. In the JSON
+output of `compute discover` and `compute status`, `plotting_scope` is
+`ordinary-fill`, `all`, or `none`. New enrollments follow the policies of both ends.
 
 Both ends default to `open`. Any machine that can reach an enrollment-enabled
 broker can join automatically when both ends allow it. Choose the broker's

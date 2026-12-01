@@ -39,7 +39,7 @@ struct AdvertisedPool
 };
 using AdvertisedPools = std::map<std::string, AdvertisedPool>;
 std::vector<PoolChoice> pool_choices(AdvertisedPools const&, std::span<PoolIdentity const> saved = {},
-    PairingPolicy minimum = PairingPolicy::Open);
+    PairingPolicy minimum = PairingPolicy::Open, bool include_fill_source = true);
 // Default discovery is confined to active multicast LAN interfaces. Explicit
 // names also permit a VPN or loopback interface. Advertisements are untrusted;
 // every selected peer must authenticate to the enrolled pool over TLS.

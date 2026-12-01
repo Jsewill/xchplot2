@@ -168,6 +168,7 @@ struct AdditionalPlottingPools::Impl
     using Clock = std::chrono::steady_clock;
     std::filesystem::path directory;
     Use use = Use::Plotting;
+    bool include_fill_source = true;
     Clock::time_point next_scan{}, reload_profiles{};
     std::optional<std::filesystem::file_time_type> stamp;
     std::optional<pool::PoolIdentity> primary;
@@ -215,13 +216,13 @@ struct AdditionalPlottingPools::Impl
             auto const& interfaces = member.defaults.interfaces;
             needed.insert(interfaces); browser(interfaces);
         }
-        if (primary && primary->defaults.plotting_source && primary->defaults.discovery &&
+        if (primary && primary->defaults.used_for_plotting(include_fill_source) && primary->defaults.discovery &&
             !primary->certificate_expired && !primary->authority_expired) needed.insert(primary->defaults.interfaces);
         std::erase_if(browsers, [&](auto const& item) { return !needed.contains(item.first); });
     }
 };
-AdditionalPlottingPools::AdditionalPlottingPools(std::filesystem::path directory, Use use) : impl_(std::make_unique<Impl>())
-{ impl_->directory = std::move(directory); impl_->use = use; impl_->refresh(); }
+AdditionalPlottingPools::AdditionalPlottingPools(std::filesystem::path directory, Use use, bool include_fill_source) : impl_(std::make_unique<Impl>())
+{ impl_->directory = std::move(directory); impl_->use = use; impl_->include_fill_source = include_fill_source; impl_->refresh(); }
 AdditionalPlottingPools::~AdditionalPlottingPools() = default;
 std::optional<pool::PoolIdentity> const& AdditionalPlottingPools::primary() const { return impl_->primary; }
 std::vector<pool::PoolIdentity> const& AdditionalPlottingPools::members() const { return impl_->members; }
@@ -290,20 +291,21 @@ group_grow::WorkerConfig make_group_compute_offer(GroupOptions const& args, std:
     return config;
 }
 
-static bool has_plotting_source(pool::PoolIdentity const& primary)
+static bool has_plotting_source(pool::PoolIdentity const& primary, bool include_fill_source)
 {
     auto active = [](auto const& member) { return !member.certificate_expired && !member.authority_expired; };
-    if (primary.defaults.plotting_source && active(primary)) return true;
+    if (primary.defaults.used_for_plotting(include_fill_source) && active(primary)) return true;
     std::vector<pool::PoolEnrollmentIssue> issues;
     auto const additional = pool::additional_plotting_pools(primary.directory, issues);
     return std::any_of(additional.begin(), additional.end(), active);
 }
-bool saved_compute_available(std::filesystem::path const& directory, std::string* storage_owner)
+bool saved_compute_available(std::filesystem::path const& directory, std::string* storage_owner, bool include_fill_source)
 {
     auto const path = directory.empty() ? pool::pool_directory() : directory;
     auto primary = pool::load_pool(path);
-    if (storage_owner) *storage_owner = primary ? primary->node_id : "";
-    return primary && has_plotting_source(*primary);
+    bool const selected = primary && has_plotting_source(*primary, include_fill_source);
+    if (storage_owner) *storage_owner = primary && (include_fill_source || !primary->defaults.fill_only || selected) ? primary->node_id : "";
+    return selected;
 }
 bool pinned_compute_broker(GroupOptions const& args)
 {
@@ -315,6 +317,13 @@ static bool reviewed_compute(GroupOptions const& args)
 {
     return args.replot || args.protected_resources || (!args.from_plan.empty() &&
         group_grow::farm::inventory_detail::is_replot_review(args.from_plan));
+}
+bool include_fill_pool(GroupOptions const& args)
+{
+    auto const& request = args.compute_requested ? *args.compute_requested : static_cast<GroupComputeOptions const&>(args);
+    return args.reviewed_fill_pool || !request.automatic_local_compute || !request.pool_broker.empty() ||
+        !request.pool_listen.empty() || !request.pool_advertise.empty() || request.pool_codec_ram ||
+        ((args.command == "fill" || args.command == "plan" || args.command == "status") && args.directory_farm && !reviewed_compute(args));
 }
 static bool automatic_fill_pool(GroupOptions const& args)
 {
@@ -516,10 +525,15 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         standalone();
         return;
     }
+    bool const fill_source = include_fill_pool(args);
+    // A first fill does not enroll other commands or change their local seed namespace.
+    bool const outside_fill = identity->defaults.fill_only && !fill_source;
+    bool const no_sources = (outside_fill || (!reviewed && args.pool_broker.empty())) && !has_plotting_source(*identity, fill_source);
+    bool const fill_only = outside_fill && no_sources;
     if (identity->local_fill_seed && (args.command == "fill" || args.command == "plan") &&
         !reviewed && !args.pool_owner_explicit && !args.seed_owner)
         args.seed_owner.emplace();
-    if (args.automatic_local_compute)
+    if (args.automatic_local_compute && !fill_only)
     {
         args.plotting_worker_identity = std::make_shared<PlottingWorkerIdentity>(*identity);
         defaults = identity->defaults;
@@ -532,7 +546,6 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         requested_limits = requested_limits || defaults.cpus || defaults.host_bytes || defaults.gpu_bytes ||
             defaults.slots || defaults.backend != "auto";
     }
-    bool const no_sources = !reviewed && args.pool_broker.empty() && !has_plotting_source(*identity);
     if (no_sources)
         require(args.automatic_local_compute, "--compute-local off requires a selected plotting pool; use compute create or compute plotting add-pool");
     if (no_sources || !use_saved_pool || (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args)))
@@ -540,7 +553,8 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         // Keep the storage owner's key namespace through local execution.
         require(!args.pool_owner_explicit || (!args.pool_owner.empty() && args.pool_owner.size() <= 128),
             "invalid --compute-owner-id");
-        if (!args.seed_owner) args.seed_owner = args.pool_owner_explicit ? args.pool_owner : identity->node_id;
+        if (!args.seed_owner && (args.pool_owner_explicit || !fill_only))
+            args.seed_owner = args.pool_owner_explicit ? args.pool_owner : identity->node_id;
         args.pool_owner.clear();
         standalone();
         return;
@@ -661,8 +675,9 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             brokers.push_back({std::move(endpoint), tls, std::move(instance), identity ? identity->pool_id : std::string{}});
         };
         bool const pinned = pinned_compute_broker(args);
-        if (identity && !pinned) additional.emplace(identity->directory, AdditionalPlottingPools::Use::JobInspection);
-        bool use_primary = !identity || identity->defaults.plotting_source || pinned;
+        bool const fill_source = include_fill_pool(args);
+        if (identity && !pinned) additional.emplace(identity->directory, AdditionalPlottingPools::Use::JobInspection, fill_source);
+        bool use_primary = !identity || identity->defaults.used_for_plotting(fill_source) || pinned;
         if (identity && use_primary && (identity->authority_expired || identity->certificate_expired))
         {
             auto reason = identity->authority_expired ? "the saved pool authority has expired" : "this machine's enrolled certificate has expired";
@@ -951,7 +966,7 @@ std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::plotting_brokers(po
 {
     auto routes = brokers();
     auto const& primary = impl_->primary;
-    if (!primary || !primary->defaults.plotting_source || primary->certificate_expired || primary->authority_expired) return routes;
+    if (!primary || !primary->defaults.used_for_plotting(impl_->include_fill_source) || primary->certificate_expired || primary->authority_expired) return routes;
     bool includes_primary = host_broker;
     if (host_broker) routes.insert(routes.begin(), {primary_endpoint, primary->tls, {}, primary->pool_id});
     if (!primary->defaults.broker.empty())
@@ -983,7 +998,8 @@ bool selected_plotting_worker_available(GroupOptions const& args, std::set<std::
 {
     using Clock = std::chrono::steady_clock;
     auto const deadline = Clock::now() + std::chrono::seconds(2);
-    AdditionalPlottingPools additional(std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
+    AdditionalPlottingPools additional(std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())),
+        AdditionalPlottingPools::Use::Plotting, include_fill_pool(args));
     auto routes = additional.plotting_brokers();
     if (additional.browsing())
     {
@@ -1050,9 +1066,10 @@ struct ComputeSession::Impl
     std::shared_ptr<PlottingWorkerIdentity> plotting_worker_identity;
     std::condition_variable changed;
     bool offering = false, closing = false, verbose = false;
+    bool const include_fill_source;
     explicit Impl(GroupOptions& args) : identity(required_pool(
         std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())))),
-        plotting_worker_identity(args.plotting_worker_identity), verbose(args.verbose)
+        plotting_worker_identity(args.plotting_worker_identity), verbose(args.verbose), include_fill_source(include_fill_pool(args))
     {
         require(!args.protected_resources || bool(args.compute_admit_session), "protected compute session has no reviewed service admission");
         if (args.compute_admit_session) args.compute_admit_session();
@@ -1062,7 +1079,8 @@ struct ComputeSession::Impl
         {
             // Plotting members can host a broker for their pool's workers.
             // A lending-only enrollment needs only loopback coordination.
-            bool const host_pool = identity.can_invite || identity.defaults.plotting_source || args.protected_resources;
+            bool const host_pool = args.protected_resources || (identity.can_invite && !identity.defaults.fill_only) ||
+                identity.defaults.used_for_plotting(include_fill_source);
             pool::BrokerOptions options; options.listen = {host_pool ? "::" : "127.0.0.1", 0}; options.tls = identity.tls;
             options.tls.pairing_listener = host_pool && identity.defaults.discovery;
             options.tls.timeout_ms = 1000; options.tls.max_frame_bytes = 65536;
@@ -1105,7 +1123,7 @@ struct ComputeSession::Impl
     std::vector<pool::OwnerBrokerRoute> owner_routes()
     {
         std::lock_guard lock(owner_routes_mutex);
-        if (!additional) additional.emplace(identity.directory);
+        if (!additional) additional.emplace(identity.directory, AdditionalPlottingPools::Use::Plotting, include_fill_source);
         return additional->plotting_brokers(primary_endpoint, bool(broker), &identity, discovery.get());
     }
     ~Impl()

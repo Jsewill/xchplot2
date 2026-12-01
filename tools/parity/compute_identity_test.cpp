@@ -199,8 +199,17 @@ int main()
             auto settings = host.defaults; settings.discovery = false;
             configure_pool(host, settings);
             auto reused = open_or_create_pool(path, "configure persistent broker", false);
-            require(reused.pool_id == host.pool_id && reused.local_fill_seed && !reused.defaults.discovery,
+            require(reused.pool_id == host.pool_id && reused.local_fill_seed && !reused.defaults.discovery &&
+                reused.defaults.used_for_plotting(true) && !reused.defaults.used_for_plotting(false),
                 "opening an automatic fill pool lost the original seed scope or settings");
+            set_plotting_source(reused, reused, true);
+            // A concurrent configuration update must preserve an explicit source selection.
+            auto stale = reused.defaults; stale.cpus = 1; configure_pool(reused, stale);
+            auto selected = *load_pool(path);
+            require(selected.local_fill_seed && selected.defaults.used_for_plotting(false),
+                "explicitly selecting the first-fill source lost its scope or seed identity");
+            set_plotting_source(selected, selected, false);
+            require(!load_pool(path)->defaults.used_for_plotting(true), "withdrawing the source left it enabled for fill");
         }
         auto authority = create_pool(root / "authority", "storage machine");
         require(!open_or_create_pool(authority.directory, "fill", true).local_fill_seed,

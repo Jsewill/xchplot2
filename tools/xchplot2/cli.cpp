@@ -2813,7 +2813,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::optional<bool> has_plotting_pool;
             auto enrolled = [&] {
                 if (!has_plotting_pool)
-                    has_plotting_pool = pos2gpu::saved_compute_available(compute_directory, &enrollment_owner);
+                    has_plotting_pool = pos2gpu::saved_compute_available(compute_directory, &enrollment_owner, false);
                 return *has_plotting_pool;
             };
 #endif

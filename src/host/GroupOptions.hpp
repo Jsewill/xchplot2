@@ -175,12 +175,14 @@ struct GroupOptions : GroupComputeOptions
     // The snapshot precedes enrollment/default resolution and RAM partitioning.
     std::map<std::string, std::string> compute_settings;
     std::optional<GroupComputeOptions> compute_requested;
+    bool reviewed_fill_pool = false; // The saved migration reserves shared compute.
     uint64_t compute_reserved_ram = 0;
     std::string compute_requested_backend;
 };
 
 // Resolve saved plotting sources and local offers before validating the job budget.
-bool saved_compute_available(std::filesystem::path const& directory = {}, std::string* storage_owner = nullptr);
+bool saved_compute_available(std::filesystem::path const& directory = {}, std::string* storage_owner = nullptr,
+    bool include_fill_source = true);
 void prepare_group_compute(GroupOptions&, bool use_saved_pool = true);
 void configure_group_compute(GroupOptions&, bool use_saved_pool = true);
 void configure_group_reader_options(GroupOptions&, bool migration);

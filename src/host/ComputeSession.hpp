@@ -40,7 +40,7 @@ class AdditionalPlottingPools
 {
 public:
     enum class Use { Plotting, JobInspection, ComputeStatus };
-    explicit AdditionalPlottingPools(std::filesystem::path directory, Use = Use::Plotting);
+    explicit AdditionalPlottingPools(std::filesystem::path directory, Use = Use::Plotting, bool include_fill_source = true);
     ~AdditionalPlottingPools();
     std::vector<group_grow::pool::OwnerBrokerRoute> brokers(std::vector<group_grow::pool::OwnerBrokerRoute>* direct_workers = nullptr);
     std::vector<group_grow::pool::OwnerBrokerRoute> plotting_brokers(group_grow::pool::Endpoint const& primary_endpoint = {},
@@ -55,6 +55,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 bool pinned_compute_broker(GroupOptions const&);
+bool include_fill_pool(GroupOptions const&);
 bool optional_fill_pool(GroupOptions const&);
 bool open_fill_pool(GroupOptions const&, std::filesystem::path const&);
 // Read-only construction of the same finalized offer used by the backend.

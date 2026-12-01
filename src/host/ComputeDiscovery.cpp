@@ -668,7 +668,8 @@ std::vector<Endpoint> AdvertisedPool::pairing_routes() const
                 if (std::find(result.begin(), result.end(), endpoint) == result.end()) result.push_back(endpoint);
     return result;
 }
-std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::span<PoolIdentity const> saved, PairingPolicy minimum)
+std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::span<PoolIdentity const> saved, PairingPolicy minimum,
+    bool include_fill_source)
 {
     std::map<std::string, PoolChoice> choices;
     for (auto const& member : saved)
@@ -677,7 +678,7 @@ std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::spa
         bool preferred = member.pool_id == (primary.defaults.worker_pool.empty() ? primary.pool_id : primary.defaults.worker_pool);
         auto const name = member.can_invite ? member.name : "Pool " + member.pool_id.substr(0, 12);
         choices[member.pool_id] = {member.pool_id, name, member.defaults.broker, "enrolled", true, false, preferred,
-            member.defaults.plotting_source};
+            member.defaults.used_for_plotting(include_fill_source), member.defaults.plotting_source && member.defaults.fill_only};
     }
     for (auto const& [id, pool] : advertised)
     {
@@ -703,7 +704,8 @@ std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::spa
     for (auto& [id, row] : choices)
     {
         if (row.worker_default) row.policy += " (worker default)";
-        if (row.plotting_source) row.policy += " (plotting source)";
+        if (row.fill_only) row.policy += " (ordinary fills only)";
+        else if (row.plotting_source) row.policy += " (plotting source)";
         result.push_back(std::move(row));
     }
     return result;
