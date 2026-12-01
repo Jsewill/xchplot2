@@ -92,6 +92,59 @@ def check_without_account_directory(binary, root):
     print("PASS standalone planning and fill without an account configuration directory", flush=True)
 
 
+def check_first_fill_plot_routes(binary, root, enrollment, pool_id):
+    selection = ["--devices", "cpu", "--compute-directory", enrollment, "--max-host-ram", "512M", "--config", os.devnull]
+    keys = ["-k", 18, "--collection", 0, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED]
+    for layout in ("single", "group"):
+        expected = None
+        for mode in ("off", "auto"):
+            directory = root / f"first-fill-{layout}-{mode}"
+            directory.mkdir()
+            manifest = directory / "job.tsv"
+            settings = [*selection]
+            if mode == "off":
+                settings += ["--compute", "off"]
+            if layout == "single":
+                settings += ["--cpu-workers", 1]
+                group = []
+            else:
+                settings += ["--workers", 1, "--window-bytes", "64K", "--checkpoint-bytes", "64K", "-t", directory]
+                group = ["--group-members", 1]
+            pool.run([binary, "plot", "-o", directory, "--manifest", manifest, *keys, *group, *settings])
+            output, = directory.glob("*.gplot")
+            result = (output.name, pool.digest(output))
+            if mode == "off":
+                expected = result
+                continue
+            assert result == expected, (layout, result, expected)
+            output.unlink()
+            pool.run([binary, "batch", manifest, *settings])
+            assert pool.digest(output) == expected[1], layout
+    grown = []
+    for mode in ("off", "auto"):
+        directory = root / f"first-fill-group-{mode}"
+        output, = directory.glob("*.gplot")
+        original_bytes = output.stat().st_size
+        pool.run([binary, "grow", output, "--max-members", 2, "--workers", 1, "-t", directory,
+                  "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--compute", mode, *selection])
+        assert output.stat().st_size > original_bytes
+        grown.append(pool.digest(output))
+    assert grown[0] == grown[1]
+    command = [binary, "compute", "plotting"]
+    account = ["--directory", enrollment, "--config", os.devnull]
+    pool.run([*command, "add-pool", pool_id, *account])
+    directory = root / "first-fill-withdrawn"
+    directory.mkdir()
+    single = [binary, "plot", "-o", directory, *keys, *selection, "--cpu-workers", 1]
+    selected = pool.run(single, code=2)
+    assert "group construction uses --workers" in selected.stderr, selected
+    pool.run([*command, "remove-pool", pool_id, *account])
+    pool.run(single)
+    original, = (root / "first-fill-single-off").glob("*.gplot")
+    assert pool.digest(directory / original.name) == pool.digest(original)
+    print("PASS first-fill pool preserves ordinary plot routing, seeded output, manifest replay and local growth", flush=True)
+
+
 def check_unselected_seed_scopes(binary, root):
     def produce(command, name, enrollment, *options):
         directory = root / (command + "-" + name)
@@ -892,11 +945,13 @@ def check(binary, root, service_manager=False):
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         assert combined["plotting_source"] and combined["additional_pools"][0]["plotting_source"]
+        assert combined["plotting_scope"] == combined["additional_pools"][0]["plotting_scope"] == "all", combined
         pool_config = root / "pool-default.toml"
         pool_config.write_text(f'[compute.plotting.remove-pool]\npool="{second_pool}"\n')
         run("fill-owner", "plotting", "remove-pool", "--pool", first_pool, config=pool_config)
         detached = status("fill-owner")
         assert not detached["plotting_source"] and detached["additional_pools"][0]["plotting_source"], detached
+        assert detached["plotting_scope"] == "none" and detached["additional_pools"][0]["plotting_scope"] == "all", detached
         assert detached["node_id"] == combined["node_id"] and detached["worker_pool_id"] == combined["worker_pool_id"]
 
         # Start with a paused secondary as the only selected source, then
@@ -1001,8 +1056,19 @@ def check(binary, root, service_manager=False):
 
         port = int(until(job_broker)[1])
         address = f"127.0.0.1:{port}"
-        first = status("fresh-fill", "--broker", address)
-        assert first["plotting_source"] and first["worker_lifetime"] == "stopped", first
+        def first_queued():
+            assert job.process.poll() is None, job.log.read_text()
+            snapshot = status("fresh-fill", "--broker", address)
+            if any(task["state"] == "queued" for broker in snapshot["brokers"] for task in broker["jobs"]):
+                return snapshot
+
+        first = until(first_queued)
+        assert first["plotting_source"] and first["plotting_scope"] == "ordinary-fill" and first["worker_lifetime"] == "stopped", first
+        rows = json.loads(run("fresh-fill", "discover", "--interface", "lo", "--timeout-ms", 100, "--json").stdout)["pools"]
+        row, = [item for item in rows if item["pool_id"] == first["pool_id"]]
+        assert row["plotting_source"] and row["plotting_scope"] == "ordinary-fill", row
+        live = json.loads(pool.run([binary, "status", destination, "--live", "--json", "--config", os.devnull]).stdout)["compute"]
+        assert live["scope"] == "active-job" and live["generation_backend"] == "cpu" and live["brokers_observed"] == 1, live
         broker, = first["brokers"]
         assert broker["authenticated"] and broker["pool_id"] == first["pool_id"], broker
         if os.name != "nt":
@@ -1042,6 +1108,7 @@ def check(binary, root, service_manager=False):
         assert status("first-local")["plotting_source"]
         assert status("fresh-fill")["node_id"] == first["node_id"]
         print("PASS first fill, late worker, job broker shutdown and repeat local byte parity", flush=True)
+        check_first_fill_plot_routes(binary, root, directories["first-local"], status("first-local")["pool_id"])
         directories["capped-fallback"] = root / "capped-fallback"
         run("capped-fallback", "create", "--no-start", "--discovery", "off", "--offer-cpus", "1", "--offer-ram", "16M")
         capped_port = pool.port()

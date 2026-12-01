@@ -35,8 +35,10 @@ struct ComputeDefaults
     bool discovery = true;
     bool idle_only = false; // A join can narrow this machine-wide lending policy.
     bool plotting_source = false; // This pool can supply workers to plotting jobs started here.
+    bool fill_only = false; // A first fill selected this source only for ordinary drive filling.
     PairingPolicy broker_policy = PairingPolicy::Open, join_policy = PairingPolicy::Open;
     std::string local_broker_host() const;
+    bool used_for_plotting(bool include_fill_source) const { return plotting_source && (include_fill_source || !fill_only); }
     Endpoint worker_listener() const;
     bool operator==(ComputeDefaults const&) const = default;
 };

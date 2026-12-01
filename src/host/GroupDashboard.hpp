@@ -1205,7 +1205,11 @@ class DashboardTerminal
             wrap("xchplot2 compute join --pool " + chosen_pool_->id);
             if (!chosen_pool_->can_join) wrap("For a new worker, get a private invitation from this pool and run xchplot2 compute join FILE.");
             if (can_change_pool_ && (chosen_pool_->selectable() || chosen_pool_->plotting_source))
-                wrap(chosen_pool_->plotting_source ? "s Stop using this pool for plotting" : "s Use this pool for plotting");
+            {
+                if (chosen_pool_->fill_only)
+                    wrap(chosen_pool_->plotting_source ? "s Stop using this pool for ordinary fills" : "s Use this pool for all plotting jobs");
+                else wrap(chosen_pool_->plotting_source ? "s Stop using this pool for plotting" : "s Use this pool for plotting");
+            }
             else if (!chosen_pool_->enrolled && !chosen_pool_->can_join)
                 wrap("For plotting, enroll with compute plotting add-pool --invitation FILE.");
             else if (!chosen_pool_->plotting_source)

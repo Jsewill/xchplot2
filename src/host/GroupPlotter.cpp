@@ -262,7 +262,7 @@ public:
                 if (!issues.empty()) status = issues.front().reason;
             }
             dashboard.pool_choices(pool::pool_choices(browser_ ? browser_->pools() : pool::AdvertisedPools{}, saved,
-                primary ? primary->defaults.join_policy : pool::PairingPolicy::Open), std::move(status));
+                primary ? primary->defaults.join_policy : pool::PairingPolicy::Open, pos2gpu::include_fill_pool(args)), std::move(status));
         }
         catch (std::exception const& error) { status_ = error.what(); dashboard.pool_choices({}, status_); }
     }
@@ -21334,6 +21334,14 @@ std::string replot_local_destination_temp(Arguments const& args, group_grow::Rep
 }
 void apply_replot_job(Arguments& args, ReplotInputs const& inputs)
 {
+    // A saved migration can use the first-fill pool only within its reviewed compute envelope.
+    if (!args.automatic_compute && args.pool_broker.empty() && args.compute_mode != "off" &&
+        !inputs.resources.native.compute_owner_identity.empty())
+    {
+        args.reviewed_fill_pool = true;
+        pos2gpu::restore_group_compute_request(args);
+        pos2gpu::configure_group_compute(args);
+    }
     if (!inputs.job) return;
     auto const& local = inputs.job->bindings;
     bool const same_host = local.host == group_grow::profile_detail::host_name() && local.user == replot_local_user();
@@ -21343,7 +21351,8 @@ void apply_replot_job(Arguments& args, ReplotInputs const& inputs)
     if (!same_host) return;
     apply_replot_local_bindings(args, local, inputs.policy_digest);
     if (!args.seed) args.seed = inputs.job->seed;
-    if (!args.seed_owner) args.seed_owner = inputs.job->seed_owner;
+    // Directory lookup can infer a temporary owner before discovering the saved migration.
+    args.seed_owner = inputs.job->seed_owner;
     if (!args.farmer) args.farmer = inputs.job->farmer;
     if (!args.pool_pk && !args.pool_ph && !args.pool_address)
     {

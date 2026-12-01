@@ -32,6 +32,11 @@ void string(std::string_view value)
 {
     pos2gpu::write_json_text(std::cout, value);
 }
+void plotting_source_json(bool selected, bool fill_only)
+{
+    std::cout << ",\"plotting_source\":" << (selected ? "true" : "false") << ",\"plotting_scope\":";
+    string(!selected ? "none" : fill_only ? "ordinary-fill" : "all");
+}
 void resources(pool::Resources const& value)
 {
     std::cout << "{\"cpus\":" << value.cpu_threads << ",\"slots\":" << value.slots
@@ -278,9 +283,9 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
             comma = true; std::cout << "{\"pool_id\":"; string(id);
             if (!row.endpoint.empty()) { std::cout << ",\"endpoint\":"; string(row.endpoint); }
             std::cout << ",\"enrolled\":" << (row.enrolled ? "true" : "false") << ",\"selectable\":" << (row.selectable() ? "true" : "false")
-                      << ",\"worker_default\":" << (row.worker_default ? "true" : "false")
-                      << ",\"plotting_source\":" << (row.plotting_source ? "true" : "false")
-                      << ",\"advertised\":" << (pools.contains(id) ? "true" : "false") << ",\"brokers\":[";
+                      << ",\"worker_default\":" << (row.worker_default ? "true" : "false");
+            plotting_source_json(row.plotting_source, row.fill_only);
+            std::cout << ",\"advertised\":" << (pools.contains(id) ? "true" : "false") << ",\"brokers\":[";
         }
         else if (!output.quiet)
         {
@@ -472,7 +477,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         std::cout << ",\"worker_lend_when\":";
         if (worker_selected) string(worker_idle ? "idle" : "available");
         else std::cout << "null";
-        std::cout << ",\"plotting_source\":" << (identity->defaults.plotting_source ? "true" : "false");
+        plotting_source_json(identity->defaults.plotting_source, identity->defaults.fill_only);
         std::cout << ",\"policy_generation\":" << identity->policy_generation
             << ",\"certificate_expired\":" << (identity->certificate_expired ? "true" : "false")
             << ",\"authority_expired\":" << (identity->authority_expired ? "true" : "false") << ",\"certificate_expires\":";
@@ -497,22 +502,26 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
             if (comma) std::cout << ','; comma = true;
             std::cout << "{\"pool_id\":"; string(member.pool_id); std::cout << ",\"broker\":";
             string(member.defaults.broker.empty() ? "auto" : member.defaults.broker);
-            std::cout << ",\"worker_default\":" << (member.pool_id == worker_pool_id ? "true" : "false")
-                << ",\"plotting_source\":" << (member.defaults.plotting_source ? "true" : "false") << '}';
+            std::cout << ",\"worker_default\":" << (member.pool_id == worker_pool_id ? "true" : "false");
+            plotting_source_json(member.defaults.plotting_source, member.defaults.fill_only);
+            std::cout << '}';
         }
         std::cout << "],\"brokers\":[";
     }
     else if (!output.quiet)
     {
-        auto const automatic_broker = identity->defaults.plotting_source ? "automatic for each plotting job" : "automatic discovery";
+        auto const automatic_broker = !identity->defaults.plotting_source ? "automatic discovery" :
+            identity->defaults.fill_only ? "automatic for each ordinary fill" : "automatic for each plotting job";
         std::cout << "Machine: " << identity->name
             << "\nPool: " << (output.details() ? identity->pool_id : identity->pool_id.substr(0, 12))
-            << (identity->defaults.plotting_source ? "  plotting source" : "  saved enrollment")
+            << (!identity->defaults.plotting_source ? "  saved enrollment" :
+                identity->defaults.fill_only ? "  plotting source (ordinary fills only)" : "  plotting source")
             << "\nBroker: " << (identity->defaults.broker.empty() ? automatic_broker : identity->defaults.broker)
             << "\nWorker pool: " << worker_pool_id << " (" << pool::worker_lifetime_name(local.worker_lifetime) << ")\n";
         if (additional) for (auto const& member : additional->members())
             std::cout << (member.defaults.plotting_source ? "Plotting source " : "Saved enrollment ")
                 << (output.details() ? member.pool_id : member.pool_id.substr(0, 12))
+                << (member.defaults.plotting_source && member.defaults.fill_only ? " (ordinary fills only)" : "")
                 << "  " << (member.defaults.broker.empty() ? "LAN discovery" : member.defaults.broker) << '\n';
         if (output.details())
         {

@@ -309,7 +309,7 @@ std::string profile(std::string const& name, std::string const& node, ComputeDef
         << ' ' << std::quoted(defaults.worker_pool) << ' ' << defaults.slots
         << ' ' << defaults.plotting_source << ' ' << worker_lifetime_name(defaults.worker_lifetime)
         << ' ' << defaults.worker_arguments.size() << ' ' << defaults.idle_only;
-    if (local_fill_seed) output << " local-fill-seed";
+    if (local_fill_seed) output << (defaults.fill_only ? " local-fill-seed" : " selected-local-fill-seed");
     output << '\n';
     for (auto const& argument : defaults.worker_arguments) output << std::quoted(argument) << '\n';
     for (auto const& item : defaults.interfaces) output << std::quoted(item) << '\n';
@@ -713,8 +713,9 @@ static PoolIdentity read_profile(fs::path const& directory)
         if (format >= '9')
         {
             std::string scope;
-            require(bool(input >> scope) && scope == "local-fill-seed", "invalid fill seed namespace");
+            require(bool(input >> scope) && (scope == "local-fill-seed" || scope == "selected-local-fill-seed"), "invalid fill seed namespace");
             result.local_fill_seed = true;
+            defaults.fill_only = scope == "local-fill-seed";
         }
         for (auto value : {WorkerLifetime::Legacy, WorkerLifetime::Foreground, WorkerLifetime::Background, WorkerLifetime::Stopped})
             if (lifetime == worker_lifetime_name(value)) defaults.worker_lifetime = value;
@@ -783,7 +784,7 @@ static PoolIdentity issue_pool(fs::path const& directory, std::string const& nam
     validate_name(name); auto ca = issue("xchplot2 compute pool");
     auto node = random_token().substr(0, 32); auto identity = issue(node, &ca);
     Policy policy; register_member(policy, node, name, identity.cert.get()); sign_policy(policy, ca);
-    ComputeDefaults defaults; defaults.plotting_source = true;
+    ComputeDefaults defaults; defaults.plotting_source = true; defaults.fill_only = local_fill_seed;
     return publish(directory, name, node, pem(ca.cert.get()), identity, pem(ca.key.get()), policy, defaults, local_fill_seed);
 }
 PoolIdentity create_pool(fs::path const& directory, std::string const& name)
@@ -1343,9 +1344,10 @@ void set_plotting_source(PoolIdentity const& primary, PoolIdentity const& member
     PoolLock lock(path);
     auto current = read_profile(path);
     require(current.node_id == member.node_id, "plotting source belongs to another enrollment");
-    if (current.defaults.plotting_source != enabled)
+    if (current.defaults.plotting_source != enabled || (enabled && current.defaults.fill_only))
     {
         current.defaults.plotting_source = enabled;
+        if (enabled) current.defaults.fill_only = false;
         write_profile(current, current.defaults);
     }
     // A retry must notify running plots even if the earlier profile write

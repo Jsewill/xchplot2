@@ -187,6 +187,12 @@ int main()
         auto selected = std::find_if(saved.begin(), saved.end(), [&](auto const& p) { return p.id == enrolled_pool; });
         if (selected == saved.end() || !selected->enrolled || !selected->worker_default || !selected->plotting_source || !selected->selectable())
             throw std::runtime_error("a private advertised pool hid a usable saved enrollment");
+        member.defaults.fill_only = true;
+        auto ordinary = pool_choices({}, std::span(&member, 1));
+        auto other_job = pool_choices({}, std::span(&member, 1), PairingPolicy::Invite, false);
+        if (!ordinary.front().plotting_source || !ordinary.front().fill_only || other_job.front().plotting_source ||
+            !other_job.front().fill_only || !other_job.front().selectable())
+            throw std::runtime_error("a fill-only selection must allow withdrawal during fills and promotion during other jobs");
         if (!public_browser.brokers().empty()) throw std::runtime_error("public announcements entered authenticated broker selection");
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         if (browser.brokers().size() != 2) throw std::runtime_error("discovery included a foreign pool");

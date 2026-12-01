@@ -151,7 +151,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
 void prepare_group_compute(GroupOptions&, bool) {}
 void change_dashboard_plotting_pool(std::filesystem::path const&, std::string const&, bool,
     std::stop_token, std::function<void(std::string)> const&) {}
-bool saved_compute_available(std::filesystem::path const&, std::string*) { return false; }
+bool saved_compute_available(std::filesystem::path const&, std::string*, bool) { return false; }
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed, std::string_view owner)
 { auto result = seed; for (size_t i = 0; i < owner.size(); ++i) result[i % result.size()] ^= uint8_t(owner[i]); return result; }
 int run_group(GroupOptions const& options)

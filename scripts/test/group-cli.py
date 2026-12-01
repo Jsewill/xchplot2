@@ -4211,6 +4211,17 @@ def check_replot(binary, root, reference=None):
     legacy_metadata = json.loads(run("plan", "--from-plan", legacy_review, "--json").stdout)
     assert legacy_metadata["verification_policy"]["mode"] == "strict"
     assert legacy_metadata["batches"][0]["full_proof_required"] and snapshot(farm) == before
+    # A later ordinary fill can host workers without changing this saved local review.
+    fill_host, fill_pool = directory / "first fill host", directory / "first fill pool"
+    fill_host.mkdir()
+    run("fill", fill_host, *options, *keys, "--compute", "auto", "--compute-directory", fill_pool, "--quiet")
+    assert (fill_pool / "profile").is_file()
+    current = json.loads(run("plan", "--from-plan", legacy_review, "--compute-directory", fill_pool,
+                             "--compute", "auto", "--compute-local", "on", "--offer-cpus", 0, "--json").stdout)
+    assert current["feasible"] and current["batches"] == legacy_metadata["batches"] and snapshot(farm) == before
+    unreserved = json.loads(run("plan", "--from-plan", legacy_review, "--compute-directory", fill_pool,
+                                "--compute-broker", "auto", "--json", code=2).stdout)
+    assert "selected compute worker has no reviewed physical service reservation" in unreserved["infeasibility_reasons"]
     final = Path(legacy_metadata["batches"][0]["path"])
     assert final.name != Path(review["batches"][0]["path"]).name
     assert final.suffix == ".gplot" and review["job_id"] in final.name
