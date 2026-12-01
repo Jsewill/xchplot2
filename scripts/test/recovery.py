@@ -11,11 +11,31 @@ import queue
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+
+
+def output_entries(directory):
+    entries = set(directory.iterdir())
+    lock = directory / ".xchplot2.directory.lock"
+    if os.name == "nt" and lock in entries:
+        info = lock.lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0, lock
+        assert not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT, lock
+        entries.remove(lock)
+    return entries
+
+
+def windows_filesystem(file):
+    import msvcrt
+    name = ctypes.create_unicode_buffer(32)
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(file.fileno()))
+    assert ctypes.windll.kernel32.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, name, len(name))
+    return name.value
 
 
 def check_test_interruption(binary, out, cancel_signal):
@@ -33,7 +53,7 @@ def check_test_interruption(binary, out, cancel_signal):
         finally:
             if process.poll() is None:
                 process.kill()
-    assert process.returncode == 4 and "Wrote:" not in stdout and not list(destination.iterdir()), (stdout, stderr)
+    assert process.returncode == 4 and "Wrote:" not in stdout and not output_entries(destination), (stdout, stderr)
 
 
 def publication_sync_environment(out):
@@ -322,6 +342,7 @@ def check_bench_interruption(binary, out, cancel_signal):
                 "-o", str(destination)]
         if keep:
             args.append("--keep")
+        changed_output = bool(mutation)
         with path.open("w", encoding="utf-8") as log:
             process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
@@ -335,19 +356,52 @@ def check_bench_interruption(binary, out, cancel_signal):
                                 if " done: bench-" in line)
                     changed = destination / name
                     marker = b"preserve changed file"
+                    before = changed.stat()
                     if mutation == "replace":
+                        # A replacement may reuse a FAT directory slot as well as its size and write time.
                         changed.rename(out / "saved benchmark plot")
-                        changed.write_bytes(marker)
-                    else:
-                        before = changed.stat()
-                        with changed.open("r+b") as plot:
+                        with changed.open("wb") as plot:
                             plot.write(marker)
-                        # Keep the integer second as well as the object and length.
-                        offset = 100_000_000 if before.st_mtime_ns % 1_000_000_000 < 500_000_000 else -100_000_000
-                        os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns + offset))
+                            plot.truncate(before.st_size)
+                        os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
                         after = changed.stat()
-                        assert os.path.samestat(before, after) and after.st_size == before.st_size
-                        assert after.st_mtime_ns == before.st_mtime_ns + offset
+                        assert after.st_size == before.st_size and after.st_mtime_ns == before.st_mtime_ns
+                    else:
+                        with changed.open("rb") as plot:
+                            prefix = plot.read(len(marker))
+                            filesystem = windows_filesystem(plot) if os.name == "nt" else ""
+                        if filesystem in ("FAT", "FAT32", "exFAT"):
+                            # First reproduce a natural equal-length edit with an unchanged FAT timestamp.
+                            if filesystem != "exFAT":
+                                control = destination / "timestamp control"
+                                for attempt in range(4):
+                                    control.write_bytes(b"original")
+                                    stamp = control.stat().st_mtime_ns
+                                    with control.open("r+b") as unprotected:
+                                        unprotected.write(b"modified")
+                                    if control.stat().st_mtime_ns == stamp:
+                                        break
+                                assert control.stat().st_mtime_ns == stamp and control.read_bytes() == b"modified"
+                                control.unlink()
+                            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                            kernel.CreateFileW.restype = ctypes.c_void_p
+                            writer = kernel.CreateFileW(str(changed), 0x40000000, 7, None, 3, 0, None)
+                            if writer != ctypes.c_void_p(-1).value:
+                                kernel.CloseHandle(ctypes.c_void_p(writer))
+                                raise AssertionError("FAT benchmark admitted a writer to its published output")
+                            assert ctypes.get_last_error() == 32  # ERROR_SHARING_VIOLATION
+                            with changed.open("rb") as plot:
+                                assert plot.read(len(marker)) == prefix
+                            changed_output = False
+                        else:
+                            with changed.open("r+b") as plot:
+                                plot.write(marker)
+                            # Keep the integer second as well as the object and length.
+                            offset = 100_000_000 if before.st_mtime_ns % 1_000_000_000 < 500_000_000 else -100_000_000
+                            os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns + offset))
+                            after = changed.stat()
+                            assert os.path.samestat(before, after) and after.st_size == before.st_size
+                            assert after.st_mtime_ns == before.st_mtime_ns + offset
                 process.send_signal(cancel_signal)
                 stdout, _ = process.communicate(timeout=180)
             finally:
@@ -355,7 +409,7 @@ def check_bench_interruption(binary, out, cancel_signal):
                     process.kill()
                     process.wait()
         detail = path.read_text(encoding="utf-8")
-        assert process.returncode == (2 if mutation else 4) and not stdout and "[bench] interrupted after " in detail, detail
+        assert process.returncode == (2 if changed_output else 4) and not stdout and "[bench] interrupted after " in detail, detail
         assert "[bench] FAILED" not in detail and unrelated.read_bytes() == b"preserve", detail
         completed = [line.rsplit(" done: ", 1)[1] for line in detail.splitlines() if " done: bench-" in line]
         assert (pass_number - 1) * count < len(completed) < pass_number * count, completed
@@ -363,12 +417,12 @@ def check_bench_interruption(binary, out, cancel_signal):
         kept = [Path(line.removeprefix("[bench] kept ")) for line in detail.splitlines() if line.startswith("[bench] kept ")]
         assert set(kept) == {destination / name for name in expected if keep}, detail
         remaining = {unrelated, *kept}
-        if mutation:
+        if changed_output:
             assert "[bench] preserving changed output: " + str(changed) in detail, detail
             with changed.open("rb") as plot:
                 assert plot.read(len(marker)) == marker
             remaining.add(changed)
-        assert set(destination.iterdir()) == remaining, detail
+        assert output_entries(destination) == remaining, detail
 
 
 def check_publication_paths(binary, out, row, common):
@@ -393,7 +447,7 @@ def check_publication_paths(binary, out, row, common):
             for outputs in ((target, conflict), (conflict, target)):
                 write_rows(fmt, outputs)
                 result = subprocess.run(batch, capture_output=True, text=True, encoding="utf-8", timeout=30)
-                assert result.returncode == 2 and not result.stdout and set(work.iterdir()) == {manifest}, result
+                assert result.returncode == 2 and not result.stdout and output_entries(work) == {manifest}, result
         # The ordinary writer and raw-member writer can use a full filename
         # component even when an appended .partial would exceed the limit.
         if fmt != "gplot-v2-grouped":
@@ -402,7 +456,7 @@ def check_publication_paths(binary, out, row, common):
             subprocess.run(batch, check=True, capture_output=True, timeout=90)
             stamp = long_output.stat().st_mtime_ns
             subprocess.run([*batch, "--resume", "--max-host-ram", "1"], check=True, capture_output=True, timeout=30)
-            assert long_output.stat().st_mtime_ns == stamp and set(work.iterdir()) == {manifest, long_output}
+            assert long_output.stat().st_mtime_ns == stamp and output_entries(work) == {manifest, long_output}
             subprocess.run([binary, "verify", str(long_output), "--full", "--trials", "100",
                             "--config", os.devnull], check=True, capture_output=True, timeout=90)
             long_output.unlink()
@@ -440,7 +494,7 @@ def check_publication_paths(binary, out, row, common):
         for paths in ((target, checkpoint), (checkpoint, target), (checkpoint,)):
             write_rows(fmt, paths)
             refused = subprocess.run(batch, capture_output=True, timeout=60)
-            assert refused.returncode == 2 and set(work.iterdir()) == {manifest, private} and checkpoint.is_file(), refused
+            assert refused.returncode == 2 and output_entries(work) == {manifest, private} and checkpoint.is_file(), refused
     for fmt in ("gplot-v2", "raw-v2"):
         # NTFS spellings of a hidden target still refer to the same private file.
         write_rows(fmt, [target.with_name(target.name.upper()) if os.name == "nt" else target])
@@ -448,7 +502,7 @@ def check_publication_paths(binary, out, row, common):
         assert refused.returncode == 3 and b"Group construction is pending" in refused.stderr, refused
     write_rows(group, [target])
     subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=90)
-    assert set(work.iterdir()) == {manifest, private, target} and not checkpoint.parent.exists()
+    assert output_entries(work) == {manifest, private, target} and not checkpoint.parent.exists()
     assert (target.stat().st_ino, target.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert hashlib.sha256(target.read_bytes()).digest() == expected
 
@@ -552,15 +606,12 @@ def main(cancel_signal):
                 missing.rename(job)
                 readonly = None
                 if windows:
-                    import msvcrt
                     # Confirm recovery still works with only read access to a
                     # completed plot on local NTFS's write-through namespace.
                     candidate = Path(paths[0])
                     with candidate.open("rb") as held:
-                        fsname = ctypes.create_unicode_buffer(32)
-                        handle = ctypes.c_void_p(msvcrt.get_osfhandle(held.fileno()))
-                        assert kernel.GetVolumeInformationByHandleW(handle, None, 0, None, None, None, fsname, len(fsname))
-                    if fsname.value == "NTFS" and kernel.GetDriveTypeW(str(candidate.anchor)) != 4:
+                        fsname = windows_filesystem(held)
+                    if fsname == "NTFS" and kernel.GetDriveTypeW(str(candidate.anchor)) != 4:
                         readonly = (candidate, candidate.stat().st_mode)
                         candidate.chmod(0o400)
                 try:

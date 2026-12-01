@@ -86,7 +86,14 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
 
     entry.out_dir = tmp.parent_path().string();
     entry.out_name = tmp.filename().string();
-    pos2gpu::write_plot_file_parallel(tmp.string(), fragments, entry);
+    namespace io = group_grow::file_io;
+    bool identified = false;
+    pos2gpu::write_plot_file_parallel(tmp.string(), fragments, entry, 0, {},
+        [&](auto const&, pos2gpu::PublishedPlotFile file) {
+            io::Stat named{};
+            identified = !io::inspect_link(tmp, &named, io::FileUse::ordinary) && file.matches(named);
+        });
+    if (!identified) { std::fprintf(stderr, "writer did not identify its published plot\n"); return false; }
     if (!raw) fragments.erase(std::unique(fragments.begin(), fragments.end()), fragments.end());
 
     std::vector<uint64_t> roundtrip = pos2gpu::read_plot_file_fragments(tmp.string());

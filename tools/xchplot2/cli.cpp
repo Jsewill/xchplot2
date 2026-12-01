@@ -812,7 +812,7 @@ std::string prepare_tmpfs_scratch(std::uintmax_t bytes)
 
 struct BenchFile {
     std::filesystem::path path;
-    std::optional<group_grow::file_io::Stat> published;
+    std::optional<pos2gpu::PublishedPlotFile> published;
     bool ready = false;
 };
 
@@ -1093,25 +1093,43 @@ bool finish_bench_files(BenchMeasurement& pass, bool keep)
 {
     namespace io = group_grow::file_io;
     bool ok = true;
-    for (auto const& [name, file] : pass.files) {
+    for (auto& [name, file] : pass.files) {
         if (!file.published) continue;
         auto const path = io::path_text(file.path);
         io::Stat current{};
+#ifdef _WIN32
+        pos2gpu::PublishedPlotFile::Handle removal;
+        if (file.published->fat_file && !(keep && file.ready)) {
+            // Deny another write or rename while checking and removing this original object.
+            HANDLE guard = ::ReOpenFile(file.published->fat_file.get(), GENERIC_READ | DELETE, FILE_SHARE_READ, 0);
+            if (guard == INVALID_HANDLE_VALUE) {
+                auto const error = std::system_category().message(int(::GetLastError()));
+                if (io::inspect_link(file.path, &current, io::FileUse::ordinary) && errno == ENOENT) continue;
+                std::fprintf(stderr, "[bench] cannot reserve %s for removal: %s\n", path.c_str(), error.c_str());
+                ok = false; continue;
+            }
+            removal.reset(guard);
+        }
+#endif
         if (io::inspect_link(file.path, &current, io::FileUse::ordinary)) {
             if (errno == ENOENT) continue;
             std::fprintf(stderr, "[bench] cannot inspect %s: %s\n", path.c_str(), std::strerror(errno));
-        } else if (!io::is_regular(current.st_mode) || !io::same_file(*file.published, current) ||
-                   file.published->st_size != current.st_size ||
-                   file.published->st_mtim.tv_sec != current.st_mtim.tv_sec ||
-                   file.published->st_mtim.tv_nsec != current.st_mtim.tv_nsec) {
+        } else if (!file.published->matches(current)) {
             std::fprintf(stderr, "[bench] preserving changed output: %s\n", path.c_str());
         } else if (keep && file.ready) {
             std::fprintf(stderr, "[bench] kept %s\n", path.c_str());
             continue;
         } else {
             std::error_code error;
-            std::filesystem::remove(pos2gpu::private_storage_path(file.path), error);
-            if (!error) continue;
+#ifdef _WIN32
+            if (removal) {
+                FILE_DISPOSITION_INFO disposition{TRUE};
+                if (!::SetFileInformationByHandle(removal.get(), FileDispositionInfo, &disposition, sizeof(disposition)))
+                    error = {int(::GetLastError()), std::system_category()};
+            } else
+#endif
+                std::filesystem::remove(pos2gpu::private_storage_path(file.path), error);
+            if (!error) { file.published.reset(); continue; }
             std::fprintf(stderr, "[bench] cannot remove %s: %s\n", path.c_str(), error.message().c_str());
         }
         ok = false;
@@ -1134,9 +1152,9 @@ bool run_bench_pass(
     for (auto const& entry : entries)
         pass.files.emplace(entry.out_name, BenchFile{io::native_path(entry.out_dir) / io::native_path(entry.out_name), {}, false});
     std::mutex paths_mutex;
-    run_opts.on_plot_visible = [&](pos2gpu::BatchEntry const& entry, io::Stat const& file) {
+    run_opts.on_plot_visible = [&](pos2gpu::BatchEntry const& entry, pos2gpu::PublishedPlotFile file) {
         std::lock_guard lock(paths_mutex);
-        pass.files.at(entry.out_name).published = file;
+        pass.files.at(entry.out_name).published = std::move(file);
     };
     run_opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
         std::lock_guard lock(paths_mutex);

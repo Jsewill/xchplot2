@@ -3509,6 +3509,9 @@ xchplot2 bench -k 28 -o /scratch --compute-only
 | `--target-size TiB` | Estimate time to fill this capacity instead of the output directory's free space |
 | `-v`, `-q` | More worker detail, or quieter informational output |
 
+On Windows FAT, FAT32 and exFAT, benchmark plots can be read or renamed during the run.
+Edit retained plots after the benchmark finishes.
+
 The queue contains `(warmup + num) × workers` plots. Faster workers can
 complete more of that queue; `-n` does not guarantee equal per-worker counts.
 Each worker's warmup is excluded separately. `-v` adds the steady-state
