@@ -431,30 +431,13 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         return unsigned((n + kThreads - 1) / kThreads);
     };
 
-    // ---- pool aliases ----
-    // d_pair_a carries the "current phase match output": T1, then T2, then T3.
-    // d_pair_b carries the "current phase sort output": sorted T1, sorted T2,
-    // then final uint64_t fragments. Each subsequent phase's output overwrites
-    // the previous (consumed) contents in the same slot.
-    XsCandidateGpu* d_xs             = static_cast<XsCandidateGpu*>(pool.d_storage);
-    // d_pair_a-derived aliases (d_t1_meta, d_t1_mi, d_t2_meta, d_t2_mi,
-    // d_t2_xbits, d_t3) are NOT declared here. They're declared inside
-    // the Xs phase block below, right after pool.ensure_pair_a()
-    // performs the lazy malloc_device for d_pair_a. Deferring that
-    // alloc until after Xs gen has been submitted to the queue lets
-    // the ~400-500 ms CPU-side malloc_device overlap with Xs's
-    // ~750 ms GPU execution — saves ~400-500 ms off first-plot wall;
-    // batch plots 2+ hit ensure_pair_a's cached-pointer fast path
-    // so the alloc cost is paid exactly once per pool.
-    //
-    // d_pair_b-derived aliases stay up here because d_pair_b is
-    // eager-allocated by the pool ctor: Xs gen needs it as scratch
-    // from the start of the pipeline.
-    uint64_t*       d_t1_meta_sorted  = static_cast<uint64_t*>      (pool.d_pair_b);
-    uint64_t*       d_t2_meta_sorted  = static_cast<uint64_t*>      (pool.d_pair_b);
-    uint32_t*       d_t2_xbits_sorted = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(pool.d_pair_b) + pool.cap * sizeof(uint64_t));
-    uint64_t*       d_frags_out       = static_cast<uint64_t*>      (pool.d_pair_b);
+    // B is Xs workspace until T1 consumes the sorted candidates. T2 then
+    // reads the T1 metadata at its start and writes x-bits immediately after it.
+    auto* d_xs = static_cast<XsCandidateGpu*>(pool.d_storage);
+    auto* d_t1_meta_sorted = static_cast<uint64_t*>(pool.d_pair_b);
+    auto* d_t2_meta_sorted = d_t1_meta_sorted;
+    auto* d_t2_xbits = reinterpret_cast<uint32_t*>(d_t1_meta_sorted + cap);
+    auto* d_frags_out = d_t2_meta_sorted;
 
     uint64_t*       d_count        = pool.d_counter;
     // Xs phase needs ~3.22 GB scratch at k=28 in split-keys_a mode
@@ -567,36 +550,18 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                                        d_xs, d_xs_temp, &xs_temp_bytes,
                                        nullptr, nullptr, q,
                                        d_xs_split_keys_a);
-    // Overlap d_pair_a's lazy malloc_device (~400-500 ms for 4.36 GB at
-    // k=28) with Xs gen's GPU execution. In production
-    // (timing disabled), launch_construct_xs_profiled returns
-    // immediately with the kernel in-flight on the queue; this CPU-side
-    // alloc then runs in parallel and its wall is hidden behind Xs's
-    // ~750 ms GPU work. In phase_timing mode xs-timing's internal
-    // q.waits serialise Xs first, then this alloc pays full wall — a
-    // diagnostic-mode trade-off.
+    // Xs can run while the host allocates the match columns.
     void* const d_pair_a_raw = pool.ensure_pair_a();
     end_phase(p_xs);
 
-    // d_pair_a-derived aliases, now that the lazy alloc has resolved.
-    // Same layout as the old eager version — just computed from the
-    // local d_pair_a_raw instead of pool.d_pair_a so there's no
-    // confusion about when the pointer became valid.
-    //
-    // T1 match output is SoA, carved out of d_pair_a. Layout: meta[cap]
-    // (cap·8 B) then mi[cap] (cap·4 B). Total cap·12 B, fits in d_pair_a's
-    // cap·16 B budget.
-    uint64_t*     d_t1_meta = static_cast<uint64_t*>(d_pair_a_raw);
-    uint32_t*     d_t1_mi   = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(d_pair_a_raw) + pool.cap * sizeof(uint64_t));
-    // T2 match output is SoA, carved out of d_pair_a. Layout: meta[cap]
-    // (cap·8 B), then mi[cap] (cap·4 B), then xbits[cap] (cap·4 B). Total
-    // cap·16 B, matching d_pair_a's size.
-    uint64_t*     d_t2_meta  = static_cast<uint64_t*>(d_pair_a_raw);
-    uint32_t*     d_t2_mi    = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(d_pair_a_raw) + pool.cap * sizeof(uint64_t));
-    uint32_t*     d_t2_xbits = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(d_pair_a_raw) + pool.cap * (sizeof(uint64_t) + sizeof(uint32_t)));
+    // T1 and T2 successively write the same metadata and match-info columns.
+    auto* d_t1_meta = static_cast<uint64_t*>(d_pair_a_raw);
+    auto* d_t1_mi = reinterpret_cast<uint32_t*>(d_t1_meta + cap);
+    auto* d_t2_meta = d_t1_meta;
+    auto* d_t2_mi = d_t1_mi;
+    // The sort writes the sorted keys to d_keys_out. Its input column can
+    // now receive sorted x-bits and stays above the T3 fragment output.
+    auto* d_t2_xbits_sorted = d_t2_mi;
     T3PairingGpu* d_t3       = static_cast<T3PairingGpu*>(d_pair_a_raw);
 
     // ---------- Phase T1 ----------
@@ -734,14 +699,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // Xs gen / sort per-phase timings stubbed in slice 17b — see profiling
     // notes above.
 
-    // Release d_pair_a so it isn't held between plots in a batch run.
-    // At ~5 ms/alloc on amdgcn (sycl::malloc_device effectively just
-    // reserves virtual address space), the per-plot realloc cost is
-    // below noise, but freeing 4.36 GB during the inter-plot gap means
-    // the pool path is viable on cards with ~7-8 GiB free that would
-    // otherwise hit InsufficientVramError and fall back to streaming.
-    // The final q.wait() inside the D2H block above has already drained
-    // T3 sort so the buffer is safe to free.
+    // The final sort and handoff have finished using the match columns.
     pool.release_pair_a();
 
     report_phases();

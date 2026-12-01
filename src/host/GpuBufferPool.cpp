@@ -28,9 +28,6 @@
 #include "host/VramProbe.hpp"  // validate_sysman_reading — Level Zero probe sanity
 
 #include "gpu/XsKernel.cuh"
-#include "gpu/T1Kernel.cuh"
-#include "gpu/T2Kernel.cuh"
-#include "gpu/T3Kernel.cuh"
 
 #include <sycl/sycl.hpp>
 
@@ -116,42 +113,17 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
     result.total_xs = 1ULL << k;
     result.cap      = max_pairs_per_section(k, num_section_bits) * (1ULL << num_section_bits);
 
-    // d_storage must hold EITHER total_xs XsCandidateGpu (8 B each) OR
-    // THREE cap-sized uint32 key/val arrays during sort. Only three, not
-    // four: the sort API signature takes a (keys_in, keys_out, vals_in,
-    // vals_out) quad, but pool-path callers always pass the SoA match-info
-    // stream (d_t1_mi / d_t2_mi, living in d_pair_a) as keys_in, so the
-    // keys_in slot inside d_storage was never read. Dropping it saves
-    // cap·4 B (~1.09 GiB at k=28) — enough to close the 0.71 GiB pool
-    // shortfall on 12 GiB cards.
+    // Xs candidates and the three sort columns occupy this buffer in turn.
+    // The match-info column in A supplies the sort's input keys.
     result.storage_bytes = std::max(
         static_cast<size_t>(result.total_xs) * sizeof(XsCandidateGpu),
         static_cast<size_t>(result.cap) * 3 * sizeof(uint32_t));
 
-    // d_pair_a holds the *match output* of the current phase: T1 SoA
-    // (meta·8 B + mi·4 B = 12 B), T2 SoA (meta·8 B + mi·4 B + xbits·4 B =
-    // 16 B), then T3 (T3PairingGpu, 8 B). Worst case is T2 at 16 B/entry.
-    // It does NOT alias the Xs construction scratch — that's d_pair_b.
-    result.pair_a_bytes = std::max({
-        static_cast<size_t>(result.cap) * sizeof(T1PairingGpu),
-        static_cast<size_t>(result.cap) * sizeof(T2PairingGpu),
-        static_cast<size_t>(result.cap) * sizeof(T3PairingGpu),
-        static_cast<size_t>(result.cap) * sizeof(uint64_t),
-    });
+    // T1 and T2 each use a 64-bit metadata column and a 32-bit match-info
+    // column in A. T2 writes x-bits beside the sorted T1 metadata in B.
+    // After the radix sort, its unused key column receives the sorted x-bits.
+    result.pair_a_bytes = size_t(result.cap) * (sizeof(uint64_t) + sizeof(uint32_t));
 
-    // d_pair_b holds the *sort output* of the current phase (sorted T1
-    // meta, sorted T2 meta+xbits, T3 frags) AND the Xs construction
-    // scratch. Sized to the max of those.
-    //
-    // Split-keys_a optimisation: the pool places the Xs sort's keys_a
-    // slot (total_xs·u32 = 1 GiB at k=28) in d_storage's tail — idle
-    // during Xs gen+sort, and the final pack phase only writes
-    // d_storage[0..total_xs·8), leaving the tail region undisturbed.
-    // This drops xs_temp_bytes from ~4.36 GB (4·N·u32 + cub) to
-    // ~3.22 GB (3·N·u32 + cub). At k=28 pair_b is then bounded by
-    // cap·12 (sorted T2 meta+xbits = 3.27 GB) rather than xs scratch,
-    // saving ~1.09 GB off the pool's peak VRAM requirement vs the
-    // pre-split layout.
     uint8_t dummy_plot_id[32] = {};
     // Non-null sentinel tells launch_construct_xs to report the
     // split-layout size. The sentinel value is read only in sizing
@@ -161,12 +133,8 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
     launch_construct_xs(dummy_plot_id, k, testnet,
                                    nullptr, nullptr, &result.xs_temp_bytes, q,
                                    xs_split_sentinel);
-    result.pair_b_bytes = std::max({
-        static_cast<size_t>(result.cap) * sizeof(uint64_t),                          // sorted T1 meta
-        static_cast<size_t>(result.cap) * (sizeof(uint64_t) + sizeof(uint32_t)),     // sorted T2 meta+xbits
-        static_cast<size_t>(result.cap) * sizeof(uint64_t),                          // T3 frags out
-        result.xs_temp_bytes,                                                        // Xs aliased scratch (3·N·u32 + cub)
-    });
+    // B holds the Xs sort workspace first, then one metadata and one x-bit column.
+    result.pair_b_bytes = std::max(result.xs_temp_bytes, result.pair_a_bytes);
 
     // Query CUB sort scratch sizes (largest across T1/T2/T3 sorts).
     size_t s_pairs = 0;

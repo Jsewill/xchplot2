@@ -14,16 +14,11 @@
 //                               is ALWAYS the SoA match-info stream
 //                               from d_pair_a (d_t1_mi / d_t2_mi), so
 //                               d_storage doesn't allocate for it —
-//                               saves cap·4 B (~1.09 GiB at k=28) vs
+//                               saves cap·4 B (1,040 MiB at k=28) vs
 //                               the old 4-slot layout.
-//   d_pair_a       (~4.4 GB)  — T1/T2/T3 match output (reused across phases).
-//                               Sized to the largest match-output: cap·16 B
-//                               for T2 (meta+mi+xbits SoA). Does NOT alias the
-//                               Xs phase scratch — that lives in d_pair_b.
-//   d_pair_b       (~4.4 GB)  — *_sorted / frags_out (reused across phases),
-//                               AND the Xs construction scratch. Sized to
-//                               max(largest sorted-output, xs_temp_bytes);
-//                               at k=28 xs_temp dominates.
+//   d_pair_a       — T1/T2 metadata + match info (12 bytes per row), then T3 fragments.
+//   d_pair_b       — Xs sort workspace, then sorted metadata + unsorted T2 x-bits.
+//                    T2 permutes x-bits into the radix sort's unused key column.
 //   d_sort_scratch (~MB)      — Radix sort scratch. After ping-pong refactor:
 //                               CUB DoubleBuffer mode shrinks this from ~2 GB
 //                               to ~MB; SortSycl already ping-pongs over the
@@ -36,14 +31,8 @@
 //                                 the producer from overwriting in-flight
 //                                 reads. N defaults to 3 (see kNumPinnedBuffers).
 //
-// Total ~12 GB device + ~6.6 GB pinned host at k=28 — fits (just) in the
-// 11.98 GiB free VRAM of a Navi 22 (RX 6700 XT) after the d_storage
-// slot-trim above. Pre-trim the total was ~13.1 GB and overshot this
-// card's budget by ~0.7 GiB, forcing a fallback to the streaming
-// pipeline which costs an extra ~5 s at k=28.
-//
-// Note: T1/T2/T3 match kernels report temp_bytes = 0 (no scratch needed).
-// Only the Xs phase wants ~4.4 GB of scratch, and we alias d_pair_b for that.
+// sizing() queries the selected sort backend. The same byte counts size the
+// allocations and determine whether the pool fits the available device memory.
 
 #pragma once
 
@@ -106,8 +95,8 @@ struct GpuBufferPool {
     uint64_t total_xs           = 0;
     uint64_t cap                = 0;
     size_t   storage_bytes      = 0;
-    size_t   pair_a_bytes       = 0; // max(T1/T2/T3 match-output footprints)
-    size_t   pair_b_bytes       = 0; // max(*_sorted footprints, xs_temp_bytes)
+    size_t   pair_a_bytes       = 0; // T1/T2 metadata and match info
+    size_t   pair_b_bytes       = 0; // max(metadata + x-bits, xs_temp_bytes)
     size_t   xs_temp_bytes      = 0; // scratch size the Xs phase asks for
     size_t   sort_scratch_bytes = 0;
     size_t   pinned_bytes       = 0; // per pinned buffer
@@ -153,36 +142,12 @@ struct GpuBufferPool {
     // charged to the owning worker without a second free of the same pointer.
     void release_pinned(int idx);
 
-    // Returns pool.d_pair_a, allocating it on first use. Deferred
-    // from ctor so run_gpu_pipeline can submit Xs gen *before*
-    // paying this 4.36 GB malloc_device. Thread-safe via double-
-    // checked locking on pair_a_mu_.
-    //
-    // Measured on RX 6700 XT / ROCm 6.2 / AdaptiveCpp HIP:
-    // sycl::malloc_device of 4.36 GB takes ~5 ms (the driver
-    // almost certainly just reserves virtual-address space and
-    // defers physical commit to first write). Overlap benefit
-    // vs eager alloc is therefore ~5 ms in practice, below noise.
-    // The lazy pattern is kept because (a) it's a drop-in
-    // replacement with zero regression, (b) it mirrors
-    // ensure_pinned, and (c) it enables release_pair_a() below.
+    // Allocate the match columns after Xs generation has been submitted.
+    // Both operations serialize access to the allocation with pair_a_mu_.
     void* ensure_pair_a();
 
-    // Frees d_pair_a if it's allocated, so a subsequent
-    // ensure_pair_a() will re-allocate. Called by the pool path
-    // at the end of each plot in a batch to shrink the
-    // inter-plot VRAM peak. With ~5 ms malloc on AMD, the
-    // release-and-realloc cost is below noise per plot, while
-    // the 4.36 GB VRAM freed during file-write / D2H-consume
-    // phases lets the pool path fit cards with ~7-8 GiB free
-    // that would otherwise hit the InsufficientVramError path
-    // and fall back to streaming.
-    //
-    // Thread-safe via pair_a_mu_; lock-order is
-    // (pair_a_mu_ → sycl::free) so release can run concurrently
-    // with a future ensure_pair_a from a different thread
-    // without deadlock. In practice run_batch is single-producer
-    // so contention is zero.
+    // The pipeline releases the columns after each member's final sort and
+    // output handoff, making that VRAM available while the writer drains.
     void release_pair_a();
 
 private:

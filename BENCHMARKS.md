@@ -1,18 +1,42 @@
 # Benchmarks
 
 The September GPU measurements use the pre-1.0 cipher and raw format.
-Current `.gplot` measurements cover [native CPU plotting](#native-cpu-plotting),
+Current `.gplot` measurements cover [GPU matching with limited VRAM](#gpu-matching-with-limited-vram),
+[native CPU plotting](#native-cpu-plotting),
 [native Windows grouped plotting](#native-windows-grouped-plotting)
 and [grouped plots on HDDs](#grouped-plots-on-hdds). See also the
 [CPU plotting memory experiment](#cpu-plotting-memory-experiment).
 Use [`xchplot2 bench`](REFERENCE.md#benchmarking) to measure your system.
 
+## GPU matching with limited VRAM
+
+On December 1, 2026, a Linux Radeon RX 6700 XT built the same k28 plot
+groups before and after the matching and buffer changes. With a 10 GiB
+VRAM limit, the earlier build selected the Plain streaming tier. Reusing
+the radix sort's key storage saves 1,040 MiB at k28, so the updated build
+could use the in-memory GPU pool. Each matching kernel can also share
+candidate pairs among the threads in a workgroup.
+
+| Strength | Members per group | Earlier seconds per completed member | Updated seconds per completed member |
+|---:|---:|---:|---:|
+| 2 | 2 | 12.87 | 11.07 |
+| 6 | 1 | 107.22 | 100.57 |
+
+Both builds used incremental construction, compact members, four CPU
+workers, a 15 GiB host RAM budget and a RAM-backed destination. Times
+include process startup and publication of the complete file. The strength-2
+figures are medians of three warm runs with phase timing disabled.
+The strength-6 figures are one profiled run per build. Both builds produced
+identical files at each strength and passed full proof verification.
+The strength-2 file also matched the independent CPU plot byte for byte.
+For physical drive results, see [grouped plots on HDDs](#grouped-plots-on-hdds).
+
+## GPU results
+
 Single-GPU results measured September 9, 2026, at **k=28, strength=2**.
 Each run measured ten plots after two warmups, including FSE compression,
 file writes, and fsync. Times are completion intervals, reported as mean ±
 standard deviation (σ). Output size was approximately 0.921 GiB/plot.
-
-## GPU results
 
 | GPU / build | Tier | Time, s/plot (mean ± σ) | Driver VRAM, MiB | Host RSS, GiB |
 |---|---|---:|---:|---:|

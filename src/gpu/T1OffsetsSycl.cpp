@@ -1,6 +1,7 @@
 // One SYCL work-item per bucket finds the first qualifying row by binary
 // search. The offset kernels wait for their results before returning.
 
+#include "gpu/MatchCandidatesSycl.hpp"
 #include "gpu/MatchKernelCommon.cuh"
 #include "gpu/SyclBackend.hpp"
 #include "gpu/T1Offsets.cuh"
@@ -118,97 +119,55 @@ void launch_t1_match_all_buckets(
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
-    constexpr size_t threads = 256;
+    constexpr size_t threads = match_threads;
 
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
+    using Pair = MatchPair<uint32_t>;
+    bool const compact = local_match_pairs_fit<uint32_t>(q.get_device());
+    auto const grid = sycl::nd_range<2>{
+        sycl::range<2>{num_buckets_in_range, size_t{groups} * threads},
+        sycl::range<2>{1, threads}};
+    uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
+    uint32_t const info_mask = num_match_info_bits >= 32 ? UINT32_MAX : (1u << num_match_info_bits) - 1;
+    auto emit = [=](Pair pair, uint32_t const* tables) {
+        auto const hash = pairing_smem(keys, pair.left, pair.right, tables, extra_rounds_bits);
+        if (hash.r[3] & test_mask) return;
+        sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device>
+            count{*d_out_count_ull};
+        auto const idx = count.fetch_add(1);
+        if (idx < out_capacity) {
+            d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
+            d_out_mi[idx] = hash.r[0] & info_mask;
+        }
+    };
+    auto find_candidates = [=](sycl::nd_item<2> it, uint32_t const* tables, auto visit) {
+        uint32_t const bucket = bucket_begin + it.get_group(0);
+        uint32_t const section = bucket / num_match_keys;
+        uint32_t const key = bucket % num_match_keys;
+        uint64_t const l = d_offsets[section * num_match_keys] +
+            (left_group + it.get_group(1)) * uint64_t(threads) + it.get_local_id(1);
+        if (l >= d_offsets[(section + 1) * num_match_keys]) return;
+
+        uint32_t const x_l = d_sorted_xs[l].x;
+        uint32_t const target = matching_target_smem(keys, 1u, key, x_l, tables, extra_rounds_bits) & target_mask;
+        auto const r_bucket = matching_section_r(section, num_section_bits) * num_match_keys + key;
+        uint64_t const fine = (uint64_t(r_bucket) << fine_bits) | (target >> (num_match_target_bits - fine_bits));
+        uint64_t lo = d_fine_offsets[fine];
+        uint64_t const end = d_fine_offsets[fine + 1];
+        uint64_t hi = end;
+        while (lo < hi) {
+            uint64_t const mid = lo + ((hi - lo) >> 1);
+            if ((d_sorted_xs[mid].match_info & target_mask) < target) lo = mid + 1;
+            else hi = mid;
+        }
+        for (uint64_t r = lo; r < end && (d_sorted_xs[r].match_info & target_mask) == target; ++r)
+            visit(Pair{x_l, d_sorted_xs[r].x});
+    };
+
     q.submit([&](sycl::handler& h) {
-        sycl::local_accessor<uint32_t, 1> sT_local{
-            sycl::range<1>{4 * 256}, h};
-
-        h.parallel_for(
-            sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
-                                size_t{groups} * threads },
-                sycl::range<2>{ 1, threads }
-            },
-            [=, keys_copy = keys](sycl::nd_item<2> it) {
-                // Cooperative load of AES T-tables into local memory.
-                uint32_t* sT = &sT_local[0];
-                size_t local_id = it.get_local_id(1);
-                #pragma unroll 1
-                for (size_t i = local_id; i < 4 * 256; i += threads) {
-                    sT[i] = d_aes_tables[i];
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-
-                uint32_t bucket_id   = bucket_begin + static_cast<uint32_t>(it.get_group(0));
-                uint32_t section_l   = bucket_id / num_match_keys;
-                uint32_t match_key_r = bucket_id % num_match_keys;
-
-                uint32_t section_r = pos2gpu::matching_section_r(section_l, num_section_bits);
-
-                uint64_t l_start = d_offsets[section_l * num_match_keys];
-                uint64_t l_end   = d_offsets[(section_l + 1) * num_match_keys];
-                uint32_t r_bucket = section_r * num_match_keys + match_key_r;
-
-                uint64_t l = l_start
-                           + (left_group + it.get_group(1)) * uint64_t(threads)
-                           + local_id;
-                if (l >= l_end) return;
-
-                uint32_t x_l = d_sorted_xs[l].x;
-
-                uint32_t target_l = pos2gpu::matching_target_smem(
-                                        keys_copy, 1u, match_key_r, uint64_t(x_l),
-                                        sT, extra_rounds_bits)
-                                  & target_mask;
-
-                uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-                uint32_t fine_key   = target_l >> fine_shift;
-                uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-                uint64_t lo         = d_fine_offsets[fine_idx];
-                uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-                uint64_t hi         = fine_hi;
-
-                while (lo < hi) {
-                    uint64_t mid = lo + ((hi - lo) >> 1);
-                    uint32_t target_mid = d_sorted_xs[mid].match_info & target_mask;
-                    if (target_mid < target_l) lo = mid + 1;
-                    else                       hi = mid;
-                }
-
-                uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
-                                                            : ((1u << num_test_bits) - 1u);
-                uint32_t info_mask = (num_match_info_bits >= 32) ? 0xFFFFFFFFu
-                                                                 : ((1u << num_match_info_bits) - 1u);
-
-                for (uint64_t r = lo; r < fine_hi; ++r) {
-                    uint32_t target_r = d_sorted_xs[r].match_info & target_mask;
-                    if (target_r != target_l) break;
-
-                    uint32_t x_r = d_sorted_xs[r].x;
-                    pos2gpu::Result128 res = pos2gpu::pairing_smem(
-                        keys_copy, uint64_t(x_l), uint64_t(x_r), sT, extra_rounds_bits);
-
-                    uint32_t test_result = res.r[3] & test_mask;
-                    if (test_result != 0) continue;
-
-                    uint32_t match_info_result = res.r[0] & info_mask;
-
-                    sycl::atomic_ref<unsigned long long,
-                                     sycl::memory_order::relaxed,
-                                     sycl::memory_scope::device>
-                        out_count_atomic{ *d_out_count_ull };
-                    unsigned long long out_idx = out_count_atomic.fetch_add(1ULL);
-                    if (out_idx >= out_capacity) return;
-
-                    uint64_t meta = (uint64_t(x_l) << k) | uint64_t(x_r);
-                    d_out_meta[out_idx] = meta;
-                    d_out_mi  [out_idx] = match_info_result;
-                }
-            });
+        submit_match_candidates<uint32_t>(h, grid, compact, d_aes_tables, find_candidates, emit);
     }).wait();
 }
 
