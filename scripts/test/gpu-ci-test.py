@@ -180,8 +180,8 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     root = Path(directory)
     build = root / "build"
     build.mkdir()
-    buildinfo = "Source: public-fixture\nC++: fixture compiler\n"
-    (build / "BUILDINFO.txt").write_text(buildinfo)
+    buildinfo = b"Source: public-fixture\r\nC++: fixture compiler\r\n"
+    (build / "BUILDINFO.txt").write_bytes(buildinfo)
     archive = root / "fixture.zip"
     entry = ci["executable"](Path("fixture/bin/xchplot2"))
     with zipfile.ZipFile(archive, "w") as package:
@@ -189,7 +189,7 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     checksum = Path(str(archive) + ".sha256")
     checksum.write_text(f"{digest}  {archive.name}\n")
-    inventory_checksum = hashlib.sha256((build / "BUILDINFO.txt").read_bytes()).hexdigest() + "  BUILDINFO.txt\n"
+    inventory_checksum = hashlib.sha256(buildinfo).hexdigest() + "  BUILDINFO.txt\n"
     candidate = build / "candidate.sha256"
     rejects(ci["archive_binary"], archive, build, root / "unbound-build")
     candidate.write_text(checksum.read_text() + inventory_checksum)
@@ -198,7 +198,7 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     binary, metadata = ci["archive_binary"](archive, build, work)
     assert binary == work / entry and binary.is_file()
     assert metadata["name"] == archive.name and metadata["sha256"] == digest
-    assert metadata["buildinfo"] == buildinfo
+    assert metadata["buildinfo"] == buildinfo.decode("utf-8")
     assert metadata["started_at"] and metadata["platform"]
     runtime = ci["archive_runtime"](env, binary)
     key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -223,6 +223,8 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
     rejects(ci["archive_binary"], archive, build, root / "bad-checksum")
     assert not (root / "bad-checksum").exists()
     checksum.write_text(f"{digest}  {archive.name}\n")
+    (build / "BUILDINFO.txt").write_bytes(buildinfo.replace(b"\r\n", b"\n"))
+    rejects(ci["archive_binary"], archive, build, root / "changed-inventory-newlines")
     (build / "BUILDINFO.txt").write_text("Source: different fixture\n")
     rejects(ci["archive_binary"], archive, build, root / "bad-build")
     result = subprocess.run([sys.executable, str(Path(__file__).with_name("gpu-ci.py")), str(build),

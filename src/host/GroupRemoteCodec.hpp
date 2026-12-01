@@ -129,6 +129,15 @@ public:
     void observe_local(uint8_t k, std::span<ChunkInput const> chunks,
         std::span<uint64_t const> sizes, std::span<EncodedBlock const> blocks, uint64_t elapsed) override
     {
+        // Local bytes are ready. Spend at most their measured cost or 250 ms
+        // on a speculative comparison, even if generation has a longer deadline.
+        compare_local(k, chunks, sizes, blocks, elapsed, std::min<uint64_t>(elapsed, 250'000'000));
+    }
+
+    void compare_local(uint8_t k, std::span<ChunkInput const> chunks,
+        std::span<uint64_t const> sizes, std::span<EncodedBlock const> blocks,
+        uint64_t elapsed, uint64_t probe_budget_ns)
+    {
         if (!elapsed || chunks.empty()) return;
         auto const [shape, work] = describe(k, chunks);
         if (!work) return;
@@ -140,12 +149,8 @@ public:
             if (sample.probing || sample.windows < sample.next_probe) return;
             sample.probing = true; sample.next_probe = sample.windows + 64;
         }
-        // Local bytes are already ready. A speculative comparison may spend
-        // at most their measured cost, capped at 250 ms even when the normal
-        // generation deadline is much longer. No asynchronous borrower can
-        // outlive these source spans.
         std::optional<DispatchResult> result;
-        try { result = dispatch(k, chunks, false, shape, local, true, std::min<uint64_t>(elapsed, 250000000)); }
+        try { result = dispatch(k, chunks, false, shape, local, true, probe_budget_ns); }
         catch (...)
         {
             std::lock_guard lock(policy_); local_sample(shape).probing = false; throw;
