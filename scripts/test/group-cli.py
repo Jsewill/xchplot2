@@ -2026,7 +2026,8 @@ def check(binary, root, reference=None, suite="all"):
                 assert report["queue_plots"] == 1 and len(report["passes"][0]["workers"]) == 1, report
         finally:
             os.sched_setaffinity(0, inherited)
-    assert not list(bench_dir.iterdir())
+    output_entries = runpy.run_path(str(Path(__file__).with_name("recovery.py")))["output_entries"]
+    assert not output_entries(bench_dir)
     print("PASS command help, CPU affinity, inventory and benchmark verbosity, independent progress and JSON fields", flush=True)
 
     preview = root / "preview"
