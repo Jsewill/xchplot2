@@ -243,8 +243,10 @@ replacing an occupied file. On Linux filesystems without exclusive rename,
 group publication uses a hard link and a user extended attribute to recover
 the move after interruption. Use an owner-controlled or sticky output
 directory on such mounts. Linux NFS clients need server-managed file locks
-(`local_lock=none`). Keep the empty `.xchplot2.directory.lock` on the export
-and grant each writer account access to it. If a reader keeps a previous
+(`local_lock=none`). On Windows and on Linux NFS exports, keep the empty
+`.xchplot2.directory.lock` in the plotting directory and allow every plotting
+account to open it. A Windows writer on the storage machine coordinates with
+writers using the same directory over SMB. If a reader keeps a previous
 name open during growth, close that reader and resume the original command.
 If the mount lacks the required locking or publication features, run the
 writer on the storage server or choose another destination.

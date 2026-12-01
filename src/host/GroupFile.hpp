@@ -16,7 +16,6 @@
 #include <unordered_map>
 #ifdef _WIN32
 #include "host/WindowsFile.hpp"
-#include <shlobj.h>
 #include <winioctl.h>
 #include <sys/stat.h>
 #ifdef interface
@@ -198,7 +197,8 @@ inline int legacy_file_id(HANDLE file, BY_HANDLE_FILE_INFORMATION const& identit
     std::memcpy(result.FileId.Identifier, &index, sizeof(index));
     return 0;
 }
-inline int inspect_handle(HANDLE file, Stat* out, FileUse use = FileUse::group, bool* wide_refs_id = nullptr)
+inline int inspect_handle(HANDLE file, Stat* out, FileUse use = FileUse::group,
+                          bool* wide_refs_id = nullptr, bool* legacy_id = nullptr)
 {
     BY_HANDLE_FILE_INFORMATION identity{}; FILE_BASIC_INFO basic{}; FILE_STANDARD_INFO allocation{};
     FILE_ID_INFO native_identity{};
@@ -210,6 +210,7 @@ inline int inspect_handle(HANDLE file, Stat* out, FileUse use = FileUse::group, 
         if (error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION && error != ERROR_INVALID_PARAMETER)
             return failed(error);
         if (legacy_file_id(file, identity, allocation.Directory, native_identity)) return -1;
+        if (legacy_id) *legacy_id = true;
     }
     uint64_t inode = 0; std::memcpy(&inode, native_identity.FileId.Identifier, sizeof(inode));
     if (use == FileUse::ordinary)
@@ -337,57 +338,73 @@ inline int close_file(int fd)
       if (found != directory_locks.end()) { ::CloseHandle(found->second); directory_locks.erase(found); } }
     return ::_close(fd);
 }
+inline DWORD file_range_lock(HANDLE file, int flags)
+{
+    // Normal readers never access this byte beyond the largest supported plot.
+    OVERLAPPED range{}; range.Offset = UINT32_MAX; range.OffsetHigh = INT32_MAX;
+    range.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!range.hEvent) return ::GetLastError();
+    BOOL done = flags ? ::LockFileEx(file, LOCKFILE_FAIL_IMMEDIATELY |
+        ((flags & lock_exclusive) ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, 1, 0, &range)
+        : ::UnlockFileEx(file, 0, 1, 0, &range);
+    if (!done && ::GetLastError() == ERROR_IO_PENDING) {
+        DWORD transferred = 0;
+        done = ::GetOverlappedResult(file, &range, &transferred, TRUE);
+    }
+    DWORD const error = done ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(range.hEvent);
+    return error;
+}
 inline int lock_file(int fd, int flags, FileUse use = FileUse::group)
 {
-    Stat value{}; if (inspect_fd(fd, &value, use)) return -1;
-    HANDLE file = handle(fd); bool const dir = is_directory(value.st_mode);
-    if (dir)
-    {
+    HANDLE const file = handle(fd);
+    Stat value{}; bool legacy_id = false;
+    if (inspect_handle(file, &value, use, nullptr, &legacy_id)) return -1;
+    if (is_directory(value.st_mode)) {
         std::wstring path(32768, L'\0');
         auto const count = ::GetFinalPathNameByHandleW(file, path.data(), DWORD(path.size()), VOLUME_NAME_DOS | FILE_NAME_OPENED);
         if (!count || count >= path.size()) return failed();
         path.resize(count);
-        DWORD volume_flags = 0;
-        if (!::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &volume_flags, nullptr, 0)) return failed();
-        if (pos2gpu::windows_share_root_length(path) || !(volume_flags & FILE_PERSISTENT_ACLS)) {
-            // Locks must coordinate independent Windows accounts and computers
-            // writing the same public directory/share. Keep the empty sentinel
-            // pinned against removal for the entire native byte-range lock.
-            auto const sentinel = fs::path(path) / L".xchplot2.directory.lock";
-            file = ::CreateFileW(sentinel.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-            if (file == INVALID_HANDLE_VALUE) return failed();
-            Stat held{};
-            if (inspect_handle(file, &held, FileUse::ordinary) || !is_regular(held.st_mode) || held.st_nlink != 1 || held.st_size) {
-                ::CloseHandle(file); errno = EACCES; return -1;
-            }
-        } else {
-            PWSTR base = nullptr;
-            if (FAILED(::SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &base))) { errno = EACCES; return -1; }
-            auto name = L"xchplot2-group-" + std::to_wstring(value.st_dev) + L"-" + std::to_wstring(native_inode_low(value));
-            if (value.st_ino_high) name += L"-" + std::to_wstring(value.st_ino_high);
-            fs::path local = fs::path(base) / (name + L".lock");
-            ::CoTaskMemFree(base);
-            try { file = pos2gpu::create_private_file_handle(local, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, 0, FILE_SHARE_READ | FILE_SHARE_WRITE); }
-            catch (std::system_error const& error) { return failed(DWORD(error.code().value())); }
-            catch (...) { errno = EACCES; return -1; }
+        auto const name = fs::path(path) / L".xchplot2.directory.lock";
+        // Local paths, SMB aliases and different accounts must all reach the
+        // same object. Share modes exclude other holders even on providers
+        // without byte-range locks and keep the sentinel from being replaced.
+        DWORD const sharing = (flags & lock_exclusive) ? 0 : FILE_SHARE_READ;
+        HANDLE const sentinel = ::CreateFileW(name.c_str(), GENERIC_READ, sharing, nullptr, OPEN_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (sentinel == INVALID_HANDLE_VALUE) {
+            DWORD const error = ::GetLastError();
+            if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) return failed(error);
+            throw fs::filesystem_error("cannot open the shared plotting lock. Allow each plotting account to open it "
+                "and to create it when missing", name, {int(error), std::system_category()});
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!::GetFileInformationByHandle(sentinel, &info)) {
+            DWORD const error = ::GetLastError(); ::CloseHandle(sentinel); return failed(error);
+        }
+        if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow) {
+            ::CloseHandle(sentinel);
+            throw std::runtime_error("The shared plotting lock must be an empty regular file with a single link: " + path_text(name));
+        }
+        std::lock_guard lock(locks_mutex);
+        if (!directory_locks.emplace(fd, sentinel).second) { ::CloseHandle(sentinel); errno = EBUSY; return -1; }
+        return 0;
+    }
+    DWORD const error = file_range_lock(file, flags);
+    if (error) return failed(error);
+    if (legacy_id) {
+        // Some filters supply a legacy ID and acknowledge every range lock.
+        // A second exclusive lock must conflict with our shared or exclusive lock.
+        DWORD const overlap = file_range_lock(file, lock_exclusive);
+        if (overlap != ERROR_LOCK_VIOLATION && overlap != ERROR_SHARING_VIOLATION) {
+            if (!overlap) (void)file_range_lock(file, 0);
+            (void)file_range_lock(file, 0);
+            if (overlap) return failed(overlap);
+            throw std::runtime_error("This filesystem does not enforce file locks. Use a fresh filename for an ordinary plot "
+                "or choose a destination that supports file locking for grouped construction and replacement.");
         }
     }
-    // Existing upstream readers never touch this sentinel beyond the allowed
-    // signed file range. Windows byte-range locks are not advisory locks.
-    OVERLAPPED range{}; range.Offset = UINT32_MAX; range.OffsetHigh = INT32_MAX;
-    range.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!range.hEvent) { DWORD const error = ::GetLastError(); if (dir) ::CloseHandle(file); return failed(error); }
-    BOOL locked = ::LockFileEx(file, ((flags & lock_exclusive) ? LOCKFILE_EXCLUSIVE_LOCK : 0) | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range);
-    if (!locked && ::GetLastError() == ERROR_IO_PENDING) {
-        // An SMB redirector may complete an uncontended nonblocking lock asynchronously.
-        DWORD transferred = 0;
-        locked = ::GetOverlappedResult(file, &range, &transferred, TRUE);
-    }
-    DWORD const lock_error = locked ? ERROR_SUCCESS : ::GetLastError();
-    ::CloseHandle(range.hEvent);
-    if (!locked) { if (dir) ::CloseHandle(file); return failed(lock_error); }
-    if (dir) { std::lock_guard lock(locks_mutex); directory_locks.emplace(fd, file); }
     return 0;
 }
 inline Count positioned(int fd, void* data, size_t bytes, Offset offset, bool writing)

@@ -35,12 +35,12 @@ void same_metadata(io::Stat const& before, io::Stat const& after)
 struct Directory
 {
     fs::path path;
-    Directory()
+    explicit Directory(fs::path const& root)
     {
         std::random_device random;
         for (unsigned attempt = 0; attempt < 32; ++attempt)
         {
-            path = fs::temp_directory_path() / ("group-file-test-" + std::to_string(random()) + "-" + std::to_string(random()));
+            path = root / ("group-file-test-" + std::to_string(random()) + "-" + std::to_string(random()));
             if (!io::make_directory(path)) return;
             require(errno == EEXIST, "cannot create group file test directory");
         }
@@ -48,7 +48,7 @@ struct Directory
     }
     ~Directory() { std::error_code error; fs::remove_all(path, error); }
 };
-int main() try
+int main(int argc, char** argv) try
 {
 #ifdef _WIN32
     uint64_t first_index = 0, second_index = 0;
@@ -72,7 +72,9 @@ int main() try
     ordinary.st_ino = first_index;
     require(!io::same_file(ordinary, grouped), "distinct ReFS file IDs compared equal");
 #endif
-    Directory directory; auto const target = directory.path / fs::path(u8"positioned-\u00e9.dat");
+    require(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--here"), "usage: group_file_test [--here]");
+    Directory directory(argc == 2 ? fs::current_path() : fs::temp_directory_path());
+    auto const target = directory.path / fs::path(u8"positioned-\u00e9.dat");
     auto const flags = io::read_write | io::create | io::exclusive | io::no_follow | io::close_on_exec;
     File file(io::open_file(target, flags));
     io::Stat initial{}; require(!io::inspect_fd(file.fd, &initial) && io::is_regular(initial.st_mode) && initial.st_nlink == 1,
@@ -188,6 +190,27 @@ int main() try
             "directory aliases obtained independent construction locks");
         require(!io::flush(parent.fd), "native namespace publication barrier failed");
     }
+#ifdef _WIN32
+    {
+        auto const name = directory.path / L".xchplot2.directory.lock";
+        require(fs::is_regular_file(name) && !fs::file_size(name), "missing shared directory lock record");
+        auto const open_directory = io::read_only | io::directory | io::no_follow;
+        File first(io::open_file(directory.path, open_directory)), second(io::open_file(directory.path, open_directory));
+        File exclusive(io::open_file(directory.path, open_directory));
+        require(!io::lock_file(first.fd, io::lock_shared) && !io::lock_file(second.fd, io::lock_shared) &&
+            io::lock_file(exclusive.fd, io::lock_exclusive) != 0 && errno == EBUSY,
+            "shared directory writers did not coordinate with the exclusive writer");
+        first.close(); second.close();
+        require(!io::lock_file(exclusive.fd, io::lock_exclusive), "releasing the last reader kept a directory busy");
+        exclusive.close();
+        { File record(io::open_file(name, io::read_write)); require(io::write_file(record.fd, "!", 1) == 1, "cannot set up an occupied lock name"); }
+        File retry(io::open_file(directory.path, open_directory));
+        bool refused = false;
+        try { (void)io::lock_file(retry.fd, io::lock_exclusive); }
+        catch (std::runtime_error const& e) { refused = std::string_view(e.what()).find("empty regular file") != std::string_view::npos; }
+        require(refused && fs::file_size(name) == 1, "an occupied lock name was changed or reported as writer contention");
+    }
+#endif
     auto temporary = (directory.path / "private-XXXXXX").u8string();
     std::string pattern(reinterpret_cast<char const*>(temporary.data()), temporary.size());
     { File temp(io::temp_file(pattern.data())); require(pattern.size() == temporary.size(), "temporary creation changed its bounded template length");
