@@ -4,6 +4,7 @@
 // if the BS path isn't at least ~1.5× the T-table per-state throughput, the
 // rewrite doesn't pay for itself and we pivot to DP4A instead.
 
+#include "gpu/CudaErrorText.hpp"
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesGpuBitsliced.cuh"
 #include "gpu/AesHashGpu.cuh"
@@ -22,7 +23,7 @@ using pos2gpu::AesState;
     cudaError_t err_ = (expr);                                           \
     if (err_ != cudaSuccess) {                                           \
         std::fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__,      \
-                     #expr, cudaGetErrorString(err_));                   \
+                     #expr, pos2gpu::cuda_error_text(err_).c_str());     \
         std::exit(1);                                                    \
     }                                                                    \
 } while (0)

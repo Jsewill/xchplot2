@@ -6,6 +6,7 @@
 // Parity is verified bit-exactly against the current implementation
 // before any timing is reported.
 
+#include "gpu/CudaErrorText.hpp"
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesHashGpu.cuh"
 #include "gpu/AesTezcan.cuh"
@@ -28,7 +29,7 @@ namespace {
     cudaError_t _e = (call);                                             \
     if (_e != cudaSuccess) {                                             \
         std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__, \
-                     cudaGetErrorString(_e));                             \
+                     pos2gpu::cuda_error_text(_e).c_str());               \
         std::exit(2);                                                    \
     }                                                                    \
 } while (0)

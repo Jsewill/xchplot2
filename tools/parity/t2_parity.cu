@@ -6,6 +6,7 @@
 // correctness, which is already validated by t1_parity.
 
 #include "gpu/AesGpu.cuh"
+#include "gpu/CudaErrorText.hpp"
 #include "gpu/SyclBackend.hpp"
 #include "gpu/T1Kernel.cuh"
 #include "gpu/T2Kernel.cuh"
@@ -35,7 +36,7 @@ using pos2gpu::parity::derive_plot_id;
     cudaError_t err = (call);                                                                \
     if (err != cudaSuccess) {                                                                \
         std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,                   \
-                     cudaGetErrorString(err));                                               \
+                     pos2gpu::cuda_error_text(err).c_str());                                 \
         std::exit(2);                                                                        \
     }                                                                                        \
 } while (0)

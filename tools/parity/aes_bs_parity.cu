@@ -7,6 +7,7 @@
 // add warp-parallel 32-way batching. Every later change must keep this test
 // passing.
 
+#include "gpu/CudaErrorText.hpp"
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesGpuBitsliced.cuh"
 #include "gpu/AesHashGpu.cuh"
@@ -31,7 +32,7 @@ using pos2gpu::initialize_aes_bs_tables;
     cudaError_t err_ = (expr);                                           \
     if (err_ != cudaSuccess) {                                           \
         std::fprintf(stderr, "%s:%d: %s: %s\n", __FILE__, __LINE__,      \
-                     #expr, cudaGetErrorString(err_));                   \
+                     #expr, pos2gpu::cuda_error_text(err_).c_str());     \
         std::exit(1);                                                    \
     }                                                                    \
 } while (0)
