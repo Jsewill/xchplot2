@@ -381,7 +381,8 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     if (!identity)
     {
         require(!control && brokers.empty() && workers.empty() && selector.empty(), "shared compute is not configured; use compute create, compute join or compute plotting add-pool");
-        std::cout << (json ? "{\"configured\":false}\n" : "Shared compute is not configured. Use compute create, compute join or compute plotting add-pool.\n"); return 0;
+        std::cout << (json ? "{\"configured\":false}\n" : "Shared compute is not configured. A fill can host a pool automatically. "
+            "Use compute join to lend this machine or compute plotting add-pool to use an existing pool.\n"); return 0;
     }
     bool const explicit_workers = !workers.empty();
     bool const explicit_endpoints = explicit_workers || !brokers.empty();

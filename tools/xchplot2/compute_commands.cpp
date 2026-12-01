@@ -10,11 +10,6 @@
 #include <charconv>
 #include <iostream>
 #include <thread>
-#ifdef _WIN32
-#include "host/WindowsFile.hpp"
-#else
-#include <unistd.h>
-#endif
 
 namespace
 {
@@ -173,18 +168,6 @@ int pos2gpu::start_compute_service(std::filesystem::path const& directory, std::
         << role << " --directory " << compute_shell_path(directory) << '\n';
     retry();
     return 1;
-}
-std::string pos2gpu::compute_machine_name()
-{
-#ifdef _WIN32
-    wchar_t name[256]{}; DWORD size = 256;
-    if (!::GetComputerNameW(name, &size)) return "this machine";
-    auto text = std::filesystem::path(std::wstring(name, size)).u8string();
-    return std::string(reinterpret_cast<char const*>(text.data()), text.size()).substr(0, 64);
-#else
-    char name[256]{}; if (::gethostname(name, sizeof(name) - 1)) return "this machine";
-    return std::string(name).substr(0, 64);
-#endif
 }
 namespace
 {
@@ -382,7 +365,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
         bool const create = command == "create", configure = command == "configure";
         require(create || configure || add || remove || command == "invite", "unknown compute command; use compute --help");
         auto directory = pool::pool_directory();
-        std::string name = create || add ? compute_machine_name() : "", selector;
+        std::string name = create || add ? pool::machine_name() : "", selector;
         std::filesystem::path file;
         bool tui = false, start = true;
         std::vector<std::pair<std::string, std::string>> settings;
@@ -427,7 +410,12 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             require(!identity || identity->can_invite, "this directory is enrolled with another broker; use a separate --directory to create a pool");
             auto defaults = configured_compute_defaults(identity ? identity->defaults : pool::ComputeDefaults{}, settings);
             auto const existing = identity.has_value();
-            if (!identity) identity = pool::create_pool(directory, name);
+            if (!identity)
+            {
+                identity = pool::open_or_create_pool(directory, name, false);
+                require(identity->can_invite, "this directory is enrolled with another broker; use a separate --directory to create a pool");
+                defaults = configured_compute_defaults(identity->defaults, settings);
+            }
             defaults.plotting_source = identity->defaults.plotting_source;
             bool const restart = start && existing && (defaults.broker_port != identity->defaults.broker_port ||
                 defaults.interfaces != identity->defaults.interfaces || defaults.discovery != identity->defaults.discovery ||

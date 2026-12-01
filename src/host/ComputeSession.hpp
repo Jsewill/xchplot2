@@ -56,6 +56,7 @@ private:
 };
 bool pinned_compute_broker(GroupOptions const&);
 bool optional_fill_pool(GroupOptions const&);
+bool open_fill_pool(GroupOptions const&, std::filesystem::path const&);
 // Read-only construction of the same finalized offer used by the backend.
 // Saved membership, broker transport limits and default resources are resolved;
 // no listener, worker, discovery service or GPU executor is started.

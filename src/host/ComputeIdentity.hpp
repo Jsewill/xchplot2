@@ -55,6 +55,7 @@ struct PoolIdentity
     TlsOptions tls;
     ComputeDefaults defaults;
     bool can_invite = false;
+    bool local_fill_seed = false; // Implicitly hosted fills keep their original local key namespace.
     bool certificate_expired = false;
     bool authority_expired = false;
     std::string certificate_expires, authority_expires;
@@ -105,10 +106,12 @@ bool worker_selection_current(PoolIdentity const& primary);
 void finish_foreground_worker(PoolIdentity const& primary);
 // An absent account default is an unenrolled machine for read-only discovery.
 std::filesystem::path pool_directory();
+std::string machine_name();
 void require_pool_directory(std::filesystem::path const&);
 std::optional<PoolIdentity> load_pool(std::filesystem::path const&);
 PoolIdentity saved_worker_pool(PoolIdentity const& primary);
 PoolIdentity create_pool(std::filesystem::path const&, std::string const& name);
+PoolIdentity open_or_create_pool(std::filesystem::path const&, std::string const& name, bool local_fill_seed);
 void invite_pool(PoolIdentity const&, std::filesystem::path const& invitation, std::string const& name);
 enum class JoinMode { Create, Reuse, AddPool };
 PoolIdentity join_pool(std::filesystem::path const& invitation, std::filesystem::path const& directory,

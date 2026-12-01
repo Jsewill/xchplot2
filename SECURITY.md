@@ -19,8 +19,8 @@ xchplot2 is a client-side plot builder. It handles:
   `keygen-rs`.
 - Per-plot private keys, included in plot memos and saved job manifests.
 - Large file writes into caller-supplied output directories.
-- Optional compute pool identities, TLS connections and LAN discovery.
-  Enrolled workers can compute for several plotting hosts in a pool.
+- Compute pool identities, TLS connections and LAN discovery. An ordinary
+  `fill` can create a pool and advertise its broker while plotting.
 
 Without `--seed`, plot seeds come from the operating system's cryptographic
 random number generator.
@@ -50,6 +50,11 @@ copies of the same job after validation; another job's manifest is never
 replaced. Report permission, disclosure, or publication failures through the
 channel above.
 See [plotting and recovery](REFERENCE.md#plotting-and-recovery) for behavior.
+
+The default `open` policy lets a machine that can reach an enrollment-enabled
+broker join automatically. To require approval before the first worker joins
+a new plotting host, run `xchplot2 compute create --no-start --broker-policy
+approve` before its first fill. Use `--compute off` to keep a job local.
 
 Only the pool creator holds the signing key. With the code pairing policy, the
 applicant generates its private key locally and sends a signed public-key

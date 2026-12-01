@@ -1,6 +1,7 @@
 #include "host/ComputeIdentity.hpp"
 #include "compute_pool_fixture.hpp"
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -184,7 +185,26 @@ int main()
             require(member.defaults.join_policy == PairingPolicy::Approve, "joined machine lost its local minimum");
         }
         require(!load_pool(root / "missing"), "read-only pool lookup created a profile");
+        {
+            auto const path = root / "first-fill";
+            std::promise<void> start;
+            auto ready = start.get_future().share();
+            auto open = [&] { ready.wait(); return open_or_create_pool(path, "storage machine", true); };
+            auto first = std::async(std::launch::async, open);
+            auto second = std::async(std::launch::async, open);
+            start.set_value();
+            auto host = first.get(), concurrent = second.get();
+            require(host.pool_id == concurrent.pool_id && host.node_id == concurrent.node_id && host.local_fill_seed,
+                "concurrent first fills published different pool or seed identities");
+            auto settings = host.defaults; settings.discovery = false;
+            configure_pool(host, settings);
+            auto reused = open_or_create_pool(path, "configure persistent broker", false);
+            require(reused.pool_id == host.pool_id && reused.local_fill_seed && !reused.defaults.discovery,
+                "opening an automatic fill pool lost the original seed scope or settings");
+        }
         auto authority = create_pool(root / "authority", "storage machine");
+        require(!open_or_create_pool(authority.directory, "fill", true).local_fill_seed,
+            "automatic fill replaced an explicitly created pool's seed scope");
         require(authority.can_invite && !authority.node_id.empty() && !authority.authority_expired && !authority.certificate_expired &&
             !authority.certificate_expires.empty() && !authority.authority_expires.empty(), "pool initialization omitted authority, identity or validity");
         rejects([&] { (void)create_pool(root / "authority", "replacement"); });
