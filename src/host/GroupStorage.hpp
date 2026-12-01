@@ -1180,7 +1180,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
     std::error_code error; auto path = fs::absolute(directory, error);
     if (error) return result;
     std::wstring mount(32768, L'\0');
-    if (!::GetVolumePathNameW(path.c_str(), mount.data(), DWORD(mount.size()))) return result;
+    if (!::GetVolumePathNameW(pos2gpu::private_storage_path(path).c_str(), mount.data(), DWORD(mount.size()))) return result;
     std::array<wchar_t, 64> name{};
     if (!::GetVolumeNameForVolumeMountPointW(mount.c_str(), name.data(), DWORD(name.size()))) return result;
     std::wstring volume(name.data());
