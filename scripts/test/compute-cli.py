@@ -556,8 +556,8 @@ def check(binary, root, service_manager=False):
                        "--max-frame-bytes", "64K", "--max-task-bytes", "16M", "--quiet", "--no-quiet")
         worker = start("worker", *worker_args, root / "worker.invite", port=worker_port)
         until(lambda: "Waiting for an authenticated broker connection." in worker.log.read_text(encoding="utf-8"))
-        broker = start("authority", "broker", "--worker-ms", 3000, "--pairing", "on",
-                       "--lease-ms", 3000, "--verbose", "--no-verbose", port=broker_port)
+        authority_broker = start("authority", "broker", "--worker-ms", 3000, "--pairing", "on",
+                                 "--lease-ms", 3000, "--verbose", "--no-verbose", port=broker_port)
         with socket.socket() as stalled:
             stalled.bind(("127.0.0.1", 0))
             stalled.listen()
@@ -1391,7 +1391,8 @@ def check(binary, root, service_manager=False):
         first = pool.Process([*fill_command(target, "fill-owner", remote_only=False, selection=("--backend", "cpu")),
                               "-k", "20", "--workers", "1", "--max-host-ram", "1G", "--max-groups", 24,
                               "--max-total-members", 48, "--capacity-bytes", "512M",
-                              "--construction", "staged", "--batch-members", "1", "--phase-timing", "on", "--no-json"],
+                              "--construction", "staged", "--batch-members", "1", "--compute-inflight", 1,
+                              "--compute-timeout-ms", 3000, "--phase-timing", "on", "--no-json"],
                              root / "first-pool.log")
         services.append(first)
         until(lambda: "phase=append " in first.log.read_text())
@@ -1418,28 +1419,14 @@ def check(binary, root, service_manager=False):
             assert first.process.poll() is None, log[-6000:]
 
         path = until(published_remote_group, timeout=60)
-        pool.run([binary, "drain", target, "--config", os.devnull, "--quiet"])
-        first.finish(timeout=180)
+        run("fresh", "pause", "--worker", worker_endpoint)
+        output = first.finish(code=2)
+        assert "using newly selected compute pools" in output and "continuing with local compute" in output, output[-4000:]
+        assert "local generation cannot fit a member within --offer-ram" in output, output[-4000:]
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        run("fresh", "resume", "--worker", worker_endpoint)
         run("fill-owner", "configure", "--pool", second_pool, "--broker", second_address)
-        run("fill-owner", "plotting", "remove-pool", second_pool)
-        run("fill-owner", "configure", "--offer-ram", combined["defaults"]["host_bytes"])
-        returning = root / "first-pool-lost"
-        returning.mkdir()
-        switched = pool.Process([*fill_command(returning, "fill-owner", 16, remote_only=False, selection=("--backend", "cpu")),
-                                 "-k", "20", "--workers", "1", "-M", "1G", "--capacity-bytes", "128M", "--construction", "staged",
-                                 "--batch-members", "1", "--compute-inflight", "1", "--compute-timeout-ms", "3000",
-                                 "--phase-timing", "on", "--no-json"], root / "first-pool-lost.log")
-        services.append(switched)
-        until(lambda: "phase=append " in switched.log.read_text())
-        run("fill-owner", "configure", "--offer-ram", "32M")
-        run("fill-owner", "plotting", "add-pool", second_pool)
-        until(lambda: "using newly selected compute pools" in switched.log.read_text())
-        run("fresh", "pause", "--worker", f"127.0.0.1:{second_worker}")
-        output = switched.finish(code=2)
-        assert "continuing with local compute" in output and "local generation cannot fit a member within --offer-ram" in output, output[-4000:]
-        run("fresh", "resume", "--worker", f"127.0.0.1:{second_worker}")
         run("fill-owner", "configure", "--offer-ram", combined["defaults"]["host_bytes"])
         # This owner can continue natively after a pool task expires. Its selected pool stays enrolled.
         run("fill-owner", "plotting", "remove-pool", second_pool)
@@ -1464,7 +1451,8 @@ def check(binary, root, service_manager=False):
         until(lambda: after_fallback("phase=append "), timeout=45)
         run("fresh", "resume", "--worker", worker_endpoint)
         until(lambda: after_fallback(delivery), timeout=45)
-        resumed.stop()
+        pool.run([binary, "drain", recovered, "--config", os.devnull, "--quiet"])
+        resumed.finish()
         print("PASS live pool attachment, worker return after local fallback, zero-source budget and full proofs", flush=True)
         # The selected pool is already present at startup. Its receiver cannot fit,
         # but native construction can, with this enrolled owner's original seed scope.
@@ -1656,7 +1644,7 @@ def check(binary, root, service_manager=False):
             if service_manager:
                 first_service_starts()
                 managed_service()
-                broker.stop()
+                authority_broker.stop()
                 try:
                     run("authority", "service", "install", "--role", "broker")
                     until(lambda: status("owner")["brokers"])
