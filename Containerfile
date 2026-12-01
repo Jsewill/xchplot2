@@ -4,15 +4,17 @@
 # with docker too). NVIDIA only — this branch has no AMD/Intel paths.
 #
 # ── Quick start ──────────────────────────────────────────────────────────────
-#   podman build -t xchplot2:cuda-only .
+#   scripts/build-container.sh
 #   podman run --rm --device nvidia.com/gpu=all -v $PWD/plots:/out \
 #       xchplot2:cuda-only plot -k 28 -n 10 -f <farmer-pk> -c <pool-contract> -o /out
 #   (Requires nvidia-container-toolkit + CDI on the host.)
 #
-# ── Pascal / Volta (sm_61–sm_72): pin to CUDA 12.x ───────────────────────────
+# ── Maxwell through Volta (SM 50–72) ──────────────────────────────────────────
 # The default base image is CUDA 13.x, which only supports sm_75+ (Turing
-# and newer). Pascal (sm_61) and Volta (sm_70) builds need a 12.x base —
-# pass it explicitly:
+# and newer). The helper selects CUDA 12.9.1 for older targets:
+#   scripts/build-container.sh --cuda-arch '61;86' --jobs 4
+# Use --base-devel IMAGE and --base-runtime IMAGE for custom base images.
+# A direct build takes Containerfile arguments:
 #
 #   podman build -t xchplot2:cuda-only \
 #       --build-arg BASE_DEVEL=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04 \
@@ -21,7 +23,7 @@
 #       .
 #
 # scripts/build-container.sh handles this automatically by probing
-# nvidia-smi and pinning the 12.9 base when CUDA_ARCH < 75. It also
+# nvidia-smi and pinning the 12.9 base when the oldest target is below SM 75. It also
 # enumerates ALL GPUs and builds a fat binary for heterogeneous rigs
 # (e.g. 1070 + 3060 → CUDA_ARCH="61;86").
 
@@ -38,6 +40,7 @@ ARG CUDA_ARCH=89
 FROM ${BASE_DEVEL} AS builder
 
 ARG CUDA_ARCH
+ARG BUILD_JOBS=2
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -45,7 +48,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # LLVM / lld plumbing — just cmake, a C++20 compiler, and nvcc (from
 # the base image).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        cmake git ninja-build build-essential python3 pkg-config \
+        cmake git ninja-build build-essential python3 pkg-config libssl-dev \
         curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
@@ -63,7 +66,7 @@ COPY . .
 # Build xchplot2 CLI. CUDA_ARCHITECTURES gets picked up by build.rs
 # (accepts CMake's "61;86" multi-arch list syntax for fat binaries).
 RUN CUDA_ARCHITECTURES=${CUDA_ARCH} \
-    cargo install --path . --root /usr/local --locked
+    cargo install --jobs "${BUILD_JOBS}" --path . --root /usr/local --locked
 
 # Also build the parity tests via plain CMake so they're available
 # inside the runtime image for first-port validation on new GPUs.
@@ -72,7 +75,7 @@ RUN CUDA_ARCHITECTURES=${CUDA_ARCH} \
 RUN cmake -S . -B build-tests -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
- && cmake --build build-tests --parallel --target \
+ && cmake --build build-tests --parallel "${BUILD_JOBS}" --target \
         aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench \
         xs_parity xs_bench t1_parity t2_parity t3_parity t1_debug \
         plot_file_parity \
@@ -91,6 +94,9 @@ RUN cmake -S . -B build-tests -G Ninja \
 
 # ─── runtime ────────────────────────────────────────────────────────────────
 FROM ${BASE_RUNTIME} AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \
+ && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/xchplot2           /usr/local/bin/xchplot2
 COPY --from=builder /usr/local/bin/aes_parity         /usr/local/bin/aes_parity

@@ -1,3 +1,4 @@
+#include "host/PlotRuntimeOptions.hpp"
 // temp_file_test — unit tests for TempFile.
 //
 // Validates: mkstemp + unlink-on-create, pwrite/pread round-trip,
@@ -15,6 +16,28 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef TEMP_FILE_TEST_WRAP_ALLOCATION
+#include <sys/mman.h>
+static int reservation_error = 0;
+static bool reject_mapping = false;
+extern "C" int __real_fallocate(int, int, off_t, off_t);
+extern "C" int __wrap_fallocate(int fd, int mode, off_t offset, off_t bytes)
+{
+    if (reservation_error) { errno = reservation_error; return -1; }
+    return __real_fallocate(fd, mode, offset, bytes);
+}
+extern "C" int __real_posix_fallocate(int, off_t, off_t);
+extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t bytes)
+{
+    return reservation_error ? reservation_error : __real_posix_fallocate(fd, offset, bytes);
+}
+extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
+extern "C" void* __wrap_mmap(void* request, size_t bytes, int prot, int flags, int fd, off_t offset)
+{
+    if (reject_mapping && fd >= 0) { errno = ENODEV; return MAP_FAILED; }
+    return __real_mmap(request, bytes, prot, flags, fd, offset);
+}
+#endif
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -40,6 +63,45 @@ int main()
 {
     bool all_ok = true;
     std::string const temp = std::filesystem::temp_directory_path().string();
+
+    {
+        pos2gpu::TempFile file;
+        std::uint64_t const sentinel = 0x4356abf98ULL;
+        file.pwrite_at(16384, &sentinel, sizeof(sentinel));
+        static_cast<std::uint8_t*>(file.map(4096))[0] = 13;
+        file.unmap();
+        std::uint64_t actual = 0;
+        file.pread_at(16384, &actual, sizeof(actual));
+        all_ok = check(actual == sentinel, "mapping a shorter view preserves the file tail") && all_ok;
+    }
+#ifdef TEMP_FILE_TEST_WRAP_ALLOCATION
+    {
+        pos2gpu::TempFile file;
+        reservation_error = EOPNOTSUPP;
+        file.preallocate(8192); // Streamed I/O can grow on demand.
+        auto* data = static_cast<std::uint8_t*>(file.map(4096));
+        data[0] = 17; data[4095] = 31;
+        file.unmap();
+        std::uint8_t first = 0, last = 0;
+        file.pread_at(0, &first, 1); file.pread_at(4095, &last, 1);
+        all_ok = check(first == 17 && last == 31, "mapped writes succeed without native or POSIX preallocation") && all_ok;
+        reservation_error = 0;
+        reject_mapping = true;
+        bool diagnostic = false;
+        try { file.map(4096); } catch (std::exception const& error) {
+            diagnostic = std::string(error.what()).find("--temp-dir that supports writable file mapping") != std::string::npos;
+        }
+        reject_mapping = false;
+        all_ok = check(diagnostic, "missing writable mapping identifies the scratch-directory choice") && all_ok;
+        reservation_error = ENOSPC;
+        bool full = false;
+        try { file.map(8192); } catch (std::exception const& error) {
+            full = std::string(error.what()).find(std::strerror(ENOSPC)) != std::string::npos;
+        }
+        reservation_error = 0;
+        all_ok = check(full, "real space exhaustion is reported before mapping") && all_ok;
+    }
+#endif
 
 #ifdef _WIN32
     {
@@ -142,21 +204,13 @@ int main()
 
     // Test 7: env-based dir resolution.
     {
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_TEMP_DIR", temp.c_str());
-#else
-        ::setenv("XCHPLOT2_TEMP_DIR", temp.c_str(), 1);
-#endif
+        pos2gpu::plot_runtime_options().temp_directory = temp;
         std::string const d = pos2gpu::TempFile::resolve_dir("");
-        all_ok = check(d == temp, "resolve_dir uses XCHPLOT2_TEMP_DIR") && all_ok;
+        all_ok = check(d == temp, "resolve_dir uses the configured temporary directory") && all_ok;
         std::string const explicit_d = pos2gpu::TempFile::resolve_dir("/var/tmp");
         all_ok = check(explicit_d == "/var/tmp",
-                       "explicit dir overrides env") && all_ok;
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_TEMP_DIR", "");
-#else
-        ::unsetenv("XCHPLOT2_TEMP_DIR");
-#endif
+                       "explicit directory takes precedence") && all_ok;
+        pos2gpu::plot_runtime_options().temp_directory.clear();
     }
 
     // Test 8: dir_problem — the spill guard's usability probe.
@@ -169,6 +223,9 @@ int main()
     {
         all_ok = check(pos2gpu::TempFile::dir_problem(temp).empty(),
                        "dir_problem: usable dir reports no problem") && all_ok;
+
+        all_ok = check(pos2gpu::TempFile::dir_problem(temp, true).empty(),
+                       "dir_problem: the writable mapping matches the spill requirement") && all_ok;
 
         std::string const missing =
             pos2gpu::TempFile::dir_problem("/nonexistent-xchplot2-probe");
@@ -263,7 +320,19 @@ int main()
         // free_space answers for a real dir, and returns the documented 0 for
         // one that cannot be probed. 0 means "unknown" to callers, so a bogus
         // path must not come back looking like a full disk.
-        std::uint64_t const here = pos2gpu::TempFile::free_space(temp);
+        std::error_code space_error;
+        auto const here = pos2gpu::TempFile::free_space(temp, space_error);
+        all_ok = check(!space_error, "free_space: a successful reading is distinct from an error") && all_ok;
+        (void)pos2gpu::TempFile::free_space("/nonexistent-xchplot2-probe", space_error);
+        all_ok = check(bool(space_error), "free_space: a missing directory has a query error") && all_ok;
+#ifdef __linux__
+        // sysfs commonly reports a genuine zero available to an unprivileged caller.
+        auto const sys_space = std::filesystem::space("/sys", space_error);
+        if (!space_error && sys_space.available == 0) {
+            auto const empty = pos2gpu::TempFile::free_space("/sys", space_error);
+            all_ok = check(!space_error && !empty, "free_space: a known zero remains zero") && all_ok;
+        }
+#endif
         all_ok = check(here > 0, "free_space: reports something for the temp directory")
                  && all_ok;
         std::uint64_t const nowhere =

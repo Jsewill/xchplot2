@@ -24,6 +24,7 @@
 #include "host/GpuPipeline.hpp"   // StreamingPinnedScratch::SpillPlan
 
 #include <cstdint>
+#include <vector>
 
 namespace pos2gpu {
 
@@ -135,9 +136,8 @@ struct HostRamSpillPlan {
     uint64_t traffic_written = 0;
     uint64_t traffic_read    = 0;
 
-    // Lowest peak this policy can reach for these inputs: every routable table
-    // spilled AND the drain cut to one slot. Independent of `budget`, so it is
-    // the number to quote when a budget is unreachable.
+    // Lowest peak with the permitted table routes and drain depth. A forced
+    // ring keeps its full size, while an automatic ring can shrink to one slot.
     uint64_t floor_bytes = 0;
 
     // False when `resident` is still over a non-"min" budget. The caller
@@ -147,6 +147,16 @@ struct HostRamSpillPlan {
 };
 
 // Pure: same inputs, same plan, no environment, no allocation, no I/O.
-HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in);
+// With disk disabled, only the automatic drain depth can change.
+HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_disk = true);
+// Smallest worker grant supportable by the normal spill order or a RAM-only ring.
+uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map = true);
+
+struct SpillSpaceRequest {
+    uint64_t bytes;
+    bool required;  // The current host grant cannot support a RAM-only ring.
+};
+// Allocate the common temp directory to required plans before optional writer overlap.
+std::vector<uint64_t> share_spill_space(std::vector<SpillSpaceRequest> const& requests, uint64_t available);
 
 } // namespace pos2gpu

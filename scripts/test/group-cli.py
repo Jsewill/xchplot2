@@ -1,0 +1,5920 @@
+#!/usr/bin/env python3
+"""Exercise installed group commands, saved jobs, read-only plans and recovery."""
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+# Public BLS12-381 generator; all keys and output in this check are disposable.
+FARMER = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+POOL = "42" * 32
+SEED = "ab" * 32
+HEADER = struct.Struct("<4sB32sBBHBQB")
+# Public key from the pinned keygen code for SEED's directory-farming family 0,
+# FARMER and POOL. The RPC fixture still checks each generated group's ID.
+FARMING_PLOT_KEY = "8c31b3cca1d31b09bb0172b7654cb2ad9beaef7ae15d59a5e7131aa9162dc966350306c2e8a7096902dac1905c821ddc"
+# The same pinned derivation after compute_owner_seed for the fixture's
+# protected-migration-owner namespace; both public keys are checked by group ID.
+COMPUTE_FARMING_PLOT_KEY = "88485b2103714b3791ae725a4d3049de6cbf83fb6b56c5c788801fd5a4405a8e3b29e057024d59691cb755be061edd93"
+
+
+def replot_rpc_fixture(args):
+    """Typed local RPC fixture; no running farmer or network is contacted."""
+    assert len(args) in (5, 6) and args[0] == "--root-path" and args[2] == "rpc", args
+    root = Path(args[1])
+    fixture = json.loads((root / "fixture.json").read_text(encoding="utf-8"))
+    if fixture.get("rpc_delay_seconds"):
+        time.sleep(fixture["rpc_delay_seconds"])
+    service, endpoint = args[3:5]
+    assert service in ("harvester", "full_node", "farmer", "solver"), service
+    assert service == "harvester" or not fixture.get("source_only"), "source reader used as a target service"
+    mutation = fixture.get("mutate_source")
+    if mutation and not (root / "source-mutated").exists():
+        source = Path(mutation["source"])
+        claims = list(source.parent.glob(".xchplot2-retire-*/source-*"))
+        published = list(source.parent.glob("*.gplot"))
+        trigger = ((mutation["when"] == "published" and endpoint == "get_plots" and published) or
+                   (mutation["when"] == "claimed" and endpoint == "get_harvesters_summary" and claims))
+        if mutation["change"] == "replacement":
+            # Omit the mapped object from a late registry reply after the
+            # controller has durably authorized this specific retirement.
+            journal = private_record(source.parent, "grow-replot.plan")
+            trigger = False
+            if published and endpoint == "get_plots" and journal.is_file():
+                rows = farming_plan_rows(journal.read_bytes())
+                state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
+                # Version 7 binds both pending states to the original directories.
+                recorded = rows[0] in (b"ordinary-group-replot-journal-v8\n", b"ordinary-group-replot-journal-v9\n")
+                binding = rb' "[0-9a-f]{64}"' if recorded or rows[0] == b"ordinary-group-replot-journal-v7\n" else b""
+                if recorded and mutation["when"] == "claimed":
+                    binding += b" 0"
+                trigger = re.fullmatch(state + binding, rows[3].rstrip(b"\n")) is not None
+        if trigger:
+            old_root = Path(mutation["root"])
+            old_fixture = old_root / "fixture.json"
+            old = json.loads(old_fixture.read_text(encoding="utf-8"))
+            if mutation["change"] == "replacement":
+                replacement, = published
+                replacement.rename(replacement.with_suffix(".saved"))
+            elif mutation["change"] == "config":
+                config = old_root / "config" / "config.yaml"
+                text = config.read_text(encoding="utf-8")
+                assert "num_threads: 1" in text
+                config.write_text(text.replace("num_threads: 1", "num_threads: 2"), encoding="utf-8")
+            elif mutation["change"] == "version":
+                old["version"] = "fixture-gh-v2"
+                old_fixture.write_text(json.dumps(old), encoding="utf-8")
+            elif mutation["change"] == "target_population":
+                # Native harvester discovery precedes completed farmer sync.
+                # The farmer registry and its generation intentionally stay
+                # unchanged until the controller's fresh native route fence.
+                fixture["native_arrival"] = str(root / "unreviewed-native.plot2")
+                (root / "fixture.json").write_text(json.dumps(fixture), encoding="utf-8")
+            else:
+                assert mutation["change"] == "population"
+                arrival = old_root / "unreviewed-arrival"
+                arrival.mkdir()
+                (arrival / "new.plot").write_bytes((source if source.exists() else claims[0]).read_bytes())
+                old["roots"].append(str(arrival))
+                old_fixture.write_text(json.dumps(old), encoding="utf-8")
+            (root / "source-mutated").write_text(mutation["change"], encoding="utf-8")
+    if endpoint == "get_version":
+        if fixture.get(service + "_unavailable"):
+            raise SystemExit(1)
+        result = {"version": fixture.get(service + "_version", fixture.get("version", "fixture-chia-v2"))}
+    elif endpoint == "get_network_info":
+        result = {"network_name": "simulator0", "genesis_challenge": ("b1" if service == "solver" and fixture.get("solver_wrong_network") else "a1") * 32}
+    elif endpoint == "get_connections":
+        assert service in ("harvester", "full_node", "farmer", "solver")
+        peers = []
+        if service == "harvester" and not fixture.get("farmer_disconnected"):
+            peers = [(3, 0, 8447, 8447, "11")]
+        elif service == "farmer":
+            if not fixture.get("farmer_disconnected"):
+                peers.append((2, 8447, 0, 61934, "33"))
+            peers.append((1, 8447, 8445 if fixture.get("node_mismatch") else 8444, 8444, "44"))
+            if not fixture.get("solver_disconnected"):
+                peers.append((8, 8447, 8666, 8666, "55"))
+        elif service == "full_node":
+            peers = [(3, 8444, 8447, 61935, "22")]
+        elif service == "solver" and not fixture.get("solver_disconnected"):
+            peers = [(3, 8666, 8449 if fixture.get("solver_mismatch") else 8447, 61936, "22")]
+        result = {"connections": [{"type": role, "local_port": local, "peer_server_port": remote,
+                                  "peer_port": port, "peer_host": "127.0.0.1", "node_id": node * 32,
+                                  "creation_time": 1.25, "last_message_time": 0}
+                                 for role, local, remote, port, node in peers]}
+    elif endpoint == "get_state":
+        assert service == "solver"
+        result = {"started": not fixture.get("solver_stopped")}
+    elif endpoint == "get_pool_state":
+        assert service == "farmer"
+        pool = "99" * 32 if fixture.get("pool_mismatch") else POOL
+        result = {"pool_state": [{"p2_singleton_puzzle_hash": pool,
+                                 "current_difficulty": None if fixture.get("pool_uninitialized") else fixture.get("pool_difficulty", 17),
+                                 "authentication_token_timeout": 5,
+                                 "pool_config": {"p2_singleton_puzzle_hash": pool,
+                                                 "launcher_id": "11" * 32, "target_puzzle_hash": "22" * 32,
+                                                 "owner_public_key": FARMER, "version": fixture.get("pool_protocol_version", 1),
+                                                 "pool_url": "https://pool.example" if fixture.get("pool_external") else ""}}]}
+    elif endpoint == "get_constants":
+        assert service == "full_node"
+        result = {"constants": {"GENESIS_CHALLENGE": "a1" * 32, "HARD_FORK2_HEIGHT": 100,
+                                "MIN_PLOT_STRENGTH": 2, "MAX_PLOT_STRENGTH": 17, "PLOT_SIZE_V2": 18,
+                                "NUMBER_ZERO_BITS_PLOT_FILTER_V2": 9,
+                                "PLOT_FILTER_V2_RELATIVE_HEIGHT": [90, 80, 70, 60, 50, 40, 30, 20, 10]}}
+    elif endpoint == "get_blockchain_state":
+        assert service == "full_node"
+        height = 99 if fixture.get("inactive") else 101
+        result = {"blockchain_state": {"sync": {"synced": True, "sync_mode": False},
+                  "peak": {"height": height, "prev_transaction_block_height": height - 1,
+                           "timestamp": 0 if fixture.get("stale") else int(time.time())}}}
+    elif endpoint in ("get_plots", "get_harvesters", "get_harvesters_summary"):
+        assert service == ("harvester" if endpoint == "get_plots" else "farmer")
+        plots = []
+        for directory in map(Path, fixture["roots"]):
+            for path in ([] if fixture.get("target_only") else sorted(directory.glob("*.plot"))):
+                with path.open("rb") as stream:
+                    assert stream.read(19) == b"Proof of Space Plot"
+                    plot_id = stream.read(32).hex()
+                    size = stream.read(1)[0]
+                stat = path.stat()
+                plots.append({"filename": str(path), "plot_id": plot_id, "size": size,
+                              "file_size": stat.st_size, "time_modified": int(stat.st_mtime),
+                              "pool_contract_puzzle_hash": POOL, "pool_public_key": None,
+                              "plot_public_key": fixture.get("legacy_plot_public_keys", {}).get(str(path), FARMER)})
+            if fixture.get("unloaded") or fixture.get("source_only"):
+                continue
+            replacements = sorted(directory.glob("*.gplot"))
+            if fixture.get("historical_discovery"):
+                replacements.extend(sorted(directory.glob("*.plot2")))
+            for path in replacements[:1] if fixture.get("first_replacement_only") else replacements:
+                group, _, strength, members, meta, memo = header(path)
+                pooled = len(memo) == 224
+                assert pooled or len(memo) == 256
+                route_bytes = 64 if pooled else 96
+                route = memo[:route_bytes]
+                assert route == (POOL if pooled else FARMER) and memo[route_bytes:route_bytes + 96] == FARMER
+                plot_key = fixture.get("plot_public_key", FARMING_PLOT_KEY)
+                expected = hashlib.sha256(bytes([strength]) + bytes.fromhex(plot_key + route)).hexdigest()
+                assert group == expected, "fixture's public key no longer matches the seeded family"
+                stat = path.stat()
+                plots.append({"filename": str(path), "plot_id": group, "size": 0x80 | strength,
+                              "file_size": stat.st_size, "time_modified": int(stat.st_mtime),
+                              "pool_contract_puzzle_hash": route if pooled else None, "pool_public_key": None if pooled else route,
+                              "plot_public_key": FARMER if fixture.get("wrong_key") else plot_key,
+                              "group_size": members, "collection": meta})
+        if endpoint == "get_plots":
+            if fixture.get("native_arrival"):
+                plots.append({"filename": fixture["native_arrival"], "plot_id": "9f" * 32})
+            result = {"plots": plots, "failed_to_open_filenames": [], "not_found_filenames": []}
+        else:
+            if fixture.get("farmer_unloaded"):
+                plots = [plot for plot in plots if plot["size"] < 0x80]
+            if fixture.get("farmer_wrong_key"):
+                for plot in plots:
+                    if plot["size"] >= 0x80:
+                        plot["plot_public_key"] = FARMER
+            if fixture.get("farmer_wrong_group"):
+                for plot in plots:
+                    if plot["size"] >= 0x80:
+                        plot["group_size"] += 1
+            result = {"harvesters": [{"connection": {"node_id": ("66" if fixture.get("farmer_mismatch") else "33") * 32,
+                                                     "host": "127.0.0.1", "port": 61934},
+                                       "syncing": {} if fixture.get("farmer_syncing") else None,
+                                       "last_sync_time": 0 if fixture.get("farmer_zero_sync") else 1.25,
+                                       "plots": len(plots) if endpoint == "get_harvesters_summary" else plots}]}
+        for plot in plots:
+            if "size" not in plot:
+                continue
+            if fixture.get("packed_plots"):
+                plot.update(compression_level=0, plot_index=0, meta_group=plot.pop("collection", 0),
+                            group_size=plot.get("group_size", 1))
+            elif plot["size"] < 0x80:
+                plot.update(compression_level=0, group_plot_id=None, strength=None, meta_group=None, group_size=None)
+            else:
+                plot.update(group_plot_id=plot["plot_id"], strength=plot["size"] & 0x7f,
+                            meta_group=plot.pop("collection"), plot_id=None, size=None, compression_level=None)
+                if fixture.get("conflicting_group_id"):
+                    plot["plot_id"] = "a5" * 32
+            plot.update(fixture.get("reported_groups", {}).get(plot["filename"], {}))
+    else:
+        raise AssertionError(endpoint)
+    print(json.dumps({"success": True, **result}))
+
+
+def available_cpu_node(devices):
+    nodes = re.findall(r"\[(cpu\d+)\]", devices)
+    if len(nodes) > 1 and hasattr(os, "sched_getaffinity"):
+        cpu = min(os.sched_getaffinity(0))
+        for node in Path(f"/sys/devices/system/cpu/cpu{cpu}").glob("node[0-9]*"):
+            selector = "cpu" + node.name[4:]
+            if selector in nodes:
+                return selector
+    return nodes[0]
+
+
+def inspection_path(path):
+    """Use the native long name for fixture I/O while the CLI receives its ordinary spelling."""
+    if os.name != "nt":
+        return path
+    name = str(path.absolute())
+    if name.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def header(path):
+    with path.open("rb") as stream:
+        magic, version, group, k, strength, count, meta, index, memo_size = HEADER.unpack(stream.read(HEADER.size))
+        memo = stream.read(memo_size)
+    assert magic == b"PoS2" and version == 2 and count, path
+    assert HEADER.size + memo_size < index < path.stat().st_size, path
+    # Windows private ACLs are checked by the native file and membership fixtures.
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600, path
+    return group.hex(), k, strength, count, meta, memo.hex()
+
+
+def farming_plan_rows(body):
+    # std::quoted permits literal newlines inside metadata strings. Preserve
+    # complete serializer rows rather than treating those as row boundaries.
+    rows = []
+    start = 0
+    quoted = escaped = False
+    for offset, byte in enumerate(body):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == ord("\\"):
+                escaped = True
+            elif byte == ord('"'):
+                quoted = False
+        elif byte == ord('"'):
+            quoted = True
+        elif byte == ord("\n"):
+            rows.append(body[start:offset + 1])
+            start = offset + 1
+    assert not quoted and start == len(body), "incomplete farming fixture row"
+    return rows
+
+
+def rewrite_plan(record, *, producer=None, legacy=False, model=None, schema=None, request_allowance=None):
+    body = record[:-65]
+    assert record[-65:] == hashlib.sha256(body).hexdigest().encode() + b"\n"
+    rows = farming_plan_rows(body)
+    version = re.fullmatch(rb"ordinary-group-farming-v([6789]|10)\n", rows[0])
+    assert version, rows[0]
+    version = int(version[1])
+    assert not legacy or schema is None, "choose one fixture schema"
+    target = 5 if legacy else schema if schema is not None else version
+    assert 5 <= target <= version, "unsupported fixture downgrade"
+    if producer is not None:
+        rows[1] = json.dumps(producer).encode() + b"\n"
+    if model is not None:
+        rows[2] = json.dumps(model).encode() + b"\n"
+    metadata = rows[8].split()
+    assert len(metadata) == 2 and metadata[1] in (b"0", b"1")
+    config = 10 + (5 if metadata[1] == b"1" else 0)
+    if version >= 10 and target < 10:
+        scratch = config + 5 + int(rows[config + 4])
+        roots = int(shlex.split(rows[scratch].decode())[2])
+        del rows[scratch:scratch + 1 + roots]
+        rows[0] = b"ordinary-group-farming-v9\n"
+        version = 9
+    if version >= 9 and target < 9:
+        owner = rows[config + 3].split()
+        assert len(owner) == 3 and owner[1:] == [b"0", b"0"], "v9 topology/scratch policy has no older representation"
+        ancestry = int(rows[config + 4])
+        estimate = config + 5 + ancestry
+        count = int(rows[estimate + 2])
+        flattened = rows[:config + 3] + rows[estimate:estimate + 4]
+        cursor = estimate + 4
+        for _ in range(count):
+            cohorts = int(rows[cursor + 5].split()[2])
+            control = cursor + 6 + 3 * cohorts
+            flattened.extend(rows[cursor:control + 1])
+            membership = shlex.split(rows[control + 1].decode())
+            assert membership == ["member", "0", "0", "", "0", "0", "1"], "detached obligations cannot become an older fixture"
+            assert rows[control + 2] == rows[config], "frozen grant service parameters cannot become an older fixture"
+            cursor = control + 4  # membership, config, and run-length grant rows
+        assert cursor == len(rows), "unexpected v9 rows during fixture conversion"
+        rows = flattened
+        rows[0] = b"ordinary-group-farming-v8\n"
+        version = 8
+    if target < 7 and version >= 7:
+        identity = shlex.split(rows[config + 1].decode())
+        assert identity[:2] == rows[config].decode().split()[:2] and not identity[2], "revised identities cannot become a legacy fixture"
+        estimate = config + 2
+        if version >= 8:
+            assert shlex.split(rows[estimate].decode())[0] == "active", "job controls cannot become a legacy fixture"
+            estimate += 1
+        count = int(rows[estimate + 2])
+        flattened = rows[:config + 1] + rows[estimate:estimate + 4]
+        cursor = estimate + 4
+        for _ in range(count):
+            flattened.extend(rows[cursor:cursor + 5])
+            first, _, cohorts = rows[cursor + 5].split()
+            assert first == b"0" and cohorts == b"0", "parameter cohorts cannot become a legacy fixture"
+            cursor += 6
+            if version >= 8:
+                assert shlex.split(rows[cursor].decode())[0] == "active", "destination controls cannot become a legacy fixture"
+                cursor += 1
+        assert cursor == len(rows), "unexpected ordinary plan rows during legacy conversion"
+        rows = flattened
+        rows[0] = b"ordinary-group-farming-v6\n"
+        rows[2] = b'"group-farming-3"\n'
+        keys, representation = rows[3].split(b" ", 1)
+        assert keys == b'"directory-farming-keys-2"'
+        rows[3] = b'"directory-farming-keys-1" ' + representation
+        version = 6
+    if target == 5:
+        if metadata[1] == b"1":
+            # v5 metadata ends after its assumptions row. A calibrated v6
+            # profile has no legacy representation and must not lose scope.
+            assert rows[13] == b"0\n", "scoped calibration cannot become a legacy fixture"
+            del rows[13]
+        rows[0] = b"ordinary-group-farming-v5\n"
+        del rows[3]  # v6 key-derivation and numeric compatibility row
+    if request_allowance is not None:
+        assert target >= 8 and request_allowance >= 0, "request allowances require the v8 fixture contract"
+        control = shlex.split(rows[config + 2].decode())
+        assert len(control) == 4
+        control[2] = str(request_allowance)
+        rows[config + 2] = ('"' + control[0] + '" ' + ' '.join(control[1:]) + '\n').encode()
+    rewritten = b"".join(rows)
+    return rewritten + hashlib.sha256(rewritten).hexdigest().encode() + b"\n"
+
+
+def snapshot(root, *, observations=True):
+    result = {str(p.relative_to(root)): (p.stat().st_mode, p.stat().st_size, p.stat().st_mtime_ns,
+                                       digest(p) if p.is_file() else None)
+              for p in root.rglob("*")}
+    if not observations:
+        records = {
+            "grow-farm.progress": (b"ordinary-group-farming-progress-v1\n", b"ordinary-group-farming-progress-v2\n"),
+            "grow-farm.owner": (b"ordinary-group-farming-owner-v1\n", b"ordinary-group-farming-owner-v2\n"),
+            "grow-farm.heartbeat": (b"ordinary-group-farming-heartbeat-v1\n", b"ordinary-group-farming-heartbeat-v2\n"),
+        }
+        for base, headers in records.items():
+            for name in (base, ".xchplot2/" + base):
+                observation = root / name
+                if observation.is_file():
+                    record = observation.read_bytes()
+                    assert not observation.is_symlink() and record.startswith(headers)
+                    assert record[-65:] == hashlib.sha256(record[:-65]).hexdigest().encode() + b"\n"
+                    if os.name != "nt":
+                        assert observation.stat().st_mode & 0o777 == 0o600
+                    del result[str(Path(name))]
+        # An atomic observation replacement updates its parent directory too.
+        # All other names, file bytes and private permissions remain checked.
+        if ".xchplot2" in result:
+            result[".xchplot2"] = (result[".xchplot2"][0], None, None, None)
+    return result
+
+
+def private_record(directory, name):
+    return directory / ".xchplot2" / name
+
+
+def check_dashboard(binary, root):
+    directory = root / "dashboard farm"
+    directory.mkdir()
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", "1"]
+    def command(name, *args):
+        return [str(binary), name, "--config", os.devnull, str(directory), *map(str, args)]
+
+    limits = ["-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", "18",
+              "--group-members", "2", "--max-groups", "1", "--max-total-members", "2",
+              "--capacity-bytes", "32M", "--leave-free", "0"]
+    result = subprocess.run(command("fill", *limits, *runtime, "--tui", "--json"),
+                            capture_output=True, check=True, timeout=90)
+    metrics = json.loads(result.stdout.splitlines()[-1])
+    assert b"\x1b" not in result.stdout + result.stderr
+    assert metrics["new_durable_members"] == 2 and metrics["inherited_members"] == 0, metrics
+    assert 0 < metrics["first_new_publication_seconds"] <= metrics["last_new_publication_seconds"]
+    assert metrics["seconds_per_new_durable_member"] > 0
+    assert metrics["elapsed_seconds"] >= metrics["last_new_publication_seconds"]
+    assert abs(metrics["elapsed_seconds_per_new_durable_member"] * 2 - metrics["elapsed_seconds"]) < 0.000002
+    result = subprocess.run(command("fill", "-r", *runtime, "--json"),
+                            capture_output=True, check=True, timeout=90)
+    metrics = json.loads(result.stdout.splitlines()[-1])
+    assert metrics["new_durable_members"] == 0 and metrics["inherited_members"] == 2, metrics
+    assert metrics["elapsed_seconds"] > 0 and metrics["elapsed_seconds_per_new_durable_member"] is None
+    assert all(metrics[name] is None for name in ("first_new_publication_seconds", "last_new_publication_seconds",
+                                                   "seconds_per_new_durable_member"))
+
+    private = root / "dashboard private publication"
+    private.mkdir()
+    fill = [str(binary), "fill", "--config", os.devnull, str(private)]
+    interrupted = subprocess.run([*fill, *limits, *runtime, "--construction", "staged", "--quiet"],
+                                 capture_output=True, timeout=90, env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="publication-ready"))
+    assert interrupted.returncode == 86 and len(list(private.glob("*.gplot.partial"))) == 1, interrupted.stderr
+    result = subprocess.run([*fill, "--resume", *runtime, "--construction", "staged", "--json"],
+                            capture_output=True, check=True, timeout=90)
+    recovered = json.loads(result.stdout.splitlines()[-1])
+    assert recovered["new_durable_members"] == 2 and recovered["inherited_members"] == 0, recovered
+
+    if sys.platform != "linux":
+        return
+    import fcntl
+    import pty
+    import select
+    import termios
+    before = snapshot(directory)
+    primary, terminal = pty.openpty()
+    initial = termios.tcgetattr(terminal)
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 90, 0, 0))
+    def foreground():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    process = subprocess.Popen(command("status", "--tui"), stdin=terminal, stderr=terminal,
+                               stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"},
+                               preexec_fn=foreground)
+    try:
+        def until(marker):
+            received = bytearray()
+            deadline = time.monotonic() + 15
+            while marker not in received:
+                left = deadline - time.monotonic()
+                assert left > 0 and select.select([primary], [], [], left)[0], (marker, bytes(received))
+                received.extend(os.read(primary, 8192))
+            return received
+
+        assert b"\x1b[?1049h" in until(b"2 saved members")
+        os.write(primary, b"?")
+        until(b"Dashboard help")
+        os.write(primary, b"a")
+        until(b"xchplot2 compute")
+        os.write(primary, b"3")
+        until(b"[Workers]")
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
+        os.write(primary, b"\t")
+        until(b"Decisions   Tab to change view")
+        os.write(primary, b"/absent-worker\n")
+        until(b"No matching rows")
+        os.write(primary, b"/\n")
+        os.write(primary, b"q")
+        until(b"\x1b[?1049l")
+        stdout, _ = process.communicate(timeout=15)
+        assert process.returncode == 0 and not stdout, (process.returncode, stdout)
+        assert termios.tcgetattr(terminal) == initial
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=15)
+        os.close(primary)
+        os.close(terminal)
+    assert snapshot(directory) == before, "dashboard changed a saved farm"
+    print("PASS durable member accounting, redirected output, terminal navigation, resize and read-only detach", flush=True)
+
+
+def replot_artifacts(directory, job_id):
+    return private_record(directory, f"replot-{job_id}")
+
+
+def check_farm_scratch_recovery(run, verify, root, runtime):
+    policy, override = root / "policy scratch", root / "checkpoint scratch"
+    moved = root / "offline scratch"
+    policy.mkdir()
+    override.mkdir()
+    external = [*runtime, "--construction", "external", "--batch-members", 1]
+    limits = ["-k", 18, "--group-members", 3, "--max-groups", 1, "--max-total-members", 3,
+              "--capacity-bytes", "32M", "--leave-free", 0, "--temp-capacity-bytes", "64M"]
+    for offline in (False, True):
+        job = root / ("offline scratch policy" if offline else "mounted scratch policy")
+        job.mkdir()
+        run("fill", job, *limits, *external, "-t", policy, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+            point="farm-plan-published", code=86)
+        run("fill", job, "--resume", *external, "-t", override, point="external-run-after-checkpoint", code=86)
+        assert list(override.rglob("run-*")) and not list(policy.iterdir())
+        if offline:
+            policy.rename(moved)
+        else:
+            refused = run("fill", job, "--resume", *runtime, "-t", policy, code=2)
+            assert "saved scratch directory was not supplied" in refused.stderr
+            limited = run("fill", job, "--resume", *runtime, "--temp-capacity-bytes", 1, code=2)
+            assert "saved scratch and destination reservations exceed" in limited.stderr
+        try:
+            hidden = root / "offline checkpoint"
+            override.rename(hidden)
+            try:
+                original = snapshot(hidden)
+                run("fill", job, "--resume", *runtime, code=2)
+                assert snapshot(hidden) == original and not override.exists() and not list(job.glob("*.gplot"))
+            finally:
+                hidden.rename(override)
+            run("fill", job, "--resume", *runtime)
+            verify(next(job.glob("*.gplot")))
+            assert not list(override.iterdir()) and not list((moved if offline else policy).iterdir())
+        finally:
+            if offline:
+                moved.rename(policy)
+
+    job = root / "offline scratch controls"
+    job.mkdir()
+    run("fill", job, *limits, *external, "-t", policy, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="farm-plan-published", code=86)
+    policy.rename(moved)
+    try:
+        unavailable = run("fill", job, "--resume", *external, code=2)
+        assert "scratch directory is unavailable" in unavailable.stderr
+        for action, intent in (("pause", "paused"), ("drain", "draining"), ("resume", "active"), ("retire", "retired")):
+            run(action, job, "--policy-only", "--quiet")
+            assert json.loads(run("status", job, "--json").stdout)["control"] == intent
+            assert not policy.exists() and not list(moved.iterdir()) and not list(job.glob("*.gplot*"))
+    finally:
+        moved.rename(policy)
+
+    lanes = [root / "pinned scratch lane", root / "fresh scratch lane"]
+    for lane in lanes:
+        lane.mkdir()
+    run("fill", *lanes, *limits, *external, "--farming-max-eligible-groups", 2, "-t", policy,
+        "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
+    run("pause", lanes[0], "--destination", lanes[1], "--policy-only", "--quiet")
+    run("fill", *lanes, "--resume", *external, "-t", override, point="external-run-after-checkpoint", code=86)
+    run("resume", lanes[0], "--destination", lanes[1], "--policy-only", "--quiet")
+    policy.rename(moved)
+    policy.mkdir()  # An unmounted scratch disk can leave its mountpoint visible.
+    try:
+        refused = run("fill", *lanes, "--resume", *external, code=2)
+        assert "scratch directory was replaced" in refused.stderr
+        verify(next(lanes[0].glob("*.gplot")))
+        assert not list(lanes[1].glob("*.gplot*")) and not list(override.iterdir()) and not list(policy.iterdir())
+    finally:
+        policy.rmdir()
+        moved.rename(policy)
+    run("fill", *lanes, "--resume", *external)
+    verify(next(lanes[1].glob("*.gplot")))
+
+
+def watch_status(command, log, *selectors):
+    with log.open("w", encoding="utf-8") as output:
+        watcher = subprocess.Popen(command("status", *selectors, "--watch", "--json"), stdout=output, stderr=subprocess.STDOUT,
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                samples = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("{") and line.endswith("}")]
+                if len(samples) >= 2:
+                    break
+                assert watcher.poll() is None and time.monotonic() < deadline, log.read_text(encoding="utf-8")
+                time.sleep(0.05)
+            watcher.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            assert watcher.wait(timeout=30) == 4, log.read_text(encoding="utf-8")
+        finally:
+            if watcher.poll() is None:
+                watcher.kill()
+                watcher.wait(timeout=30)
+    return samples
+
+
+def check_farm_guided_plans(run, command, verify, root):
+    directory = root / "guided ' farm"
+    directory.mkdir()
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
+               "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    admission = [directory, "--compute", "off", "--backend", "cpu", "--workers", 1,
+                 "--construction", "incremental", "--group-members", 1, "--max-groups", 1,
+                 "--max-total-members", 1, "--leave-free", 0, "--window-bytes", "64K"]
+    for k, cap, space in ((18, "16M", "64M"), (28, "160M", "4G")):
+        bounded = [*admission, "-k", k, "-M", cap, "--capacity-bytes", space]
+        for action in (("plan",), ("fill", "--plan-only")):
+            plan = json.loads(run(*action, *bounded, "--json", code=2).stdout)
+            assert plan["farming_feasible"] and not plan["feasible"] and plan["construction_ram"] == "insufficient", plan
+            assert "--max-host-ram" in plan["infeasibility_reason"]
+        assert "construction is blocked" in run("plan", *bounded, "-v", code=2).stdout
+    fits = json.loads(run("plan", *admission, "-k", 18, "-M", "512M", "--capacity-bytes", "64M", "--json").stdout)
+    assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
+    if sys.platform.startswith("linux"):
+        import resource
+
+        def cap_memory(which):
+            soft, hard = resource.getrlimit(which)
+            ceiling = min(value for value in (2 << 30, soft, hard) if value != resource.RLIM_INFINITY)
+            resource.setrlimit(which, (ceiling, ceiling))
+
+        options = [*admission, "-k", 28, "--capacity-bytes", "4G", "--json"]
+        for which in (resource.RLIMIT_AS, resource.RLIMIT_DATA):
+            for action in (["plan"], ["plan", "--max-host-ram", "16G"], ["fill", "--plan-only"],
+                           ["fill", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]):
+                result = subprocess.run(command(*action, *options), preexec_fn=lambda: cap_memory(which),
+                                        capture_output=True, text=True, encoding="utf-8", timeout=60)
+                assert result.returncode == 2, (which, action, result.stdout, result.stderr)
+                plan = json.loads(result.stdout)
+                assert plan["farming_feasible"] and plan["construction_ram"] == "insufficient", plan
+                assert "available host memory" in plan["infeasibility_reason"]
+                assert not list(directory.rglob("grow-farm.plan*"))
+    assert not list(directory.iterdir())
+    blocked_fill = root / "raw construction RAM"
+    blocked_fill.mkdir()
+    raw = [blocked_fill, *admission[1:], "-k", 18, "--member-storage", "raw", "--capacity-bytes", "64M",
+           "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
+    result = run("fill", *raw, "-M", "16M", "--quiet", code=2)
+    assert "--max-host-ram" in result.stderr and not list(blocked_fill.rglob("grow-farm.plan*"))
+    run("fill", *raw, "-M", "512M", "--quiet")
+    verify(next(blocked_fill.glob("*.gplot")))
+    check_farm_scratch_recovery(run, verify, root, runtime)
+    limits = ["-k", 18, "--group-members", 2, "--collection", 0, "--max-groups", 2,
+              "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
+              "--destination-temp", "off"]
+    for command_prefix in (["plan"], ["fill", "--plan-only"], ["fill"]):
+        options = [*command_prefix, directory, *runtime, *limits, "-f", FARMER, "--pool-ph", POOL,
+                   "--farming-max-eligible-groups", 2, "--construction", "external", "--json"]
+        assert "--temp-dir" in run(*options, code=2).stderr
+        assert "scratch" in run(*options, "--temp-dir", root / "missing", code=2).stderr
+        if command_prefix != ["fill"]:
+            assert json.loads(run(*options, "--temp-dir", root).stdout)["farming_plan"]
+        assert not any(directory.iterdir())
+    scratch_job, scratch = root / "scratch-restricted farm", root / "separate scratch"
+    scratch_job.mkdir()
+    scratch.mkdir()
+    scratch_review = root / "scratch-restricted.plan"
+    external = [*runtime, "--construction", "external", "--batch-members", 1]
+    roots = [scratch, scratch]
+    if os.name != "nt":
+        alias = root / "scratch alias"
+        alias.symlink_to(scratch, target_is_directory=True)
+        roots.append(alias)
+    run("plan", scratch_job, *limits, "--group-members", 3, "--max-groups", 1, *external, "--temp-dirs", *roots, "--temp-capacity-bytes", "64M",
+        "--save-plan", scratch_review)
+    run("fill", scratch_review, *external, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="farm-plan-published", code=86)
+    excluded, empty_review = root / "excluded scratch offer", root / "no scratch.plan"
+    excluded.mkdir()
+    run("plan", scratch_job, *runtime, "--temp-dir", excluded, "--exclude-destination", excluded, "--save-plan", empty_review)
+    assert br'\"off\" 67108864 0' in empty_review.read_bytes().splitlines()
+    offline = root / "original scratch"
+    scratch.rename(offline)
+    scratch.mkdir()
+    try:
+        assert "scratch directory was replaced" in run("fill", "-r", scratch_job, *external, code=2).stderr
+        assert "scratch directory was replaced" in run("fill", "-r", scratch_job, *external, "--temp-dir", scratch, code=2).stderr
+        assert not any(scratch.iterdir()) and not list(scratch_job.glob("*.gplot*"))
+    finally:
+        scratch.rmdir()
+        offline.rename(scratch)
+    run("fill", "-r", scratch_job, *external, point="external-run-after-checkpoint", code=86)
+    assert list(scratch.rglob("run-*")) and not list(scratch_job.rglob("run-*"))
+    run("fill", scratch_job, *external)
+    verify(next(scratch_job.glob("*.gplot")))
+    constrained = [*limits, "--farming-memory-bytes", 1]
+    before = snapshot(directory)
+    baseline = json.loads(run("plan", directory, *constrained, "--json", code=2).stdout)
+    assert not baseline["feasible"] and {item["name"] for item in baseline["model_alternatives"]} >= {"memory", "eligible-groups"}
+    partial = root / "still constrained.plan"
+    incomplete = json.loads(run("plan", directory, *constrained, "--alternative", "memory",
+                                "--save-plan", partial, "--json", code=2).stdout)
+    assert not incomplete["feasible"] and incomplete["saved_preview"] == "" and not partial.exists()
+    for name in ("", "unknown", "memory,", "memory,memory", "capacity,memory"):
+        run("plan", directory, *constrained, "--alternative", name, "--save-plan", partial, code=2)
+        assert not partial.exists() and snapshot(directory) == before
+    review = root / "guided resources.plan"
+    selected = json.loads(run("plan", directory, *constrained, "--alternative", "memory,eligible-groups",
+                              "--save-plan", review, "--json").stdout)
+    assert selected["feasible"] and selected["selected_alternative"] == "memory,eligible-groups"
+    assert selected["alternative_before"]["memory_bytes"] == 1
+    assert selected["alternative_after"]["memory_bytes"] >= selected["reader_memory_bytes"]
+    assert selected["alternative_after"]["max_eligible_groups"] >= selected["certified_max_eligible_groups"]
+    assert snapshot(directory) == before and SEED not in review.read_text(encoding="utf-8")
+    variants = root / "guided resource variants"
+    variants.mkdir()
+    # The complete joint model supplies the storage service bound; use its
+    # response rather than assuming the test filesystem has a fixed latency.
+    deadline_ms = int(selected["response_bound_seconds"] * 1000) + 1
+    for name, options in (
+            ("deadline", ["--farming-deadline-ms", 1]),
+            ("cpu-cores", ["--farming-cores", 1, "--farming-deadline-ms", deadline_ms]),
+            ("lookup-workers", ["--farming-cores", 1, "--farming-lookup-workers", 1,
+                                "--farming-deadline-ms", deadline_ms])):
+        alternative = root / f"guided {name}.plan"
+        offered = json.loads(run("plan", variants, *limits, "--farming-max-eligible-groups", 2,
+                                 *options, "--alternative", name, "--save-plan", alternative, "--json").stdout)
+        prior, following = offered["alternative_before"], offered["alternative_after"]
+        assert offered["feasible"] and offered["selected_alternative"] == name
+        assert prior["files"] == following["files"] and prior["members"] == following["members"]
+        assert prior["memory_bytes"] == following["memory_bytes"] and prior["max_eligible_groups"] == following["max_eligible_groups"]
+        if name == "deadline":
+            assert following["deadline_seconds"] > prior["deadline_seconds"]
+        else:
+            assert following["harvester_cores"] > prior["harvester_cores"]
+            assert following["deadline_seconds"] == prior["deadline_seconds"]
+        if name == "lookup-workers":
+            assert following["lookup_workers"] > prior["lookup_workers"]
+            assert following["required_reader_memory_bytes"] > prior["required_reader_memory_bytes"]
+        else:
+            assert following["lookup_workers"] == prior["lookup_workers"]
+        assert not list(variants.iterdir()) and SEED not in alternative.read_text(encoding="utf-8")
+    held = root / "guided original directory"
+    directory.rename(held)
+    directory.mkdir()
+    try:
+        run("fill", review, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, *runtime, code=2)
+        assert not list(directory.iterdir()), "a guided preview adopted a replacement native directory"
+    finally:
+        directory.rmdir()
+        held.rename(directory)
+    run("fill", review, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, *runtime, "--quiet")
+    reviewed_status = json.loads(run("status", review, "--inspect", "--json").stdout)
+    assert reviewed_status["inspection_complete"] and reviewed_status["destinations"][0]["completed_members"] == 3
+    paths = sorted(directory.glob("*.gplot"))
+    assert [header(path)[3] for path in paths] == [2, 1]
+    hashes = {path: digest(path) for path in paths}
+    for path in paths:
+        verify(path)
+
+    capacity_dir = root / "guided capacity"
+    capacity_dir.mkdir()
+    capacity_options = [*limits, "--group-members", 1, "--max-groups", 8, "--max-total-members", 8,
+                        "--farming-max-eligible-groups", 3]
+    capacity_baseline = json.loads(run("plan", capacity_dir, *capacity_options, "--json", code=2).stdout)
+    capacity_review = root / "guided capacity.plan"
+    capacity = json.loads(run("plan", capacity_dir, *capacity_options, "--alternative", "capacity",
+                              "--save-plan", capacity_review, "--json").stdout)
+    assert capacity["feasible"] and capacity["capacity_search"] == "bounded-interval-refinement"
+    assert capacity["capacity_member_cap"] == capacity["alternative_after"]["members"] == 3
+    assert capacity["farming_profile"] == capacity_baseline["farming_profile"]
+    assert capacity["alternative_after"]["members"] < capacity["alternative_before"]["members"]
+    for field in ("memory_bytes", "max_eligible_groups", "harvester_cores", "lookup_workers", "deadline_seconds"):
+        assert capacity["alternative_after"][field] == capacity["alternative_before"][field]
+    assert not list(capacity_dir.iterdir())
+    run("fill", capacity_review, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, *runtime, "--quiet")
+    assert sum(header(path)[3] for path in capacity_dir.glob("*.gplot")) == capacity["alternative_after"]["members"]
+    completed_capacity = snapshot(capacity_dir)
+    run("fill", capacity_review, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, *runtime, "--quiet", code=2)
+    assert snapshot(capacity_dir) == completed_capacity, "a stale capacity preview changed committed work"
+
+    before = snapshot(directory)
+    upgrade = root / "guided metadata upgrade.plan"
+    if os.name != "nt":
+        import fcntl
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = run("plan", directory, "--upgrade-job", "--save-plan", upgrade, code=2)
+            assert "requires the running fill to stop" in busy.stdout + busy.stderr and not upgrade.exists()
+        finally:
+            os.close(descriptor)
+        assert snapshot(directory) == before
+    upgraded = json.loads(run("plan", directory, "--upgrade-job", "--save-plan", upgrade, "--json").stdout)
+    assert upgraded["feasible"] and upgraded["metadata_upgrade"]
+    assert upgraded["manifest_reserved_bytes"] >= upgraded["original_manifest_reserved_bytes"]
+    assert upgraded["update_reserved_bytes"] and upgraded["progress_reserved_bytes"]
+    assert snapshot(directory) == before and all(digest(path) == value for path, value in hashes.items())
+    metadata = json.loads(run("plan", "--metadata-only", "--manifest", private_record(directory, "grow-farm.plan"), "--json").stdout)
+    recovery = metadata["recovery"]
+    assert recovery["metadata_upgrade_review_supported"] and not recovery["metadata_upgrade_applied"]
+    assert recovery["saved_sealed_files"] <= len(paths) and recovery["upgrade_review_command"] and recovery["apply_review_command"]
+    assert recovery["remaining_scope"] == "saved-extents-include-unstarted-forecast-not-live-completion"
+    inspected = json.loads(run("status", directory, "--inspect", "--json").stdout)
+    assert inspected["destinations"][0]["completed_files"] == len(paths)
+    if os.name != "nt":
+        assert shlex.split(recovery["upgrade_review_command"])[-3] == str(private_record(directory, "grow-farm.plan"))
+    run("fill", upgrade, *runtime, "--quiet")
+    assert all(digest(path) == value for path, value in hashes.items())
+    before = snapshot(directory)
+    run("fill", upgrade, *runtime, code=2)
+    assert snapshot(directory) == before, "a stale metadata-upgrade preview changed its source policy"
+
+    # Build an older stopped fixture from the acknowledged completed policy.
+    # v8 has no owner/grant schema; removing its v9-only progress observation
+    # avoids inventing a matching old-policy observation or weakening guards.
+    manifest = private_record(directory, "grow-farm.plan")
+    current = manifest.read_bytes()
+    assert rewrite_plan(current) == current
+    manifest.write_bytes(rewrite_plan(current, schema=8, request_allowance=0))
+    private_record(directory, "grow-farm.progress").unlink()
+    native = directory.stat().st_dev, directory.stat().st_ino
+    plot_native = {path: (path.stat().st_dev, path.stat().st_ino, path.stat().st_mode) for path in paths}
+    before = snapshot(directory)
+    older = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
+    assert older["schema_version"] == 8 and older["update_reserved_bytes"] == 0 and older["owner_reserved_bytes"] == 0
+    older_review = root / "older request allowance upgrade.plan"
+    reviewed_upgrade = json.loads(run("plan", directory, "--upgrade-job", "--save-plan", older_review, "--json").stdout)
+    assert reviewed_upgrade["metadata_upgrade"] and reviewed_upgrade["original_update_reserved_bytes"] == 0
+    assert reviewed_upgrade["original_owner_reserved_bytes"] == 0
+    assert reviewed_upgrade["update_reserved_bytes"] and reviewed_upgrade["owner_reserved_bytes"]
+    assert snapshot(directory) == before and SEED not in older_review.read_text(encoding="utf-8")
+    run("fill", older_review, *runtime, "--quiet")
+    applied_upgrade = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
+    assert applied_upgrade["schema_version"] == 10 and applied_upgrade["update_reserved_bytes"] and applied_upgrade["owner_reserved_bytes"]
+    assert SEED in manifest.read_text(encoding="utf-8") and manifest.stat().st_nlink == 1
+    if os.name != "nt":
+        assert manifest.stat().st_mode & 0o777 == 0o600
+    assert (directory.stat().st_dev, directory.stat().st_ino) == native
+    assert all((path.stat().st_dev, path.stat().st_ino, path.stat().st_mode) == plot_native[path]
+               and digest(path) == value for path, value in hashes.items())
+    for schema in (6, 5):
+        compatible_fixture = root / ("converted schema " + str(schema) + ".plan")
+        converted = rewrite_plan(current, schema=schema)
+        compatible_fixture.write_bytes(converted)
+        compatible_fixture.chmod(0o600)
+        inspected = json.loads(run("plan", "--metadata-only", "--manifest", compatible_fixture, "--json").stdout)
+        assert inspected["schema_version"] == schema and compatible_fixture.read_bytes() == converted
+
+    legacy_dir = root / "guided legacy ' checkpoint"
+    legacy_dir.mkdir()
+    run("fill", legacy_dir, *limits, "--max-groups", 1, "--max-total-members", 1,
+        "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime, "--construction", "incremental",
+        point="initialized", code=86)
+    partial = next(legacy_dir.glob("*.gplot.partial"))
+    target = partial.with_suffix("")
+    assert not target.exists()
+    original = partial.read_bytes()
+    producer = json.loads(run("plan", "--metadata-only", "--manifest", private_record(legacy_dir, "grow-farm.plan"), "--json").stdout)["producer_build"]
+    foreign = "guided-legacy-original"
+    changed = bytearray(original)
+    marker = b"XCHPLOT2GROWv1".ljust(16, b"\0")
+    cursor = changed.find(marker)
+    converted = False
+    # Use the same valid-record conversion as the cross-build checkpoint
+    # fixture: retain native ownership, switch the schema, clear its compatible
+    # extension, replace only provenance, and recompute the record checksum.
+    while cursor >= 0:
+        record = bytearray(changed[cursor:cursor + 1024])
+        if len(record) == 1024 and hashlib.sha256(record[:-32]).digest() == record[-32:]:
+            build = record.find(producer.encode())
+            compatibility = record.find(b"ordinary-group-construction-1")
+            assert build >= 0 and compatibility >= 0
+            struct.pack_into("<I", record, 24, 1)
+            record[build:build + 64] = foreign.encode().ljust(64, b"\0")
+            extension = 64 + hashlib.sha256().digest_size
+            record[compatibility:compatibility + extension] = b"\0" * extension
+            record[-32:] = hashlib.sha256(record[:-32]).digest()
+            changed[cursor:cursor + len(record)] = record
+            converted = True
+        cursor = changed.find(marker, cursor + len(marker))
+    assert converted
+    partial.write_bytes(changed)
+    blocked_review = root / "blocked legacy upgrade.plan"
+    before = snapshot(legacy_dir)
+    blocked = json.loads(run("status", legacy_dir, "--inspect", "--json", code=2).stdout)
+    assert not blocked["inspection_complete"]
+    blocked_destination = blocked["destinations"][0]
+    recovery = blocked_destination["recovery"]
+    assert blocked_destination["status"] == "legacy-checkpoint-blocked" and blocked_destination["blocked_checkpoint_engine"] == "growth"
+    assert recovery["required_original_build"] == foreign and recovery["blocked_checkpoint_path"] == str(target)
+    assert recovery["original_drain_command_if_supported"] and not recovery["metadata_upgrade_applied"]
+    refused = json.loads(run("plan", legacy_dir, "--upgrade-job", "--save-plan", blocked_review, "--json", code=2).stdout)
+    assert refused["farming_status"] and not blocked_review.exists() and snapshot(legacy_dir) == before
+    partial.write_bytes(original)
+    run("fill", legacy_dir, "--resume", *runtime, "--quiet")
+    verify(target)
+    print("PASS selectable resource/capacity previews, native bindings, fenced metadata upgrade and stale-policy refusal", flush=True)
+
+
+def check_farm_membership_lifecycle(run, command, verify, root):
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
+               "--construction", "incremental", "--batch-members", 1,
+               "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    directory = root / "independent allocation grant"
+    directory.mkdir()
+    first, second, offline = (directory / name for name in ("first", "second", "offline second"))
+    first.mkdir()
+    second.mkdir()
+    options = [first, second, "-k", 18, "--strength", 4, "--group-members", 8, "--max-groups", 1,
+               "--max-total-members", 8, "--leave-free", 0, "--destination-temp", "off"]
+    forecast = json.loads(run("plan", *options, *runtime, "--capacity-bytes", "16M", "--json").stdout)
+    full = next(item for item in forecast["destinations"] if item["directory"] == str(second))
+    assert full["forecast_members"] == full["group_members"] == 8, full
+    # The encoded group fits one byte below its eight-member forecast. Both
+    # directories share a filesystem and each needs its own metadata reserve.
+    plot_budget = full["group_bytes"] - 1
+    for _ in range(3):
+        capacity = 2 * (plot_budget + forecast["manifest_reserved_bytes"])
+        assessed = json.loads(run("plan", *options, *runtime, "--capacity-bytes", capacity, "--json").stdout)
+        if assessed["manifest_reserved_bytes"] == forecast["manifest_reserved_bytes"]:
+            break
+        forecast = assessed
+    else:
+        raise AssertionError("beyond-forecast fixture metadata reservation did not settle")
+    # Execute the exact reviewed grant. A separately prepared keyed job may
+    # cross a metadata allocation boundary and start with a different forecast.
+    grant_plan = root / "initial allocation grant.plan"
+    run("plan", *options, *runtime, "--capacity-bytes", capacity, "--save-plan", grant_plan)
+    run("fill", "--from-plan", grant_plan, "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime,
+        "--quiet", point="initialized", code=86)
+    original = private_record(first, "grow-farm.plan").read_bytes()
+    prepared = json.loads(run("plan", "--metadata-only", "--manifest", private_record(first, "grow-farm.plan"), "--json").stdout)
+    initial = next(item for item in prepared["destinations"] if item["directory"] == str(second))
+    assert initial["forecast_members"] == 7 and initial["allocation_grant_members"] == 8, initial
+    offline_outputs = {path.name: digest(path) for path in [*first.glob("*.gplot"), *first.glob("*.gplot.partial")]}
+    first.rename(offline)
+    try:
+        run("fill", "--resume", "--allow-missing", second, *runtime, "--quiet", code=4)
+        completed = sum(header(path)[3] for path in second.glob("*.gplot"))
+        assert initial["forecast_members"] < completed <= initial["allocation_grant_members"], (initial, completed)
+        assert private_record(second, "grow-farm.plan").read_bytes() == original
+        assert private_record(offline, "grow-farm.plan").read_bytes() == original
+        status = json.loads(run("status", second, "--inspect", "--json", code=2).stdout)
+        observed = next(item for item in status["destinations"] if item["directory"] == str(second))
+        assert observed["completed_members"] == completed and observed["allocation_grant_members"] == initial["allocation_grant_members"]
+        assert {path.name: digest(path) for path in [*offline.glob("*.gplot"), *offline.glob("*.gplot.partial")]} == offline_outputs, "an absent member's outputs changed"
+    finally:
+        offline.rename(first)
+    run("fill", "--resume", second, *runtime, "--quiet")
+    assert private_record(first, "grow-farm.plan").read_bytes() == private_record(second, "grow-farm.plan").read_bytes()
+    for path in [*first.glob("*.gplot"), *second.glob("*.gplot")]:
+        verify(path)
+    progress_review = root / "beyond forecast saved progress.plan"
+    current = json.loads(run("plan", second, "--save-plan", progress_review, "--json").stdout)
+    saved_progress = json.loads(run("plan", "--metadata-only", progress_review, "--json").stdout)
+    assert saved_progress["recovery"]["saved_unsealed_members"] == 0
+    admitted = sum(item["admitted_members"] for item in saved_progress["destinations"])
+    actual = sum(header(path)[3] for destination in (first, second) for path in destination.glob("*.gplot"))
+    assert admitted == actual
+    saved_available = next(item for item in saved_progress["destinations"] if item["directory"] == str(second))
+    current_available = next(item for item in current["destinations"] if item["directory"] == str(second))
+    assert saved_available["count_scope"] == current_available["count_scope"] == "layout-forecast"
+    assert saved_available["forecast_members"] == current_available["forecast_members"], (saved_available, current_available)
+    assert saved_available["admitted_members"] == sum(header(path)[3] for path in second.glob("*.gplot")) >= completed
+
+    retired = root / "retired member returns"
+    retired.mkdir()
+    survivor, member, absent = (retired / name for name in ("survivor", "retiring", "absent retiring"))
+    survivor.mkdir()
+    member.mkdir()
+    run("fill", survivor, member, "-k", 18, "--group-members", 1, "--max-groups", 1,
+        "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
+        "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime, "--quiet")
+    member_output = next(member.glob("*.gplot"))
+    member_hash = digest(member_output)
+    old_replica = private_record(member, "grow-farm.plan").read_bytes()
+    member.rename(absent)
+    try:
+        run("retire", survivor, "--destination", member, "--quiet", code=(0, 2))
+        metadata = json.loads(run("plan", "--metadata-only", "--manifest", private_record(survivor, "grow-farm.plan"), "--json").stdout)
+        removed = next(item for item in metadata["destinations"] if item["directory"] == str(member))
+        assert metadata["required_destinations"] == 1 and removed["membership"] == "detached"
+        assert removed["retained_obligation"] and not removed["detached_acknowledged"]
+        detached_revision = metadata["revision"]
+        previous_revision = detached_revision
+        for _ in range(3):
+            run("fill", survivor, *runtime, "--quiet")
+            current = json.loads(run("plan", "--metadata-only", "--manifest", private_record(survivor, "grow-farm.plan"), "--json").stdout)
+            assert current["revision"] > previous_revision and current["required_destinations"] == 1
+            for field in ("manifest_reserved_bytes", "update_reserved_bytes", "progress_reserved_bytes", "owner_reserved_bytes"):
+                assert current[field] == metadata[field], "independent continuation changed a saved metadata grant"
+            previous_revision = current["revision"]
+            retained = next(item for item in current["destinations"] if item["directory"] == str(member))
+            assert retained["membership"] == "detached" and retained["retained_obligation"]
+            assert retained["allocation_grant_members"] == removed["allocation_grant_members"]
+            assert private_record(absent, "grow-farm.plan").read_bytes() == old_replica
+        assert previous_revision > detached_revision
+        detached_review = root / "detached member.plan"
+        run("plan", survivor, "--save-plan", detached_review)
+        member.mkdir()
+        foreign = member / "grow-farm.plan"
+        foreign.write_bytes(b"foreign bookkeeping at a detached mountpoint")
+        try:
+            run("fill", detached_review, *runtime, "--quiet")
+            assert list(member.iterdir()) == [foreign] and foreign.read_bytes() == b"foreign bookkeeping at a detached mountpoint"
+        finally:
+            foreign.unlink()
+            member.rmdir()
+    finally:
+        absent.rename(member)
+    run("fill", survivor, *runtime, "--quiet")
+    returned = json.loads(run("status", survivor, "--inspect", "--json").stdout)
+    removed = next(item for item in returned["destinations"] if item["directory"] == str(member))
+    assert returned["required_destinations"] == 1 and removed["membership"] == "detached"
+    assert removed["detached_acknowledged"] and not removed["retained_obligation"]
+    assert list(member.glob("*.gplot")) == [member_output] and digest(member_output) == member_hash
+    run("fill", member, "--resume", *runtime, "--quiet", code=(0, 2))
+    assert list(member.glob("*.gplot")) == [member_output] and digest(member_output) == member_hash
+
+    for _ in range(3):
+        run("fill", survivor, *runtime, "--quiet")
+        frozen = json.loads(run("plan", "--metadata-only", "--manifest", private_record(survivor, "grow-farm.plan"), "--json").stdout)
+        removed = next(item for item in frozen["destinations"] if item["directory"] == str(member))
+        if removed["detached_reclaimed"]:
+            break
+    else:
+        raise AssertionError("returned retirement did not reach its acknowledged reclamation boundary")
+    frozen_quota = removed["capacity_bytes"]
+    frozen_metadata = snapshot(member)
+    member.rename(absent)
+    added = [retired / ("added allocation member " + str(index)) for index in range(4)]
+    for path in added:
+        path.mkdir()
+    try:
+        run("fill", "--extend", survivor, *added, "--farming-max-eligible-groups", 8, *runtime, "--quiet")
+        grown = json.loads(run("plan", "--metadata-only", "--manifest", private_record(survivor, "grow-farm.plan"), "--json").stdout)
+        assert grown["manifest_reserved_bytes"] > frozen["manifest_reserved_bytes"]
+        still_retired = next(item for item in grown["destinations"] if item["directory"] == str(member))
+        assert still_retired["capacity_bytes"] == frozen_quota and still_retired["detached_reclaimed"]
+        assert snapshot(absent) == frozen_metadata, "active membership growth expanded a retired member's frozen metadata"
+    finally:
+        absent.rename(member)
+    run("fill", "--resume", survivor, *runtime, "--quiet")
+    assert snapshot(member) == frozen_metadata and digest(member_output) == member_hash
+    returned = json.loads(run("plan", "--metadata-only", "--manifest", private_record(survivor, "grow-farm.plan"), "--json").stdout)
+    still_retired = next(item for item in returned["destinations"] if item["directory"] == str(member))
+    assert still_retired["capacity_bytes"] == frozen_quota and still_retired["membership"] == "detached"
+    for destination in added:
+        path, = destination.glob("*.gplot")
+        assert header(path)[3] == 1
+        verify(path)
+
+    controlled = root / "resume starts idle work"
+    controlled.mkdir()
+    run("fill", controlled, "-k", 18, "--group-members", 1, "--max-groups", 1,
+        "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
+        "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime, "--quiet")
+    existing = next(controlled.glob("*.gplot"))
+    existing_hash = digest(existing)
+    run("pause", controlled, "--quiet")
+    run("fill", controlled, "--max-groups", 2, "--max-total-members", 2, *runtime, "--quiet")
+    run("resume", controlled, "--policy-only", "-M", "512M", "--quiet")
+    assert list(controlled.glob("*.gplot")) == [existing] and digest(existing) == existing_hash
+    run("pause", controlled, "--quiet")
+    # Resume starts the default construction workspace; the earlier fill's
+    # small window/checkpoint overrides are not saved execution settings.
+    run("resume", controlled, "-M", "2G", "--quiet")
+    paths = sorted(controlled.glob("*.gplot"))
+    assert sum(header(path)[3] for path in paths) == 2 and digest(existing) == existing_hash
+    for path in paths:
+        verify(path)
+
+    terminal_added = root / "terminal add candidate"
+    terminal_added.mkdir()
+    terminal_review = root / "terminal earlier expansion.plan"
+    run("plan", controlled, terminal_added, "--farming-max-eligible-groups", 8, "--save-plan", terminal_review)
+
+    run("retire", controlled, "--quiet")
+    terminal = json.loads(run("status", controlled, "--inspect", "--json").stdout)
+    assert terminal["required_destinations"] == 0
+    terminal_member = terminal["destinations"][0]
+    assert terminal_member["membership"] == "detached" and terminal_member["detached_acknowledged"] and terminal_member["detached_reclaimed"]
+    frozen_terminal = snapshot(controlled)
+    for action in ("pause", "drain", "resume", "retire"):
+        run(action, controlled, "--policy-only", "--quiet")
+        assert snapshot(controlled) == frozen_terminal, "terminal policy-only control changed frozen retirement evidence"
+    run("resume", controlled, "-M", "2G", "--quiet")
+    assert snapshot(controlled) == frozen_terminal, "terminal resume reactivated retired membership or rewrote its evidence"
+    rejected_review = root / "terminal rejected expansion.plan"
+    run("plan", controlled, terminal_added, "--save-plan", rejected_review, code=2)
+    run("fill", "--extend", controlled, terminal_added, *runtime, "--quiet", code=2)
+    run("fill", "--from-plan", terminal_review, *runtime, "--quiet", code=2)
+    assert not rejected_review.exists() and not list(terminal_added.iterdir())
+    assert snapshot(controlled) == frozen_terminal, "terminal extension changed frozen retirement evidence"
+    print("PASS offline grants beyond forecast, detached-member ancestry/return and resume start/policy-only behavior", flush=True)
+
+
+def check_farm_v8_retirement(run, command, verify, root, legacy_run=None):
+    directory = root / "older missing retirement"
+    directory.mkdir()
+    first, second, offline = (directory / name for name in ("remaining", "missing", "offline missing"))
+    first.mkdir()
+    second.mkdir()
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
+               "--construction", "incremental", "--batch-members", 1,
+               "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    create = ["fill", first, second, "-k", 18, "--group-members", 1, "--max-groups", 1,
+              "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
+              "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime, "--quiet"]
+    if legacy_run:
+        legacy_run(*create)
+    else:
+        run(*create, "--destination-temp", "off")
+        # The installed suite has one producer. Capture its complete native
+        # policy, then encode the representable older contract; private
+        # qualification supplies the actual older executable instead.
+        prepared = root / "older retirement preparation.plan"
+        run("plan", first, "--upgrade-job", "--save-plan", prepared)
+        run("fill", prepared, *runtime, "--quiet")
+        original = rewrite_plan(private_record(first, "grow-farm.plan").read_bytes(), schema=8)
+        # Original v8 extent publications can finish files after the initial
+        # future-policy boundary. Reproduce that real producer's sealed prefix
+        # without treating completed files as a newer future-policy request.
+        rows = farming_plan_rows(original[:-65])
+        config = 10 + (5 if rows[8].split()[1] == b"1" else 0)
+        identity = shlex.split(rows[config + 1].decode())
+        assert not identity[2]
+        rows[config + 1] = (identity[0] + " " + identity[1] + ' "" 1\n').encode()
+        cursor = config + 7
+        for _ in range(int(rows[config + 5])):
+            first_file, _, cohorts = rows[cursor + 5].split()
+            assert first_file == b"0" and cohorts == b"0"
+            rows[cursor + 5] = b"0 0 0\n"
+            cursor += 7
+        assert cursor == len(rows)
+        body = b"".join(rows)
+        original = body + hashlib.sha256(body).hexdigest().encode() + b"\n"
+        for destination in (first, second):
+            private_record(destination, "grow-farm.plan").write_bytes(original)
+            private_record(destination, "grow-farm.progress").unlink()
+    manifest = private_record(first, "grow-farm.plan")
+    source = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
+    assert source["schema_version"] == 8 and source["required_destinations"] == 2
+    original_quota = {item["directory"]: item["capacity_bytes"] for item in source["destinations"]}
+    old_missing = snapshot(second)
+    hashes = {path: digest(path) for destination in (first, second) for path in destination.glob("*.gplot")}
+    second.rename(offline)
+    try:
+        run("retire", first, "--destination", second, "--quiet", code=(0, 2))
+        retired = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
+        assert retired["schema_version"] == 9 and retired["required_destinations"] == 1
+        assert retired["manifest_reserved_bytes"] == source["manifest_reserved_bytes"] and retired["owner_reserved_bytes"] == 0
+        assert all(item["capacity_bytes"] == original_quota[item["directory"]] for item in retired["destinations"])
+        removed = next(item for item in retired["destinations"] if item["directory"] == str(second))
+        assert removed["membership"] == "detached" and removed["retained_obligation"] and not removed["detached_acknowledged"]
+        assert snapshot(offline) == old_missing, "legacy missing retirement rewrote the unfenced source"
+        inspected = json.loads(run("status", first, "--inspect", "--json", code=(0, 2)).stdout)
+        assert inspected["required_destinations"] == 1
+        assert next(item for item in inspected["destinations"] if item["directory"] == str(second))["membership"] == "detached"
+    finally:
+        offline.rename(second)
+    for _ in range(3):
+        run("retire", first, "--destination", second, "--quiet", code=(0, 2))
+        returned = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
+        removed = next(item for item in returned["destinations"] if item["directory"] == str(second))
+        if removed["detached_acknowledged"] and removed["detached_reclaimed"]:
+            break
+    else:
+        raise AssertionError("older retired native source did not reach acknowledgement and reclamation")
+    assert returned["required_destinations"] == 1 and removed["membership"] == "detached"
+    assert all(digest(path) == value for path, value in hashes.items())
+    for path in hashes:
+        verify(path)
+    print("PASS older v8 missing-member retirement retains original grants and fences native return", flush=True)
+
+
+def check_farm_updates(run, command, verify, root):
+    directory = root / "future policy"
+    directory.mkdir()
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
+               "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    unused = root / "other reviewed destination"
+    unused.mkdir()
+    unstarted = root / "two unstarted destinations.plan"
+    run("plan", directory, unused, "-k", 18, "--group-members", 2, "--max-total-members", 2,
+        "--max-groups", 1, "--capacity-bytes", "32M", "--save-plan", unstarted)
+    assert json.loads(run("status", unstarted, "--json").stdout)["status"] == "not-started"
+    run("fill", directory, *runtime, "-k", 18, "--group-members", 2,
+        "--max-groups", 1, "--max-total-members", 2, "--capacity-bytes", "32M", "--headroom-bytes", 0,
+        "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet")
+    original = next(directory.glob("*.gplot"))
+    original_hash = digest(original)
+    before = snapshot(directory)
+    for selector in (("status", unstarted), ("plan", "--status", "--from-plan", unstarted)):
+        unrelated = json.loads(run(*selector, "--inspect", "--json", code=2).stdout)
+        assert not unrelated["inspection_complete"] and unrelated["status"] == "unavailable"
+        assert "different job" in unrelated["diagnosis"]["condition"] and not list(unused.iterdir())
+        assert {item["directory"]: item["status"] for item in unrelated["destinations"]} == {
+            str(directory): "different-job", str(unused): "not-started"}
+    status = json.loads(run("status", directory, "--json").stdout)
+    assert status["read_only"] and status["inspection_complete"] and status["update_status"] == "none"
+    assert status["inspection_kind"] == "saved-progress" and status["live_writer_health_checked"]
+    assert status["destinations"][0]["owner"]["status"] == "stopped"
+    assert not status["destinations"][0]["owner"]["lock_held"]
+    assert status["destinations"][0]["completed_files"] == 1 and status["destinations"][0]["completed_members"] == 2
+    assert status["destinations"][0]["next_action"] and snapshot(directory) == before
+    status_review = root / "status.plan"
+    run("plan", directory, "--save-plan", status_review)
+    offline = root / "offline future policy"
+    directory.rename(offline)
+    try:
+        status = json.loads(run("plan", "--status", status_review, "--json", code=2).stdout)
+        assert status["read_only"] and not status["inspection_complete"] and status["status"] == "unavailable"
+    finally:
+        offline.rename(directory)
+    assert snapshot(directory) == before
+    if os.name != "nt":
+        import fcntl
+        fd = os.open(directory, os.O_RDONLY)
+        with original.open("rb") as output:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = json.loads(run("fill", "--status", directory, "--json").stdout)
+                assert locked["inspection_complete"]
+                run("plan", directory, "--json")
+            finally:
+                os.close(fd)
+        assert snapshot(directory) == before, "inspection under writer locks changed saved data"
+    run("plan", directory, "--capacity-bytes", 1, "--json", code=2)
+    assert snapshot(directory) == before, "refused storage preview changed saved work"
+    lowered = json.loads(run("plan", directory, "--max-total-members", 1, "--json").stdout)
+    assert lowered["feasible"] and lowered["destinations"][0]["members"] >= header(original)[3]
+    assert snapshot(directory) == before, "lower future target preview changed saved work"
+    run("fill", directory, "--max-total-members", 1, *runtime, "--quiet")
+    assert digest(original) == original_hash and list(directory.glob("*.gplot")) == [original]
+    run("fill", directory, "--max-total-members", 2, *runtime, "--quiet")
+    before = snapshot(directory)
+    run("fill", "-r", directory, *runtime, "--strength", 3, code=2)
+    assert snapshot(directory) == before
+
+    # Save a future parameter set while the old limits leave no new groups,
+    # then grow the allowance in a separate revision.
+    run("fill", "--update", directory, "--group-members", 3, "--strength", 3,
+        "--farming-max-eligible-groups", 2, *runtime, "--quiet")
+    assert digest(original) == original_hash
+    before = snapshot(directory)
+
+    review = root / "revised future.plan"
+    planned = json.loads(run("plan", directory, "--capacity-bytes", "64M", "--headroom-bytes", "1M",
+                             "--group-members", 3, "--strength", 3, "--max-groups", 2, "--max-total-members", 5,
+                             "--farming-max-eligible-groups", 2, "--save-plan", review, "--json").stdout)
+    assert planned["feasible"] and planned["model"] == "group-farming-5"
+    assert planned["destinations"][0]["files"] == 2 and planned["destinations"][0]["members"] == 5
+    assert planned["destinations"][0]["group_members"] == 3
+    assert json.loads(run("plan", "--assess-jobs", review, "--json").stdout)["feasible"]
+    assert snapshot(directory) == before and SEED not in review.read_text(encoding="utf-8")
+    run("fill", review, *runtime, "--quiet", point="farm-plan-all-staged", code=86)
+    assert digest(original) == original_hash and private_record(directory, "grow-farm.plan.next").is_file()
+    run("fill", "-r", directory, *runtime, "--quiet")
+    paths = sorted(directory.glob("*.gplot"))
+    assert len(paths) == 2 and [header(path)[2:4] for path in paths] == [(2, 2), (3, 3)]
+    assert digest(original) == original_hash
+    verify(paths[1])
+    status = json.loads(run("fill", "--status", directory, "--json").stdout)
+    assert status["destinations"][0]["completed_members"] == 5 and status["future_strength"] == 3
+    before = snapshot(directory)
+    run("fill", review, *runtime, code=2)
+    assert snapshot(directory) == before, "stale revision preview changed a newer job"
+
+    saved_hashes = [digest(path) for path in paths]
+    # Refused requests remain inspectable and can be replaced deliberately.
+    run("fill", "--update", directory, "--capacity-bytes", 1, *runtime, code=2)
+    status = json.loads(run("plan", "--status", directory, "--json").stdout)
+    assert status["update_status"] == "refused" and status["update_reason"]
+    run("fill", "--update", directory, "--capacity-bytes", "72M", *runtime, "--quiet")
+    status = json.loads(run("plan", "--status", directory, "--json").stdout)
+    assert status["update_status"] == "applied" and status["destinations"][0]["completed_members"] == 5
+    assert [digest(path) for path in paths] == saved_hashes
+    if os.name != "nt":
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            queued = json.loads(run("fill", "--update", directory, "--capacity-bytes", "80M", *runtime, "--json").stdout)
+            assert queued["status"] == "queued"
+            assert json.loads(run("plan", "--status", directory, "--json").stdout)["update_status"] == "queued"
+            run("fill", "--cancel-update", directory)
+            cancelled = json.loads(run("status", directory, "--json").stdout)
+            assert cancelled["update_status"] == "cancelled"
+            assert next(record for record in cancelled["updates"] if record["id"] == queued["request_id"])["status"] == "cancelled"
+        finally:
+            os.close(fd)
+    empty = root / "no mounted descendants"
+    empty.mkdir()
+    refused = run("plan", "--discover-drives", empty, "--json", code=2)
+    assert "no eligible drives found" in refused.stdout + refused.stderr and not list(empty.iterdir())
+
+    added = root / "added future policy"
+    added.mkdir()
+    run("fill", "--extend", directory, added, "--farming-max-eligible-groups", 4,
+        *runtime, "--quiet", point="farm-plan-all-staged", code=86)
+    assert list(private_record(directory, "grow-farm.plan").parent.glob("grow-farm.update-*.request"))
+    run("fill", "-r", added, *runtime, "--quiet")
+    applied = json.loads(run("status", added, "--json").stdout)
+    assert applied["update_status"] == "applied" and any(record["status"] == "applied" for record in applied["updates"])
+    assert [digest(path) for path in paths] == saved_hashes
+    additions = sorted(added.glob("*.gplot"))
+    assert [header(path)[2:4] for path in additions] == [(3, 3), (3, 2)]
+    assert digest(private_record(directory, "grow-farm.plan")) == digest(private_record(added, "grow-farm.plan"))
+    verify(additions[0])
+    status_review = root / "expanded status.plan"
+    run("plan", added, "--save-plan", status_review)
+    before = (snapshot(directory), snapshot(added))
+    directory.rename(offline)
+    try:
+        status = json.loads(run("fill", "--status", status_review, "--json", code=2).stdout)
+        assert not status["inspection_complete"] and not status["destinations"][0]["available"]
+        assert not status["live_writer_health_checked"] and not status["destinations"][0]["owner"]["checked"]
+        assert status["destinations"][0]["owner"]["status"] == "unavailable"
+        assert status["destinations"][1]["owner"]["checked"] and status["destinations"][1]["owner"]["status"] == "stopped"
+        assert status["destinations"][1]["completed_members"] == 5
+    finally:
+        offline.rename(directory)
+    assert (snapshot(directory), snapshot(added)) == before
+
+    protected = {path: digest(path) for path in [*paths, *additions]}
+    for action, intent in (("pause", "paused"), ("drain", "draining")):
+        run(action, directory, "--quiet")
+        controlled = json.loads(run("status", added, "--json").stdout)
+        assert controlled["control"] == intent
+        run("resume", added, "--quiet")
+        assert json.loads(run("status", directory, "--json").stdout)["control"] == "active"
+        run(action, directory, "--destination", added, "--quiet")
+        controlled = json.loads(run("status", directory, "--json").stdout)
+        by_directory = {entry["directory"]: entry for entry in controlled["destinations"]}
+        assert controlled["control"] == "active" and by_directory[str(added)]["status"] == intent
+        assert by_directory[str(directory)]["status"] != intent
+        run("resume", directory, "--destination", added, "--quiet")
+        assert {path: digest(path) for path in protected} == protected, "idle lifecycle command changed completed plots"
+    run("fill", directory, *runtime, "--quiet")
+    assert {path: digest(path) for path in protected} == protected, "repeat fill regenerated completed work"
+    deep = json.loads(run("status", added, "--inspect", "--json").stdout)
+    assert deep["inspection_kind"] == "construction" and deep["inspection_complete"]
+    watched_before = snapshot(directory), snapshot(added)
+    samples = watch_status(command, root / "status-watch.log", added)
+    assert all(sample["read_only"] and sample["inspection_kind"] == "saved-progress" for sample in samples)
+    assert (snapshot(directory), snapshot(added)) == watched_before, "status watch mutated saved work"
+    run("retire", directory, "--destination", added, "--quiet")
+    retired = json.loads(run("status", directory, "--json").stdout)
+    by_directory = {entry["directory"]: entry for entry in retired["destinations"]}
+    assert by_directory[str(added)]["membership"] == "detached" and by_directory[str(added)]["control"] == "retired"
+    assert by_directory[str(directory)]["membership"] == "member" and by_directory[str(directory)]["control"] == "active"
+    assert {path: digest(path) for path in protected} == protected, "retirement removed or rewrote a completed plot"
+
+    progressing = root / "progress-only review"
+    progressing.mkdir()
+    run("fill", progressing, *runtime, "-k", 18, "--construction", "incremental", "--batch-members", 1,
+        "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
+        "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet", point="published", code=86)
+    active = next(progressing.glob("*.gplot.partial"))
+    assert not list(progressing.glob("*.gplot"))
+    assert header(active)[3] < 3
+    progress_review = root / "progress-tolerant.plan"
+    private_forecast = json.loads(run("plan", progressing, "--save-plan", progress_review, "--json").stdout)["completion_forecast"]
+    assert private_forecast["remaining_members"] == 3
+    assert 0 < header(active)[3] <= private_forecast["committed_remaining_members"] <= 3
+    assert progress_review.read_text(encoding="utf-8").startswith("ordinary-group-farming-preview-v2\n")
+    run("fill", "-r", progressing, *runtime, "--quiet")
+    active = active.with_suffix("")
+    completed_hash = digest(active)
+    assert header(active)[3] == 3
+    run("fill", progress_review, *runtime, "--quiet")
+    assert digest(active) == completed_hash and list(progressing.glob("*.gplot")) == [active], "progress-only review rebase changed completed plots"
+
+    for refused_update in (False, True):
+        live = root / ("refused active policy" if refused_update else "active future policy")
+        live.mkdir()
+        live_log = root / ("refused-live-policy.log" if refused_update else "live-policy.log")
+        with live_log.open("w", encoding="utf-8") as output:
+            process = subprocess.Popen(command("fill", live, *runtime, "-k", 18, "--strength", 2,
+                                               "--construction", "incremental", "--batch-members", 1,
+                                               "--group-members", 8, "--max-groups", 2, "--max-total-members", 11,
+                                               "--capacity-bytes", "128M", "--headroom-bytes", 0,
+                                               "--farming-max-eligible-groups", 4, "--seed", SEED,
+                                               "-f", FARMER, "--pool-ph", POOL, "--json"),
+                                       stdout=output, stderr=subprocess.STDOUT)
+            try:
+                stopped = False
+                deadline = time.monotonic() + 30
+                started = False
+                while process.poll() is None and time.monotonic() < deadline:
+                    for path in live.glob("*.gplot.partial"):
+                        try:
+                            started = header(path)[3] > 0
+                        except (OSError, AssertionError, struct.error):
+                            pass  # A header being committed is not yet a stable active group.
+                    if started:
+                        break
+                    time.sleep(0.01)
+                assert process.poll() is None and started, live_log.read_text(encoding="utf-8")
+                if os.name != "nt":
+                    process.send_signal(signal.SIGSTOP)
+                    stopped = True
+                    attached = run("fill", live, *runtime, "--json", code=(0, 2))
+                    attached_status = json.loads(attached.stdout.splitlines()[-1])
+                    assert attached_status["farming_status"] and attached_status["read_only"] and attached_status["live_writer_health_checked"]
+                    owner = attached_status["destinations"][0]["owner"]
+                    assert owner["lock_held"] and owner["local_process_proven"] and owner["status"] in ("live", "unresponsive-owner")
+                request = run("fill", "--update", live, "--group-members", 3, "--strength", 3,
+                              "--max-groups", 3, "--max-total-members", 11 if refused_update else 14,
+                              "--capacity-bytes", 1 if refused_update else "128M", *runtime, "--json",
+                              code=(0, 2) if refused_update else 0)
+                # An update can be queued or settled before the requester returns.
+                # The active fill must finish under the resulting policy.
+                if request.returncode:
+                    assert "completed plots, active reservations and recovery metadata" in request.stderr
+                else:
+                    assert '"status":"queued"' in request.stdout or '"farming_plan":true' in request.stdout
+                if stopped and not refused_update:
+                    first_request = json.loads(request.stdout)["request_id"]
+                    second_request = json.loads(run("fill", "--update", live, "--leave-free", "1M", *runtime, "--json").stdout)
+                    repeated = json.loads(run("fill", "--update", live, "--leave-free", "1M", *runtime, "--json").stdout)
+                    assert second_request["status"] == "queued" and repeated["request_id"] == second_request["request_id"]
+                    waiting = json.loads(run("status", live, "--json").stdout)
+                    receipts = {record["id"]: record for record in waiting["updates"]}
+                    assert receipts[first_request]["status"] == "superseded" and receipts[second_request["request_id"]]["status"] == "accepted"
+                if stopped:
+                    # Retain the request lock while the writer reaches its next
+                    # checkpoint. A temporary mailbox owner must not end the fill.
+                    with private_record(live, "grow-farm.update.lock").open("rb") as mailbox:
+                        fcntl.flock(mailbox, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        process.send_signal(signal.SIGCONT)
+                        stopped = False
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        else:
+                            raise AssertionError("fill exited while the update mailbox was locked")
+                assert process.wait(timeout=180) == 0, live_log.read_text(encoding="utf-8")
+            finally:
+                if stopped and process.poll() is None:
+                    process.send_signal(signal.SIGCONT)
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=30)
+        paths = sorted(live.glob("*.gplot"))
+        expected = [(2, 8), (2, 3)] if refused_update else [(2, 8), (3, 3), (3, 3)]
+        assert [header(path)[2:4] for path in paths] == expected, live_log.read_text(encoding="utf-8")
+        status = json.loads(run("fill", "--status", live, "--json").stdout)
+        assert status["update_status"] == ("refused" if refused_update else "applied")
+        assert status["destinations"][0]["completed_members"] == (11 if refused_update else 14)
+        assert any(record["status"] == ("refused" if refused_update else "applied") for record in status["updates"])
+        if refused_update:
+            assert status["update_reason"]
+        verify(paths[0])
+        verify(paths[-1])
+    print("PASS resizing, future parameter cohorts, live updates, refusal/cancellation, read-only status and revision recovery", flush=True)
+
+
+def check_unavailable_partial(run, root):
+    directory = root / "unavailable first partial"
+    members = [directory / name for name in ("left", "right")]
+    for lane in members:
+        lane.mkdir(parents=True)
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
+               "--construction", "incremental", "--destination-temp", "on", "--batch-members", 1]
+    run("fill", *members, *runtime, "-k", 18, "--group-members", 2, "--max-total-members", 2, "--max-groups", 1,
+        "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="initialized", code=86)
+    partial, = directory.glob("*/*.gplot.partial")
+    owner = partial.parent
+    available, = [member for member in members if member != owner]
+    offline = directory / "offline"
+    owner.rename(offline)
+    before = snapshot(offline)
+    try:
+        paused = run("fill", "-r", "--allow-missing", available, *runtime, "--json", code=4)
+        totals = [json.loads(row) for row in paused.stdout.splitlines() if row.startswith("{")][-1]
+        assert totals["stop_reason"] == "pending-replicas" and totals["members"] == 0
+        assert snapshot(offline) == before and not owner.exists() and not list(available.glob("*.gplot*"))
+    finally:
+        offline.rename(owner)
+    run("fill", "-r", available, *runtime, "--quiet")
+    assert all(header(next(member.glob("*.gplot")))[3] == 2 for member in members)
+
+
+def check_farm_returning_drives(run, command, verify, root):
+    check_unavailable_partial(run, root)
+    # Independent offline grants require a policy without shared scratch.
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 2,
+               "--construction", "incremental", "--batch-members", 1,
+               "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--destination-temp", "off"]
+
+    members = [root / "excluded resume a", root / "excluded resume b"]
+    for member in members:
+        member.mkdir()
+    run("fill", *members, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "64M", "--headroom-bytes", 0, *runtime, point="initialized", code=86)
+    original = [snapshot(member) for member in members]
+    for operation in ("plan", "fill"):
+        refused = run(operation, *members, "--exclude-destination", members[1], *runtime, "--json", code=2)
+        assert "excluded destination belongs to the saved farming job" in refused.stderr
+        assert [snapshot(member) for member in members] == original
+    run("fill", members[0], *runtime)
+    separate = root / "independent ordinal zero"
+    separate.mkdir()
+    run("fill", separate, "-f", FARMER, "--pool-ph", POOL, "--seed", "bb" * 32, "-k", 18,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "64M", "--headroom-bytes", 0, *runtime)
+    names = set()
+    for destination in [*members, separate]:
+        plot, = destination.glob("*.gplot")
+        group, _, _, count, collection, _ = header(plot)
+        first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, collection))).hexdigest()
+        assert count == 1 and plot.name == f"grow-group-{0:020d}-p{first}.gplot"
+        names.add(plot.name)
+    assert len(names) == 3
+    plot, = separate.glob("*.gplot")
+    for suffix, message in (("p" + "0" * 64, "first plot ID"), ("0" * 64, "migration publication nonce")):
+        mislabeled = separate / f"grow-group-{0:020d}-{suffix}.gplot"
+        assert plot != mislabeled
+        plot.rename(mislabeled)
+        try:
+            status = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)["destinations"][0]
+            assert status["status"] == "inspection-incomplete" and message in status["reason"]
+            assert status["completed_files"] == status["completed_members"] == 0
+        finally:
+            mislabeled.rename(plot)
+
+    external, scratch = (root / name for name in ("excluded scratch owner", "excluded scratch"))
+    external.mkdir()
+    scratch.mkdir()
+    run("fill", external, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
+        "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, *runtime, "--construction", "external",
+        "--capacity-bytes", "64M", "--headroom-bytes", 0, "--temp-dir", scratch, "--temp-capacity-bytes", "64M",
+        point="external-run-after-checkpoint", code=86)
+    original = [snapshot(external), snapshot(scratch)]
+    assert list(scratch.rglob("run-*"))
+    for operation in ("plan", "fill"):
+        refused = run(operation, external, "--exclude-destination", scratch, "--json", code=2)
+        assert "excluded destination owns scratch" in refused.stderr
+        assert [snapshot(external), snapshot(scratch)] == original
+
+    def wait_for(test, process, log):
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if test():
+                return
+            assert process.poll() is None, log.read_text(encoding="utf-8")
+            time.sleep(0.05)
+        raise AssertionError(("returning-drive deadline", log.read_text(encoding="utf-8")))
+
+    for dynamic in ((False,) if os.name == "nt" else (False, True)):
+        directory = root / ("drive lost during fill" if dynamic else "drive missing at start")
+        directory.mkdir()
+        first, second, offline = (directory / name for name in ("a", "b", "a-offline"))
+        first.mkdir()
+        second.mkdir()
+        logs = ["--harvester-log", first, directory / "first reader.log",
+                "--harvester-log", second, directory / "second reader.log"]
+        placeholder = dynamic or os.name == "nt"
+        foreign = first / "grow-farm.plan"
+        foreign_plan = private_record(separate, "grow-farm.plan").read_bytes()
+        create = ["fill", first, second, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
+                  "-k", 18, "--group-members", 4, "--max-groups", 2, "--max-total-members", 8,
+                  "--farming-max-eligible-groups", 8, "--capacity-bytes", "64M", "--leave-free", 0, *runtime, *logs]
+        if not dynamic:
+            run(*create, point="initialized", code=86)
+            first.rename(offline)
+            if placeholder:
+                first.mkdir()
+                foreign.write_bytes(foreign_plan)
+            create = ["fill", second, *runtime, *logs]
+        log = directory / "coordinator.log"
+        with log.open("w", encoding="utf-8") as output:
+            process = subprocess.Popen(command(*create), stdout=output, stderr=subprocess.STDOUT)
+            stopped = False
+            try:
+                if dynamic:
+                    def active_started():
+                        try:
+                            observed = json.loads(run("status", second, "--json", code=(0, 2)).stdout)
+                            return all(item["owner"]["status"] == "live" and item["owner"]["local_process_proven"]
+                                       for item in observed["destinations"]) and any(header(path)[3] > 0 for path in first.glob("*.gplot.partial"))
+                        except (OSError, AssertionError, ValueError, struct.error):
+                            return False
+                    wait_for(active_started, process, log)
+                    process.send_signal(signal.SIGSTOP)
+                    stopped = True
+                    stopped_pid, stopped_status = os.waitpid(process.pid, os.WUNTRACED)
+                    assert stopped_pid == process.pid and os.WIFSTOPPED(stopped_status)
+                    first.rename(offline)
+                    first.mkdir()
+                    foreign.write_bytes(foreign_plan)
+                    process.send_signal(signal.SIGCONT)
+                    stopped = False
+                old_plan = private_record(offline, "grow-farm.plan").read_bytes()
+
+                def finished_available():
+                    status = json.loads(run("status", second, "--json", code=(0, 2)).stdout)
+                    available = next(item for item in status["destinations"] if item["directory"] == str(second))
+                    return available["completed_members"] == 8
+
+                wait_for(finished_available, process, log)
+                assert process.poll() is None, log.read_text(encoding="utf-8")
+                assert private_record(offline, "grow-farm.plan").read_bytes() == old_plan
+                assert private_record(second, "grow-farm.plan").read_bytes() == old_plan, "offline progress rewrote the global policy"
+                if placeholder:
+                    assert list(first.iterdir()) == [foreign] and foreign.read_bytes() == foreign_plan
+                else:
+                    assert not first.exists(), "missing mountpoint was recreated"
+                assert [header(path)[3] for path in sorted(second.glob("*.gplot"))] == [4, 4]
+                if placeholder:
+                    foreign.unlink()
+                    first.rmdir()
+                offline.rename(first)
+                assert process.wait(timeout=180) == 0, log.read_text(encoding="utf-8")
+            finally:
+                if stopped and process.poll() is None:
+                    process.send_signal(signal.SIGCONT)
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=30)
+        status = json.loads(run("status", second, "--inspect", "--max-host-ram", "64M", "--json").stdout)
+        assert status["inspection_complete"] and [item["completed_members"] for item in status["destinations"]] == [8, 8]
+        assert private_record(first, "grow-farm.plan").read_bytes() == private_record(second, "grow-farm.plan").read_bytes()
+        for path in [*first.glob("*.gplot"), *second.glob("*.gplot")]:
+            verify(path)
+    print("PASS missing and returning destinations preserve policy, healthy progress, identity and full proofs", flush=True)
+
+
+def check_empty_capacity_probe(run, root, keys, construction):
+    # An older external writer can leave its retired, empty private target at
+    # the first unused grant after a capacity stop. Preserve and guard it on
+    # resume without charging a pending group or counting a publication.
+    probe_dirs = [root / "probe capacity a", root / "probe capacity b"]
+    probe_scratch = root / "probe scratch"
+    for directory in [*probe_dirs, probe_scratch]:
+        directory.mkdir()
+    probe_options = ["-k", 18, *construction, "--construction", "external", "--compute", "off",
+                     "--batch-members", 1, "--group-members", 3, "--max-groups", 3,
+                     "--max-total-members", 9, "--capacity-bytes", 7000000, "--temp-dir", probe_scratch,
+                     "--temp-capacity-bytes", "64M", "-M", "2G", "--json"]
+    run("fill", *probe_dirs, *probe_options, *keys, "--seed", SEED)
+    before = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)["destinations"]
+    closed = before[0]
+    assert closed["reason"] == "capacity" and closed["completed_files"] < closed["allocation_grant_files"]
+    prefix = f"grow-group-{closed['completed_files']:020d}"
+    placeholders = list(probe_dirs[0].glob(prefix + "*.gplot.partial"))
+    assert len(placeholders) <= 1
+    placeholder = placeholders[0] if placeholders else probe_dirs[0] / (prefix + ".gplot.partial")
+    if not placeholders:
+        placeholder.touch()
+    stamp = placeholder.stat()
+    assert stamp.st_size == 0
+    run("plan", "--resume", probe_dirs[0], "--json")
+    resumed = json.loads(run("fill", "--resume", *probe_dirs, *probe_options).stdout.splitlines()[-1])
+    after = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)["destinations"]
+    assert resumed["generated_members"] == 0
+    assert [(item["completed_files"], item["completed_members"], item["pending_files"]) for item in after] == [
+        (item["completed_files"], item["completed_members"], 0) for item in before]
+    assert placeholder.stat().st_ino == stamp.st_ino and placeholder.stat().st_size == 0
+    run("plan", probe_dirs[0], "--capacity-bytes", "16M", "--json")
+    unexpected = probe_dirs[0] / f"grow-group-{closed['allocation_grant_files']:020d}.gplot.partial"
+    unexpected.touch(exist_ok=False)
+    run("plan", "--resume", probe_dirs[0], "--json", code=2)
+    assert unexpected.stat().st_size == 0
+    unexpected.unlink()
+    placeholder.write_bytes(b"occupied")
+    run("plan", "--resume", probe_dirs[0], "--json", code=2)
+    assert placeholder.read_bytes() == b"occupied"
+    placeholder.write_bytes(b"")
+    run("retire", probe_dirs[0], "--destination", probe_dirs[0], "--quiet")
+    retired = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)["destinations"][0]
+    assert retired["detached_reclaimed"] and retired["completed_members"] == closed["completed_members"]
+    assert not placeholder.exists()
+    print("PASS capacity-stop recovery, occupied target refusal and retirement of the withdrawn probe", flush=True)
+
+
+def check_farm(run, command, verify, root):
+    check_farm_guided_plans(run, command, verify, root)
+    check_farm_membership_lifecycle(run, command, verify, root)
+    check_farm_v8_retirement(run, command, verify, root)
+    check_farm_updates(run, command, verify, root)
+    check_farm_returning_drives(run, command, verify, root)
+
+
+def check_plot_membership_recovery(run, root, keys):
+    enrollment = root / "resume enrollment"
+    plain = ["plot", "-k", 18, *keys, "--devices", "cpu", "-M", "512M", "--compute-directory", enrollment, "--quiet"]
+    shared = root / "local grouped recovery"
+    local = [*plain, "-o", shared, "--group-members", 1, "--compute", "off"]
+    first = Path(run(*local, "-S", SEED).stdout.strip())
+    first_job, = shared.glob("*.tsv")
+    second = Path(run(*local, "-S", "bb" * 32).stdout.strip())
+    second_job, = set(shared.glob("*.tsv")) - {first_job}
+    saved_first = first_job.read_bytes()
+    first_job.unlink()
+    before = snapshot(shared)
+    assert Path(run(*local, "-S", SEED, "--resume").stdout.strip()) == first
+    assert first != second and first_job.read_bytes() == saved_first
+    first_job.unlink()
+    assert snapshot(shared) == before
+    saved = second_job.read_bytes()
+    local_header = b"# xchplot2 seed-scope local\n"
+    assert local_header in saved
+    second_job.write_bytes(saved.replace(local_header, b""))
+    assert "restore the original manifest" in run(*local, "-S", SEED, "--resume", code=2).stderr
+    assert not first_job.exists() and first.is_file() and second.is_file()
+    originals = []
+    for name, seed in (("unseeded", []), ("seeded", ["-S", SEED])):
+        directory = root / ("ordinary " + name)
+        args = [*plain, "-o", directory, *seed]
+        output = Path(run(*args).stdout.strip())
+        manifest, = directory.glob("*.tsv")
+        originals.append((args, output, manifest))
+    run("compute", "create", "--directory", enrollment, "--no-start", "--discovery", "off")
+    for args, output, manifest in originals:
+        before = snapshot(output.parent)
+        for selection in ([], ["--manifest", manifest, "--cpu-workers", 1]):
+            assert Path(run(*args, "--resume", *selection).stdout.strip()) == output
+            assert snapshot(output.parent) == before
+        refused = run(*args, "--resume", "--workers", 1, code=2)
+        assert "require a grouped manifest" in refused.stderr and snapshot(output.parent) == before
+        expected, saved = digest(output), manifest.read_bytes()
+        output.unlink()
+        assert Path(run(*args, "--resume").stdout.strip()) == output
+        assert digest(output) == expected and manifest.read_bytes() == saved
+
+    args, ordinary, original_job = originals[-1]
+    membership = json.loads(run("compute", "status", "--directory", enrollment, "--json").stdout)
+    run("compute", "plotting", "remove-pool", membership["pool_id"], "--directory", enrollment)
+    scoped = Path(run(*args, "--group-members", 1).stdout.strip())
+    assert scoped != ordinary
+    scoped_job, = set(scoped.parent.glob("*.tsv")) - {original_job}
+    before = snapshot(scoped.parent)
+    assert "multiple matching jobs" in run(*args, "--resume", code=2).stderr
+    assert snapshot(scoped.parent) == before
+    for output, job in ((ordinary, original_job), (scoped, scoped_job)):
+        assert Path(run(*args, "--manifest", job, "--resume").stdout.strip()) == output
+        assert snapshot(scoped.parent) == before
+
+    # Use the supplied seed after changing both executor and enrollment.
+    another = ["--compute", "off", "--compute-directory", root / "absent enrollment"]
+    expected = digest(scoped)
+    scoped.unlink()
+    assert Path(run(*args, *another, "--manifest", scoped_job, "--resume").stdout.strip()) == scoped
+    assert digest(scoped) == expected
+    before = snapshot(scoped.parent)
+    run(*args, *another, "-S", "bb" * 32, "--manifest", scoped_job, "--resume", code=2)
+    assert snapshot(scoped.parent) == before
+
+    saved = scoped_job.read_text(encoding="utf-8")
+    owner_header = next(line for line in saved.splitlines() if line.startswith("# xchplot2 seed-owner-hex "))
+    scoped_job.write_text(saved.replace(owner_header, "# xchplot2 seed-owner-hex 7374616c65"), encoding="utf-8")
+    before = snapshot(scoped.parent)
+    for recovery in ([], ["--resume"]):
+        run(*args, "--group-members", 1, "--manifest", scoped_job, *recovery, code=2)
+        assert snapshot(scoped.parent) == before
+
+    # Older scoped jobs have no owner comment. The original setup or the
+    # manifest itself can establish their identities when running locally.
+    scoped_job.write_text("".join(line for line in saved.splitlines(keepends=True)
+                                  if not line.startswith("# xchplot2 seed-owner-hex ")), encoding="utf-8")
+    assert Path(run(*args, "--compute", "off", "--manifest", scoped_job, "--resume").stdout.strip()) == scoped
+    assert Path(run(*plain, "-o", scoped.parent, *another, "--manifest", scoped_job, "--resume").stdout.strip()) == scoped
+    assert digest(scoped) == expected
+    print("PASS saved plot identity across enrollment, storage owners and executors", flush=True)
+
+
+def check_physical_plot_paths(run, root, keys):
+    physical, lexical = root / "physical parent", root / "lexical parent"
+    (physical / "child").mkdir(parents=True)
+    lexical.mkdir()
+    link = lexical / "link"
+    if os.name == "nt":
+        # Directory junctions work for an ordinary Windows account.
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", "link", r"..\physical parent\child"],
+                       cwd=lexical, check=True, capture_output=True)
+    else:
+        link.symlink_to(physical / "child", target_is_directory=True)
+    parent = link / ".."
+    expected, other = (physical, lexical) if parent.samefile(physical) else (lexical, physical)
+    assert parent.samefile(expected)
+    runtime = ["--compute", "off", "--devices", "cpu", "-M", "512M", "--quiet"]
+    for fmt, grouped, suffix in (("gplot-v2", [], ""), ("gplot-v2-grouped", ["--group-members", 1], " 1")):
+        dest = parent / fmt
+        path = Path(run("plot", "-k", 18, *keys, "-S", SEED, "-o", dest, *grouped, *runtime).stdout.strip())
+        assert (expected / fmt / path.name).is_file() and not (other / fmt).exists()
+        group, k, strength, _, collection, memo = header(path)
+        manifest = root / (fmt + ".tsv")
+        manifest.write_text(f'{k} {strength} 0 {collection} {fmt} {group} "{memo}" '
+                            f'{json.dumps(str(dest), ensure_ascii=False)} "batch.gplot"{suffix}\n', encoding="utf-8")
+        run("batch", manifest, *runtime)
+        assert digest(expected / fmt / "batch.gplot") == digest(path) and not (other / fmt).exists()
+    job = expected / "farm"
+    job.mkdir()
+    options = ["-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+               "--capacity-bytes", "32M", "--headroom-bytes", 0]
+    review = json.loads(run("plan", parent / "farm", *options, "--json").stdout)
+    assert [entry["directory"] for entry in review["destinations"]] == [str(job)]
+    run("fill", parent / "farm", *options, *keys, "-S", SEED, *runtime, "-j", 1, "--window-bytes", "64K")
+    assert len(list(job.glob("*.gplot"))) == 1 and not (other / "farm").exists()
+    moved = expected / "moved farm"
+    job.rename(moved)
+    relocation = json.loads(run("plan", "--relocate", parent / "farm", moved, "--json").stdout)
+    assert relocation["feasible"] and relocation["destinations"][0]["directory"] == str(moved)
+    if os.name == "nt":
+        return
+    (lexical / "file").touch()
+    (lexical / "dangling").symlink_to(lexical / "offline", target_is_directory=True)
+    for name in ("file", "dangling", "missing"):
+        invalid = lexical / name / ".." / "uncreated"
+        run("plot", "-k", 18, *keys, "-S", SEED, "-o", invalid, *runtime, code=2)
+        run("plan", moved, "--exclude-destination", invalid, "--json", code=2)
+        run("plan", "--relocate", lexical / name / ".." / "farm", moved, "--json", code=2)
+        assert not (lexical / "uncreated").exists()
+    copied = expected / "copied farm"
+    moved.rename(job)
+    binding = job / ".xchplot2" / "grow-farm.directory"
+    if sys.platform == "linux" and binding.parent.is_dir() and not binding.exists():
+        # A farm relocated from owner-only FAT onto a native filesystem keeps
+        # its bound marker. Use the identity from its completed durable grant.
+        progress = farming_plan_rows(private_record(job, "grow-farm.progress").read_bytes())
+        assert progress[0] == b"ordinary-group-farming-progress-v2\n"
+        _, _, identity, _ = shlex.split(progress[2].decode("ascii"))
+        binding.write_text(f"native {identity}\n{identity}", encoding="ascii")
+        binding.chmod(0o600)
+        run("fill", job, "-r", *runtime)
+    shutil.copytree(job, copied)
+    group, = copied.glob("*.gplot")
+    original = digest(group)
+    run("fill", "-r", "--relocate", job, copied, *runtime, code=2)
+    job.rename(moved)
+    run("fill", copied, "-r", *runtime, code=2)
+    copied_binding = copied / ".xchplot2" / "grow-farm.directory"
+    if copied_binding.is_file():
+        prior = copied_binding.read_bytes()
+        run("fill", copied, "-r", "--relocate", job, copied, *runtime, point="farm-plan-all-staged", code=86)
+        assert copied_binding.read_bytes() == prior and digest(group) == original
+        assert private_record(copied, "grow-farm.plan.next").is_file()
+    run("fill", copied, "-r", "--relocate", job, copied, *runtime)
+    run("fill", copied, "-r", *runtime)
+    assert digest(group) == original
+
+
+def check(binary, root, reference=None, suite="all"):
+    counter = 0
+
+    def command(*args):
+        return [str(binary), str(args[0]), "--config", os.devnull, *map(str, args[1:])]
+
+    def run(*args, code=0, point=None, input=None, cwd=None, timeout=180, environment=None):
+        nonlocal counter
+        env = dict(os.environ)
+        if environment:
+            env.update(environment)
+        env.pop("XCHPLOT2_GROW_FAILPOINT", None)
+        if point:
+            env["XCHPLOT2_GROW_FAILPOINT"] = point
+        result = subprocess.run(command(*args), capture_output=True, text=True, encoding="utf-8", env=env,
+                                input=input, cwd=cwd, timeout=timeout)
+        counter += 1
+        (root / f"{counter:03d}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        assert SEED not in result.stdout + result.stderr, "private seed exposed in diagnostics"
+        assert result.returncode in ((code,) if isinstance(code, int) else code), (args, result.returncode, result.stdout, result.stderr)
+        return result
+
+    def verify(path):
+        result = run("verify", path, "--full", "--trials", 100)
+        found = re.search(r"(\d+) full proofs validated", (result.stdout + result.stderr).lower())
+        assert found and int(found[1]) > 0, result
+
+    if suite == "farm":
+        check_farm(run, command, verify, root)
+        return
+
+    check_farm_exports(run, root)
+    keys = ["-f", FARMER, "--pool-ph", POOL]
+    check_physical_plot_paths(run, root, keys)
+    construction = ["-d", "cpu", "-M", "512M", "-j", 2,
+                    "--window-bytes", "64K", "--checkpoint-bytes", "64K",
+                    "--capacity-bytes", "64M", "--headroom-bytes", 0]
+    forecast_cache = root / "forecast cache"
+    forecast_env = {("LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"): str(forecast_cache)}
+    forecast_args = ["--compute", "off", *construction, "-k", 18, "--group-members", 1, "--json"]
+    config_preview = root / "config preview"
+    config_preview.mkdir()
+    settings = root / "preview.toml"
+    preview = ["fill", config_preview, "--plan-only", *keys, "--max-groups", 1,
+               "--max-total-members", 1, *forecast_args, "--config", settings]
+    settings.write_text("", encoding="utf-8")
+    run(*preview)
+    assert not list(config_preview.iterdir())
+    for malformed, reason in ((f"[fill]\nharvester-log={json.dumps(str(config_preview), ensure_ascii=False)}", "two separate paths"),
+                              ("[fill]\nrelocate=old\nplan-only=true", "two separate paths"),
+                              ("[verify]\nfull=possibly", "boolean"), ("[plot]\ngroupp-members=1", "unknown configuration option")):
+        settings.write_text(malformed, encoding="utf-8")
+        result = run(*preview, code=1)
+        assert str(settings) in result.stderr and reason in result.stderr and not list(config_preview.iterdir()), result
+    def forecast_rows(*args):
+        return [json.loads(line) for line in run(*args, environment=forecast_env).stdout.splitlines() if line.startswith("{")]
+    for attempt in range(3):
+        directory = root / f"forecast {attempt}"
+        directory.mkdir()
+        limits = ["--max-groups", 2, "--max-total-members", 2]
+        preview = forecast_rows("plan", directory, *forecast_args, *limits)[0]["completion_forecast"]
+        assert forecast_rows("fill", "--plan-only", directory, *forecast_args, *limits)[0]["completion_forecast"] == preview
+        assert preview["remaining_members"] == preview["remaining_member_limit"] == 2
+        if attempt == 0:
+            assert preview["seconds"] is None and not forecast_cache.exists()
+        else:
+            assert preview["source"] == "previous-fills" and preview["seconds_per_durable_member"] > 0
+            assert preview["construction_history"]["auto"]["samples"] == attempt
+        if attempt == 2:
+            assert 0 < preview["seconds_low"] <= preview["seconds"] <= preview["seconds_high"]
+            longer = forecast_rows("plan", directory, *forecast_args, "--max-groups", 4, "--max-total-members", 4)
+            assert longer[0]["completion_forecast"]["source"] == "previous-fills-scaled-by-member-count"
+            break
+        finished = forecast_rows("fill", directory, *keys, *forecast_args, *limits)[-1]
+        assert finished["new_durable_members"] == 2 and finished["completion_forecast"]["seconds"] == 0
+        resumed = forecast_rows("fill", "--resume", directory, *forecast_args)[-1]
+        assert resumed["new_durable_members"] == 0 and resumed["inherited_members"] == 2
+    for subcommand in [("plan",), ("plot",), ("fill",), ("status",), ("pause",), ("drain",), ("resume",), ("retire",), ("grow",), ("batch",),
+                       ("bench",), ("test",), ("verify",), ("devices",), ("parity-check",), ("completions",),
+                       ("compute",), ("compute", "broker"), ("compute", "join"),
+                       *(("compute", command) for command in ("create", "invite", "leave", "plotting", "configure", "status"))]:
+        assert "Usage:" in run(*subcommand, "--help").stdout + (root / f"{counter:03d}.log").read_text(encoding="utf-8")
+
+    devices = run("devices").stdout
+    assert "Host CPU plotter" in devices and "backend=" not in devices
+    cpu_devices = [line for line in run("devices", "-v").stdout.splitlines() if "Host CPU plotter" in line]
+    assert cpu_devices and all("backend=native" in line for line in cpu_devices)
+    run("bench", "-k", 18, "-n", 1, "--devices", "cpu", "--pipeline-plot", "--check-vram", "on",
+        "-o", root, code=2)
+    quiet_devices = run("devices", "-q").stdout
+    assert "Host CPU plotter" in quiet_devices and "Visible devices" not in quiet_devices
+    run("devices", "-q", "-v", code=1)
+
+    # A structural legacy header is sufficient for inventory, but is not a
+    # complete proof fixture. Opaque entries stay visible and protected.
+    inventory_root = root / "existing farm"
+    (inventory_root / "nested").mkdir(parents=True)
+    legacy = (b"Proof of Space Plot" + bytes.fromhex("12" * 32) + bytes([18]) +
+              struct.pack(">H", 4) + b"v1.0" + struct.pack(">H", 112) +
+              bytes.fromhex(POOL) + bytes.fromhex(FARMER) + bytes.fromhex("9a" * 32))
+    first_table = len(legacy) + 80
+    legacy += b"".join(struct.pack(">Q", first_table + 8 * i) for i in range(10)) + bytes(128)
+    (inventory_root / "legacy with spaces.plot").write_bytes(legacy)
+    (inventory_root / "nested" / "unknown.plot2").write_bytes(b"unknown container")
+    for name in (".xchplot2-work-42", ".xchplot2-index-1rJ2k3"):
+        private = inventory_root / name
+        private.mkdir()
+        (private / "private.plot").write_bytes(legacy)
+    inventory_before = snapshot(inventory_root)
+    inventory_file = root / "inventory.plan"
+    inventory_text = run("plan", "--inventory", inventory_root, "-M", "128M",
+                         "--farm-adapter-timeout-ms", 120000,
+                         "--save-plan", inventory_file, "--json").stdout
+    catalog = json.loads(inventory_text)
+    assert catalog["kind"] == "farm-inventory" and catalog["complete"]
+    assert len(catalog["roots"]) == 1 and len(catalog["plots"]) == 2
+    entries = {entry["relative_path"]: entry for entry in catalog["plots"]}
+    assert entries["legacy with spaces.plot"]["header_validated"]
+    assert entries["legacy with spaces.plot"]["algorithm"] == "pos1"
+    assert entries["nested/unknown.plot2"]["status"] == "protected"
+    assert all(entry["workload_id"] for entry in entries.values())
+    assert all(not resource["capacity_known"] for resource in catalog["farm_resources"]["resources"])
+    assert all(workload["cost"] == "unknown" for workload in catalog["farm_resources"]["workloads"])
+    preparation = catalog["resource_preparation"]
+    assert preparation["assessment_required"] and preparation["missing"]
+    assert {fact["path"] for fact in preparation["facts"] if fact["basis"] == "observed"} >= {
+        "local.logical_cpus", "local.available_memory_bytes"}
+    assert any(item["path"] == "farm_resources.native.cohorts" for item in preparation["missing"])
+    assert catalog["farm_resources"]["native"]["source_resources"]
+    assert not catalog["farm_resources"]["native"]["output_resources"]
+    assert all(workload["decoder"] == "unknown" for workload in catalog["farm_resources"]["workloads"])
+    assert "9a" * 32 not in inventory_text and json.loads(inventory_file.read_text(encoding="utf-8")) == catalog
+    # Resource-only inputs and whole inventories both reuse exact declarations;
+    # diagnostic OS snapshots never replace capacities or cost flags.
+    declared_resources = json.loads(json.dumps(catalog["farm_resources"]))
+    declared_resources["source"] = "operator-declared-test-scope"
+    declared_resources["resources"][0]["capacity"] = 7
+    declared_resources["resources"][0]["capacity_known"] = True
+    resource_file = root / "declared-resources.json"
+    resource_file.write_text(json.dumps(declared_resources), encoding="utf-8")
+    reused_file = root / "reused-inventory.plan"
+    reused = json.loads(run("plan", "--inventory", inventory_root, "-M", "128M",
+                            "--harvester", resource_file, "--save-plan", reused_file, "--json").stdout)
+    assert reused["farm_resources"] == declared_resources
+    assert any(fact["path"] == "farm_resources" and fact["basis"] == "declared"
+               for fact in reused["resource_preparation"]["facts"])
+    reused_again = json.loads(run("plan", "--inventory", inventory_root, "-M", "128M",
+                                  "--harvester", reused_file, "--json").stdout)
+    assert reused_again["farm_resources"] == declared_resources and reused_again["resource_preparation"]["missing"]
+    saved_inventory = inventory_file.read_bytes(), inventory_file.stat().st_mtime_ns
+    run("plan", "--inventory", inventory_root, "--save-plan", inventory_file, code=2)
+    assert (inventory_file.read_bytes(), inventory_file.stat().st_mtime_ns) == saved_inventory
+    assert not run("plan", "--inventory", inventory_root, "--quiet").stdout
+    run("plan", "--inventory", code=2)
+    run("fill", "--inventory", inventory_root, code=2)
+    run("plan", "--inventory", inventory_root, "--metadata-only", code=2)
+    for timeout in (0, 3600001):
+        run("plan", "--inventory", inventory_root, "--farm-adapter-timeout-ms", timeout, code=2)
+    run("plan", "--inventory", inventory_root, "--farm-adapter-timeout-ms", code=2)
+    assert not run("plan", "--inventory", inventory_root, "--farm-adapter-timeout-ms", 3600000, "--quiet").stdout
+    unrelated = run("plan", inventory_root, "--farm-adapter-timeout-ms", 120000, code=2)
+    assert "requires inventory" in unrelated.stdout + unrelated.stderr
+    run("grow", inventory_root / "legacy with spaces.plot", "--farm-adapter-timeout-ms", 120000, code=2)
+    for mode in ("--status", "--metadata-only", "--calibrate"):
+        run("plan", mode, inventory_file, "--farm-adapter-timeout-ms", 120000, code=2)
+    for shell in ("bash", "zsh", "fish"):
+        completions = run("completions", shell).stdout
+        assert "farm-adapter-timeout-ms" in completions
+        if shell == "fish":
+            assert not re.search(r" -[ls]\s+(?:-|$)", completions, re.MULTILINE), "fish completion has an unnamed option"
+    unprojected = root / "unprojected-migration.plan"
+    run("plan", inventory_root, "--replot", inventory_file, "--save-plan", unprojected,
+        "--compute", "off", code=2)
+    assert not unprojected.exists() and snapshot(inventory_root) == inventory_before
+    print("PASS public farm inventory, observed preparation, exact declaration reuse and read-only migration rejection", flush=True)
+
+    # Small synthetic plots exercise reporting, not farming performance.
+    bench_dir = root / "benchmark"
+    bench_dir.mkdir()
+    bench = ["bench", "-k", 18, "-n", 1, "--warmup", 0, "-d", "cpu", "--cpu-workers", 1,
+             "-o", bench_dir, "--target-size", "0.01", "--json"]
+    measured = run(*bench)
+    detailed = run(*bench, "-v", "--no-progress")
+    quiet = run(*bench, "-q", "--progress")
+    reports = [json.loads(result.stdout) for result in (measured, detailed, quiet)]
+    assert all(report.keys() == reports[0].keys() for report in reports)
+    assert all(report["passes"][0].keys() == reports[0]["passes"][0].keys() for report in reports)
+    assert "progress:" not in measured.stderr and "per-plot spread:" not in measured.stderr
+    assert "per-plot spread:" in detailed.stderr and "progress:" not in detailed.stderr
+    assert "progress:" in quiet.stderr and "steady-state:" in quiet.stderr and "warmup:" not in quiet.stderr
+    assert all("test-only" in result.stderr and "test-size rate" in result.stderr for result in (measured, detailed, quiet))
+    if hasattr(os, "sched_getaffinity"):
+        inherited = os.sched_getaffinity(0)
+        try:
+            os.sched_setaffinity(0, {min(inherited)})
+            cpu_rows = [line for line in run("devices", "-v").stdout.splitlines() if "[cpu" in line]
+            assert len(cpu_rows) == 1 and re.search(r"\b1 threads?\b", cpu_rows[0]), cpu_rows
+            for count in ("auto", "max"):
+                restricted = bench.copy()
+                restricted[restricted.index("--cpu-workers") + 1] = count
+                report = json.loads(run(*restricted).stdout)
+                assert report["queue_plots"] == 1 and len(report["passes"][0]["workers"]) == 1, report
+        finally:
+            os.sched_setaffinity(0, inherited)
+    output_entries = runpy.run_path(str(Path(__file__).with_name("recovery.py")))["output_entries"]
+    assert not output_entries(bench_dir)
+    print("PASS command help, CPU affinity, inventory and benchmark verbosity, independent progress and JSON fields", flush=True)
+
+    preview = root / "preview"
+    preview_peer = root / "preview peer"
+    preview.mkdir()
+    preview_peer.mkdir()
+    options = [preview, preview_peer, "-k", 18, "--group-members", 2, "--max-total-members", 3, *construction]
+    before = snapshot(preview), snapshot(preview_peer)
+    farming_size = run("plan", preview, "--group-members", 1, "--max-total-members", 1,
+                       "--max-groups", 1, "--capacity-bytes", "2G", "--headroom-bytes", 0).stdout
+    assert "k28" in farming_size and "test only" not in farming_size
+    planned = json.loads(run("plan", *options, "--json").stdout)
+    filled = json.loads(run("fill", *options, "--plan-only", "--json").stdout)
+    assert planned == filled and planned["feasible"]
+    assert len(planned["destinations"]) == 2 and all(d["files"] == 2 for d in planned["destinations"])
+    logs = ["--harvester-log", preview, root / "first missing.log",
+            "--harvester-log", preview_peer, root / "second missing.log"]
+    mapped = json.loads(run("plan", *options, *logs, "--json").stdout)
+    assert mapped == json.loads(run("fill", *options, *logs, "--plan-only", "--json").stdout) and mapped["feasible"]
+    saved = run("plan", *options, *logs, "--save-plan", root / "reader bindings.plan").stdout
+    guidance = next(line for line in saved.splitlines() if line.startswith("Next: "))
+    assert guidance.count("--harvester-log") == 2 and all(str(path) in guidance for path in logs[1::3] + logs[2::3])
+    outside = run("plan", *options, "--harvester-log", root, root / "first missing.log", code=2)
+    assert "outside the reviewed fill" in outside.stderr
+    assert (snapshot(preview), snapshot(preview_peer)) == before, "preview created or changed files"
+    if os.name != "nt":
+        native = root / os.fsdecode(b"native-byte-\xff")
+        unicode_name = root / "native-byte-ÿ"
+        native.mkdir()
+        unicode_name.mkdir()
+        native_options = [native, unicode_name, *options[2:]]
+        native_plan = json.loads(run("plan", *native_options, "--json").stdout)
+        assert native_plan == json.loads(run("fill", *native_options, "--plan-only", "--json").stdout)
+        directories = [d["directory"] for d in native_plan["destinations"]]
+        assert str(unicode_name) in directories and {"bytes_hex": os.fsencode(native).hex()} in directories
+        assert not any(native.iterdir()) and not any(unicode_name.iterdir())
+    for subcommand in [("plan",), ("fill", "--plan-only")]:
+        refused = json.loads(run(*subcommand, *options, "--farming-deadline-ms", 1, "--json", code=2).stdout)
+        assert not refused["feasible"] and (snapshot(preview), snapshot(preview_peer)) == before
+        assert refused["required_reader_memory_bytes"] > 0 and refused["required_max_eligible_groups"] > 0
+        assert refused["model_alternatives"] or refused["alternative_search_limited"]
+        for alternative in refused["model_alternatives"]:
+            assert isinstance(alternative["feasible"], bool) and isinstance(alternative["remaining_reason"], str)
+            assert alternative["feasible"] or alternative["remaining_reason"]
+    print("PASS plan/fill preview equivalence and no writes on infeasibility", flush=True)
+
+    # A portable profile contains harvester inputs, independent of destination
+    # assignments and plotting keys. Offline observations remain unavailable.
+    profile_file = root / "harvester profile.json"
+    exported = json.loads(run("plan", "--farming-cores", 3, "--farming-memory-bytes", "256M",
+                              "--save-profile", profile_file, "--json").stdout)
+    assert json.loads(profile_file.read_text(encoding="utf-8")) == exported["farming_profile"]
+    assert "destination_candidates" not in exported
+    profile_before = profile_file.read_bytes(), profile_file.stat().st_mtime_ns
+    run("plan", "--save-profile", profile_file, code=2)
+    assert (profile_file.read_bytes(), profile_file.stat().st_mtime_ns) == profile_before
+    destination_profile = root / "destination profile.json"
+    destination_export = json.loads(run("plan", *options, "--save-profile", destination_profile, "--json").stdout)
+    assert json.loads(destination_profile.read_text(encoding="utf-8")) == destination_export["farming_profile"]
+    destination_before = snapshot(preview), snapshot(preview_peer)
+    run("plan", *options, "--save-profile", destination_profile, code=2)
+    assert (snapshot(preview), snapshot(preview_peer)) == destination_before
+    imported = json.loads(run("plan", *options, "--harvester", profile_file, "--json").stdout)
+    assert imported["harvester_cores"] == 3 and imported["memory_bytes"] == 256 * 1024 * 1024
+    assert imported["farming_profile"] == exported["farming_profile"]
+    assert imported["assessment_scope"] == "this-job" and imported["outside_job_workload"] == "unmodeled"
+    overridden = json.loads(run("plan", *options, "--harvester", profile_file, "--farming-cores", 2, "--json").stdout)
+    assert overridden["harvester_cores"] == overridden["farming_profile"]["harvester_cores"] == 2
+    tuned_profile = root / "tuned harvester.json"
+    quiet_export = run("plan", "--harvester", profile_file, "--farming-cores", 2,
+                       "--save-profile", tuned_profile, "--quiet")
+    assert not quiet_export.stdout and not quiet_export.stderr
+    assert json.loads(tuned_profile.read_text(encoding="utf-8")) == overridden["farming_profile"]
+    profile_config = root / "harvester.toml"
+    profile_config.write_text('[defaults]\nconstruction = "auto"\n[plan]\njson = true\nharvester = ' +
+                              json.dumps(str(profile_file), ensure_ascii=False) + '\n', encoding="utf-8")
+    configured = json.loads(run("plan", *options, "--config", profile_config, "--json").stdout)
+    assert configured["farming_profile"] == imported["farming_profile"]
+    configured_override = json.loads(run("plan", *options, "--config", profile_config,
+                                         "--harvester", tuned_profile, "--json").stdout)
+    assert configured_override["farming_profile"] == overridden["farming_profile"]
+    chia_root = root / "offline chia"
+    (chia_root / "config").mkdir(parents=True)
+    (chia_root / "config/config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 7\n", encoding="utf-8")
+    offline_profile = json.loads(run("plan", "--harvester", "local", "--chia-root", chia_root,
+                                    "--chia-executable", root / "missing-chia", "--json").stdout)["farming_profile"]
+    assert offline_profile["lookup_workers"] == 7 and not offline_profile["inventory_available"]
+    assert offline_profile["host_name"] and offline_profile["captured_at"]
+    assert "unavailable" in offline_profile["inventory_status"]
+    assert (snapshot(preview), snapshot(preview_peer)) == before
+    help_text = run("plan", "--help").stdout
+    full_help = run("plan", "--help-all").stdout
+    assert "--save-plan" in help_text and "--harvester" in help_text and len(help_text) < len(full_help)
+    concise = run("plan", *options).stdout
+    detailed = run("plan", *options, "-v").stdout
+    assert len(concise) < len(detailed) and "--harvester" in concise
+    assert "Membership:" not in concise and "Membership:" in detailed
+    assert "k18 (test only)" in concise
+    assert run("plan", *options, "--progress").stdout == concise
+    assert run("plan", *options, "-v", "--no-progress").stdout == detailed
+    assert json.loads(run("plan", *options, "-v", "--json").stdout) == planned
+
+    # Save exactly the reviewed assignments, then publish the private job and
+    # recover without the preview or keys. A second execution is stale.
+    reviewed_profile = dict(exported["farming_profile"])
+    reviewed_profile.update(source="manual harvester profile", captured_at="2026-11-03T00:00:00Z",
+                            chia_version="fixture version", host_name='harvester é "quoted"',
+                            config_status="declared inputs", inventory_status="observed",
+                            detected_logical_cpus=8, detected_available_memory_bytes=16 * 1024**3,
+                            inventory_available=True, inventory_v1_files=4, inventory_v2_files=5,
+                            inventory_v2_members=6, inventory_failed_files=1, inventory_no_key_files=2,
+                            assumptions=["Declared CPU allowance", 'Unicode é, quote " and slash \\',
+                                         "First line\nSecond line"])
+    profile_file.write_text(json.dumps(reviewed_profile, ensure_ascii=False) + "\n", encoding="utf-8")
+    review = root / "reviewed farm.plan"
+    review_a, review_b = root / "review a", root / "review b"
+    review_a.mkdir()
+    review_b.mkdir()
+    review_options = [review_a, review_b, *options[2:]]
+    review_before = snapshot(review_a), snapshot(review_b)
+    constrained = [*review_options, "--harvester", "local", "--chia-root", chia_root,
+                   "--chia-executable", root / "missing-chia", "--farming-memory-bytes", "1K", "--json"]
+    forecast = json.loads(run("plan", *constrained, code=2).stdout)
+    refused = run("fill", *constrained, *keys, "--compute", "off", code=2)
+    assert not forecast["feasible"] and forecast["required_reader_memory_bytes"] > forecast["memory_bytes"]
+    assert forecast["infeasibility_reason"] in refused.stderr and "inspect plan" in refused.stderr
+    assert json.loads(refused.stdout)["infeasibility_reason"] == forecast["infeasibility_reason"]
+    collision = root / "infeasible fill with foreign lock"
+    collision.mkdir()
+    (collision / ".xchplot2.directory.lock").write_bytes(b"foreign contents")
+    before_collision = snapshot(collision)
+    refused = run("fill", collision, *constrained[2:], *keys, "--compute", "off", code=2)
+    assert not json.loads(refused.stdout)["feasible"] and snapshot(collision) == before_collision
+    # Linux NFS coordinates through a regular sentinel. These directory-flock
+    # probes exercise the local lock, independently of the snapshot on every provider.
+    local_flock = False
+    if os.name != "nt":
+        import fcntl
+        fd = os.open(review_a, os.O_RDONLY)
+        try:
+            local_flock = True
+            if sys.platform.startswith("linux"):
+                try:
+                    info = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                    mount_id = next((row.split()[1] for row in info if row.startswith("mnt_id:")), "")
+                    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+                        local_flock = any(row.startswith(mount_id + " ") and
+                                          row.split(" - ", 1)[1].split()[0] not in ("nfs", "nfs4") for row in mounts)
+                except (FileNotFoundError, PermissionError):
+                    local_flock = False
+            if local_flock:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                refused = run("fill", *constrained, *keys, "--compute", "off", code=2)
+                assert json.loads(refused.stdout)["infeasibility_reason"] == forecast["infeasibility_reason"]
+                busy = run("fill", *review_options, *keys, "--compute", "off", code=2)
+                assert "already in use by another writer" in busy.stderr
+        finally:
+            os.close(fd)
+    if local_flock:
+        probe = runpy.run_path(str(Path(__file__).with_name("recovery.py")))["publication_sync_environment"](root)
+        if probe:
+            racing = root / "fresh fill race"
+            racing.mkdir()
+            occupied = racing / "grow-group-00000000000000000000.gplot"
+            refused = run("fill", racing, *review_options[2:], *keys, "--compute", "off", code=2,
+                          environment=dict(probe, FARM_OUTPUT_RACE=str(racing)))
+            assert "unplanned farming output appeared" in refused.stderr
+            assert list(racing.iterdir()) == [occupied] and occupied.read_bytes() == b"competing output"
+    assert (snapshot(review_a), snapshot(review_b)) == review_before
+    reviewed = json.loads(run("plan", *review_options, "--harvester", profile_file, "--save-plan", review, "--json").stdout)
+    assert reviewed["farming_profile"] == reviewed_profile
+    assert review.is_file() and SEED not in review.read_text(encoding="utf-8")
+    assert (snapshot(review_a), snapshot(review_b)) == review_before
+    saved_review = review.read_bytes()
+    run("plan", *review_options, "--save-plan", review, code=2)
+    assert review.read_bytes() == saved_review
+    inspected = json.loads(run("plan", review, "--json").stdout)
+    assert inspected["destinations"] == reviewed["destinations"]
+    assert inspected["farming_profile"] == reviewed["farming_profile"]
+    assert json.loads(run("plan", "--from-plan", review, "--json").stdout) == inspected
+    assert json.loads(run("plan", "-F", review, "--json").stdout) == inspected
+    if os.name != "nt":
+        # Type detection must retain the ordinary saved-plan reader's regular,
+        # no-follow input boundary before attempting even a short header read.
+        linked_review = root / "linked farm.plan"
+        linked_review.symlink_to(review)
+        fifo_review = root / "fifo farm.plan"
+        os.mkfifo(fifo_review)
+        try:
+            run("plan", "--from-plan", linked_review, "--json", code=2, timeout=5)
+            run("plan", "--from-plan", fifo_review, "--json", code=2, timeout=5)
+            assert review.read_bytes() == saved_review
+        finally:
+            linked_review.unlink()
+            fifo_review.unlink()
+    joint_single = json.loads(run("plan", "--assess-jobs", review, "--config", profile_config).stdout)
+    assert joint_single["joint_assessment"] and joint_single["feasible"]
+    assert not joint_single["current_load_checked"] and not joint_single["execution_plan"]
+    assert joint_single["assessment_scope"] == "saved-job-forecasts"
+    assert joint_single["jobs"][0]["harvester_profile"]["host_name"] == reviewed_profile["host_name"]
+    mode_config = root / "inspection.toml"
+    mode_config.write_text('[plan]\nmetadata-only = true\nharvester = "unused profile"\njson = true\n', encoding="utf-8")
+    assert json.loads(run("plan", review, "--config", mode_config).stdout)["metadata_only"]
+    assert json.loads(run("plan", "--assess-jobs", review, "--config", mode_config).stdout)["joint_assessment"]
+    mode_config.write_text('[plan]\nmetadata-only = true\nstatus = true\n', encoding="utf-8")
+    assert "farm status accepts" in run("plan", review, "--config", mode_config, code=2).stderr
+    assert "Saved forecasts only" in run("plan", "--assess-jobs", review).stdout
+    peer = root / "joint peer"
+    peer.mkdir()
+    peer_review = root / "joint peer.plan"
+    run("plan", peer, *options[2:], "--harvester", profile_file, "--save-plan", peer_review, "--json")
+    joint = json.loads(run("plan", "--assess-jobs", review, peer_review, "--json", code=2).stdout)
+    assert len(joint["jobs"]) == 2 and not joint["feasible"] and joint["certified_max_eligible_groups"] == 2
+    run("plan", "--assess-jobs", review, review, "--json", code=2)
+    run("plan", "--assess-jobs", review, "--metadata-only", code=2)
+    run("plan", "--assess-jobs", review, "--save-plan", root / "joint mutation.plan", code=2)
+    run("plan", "--assess-jobs", review, "--harvester", "local", "--config", profile_config, code=2)
+    run("fill", "--assess-jobs", review, code=2)
+    assert not (root / "joint mutation.plan").exists() and not list(peer.iterdir())
+    offline_review = root / "review b offline"
+    review_b.rename(offline_review)
+    try:
+        metadata = json.loads(run("plan", "--metadata-only", review, "--config", profile_config).stdout)
+        assert metadata["metadata_only"] and not metadata["live_readiness_checked"]
+        assert metadata["checkpoint_compatibility"] == "not-inspected" and metadata["plan_compatible"]
+        assert metadata["farming_profile"] == reviewed_profile
+        assert {entry["directory"] for entry in metadata["destinations"]} == {str(review_a), str(review_b)}
+        assert "current farming readiness were not checked" in run("plan", "--metadata-only", "-F", review).stdout
+        offline_joint = json.loads(run("plan", "--assess-jobs", review, "--json").stdout)
+        assert offline_joint["offline_destinations"] == 1
+        assert offline_joint["jobs"][0]["members"] == joint_single["jobs"][0]["members"]
+        for override in (["--save-plan", root / "metadata mutation.plan"], ["--harvester", "local"],
+                         ["--farming-cores", 1], ["--extend"]):
+            run("plan", "--metadata-only", review, *override, "--config", profile_config, code=2)
+        run("fill", "--metadata-only", review, code=2)
+        run("plan", "--metadata-only", code=2)
+        assert review.read_bytes() == saved_review and not (root / "metadata mutation.plan").exists()
+    finally:
+        offline_review.rename(review_b)
+    run("plan", review, review_a, "--json", code=2)
+    run("plan", review, "--save-profile", root / "invalid profile.json", code=2)
+    assert not (root / "invalid profile.json").exists()
+    run("fill", "--from-plan", review, "--resume", *keys, *construction, code=2)
+    run("fill", "--from-plan", review, *keys, "--farming-cores", 1, *construction, code=2)
+    assert (snapshot(review_a), snapshot(review_b)) == review_before
+    run("fill", review, *keys, *construction, "--quiet", point="farm-plan-published", code=86)
+    run("fill", review, *keys, *construction, code=2)
+    recovered_review = run("fill", "-r", review_b, "--compute", "off", "-d", "cpu", "-M", "512M", "--quiet")
+    reviewed_paths = [Path(line) for line in recovered_review.stdout.splitlines()]
+    assert len(reviewed_paths) == 4 and all(sum(header(p)[3] for p in reviewed_paths if p.parent == d) == 3
+                                            for d in (review_a, review_b))
+    assert json.loads(run("plan", "--status", "--inspect", review_a, "--config", profile_config).stdout)["inspection_complete"]
+    run("plan", "--status", "--inspect", review_a, "--harvester", profile_file, "--config", profile_config, code=2)
+    frozen_profile = json.loads(run("plan", review_a, "--json").stdout)["farming_profile"]
+    assert frozen_profile == reviewed["farming_profile"]
+    completed = snapshot(review_a, observations=False), snapshot(review_b, observations=False)
+    run("fill", "-r", review_a, "--compute", "off", "-d", "cpu", "--quiet")
+    assert (snapshot(review_a, observations=False), snapshot(review_b, observations=False)) == completed
+    read_only_completed = snapshot(review_a), snapshot(review_b)
+    refreshed = root / "completed job forecast.plan"
+    run("plan", "--manifest", private_record(review_a, "grow-farm.plan"), "--save-plan", refreshed, "--json")
+    refreshed_joint = json.loads(run("plan", "--assess-jobs", refreshed, "--json").stdout)
+    assert refreshed_joint["jobs"][0]["members"] >= sum(header(path)[3] for path in reviewed_paths)
+    assert refreshed_joint["jobs"][0]["source_job_digest"] == private_record(review_a, "grow-farm.plan").read_bytes()[-65:-1].decode()
+    assert (snapshot(review_a), snapshot(review_b)) == read_only_completed
+    for path in reviewed_paths:
+        verify(path)
+    print("PASS portable profiles, offline detection, saved review execution and private recovery", flush=True)
+
+    # Explicit reader calibration reuses a complete file and keeps the imported
+    # harvester snapshot separate from this machine's bounded observations.
+    calibration_plot = reviewed_paths[0]
+    calibration_before = calibration_plot.stat(), digest(calibration_plot)
+    calibrated_file = root / "calibrated harvester.json"
+    calibrated = json.loads(run("plan", "--calibrate", "--harvester", profile_file,
+                                "--calibration-samples", 2, "--calibration-timeout-ms", 10000,
+                                "--save-profile", calibrated_file, "--json", "--", calibration_plot).stdout)
+    assert json.loads(calibrated_file.read_text(encoding="utf-8")) == calibrated
+    assert calibrated["reader_calibration"] and not calibrated["hardware_qualified"]
+    members = header(calibration_plot)[3]
+    assert calibrated["sampled_members"] == {"min": members, "max": members}
+    measured = calibrated["files"][0]["observations"]
+    distinct = measured["phases"]["distinct_lookup"]
+    assert distinct["calls"] == 2 and distinct["logical_requested_bytes"] > 0
+    assert measured["latency"]["retained_distinct"]["max_ns"] == distinct["max_wall_ns"]
+    for latency in measured["latency"].values():
+        assert 0 < latency["p50_ns"] <= latency["p95_ns"] == latency["p99_ns"] == latency["max_ns"]
+    calibrated_profile = calibrated["farming_profile"]
+    scope = calibrated_profile["reader_calibration"]
+    assert calibrated_profile["schema_version"] == 3 and (scope["k"], scope["strength"]) == header(calibration_plot)[1:3]
+    assert scope["sampled_members"] == calibrated["sampled_members"]
+    assert scope["reader"] == calibrated_profile["reader"] and scope["method"] == "pos2-group-reference-reader-gsz-1"
+    for phase in (measured["phases"]["retained_lookup"], distinct):
+        if phase["cpu_measured"]:
+            modeled_ns = calibrated_profile["chain_seconds_per_member"] * members * 1e9
+            assert round(modeled_ns) >= phase["max_cpu_ns"] * scope["margin"]
+    assert scope["host_name"] and scope["captured_at"]
+    assert scope["host_name"] != reviewed_profile["host_name"] and scope["captured_at"] != reviewed_profile["captured_at"]
+    for field in ("source", "captured_at", "host_name", "chia_version", "config_status", "inventory_status",
+                  "detected_logical_cpus", "detected_available_memory_bytes", "inventory_available",
+                  "inventory_v1_files", "inventory_v2_files", "inventory_v2_members", "inventory_failed_files", "inventory_no_key_files"):
+        assert calibrated_profile[field] == reviewed_profile[field], field
+    for field in ("chain_seconds_per_member", "index_seconds_per_entry"):
+        assert calibrated_profile[field] >= reviewed_profile[field], field
+    imported_calibration = root / "imported calibration.json"
+    copied = json.loads(run("plan", "--harvester", calibrated_file, "-k", 18, "-s", 2,
+                            "--save-profile", imported_calibration, "--json").stdout)["farming_profile"]
+    assert copied == calibrated_profile == json.loads(imported_calibration.read_text(encoding="utf-8"))
+    for mismatch in ([], ["-k", 18, "-s", 3], ["-k", 18, "--farming-reader", "cached"]):
+        run("plan", "--harvester", calibrated_file, *mismatch, "--json", code=2)
+    failed_calibration = root / "failed calibration.json"
+    rejected = run("plan", "--calibrate", *keys, "--save-profile", failed_calibration,
+                   "--json", "--", root / "missing calibration.gplot", code=2)
+    assert "accept only their explicit inputs and controls" in rejected.stderr and not failed_calibration.exists()
+    capped = run("plan", "--calibrate", "--calibration-worker", "--calibration-memory-bytes", 1024,
+                 "--json", "--", root / "missing calibration.gplot", code=2)
+    assert "startup" in capped.stderr and not capped.stdout
+    run("plan", "--calibrate", "--calibration-samples", 1024, "--calibration-timeout-ms", 1,
+        "--save-profile", failed_calibration, "--json", "--", calibration_plot, code=2)
+    assert not failed_calibration.exists()
+    after_calibration = calibration_plot.stat()
+    before_info, before_digest = calibration_before
+    assert (after_calibration.st_dev, after_calibration.st_ino, after_calibration.st_mode, after_calibration.st_size,
+            after_calibration.st_mtime_ns, after_calibration.st_ctime_ns, digest(calibration_plot)) == (
+            before_info.st_dev, before_info.st_ino, before_info.st_mode, before_info.st_size,
+            before_info.st_mtime_ns, before_info.st_ctime_ns, before_digest)
+    print("PASS bounded read-only reader calibration, scoped profile import and snapshot provenance", flush=True)
+
+    # Compression admits one more member than the initial forecast. The next
+    # candidate exceeds this I/O window; sealing must make resume a no-op.
+    capacity_dir = root / "capacity fill"
+    capacity_dir.mkdir()
+    capacity_options = [capacity_dir, "-k", 18, *construction, "--compute", "off",
+                        "--construction", "incremental", "--capacity-bytes", 5110000,
+                        "--window-bytes", 1536, "--batch-members", 2]
+    capacity_plan = json.loads(run("plan", *capacity_options, "--json").stdout)
+    # Preserve the original plot-space boundary, which reserved 8192 bytes for
+    # top-level plan copies, while including the private metadata reservation.
+    capacity_options += ["--capacity-bytes", 5110000 + capacity_plan["manifest_reserved_bytes"] - 8192]
+    capacity_plan = json.loads(run("plan", *capacity_options, "--json").stdout)
+    assert capacity_plan["destinations"][0]["members"] == 7
+    capacity_fill = run("fill", *capacity_options, *keys, "--seed", "aa" * 32, "--json")
+    capacity_metrics = json.loads(capacity_fill.stdout.splitlines()[-1])
+    capacity_path, = capacity_dir.glob("*.gplot")
+    assert header(capacity_path)[3] == capacity_metrics["members"] == 8
+    assert capacity_metrics["stop_reason"] == "capacity"
+    assert capacity_metrics["completion_forecast"]["source"] == "complete"
+    assert capacity_metrics["completion_forecast"]["remaining_members"] == 0
+    assert capacity_metrics["peak_file_bytes"] <= capacity_metrics["capacity_bytes"]
+    completed = snapshot(capacity_dir, observations=False)
+    resumed = run("fill", "-r", *capacity_options, "--json")
+    resumed_metrics = json.loads(resumed.stdout.splitlines()[-1])
+    assert resumed_metrics["generated_members"] == 0 and resumed_metrics["completion_forecast"]["seconds"] == 0
+    assert snapshot(capacity_dir, observations=False) == completed, "completed capacity fill retried or changed files"
+    verify(capacity_path)
+    print("PASS compression top-up, window-limited sealing and unchanged resume", flush=True)
+
+    check_empty_capacity_probe(run, root, keys, construction)
+
+    output = root / "grouped files"
+    plot = ["plot", "-k", 18, "-n", 2, *keys, "-o", output,
+            "--group-members", 3, "--batch-members", 2, "--construction", "staged",
+            *construction, "--quiet"]
+    made = run(*plot)
+    paths = [Path(line) for line in made.stdout.splitlines()]
+    assert len(paths) == 2 and all(header(p)[3] == 3 for p in paths), made
+    assert not made.stderr, made.stderr
+    assert header(paths[0])[0] != header(paths[1])[0]
+    job, = output.glob("xchplot2-job-*.tsv")
+    saved = job.read_bytes()
+    rows = [shlex.split(line) for line in saved.decode().splitlines() if line and not line.startswith("#")]
+    assert len(rows) == 2 and all(row[4] == "gplot-v2-grouped" and row[9] == "3" for row in rows)
+    if os.name != "nt":
+        assert job.stat().st_mode & 0o777 == 0o600
+    before = {path: digest(path) for path in paths}
+    repeated = run(*plot, "--resume")
+    assert set(repeated.stdout.splitlines()) == set(map(str, paths))
+    assert job.read_bytes() == saved and all(digest(p) == value for p, value in before.items())
+    # A batch can choose its final filename, including the suffix used by a
+    # migration's private stage. Only the migration journal publishes a stage.
+    requested = output / "custom.building"
+    custom_job = root / "custom group.tsv"
+    custom_job.write_text(" ".join([*rows[0][:7], json.dumps(str(output), ensure_ascii=False),
+                                    json.dumps(requested.name), rows[0][9]]) + "\n", encoding="utf-8")
+    custom = ["batch", custom_job, "--construction", "staged", "--batch-members", 2, *construction, "--quiet"]
+    run(*custom, point="stage-run-committed", code=86)
+    partial = output / (requested.name + ".partial")
+    assert partial.is_file() and not requested.exists()
+    # Earlier versions kept this same unfinished checkpoint under the final name.
+    inode = partial.stat().st_ino
+    partial.rename(requested)
+    run(*custom, "--resume", point="publication-hidden", code=86)
+    assert not requested.exists() and partial.stat().st_ino == inode
+    run(*custom, "--resume", point="publication-ready", code=86)
+    assert digest(partial) == before[output / rows[0][8]] and not requested.exists()
+    run(*custom, "--resume")
+    assert digest(requested) == before[output / rows[0][8]] and requested.stat().st_ino == inode and not partial.exists()
+    # batch uses the saved membership even when no group-specific flags are repeated.
+    run("batch", job, "--resume", *construction, "--quiet")
+    assert all(digest(p) == value for p, value in before.items())
+    run(*plot, "--resume", "--group-members", 4, code=2)
+    run(*plot, "--group-members", 0, code=1)
+    for path in paths:
+        verify(path)
+    run("grow", paths[1], "--max-members", 4, *construction)
+    grown = digest(paths[1]), paths[1].stat().st_ctime_ns
+    for recovery in ((*plot, "--resume"), ("batch", job, "--resume", *construction, "--quiet")):
+        paths[0].unlink()
+        run(*recovery)
+        assert header(paths[1])[3] == 4 and (digest(paths[1]), paths[1].stat().st_ctime_ns) == grown
+        assert digest(paths[0]) == before[paths[0]] and job.read_bytes() == saved
+    fresh = run(*plot)
+    assert not set(fresh.stdout.splitlines()) & set(map(str, paths)), "new jobs reused plot identities"
+    print("PASS file counts, membership, private manifests, fresh identities, resume and full proofs", flush=True)
+
+    # A one-member group must match the existing ordinary writer exactly.
+    one = root / "one"
+    single = root / "single"
+    grouped_result = run("plot", "-k", 18, *keys, "-S", SEED, "-o", one,
+                         "--group-members", 1, *construction, "--quiet", "--progress")
+    grouped_one = Path(grouped_result.stdout.strip())
+    assert "members assembled" in grouped_result.stderr
+    assert "construction=" not in grouped_result.stderr and "committed " not in grouped_result.stderr
+    ordinary_result = run("plot", "-k", 18, *keys, "-S", SEED, "-o", single,
+                          "--devices", "cpu", "--cpu-workers", 1, "--quiet")
+    ordinary_one = Path(ordinary_result.stdout.strip())
+    assert not ordinary_result.stderr
+    assert digest(grouped_one) == digest(ordinary_one)
+    ordinary_job, = single.glob("xchplot2-job-*.tsv")
+    blocked_output = root / "reserved manifest output"
+    refused = run("plot", "-k", 18, *keys, "-o", blocked_output, "--manifest", blocked_output / ".xchplot2",
+                  "--devices", "cpu", "--compute", "off", code=2)
+    assert "reserved .xchplot2" in refused.stderr and not blocked_output.exists()
+    blocked_job = root / "reserved batch output.tsv"
+    for fmt, members in (("gplot-v2", ""), ("raw-v2", ""), ("gplot-v2-grouped", " 1")):
+        blocked_job.write_text("".join(f'18 2 0 0 {fmt} {"ab" * 32} "" {json.dumps(str(blocked_output), ensure_ascii=False)} '
+                                       f'"{name}"{members}\n' for name in ("available.gplot", ".xchplot2")), encoding="utf-8")
+        refused = run("batch", blocked_job, "--devices", "cpu", "--compute", "off", "-M", "512M", code=2)
+        assert "reserved .xchplot2" in refused.stderr and not blocked_output.exists()
+    unused_pool = root / "unused compute state"
+    run("batch", ordinary_job, "--resume", "--devices", "cpu", "--compute", "off",
+        "--compute-directory", unused_pool, "--quiet")
+    assert not unused_pool.exists() and digest(ordinary_one) == digest(grouped_one)
+    invalid = run("batch", ordinary_job, "--compute", "invalid", code=2)
+    assert "--compute requires auto or off" in invalid.stderr
+    check_plot_membership_recovery(run, root, keys)
+    ordinary = ["--devices", "cpu", "--cpu-workers", 1, "--compute", "off", "--quiet"]
+    run("grow", ordinary_one, "--max-members", 2, *construction, point="publication-hidden", code=86)
+    pending = snapshot(single)
+    refused = run("batch", ordinary_job, "--resume", *ordinary, code=3)
+    assert "Group construction is pending" in refused.stderr and snapshot(single) == pending
+    private_job = root / "direct partial.tsv"
+    private_job.write_text(ordinary_job.read_text(encoding="utf-8").replace(ordinary_one.name, ordinary_one.name + ".partial"),
+                           encoding="utf-8")
+    refused = run("batch", private_job, *ordinary, code=2)
+    assert "resume its owning job" in refused.stderr and snapshot(single) == pending
+    run("grow", ordinary_one, "--max-members", 2, *construction)
+    grown = snapshot(single)
+    assert header(ordinary_one)[3] == 2
+    resumed = run("plot", "-k", 18, *keys, "-S", SEED, "-o", single, "--resume", *ordinary)
+    assert resumed.stdout.strip() == str(ordinary_one) and snapshot(single) == grown
+    run("batch", ordinary_job, "--resume", *ordinary)
+    refused = run("batch", ordinary_job, *ordinary, code=3)
+    assert "Cannot replace a multi-member group" in refused.stderr and snapshot(single) == grown
+    verify(ordinary_one)
+    if reference:
+        group, k, strength, count, meta, memo = header(paths[0])
+        fragments = root / "reference fragments"
+        fragments.mkdir()
+        raw = []
+        for member in range(count):
+            name = f"{member}.plot2"
+            run("test", k, group, strength, member, meta, "--raw", "-m", memo, "-o", fragments, "-N", name)
+            raw.append(fragments / name)
+        inputs = fragments / "group.inputs"
+        inputs.write_text(f"{k} {strength} {meta} {group} {memo}\n" +
+                          "".join(json.dumps(str(p), ensure_ascii=False) + "\n" for p in raw), encoding="utf-8")
+        canonical = fragments / "canonical.gplot"
+        comparison = subprocess.run([str(reference), "assemble-only", str(inputs), str(canonical), "512"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=180)
+        assert comparison.returncode == 0, (comparison.stdout, comparison.stderr)
+        assert digest(canonical) == digest(paths[0])
+    print("PASS ordinary byte parity", flush=True)
+
+    # The native storage adapter must recover every construction engine to the
+    # same ordinary bytes. Each failpoint exits a real child process abruptly.
+    expected = None
+    scratch = root / "engine scratch"
+    scratch.mkdir()
+    for mode, point in (("incremental", "initialized"), ("incremental", "direct-target-partial"), ("staged", "stage-run-committed"),
+                        ("merged", "merge-index-flushed"), ("external", "external-header-flushed")):
+        directory = root / (point + " recovered")
+        engine = ["plot", "-k", 18, *keys, "-S", SEED, "-o", directory,
+                  "--group-members", 3, "--batch-members", 2, "--construction", mode,
+                  *construction, "-t", scratch, "--temp-capacity-bytes", "256M", "--quiet"]
+        if point == "direct-target-partial":
+            # The fresh two-member payload fits in one coalesced Windows output buffer.
+            engine[engine.index("--window-bytes") + 1] = "16M"
+        run(*engine, point=point, code=86)
+        assert not list(directory.glob("*.gplot")), "unfinished group has a public filename"
+        partial, = directory.glob("*.gplot.partial")
+        if point == "initialized":
+            # A competing final name must neither replace nor hide either file.
+            final = partial.with_suffix("")
+            final.write_bytes(b"occupied publication")
+            held = snapshot(directory)
+            run(*engine, "--resume", code=2)
+            assert snapshot(directory) == held
+            final.unlink()
+        recovered = Path(run(*engine, "--resume").stdout.strip())
+        assert header(recovered)[3] == 3
+        assert not list(directory.glob("*.partial"))
+        if expected is None:
+            expected = digest(recovered)
+        assert digest(recovered) == expected, mode
+        verify(recovered)
+    print("PASS all construction engines recover to identical ordinary bytes and full proofs", flush=True)
+
+    # A finished external build may still need its active or retired checkpoint.
+    # Exercise both names when no suffix can fit on the requested filename.
+    group, k, strength, count, collection, memo = header(recovered)
+    directory = root / "long external group"
+    directory.mkdir()
+    manifest = root / "long external.tsv"
+    limit = 255 if os.name == "nt" else os.pathconf(directory, "PC_NAME_MAX")
+    # The retired case also reopens runs under a long user-supplied scratch root.
+    segment = "s" * min(90, limit)
+    deep_scratch = scratch / segment / segment / segment
+    inspection_path(deep_scratch).mkdir(parents=True)
+    for initial, point, temp in (("a", "external-pack-initialized-after-checkpoint", scratch),
+                                 ("r", "external-handoff-retired", deep_scratch)):
+        external = ["batch", manifest, "--construction", "external", "--batch-members", 1, *construction,
+                    "-t", temp, "--temp-capacity-bytes", "256M", "--compute", "off", "--quiet"]
+        target = directory / (initial * (limit - len(".gplot")) + ".gplot")
+        manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2-grouped {group} {memo} "
+                            f"{json.dumps(str(directory), ensure_ascii=False)} {target.name} {count}\n", encoding="utf-8")
+        run(*external, point=point, code=86)
+        index, = directory.glob(".xchplot2-work-*")
+        work = inspection_path(index / target.name)
+        assert not inspection_path(target).exists() and (work / "group.partial").is_file()
+        if point == "external-handoff-retired":
+            assert len(list((work / "retired").iterdir())) == 1
+        else:
+            assert (work / "external" / "checkpoint").is_file()
+        run(*external, "--resume")
+        assert digest(inspection_path(target)) == expected
+        verify(target)
+    print("PASS full-length external group names recover before and after checkpoint retirement", flush=True)
+
+    expanded = Path(run("plot", "-k", 18, *keys, "-S", SEED, "-o", root / "resident growth reference",
+                        "--group-members", 5, "--batch-members", 5, "--construction", "incremental",
+                        *construction, "--quiet").stdout.strip())
+    for entrypoint in ("plot", "batch", "grow"):
+        for point in ("external-pack-initialized-after-checkpoint", "external-pack-after-checkpoint"):
+            directory = root / ("resident " + entrypoint + " " + point)
+            terminal = ["plot", "-k", 18, *keys, "-S", SEED, "-o", directory,
+                        "--group-members", 3, "--batch-members", 2, "--construction", "external",
+                        *construction, "-t", scratch, "--temp-capacity-bytes", "256M", "--quiet"]
+            run(*terminal, point=point, code=86)
+            assert not list(directory.glob("*.gplot"))
+            checkpoint, = directory.glob("*.external/checkpoint")
+            assert b"/terminal-1" in checkpoint.read_bytes()
+            if entrypoint == "batch":
+                manifest, = directory.glob("xchplot2-job-*.tsv")
+                terminal = ["batch", manifest, "--construction", "external", "--batch-members", 1,
+                            *construction, "-t", scratch, "--temp-capacity-bytes", "256M", "--quiet"]
+            if entrypoint == "grow":
+                partial, = directory.glob("*.gplot.partial")
+                run("grow", partial.with_suffix(""), "--max-members", 5, "--batch-members", 2,
+                    *construction, "-t", scratch, "--temp-capacity-bytes", "256M", "--quiet")
+            else:
+                run(*terminal, "--resume")
+            recovered, = directory.glob("*.gplot")
+            assert digest(recovered) == (digest(expanded) if entrypoint == "grow" else expected)
+            assert not list(directory.glob("*.partial"))
+    print("PASS resident final batch recovery, changed batch cap and further growth", flush=True)
+
+    fixed = root / "fixed cohort packing"
+    fixed.mkdir()
+    fixed_options = ["--compute", "off", "--construction", "external", "--batch-members", 2,
+                     "-t", scratch, "--temp-capacity-bytes", "256M", *construction]
+    run("fill", fixed, "-k", 18, *keys, "-S", SEED, "--group-members", 3, "--max-groups", 1,
+        "--max-total-members", 3, *fixed_options, "--quiet", point="external-pack-initialized-after-checkpoint", code=86)
+    checkpoint, = fixed.glob("*.external/checkpoint")
+    assert b"/terminal-1" in checkpoint.read_bytes() and not list(fixed.glob("*.gplot"))
+    run("fill", fixed, "--resume", *fixed_options, "--quiet")
+    recovered, = fixed.glob("*.gplot")
+    assert header(recovered)[3] == 3
+    owned = snapshot(fixed)
+    refused = run("grow", recovered, "--max-members", 4, *construction, code=2)
+    assert "saved farming job" in refused.stderr
+    group, k, strength, _, meta, memo = header(recovered)
+    intruding = root / "farm-owned output.tsv"
+    for fmt, extra in (("gplot-v2", ""), ("raw-v2", ""), ("gplot-v2-grouped", " 4")):
+        intruding.write_text(f'{k} {strength} 0 {meta} {fmt} {group} "{memo}" '
+                             f'{json.dumps(str(fixed), ensure_ascii=False)} "{recovered.name}"{extra}\n', encoding="utf-8")
+        refused = run("batch", intruding, "--resume", "--compute", "off", "--devices", "cpu", code=2)
+        assert "saved farming job" in refused.stderr
+    assert snapshot(fixed) == owned
+    independent = Path(run("plot", "-k", 18, *keys, "-o", fixed, *ordinary).stdout.strip())
+    run("grow", independent, "--max-members", 2, *construction)
+    assert header(independent)[3] == 2
+    run("status", fixed, "--json")
+    run("fill", fixed, "--resume", *fixed_options, "--quiet")
+    assert digest(recovered) == owned[recovered.name][-1]
+    verify(recovered)
+    print("PASS fixed farming cohort resumes its resident final batch", flush=True)
+
+    # The final payload is durable before publication. A crash on either side
+    # of the rename must resume without exposing a prefix or changing bytes.
+    for mode in ("incremental", "staged", "merged", "external"):
+        for point in ("publication-ready", "publication-renamed"):
+            directory = root / (mode + " " + point)
+            publish = ["plot", "-k", 18, *keys, "-S", SEED, "-o", directory,
+                       "--group-members", 3, "--batch-members", 2, "--construction", mode,
+                       *construction, "-t", scratch, "--temp-capacity-bytes", "256M", "--quiet"]
+            run(*publish, point=point, code=86)
+            private = point == "publication-ready"
+            output, = directory.glob("*.gplot.partial" if private else "*.gplot")
+            assert not list(directory.glob("*.gplot" if private else "*.gplot.partial"))
+            assert digest(output) == expected
+            before_publish = output.stat()
+            result = Path(run(*publish, "--resume").stdout.strip())
+            after_publish = result.stat()
+            assert digest(result) == expected and not list(directory.glob("*.gplot.partial"))
+            assert before_publish.st_ino == after_publish.st_ino, "publication copied or replaced the payload"
+            assert before_publish.st_mtime_ns == after_publish.st_mtime_ns, "publication rewrote a completed payload"
+    print("PASS atomic publication, occupied-name refusal and rename-boundary recovery", flush=True)
+
+    # Explicit NUMA and mixed local selectors share the bounded executor path,
+    # without changing plot identity or requiring enrollment/listeners.
+    cpu = available_cpu_node(devices)
+    selectors = [cpu]
+    gpu = re.search(r"^\s*\[(\d+)\].*MiB VRAM", devices, re.MULTILINE)
+    if gpu:
+        selectors.append("gpu" + gpu.group(1) + "," + cpu)
+    for selector in selectors:
+        memory = "8G" if "gpu" in selector else "512M"
+        local = ["plot", "-k", 18, *keys, "-S", SEED, "-o", root / ("local " + selector),
+                 "--group-members", 3, "--batch-members", 2, "--construction", "staged",
+                 *construction, "--devices", selector, "-M", memory, "--compute", "off", "--quiet"]
+        run(*local, point="stage-run-committed", code=86)
+        recovered = Path(run(*local, "--resume").stdout.strip())
+        assert digest(recovered) == expected, selector
+        verify(recovered)
+        manifest, = recovered.parent.glob("xchplot2-job-*.tsv")
+        run("batch", manifest, "--resume", *construction, "--devices", selector, "-M", memory, "--compute", "off", "--quiet")
+        assert digest(recovered) == expected
+    local_before = snapshot(preview), snapshot(preview_peer)
+    local_plan = json.loads(run("plan", *options, "--devices", cpu, "--json").stdout)
+    assert local_plan["feasible"] and local_plan["devices_requested"] == cpu
+    assert not local_plan["completion_forecast"]["pool_capacity_unconfirmed"]
+    assert (snapshot(preview), snapshot(preview_peer)) == local_before
+    run("plan", *options, "--devices", cpu, "--compute-broker", "127.0.0.1:1", code=2)
+    run("plan", *options, "--devices", cpu, "--compute-ca", root / "missing CA", code=2)
+    run("plan", *options, "--devices", cpu, "--compute-local", "off", code=2)
+    print("PASS local device selection, shared limits, staged recovery and ordinary byte parity", flush=True)
+
+    if sys.platform == "linux":
+        import errno
+        import fcntl
+        clone = root / "reflinked.gplot"
+        try:
+            with grouped_one.open("rb") as original, clone.open("xb") as target:
+                fcntl.ioctl(target, getattr(fcntl, "FICLONE", 0x40049409), original.fileno())
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV, errno.EINVAL):
+                raise
+        else:
+            before = digest(grouped_one)
+            for mode in ("incremental", "staged", "merged"):
+                refused = run("grow", clone, "--max-members", 2, *construction, "--construction", mode, code=2)
+                assert "shared/reflinked target extents" in refused.stderr, refused.stderr
+                assert clone.is_file() and not Path(str(clone) + ".partial").exists()
+                assert digest(clone) == before == digest(grouped_one)
+        finally:
+            clone.unlink(missing_ok=True)
+
+    combined, successive = root / "combined.gplot", root / "successive.gplot"
+    for copy in (combined, successive):
+        with grouped_one.open("rb") as source, copy.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        shutil.copymode(grouped_one, copy)
+    report = json.loads(run("grow", combined, "--max-members", 3, *construction, "--json").stdout)
+    assert report["batches"] == 1 and report["generated_members"] == report["max_batch_members"] == 2, report
+    assert report["new_durable_members"] == 2 and report["inherited_members"] == 1, report
+    for target in (2, 3):
+        run("grow", successive, "--max-members", target, *construction)
+    group_id, k, strength, _, meta, memo = header(grouped_one)
+    manifest = root / "fresh-three.tsv"
+    manifest.write_text(f'{k} {strength} 0 {meta} gplot-v2-grouped {group_id} "{memo}" '
+                        f'{json.dumps(str(root), ensure_ascii=False)} "fresh-three.gplot" 3\n', encoding="utf-8")
+    run("batch", manifest, *construction)
+    assert digest(combined) == digest(successive) == digest(root / "fresh-three.gplot")
+    run("grow", grouped_one, "--max-members", 3, *construction, point="publication-hidden", code=86)
+    assert not grouped_one.exists() and Path(str(grouped_one) + ".partial").is_file()
+    concise_grow = run("grow", grouped_one, "--max-members", 3, *construction)
+    assert "[grow] 3 members" in concise_grow.stderr
+    assert "group_size" in concise_grow.stderr and "chia rpc harvester refresh_plots" in concise_grow.stderr
+    assert "members assembled" not in concise_grow.stderr and "Buffers:" not in concise_grow.stderr
+    assert header(grouped_one)[3] == 3
+    verify(grouped_one)
+    grown = digest(grouped_one)
+    detailed_grow = run("grow", grouped_one, "--max-members", 3, *construction, "-v", "--no-progress")
+    assert "Backend:" in detailed_grow.stderr and "Buffers:" in detailed_grow.stderr
+    assert "chia rpc harvester refresh_plots" not in detailed_grow.stderr
+    assert "members assembled" not in detailed_grow.stderr
+    assert digest(grouped_one) == grown
+    run("grow", root / "missing.gplot", "--max-members", 2, *construction, code=2)
+    assert not (root / "missing.gplot").exists()
+
+    # Reject a corrupt saved identity before changing any peer output.
+    before = {path: digest(path) for path in paths}
+    corrupted = root / "mismatch.tsv"
+    rows[0][5] = "cc" * 32
+    corrupted.write_text("\n".join(" ".join(json.dumps(word, ensure_ascii=False) if index in (6, 7, 8) else word
+                                            for index, word in enumerate(row)) for row in rows) + "\n", encoding="utf-8")
+    run("batch", corrupted, "--resume", *construction, code=2)
+    assert all(digest(p) == value for p, value in before.items())
+    print("PASS existing-file growth and identity audit", flush=True)
+
+    interrupted = root / "interrupted"
+    recover = ["plot", "-k", 18, "-n", 2, *keys, "-o", interrupted,
+               "--group-members", 3, "--batch-members", 1, "--construction", "staged", *construction, "--quiet"]
+    run(*recover, point="stage-run-committed", code=86)
+    recovery_job, = interrupted.glob("xchplot2-job-*.tsv")
+    recovery_manifest = recovery_job.read_bytes()
+    completed = run(*recover, "--resume")
+    assert len(completed.stdout.splitlines()) == 2 and recovery_job.read_bytes() == recovery_manifest
+    for name in completed.stdout.splitlines():
+        assert header(Path(name))[3] == 3
+        verify(Path(name))
+
+    cancelled = root / "cancelled"
+    cancel_args = ["plot", "-k", 22, "-n", 6, *keys, "-o", cancelled,
+                   "--group-members", 2, "--batch-members", 1, "--construction", "staged",
+                   *construction, "--capacity-bytes", "256M", "--verbose", "--progress"]
+    cancel_log = root / "cancel.log"
+    with cancel_log.open("w+") as log:
+        process = subprocess.Popen(command(*cancel_args), stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        try:
+            deadline = time.monotonic() + 30
+            while "files published;" not in cancel_log.read_text(encoding="utf-8"):
+                assert process.poll() is None, cancel_log.read_text(encoding="utf-8")
+                assert time.monotonic() < deadline, cancel_log.read_text(encoding="utf-8")
+                time.sleep(0.01)
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            output = process.communicate(timeout=180)[0]
+            assert process.returncode == 4, (process.returncode, output, cancel_log.read_text(encoding="utf-8"))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    cancel_job, = cancelled.glob("xchplot2-job-*.tsv")
+    cancel_manifest = cancel_job.read_bytes()
+    run(*cancel_args, "--resume", "--no-verbose", "--quiet", "--no-progress")
+    assert cancel_job.read_bytes() == cancel_manifest
+    assert len(list(cancelled.glob("*.gplot"))) == 6
+    verify(next(cancelled.glob("*.gplot")))
+    print("PASS process cancellation leaves a resumable grouped job", flush=True)
+
+    fill = ["fill", *options, *keys, "--seed", SEED, "--quiet"]
+    produced = run(*fill)
+    farm_outputs = [Path(line) for line in produced.stdout.splitlines()]
+    assert sorted(header(p)[3] for p in farm_outputs) == [1, 1, 2, 2]
+    assert {p.parent for p in farm_outputs} == {preview, preview_peer}
+    assert private_record(preview, "grow-farm.plan").is_file()
+    farm_hashes = {p: digest(p) for p in farm_outputs}
+    assert set(run(*fill, "-r").stdout.splitlines()) == set(map(str, farm_outputs))
+    assert all(digest(p) == value for p, value in farm_hashes.items())
+    for path in farm_outputs:
+        verify(path)
+    print("PASS interrupted construction, directory fill, saved-plan resume and full proofs", flush=True)
+
+    # An interrupted initial publication must retain its random identity, and
+    # either member must locate the complete job without repeated keys/options.
+    farm = root / "saved farm"
+    farm.mkdir()
+    members = [farm / name for name in ("disk a", "disk b", "disk c")]
+    for directory in members:
+        directory.mkdir()
+    a, b, c = members
+    initial = ["fill", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 3,
+               "--max-groups", 2, "--farming-max-eligible-groups", 4, *construction,
+               "--construction", "incremental", "--destination-temp", "off", "--quiet", "--", a, b]
+    run(*initial, point="farm-plan-published", code=86)
+    # A compatible creating build is provenance. Establish that source before
+    # constructing files so their authoritative journals bind the same policy.
+    foreign_producer = "e" * 64
+    for directory in (a, b):
+        assert not private_record(directory, "grow-farm.progress").exists()
+        for name in ("grow-farm.plan", "grow-farm.plan.next"):
+            path = private_record(directory, name)
+            if path.exists():
+                path.write_bytes(rewrite_plan(path.read_bytes(), producer=foreign_producer))
+    resume = ["fill", "-r", "-d", "cpu", "-M", "512M", "-j", 2, "--compute", "off", "--quiet"]
+    recovered = run(*resume, b)
+    farm_paths = [Path(line) for line in recovered.stdout.splitlines()]
+    assert len(farm_paths) == 4 and {p.parent for p in farm_paths} == {a, b}
+    original_plan = private_record(a, "grow-farm.plan").read_bytes()
+    assert original_plan == private_record(b, "grow-farm.plan").read_bytes()
+    # The normal executable must still audit saved keys, identities and
+    # completed ordinary output files from this compatible source policy.
+    metadata = json.loads(run("plan", "--metadata-only", "--manifest", private_record(a, "grow-farm.plan"), "--json").stdout)
+    assert metadata["producer_build"] == foreign_producer and metadata["plan_compatible"]
+    legacy = root / "legacy foreign farm.plan"
+    legacy.write_bytes(rewrite_plan(original_plan, legacy=True))
+    legacy_before = snapshot(a), snapshot(b), legacy.read_bytes()
+    legacy_metadata = json.loads(run("plan", "--metadata-only", "--manifest", legacy, "--json").stdout)
+    assert legacy_metadata["schema_version"] == 5 and not legacy_metadata["plan_compatible"]
+    assert legacy_metadata["recovery"]["required_original_build"] == foreign_producer
+    assert not legacy_metadata["recovery"]["metadata_upgrade_review_supported"]
+    refused_legacy = json.loads(run("plan", "--manifest", legacy, "--json", code=2).stdout)
+    assert refused_legacy["metadata_only"] and refused_legacy["recovery"]["plan_requires_original_build"]
+    blocked_upgrade = root / "foreign legacy upgrade.plan"
+    run("plan", "--manifest", legacy, "--upgrade-job", "--save-plan", blocked_upgrade, "--json", code=2)
+    assert not blocked_upgrade.exists()
+    assert (snapshot(a), snapshot(b), legacy.read_bytes()) == legacy_before
+    def checksummed(rows):
+        body = b"".join(rows)
+        return body + hashlib.sha256(body).hexdigest().encode() + b"\n"
+
+    def quoted(value):
+        return b'"' + value.encode().replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
+
+    rows = farming_plan_rows(original_plan[:-65])
+    assert rows[8].split()[1] == b"1" and rows[13] == b"0\n"
+    no_metadata = list(rows)
+    no_metadata[8] = no_metadata[8].split()[0] + b" 0\n"
+    del no_metadata[9:14]
+    multiline = list(rows)
+    extra_assumption = 'line one\n0\nline two "quoted" and \\ slash'
+    count, _, assumptions = multiline[12].partition(b" ")
+    multiline[12] = (str(int(count) + 1).encode() + b" " + assumptions.removesuffix(b"\n") + b" " +
+                     quoted(extra_assumption) + b"\n")
+    for name, variant in (("without metadata", no_metadata), ("multiline metadata", multiline)):
+        variant_path = root / ("legacy " + name + ".plan")
+        variant_path.write_bytes(rewrite_plan(checksummed(variant), legacy=True))
+        inspected_variant = json.loads(run("plan", "--metadata-only", "--manifest", variant_path, "--json").stdout)
+        assert inspected_variant["schema_version"] == 5 and not inspected_variant["plan_compatible"]
+        if name == "without metadata":
+            assert inspected_variant["farming_profile"] is None
+        else:
+            assert inspected_variant["farming_profile"]["assumptions"][-1] == extra_assumption
+    scoped = list(rows)
+    scoped[13] = (b"1 18 2 0 " + quoted(scope["method"]) + b" " + str(scope["margin"]).encode() + b" " +
+                  quoted(scope["host_name"]) + b" " + quoted(scope["captured_at"]) + b"\n")
+    try:
+        rewrite_plan(checksummed(scoped), legacy=True)
+    except AssertionError as error:
+        assert "scoped calibration" in str(error)
+    else:
+        raise AssertionError("legacy fixture conversion discarded reader calibration scope")
+    unsupported = root / "unsupported model farm.plan"
+    unsupported.write_bytes(rewrite_plan(original_plan, model="unknown-farming-model"))
+    run("plan", "--metadata-only", "--manifest", unsupported, "--json", code=2)
+    for directory in (a, b):
+        assert not private_record(directory, "grow-farm.plan.next").exists()
+        if os.name != "nt":
+            assert private_record(directory, "grow-farm.plan").stat().st_mode & 0o777 == 0o600
+    # Rewriting only the producer makes the journal's policy digest foreign.
+    # Refuse that incoherent fixture without writes, then restore the exact
+    # original plans. Local seals are authoritative and must remain intact.
+    for directory in (a, b):
+        private_record(directory, "grow-farm.plan").write_bytes(rewrite_plan(original_plan, producer="f" * 64))
+    foreign_before = snapshot(a), snapshot(b)
+    foreign_progress = run(*resume, b, a, code=2)
+    assert "farming progress belongs to a foreign source policy" in foreign_progress.stderr
+    assert (snapshot(a), snapshot(b)) == foreign_before
+    for directory in (a, b):
+        private_record(directory, "grow-farm.plan").write_bytes(original_plan)
+    foreign_outputs = {path: digest(path) for path in farm_paths}
+    assert set(run(*resume, b, a).stdout.splitlines()) == set(map(str, farm_paths))
+    assert all(private_record(directory, "grow-farm.plan").read_bytes() == original_plan for directory in (a, b))
+    assert {path: digest(path) for path in farm_paths} == foreign_outputs
+    before = snapshot(a, observations=False), snapshot(b, observations=False)
+    assert set(run(*resume, "--manifest", private_record(b, "grow-farm.plan")).stdout.splitlines()) == set(map(str, farm_paths))
+    assert set(run(*resume, cwd=b).stdout.splitlines()) == set(map(str, farm_paths))
+    assert (snapshot(a, observations=False), snapshot(b, observations=False)) == before, "keyless recovery rewrote the saved job or completed plots"
+    before = snapshot(a), snapshot(b)
+    for path in farm_paths:
+        verify(path)
+    run(*resume, b, "-S", "cd" * 32, code=2)
+    assert (snapshot(a), snapshot(b)) == before
+    for changed in (["--max-total-members", 4], ["--max-groups", 3], ["--capacity-bytes", "96M"]):
+        run(*resume, b, *changed, code=2)
+        assert (snapshot(a), snapshot(b)) == before, "changed extent mutated the saved job"
+
+    candidates = json.loads(run("plan", "--json").stdout)
+    assert candidates["destination_candidates"] and isinstance(candidates["destinations"], list)
+    paths_file = farm / "destinations.txt"
+    paths_file.write_text(f"{b}\n{a}\n", encoding="utf-8")
+    selected = json.loads(run("plan", "--paths-from", paths_file, "--json").stdout)
+    streamed = json.loads(run("plan", "--paths0-from", "-", "--json", input=f"{a}\0{b}\0").stdout)
+    assert selected == streamed and len(selected["destinations"]) == 2
+    run("plan", "--paths-from", "-", input="", code=2)
+    excessive = run("plan", a, "--paths-from", "-", input=(str(b) + "\n") * 1024, code=2)
+    assert "too many destinations" in excessive.stderr
+    print("PASS private replicated jobs, path lists and keyless recovery from any member", flush=True)
+
+    # Publication precedes opening the compute connection. Preserve that saved
+    # owner namespace when recovery switches to a local producer.
+    owned, control = farm / "compute owner", farm / "owner control"
+    owned.mkdir()
+    control.mkdir()
+    owner = "farm-owner"
+    owned_options = [*keys, "-k", 18, "--group-members", 1, "--max-total-members", 1,
+                     "--max-groups", 1, *construction, "--quiet"]
+    run("fill", *owned_options, "-S", SEED, "--compute-broker", "127.0.0.1:1",
+        "--compute-owner-id", owner, "--compute-ca", farm / "unused-ca",
+        "--compute-cert", farm / "unused-cert", "--compute-key", farm / "unused-key",
+        owned, point="farm-plan-published", code=86)
+    owned_path = Path(run(*resume, owned).stdout.strip())
+    scoped_seed = hashlib.sha256(b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(SEED) + owner.encode()).hexdigest()
+    control_path = Path(run("fill", *owned_options, "--compute", "off", "-S", scoped_seed, control).stdout.strip())
+    assert digest(owned_path) == digest(control_path), "changing compute provider changed saved plot identities"
+    verify(owned_path)
+    print("PASS keyless local recovery preserves the saved compute owner namespace", flush=True)
+
+    offline = farm / "disk b offline"
+    b.rename(offline)
+    before_a = snapshot(a)
+    run(*resume, a, code=2)
+    assert snapshot(a) == before_a
+    available_before = snapshot(a, observations=False)
+    partial = run(*resume, "--allow-missing", a, code=4)
+    assert set(partial.stdout.splitlines()) == {str(p) for p in farm_paths if p.parent == a}
+    assert f"waiting for destination: {b}" in partial.stderr
+    assert snapshot(a, observations=False) == available_before
+    unavailable = json.loads(run("plan", "--json", a, code=2).stdout)
+    assert [d["available"] for d in unavailable["destinations"]] == [True, False]
+    # An empty directory at an absent mountpoint is not the saved volume.
+    b.mkdir()
+    run(*resume, a, code=2)
+    assert not list(b.iterdir())
+    foreign = b / "grow-farm.plan"
+    foreign.write_bytes(b"another job at the missing drive's mountpoint")
+    replaced = snapshot(b)
+    run(*resume, "--allow-missing", a, code=4)
+    assert snapshot(b) == replaced and snapshot(a, observations=False) == available_before
+    foreign.unlink()
+    b.rmdir()
+    offline.rename(b)
+    assert set(run(*resume, a).stdout.splitlines()) == set(map(str, farm_paths))
+    print("PASS unavailable members remain pending and replaced mountpoints receive no writes", flush=True)
+
+    # Expansion on shared storage also accounts for the existing family's
+    # workload. Completed fixed extents release their unused capacity quota.
+    original_hashes = {p: digest(p) for p in farm_paths}
+    before = tuple(snapshot(directory) for directory in members)
+    expansion_review = farm / "expansion.plan"
+    expansion = json.loads(run("plan", c, b, a, "--save-plan", expansion_review, "--json").stdout)
+    assert expansion["feasible"] and len(expansion["destinations"]) == 3
+    assert tuple(snapshot(directory) for directory in members) == before
+    run(*resume, a, c, code=2)
+    assert tuple(snapshot(directory) for directory in members) == before
+    assert SEED not in expansion_review.read_text(encoding="utf-8")
+    run("fill", "-F", expansion_review, "-d", "cpu", "-M", "512M", "-j", 2, "--quiet",
+        point="farm-plan-published:2", code=86)
+    assert all(digest(p) == value for p, value in original_hashes.items())
+    extended = run(*resume, c)
+    all_paths = [Path(line) for line in extended.stdout.splitlines()]
+    assert len(all_paths) == 6 and {p.parent for p in all_paths} == set(members)
+    assert all(digest(p) == value for p, value in original_hashes.items())
+    revised = private_record(c, "grow-farm.plan").read_bytes()
+    assert revised != original_plan and all(private_record(d, "grow-farm.plan").read_bytes() == revised for d in members)
+    identities = {(header(p)[0], header(p)[4], index) for p in all_paths for index in range(header(p)[3])}
+    assert len(identities) == sum(header(p)[3] for p in all_paths), "expansion reused an existing plot identity"
+    for path in all_paths:
+        if path.parent == c:
+            verify(path)
+    # Independent seals stay in local journals, so the original policy is
+    # still the expansion's exact parent after the added drive finishes.
+    original_revision = shlex.split(farming_plan_rows(original_plan[:-65])[5].decode("utf-8"))
+    expanded_revision = shlex.split(farming_plan_rows(revised[:-65])[5].decode("utf-8"))
+    assert int(expanded_revision[1]) == int(original_revision[1]) + 1
+    assert expanded_revision[2] == hashlib.sha256(original_plan[:-65]).hexdigest()
+    expanded_hashes = {path: digest(path) for path in all_paths}
+    private_record(b, "grow-farm.plan").write_bytes(original_plan)
+    assert set(run(*resume, b).stdout.splitlines()) == set(map(str, all_paths))
+    assert all(private_record(directory, "grow-farm.plan").read_bytes() == revised for directory in members)
+    assert {path: digest(path) for path in all_paths} == expanded_hashes
+
+    # Advance through a normal reviewed objective change under the same
+    # storage, membership and harvester limits. The original is now an actual
+    # non-parent ancestor; an active member cannot roll the current job back.
+    lineage_review = farm / "lineage.plan"
+    lineage_before = tuple(snapshot(directory) for directory in members)
+    lineage = json.loads(run("plan", c, "--farming-objective", "latency", "--save-plan", lineage_review, "--json").stdout)
+    assert lineage["feasible"] and lineage["objective"] == "latency"
+    assert tuple(snapshot(directory) for directory in members) == lineage_before
+    run("fill", "--from-plan", lineage_review, "--compute", "off", "-d", "cpu", "-M", "512M", "-j", 2, "--quiet")
+    newer = private_record(c, "grow-farm.plan").read_bytes()
+    newer_revision = shlex.split(farming_plan_rows(newer[:-65])[5].decode("utf-8"))
+    assert int(newer_revision[1]) == int(expanded_revision[1]) + 1
+    assert newer_revision[2] == hashlib.sha256(revised[:-65]).hexdigest()
+    assert all(private_record(directory, "grow-farm.plan").read_bytes() == newer for directory in members)
+    assert {path: digest(path) for path in all_paths} == expanded_hashes
+    revised = newer
+    private_record(b, "grow-farm.plan").write_bytes(original_plan)
+    ancestor_before = tuple(snapshot(directory) for directory in members)
+    run(*resume, b, code=2)
+    assert tuple(snapshot(directory) for directory in members) == ancestor_before
+    private_record(b, "grow-farm.plan").write_bytes(revised)
+    revision_before = tuple(snapshot(directory) for directory in members)
+    run("fill", "--from-plan", expansion_review, "-d", "cpu", "--quiet", code=2)
+    assert tuple(snapshot(directory) for directory in members) == revision_before
+    corrupt = bytearray(revised)
+    corrupt[-2] = ord("0") if corrupt[-2] != ord("0") else ord("1")
+    private_record(b, "grow-farm.plan").write_bytes(corrupt)
+    corrupt_before = tuple(snapshot(directory) for directory in members)
+    run(*resume, a, code=2)
+    assert tuple(snapshot(directory) for directory in members) == corrupt_before
+    private_record(b, "grow-farm.plan").write_bytes(revised)
+    print("PASS expansion preserves old plots, accounts for the whole farm and recovers partial publication", flush=True)
+
+    relocated = farm / "disk a moved"
+    a.rename(relocated)
+    run(*resume, b, code=2)
+    before = tuple(snapshot(directory) for directory in (relocated, b, c))
+    relocation_review = farm / "relocation.plan"
+    moving = json.loads(run("plan", "--relocate", "." + os.sep + a.name + os.sep, relocated.name,
+                            "--save-plan", relocation_review, "--json", cwd=farm).stdout)
+    assert moving["feasible"] and moving["destinations"][0]["directory"] == str(relocated)
+    assert tuple(snapshot(directory) for directory in (relocated, b, c)) == before
+    moved = run("fill", "--from-plan", relocation_review, "--compute", "off", "-d", "cpu", "-M", "512M", "--quiet")
+    moved_paths = [Path(line) for line in moved.stdout.splitlines()]
+    assert len(moved_paths) == 6 and all(p.exists() for p in moved_paths)
+    for path, value in original_hashes.items():
+        assert digest(relocated / path.name if path.parent == a else path) == value
+    assert private_record(relocated, "grow-farm.plan").read_bytes() == private_record(c, "grow-farm.plan").read_bytes()
+    run(*resume, c)
+    other_job = farm / "different job"
+    other_job.mkdir()
+    run("fill", *keys, "-k", 18, "--max-total-members", 1, "--max-groups", 1, *construction, "--quiet", other_job)
+    before = snapshot(relocated), snapshot(other_job)
+    run("plan", relocated, other_job, code=2)
+    assert (snapshot(relocated), snapshot(other_job)) == before
+    print("PASS explicit relocation and conflicting-job rejection", flush=True)
+
+    # A copied destination changes native identity. Its control intent and
+    # stopped owner must survive interruption while the approved move commits.
+    for index, point in enumerate(("farm-control-published", "farm-owner-handoff-heartbeat")):
+        run("pause", relocated, "--destination", relocated, "--quiet", "--config", profile_config)
+        copied = farm / ("copied native destination " + str(index))
+        source = farm / ("offline copy source " + str(index))
+        if os.name == "nt":
+            # Relocated job records retain their owner and protected ACLs.
+            result = subprocess.run(["robocopy", relocated, copied, "/E", "/COPY:DATSO", "/R:0", "/W:0"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            assert result.returncode == 1, (result.returncode, result.stdout)
+        else:
+            shutil.copytree(relocated, copied)
+        assert copied.stat().st_ino != relocated.stat().st_ino
+        relocated.rename(source)
+        source_snapshot = snapshot(source)
+        copied_hashes = {path.name: digest(path) for path in copied.glob("*.gplot")}
+        review_path = farm / ("native handoff " + str(index) + ".plan")
+        before = tuple(snapshot(directory) for directory in (copied, b, c))
+        review = json.loads(run("plan", "--relocate", relocated, copied, "--save-plan", review_path, "--json").stdout)
+        assert review["feasible"] and tuple(snapshot(directory) for directory in (copied, b, c)) == before
+        run("fill", "--from-plan", review_path, "--compute", "off", *construction, "--quiet", point=point, code=86)
+        pending_before = tuple(snapshot(directory) for directory in (copied, b, c))
+        pending = json.loads(run("status", copied, "--json", code=(0, 2)).stdout)
+        assert tuple(snapshot(directory) for directory in (copied, b, c)) == pending_before
+        assert pending["update_status"] != "unavailable", pending
+        run(*resume, copied)
+        status = json.loads(run("status", copied, "--inspect", "--json").stdout)
+        moved = next(item for item in status["destinations"] if item["directory"] == str(copied))
+        assert moved["control"] == "paused" and moved["owner"]["status"] == "stopped"
+        assert not moved["owner"]["lock_held"] and not moved["owner"]["local_process_proven"]
+        assert {path.name: digest(path) for path in copied.glob("*.gplot")} == copied_hashes
+        assert snapshot(source) == source_snapshot, "native handoff changed the offline source copy"
+        run("resume", copied, "--destination", copied, "--policy-only", "--quiet")
+        status = json.loads(run("status", copied, "--json").stdout)
+        moved = next(item for item in status["destinations"] if item["directory"] == str(copied))
+        assert moved["control"] == "active"
+        verify(next(copied.glob("*.gplot")))
+        relocated = copied
+    print("PASS interrupted native copies preserve controls, owner observations and plot proofs", flush=True)
+
+    # An offline member cannot commit an incomplete preparation. Once the
+    # grants are published, its peer may finish only its saved assignments
+    # while retaining the exact global policy until both members return.
+    for point in ("farm-plan-before-publication", "farm-plan-all-staged", "initialized"):
+        interrupted = farm / point
+        interrupted.mkdir()
+        left, right = interrupted / "left", interrupted / "right"
+        left.mkdir()
+        right.mkdir()
+        run("fill", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 1,
+            "--max-groups", 1, *construction, "--construction", "incremental", "--quiet", left, right,
+            point=point, code=86)
+        if point == "farm-plan-before-publication":
+            # The controller failpoint follows joined staging. Remove one
+            # copy to retain recovery coverage for a partially staged job.
+            assert private_record(left, "grow-farm.plan.next").read_bytes() == private_record(right, "grow-farm.plan.next").read_bytes()
+            private_record(right, "grow-farm.plan.next").unlink()
+        pending = interrupted / "offline"
+        right.rename(pending)
+        before = snapshot(left)
+        available_hashes = {}
+        if point != "initialized":
+            run(*resume, "--allow-missing", left, code=2)
+            assert snapshot(left) == before
+        else:
+            saved_plan = private_record(left, "grow-farm.plan").read_bytes()
+            offline_before = snapshot(pending)
+            available = run(*resume, "--allow-missing", left, code=4)
+            available_paths = [Path(line) for line in available.stdout.splitlines()]
+            assert len(available_paths) == 1 and available_paths[0].parent == left and header(available_paths[0])[3] == 1
+            assert sorted(left.glob("*.gplot")) == available_paths and not right.exists()
+            assert f"waiting for destination: {right}" in available.stderr
+            assert private_record(left, "grow-farm.plan").read_bytes() == saved_plan
+            assert not private_record(left, "grow-farm.plan.next").exists()
+            assert snapshot(pending) == offline_before, "partial recovery changed an unavailable member"
+            available_hashes = {path: digest(path) for path in available_paths}
+        pending.rename(right)
+        if point == "farm-plan-before-publication":
+            run(*resume, right, code=2)  # This member has no recovery copy.
+        finished = run(*resume, left if point == "farm-plan-before-publication" else right)
+        paths = [Path(line) for line in finished.stdout.splitlines()]
+        assert len(paths) == 2 and all(header(path)[3] == 1 for path in paths)
+        assert private_record(left, "grow-farm.plan").read_bytes() == private_record(right, "grow-farm.plan").read_bytes()
+        assert not private_record(left, "grow-farm.plan.next").exists() and not private_record(right, "grow-farm.plan.next").exists()
+        assert all(digest(path) == value for path, value in available_hashes.items()), "returning member changed healthy completed output"
+        if point == "initialized":
+            for path in paths:
+                verify(path)
+        if point == "farm-plan-before-publication":
+            # Completed jobs from the top-level layout keep that layout even
+            # when an empty private metadata directory is already present.
+            private_record(left, "grow-farm.plan").rename(left / "grow-farm.plan")
+            mixed = snapshot(left), snapshot(right)
+            refused = run(*resume, left, code=2)
+            assert "conflicting metadata layouts" in refused.stdout + refused.stderr
+            assert (snapshot(left), snapshot(right)) == mixed, "mixed layouts changed a completed job"
+            private_record(right, "grow-farm.plan").rename(right / "grow-farm.plan")
+            legacy_before = snapshot(left, observations=False), snapshot(right, observations=False)
+            assert set(run(*resume, right).stdout.splitlines()) == set(map(str, paths))
+            assert (snapshot(left, observations=False), snapshot(right, observations=False)) == legacy_before, "legacy completed recovery moved or rewrote records"
+            private_record(left, "grow-farm.plan").write_bytes((left / "grow-farm.plan").read_bytes())
+            conflict = snapshot(left), snapshot(right)
+            for operation in (("plan", left, "--json"), (*resume, left)):
+                refused = run(*operation, code=2)
+                assert "both legacy and private farming metadata" in refused.stdout + refused.stderr
+            assert (snapshot(left), snapshot(right)) == conflict, "conflicting private/top-level records changed the job"
+            private_record(left, "grow-farm.plan").unlink()
+    print("PASS staged-job recovery and unfinished partial recovery preserve the saved extent", flush=True)
+    if suite == "all":
+        check_farm(run, command, verify, root)
+
+
+def replot_command(binary, name, *args):
+    options = list(map(str, args))
+    # Standalone inventory and live status both start the Python RPC reader.
+    # Construction has its own reviewed grants and default-limit scenarios.
+    if ("--inventory" in options or "--live" in options) and "-M" not in options and "--max-host-ram" not in options:
+        options.extend(["-M", "2G"])
+    return [str(binary), name, "--config", os.devnull, *options]
+
+
+def check_farm_exports(run, root):
+    area = root / "public exports"
+    source, other = area / "source", area / "other farm"
+    source.mkdir(parents=True)
+    private = other / ".xchplot2"
+    private.mkdir(mode=0o700, parents=True)
+    old = other / "user profile.json"
+    old.write_bytes(b"existing user profile")
+    before = snapshot(other)
+    survey = area / "survey.plan"
+    for args in (("plan", source, "--save-plan", private / "grow-farm.plan.next"),
+                 ("plan", source, "--save-plan", source / "grow-replot.review"),
+                 ("plan", "--inventory", source, "--save-plan", other / "grow-replot.plan"),
+                 ("plan", "--inventory", source, "--save-profile", private / "setup.json", "--save-plan", survey),
+                 ("plan", "--save-profile", other / "grow-farm.plan.next"),
+                 ("plan", source, "--replot", "--save-profile", other / "grow-replot.review"),
+                 ("plan", source, "--replot", "--save-plan", private / "unused.plan")):
+        refused = run(*args, code=2)
+        assert "reserved" in refused.stderr and snapshot(other) == before
+        assert not survey.exists() and not list(source.iterdir())
+    run("plan", "--save-profile", old, "--compute", "off", code=2)
+    assert snapshot(other) == before
+    run("plan", "--inventory", source, "--save-plan", survey, "--quiet")
+    assert json.loads(survey.read_text(encoding="utf-8"))["complete"] and not list(source.iterdir())
+
+
+def check_existing_group_registry(run, directory, legacy, executable, profile, options):
+    area = directory / "existing group registry"
+    parent, child = area / "plots", area / "plots" / "legacy plots"
+    output, producer, reader = area / "destination", area / "producer", area / "reader"
+    child.mkdir(parents=True)
+    output.mkdir()
+    producer.mkdir()
+    (reader / "config").mkdir(parents=True)
+    (reader / "config/config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n" +
+        "".join("  - " + json.dumps(str(path)) + "\n" for path in (parent, child)), encoding="utf-8")
+    adapter = ["--chia-root", reader, "--chia-executable", executable]
+    keys = ["-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+    run("fill", producer, *keys, *options, "--collection", 7, "--group-members", 2, "--max-total-members", 2, "--quiet")
+    existing = parent / "existing.gplot"
+    shutil.copy(next(producer.glob("*.gplot")), existing)
+    assert header(existing)[3:5] == (2, 7)
+    source = child / "legacy.plot"
+    source.write_bytes(legacy)
+    originals = snapshot(parent)
+    def flags(**values):
+        (reader / "fixture.json").write_text(json.dumps({"roots": list(map(str, (parent, child, output))), **values}), encoding="utf-8")
+    flags()
+    detected_file = area / "observed profile.json"
+    run("plan", "--harvester", "local", *adapter, "--save-profile", detected_file, "--quiet")
+    detected = json.loads(detected_file.read_text(encoding="utf-8"))
+    assert detected["inventory_available"] and detected["inventory_v1_files"] == 1
+    assert detected["inventory_v2_files"] == 1 and detected["inventory_v2_members"] == 2
+    inventory = area / "saved.inventory"
+    for roots in ((parent, child), (child, parent), ("--discover-farm", parent)):
+        catalog = json.loads(run("plan", "--inventory", *roots, *adapter, "--json").stdout)
+        entries = {(Path(catalog["roots"][p["root"]]["path"]), p["relative_path"]): p for p in catalog["plots"]}
+        assert set(entries) == {(parent, existing.name), (child, source.name)} and len(catalog["plots"]) == 2
+        assert entries[parent, existing.name]["members"] == 2 and entries[parent, existing.name]["collection"] == 7
+        assert all(p.get("alias_of") is None for p in catalog["plots"])
+    run("plan", "--inventory", parent, child, *adapter, "--save-plan", inventory)
+    local_profile = area / "profile.json"
+    declared = json.loads(json.dumps(profile))
+    template = declared["farm_resources"]["workloads"][0]
+    declared["farm_resources"]["workloads"] = [
+        {**template, "id": workload["id"], "plot_count": workload["plot_count"], "format": workload["format"]}
+        for workload in catalog["farm_resources"]["workloads"]]
+    local_profile.write_text(json.dumps(declared), encoding="utf-8")
+    selectors = ["--replot", inventory, "--harvester", local_profile, *adapter, *options, "--reclaim-before-bytes", 0]
+    excluded = run("plan", parent, *selectors, "--replot-exclude-root", child, code=2)
+    assert "no supported PoS1 retirement candidates" in excluded.stderr
+    included = json.loads(run("plan", parent, *selectors, "--replot-source-root", child, "--json").stdout)
+    assert included["feasible"] and included["selected_source_files"] == 1 and included["protected_inventory_entries"] == 1
+    for packed, field, reported, expected in ((False, "group_size", 1, 2), (False, "meta_group", 6, 7),
+                                             (True, "collection", 6, 7)):
+        flags(packed_plots=packed, reported_groups={str(existing): {field: reported}})
+        rejected = area / "unconfirmed.inventory"
+        for command in (("plan", "--inventory", parent, child, *adapter, "--save-plan", rejected),
+                        ("plan", parent, *selectors, "--save-plan", rejected)):
+            stale = run(*command, code=2)
+            assert str(existing) in stale.stderr and "plot_manager_v2.dat" in stale.stderr
+            assert f"reader reported {field}={reported}" in stale.stderr and f"header records {expected}" in stale.stderr
+            assert not rejected.exists() and snapshot(parent) == originals
+    flags()
+    run("fill", output, *selectors, *keys, point="replot-controller-authority-durable", code=86)
+    saved = private_record(output, "grow-replot.review")
+    raw_before = digest(saved)
+    control_path = private_record(output, "grow-farm.plan.next")
+    refused = run("plan", "--revalidate", "--from-plan", saved, "--harvester", local_profile, *adapter, *options,
+                  "--save-plan", control_path, code=2)
+    assert "reserved" in refused.stderr and not control_path.exists() and digest(saved) == raw_before
+    missing_reader = area / "missing reader"
+    for override in (("--chia-executable", missing_reader), ("--farm-adapter", "gigahorse")):
+        direct = run("fill", output, *override, *options, code=2)
+        explicit = run("fill", "--from-plan", saved, *override, *options, code=2)
+        assert direct.stderr == explicit.stderr and "requires inventory" not in direct.stderr
+        if override[0] == "--chia-executable":
+            assert str(missing_reader) in direct.stderr
+        assert digest(saved) == raw_before and snapshot(parent) == originals
+    flags(reported_groups={str(existing): {"group_size": 1}})
+    successor = area / "unconfirmed successor.plan"
+    for command in (("fill", output, "--harvester", local_profile, "--farm-adapter", "chia", *adapter,
+                     "--farm-adapter-timeout-ms", 120000, *options),
+                    ("plan", "--revalidate", "--from-plan", saved, "--harvester", local_profile, *adapter, *options,
+                     "--save-plan", successor)):
+        stale = run(*command, code=2)
+        assert str(existing) in stale.stderr and "plot_manager_v2.dat" in stale.stderr
+        assert not successor.exists() and snapshot(parent) == originals and digest(saved) == raw_before
+    flags()
+    run("fill", output, "--harvester", local_profile, "--farm-adapter", "chia", *adapter,
+        "--farm-adapter-timeout-ms", 120000, *options)
+    assert not source.exists() and digest(existing) == originals[existing.name][-1]
+    for selector in ((producer,), (output,)):
+        refused = run("fill", *selector, "--farm-adapter-timeout-ms", 120000, *options, code=2)
+        assert "requires inventory" in refused.stderr
+
+
+def check_mount_boundaries(binary, directory, options):
+    # Called in a private Linux mount namespace. The reviewed source and all
+    # mountpoints belong to this test's temporary fixture.
+    def run(*args, code=0):
+        result = subprocess.run(replot_command(binary, "plan", *args, "--json"),
+                                capture_output=True, text=True, timeout=180)
+        assert result.returncode == code, (args, result.stdout, result.stderr)
+        return result
+
+    farm = directory / "old and new plots"
+    output = directory / "mount output"
+    alias = directory / "mounted source alias"
+    child = farm / "mounted child"
+    descendant = child / "protected subdirectory"
+    for path in (output, alias, child):
+        path.mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=4m", "tmpfs", child], check=True)
+    descendant.mkdir()
+    marker = descendant / "keep"
+    marker.touch()
+    adapter = ["--chia-root", directory / "reader", "--chia-executable", directory / "chia-fixture"]
+    capture = ["--inventory", *adapter]
+    assert "separate explicit roots" in run(*capture, farm, code=2).stderr
+    unknown = run(farm, "--replot", directory / "inventory.plan", "--harvester", directory / "mixed farm.json",
+                  *adapter, *options, code=2)
+    assert "separate explicit roots" in unknown.stderr
+    inventory = directory / "mounted child.inventory"
+    for roots in ((child, farm), (farm, child)):
+        catalog = json.loads(run(*capture, *roots).stdout)
+        assert catalog["network"]["available"]
+        assert {(Path(catalog["roots"][p["root"]]["path"]), p["relative_path"]) for p in catalog["plots"]} == {
+            (farm, "legacy.plot"), (child, "protected subdirectory/keep")}
+    marker.unlink()
+    run(*capture, farm, child, "--save-plan", inventory)
+
+    # An alias of the only retirement candidate's parent must also exclude
+    # the candidate under its original spelling, without removing inventory.
+    subprocess.run(["mount", "--bind", farm, alias], check=True)
+    excluded = run(output, "--replot", inventory, "--harvester", directory / "mixed farm.json",
+                   *adapter, *options, "--exclude-destination", alias, code=2)
+    assert "no supported PoS1 retirement candidates" in excluded.stderr
+    # The destination coverage recheck must delegate the child even though
+    # this replot invocation selects only the parent as an output directory.
+    covered = run(farm, "--replot", inventory, "--harvester", directory / "mixed farm.json",
+                  *adapter, *options, "--replot-exclude-root", farm, code=2)
+    assert "no supported PoS1 retirement candidates" in covered.stderr
+    subprocess.run(["umount", alias], check=True)
+    subprocess.run(["mount", "--bind", descendant, alias], check=True)
+    kept = json.loads(run(alias, output, "-k", "18", "--max-total-members", "1", "--capacity-bytes", "32M",
+                          "--exclude-destination", farm).stdout)
+    assert [item["directory"] for item in kept["destinations"]] == [str(output)]
+    subprocess.run(["umount", alias], check=True)
+    subprocess.run(["umount", child], check=True)
+    marker = child / "same-volume"
+    marker.touch()
+    subprocess.run(["mount", "--bind", child, alias], check=True)
+    for roots in ((farm, alias), (alias, farm)):
+        catalog = json.loads(run("--inventory", *roots).stdout)
+        copies = [plot for plot in catalog["plots"] if plot["relative_path"].endswith(marker.name)]
+        assert len(copies) == 2 and all(plot["status"] == "protected" for plot in copies)
+        assert sum(plot["alias_of"] is not None for plot in copies) == 1
+    subprocess.run(["umount", alias], check=True)
+    marker.unlink()
+
+
+def check_replot(binary, root, reference=None):
+    # Protocol fixtures exercise our gates and recovery, not third-party
+    # harvester qualification or measured coexistence on a real farm.
+    directory = root / "migration"
+    directory.mkdir()
+    counter = 0
+    sync_probe = runpy.run_path(str(Path(__file__).with_name("recovery.py")))["publication_sync_environment"](directory)
+
+    def command(*args):
+        return replot_command(binary, *args)
+
+    def run(*args, code=0, point=None, sync_fault=None, sync_absent=False):
+        nonlocal counter
+        env = dict(os.environ)
+        env.pop("XCHPLOT2_GROW_FAILPOINT", None)
+        if point:
+            env["XCHPLOT2_GROW_FAILPOINT"] = point
+        if sync_fault:
+            parent, plot = sync_fault
+            env.update(sync_probe, SYNC_DIRECTORY=str(parent), SYNC_PLOT=str(plot), SYNC_FAIL="1")
+            if sync_absent:
+                env["SYNC_ABSENT"] = "1"
+        result = subprocess.run(command(*args),
+                                capture_output=True, text=True, encoding="utf-8", env=env, timeout=180)
+        counter += 1
+        (directory / f"{counter:03d}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        assert SEED not in result.stdout + result.stderr, "migration diagnostics exposed the private seed"
+        assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
+        return result
+
+    def wait_for_service(*args):
+        nonlocal counter
+        counter += 1
+        log = directory / f"{counter:03d}.log"
+        env = dict(os.environ)
+        env.pop("XCHPLOT2_GROW_FAILPOINT", None)
+        with log.open("w", encoding="utf-8") as output:
+            process = subprocess.Popen(command(*args), stdout=output, stderr=output, env=env,
+                                       creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+            try:
+                until = time.monotonic() + 60
+                while time.monotonic() < until:
+                    text = log.read_text(encoding="utf-8")
+                    assert process.poll() is None, text
+                    if "waiting for farming services" in text:
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError(("service outage did not enter retry", text))
+                process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                assert process.wait(timeout=30) != 0
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=30)
+        assert SEED not in log.read_text(encoding="utf-8")
+
+    # The caller's large memory grant must survive public serialization too.
+    large_root = directory / "large inventory"
+    large_root.mkdir()
+    # Long names keep the plan above 16 MiB even when the filesystem omits export handles.
+    for index in range(18000):
+        (large_root / f"entry-{index:0128d}").touch()
+    large_before = snapshot(large_root)
+    large_file = directory / "large inventory.plan"
+    large = run("plan", "--inventory", large_root, "-M", "16G", "--save-plan", large_file, "--json")
+    large_catalog = json.loads(large.stdout)
+    assert len(large_catalog["plots"]) == 18000, len(large_catalog["plots"])
+    saved_bytes = large_file.stat().st_size
+    assert saved_bytes > 16 * 1024 * 1024, saved_bytes
+    assert snapshot(large_root) == large_before, "large inventory serialization changed its source entries"
+
+    def private_replot_farm(path):
+        return shlex.split(path.read_bytes()[:-65].decode("utf-8"))[8].encode("utf-8")
+
+    def saved_replacement_authority(path, phase=None):
+        record = path.read_bytes()
+        body = record[:-65]
+        assert record[-65:] == hashlib.sha256(body).hexdigest().encode() + b"\n"
+        rows = farming_plan_rows(body)
+        if phase is not None:
+            assert rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n",
+                               b"ordinary-group-replot-journal-v3\n", b"ordinary-group-replot-journal-v4\n",
+                               b"ordinary-group-replot-journal-v5\n", b"ordinary-group-replot-journal-v6\n",
+                               b"ordinary-group-replot-journal-v7\n", b"ordinary-group-replot-journal-v8\n",
+                               b"ordinary-group-replot-journal-v9\n")
+            if rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n"):
+                return "stamp"
+            identities = dict(zip(("verified_stage", "published", "ready"), rows[8:11]))
+            identity = identities[phase]
+        else:
+            assert rows[0] in (b"ordinary-group-replot-receipt-v1\n", b"ordinary-group-replot-receipt-v2\n",
+                               b"ordinary-group-replot-receipt-v3\n", b"ordinary-group-replot-receipt-v4\n")
+            if rows[0] == b"ordinary-group-replot-receipt-v1\n":
+                return "stamp"
+            identity = rows[3]
+        scheme, filesystem, handle_type, object_id = shlex.split(identity.decode("utf-8"))
+        assert scheme in ("0", "1", "2")
+        if phase is None:
+            assert (scheme != "0") == durable_root, "receipt does not match the fixture filesystem's identity support"
+        return "stamp" if scheme == "0" else "owner"
+
+    farm = directory / "old and new plots"
+    farm.mkdir()
+    reader = directory / "reader"
+    (reader / "config").mkdir(parents=True)
+    (reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n  - " +
+                                                  json.dumps(str(farm)) + "\n", encoding="utf-8")
+    executable = directory / "chia-fixture"
+    executable.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
+                          shlex.quote(str(Path(__file__).resolve())) + ' --replot-rpc-fixture "$@"\n', encoding="utf-8")
+    executable.chmod(0o700)
+    fixture = {"roots": [str(farm)]}
+
+    def flags(**values):
+        (reader / "fixture.json").write_text(json.dumps({**fixture, **values}), encoding="utf-8")
+
+    flags()
+    source = farm / "legacy.plot"
+    plot_id = hashlib.sha256(bytes.fromhex(POOL + FARMER)).digest()
+    legacy = (b"Proof of Space Plot" + plot_id + bytes([18]) + struct.pack(">H", 4) + b"v1.0" +
+              struct.pack(">H", 112) + bytes.fromhex(POOL + FARMER + "9a" * 32))
+    first_table = len(legacy) + 80
+    legacy += b"".join(struct.pack(">Q", first_table + 8 * i) for i in range(10)) + bytes(128)
+    source.write_bytes(legacy)
+    source_hash = digest(source)
+    adapter = ["--chia-root", reader, "--chia-executable", executable]
+    inventory_file = directory / "inventory.plan"
+    catalog = json.loads(run("plan", "--inventory", farm, *adapter, "--save-plan", inventory_file, "--json").stdout)
+    assert catalog["network"]["available"] and len(catalog["plots"]) == 1
+    # The test creates all source, destination and scratch directories on the same filesystem.
+    durable_root = "durable_identity" in catalog["roots"][0]
+    assert catalog["plots"][0]["header_validated"] and catalog["plots"][0]["plot_id"] == plot_id.hex()
+    inventory_before = snapshot(farm)
+    run("plan", "--inventory", farm, *adapter, "--farm-adapter-timeout-ms", 1, "--json", code=2)
+    assert snapshot(farm) == inventory_before, "expired adapter inventory capture changed its source"
+    assert snapshot(farm) == inventory_before and digest(source) == source_hash
+
+    profile_file = directory / "mixed farm.json"
+    ordinary_reader_file = directory / "ordinary reader profile.json"
+    profile = json.loads(run("plan", "--farming-cores", 1, "--farming-memory-bytes", "256M",
+                             "--save-profile", ordinary_reader_file, "--json").stdout)["farming_profile"]
+    resources = catalog["farm_resources"]
+    mib, ram = 1024 * 1024, 2 * 1024 * 1024 * 1024
+    phase_cpu = min(2, len(os.sched_getaffinity(0)))
+    cpu = next(r["id"] for r in resources["resources"] if r["kind"] == "cpu")
+    memory = next(r["id"] for r in resources["resources"] if r["kind"] == "host_memory")
+    disks = [r["id"] for r in resources["resources"] if r["kind"] == "storage"]
+    for resource in resources["resources"]:
+        resource.update(capacity=4 * ram if resource["kind"] == "host_memory" else phase_cpu if resource["kind"] == "cpu" else 1,
+                        capacity_known=True, conditional_shared=resource["kind"] != "host_memory")
+    resources.update(source="synthetic-protocol-fixture", producer="group-cli.py",
+                     gate={"max_age_ms": 5000, "recovery_hold_ms": 0, "recovery_samples": 1,
+                           "max_cpu_busy_permille": 950})
+    for workload in resources["workloads"]:
+        workload.update(format="chiapos-v1", decoder="fixture-reader", decoder_version="fixture-chia-v2",
+                        backend="cpu", pool_difficulty="fixture", source="synthetic-protocol-fixture",
+                        cost="serialized", bounded=True, scope_complete=True, quality_burst=1, proof_burst=1,
+                        future_quality_burst=2, future_proof_burst=2, period_us=100000000, deadline_us=60000000,
+                        uses=[{"resource": resource, "required_units": 1, "quality_us": 100, "proof_us": 100,
+                               "blocking_us": 100} for resource in [cpu, *disks]] +
+                             [{"resource": memory, "resident_units": mib, "transient_units": mib}])
+
+    def demands(bytes_, cpu_lanes=1):
+        return [{"resource": resource, "required_units": cpu_lanes if resource == cpu else 1, "work_us": 100, "blocking_us": 100,
+                 "period_us": 100000000, "deadline_us": 60000000, "bounded": True} for resource in [cpu, *disks]] + [
+                    {"resource": memory, "transient_units": bytes_, "bounded": True}]
+
+    resources["native"] = {"bounded": True, "scope_complete": True, "covers_future_filter": True,
+                           "phase_totals_include_controller": True, "host": catalog["host"], "k": 18, "strength": 2,
+                           "reader": "stateless", "backend": "cpu", "engine": "incremental",
+                           "max_ram_bytes": ram, "max_cpu_threads": 1, "max_batch_members": 1, "max_group_members": 1,
+                           "max_construction_us": 120000000, "max_verification_us": 120000000,
+                           "verification_cpu_threads": 1, "output_resources": disks, "scratch_resources": [],
+                           "source_resources": disks, "construction": demands(ram + 64 * mib, phase_cpu),
+                           "verification": demands(ram + 64 * mib, phase_cpu), "supervision": demands(ram, phase_cpu),
+                           "cohorts": [{"max_members": 2, "new_farming": demands(mib), "proof_reserve": demands(mib)}]}
+    profile["farm_resources"] = resources
+    profile_file.write_text(json.dumps(profile), encoding="utf-8")
+    options = ["-k", 18, "--group-members", 1, "--max-total-members", 1, "--max-groups", 1,
+               "--workers", 1, "--batch-members", 1, "--construction", "incremental", "--destination-temp", "off",
+               "--devices", "cpu", "--compute", "off", "-M", ram, "--headroom-bytes", 0,
+               "--capacity-bytes", ram + 256 * mib, "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    check_existing_group_registry(run, directory, legacy, executable, profile, options)
+    # A fresh job needs no hand-written resource graph. Public preview remains
+    # read-only; automatic limits do not promote foreign costs to known bounds.
+    automatic = directory / "automatic fill"
+    if shutil.which("unshare") and shutil.which("mount") and shutil.which("umount"):
+        namespace = ["unshare", "--user", "--map-root-user", "--mount"]
+        if subprocess.run([*namespace, "true"], capture_output=True).returncode == 0:
+            subprocess.run([*namespace, sys.executable, __file__, "--mount-fixture", binary, directory, *map(str, options)],
+                           check=True)
+            # The mount vanished on namespace exit. Return the source tree
+            # to its initial state for the rest of the migration scenarios.
+            (farm / "mounted child").rmdir()
+    automatic.mkdir()
+    (automatic / "legacy.plot").write_bytes(legacy)
+    automatic_reader = directory / "automatic reader"
+    (automatic_reader / "config").mkdir(parents=True)
+    (automatic_reader / "config/config.yaml").write_text(
+        "self_hostname: localhost\nfull_node:\n  exempt_peer_networks: [\"fe80::/10\", 2606:4700:4700::64/128]\n"
+        "harvester:\n  farmer_peers:\n  - host: 2001:db8::1\n    port: 8447\n  num_threads: 1\n  plot_directories:\n  - " +
+        json.dumps(str(automatic)) + "\n  logging:\n    log_filename: log/debug.log\n", encoding="utf-8")
+    (automatic_reader / "fixture.json").write_text(json.dumps({"roots": [str(automatic)]}), encoding="utf-8")
+    (automatic_reader / "log").mkdir()
+    reader_log = automatic_reader / "log/debug.log"
+    reader_log.touch()
+    automatic_args = [automatic, "--replot", "--chia-root", automatic_reader, "--chia-executable", executable,
+                      *options, "--group-members", 8, "--max-total-members", 8]
+    before = snapshot(farm), snapshot(automatic)
+    automatic_preview = json.loads(run("plan", *automatic_args, "--json").stdout)
+    assert automatic_preview["feasible"] and automatic_preview["resource_policy"] == "adaptive", automatic_preview
+    assert (snapshot(farm), snapshot(automatic)) == before
+    automatic_profile_file = directory / "automatic profile.json"
+    automatic_setup = json.loads(run("plan", *automatic_args, "--save-profile", automatic_profile_file, "--json").stdout)
+    automatic_profile = json.loads(automatic_profile_file.read_text(encoding="utf-8"))
+    assert automatic_profile["farm_resources"]["schema"] == 2
+    assert automatic_profile["farm_resources"]["policy"] == "adaptive"
+    assert all(not workload["bounded"] and workload["cost"] == "unknown"
+               for workload in automatic_profile["farm_resources"]["workloads"])
+    assert not automatic_setup["resource_preparation"]["missing"], automatic_setup["resource_preparation"]
+    run("fill", *automatic_args, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="replot-job-prepared", code=86)
+    prepared_automatic = private_record(automatic, "grow-replot.review").read_bytes()
+    health_log = directory / "automatic-health.log"
+    with health_log.open("w", encoding="utf-8") as output:
+        process = subprocess.Popen(command("fill", automatic), stdout=output, stderr=output)
+        try:
+            until = time.monotonic() + 120
+            while time.monotonic() < until:
+                text = health_log.read_text(encoding="utf-8")
+                assert process.poll() is None, text
+                with reader_log.open("a", encoding="utf-8") as native_log:
+                    native_log.write(time.strftime("%Y-%m-%dT%H:%M:%S") +
+                                     ".000 harvester harvester.harvester: INFO 1 plots were eligible for farming. Time: 120.0 s.\n")
+                if "protected construction drained" in text and "degraded-farming-response" in text:
+                    break
+                time.sleep(0.05)
+            else:
+                raise AssertionError(("slow farming observations did not pause construction", text))
+            try:
+                status = process.wait(timeout=180)
+            except subprocess.TimeoutExpired as error:
+                raise AssertionError("protected migration did not finish after the slow observation:\n" +
+                                     health_log.read_text(encoding="utf-8")) from error
+            assert status == 0, health_log.read_text(encoding="utf-8")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+    health = health_log.read_text(encoding="utf-8")
+    assert "migration resource admission resumed" in health and SEED not in health, health
+    assert private_record(automatic, "grow-replot.review").read_bytes() == prepared_automatic
+    assert not (automatic / "legacy.plot").exists() and digest(source) == source_hash
+    automatic_output, = automatic.glob("*.gplot")
+    run("verify", automatic_output, "--full", "--trials", 100)
+    flags()
+    print("PASS automatic migration limits, live farming pause/recovery, private resume and full proofs", flush=True)
+    # The normal fill command owns inventory, private preparation and resume.
+    # Configuration discovery is additive; exclusions still count as active
+    # farm scope but never receive output, temporary files or source deletion.
+    direct = directory / "direct fill O'Brien[2026]"
+    excluded = directory / "excluded café 🌱"
+    direct.mkdir()
+    excluded.mkdir()
+    (direct / "legacy.plot").write_bytes(legacy)
+    (excluded / "keep.txt").write_text("excluded directory remains unchanged", encoding="utf-8")
+    extra_config = directory / "other farmer.yaml"
+    escaped = json.dumps(str(excluded), ensure_ascii=False).replace("é", r"\xE9").replace("🌱", r"\U0001F331")
+    extra_config.write_text(f"harvester:\n  plot_directories:\n  - {direct}\n  - {escaped}\n", encoding="utf-8")
+    flags(roots=[str(farm), str(direct), str(excluded)])
+    direct_profile = json.loads(json.dumps(profile))
+    direct_catalog = json.loads(run("plan", "--inventory", farm, "--farm-config", extra_config, *adapter, "--json").stdout)
+    assert {Path(entry["path"]) for entry in direct_catalog["roots"]} == {farm, direct, excluded}
+    direct_profile["farm_resources"]["workloads"] = [
+        {**resources["workloads"][0], "id": workload["id"], "plot_count": workload["plot_count"]}
+        for workload in direct_catalog["farm_resources"]["workloads"]]
+    direct_profile_file = directory / "direct farm.json"
+    direct_profile_file.write_text(json.dumps(direct_profile), encoding="utf-8")
+    direct_args = [direct, "--replot", "--farm-config", extra_config, "--exclude-destination", farm, excluded,
+                   "--harvester", direct_profile_file, *adapter, *options, "--max-groups", 2, "--max-total-members", 2]
+    unchanged = snapshot(farm), snapshot(direct), snapshot(excluded)
+    preview = json.loads(run("plan", *direct_args, "--json").stdout)
+    assert preview["feasible"] and preview["farming_confirmation"] == "directory"
+    assert preview["selected_source_files"] == 1 and preview["protected_inventory_entries"] == 2
+    assert preview["reclaim_before_bytes"] == catalog["plots"][0]["identity"]["allocated_bytes"]
+    dry = json.loads(run("fill", *direct_args, "--plan-only", "--json").stdout)
+    assert dry["feasible"] and dry["selected_source_files"] == preview["selected_source_files"]
+    direct_setup = json.loads(run("plan", *direct_args, "--save-profile", directory / "direct setup.json", "--json").stdout)
+    guided_command = shlex.split(direct_setup["next_command"])[1:]
+    assert "" not in guided_command and "--replot" in guided_command and "--exclude-destination" in guided_command
+    guided_command[guided_command.index("--save-plan") + 1] = str(directory / "direct preview.plan")
+    guided_preview = json.loads(run(*guided_command, "--json").stdout)
+    assert guided_preview["feasible"] and guided_preview["selected_source_files"] == 1
+    assert (snapshot(farm), snapshot(direct), snapshot(excluded)) == unchanged
+    run("fill", *direct_args, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="replot-job-prepared", code=86)
+    prepared = private_record(direct, "grow-replot.review")
+    assert prepared.is_file() and prepared.stat().st_mode & 0o077 == 0 and not private_record(direct, "grow-replot.plan").exists()
+    assert digest(direct / "legacy.plot") == source_hash and (snapshot(farm), snapshot(excluded)) == (unchanged[0], unchanged[2])
+    prepared_hash = digest(prepared)
+    status = json.loads(run("status", direct, "--json").stdout)
+    assert status["durable_phase"] == "no-journal-found" and digest(prepared) == prepared_hash
+    dotted = str(direct) + "/./.xchplot2/../.xchplot2/./grow-replot.review"
+    assert json.loads(run("status", "--from-plan", dotted, "--json").stdout)["durable_phase"] == status["durable_phase"]
+    copied = directory / "other job" / ".xchplot2"
+    copied.mkdir(mode=0o700, parents=True)
+    shutil.copy2(prepared, copied / prepared.name)
+    assert "outside its saved destinations" in run("status", "--from-plan", copied / prepared.name, "--json", code=2).stderr
+    flags(roots=[str(farm), str(direct), str(excluded)], farmer_unloaded=True)
+    direct_alias = directory / "direct alias"
+    direct_alias.symlink_to(direct, target_is_directory=True)
+    run("status", "--from-plan", direct_alias / ".xchplot2" / prepared.name, "--json", code=2)
+    waiting_log = directory / "direct waiting.log"
+    with waiting_log.open("w", encoding="utf-8") as output:
+        waiting = subprocess.Popen(command("fill", direct_alias, "--compute", "off", "--json"), stdout=output, stderr=output)
+        try:
+            until = time.monotonic() + 120
+            while "waiting for farming services" not in waiting_log.read_text(encoding="utf-8"):
+                assert waiting.poll() is None, waiting_log.read_text(encoding="utf-8")
+                assert time.monotonic() < until, "direct replot did not retain its published replacement while waiting"
+                time.sleep(0.1)
+            publications = list(direct.glob("*.gplot"))
+            assert 1 <= len(publications) <= 2 and digest(direct / "legacy.plot") == source_hash
+            published_hash = digest(publications[0])
+            assert not list(direct.rglob("*.building")), "farming confirmation retained construction scratch"
+            flags(roots=[str(farm), str(direct), str(excluded)], first_replacement_only=True)
+            assert waiting.wait(timeout=120) == 0, waiting_log.read_text(encoding="utf-8")
+            assert digest(publications[0]) == published_hash
+        finally:
+            if waiting.poll() is None:
+                waiting.terminate()
+                waiting.wait(timeout=30)
+    assert not (direct / "legacy.plot").exists() and private_record(direct, "grow-farm.plan").is_file()
+    direct_paths = list(direct.glob("*.gplot"))
+    assert len(direct_paths) == 2 and digest(prepared) == prepared_hash
+    for path in direct_paths:
+        run("verify", path, "--full", "--trials", 100)
+    assert (snapshot(farm), snapshot(excluded)) == (unchanged[0], unchanged[2])
+    completed_hashes = {path: digest(path) for path in direct_paths}
+    flags(roots=[str(farm), str(direct), str(excluded)], farmer_unavailable=True)
+    completed = json.loads(run("plan", direct_alias, "--compute", "off", "--devices", "cpu", "--json").stdout)
+    assert completed["migration_managed"] and not completed.get("replot_review")
+    run("fill", direct_alias, "--compute", "off", "--devices", "cpu", "--quiet")
+    assert {path: digest(path) for path in direct_paths} == completed_hashes
+    flags()
+    print("PASS direct replot, discovery, exclusions, read-only preview, private recovery and delayed farming confirmation", flush=True)
+    # The durable pending queue can make progress on another directory while
+    # one drive is absent. Exercise actual publication/crash recovery and the
+    # ordinary causal control mailbox with a stable controller authority.
+    queue_dirs = [directory / "queue left", directory / "queue right"]
+    for path in queue_dirs:
+        path.mkdir()
+    queue_source = queue_dirs[0] / "legacy.plot"
+    queue_source.write_bytes(legacy)
+    queue_reader = directory / "queue reader"
+    (queue_reader / "config").mkdir(parents=True)
+    (queue_reader / "config/config.yaml").write_text(
+        "self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n" +
+        "".join("  - " + json.dumps(str(path)) + "\n" for path in queue_dirs), encoding="utf-8")
+
+    def queue_flags(**values):
+        temporary = queue_reader / "fixture.next"
+        temporary.write_text(json.dumps({"roots": list(map(str, queue_dirs)), **values}), encoding="utf-8")
+        temporary.replace(queue_reader / "fixture.json")
+
+    queue_flags()
+    queue_adapter = ["--chia-root", queue_reader, "--chia-executable", executable]
+    queue_inventory = directory / "queue inventory.plan"
+    queue_catalog = json.loads(run("plan", "--inventory", *queue_dirs, *queue_adapter,
+                                  "--save-plan", queue_inventory, "--json").stdout)
+    queue_profile = json.loads(json.dumps(profile))
+    queue_profile["farm_resources"]["workloads"] = [
+        {**resources["workloads"][0], "id": workload["id"], "plot_count": workload["plot_count"]}
+        for workload in queue_catalog["farm_resources"]["workloads"]]
+    queue_profile["farm_resources"]["native"]["cohorts"][0]["max_members"] = 10
+    queue_profile_file = directory / "queue profile.json"
+    queue_profile_file.write_text(json.dumps(queue_profile), encoding="utf-8")
+    queue_review = directory / "queue migration.plan"
+    queue_options = [*options, "--max-groups", 5, "--max-total-members", 5]
+    queue_plan = json.loads(run("plan", *queue_dirs, "--replot-inventory", queue_inventory,
+                               "--harvester", queue_profile_file, *queue_adapter, *queue_options,
+                               "--reclaim-before-bytes", 0, "--save-plan", queue_review, "--json").stdout)
+    assert queue_plan["feasible"] and len(queue_plan["batches"]) == 10
+    queue_execute = ["fill", "--from-plan", queue_review, *queue_options]
+    run(*queue_execute, "--harvester", queue_profile_file, *queue_adapter,
+        "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="replot-controller-authority-durable", code=86)
+    parked = queue_dirs[0].with_name("queue left offline")
+    queue_dirs[0].rename(parked)
+    queue_flags(farmer_unloaded=True)
+    queue_dirs[0].mkdir()
+    foreign = queue_dirs[0] / "grow-replot.plan"
+    foreign.write_bytes(b"foreign legacy metadata")
+    status = run("status", queue_review, "--json", code=2)
+    assert status.stdout, ("unavailable migration status returned no JSON", status.stderr)
+    unavailable = json.loads(status.stdout)
+    assert unavailable["controller_authority"]["available"] and not unavailable["replicas"][0]["available"]
+    assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
+    run(*queue_execute, point="replot-queue-admitted", code=86)
+    admitted, = json.loads(run("status", queue_review, "--json", code=2).stdout)["queued_outputs"]
+    assert Path(admitted["path"]).parent == queue_dirs[1] and admitted["current_native_observation"] == "construction-reserved"
+    assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
+    foreign.unlink()
+    queue_dirs[0].rmdir()
+    for point in ("replot-queue-verified", "replot-queue-publication-renamed", "replot-queue-published"):
+        run(*queue_execute, point=point, code=86)
+        assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
+        if sync_probe and point == "replot-queue-publication-renamed":
+            queued_file, = queue_dirs[1].glob("*.gplot")
+            before = json.loads(run("status", queue_review, "--json", code=2).stdout)
+            failed = run(*queue_execute, code=2, sync_fault=(queue_dirs[1], queued_file))
+            assert "observed plot directory sync" in failed.stderr and "migration publication directory" in failed.stderr, failed
+            after = json.loads(run("status", queue_review, "--json", code=2).stdout)
+            assert before["journal_digest"] == after["journal_digest"] and not after["queued_outputs"][0]["published"]
+            assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
+    queue_log = directory / "queue waiting.log"
+
+    def queue_status():
+        result = run("status", queue_review, "--json", code=0 if queue_dirs[0].exists() else 2)
+        assert result.stdout, ("migration queue status returned no JSON", result.returncode, result.stderr)
+        return json.loads(result.stdout)
+
+    def await_queue(process, predicate, timeout=120):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            assert process.poll() is None, queue_log.read_text(encoding="utf-8")
+            try:
+                value = queue_status()
+            except AssertionError as error:
+                # A running coordinator can invalidate all bounded snapshot
+                # attempts. Keep polling only for that explicit retry result.
+                if not any(message in str(error) for message in (
+                        "cannot obtain a stable migration status snapshot; retry --status",
+                        "migration progress changed during the bounded read-only status snapshot; retry --status")):
+                    raise
+                value = str(error)
+            else:
+                if predicate(value):
+                    return value
+            time.sleep(0.2)
+        raise AssertionError(("migration state did not converge", value, queue_log.read_text(encoding="utf-8")))
+
+    with queue_log.open("w", encoding="utf-8") as output:
+        process = subprocess.Popen(command(*queue_execute), stdout=output, stderr=output,
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        try:
+            state = await_queue(process, lambda value: len(value["queued_outputs"]) == 2 and
+                                all(item["published"] for item in value["queued_outputs"]))
+            assert state["controller_authority"]["available"] and state["pending_output_limit"] == 3
+            healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.gplot")}
+            assert len(healthy_hashes) == 2 and digest(parked / "legacy.plot") == source_hash
+            run("pause", "--from-plan", queue_review)
+            await_queue(process, lambda value: value["effective_control"] == "paused")
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            assert process.wait(timeout=30) != 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+    stopped = queue_status()
+    assert stopped["effective_control"] == "paused" and not queue_dirs[0].exists()
+    run("resume", "--from-plan", queue_review, "--policy-only")
+    # A reviewed successor must retain independent recovery too. Review and
+    # activate it with every original root present, then lose the same drive
+    # again while the two published queue entries remain owned by the job.
+    parked.rename(queue_dirs[0])
+    queue_flags()
+    queue_config = queue_reader / "config/config.yaml"
+    queue_config.write_text(queue_config.read_text(encoding="utf-8").replace("num_threads: 1", "num_threads: 2"), encoding="utf-8")
+    queue_successor = directory / "queue successor.plan"
+    queue_authority = Path(stopped["controller_authority"]["directory"])
+    queue_before = tuple(snapshot(path) for path in [*queue_dirs, queue_authority])
+    successor = json.loads(run("plan", "--revalidate", "--from-plan", queue_review, "--harvester", queue_profile_file,
+                               *queue_adapter, *queue_options, "--save-plan", queue_successor, "--json").stdout)
+    assert not successor["activated"] and tuple(snapshot(path) for path in [*queue_dirs, queue_authority]) == queue_before
+    queue_review = queue_successor
+    queue_execute = ["fill", "--from-plan", queue_review, *queue_options]
+    run(*queue_execute, "--harvester", queue_profile_file, *queue_adapter, point="replot-policy-activated", code=86)
+    assert {path: digest(path) for path in healthy_hashes} == healthy_hashes and digest(queue_source) == source_hash
+    queue_dirs[0].rename(parked)
+    # A healthy directory must continue past the pending-output limit while
+    # its peer stays absent, including crashes between readiness and the
+    # durable completion that releases the queue slot.
+    queue_flags()
+    for point in ("replot-queue-ready", "replot-independent-receipt-synced", "replot-independent-complete"):
+        run(*queue_execute, point=point, code=86)
+        assert not queue_dirs[0].exists() and digest(parked / "legacy.plot") == source_hash
+        assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
+    with queue_log.open("a", encoding="utf-8") as output:
+        process = subprocess.Popen(command(*queue_execute), stdout=output, stderr=output,
+                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        try:
+            completed = await_queue(process, lambda value: value["destination_completions"][1]["completed_files"] == 5)
+            assert completed["completed_farmable_replacements"] == 5
+            assert completed["unconfirmed_outputs"] <= completed["pending_output_limit"]
+            assert not queue_dirs[0].exists() and digest(parked / "legacy.plot") == source_hash
+            healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.gplot")}
+            assert len(healthy_hashes) == 5
+            queue_flags(farmer_unloaded=True)
+            parked.rename(queue_dirs[0])
+            bounded = await_queue(process, lambda value: value["unconfirmed_outputs"] == value["pending_output_limit"] and
+                                  value["active_published"] and all(item["published"] for item in value["queued_outputs"]))
+            assert bounded["outstanding_predelete_bytes"] == 0 and digest(queue_source) == source_hash
+            assert sum(len(list(path.glob("*.gplot"))) for path in queue_dirs) == 8
+            run("drain", "--from-plan", queue_review)
+            await_queue(process, lambda value: value["effective_control"] == "draining")
+            assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
+            run("pause", "--from-plan", queue_review)
+            await_queue(process, lambda value: value["effective_control"] == "paused")
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+            assert process.wait(timeout=30) != 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+    run("resume", "--from-plan", queue_review, "--policy-only")
+    queue_flags()
+    run(*queue_execute, point="replot-independent-prefix-consolidated", code=86)
+    run(*queue_execute)
+    assert not queue_source.exists() and all(private_record(path, "grow-farm.plan").exists() for path in queue_dirs)
+    assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
+    for path in queue_dirs:
+        assert len(list(path.glob("*.gplot"))) == 5
+        for output in path.glob("*.gplot"):
+            run("verify", output, "--full", "--trials", 100)
+    print("PASS bounded migration queue, publication crash recovery, missing/returning drives, controls and full proofs", flush=True)
+    # Complete the same synthetic envelope through guided stable-ID settings.
+    # Its deliberately supplied bounds are fixture declarations, never local
+    # OS measurements or inferred proof/queue service costs.
+    setup_file = directory / "partial guided profile.json"
+    setup_options = [*options, "--max-total-members", resources["native"]["cohorts"][0]["max_members"],
+                     "--farming-cores", 1, "--farming-memory-bytes", "256M"]
+    cpu_setting = f"resources[{cpu}].capacity={phase_cpu},capacity_known=true,conditional_shared=true"
+    inventory_profile_file = directory / "ordinary reader and inventory profile.json"
+    ordinary_inventory = json.loads(run("plan", "--inventory", farm, "--harvester", ordinary_reader_file,
+                                        "--save-profile", inventory_profile_file, "--json").stdout)
+    inventory_profile = json.loads(inventory_profile_file.read_text(encoding="utf-8"))
+    assert inventory_profile["farming_profile"]["memory_bytes"] == profile["memory_bytes"]
+    assert all(not resource["capacity_known"] for resource in ordinary_inventory["farm_resources"]["resources"])
+    setup = json.loads(run("plan", farm, "--replot", inventory_file, *setup_options, "--harvester", ordinary_reader_file,
+                           "--resource-setting", cpu_setting, "--save-profile", setup_file, "--json").stdout)
+    assert setup["migration_setup"] and setup["feasible"] is None and setup["assessment_required"]
+    assert setup["resource_preparation"]["missing"]
+    continue_setup = shlex.split(setup["continue_setup_command"])
+    assert continue_setup[continue_setup.index("--harvester") + 1] == str(setup_file)
+    assert continue_setup[continue_setup.index("--max-total-members") + 1] == str(resources["native"]["cohorts"][0]["max_members"])
+    assert not any(setting.startswith(f"resources[{cpu}].") for setting in setup["resource_preparation"]["resource_settings"])
+    assert any(fact["basis"] == "observed" and fact["path"] == "local.available_memory_bytes"
+               for fact in setup["resource_preparation"]["facts"])
+    saved_setup = setup_file.read_bytes(), setup_file.stat().st_mtime_ns
+    reader_inputs = json.loads(setup_file.read_text(encoding="utf-8"))["farming_profile"]
+    for field in ("memory_bytes", "harvester_cores", "lookup_workers", "reader", "index_cache_bytes",
+                  "chain_seconds_per_member", "index_seconds_per_entry", "assumptions"):
+        assert reader_inputs[field] == profile[field]
+    guarded_setup = snapshot(farm)
+    invalid_setup = directory / "invalid guided profile.json"
+    run("plan", farm, "--replot", inventory_file, *setup_options, "--harvester", setup_file,
+        "--resource-setting", "resources[invented-capacity].capacity=999,capacity_known=true",
+        "--save-profile", invalid_setup, code=2)
+    assert not invalid_setup.exists() and snapshot(farm) == guarded_setup
+
+    def setting_fields(target, values):
+        return target + "." + ",".join(f"{name}={str(value).lower() if isinstance(value, bool) else value}"
+                                       for name, value in values.items())
+
+    settings = [setting_fields("profile", {name: resources[name] for name in ("source", "producer", "captured_at")}),
+                setting_fields("gate", resources["gate"])]
+    for resource in resources["resources"]:
+        settings.append(setting_fields(f"resources[{resource['id']}]", {
+            name: resource[name] for name in ("capacity", "capacity_known", "conditional_shared", "telemetry_required")}))
+    for workload in resources["workloads"]:
+        settings.append(setting_fields(f"workloads[{workload['id']}]", {
+            name: value for name, value in workload.items() if name not in ("id", "plot_count", "uses")}))
+        for use in workload["uses"]:
+            settings.append(setting_fields(f"workloads[{workload['id']}].uses[{use['resource']}]", {
+                name: value for name, value in use.items() if name != "resource"}))
+    native = resources["native"]
+    settings.append(setting_fields("native", {name: value for name, value in native.items() if not isinstance(value, (list, dict))}))
+    for name in ("output_resources", "source_resources"):
+        settings.append(setting_fields("native", {name: "|".join(native[name])}))
+    for name in ("construction", "verification", "supervision"):
+        for demand in native[name]:
+            settings.append(setting_fields(f"native.{name}[{demand['resource']}]", {
+                name: value for name, value in demand.items() if name != "resource"}))
+    for cohort in native["cohorts"]:
+        for name in ("new_farming", "proof_reserve"):
+            for demand in cohort[name]:
+                settings.append(setting_fields(f"native.cohorts[{cohort['max_members']}].{name}[{demand['resource']}]", {
+                    name: value for name, value in demand.items() if name != "resource"}))
+    guided_profile_file = directory / "completed guided profile.json"
+    guided = json.loads(run("plan", farm, "--replot", inventory_file, *setup_options, "--harvester", setup_file,
+                            *(argument for setting in settings for argument in ("--resource-setting", setting)),
+                            "--save-profile", guided_profile_file, "--json").stdout)
+    assert not guided["resource_preparation"]["resource_settings"]
+    assert all(need["group"] == "local-reader" for need in guided["resource_preparation"]["missing"])
+    assert (setup_file.read_bytes(), setup_file.stat().st_mtime_ns) == saved_setup and snapshot(farm) == guarded_setup
+    assert "farm_adapters" not in json.loads(guided_profile_file.read_text(encoding="utf-8"))
+    # This generated policy supplies the ordinary execution/recovery path below;
+    # the existing explicit CLI reader selection remains its local authority.
+    profile_file = guided_profile_file
+    bound_profile_file = directory / "saved local reader selection.json"
+    bound = json.loads(run("plan", farm, "--replot", inventory_file, *setup_options, *adapter,
+                           "--harvester", guided_profile_file, "--save-profile", bound_profile_file, "--json").stdout)
+    bound_profile = json.loads(bound_profile_file.read_text(encoding="utf-8"))
+    assert not bound["resource_preparation"]["missing"] and bound_profile["farm_adapters"]["routes"][0]["executable"] == str(executable)
+    bound_review_file = directory / "guided local reader review.plan"
+    bound_review = json.loads(run("plan", farm, "--replot", inventory_file, *options, "--harvester", bound_profile_file,
+                                  "--save-plan", bound_review_file, "--json").stdout)
+    assert bound_review["feasible"] and '"farm_adapters"' not in bound_review_file.read_text(encoding="utf-8")
+    assert "farm_adapters" not in catalog and snapshot(farm) == guarded_setup
+    gpu_setup_options = list(setup_options)
+    selected = gpu_setup_options.index("--devices")
+    del gpu_setup_options[selected:selected + 2]
+    gpu_setup = json.loads(run("plan", farm, "--replot", inventory_file, *gpu_setup_options,
+                               "--harvester", ordinary_reader_file, "--backend", "gpu", "--device", 7, "--tier", "compact",
+                               "--save-profile", directory / "unqualified gpu setup.json", "--json").stdout)
+    for field in ("next_command", "continue_setup_command"):
+        next_arguments = shlex.split(gpu_setup[field])
+        assert next_arguments[next_arguments.index("--device") + 1] == "7"
+        assert next_arguments[next_arguments.index("--tier") + 1] == "compact"
+    assert gpu_setup["feasible"] is None and not gpu_setup["farm_resources"]["native"]["max_gpu_bytes"]
+    assert snapshot(farm) == guarded_setup, "unqualified GPU setup started work or changed the farm"
+    keys = ["-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+    external_profile = json.loads(json.dumps(profile))
+    external_profile["farm_resources"]["native"].update(engine="external", scratch_resources=disks)
+    external_file = directory / "external profile.json"
+    external_file.write_text(json.dumps(external_profile), encoding="utf-8")
+    external_options = list(options)
+    external_options[external_options.index("--construction") + 1] = "external"
+    external_options[external_options.index("--destination-temp") + 1] = "on"
+    external_scratch = directory / "external migration scratch"
+    external_scratch.mkdir()
+    external_options += ["--temp-dir", external_scratch]
+    guarded = snapshot(farm)
+    external_review = directory / "positive-credit external.plan"
+    positive_credit = catalog["plots"][0]["identity"]["allocated_bytes"]
+    for name, declarations in (("raw", resources), ("wrapped", {"farm_resources": resources})):
+        reusable_profile = directory / f"{name} resource declarations.json"
+        reusable_profile.write_text(json.dumps(declarations), encoding="utf-8")
+        reusable = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", reusable_profile,
+                                  *adapter, *options, "--json").stdout)
+        assert reusable["feasible"] and reusable["selected_source_allocated_bytes"] == positive_credit
+        run("plan", farm, "--harvester", reusable_profile, *options, code=2)
+        assert snapshot(farm) == guarded, "resource-only profile reuse changed the farm"
+    malformed_reader = directory / "malformed combined reader profile.json"
+    malformed_profile = json.loads(json.dumps(profile))
+    malformed_profile["model"] = "wrong"
+    malformed_reader.write_text(json.dumps(malformed_profile), encoding="utf-8")
+    run("plan", farm, "--replot", inventory_file, "--harvester", malformed_reader, *adapter, *options, code=2)
+    assert snapshot(farm) == guarded, "malformed ordinary reader inputs changed the farm"
+    scratch_guarded = snapshot(external_scratch)
+    accepted = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", external_file,
+                              *adapter, *external_options, "--reclaim-before-bytes", positive_credit,
+                              "--save-plan", external_review, "--json").stdout)
+    assert accepted["feasible"] and accepted["reclaim_before_bytes"] == positive_credit and snapshot(farm) == guarded
+    assert snapshot(external_scratch) == scratch_guarded
+    external_assessment = ["plan", "--from-plan", external_review, "--harvester", external_file,
+                           *adapter, *external_options, "--json"]
+    metadata_directory = farm / ".xchplot2"
+    assert not metadata_directory.exists()
+    absent_metadata = json.loads(run(*external_assessment).stdout)
+    assert absent_metadata["feasible"] and absent_metadata["reclaim_before_bytes"] == positive_credit
+    assert absent_metadata["batches"] == accepted["batches"]
+    assert snapshot(farm) == guarded and snapshot(external_scratch) == scratch_guarded
+    metadata_directory.mkdir(mode=0o700)
+    orphan = metadata_directory / "orphan-bookkeeping-fixture"
+    try:
+        empty_before = snapshot(farm), snapshot(external_scratch)
+        empty_metadata = json.loads(run(*external_assessment).stdout)
+        assert empty_metadata["feasible"] and empty_metadata["reclaim_before_bytes"] == positive_credit
+        assert empty_metadata["batches"] == accepted["batches"]
+        assert (snapshot(farm), snapshot(external_scratch)) == empty_before
+        with orphan.open("xb") as stream:
+            stream.write(b"preserve owned orphan bookkeeping")
+        orphan.chmod(0o600)
+        orphaned_before = snapshot(farm), snapshot(external_scratch)
+        orphaned_metadata = json.loads(run(*external_assessment, code=2).stdout)
+        assert not orphaned_metadata["feasible"]
+        assert any("bookkeeping without its saved job" in reason for reason in orphaned_metadata["infeasibility_reasons"])
+        assert (snapshot(farm), snapshot(external_scratch)) == orphaned_before, "saved external review changed orphan bookkeeping or scratch"
+    finally:
+        orphan.unlink(missing_ok=True)
+        metadata_directory.rmdir()
+    assert snapshot(farm) == guarded and snapshot(external_scratch) == scratch_guarded
+    run("fill", external_review, "--harvester", external_file, *adapter, *external_options, *keys,
+        "--temp-capacity-bytes", 1, code=2)
+    assert snapshot(farm) == guarded and not private_record(farm, "grow-replot.plan").exists(), "joint scratch refusal claimed a source or published a journal"
+    temporary_profile = json.loads(json.dumps(profile))
+    temporary_profile["farm_resources"]["native"]["scratch_resources"] = disks
+    temporary_file = directory / "temporary profile.json"
+    temporary_file.write_text(json.dumps(temporary_profile), encoding="utf-8")
+    valid_temp, invalid_temp = directory / "temporary directory", directory / "temporary regular file"
+    valid_temp.mkdir()
+    invalid_temp.write_text("not a directory", encoding="utf-8")
+    bad_temp_review = directory / "invalid temporary.plan"
+    invalid = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", temporary_file,
+                             *adapter, *options, "--temp-dir", invalid_temp, "--reclaim-before-bytes", 1,
+                             "--json", code=2).stdout)
+    assert any("cannot inspect scratch/destination directory" in reason for reason in invalid["infeasibility_reasons"])
+    invalid_saved = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", temporary_file, *adapter, *options,
+                                   "--temp-dir", invalid_temp, "--reclaim-before-bytes", 1, "--save-plan", bad_temp_review,
+                                   "--json", code=2).stdout)
+    assert invalid_saved["infeasibility_reasons"] == invalid["infeasibility_reasons"] and not invalid_saved["saved_plan"]
+    assert not bad_temp_review.exists() and snapshot(farm) == guarded
+    temporary_review = directory / "valid temporary.plan"
+    valid = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", temporary_file,
+                           *adapter, *options, "--temp-dir", str(valid_temp) + "/.", "--reclaim-before-bytes", 1,
+                           "--save-plan", temporary_review, "--json").stdout)
+    assert valid["feasible"] and valid["native_request"]["scratch_resources"] == disks
+    assert json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
+                          "--temp-dir", str(valid_temp) + "/", "--json").stdout)["feasible"]
+    (valid_temp / "child").mkdir()
+    linked_scratch = directory / "linked temporary"
+    linked_scratch.symlink_to(valid_temp / "child", target_is_directory=True)
+    refused = json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
+                             "--temp-dir", linked_scratch / "..", "--json", code=2).stdout)
+    assert any("cannot inspect scratch/destination directory" in reason for reason in refused["infeasibility_reasons"])
+    imported = json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
+                              "--temp-dir", invalid_temp, "--json", code=2).stdout)
+    assert any("cannot inspect scratch/destination directory" in reason for reason in imported["infeasibility_reasons"])
+    run("fill", temporary_review, "--harvester", temporary_file, *adapter, *options, "--temp-dir", invalid_temp, *keys, code=2)
+    assert snapshot(farm) == guarded, "invalid temporary root changed the farm before predelete admission"
+    temporary_before = snapshot(valid_temp), snapshot(external_scratch), digest(temporary_review)
+    unreviewed = json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
+                               "--temp-dir", external_scratch, "--json", code=2 if durable_root else 0).stdout)
+    if durable_root:
+        assert any("keep the reviewed scratch scope" in reason for reason in unreviewed["infeasibility_reasons"])
+        run("fill", temporary_review, "--harvester", temporary_file, *adapter, *options,
+            "--temp-dir", external_scratch, *keys, code=2)
+    else:
+        assert unreviewed["feasible"] and unreviewed["native_request"]["scratch_resources"] == disks
+    assert snapshot(farm) == guarded and not private_record(farm, "grow-replot.plan").exists()
+    assert (snapshot(valid_temp), snapshot(external_scratch), digest(temporary_review)) == temporary_before
+    protected_root = directory / "protected old plots"
+    protected_root.mkdir()
+    protected_source = protected_root / "protected.plot"
+    id_start = len(b"Proof of Space Plot")
+    protected_id = hashlib.sha256(bytes.fromhex(POOL + FARMING_PLOT_KEY)).digest()
+    protected_source.write_bytes(legacy[:id_start] + protected_id + legacy[id_start + len(plot_id):])
+    protected_before = snapshot(protected_root)
+    flags(roots=[str(farm), str(protected_root)], legacy_plot_public_keys={str(protected_source): FARMING_PLOT_KEY})
+    scoped_inventory_file = directory / "selected and protected.inventory"
+    scoped_catalog = json.loads(run("plan", "--inventory", farm, protected_root, *adapter,
+                                    "--save-plan", scoped_inventory_file, "--json").stdout)
+    scoped_profile = json.loads(json.dumps(profile))
+    scoped_counts = {w["id"]: w["plot_count"] for w in scoped_catalog["farm_resources"]["workloads"]}
+    for workload in scoped_profile["farm_resources"]["workloads"]:
+        workload["plot_count"] = scoped_counts[workload["id"]]
+    scoped_profile_file = directory / "selected and protected profile.json"
+    scoped_profile_file.write_text(json.dumps(scoped_profile), encoding="utf-8")
+    scoped = json.loads(run("plan", farm, "--replot", scoped_inventory_file, "--harvester", scoped_profile_file,
+                            *adapter, *options, "--replot-source-root", farm, "--replot-exclude-root", protected_root,
+                            "--replot-max-source-files", 1, "--replot-max-source-bytes", positive_credit, "--json").stdout)
+    protected_plot = next(p for p in scoped_catalog["plots"] if scoped_catalog["roots"][p["root"]]["path"] == str(protected_root))
+    assert scoped["feasible"] and scoped["selected_source_files"] == scoped["protected_inventory_entries"] == 1
+    alias_directory = directory / "source selectors"
+    alias_directory.mkdir()
+    link = alias_directory / "link"
+    link.symlink_to(protected_root, target_is_directory=True)
+    excluded = link / ".." / protected_root.name
+    for option in ("--exclude-destination", "--replot-exclude-root"):
+        selected = json.loads(run("plan", farm, "--replot", scoped_inventory_file, "--harvester", scoped_profile_file,
+                                  *adapter, *options, option, excluded, "--json").stdout)
+        assert selected["selected_source_files"] == 1
+        assert selected["protected_allocated_bytes"] == protected_plot["identity"]["allocated_bytes"]
+    assert scoped["selected_source_allocated_bytes"] == positive_credit
+    assert scoped["protected_allocated_bytes"] == protected_plot["identity"]["allocated_bytes"]
+    assert snapshot(protected_root) == protected_before and snapshot(farm) == guarded
+    link.unlink()
+    alias_directory.rmdir()
+    protected_source.unlink()
+    protected_root.rmdir()
+    flags()
+    review_file = directory / "migration.plan"
+    before = snapshot(farm)
+    selection = ["--replot-source-root", farm, "--replot-max-source-files", 1,
+                 "--replot-max-source-bytes", positive_credit]
+    for selectors in (["--replot-source-root", directory / "unreviewed root"],
+                      ["--replot-exclude-root", farm], ["--replot-max-source-bytes", 1]):
+        run("plan", farm, "--replot", inventory_file, "--harvester", profile_file,
+            *adapter, *options, *selectors, "--json", code=2)
+        assert snapshot(farm) == before, "source selection refusal changed the farm"
+    review = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", profile_file,
+                            *adapter, *options, *selection, "--replot-verification", "strict",
+                            "--replot-confirmation", "file", "--reclaim-before-bytes", 0,
+                            "--save-plan", review_file, "--json").stdout)
+    assert review["replot_review"] and review["feasible"] and not review["live_readiness_checked"]
+    assert review["reclaim_before_bytes"] == 0 and review["farming_value_preserved"] is None
+    assert len(review["sources"]) == len(review["batches"]) == 1 and snapshot(farm) == before
+    assert review["inventory_entries"] == len(catalog["plots"]) and review["selected_source_files"] == 1
+    assert review["selected_source_allocated_bytes"] == positive_credit
+    assert review["protected_inventory_entries"] == review["protected_allocated_bytes"] == 0
+    assert review["verification_policy"]["mode"] == "strict" and review["batches"][0]["full_proof_required"]
+    legacy_review = directory / "legacy strict migration.plan"
+    legacy_rows = farming_plan_rows(review_file.read_bytes()[:-65])
+    assert legacy_rows[0] == b"ordinary-group-replot-review-v6\n" and legacy_rows.pop() == b"0\n"
+    # Exercise the current reader against an original review that allowed the
+    # historical publication name, including its interruption before receipt.
+    legacy_rows[0] = b"ordinary-group-replot-review-v3\n"
+    historical_body = b"".join(legacy_rows)
+    review_file.write_bytes(historical_body + hashlib.sha256(historical_body).hexdigest().encode() + b"\n")
+    if durable_root:
+        legacy_rows[0] = b"ordinary-group-replot-review-v2\n"
+    else:
+        assert legacy_rows[-3:-1] == [b"0\n", b"0\n"]
+        del legacy_rows[-3:-1]  # v1 has no scratch or owner rows.
+        legacy_rows[0] = b"ordinary-group-replot-review-v1\n"
+    legacy_body = b"".join(legacy_rows[:-1])
+    legacy_review.write_bytes(legacy_body + hashlib.sha256(legacy_body).hexdigest().encode() + b"\n")
+    legacy_metadata = json.loads(run("plan", "--from-plan", legacy_review, "--json").stdout)
+    assert legacy_metadata["verification_policy"]["mode"] == "strict"
+    assert legacy_metadata["batches"][0]["full_proof_required"] and snapshot(farm) == before
+    final = Path(legacy_metadata["batches"][0]["path"])
+    assert final.name != Path(review["batches"][0]["path"]).name
+    assert final.suffix == ".gplot" and review["job_id"] in final.name
+    assert SEED not in review_file.read_text(encoding="utf-8")
+    # Compatible old records may contain trailing whitespace. A successor must
+    # retain the exact original checksummed body, rather than canonicalizing it.
+    review_body = review_file.read_bytes()[:-65] + b"\n"
+    review_file.write_bytes(review_body + hashlib.sha256(review_body).hexdigest().encode() + b"\n")
+    saved_review = review_file.read_bytes(), review_file.stat().st_mtime_ns
+    status_options = ["plan", "--status", "--from-plan", review_file]
+    unstarted = json.loads(run(*status_options, "--json").stdout)
+    assert unstarted["diagnosis"]["status"] == "history-unknown" and unstarted["live_service_health"] == "not-queried"
+    unbound = json.loads(run(*status_options, "--live", "--compute", "off", "--json", code=2).stdout)
+    assert not unbound["services"]["checked"] and "no trusted local reader binding" in unbound["services"]["diagnosis"]["condition"]
+    public_live = json.loads(run(*status_options, "--live", "--compute", "off", "--farm-adapter", "chia", *adapter,
+                                 "--timeout-ms", 10000, "--json", code=2).stdout)
+    assert public_live["diagnosis"]["status"] == "history-unknown" and public_live["services"]["checked"]
+    assert not public_live["services"]["complete"] and public_live["services"]["diagnosis"]["status"] == "partial"
+    assert next(row for row in public_live["services"]["readers"] if row["role"] == "target")["status"] == "network-observed"
+    assert snapshot(farm) == before and (review_file.read_bytes(), review_file.stat().st_mtime_ns) == saved_review
+    execute = ["fill", review_file, "--harvester", profile_file, *adapter, *options]
+    for controls in (["--replot-verification", "structural"], ["--replot-proof-first-groups", 1]):
+        run(*execute, *keys, *controls, code=2)
+        run("plan", "--status", "--from-plan", review_file, *controls, "--json", code=2)
+        assert snapshot(farm) == before, "execution-time verification override changed the saved review"
+    run("plan", farm, "--replot", inventory_file, "--harvester", profile_file, *adapter, *options,
+        "--replot-verification", "sampled", "--replot-proof-first-groups", 0, "--replot-proof-every-groups", 0, code=2)
+    assert snapshot(farm) == before
+    public_only = run("fill", "--from-plan", review_file, *options, *keys, code=2)
+    assert "explicit installed target reader" in public_only.stdout + public_only.stderr and snapshot(farm) == before
+    for failure in ("farmer_unavailable", "solver_unavailable", "farmer_disconnected", "solver_stopped", "node_mismatch"):
+        flags(**{failure: True})
+        wait_for_service(*execute, *keys)
+        assert snapshot(farm) == before and not private_record(farm, "grow-replot.plan").exists()
+    for failure in ("pool_external", "pool_mismatch"):
+        flags(**{failure: True})
+        unavailable = run(*execute, *keys, code=2)
+        assert snapshot(farm) == before and not private_record(farm, "grow-replot.plan").exists()
+        if failure == "pool_external":
+            assert "pool" in (unavailable.stdout + unavailable.stderr).lower()
+    flags()
+    for name in ("farmer_version", "solver_version"):
+        flags(**{name: "changed-service-version"})
+        drift = run(*execute, *keys, code=2)
+        assert "service version changed since review" in drift.stdout + drift.stderr and snapshot(farm) == before
+    flags()
+    run(*execute, *keys, point="replot-journal-all-staged", code=86)
+    # Reproduce an older preparing journal that preceded its local bindings.
+    # Reviewing a successor must not create its directory or activate policy.
+    assert private_record(farm, "grow-replot.plan.next").is_file()
+    preparing_artifacts = replot_artifacts(farm, review["job_id"])
+    assert [path.name for path in preparing_artifacts.iterdir()] == ["local-bindings"]
+    (preparing_artifacts / "local-bindings").unlink()
+    preparing_artifacts.rmdir()
+    staged_private = snapshot(farm)
+    assert not preparing_artifacts.exists()
+    preparing_before = staged_private, snapshot(external_scratch), review_file.read_bytes(), review_file.stat().st_mtime_ns
+    preparing_successor = directory / "preparing journal successor.plan"
+    prepared_review = json.loads(run("plan", "--revalidate", "--from-plan", review_file, "--harvester", profile_file,
+                                    *adapter, *options, "--save-plan", preparing_successor, "--json").stdout)
+    assert prepared_review["replot_revalidation"] and not prepared_review["activated"] and preparing_successor.is_file()
+    preparing_status = json.loads(run("plan", "--status", "--from-plan", preparing_successor, "--json").stdout)
+    assert preparing_status["durable_phase"] == "preparing" and preparing_status["selected_policy_binding"] == "pending"
+    assert not preparing_artifacts.exists() and digest(source) == source_hash
+    assert (snapshot(farm), snapshot(external_scratch), review_file.read_bytes(), review_file.stat().st_mtime_ns) == preparing_before
+    run(*execute, "-f", FARMER, "--pool-pk", FARMER, "-S", SEED, code=2)
+    assert snapshot(farm) == staged_private, "different supplied pool route changed a prepared NFT journal"
+    flags()
+    # Continue through the original review; the saved preparing successor was
+    # only inspected and remains unactivated.
+    run(*execute, *keys, point="replot-journal-one-published", code=86)
+    assert digest(source) == source_hash and not private_record(farm, "grow-farm.plan").exists()
+    saved_work = replot_artifacts(farm, review["job_id"]) / "stage-0.building.external"
+    saved_work.mkdir(mode=0o700)
+    partial_before = snapshot(farm)
+    partial_review = run("plan", "--revalidate", "--from-plan", review_file, "--harvester", profile_file,
+                         *adapter, *options, "--save-plan", directory / "must-not-review-partial.plan", code=2)
+    assert "retained construction lacks its exact stage target" in partial_review.stdout + partial_review.stderr
+    assert snapshot(farm) == partial_before and saved_work.is_dir()
+    assert digest(source) == source_hash and not (directory / "must-not-review-partial.plan").exists()
+    saved_work.rmdir()
+    prepared_farm = private_replot_farm(private_record(farm, "grow-replot.plan"))
+    prepared_source = snapshot(farm)[source.name]
+    for failure in ("farmer_disconnected", "solver_stopped"):
+        flags(**{failure: True})
+        wait_for_service(*execute)
+        # Resuming can publish the staged journal and establish its controller
+        # and owner observations while the original farming services recover.
+        assert private_replot_farm(private_record(farm, "grow-replot.plan")) == prepared_farm
+        assert snapshot(farm)[source.name] == prepared_source and not final.exists()
+        assert not list(preparing_artifacts.glob("stage-*.building*")) and not private_record(farm, "grow-farm.plan").exists()
+        waiting_status = json.loads(run("status", review_file, "--json").stdout)
+        assert waiting_status["durable_phase"] == "preparing" and not waiting_status["completed_retirements"]
+        assert waiting_status["active_sources"][0]["durable_state"] == "active"
+    flags()
+    run("fill", farm, "--resume", "--compute", "off", "--devices", "cpu", code=2)
+    guarded = snapshot(farm)
+    named = run("plot", "-k", 18, "-n", 1, *keys, "-o", farm, "--group-members", 1,
+                "--devices", "cpu", "--compute", "off", "-M", ram, code=2)
+    assert "migration-managed directory" in named.stdout + named.stderr
+    named = run("plot", "-k", 18, "-n", 1, *keys, "-o", directory / "unmanaged output",
+                "--manifest", farm / "intruding-job.tsv", "--group-members", 1,
+                "--devices", "cpu", "--compute", "off", "-M", ram, code=2)
+    assert "migration-managed directory" in named.stdout + named.stderr
+    manifest = directory / "guarded batch.tsv"
+    manifest.write_text("18 2 0 0 gplot-v2-grouped " + "12" * 32 + " " +
+                        (POOL + FARMER + "9a" * 32) + " " + json.dumps(str(farm), ensure_ascii=False) +
+                        ' "ordinary.gplot" 1\n', encoding="utf-8")
+    batched = run("batch", manifest, "--devices", "cpu", "--compute", "off", "-M", ram, code=2)
+    assert "migration-managed directory" in batched.stdout + batched.stderr
+    for fmt in ("gplot-v2", "raw-v2"):
+        ordinary_job = directory / f"guarded {fmt}.tsv"
+        ordinary_job.write_text(manifest.read_text(encoding="utf-8").replace("gplot-v2-grouped", fmt).replace('.gplot" 1', '.gplot"'),
+                                encoding="utf-8")
+        batched = run("batch", ordinary_job, "--resume", "--devices", "cpu", "--compute", "off", code=2)
+        assert "migration-managed directory" in batched.stderr
+        guarded_job = ordinary_job.read_text(encoding="utf-8").replace(json.dumps(str(farm), ensure_ascii=False),
+                                                                     json.dumps(str(directory), ensure_ascii=False))
+        for suffix in (".gplot", ".plot2"):
+            orphan = (directory / final.name).with_suffix(suffix)
+            ordinary_job.write_text(guarded_job.replace("ordinary.gplot", orphan.name), encoding="utf-8")
+            batched = run("batch", ordinary_job, "--devices", "cpu", "--compute", "off", code=2)
+            assert "migration groups are immutable" in batched.stderr and not orphan.exists()
+    rollover_reference = reference.with_name("pos2_pr118_grow") if reference else None
+    if rollover_reference and rollover_reference.is_file():
+        rolled = subprocess.run([str(rollover_reference), str(farm), "--resume", "-k", "18", *keys,
+                                 "--group-members", "1", "--max-host-ram", str(ram)], capture_output=True,
+                                text=True, encoding="utf-8", timeout=5)
+        (directory / "guarded-rollover.log").write_text(rolled.stdout + rolled.stderr, encoding="utf-8")
+        assert rolled.returncode == 1 and "migration-managed directory" in rolled.stdout + rolled.stderr
+    assert snapshot(farm) == guarded, "another group entrypoint changed the active migration"
+    run(*execute, point="replot-replacement-verified", code=86)
+    assert digest(source) == source_hash and not final.exists()
+    destination_bindings, = farm.glob(".xchplot2/replot-*/local-bindings")
+    assert destination_bindings.stat().st_mode & 0o777 == 0o600
+    assert not list(farm.glob(".xchplot2-stage-*")) and not list(farm.glob(".xchplot2-replot-*"))
+    before_status = snapshot(farm)
+    flags(farmer_unavailable=True, solver_unavailable=True)
+    status = json.loads(run("fill", "--status", "--from-plan", review_file, "--json").stdout)
+    assert status["durable_phase"] == "replacing" and status["active_verified_stage"]
+    assert status["active_full_proof_validated"] and status["active_replacement"]["full_proof_validated"]
+    assert status["live_service_health"] == "not-queried" and status["blocking_reason"] is None
+    assert snapshot(farm) == before_status
+    authority = Path(status["controller_authority"]["directory"])
+    local_bindings = private_record(authority, "local-bindings")
+    assert status["controller_authority"]["available"] and local_bindings.stat().st_mode & 0o777 == 0o600
+
+    def migration_snapshot():
+        return snapshot(farm), snapshot(authority)
+
+    before_status = migration_snapshot()
+    live_status_options = [*status_options, "--live", "--compute", "off", "--timeout-ms", 10000]
+    for failure, role in (("farmer_unavailable", "farmer"), ("solver_unavailable", "solver"), ("solver_stopped", "solver")):
+        flags(**{failure: True})
+        unavailable = json.loads(run(*live_status_options, "--json", code=2).stdout)
+        assert unavailable["read_only"] and not unavailable["inspection_complete"] and unavailable["diagnosis"]["blocking"]
+        assert role in unavailable["blocking_reason"] and unavailable["services"]["diagnosis"]["status"] == "unavailable"
+        assert "--max-host-ram" not in unavailable["services"]["diagnosis"]["next_safe_action"]
+        assert unavailable["compute"]["diagnosis"]["status"] == "disabled" and migration_snapshot() == before_status
+    flags()
+    live_status = json.loads(run(*live_status_options, "--json").stdout)
+    assert live_status["inspection_complete"] and live_status["live_service_health"] == "prerequisites-observed"
+    assert live_status["diagnosis"]["status"] == "live-prerequisites-observed" and live_status["blocking_reason"] is None
+    assert "farming confirmation policy" in live_status["services"]["diagnosis"]["unknowns"]
+    human_status = run(*live_status_options).stdout
+    assert live_status["diagnosis"]["condition"] in human_status and live_status["diagnosis"]["next_safe_action"] in human_status
+    limited = json.loads(run(*live_status_options, "-M", "192M", "--json", code=2).stdout)
+    assert not limited["inspection_complete"] and "memory grant is too small" in limited["services"]["diagnosis"]["condition"]
+    assert "--max-host-ram" in limited["services"]["diagnosis"]["next_safe_action"] and migration_snapshot() == before_status
+    flags(rpc_delay_seconds=5)
+    began = time.monotonic()
+    timed_out = json.loads(run(*status_options, "--live", "--compute", "off", "--timeout-ms", 100, "--json", code=2).stdout)
+    assert time.monotonic() - began < 2 and not timed_out["inspection_complete"]
+    assert "budget" in timed_out["services"]["diagnosis"]["condition"] and migration_snapshot() == before_status
+    flags(farmer_unavailable=True, solver_unavailable=True)
+    verified_authority = saved_replacement_authority(private_record(authority, "grow-replot.plan"), "verified_stage")
+    assert status["active_replacement"]["current_native_observation"] == f"matching-verified-stage-native-{verified_authority}"
+    assert migration_snapshot() == before_status, "status changed saved progress or native objects"
+    samples = watch_status(command, directory / "migration-status-watch.log", "--from-plan", review_file)
+    assert all(sample["replot_status"] and sample["durable_phase"] == "replacing" and sample["active_verified_stage"] and
+               sample["live_service_health"] == "not-queried" for sample in samples)
+    assert migration_snapshot() == before_status, "migration status watch changed saved progress or native objects"
+    flags()
+    run("fill", "--from-plan", review_file, "--chia-executable", directory / "missing-reader", *options, code=2)
+    assert migration_snapshot() == before_status, "explicit local override was ignored or changed progress on refusal"
+    saved_local = local_bindings.read_bytes()
+    local_bindings.chmod(0o644)
+    private_before = migration_snapshot()
+    private_refusal = run("fill", "--from-plan", review_file, *options, code=2)
+    assert "owner-only permissions" in private_refusal.stdout + private_refusal.stderr and migration_snapshot() == private_before
+    local_bindings.chmod(0o600)
+    local_rows = saved_local[:-65].decode().splitlines(keepends=True)
+    local_identity = shlex.split(local_rows[1])
+    local_identity[2] = "foreign-host-fixture"
+    local_rows[1] = " ".join(json.dumps(value) for value in local_identity) + "\n"
+    foreign_body = "".join(local_rows).encode()
+    local_bindings.write_bytes(foreign_body + hashlib.sha256(foreign_body).hexdigest().encode() + b"\n")
+    foreign_before = migration_snapshot()
+    foreign_refusal = run("fill", "--from-plan", review_file, *options, code=2)
+    assert "another host or user" in foreign_refusal.stdout + foreign_refusal.stderr and migration_snapshot() == foreign_before
+    run("plan", "--revalidate", "--from-plan", review_file, "--harvester", profile_file, "--farm-adapter", "chia",
+        *adapter, *options, "--save-plan", directory / "explicit foreign-default replacement.plan")
+    assert migration_snapshot() == foreign_before, "explicit local binding review trusted or changed foreign defaults"
+    local_bindings.write_bytes(saved_local)
+    before_status = migration_snapshot()
+    stale_successor = directory / "stale successor.plan"
+    stale = json.loads(run("plan", "--revalidate", "--from-plan", review_file, "--harvester", profile_file,
+                           *adapter, *options, "--save-plan", stale_successor, "--json").stdout)
+    assert not stale["activated"] and migration_snapshot() == before_status
+    assert SEED not in stale_successor.read_text(encoding="utf-8")
+    successor_metadata = json.loads(run("plan", "--from-plan", stale_successor, "--json").stdout)
+    assert successor_metadata["saved_successor"] and successor_metadata["metadata_only"] and successor_metadata["feasible"] is None
+    assert successor_metadata["selected_policy_digest"] == stale["successor_digest"]
+    assert successor_metadata["reviewed_journal_digest"] == stale["reviewed_journal_digest"] and migration_snapshot() == before_status
+    flags(legacy_plot_public_keys={str(source): "ab" * 48})
+    imported_mismatch = run("fill", "--from-plan", stale_successor, "--harvester", profile_file, *adapter, *options, code=2)
+    assert "original public key" in imported_mismatch.stdout + imported_mismatch.stderr
+    assert migration_snapshot() == before_status, "unverified imported source metadata activated a policy or changed saved local defaults"
+    flags()
+    # Saved private defaults restore the accepted local profile and reader;
+    # no keys, --harvester or installed-reader flags are repeated.
+    execute = ["fill", "--from-plan", review_file, *options]
+    staged, = farm.glob(".xchplot2/replot-*/stage-*.building")
+    guarded = migration_snapshot()
+    direct = run("grow", staged, "--max-members", 2, "--devices", "cpu", "--compute", "off", "-M", ram, code=2)
+    assert "migration-managed directory" in direct.stdout + direct.stderr
+    assert migration_snapshot() == guarded, "direct growth changed an active migration's sealed stage"
+    staged_group, staged_k, staged_strength, _, staged_meta, staged_memo = header(staged)
+    for index, reserved in enumerate((farm / ".xchplot2", staged.parent)):
+        assert reserved.is_dir()
+        raw_manifest = directory / f"reserved raw batch-{index}.tsv"
+        raw_manifest.write_text(f"{staged_k} {staged_strength} 0 {staged_meta} raw-v2 {staged_group} {staged_memo} " +
+                                json.dumps(str(reserved), ensure_ascii=False) + ' "ordinary.plot2"\n', encoding="utf-8")
+        for operation in (
+                ("fill", reserved, *keys, *options),
+                ("plot", "-k", 18, "-n", 1, *keys, "-o", reserved,
+                 "--devices", "cpu", "--compute", "off", "-M", ram),
+                ("batch", raw_manifest, "--devices", "cpu", "--compute", "off", "-M", ram)):
+            refused = run(*operation, code=2)
+            assert "reserved .xchplot2" in refused.stdout + refused.stderr
+            assert migration_snapshot() == guarded, "ordinary fill, plot or raw batch changed reserved migration bookkeeping"
+    run(*execute, point="replot-replacement-published", code=86)
+    replacement_hash = digest(final)
+    if sync_probe:
+        for parent, operation in ((staged.parent, "migration staging directory"), (farm, "migration publication directory")):
+            failed = run(*execute, code=2, sync_fault=(parent, final))
+            assert "observed plot directory sync" in failed.stderr and operation in failed.stderr, failed
+            assert digest(source) == source_hash and digest(final) == replacement_hash
+    before_status = migration_snapshot()
+    renamed_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
+    assert renamed_status["journal_digest"] == stale["reviewed_journal_digest"] and not renamed_status["active_published"]
+    assert renamed_status["active_replacement"]["current_native_observation"] == "verified-object-renamed-publication-pending"
+    assert migration_snapshot() == before_status, "renamed replacement status changed saved progress or native objects"
+    # Native publication precedes the durable published stamp. Preserve that
+    # supported rename recovery, then advance the journal before testing stale
+    # successor refusal; readiness has not yet been acknowledged.
+    # A pre-receipt rename from an older executable is still authorized by
+    # the verified stage. Refuse conflicting names, then recover the same inode.
+    legacy_final = final.with_suffix(".plot2")
+    final.rename(legacy_final)
+    old_inode = legacy_final.stat().st_ino
+    final.write_bytes(b"occupied")
+    conflict = run(*execute, code=2)
+    assert "both migration publication names" in conflict.stderr
+    assert final.read_bytes() == b"occupied" and digest(legacy_final) == replacement_hash and digest(source) == source_hash
+    final.unlink()
+    flags(historical_discovery=True)
+    run(*execute, point="replot-journal-one-published", code=86)
+    flags()
+    assert not legacy_final.exists() and final.stat().st_ino == old_inode
+    before_status = migration_snapshot()
+    published_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
+    assert published_status["active_published"] and not published_status["active_ready_history"]
+    # The controller committed before the destination replica at this crash
+    # boundary; status must use that newer authority for its native evidence.
+    assert published_status["replica_publication_pending"]
+    published_authority = saved_replacement_authority(private_record(authority, "grow-replot.plan"), "published")
+    assert published_status["active_replacement"]["current_native_observation"] == f"matching-published-native-{published_authority}"
+    assert published_status["journal_digest"] != stale["reviewed_journal_digest"] and digest(final) == replacement_hash
+    assert migration_snapshot() == before_status, "published replacement status changed saved progress or native objects"
+    if sync_probe:
+        failed = run(*execute, code=2, sync_fault=(farm, final))
+        assert "observed plot directory sync" in failed.stderr and "migration publication directory" in failed.stderr, failed
+        assert digest(source) == source_hash and digest(final) == replacement_hash
+    guarded = migration_snapshot()
+    stale_attempt = run("fill", "--from-plan", stale_successor, *options, code=2)
+    assert "advanced after this successor was reviewed" in stale_attempt.stdout + stale_attempt.stderr
+    assert migration_snapshot() == guarded, "stale unactivated successor changed progress"
+    stale_status = json.loads(run("plan", "--status", "--from-plan", stale_successor, "--json").stdout)
+    assert stale_status["selected_policy_binding"] == "stale-boundary"
+    assert stale_status["reviewed_journal_digest"] == stale["reviewed_journal_digest"] != stale_status["journal_digest"]
+    assert migration_snapshot() == guarded, "stale successor status changed progress"
+    immutable = run("grow", final, "--max-members", 2, "--devices", "cpu", "--compute", "off", "-M", ram, code=2)
+    assert "published migration groups are immutable" in immutable.stdout + immutable.stderr
+    assert migration_snapshot() == guarded, "direct growth changed an immutable migration publication"
+
+    # A real sealed replacement must remain intact during both retryable
+    # outages and permanent mismatches. Saved reviews cannot bypass live checks.
+    for failure in ("unloaded", "wrong_key", "conflicting_group_id", "inactive", "stale", "farmer_disconnected", "farmer_unloaded",
+                    "farmer_syncing", "farmer_mismatch", "solver_stopped", "solver_disconnected", "pool_external"):
+        flags(**{failure: True})
+        if failure in ("wrong_key", "conflicting_group_id", "inactive", "pool_external"):
+            run(*execute, code=2)
+        else:
+            wait_for_service(*execute)
+        assert digest(source) == source_hash and digest(final) == replacement_hash
+        assert not private_record(farm, "grow-farm.plan").exists()
+    flags(packed_plots=True)
+    run(*execute, point="replot-replacement-ready", code=86)
+    offline = farm.with_name("historical publication offline")
+    farm.rename(offline)
+    try:
+        fenced = run(*execute, code=2)
+        assert "reconnect the historical migration destination" in fenced.stderr
+        assert digest(offline / source.name) == source_hash and digest(offline / final.name) == replacement_hash
+    finally:
+        offline.rename(farm)
+    run(*execute, point="replot-retirement-intent", code=86)
+    assert digest(source) == source_hash
+    flags(farmer_disconnected=True)
+    wait_for_service(*execute)
+    assert source.exists() and digest(source) == source_hash and digest(final) == replacement_hash
+    flags(inactive=True)
+    run(*execute, code=2)
+    assert source.exists() and digest(source) == source_hash, "resumed intent hid the source without fresh readiness"
+    flags()
+    run(*execute, point="replot-source-renamed", code=86)
+    assert not source.exists()
+    if sync_probe:
+        claim, = farm.glob(".xchplot2-retire-*/source-*")
+        failed = run(*execute, code=2, sync_fault=(claim.parent, claim))
+        assert "sync retirement claim" in failed.stderr and digest(claim) == source_hash, failed
+    run(*execute, point="replot-retirement-claimed", code=86)
+    claimed_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
+    assert claimed_status["active_sources"][0]["current_native_observation"] == "exact-claimed-object-present"
+    updated_profile = json.loads(profile_file.read_text(encoding="utf-8"))
+    for resource in updated_profile["farm_resources"]["resources"]:
+        if resource["kind"] == "host_memory":
+            resource["capacity"] += ram
+    updated_file = directory / "updated local farm.json"
+    updated_file.write_text(json.dumps(updated_profile), encoding="utf-8")
+    (reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 2\n", encoding="utf-8")
+    guarded = migration_snapshot()
+    run(*execute, code=2)
+    assert migration_snapshot() == guarded, "unreviewed reader drift changed a claimed source"
+    successor_file = directory / "active successor.plan"
+    successor = json.loads(run("plan", "--revalidate", "--from-plan", review_file, "--harvester", updated_file,
+                               *adapter, *options, "--farm-adapter-timeout-ms", 120000, "--save-plan", successor_file, "--json").stdout)
+    assert not successor["activated"] and migration_snapshot() == guarded and SEED not in successor_file.read_text(encoding="utf-8")
+    execute = ["fill", "--from-plan", successor_file, "--harvester", updated_file, *adapter, *options]
+    run(*execute, point="replot-policy-durable", code=86)
+    activated = migration_snapshot()
+    run("fill", "--from-plan", review_file, *options, code=2)
+    assert migration_snapshot() == activated, "original review dropped an active successor policy"
+    active_status = json.loads(run("plan", "--status", "--from-plan", successor_file, "--json").stdout)
+    assert active_status["active_policy_digest"] == successor["successor_digest"]
+    assert active_status["origin_review_digest"] == successor["origin_review_digest"]
+    assert active_status["selected_policy_binding"] == "active"
+    origin_status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
+    assert origin_status["selected_policy_binding"] == "origin-with-active-successor"
+    # The real activation-before-defaults crash retains the old local file.
+    # A single route can bind the successor's embedded policy without reusing
+    # that stale profile; then an explicit accepted profile is saved again.
+    run("fill", "--from-plan", successor_file, *options, "--farm-adapter-timeout-ms", 120000, point="replot-before-unlink", code=86)
+    run(*execute, point="replot-before-unlink", code=86)
+    execute = ["fill", "--from-plan", successor_file, *options]
+    run(*execute, point="replot-before-unlink", code=86)
+    claims = list(farm.glob(".xchplot2-retire-*/**/*"))
+    assert any(p.is_file() and digest(p) == source_hash for p in claims), "claim disappeared before unlink"
+    flags(solver_stopped=True)
+    wait_for_service(*execute)
+    assert any(p.is_file() and digest(p) == source_hash for p in claims), "stopped solver removed a claimed source"
+    flags(inactive=True)
+    run(*execute, code=2)
+    assert any(p.is_file() and digest(p) == source_hash for p in claims), "network refusal removed the claimed source"
+    flags()
+    if sync_probe:
+        reviewed_status = ("plan", "--status", "--from-plan", successor_file, "--json")
+        before = json.loads(run(*reviewed_status).stdout)
+        removal = claim.parent / ".xchplot2-work"
+        for _ in range(2):
+            failed = run(*execute, code=2, sync_fault=(removal, removal / ("apply-" + claim.name)), sync_absent=True)
+            assert "sync retired source directory" in failed.stderr and not source.exists() and not claim.exists(), failed
+            status = json.loads(run(*reviewed_status).stdout)
+            assert status["journal_digest"] == before["journal_digest"] and status["completed_retirements"] == 0
+            assert digest(final) == replacement_hash
+        parked = directory / "original private retirement directory"
+        claim.parent.rename(parked)
+        try:
+            claim.parent.mkdir(mode=0o700)
+            failed = run(*execute, code=2)
+            assert "private claim directory changed" in failed.stderr, failed
+            status = json.loads(run(*reviewed_status, code=2).stdout)
+            assert status["journal_digest"] == before["journal_digest"] and status["completed_retirements"] == 0
+            assert digest(final) == replacement_hash
+        finally:
+            claim.parent.rmdir()
+            parked.rename(claim.parent)
+    else:
+        run(*execute, point="replot-source-unlinked", code=86)
+    for point in ("replot-removal-cleaned", "replot-receipt-synced", "replot-handoff-all-staged",
+                  "replot-handoff-one-published", "replot-handoff-complete"):
+        run(*execute, point=point, code=86)
+        assert digest(final) == replacement_hash
+    run(*execute)
+    assert not source.exists() and private_record(farm, "grow-farm.plan").is_file() and private_record(farm, "grow-replot.plan").is_file()
+    assert (review_file.read_bytes(), review_file.stat().st_mtime_ns) == saved_review
+    for name in ("grow-farm.plan", "grow-replot.plan"):
+        assert private_record(farm, name).stat().st_mode & 0o777 == 0o600
+    proof = run("verify", final, "--full", "--trials", 100)
+    found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+    assert found and int(found[1]) > 0
+    assert header(final)[3] == 1
+    run("fill", farm, "--resume", "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet")
+    assert digest(final) == replacement_hash and list(farm.glob("*.gplot")) == [final]
+    if reference:
+        group, k, strength, count, meta, memo = header(final)
+        fragments = directory / "reference fragments"
+        fragments.mkdir()
+        raw = fragments / "0.plot2"
+        run("test", k, group, strength, 0, meta, "--raw", "-m", memo, "-o", fragments, "-N", raw.name)
+        inputs = fragments / "group.inputs"
+        inputs.write_text(f"{k} {strength} {meta} {group} {memo}\n" + json.dumps(str(raw), ensure_ascii=False) + "\n", encoding="utf-8")
+        canonical = fragments / "canonical.gplot"
+        comparison = subprocess.run([str(reference), "assemble-only", str(inputs), str(canonical), "512"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=180)
+        assert comparison.returncode == 0, (comparison.stdout, comparison.stderr)
+        assert digest(canonical) == replacement_hash
+    print("PASS reviewed migration, fresh readiness refusals, crash recovery, immutable handoff and full proofs", flush=True)
+
+    # Review another policy after an immutable completed prefix. Both policy
+    # and ordinary progress revisions must recover across destination replicas.
+    chain_old = directory / "successor chain old"
+    chain_destinations = [directory / "successor chain left", directory / "successor chain right"]
+    for path in [chain_old, *chain_destinations]:
+        path.mkdir()
+    chain_sources = [chain_old / "first.plot", chain_old / "second.plot"]
+    chain_sources[0].write_bytes(legacy)
+    chain_sources[1].write_bytes(legacy[:id_start] + protected_id + legacy[id_start + len(plot_id):])
+    chain_reader = directory / "successor chain reader"
+    (chain_reader / "config").mkdir(parents=True)
+    chain_config = chain_reader / "config" / "config.yaml"
+
+    def chain_threads(threads):
+        chain_config.write_text(f"self_hostname: localhost\nharvester:\n  num_threads: {threads}\n", encoding="utf-8")
+
+    chain_threads(1)
+    (chain_reader / "fixture.json").write_text(json.dumps({
+        "roots": list(map(str, [chain_old, *chain_destinations])),
+        "legacy_plot_public_keys": {str(chain_sources[1]): FARMING_PLOT_KEY}}), encoding="utf-8")
+    chain_adapter = ["--chia-root", chain_reader, "--chia-executable", executable]
+    chain_inventory = directory / "successor chain inventory.plan"
+    chain_catalog = json.loads(run("plan", "--inventory", chain_old, *chain_adapter,
+                                   "--save-plan", chain_inventory, "--json").stdout)
+    chain_profile = json.loads(json.dumps(profile))
+    for workload in chain_profile["farm_resources"]["workloads"]:
+        workload["plot_count"] = len(chain_catalog["plots"])
+    chain_profile_file = directory / "successor chain profile.json"
+    chain_profile_file.write_text(json.dumps(chain_profile), encoding="utf-8")
+    chain_options = list(options)
+    chain_review_file = directory / "successor chain origin.plan"
+    chain_before = tuple(snapshot(path) for path in [chain_old, *chain_destinations])
+    sampled = json.loads(run("plan", *chain_destinations, "--replot", chain_inventory, "--harvester", chain_profile_file,
+                             *chain_adapter, *chain_options, "--replot-verification", "sampled", "--json").stdout)
+    assert sampled["verification_policy"]["first_groups"] == 1 and sampled["verification_policy"]["every_groups"] == 0
+    assert [batch["full_proof_required"] for batch in sampled["batches"]] == [True, False]
+    chain_review = json.loads(run("plan", *chain_destinations, "--replot", chain_inventory, "--harvester", chain_profile_file,
+                                  *chain_adapter, *chain_options, "--replot-verification", "sampled",
+                                  "--replot-proof-first-groups", 0, "--replot-proof-every-groups", 2,
+                                  "--save-plan", chain_review_file, "--json").stdout)
+    assert [batch["full_proof_required"] for batch in chain_review["batches"]] == [False, True]
+    assert tuple(snapshot(path) for path in [chain_old, *chain_destinations]) == chain_before
+    assert [batch["source_count"] for batch in chain_review["batches"]] == [2, 0]
+    assert {Path(batch["path"]).parent for batch in chain_review["batches"]} == set(chain_destinations)
+    assert len({Path(batch["path"]).name for batch in chain_review["batches"]}) == len(chain_destinations)
+    replicas = [private_record(Path(item["directory"]), "grow-replot.plan") for item in chain_review["space"]]
+    run("fill", "--from-plan", chain_review_file, "--harvester", chain_profile_file, *chain_adapter, *chain_options, *keys,
+        point=f"replot-journal-one-published:{len(replicas)}", code=86)
+
+    def chain_private_farms():
+        return [private_replot_farm(path) for path in replicas]
+
+    private_farm = chain_private_farms()[0]
+    assert all(body == private_farm for body in chain_private_farms()), "preparation replicas disagree on private identity"
+    chain_threads(2)
+    chain_first_profile = directory / "successor chain first profile.json"
+    chain_first_profile.write_text(json.dumps(chain_profile), encoding="utf-8")
+    chain_first_file = directory / "successor chain first.plan"
+    before = tuple(snapshot(path) for path in [chain_old, *chain_destinations])
+    chain_first = json.loads(run("plan", "--revalidate", "--from-plan", chain_review_file, "--harvester", chain_first_profile,
+                                 *chain_adapter, *chain_options, "--save-plan", chain_first_file, "--json").stdout)
+    assert tuple(snapshot(path) for path in [chain_old, *chain_destinations]) == before
+    pending = json.loads(run("plan", "--status", "--from-plan", chain_first_file, "--json").stdout)
+    assert pending["selected_policy_binding"] == "pending" and pending["reviewed_journal_digest"] == pending["journal_digest"]
+    run("fill", "--from-plan", chain_first_file, "--harvester", chain_first_profile, *chain_adapter, *chain_options,
+        point="replot-policy-activated", code=86)
+    run("fill", "--from-plan", chain_first_file, *chain_options, point="replot-receipt-synced", code=86)
+    chain_outputs = [Path(batch["path"]) for batch in chain_review["batches"]]
+    receipt = replot_artifacts(chain_outputs[0].parent, chain_review["job_id"]) / "receipt-0"
+    receipt_bytes, prefix_hash = receipt.read_bytes(), digest(chain_outputs[0])
+    # Receipt publication precedes prefix advancement. Here the next journal
+    # update is exactly complete_replot_batch; stop after the controller and
+    # every destination replica commit.
+    run("fill", "--from-plan", chain_first_file, *chain_options,
+        point=f"replot-journal-one-published:{len(replicas) + 1}", code=86)
+    prefix = json.loads(run("plan", "--status", "--from-plan", chain_first_file, "--json").stdout)
+    assert prefix["completed_replacements"] == 1 and prefix["completed_retirements"] == len(chain_sources)
+    assert prefix["completed_receipt_chain_verified"] and not prefix["replica_publication_pending"]
+    completed_output, = prefix["completed_outputs"]
+    assert not completed_output["full_proof_validated"] and prefix["completed_full_proof_validated_groups"] == 0
+    assert completed_output["current_native_observation"] == f"matching-saved-native-{saved_replacement_authority(receipt)}"
+    assert not list(chain_outputs[1].parent.glob(".xchplot2/replot-*/stage-*.building"))
+    assert receipt.read_bytes() == receipt_bytes and digest(chain_outputs[0]) == prefix_hash
+    assert all(body == private_farm for body in chain_private_farms()), "completed prefix changed private farm identity"
+
+    chain_threads(3)
+    chain_second_profile = directory / "successor chain second profile.json"
+    chain_second_profile.write_text(json.dumps(chain_profile), encoding="utf-8")
+    chain_second_file = directory / "successor chain second.plan"
+    before = tuple(snapshot(path) for path in [chain_old, *chain_destinations])
+    chain_second = json.loads(run("plan", "--revalidate", "--from-plan", chain_first_file, "--harvester", chain_second_profile,
+                                  *chain_adapter, *chain_options, "--replot-verification", "strict",
+                                  "--save-plan", chain_second_file, "--json").stdout)
+    assert chain_second["verification_policy"]["mode"] == "strict"
+    assert chain_second["parent_policy_digest"] == chain_first["successor_digest"]
+    assert chain_second["origin_review_digest"] == chain_first["origin_review_digest"] and chain_second["completed_replacements"] == 1
+    successor_text = chain_second_file.read_text(encoding="utf-8")
+    assert successor_text.count("ordinary-group-replot-review-v") == 1
+    embedded_origin = shlex.split(farming_plan_rows(chain_second_file.read_bytes()[:-65])[1].decode("utf-8"))[0].encode("utf-8")
+    assert embedded_origin == chain_review_file.read_bytes()[:-65]
+    assert hashlib.sha256(embedded_origin).hexdigest() == chain_second["origin_review_digest"]
+    assert tuple(snapshot(path) for path in [chain_old, *chain_destinations]) == before
+    # Publish the authority and first destination, leaving the other replica
+    # staged so both old and new published destination records are exercised.
+    run("fill", "--from-plan", chain_second_file, "--harvester", chain_second_profile, *chain_adapter, *chain_options,
+        point="replot-journal-one-published:2", code=86)
+    partial = json.loads(run("plan", "--status", "--from-plan", chain_second_file, "--json").stdout)
+    assert partial["selected_policy_binding"] == "active" and partial["replica_publication_pending"]
+    assert len({replica["published_digest"] for replica in partial["replicas"]}) > 1
+    assert partial["completed_replacements"] == 1 and receipt.read_bytes() == receipt_bytes
+    before = tuple(snapshot(path) for path in [chain_old, *chain_destinations])
+    for prior in (chain_review_file, chain_first_file):
+        run("fill", "--from-plan", prior, *chain_options, code=2)
+        assert tuple(snapshot(path) for path in [chain_old, *chain_destinations]) == before, "prior policy changed a partially published successor"
+    prior_status = json.loads(run("plan", "--status", "--from-plan", chain_first_file, "--json").stdout)
+    assert prior_status["selected_policy_binding"] == "different-active-policy"
+    run("fill", "--from-plan", chain_second_file, "--harvester", chain_second_profile, *chain_adapter, *chain_options,
+        point="replot-journal-one-published", code=86)
+    reconciled = json.loads(run("plan", "--status", "--from-plan", chain_second_file, "--json").stdout)
+    assert not reconciled["replica_publication_pending"] and reconciled["active_policy_digest"] == chain_second["successor_digest"]
+    assert receipt.read_bytes() == receipt_bytes and digest(chain_outputs[0]) == prefix_hash
+    assert all(body == private_farm for body in chain_private_farms()), "successor policy changed saved keys or fixed assignments"
+    run("fill", "--from-plan", chain_second_file, "--harvester", chain_second_profile, *chain_adapter, *chain_options)
+    chain_complete = json.loads(run("plan", "--status", "--from-plan", chain_second_file, "--json").stdout)
+    assert [output["full_proof_validated"] for output in chain_complete["completed_outputs"]] == [False, True]
+    assert chain_complete["completed_full_proof_validated_groups"] == 1
+    assert not any(path.exists() for path in chain_sources)
+    assert receipt.read_bytes() == receipt_bytes and digest(chain_outputs[0]) == prefix_hash
+    assert all(body == private_farm for body in chain_private_farms())
+    for output in chain_outputs:
+        proof = run("verify", output, "--full", "--trials", 100)
+        found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+        assert found and int(found[1]) > 0
+    print("PASS repeated reviewed successors preserve completed receipts and private identity across interrupted replica publication", flush=True)
+
+    # Journal progress alone does not bind an unfinished engine checkpoint.
+    for engine, initial_point, advance_point, active_point in (
+            ("incremental", "marked", "direct-committed", "finalizing"),
+            ("staged", "stage-run-committed", "stage-pack-committed", "stage-tail-committed"),
+            ("merged", "merge-run-committed", "merge-pack-committed", "merge-layout-ready-committed"),
+            ("external", "external-pack-initialized-after-checkpoint", "external-pack-after-checkpoint", "external-ready-after-checkpoint")):
+        partial_farm = directory / ("partial successor " + engine)
+        partial_farm.mkdir()
+        partial_source = partial_farm / "legacy.plot"
+        partial_source.write_bytes(legacy)
+        partial_reader = directory / ("partial reader " + engine)
+        (partial_reader / "config").mkdir(parents=True)
+        partial_config = partial_reader / "config" / "config.yaml"
+
+        def partial_threads(threads):
+            partial_config.write_text(f"self_hostname: localhost\nharvester:\n  num_threads: {threads}\n", encoding="utf-8")
+
+        partial_threads(1)
+        (partial_reader / "fixture.json").write_text(json.dumps({"roots": [str(partial_farm)]}), encoding="utf-8")
+        partial_adapter = ["--chia-root", partial_reader, "--chia-executable", executable]
+        partial_inventory = directory / (engine + " partial inventory.plan")
+        run("plan", "--inventory", partial_farm, *partial_adapter, "--save-plan", partial_inventory, "--json")
+        partial_profile = json.loads(json.dumps(profile))
+        partial_profile["farm_resources"]["native"].update(engine=engine, scratch_resources=disks if engine == "external" else [])
+        partial_profile_file = directory / (engine + " partial profile.json")
+        partial_profile_file.write_text(json.dumps(partial_profile), encoding="utf-8")
+        partial_options = list(external_options if engine == "external" else options)
+        partial_options[partial_options.index("--construction") + 1] = engine
+        partial_origin = directory / (engine + " partial origin.plan")
+        partial_review = json.loads(run("plan", partial_farm, "--replot", partial_inventory, "--harvester", partial_profile_file,
+                                        *partial_adapter, *partial_options, "--save-plan", partial_origin, "--json").stdout)
+        run("fill", "--from-plan", partial_origin, "--harvester", partial_profile_file, *partial_adapter, *partial_options, *keys,
+            point=initial_point, code=86)
+        initial_status = json.loads(run("plan", "--status", "--from-plan", partial_origin, "--json").stdout)
+        assert not initial_status["active_verified_stage"] and not initial_status["active_published"]
+        private_path = private_record(partial_farm, "grow-replot.plan")
+        partial_private_farm = private_replot_farm(private_path)
+        partial_threads(2)
+        partial_successor = directory / (engine + " partial successor.plan")
+        before = snapshot(partial_farm)
+        run("plan", "--revalidate", "--from-plan", partial_origin, "--harvester", partial_profile_file,
+            *partial_adapter, *partial_options, "--save-plan", partial_successor, "--json")
+        assert snapshot(partial_farm) == before and partial_source.read_bytes() == legacy
+        assert partial_successor.read_bytes().startswith(b"ordinary-group-replot-revalidation-v2\n")
+        evidence = shlex.split(farming_plan_rows(partial_successor.read_bytes()[:-65])[-1].decode("utf-8"))
+        assert evidence[1] == engine and len(evidence[2]) == len(evidence[3]) == 64
+        wrong_engine = json.loads(json.dumps(partial_profile))
+        wrong_engine["farm_resources"]["native"]["engine"] = "staged" if engine != "staged" else "incremental"
+        wrong_profile = directory / (engine + " wrong engine.json")
+        wrong_profile.write_text(json.dumps(wrong_engine), encoding="utf-8")
+        rejected_review = directory / (engine + " rejected successor.plan")
+        run("plan", "--revalidate", "--from-plan", partial_origin, "--harvester", wrong_profile,
+            *partial_adapter, *partial_options, "--save-plan", rejected_review, code=2)
+        assert not rejected_review.exists() and snapshot(partial_farm) == before
+
+        # Resume the origin only to another durable engine checkpoint. The
+        # reviewed private journal stays unchanged, so its digest is insufficient.
+        partial_threads(1)
+        run("fill", "--from-plan", partial_origin, "--harvester", partial_profile_file, *partial_adapter, *partial_options,
+            point=advance_point, code=86)
+        advanced = json.loads(run("plan", "--status", "--from-plan", partial_origin, "--json").stdout)
+        assert advanced["journal_digest"] == initial_status["journal_digest"] and not advanced["active_verified_stage"]
+        assert private_replot_farm(private_path) == partial_private_farm
+        partial_threads(2)
+        before = snapshot(partial_farm)
+        stale = run("fill", "--from-plan", partial_successor, "--harvester", partial_profile_file,
+                    *partial_adapter, *partial_options, code=2)
+        assert "checkpoint or native stage changed" in stale.stdout + stale.stderr and snapshot(partial_farm) == before
+        current_successor = directory / (engine + " current partial successor.plan")
+        current = json.loads(run("plan", "--revalidate", "--from-plan", partial_origin, "--harvester", partial_profile_file,
+                                  *partial_adapter, *partial_options, "--save-plan", current_successor, "--json").stdout)
+        assert snapshot(partial_farm) == before
+        run("fill", "--from-plan", current_successor, "--harvester", partial_profile_file, *partial_adapter, *partial_options,
+            point="replot-policy-activated", code=86)
+        activated = json.loads(run("plan", "--status", "--from-plan", current_successor, "--json").stdout)
+        engine_before = snapshot(partial_farm)
+        run("fill", "--from-plan", current_successor, *partial_options, point=active_point, code=86)
+        progressing = json.loads(run("plan", "--status", "--from-plan", current_successor, "--json").stdout)
+        assert progressing["journal_digest"] == activated["journal_digest"] and snapshot(partial_farm) != engine_before
+        assert progressing["active_policy_digest"] == current["successor_digest"] and private_replot_farm(private_path) == partial_private_farm
+        run("fill", "--from-plan", current_successor, *partial_options)
+        assert not partial_source.exists() and private_replot_farm(private_path) == partial_private_farm
+        output = Path(partial_review["batches"][0]["path"])
+        proof = run("verify", output, "--full", "--trials", 100)
+        found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+        assert found and int(found[1]) > 0
+    print("PASS unfinished checkpoints bind successors and continue after reviewed activation", flush=True)
+
+    # Source and target implementations use distinct explicit local routes.
+    # The old route deliberately has no compatible target full-node interface.
+    routed_farm = directory / "routed farm"
+    routed_farm.mkdir()
+    routed_source = routed_farm / "legacy.plot"
+    routed_source.write_bytes(legacy)
+    route_specs = []
+    for name, kind, extra in (("old-gh", "gigahorse", {"source_only": True, "version": "fixture-gh-v1"}),
+                              ("new-chia", "chia", {"target_only": True, "pool_external": True, "pool_protocol_version": 2})):
+        config = directory / name
+        (config / "config").mkdir(parents=True)
+        (config / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n", encoding="utf-8")
+        (config / "fixture.json").write_text(json.dumps({"roots": [str(routed_farm)], **extra}), encoding="utf-8")
+        route_specs.append({"id": name, "kind": kind, "root": str(config), "executable": str(executable),
+                            "source_roots": [str(routed_farm)] if name == "old-gh" else []})
+    routed_profile = json.loads(json.dumps(profile))
+    routed_profile["farm_adapters"] = {"schema": 1, "target_route": "new-chia", "routes": route_specs}
+    routed_profile["farm_resources"]["native"].update(min_pool_difficulty=17, pool_protocol_version=2, engine="external", scratch_resources=disks)
+    routed_file = directory / "routed profile.json"
+    routed_file.write_text(json.dumps(routed_profile), encoding="utf-8")
+    routed_inventory = directory / "routed inventory.plan"
+    observed = json.loads(run("plan", "--inventory", routed_farm, "--harvester", routed_file,
+                              "--save-plan", routed_inventory, "--json").stdout)
+    assert observed["plots"][0]["harvester"] == "old-gh" and observed["network"]["target_route"] == "new-chia"
+    routed_review = directory / "routed migration.plan"
+    reviewed = json.loads(run("plan", routed_farm, "--replot", routed_inventory, "--harvester", routed_file,
+                              *external_options, "--reclaim-before-bytes", observed["plots"][0]["identity"]["allocated_bytes"], "--save-plan", routed_review, "--json").stdout)
+    assert reviewed["feasible"] and reviewed["reclaim_before_bytes"] > 0
+    before = snapshot(routed_farm)
+    run("fill", routed_review, *keys, "--harvester", routed_file, *external_options, "--temp-capacity-bytes", 1, code=2)
+    assert snapshot(routed_farm) == before and not private_record(routed_farm, "grow-replot.plan").exists()
+    target_fixture = Path(route_specs[1]["root"]) / "fixture.json"
+    target_original = target_fixture.read_bytes()
+    for change in ({"pool_difficulty": 16}, {"pool_protocol_version": 1}, {"pool_uninitialized": True}):
+        target_fixture.write_text(json.dumps({**json.loads(target_original), **change}), encoding="utf-8")
+        rejected_pool = run("fill", routed_review, *keys, "--harvester", routed_file, *external_options, code=2)
+        failure = (rejected_pool.stdout + rejected_pool.stderr).lower()
+        assert ("pool" in failure or (change.get("pool_uninitialized") and "integer" in failure)) and snapshot(routed_farm) == before
+    target_fixture.write_bytes(target_original)
+    run("fill", routed_review, *keys, *adapter, *external_options, code=2)
+    assert snapshot(routed_farm) == before, "saved public route IDs authorized a missing local adapter profile"
+    swapped = json.loads(json.dumps(routed_profile))
+    swapped["farm_adapters"]["target_route"] = "old-gh"
+    wrong_route = directory / "wrong route.json"
+    wrong_route.write_text(json.dumps(swapped), encoding="utf-8")
+    run("fill", routed_review, *keys, "--harvester", wrong_route, *external_options, code=2)
+    assert snapshot(routed_farm) == before, "changed target route wrote before rejecting the saved binding"
+    uncovered = json.loads(json.dumps(routed_profile))
+    uncovered["farm_adapters"]["routes"][0]["source_roots"] = []
+    wrong_route.write_text(json.dumps(uncovered), encoding="utf-8")
+    run("fill", routed_review, *keys, "--harvester", wrong_route, *external_options, code=2)
+    assert snapshot(routed_farm) == before, "missing source route wrote before rejection"
+    run("fill", routed_review, *keys, "--harvester", routed_file, *external_options,
+        point="replot-replacement-published", code=86)
+    routed_final = Path(reviewed["batches"][0]["path"])
+    routed_hash = digest(routed_final)
+    old_fixture = Path(route_specs[0]["root"]) / "fixture.json"
+    original_fixture = old_fixture.read_bytes()
+    try:
+        old_fixture.write_text(json.dumps({"roots": [str(routed_farm)], "version": "fixture-gh-v1"}), encoding="utf-8")
+        doubled = run("fill", routed_review, "--harvester", routed_file, *external_options, code=2)
+        assert "outside the reviewed reader/catalog scope" in doubled.stdout + doubled.stderr
+        assert routed_source.exists() and digest(routed_final) == routed_hash
+    finally:
+        old_fixture.write_bytes(original_fixture)
+    run("fill", routed_review, "--harvester", routed_file, *external_options)
+    routed_final = Path(reviewed["batches"][0]["path"])
+    assert not routed_source.exists() and digest(routed_final) == replacement_hash
+    assert private_record(routed_farm, "grow-farm.plan").is_file()
+    print("PASS distinct source/target adapters, initialized RewardPuzzle v2 pooling, external positive credit and reviewed difficulty/protocol gates", flush=True)
+
+    # Mutate only the old reader while this invocation constructs its real
+    # replacement, or after it claims the old object. A restart-only preflight
+    # cannot detect the first event and target-only leases cannot detect either.
+    for when in ("published", "claimed"):
+        for change in (("config", "version", "population", "replacement") if when == "published" else
+                       ("config", "version", "population", "target_population", "replacement")):
+            guarded_farm = directory / f"source guard {when} {change}"
+            guarded_farm.mkdir()
+            guarded_source = guarded_farm / "legacy.plot"
+            guarded_source.write_bytes(legacy)
+            guarded_hash = digest(guarded_source)
+            guarded_routes = []
+            for spec in route_specs:
+                config = directory / f"{when} {change} {spec['id']}"
+                (config / "config").mkdir(parents=True)
+                (config / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n", encoding="utf-8")
+                is_source = spec["id"] == "old-gh"
+                settings = {"roots": [str(guarded_farm)], "source_only" if is_source else "target_only": True}
+                if is_source:
+                    settings["version"] = "fixture-gh-v1"
+                (config / "fixture.json").write_text(json.dumps(settings), encoding="utf-8")
+                guarded_routes.append({**spec, "root": str(config), "source_roots": [str(guarded_farm)] if is_source else []})
+            guarded_profile = json.loads(json.dumps(profile))
+            guarded_profile["farm_adapters"] = {"schema": 1, "target_route": "new-chia", "routes": guarded_routes}
+            guarded_file = directory / f"source guard {when} {change}.json"
+            guarded_file.write_text(json.dumps(guarded_profile), encoding="utf-8")
+            guarded_inventory = directory / f"source guard {when} {change}.inventory"
+            run("plan", "--inventory", guarded_farm, "--harvester", guarded_file, "--save-plan", guarded_inventory, "--json")
+            guarded_review = directory / f"source guard {when} {change}.plan"
+            policy = ["--replot-confirmation", "directory", "--reclaim-before-bytes", 0] if change == "replacement" else []
+            planned = json.loads(run("plan", guarded_farm, "--replot", guarded_inventory, "--harvester", guarded_file,
+                                     *options, *policy, "--save-plan", guarded_review, "--json").stdout)
+            assert planned["feasible"]
+            target = Path(guarded_routes[1]["root"])
+            settings = json.loads((target / "fixture.json").read_text(encoding="utf-8"))
+            settings["mutate_source"] = {"when": when, "change": change, "root": guarded_routes[0]["root"], "source": str(guarded_source)}
+            (target / "fixture.json").write_text(json.dumps(settings), encoding="utf-8")
+            refused = run("fill", guarded_review, "--harvester", guarded_file, *options, *keys, code=2)
+            assert (target / "source-mutated").read_text(encoding="utf-8") == change
+            failure = (refused.stdout + refused.stderr).lower()
+            if change == "replacement":
+                replacement = Path(planned["batches"][0]["path"])
+                assert replacement.with_suffix(".saved").is_file() and not list(guarded_farm.glob("*.gplot")), failure
+                assert f"expected regular file: {replacement}" in refused.stderr, failure
+                status = json.loads(run("plan", "--status", "--from-plan", guarded_review, "--json", code=2).stdout)
+                assert status["completed_retirements"] == 0, status
+            else:
+                assert "reader" in failure or "scope" in failure, failure
+            claims = list(guarded_farm.glob(".xchplot2-retire-*/source-*"))
+            if when == "published":
+                assert guarded_source.exists() and digest(guarded_source) == guarded_hash and not claims
+            else:
+                assert not guarded_source.exists() and len(claims) == 1 and digest(claims[0]) == guarded_hash
+                if change == "replacement":
+                    claim, = claims
+                    private_job = directory / "claimed source intrusion.tsv"
+                    private_job.write_text(f'18 2 0 0 raw-v2 {"12" * 32} "" {json.dumps(str(claim.parent), ensure_ascii=False)} "{claim.name}"\n',
+                                           encoding="utf-8")
+                    before = snapshot(claim.parent)
+                    refusal = run("batch", private_job, "--devices", "cpu", "--compute", "off", code=2)
+                    assert "manifest line 1: output directory is in the reserved .xchplot2 metadata or group workspace directories" in refusal.stderr, refusal.stderr
+                    assert digest(claim) == guarded_hash and snapshot(claim.parent) == before, "raw batch changed a private retirement claim"
+            assert not private_record(guarded_farm, "grow-farm.plan").exists()
+    print("PASS source reader checks and mapped replacement preservation before claim and unlink", flush=True)
+
+    # A native plots-remove operation rewrites YAML as well as unloading the
+    # source directory. Preserve the replacement directory and every other
+    # setting, for distinct readers and one shared source/target Chia reader.
+    for shared in (False, True):
+        name = "shared" if shared else "distinct"
+        old = directory / f"{name} unload old"
+        destination = directory / f"{name} unload target"
+        old.mkdir()
+        destination.mkdir()
+        old_source = old / "legacy.plot"
+        old_source.write_bytes(legacy)
+        old_hash = digest(old_source)
+        old_reader = directory / f"{name} unload reader"
+        new_reader = old_reader if shared else directory / f"{name} unload target reader"
+        for config in {old_reader, new_reader}:
+            (config / "config").mkdir(parents=True)
+
+        def config_text(roots, rewritten=False):
+            dirs = ("  plot_directories:\n" + "".join("  - " + json.dumps(str(path)) + "\n" for path in roots)) if roots else "  plot_directories: []\n"
+            if rewritten:
+                return "harvester:\n  num_threads: 1\n" + dirs + "self_hostname: localhost\n"
+            return "# initial conventional config\nself_hostname: &self_hostname \"localhost\"\nharvester:\n  num_threads: 1\n" + dirs
+
+        original_config = config_text([old, destination] if shared else [old])
+        (old_reader / "config" / "config.yaml").write_text(original_config, encoding="utf-8")
+        old_settings = {"roots": [str(old), str(destination)] if shared else [str(old)]}
+        if not shared:
+            old_settings.update(source_only=True, version="fixture-gh-v1")
+            (new_reader / "config" / "config.yaml").write_text(config_text([destination]), encoding="utf-8")
+            (new_reader / "fixture.json").write_text(json.dumps({"roots": [str(destination)], "target_only": True}), encoding="utf-8")
+        (old_reader / "fixture.json").write_text(json.dumps(old_settings), encoding="utf-8")
+        unload_routes = [{"id": "new-chia" if shared else "old-gh", "kind": "chia" if shared else "gigahorse",
+                          "root": str(old_reader), "executable": str(executable),
+                          "source_roots": [str(old), str(destination)] if shared else [str(old)]}]
+        if not shared:
+            unload_routes.append({"id": "new-chia", "kind": "chia", "root": str(new_reader), "executable": str(executable),
+                                  "source_roots": [str(destination)]})
+        unload_profile = json.loads(json.dumps(profile))
+        unload_profile["farm_adapters"] = {"schema": 1, "target_route": "new-chia", "routes": unload_routes}
+        unload_file = directory / f"{name} unload profile.json"
+        unload_file.write_text(json.dumps(unload_profile), encoding="utf-8")
+        unload_inventory = directory / f"{name} unload inventory.plan"
+        unload_catalog = json.loads(run("plan", "--inventory", old, destination, "--harvester", unload_file,
+                                        "--save-plan", unload_inventory, "--json").stdout)
+        assert unload_catalog["retirement_readers"]
+        unload_review = directory / f"{name} unload migration.plan"
+        planned = json.loads(run("plan", destination, "--replot", unload_inventory, "--harvester", unload_file,
+                                 *options, "--save-plan", unload_review, "--json").stdout)
+        assert planned["feasible"]
+        after = config_text([destination] if shared else [], rewritten=True)
+        # Public review alone cannot authorize a changed reader context.
+        (old_reader / "config" / "config.yaml").write_text(after, encoding="utf-8")
+        run("fill", unload_review, "--harvester", unload_file, *options, *keys, code=2)
+        assert old_source.exists() and digest(old_source) == old_hash and not private_record(destination, "grow-replot.plan").exists()
+        (old_reader / "config" / "config.yaml").write_text(original_config, encoding="utf-8")
+        run("fill", unload_review, "--harvester", unload_file, *options, *keys, point="replot-retirement-intent", code=86)
+        assert old_source.exists() and digest(old_source) == old_hash
+        (old_reader / "config" / "config.yaml").write_text(after, encoding="utf-8")
+        (old_reader / "fixture.json").write_text(json.dumps({**old_settings, "roots": [str(destination)] if shared else []}), encoding="utf-8")
+        run("fill", unload_review, "--harvester", unload_file, *options)
+        final_unload = Path(planned["batches"][0]["path"])
+        assert not old_source.exists() and digest(final_unload) == replacement_hash and private_record(destination, "grow-farm.plan").is_file()
+    print("PASS durable reviewed source-directory removal with distinct and shared target configurations", flush=True)
+
+    # Resource-only bootstrap: actual disk space is ample. Complete serialized
+    # CPU envelopes fit separately; their simultaneous response does not fit.
+    resource_farm = directory / "resource-only migration"
+    resource_farm.mkdir()
+    resource_source = resource_farm / "legacy.plot"
+    resource_source.write_bytes(legacy)
+    resource_reader = directory / "resource-only reader"
+    (resource_reader / "config").mkdir(parents=True)
+    (resource_reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n", encoding="utf-8")
+    (resource_reader / "fixture.json").write_text(json.dumps({"roots": [str(resource_farm)]}), encoding="utf-8")
+    resource_adapter = ["--chia-root", resource_reader, "--chia-executable", executable]
+    resource_inventory = directory / "resource-only inventory.plan"
+    resource_catalog = json.loads(run("plan", "--inventory", resource_farm, *resource_adapter,
+                                      "--save-plan", resource_inventory, "--json").stdout)
+    resource_profile = json.loads(json.dumps(profile))
+    for workload in resource_profile["farm_resources"]["workloads"]:
+        for use in workload["uses"]:
+            if use["resource"] == cpu:
+                use.update(quality_us=10000000, proof_us=10000000)
+    for phase in ("construction", "verification"):
+        for demand in resource_profile["farm_resources"]["native"][phase]:
+            if demand["resource"] == cpu:
+                demand["work_us"] = 55000000
+    resource_file = directory / "resource-only profile.json"
+    resource_file.write_text(json.dumps(resource_profile), encoding="utf-8")
+    before = snapshot(resource_farm)
+    refused = json.loads(run("plan", resource_farm, "--replot", resource_inventory, "--harvester", resource_file,
+                            *resource_adapter, *options, "--replot-verification", "strict", "--reclaim-before-bytes", 0, "--json", code=2).stdout)
+    assert not refused["feasible"] and any("response-deadline-exceeded" in reason for reason in refused["infeasibility_reasons"])
+    refused_file = directory / "infeasible resource review.plan"
+    refused_saved = json.loads(run("plan", resource_farm, "--replot", resource_inventory, "--harvester", resource_file,
+                                  *resource_adapter, *options, "--replot-verification", "strict", "--reclaim-before-bytes", 0,
+                                  "--save-plan", refused_file, "--json", code=2).stdout)
+    assert refused_saved["infeasibility_reasons"] == refused["infeasibility_reasons"] and not refused_saved["saved_plan"]
+    assert not refused_file.exists() and snapshot(resource_farm) == before, "infeasible saved review changed the farm"
+    resource_credit = resource_catalog["plots"][0]["identity"]["allocated_bytes"]
+    resource_review = directory / "resource-only migration.plan"
+    reviewed_resource = json.loads(run("plan", resource_farm, "--replot", resource_inventory, "--harvester", resource_file,
+                                      *resource_adapter, *options,
+                                      "--replot-verification", "strict", "--save-plan", resource_review, "--json").stdout)
+    assert reviewed_resource["feasible"] and reviewed_resource["reclaim_before_bytes"] == resource_credit and snapshot(resource_farm) == before
+    assert shutil.disk_usage(resource_farm).free > ram + 256 * mib, "resource-only fixture unexpectedly depends on disk pressure"
+    resource_final = Path(reviewed_resource["batches"][0]["path"])
+    run("fill", resource_review, "--harvester", resource_file, *resource_adapter, *options, *keys,
+        point="replot-source-unlinked", code=86)
+    assert not resource_source.exists() and not resource_final.exists()
+    assert not list(resource_farm.glob(".xchplot2/replot-*/stage-*.building")), "resource-only predelete followed construction instead of enabling it"
+    unlinked = json.loads(run("plan", "--status", "--from-plan", resource_review, "--json").stdout)
+    assert unlinked["active_sources"][0]["durable_state"] == "claimed"
+    assert unlinked["active_sources"][0]["current_native_observation"] == "original-and-claim-absent"
+    assert unlinked["outstanding_predelete_bytes"] == unlinked["predelete_limit_bytes"] == resource_credit
+    resource_private_farm = private_replot_farm(private_record(resource_farm, "grow-replot.plan"))
+    # Review a changed native phase envelope after unlink but before retirement
+    # is recorded. The old workload bounds remain; current unconfirmed demand
+    # still fits, while the original physical deletion debt cannot disappear.
+    unlinked_profile = json.loads(json.dumps(resource_profile))
+    for phase in ("construction", "verification"):
+        original_work = next(demand["work_us"] for demand in profile["farm_resources"]["native"][phase] if demand["resource"] == cpu)
+        for demand in unlinked_profile["farm_resources"]["native"][phase]:
+            if demand["resource"] == cpu:
+                demand["work_us"] = original_work
+    unlinked_profile_file = directory / "unlinked successor profile.json"
+    unlinked_profile_file.write_text(json.dumps(unlinked_profile), encoding="utf-8")
+    unlinked_successor_file = directory / "unlinked successor.plan"
+    before = snapshot(resource_farm)
+    unlinked_successor = json.loads(run("plan", "--revalidate", "--from-plan", resource_review, "--harvester", unlinked_profile_file,
+                                       *resource_adapter, *options, "--save-plan", unlinked_successor_file, "--json").stdout)
+    assert snapshot(resource_farm) == before and not unlinked_successor["activated"]
+    run("fill", "--from-plan", unlinked_successor_file, "--harvester", unlinked_profile_file, *resource_adapter, *options,
+        point="replot-policy-activated", code=86)
+    debt = json.loads(run("plan", "--status", "--from-plan", unlinked_successor_file, "--json").stdout)
+    assert debt["selected_policy_binding"] == "active" and debt["active_sources"][0]["durable_state"] == "claimed"
+    assert debt["outstanding_predelete_bytes"] == debt["predelete_limit_bytes"] == resource_credit
+    assert private_replot_farm(private_record(resource_farm, "grow-replot.plan")) == resource_private_farm
+    before = snapshot(resource_farm)
+    run("fill", "--from-plan", resource_review, *options, code=2)
+    assert snapshot(resource_farm) == before, "original review changed an activated unlink-before-retirement successor"
+    run("fill", "--from-plan", unlinked_successor_file, *options)
+    assert digest(resource_final) == replacement_hash and private_record(resource_farm, "grow-farm.plan").is_file()
+    complete = json.loads(run("plan", "--status", "--from-plan", unlinked_successor_file, "--json").stdout)
+    assert complete["outstanding_predelete_bytes"] == 0 and complete["completed_receipt_chain_verified"]
+    assert private_replot_farm(private_record(resource_farm, "grow-replot.plan")) == resource_private_farm
+    resource_receipt = replot_artifacts(resource_final.parent, reviewed_resource["job_id"]) / "receipt-0"
+    completed_output, = complete["completed_outputs"]
+    assert completed_output["current_native_observation"] == f"matching-saved-native-{saved_replacement_authority(resource_receipt)}"
+    assert shlex.split(resource_receipt.read_bytes()[:-65].decode("utf-8"))[1] == unlinked_successor["origin_review_digest"]
+    proof = run("verify", resource_final, "--full", "--trials", 100)
+    found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+    assert found and int(found[1]) > 0
+    print("PASS resource-only predelete despite ample disk, exact source unload, post-unlink recovery, byte parity and full proofs", flush=True)
+
+    # Routine migration does not need an expensive proof-phase reservation.
+    # Explicit pre-delete debt still authorizes removal before construction;
+    # structural success cannot claim that the removed plot is recoverable.
+    structural_farm = directory / "structural predelete migration"
+    structural_farm.mkdir()
+    structural_source = structural_farm / "legacy.plot"
+    structural_source.write_bytes(legacy)
+    structural_reader = directory / "structural predelete reader"
+    (structural_reader / "config").mkdir(parents=True)
+    (structural_reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n", encoding="utf-8")
+    (structural_reader / "fixture.json").write_text(json.dumps({"roots": [str(structural_farm)]}), encoding="utf-8")
+    structural_adapter = ["--chia-root", structural_reader, "--chia-executable", executable]
+    structural_inventory = directory / "structural predelete inventory.plan"
+    structural_catalog = json.loads(run("plan", "--inventory", structural_farm, *structural_adapter,
+                                        "--save-plan", structural_inventory, "--json").stdout)
+    structural_profile = json.loads(json.dumps(resource_profile))
+    for field in ("verification", "max_verification_us", "verification_cpu_threads"):
+        structural_profile["farm_resources"]["native"].pop(field)
+    structural_profile_file = directory / "structural without proof grant.json"
+    structural_profile_file.write_text(json.dumps(structural_profile), encoding="utf-8")
+    structural_credit = structural_catalog["plots"][0]["identity"]["allocated_bytes"]
+    structural_review = directory / "structural predelete migration.plan"
+    before = snapshot(structural_farm)
+    no_credit = json.loads(run("plan", structural_farm, "--replot", structural_inventory, "--harvester", structural_profile_file,
+                              *structural_adapter, *options, "--reclaim-before-bytes", 0, "--json", code=2).stdout)
+    assert not no_credit["feasible"] and snapshot(structural_farm) == before
+    planned = json.loads(run("plan", structural_farm, "--replot", structural_inventory, "--harvester", structural_profile_file,
+                             *structural_adapter, *options, "--reclaim-before-bytes", structural_credit,
+                             "--save-plan", structural_review, "--json").stdout)
+    assert planned["feasible"] and planned["verification_policy"]["mode"] == "structural"
+    assert not planned["batches"][0]["full_proof_required"] and snapshot(structural_farm) == before
+    strict_without_grant = json.loads(run("plan", structural_farm, "--replot", structural_inventory, "--harvester", structural_profile_file,
+                                          *structural_adapter, *options, "--reclaim-before-bytes", structural_credit,
+                                          "--replot-verification", "strict", "--json", code=2).stdout)
+    assert not strict_without_grant["feasible"] and snapshot(structural_farm) == before
+    run("fill", structural_review, "--harvester", structural_profile_file, *structural_adapter, *options, *keys,
+        point="replot-source-unlinked", code=86)
+    structural_final = Path(planned["batches"][0]["path"])
+    assert not structural_source.exists() and not structural_final.exists()
+    assert not list(replot_artifacts(structural_farm, planned["job_id"]).glob("stage-*.building"))
+    debt_before = snapshot(structural_farm)
+    debt_status = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
+    assert debt_status["outstanding_predelete_bytes"] == structural_credit and debt_status["active_full_proof_validated"] is None
+    assert snapshot(structural_farm) == debt_before, "structural predelete status changed recovery state"
+    private_dir, = structural_farm.glob(".xchplot2-retire-*")
+    parked = directory / "predelete private retirement directory"
+    private_dir.rename(parked)
+    try:
+        refused = run("fill", structural_review, *options, code=2)
+        assert not structural_final.exists(), refused
+        status = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json", code=2).stdout)
+        assert status["journal_digest"] == debt_status["journal_digest"] and status["completed_retirements"] == 0
+        assert status["outstanding_predelete_bytes"] == structural_credit
+    finally:
+        parked.rename(private_dir)
+    run("fill", structural_review, *options, point="replot-replacement-verified", code=86)
+    verified = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
+    assert verified["active_verified_stage"] and verified["active_full_proof_validated"] is False
+    assert verified["active_replacement"]["full_proof_validated"] is False
+    run("fill", structural_review, *options)
+    structural_complete = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
+    assert structural_complete["completed_receipt_chain_verified"] and structural_complete["outstanding_predelete_bytes"] == 0
+    assert structural_complete["completed_full_proof_validated_groups"] == 0
+    assert structural_complete["completed_outputs"][0]["full_proof_validated"] is False
+    assert digest(structural_final) == replacement_hash and private_record(structural_farm, "grow-farm.plan").is_file()
+    assert not (structural_farm / "grow-replot.plan").exists() and not (structural_farm / "grow-farm.plan").exists()
+    print("PASS default structural migration without a proof grant, explicit predelete interruption/resume and truthful saved evidence", flush=True)
+
+    # Key-free review does not prescribe NFT versus OG. Once prepared, keys
+    # are immutable, as checked above; a first preparation may choose OG.
+    og_farm = directory / "OG migration"
+    og_farm.mkdir()
+    og_source = og_farm / "legacy.plot"
+    og_source.write_bytes(legacy)
+    og_reader = directory / "OG reader"
+    (og_reader / "config").mkdir(parents=True)
+    (og_reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n", encoding="utf-8")
+    (og_reader / "fixture.json").write_text(json.dumps({"roots": [str(og_farm)]}), encoding="utf-8")
+    og_adapter = ["--chia-root", og_reader, "--chia-executable", executable]
+    og_inventory = directory / "OG inventory.plan"
+    run("plan", "--inventory", og_farm, *og_adapter, "--save-plan", og_inventory, "--json")
+    og_review = directory / "OG migration.plan"
+    reviewed_og = json.loads(run("plan", og_farm, "--replot", og_inventory, "--harvester", profile_file,
+                                *og_adapter, *options, "--save-plan", og_review, "--json").stdout)
+    run("fill", og_review, "--harvester", profile_file, *og_adapter, *options,
+        "-f", FARMER, "--pool-pk", FARMER, "-S", SEED)
+    og_final = Path(reviewed_og["batches"][0]["path"])
+    assert not og_source.exists() and len(header(og_final)[5]) == 256
+    proof = run("verify", og_final, "--full", "--trials", 100)
+    found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+    assert found and int(found[1]) > 0
+    print("PASS first preparation OG route, truthful loaded key metadata and full proofs", flush=True)
+
+    # A real saved pool and embedded CPU executor use the same migration
+    # controller. These declared protocol fixtures do not measure farm load.
+    cpus = len(os.sched_getaffinity(0))
+    if cpus < 4:
+        print("SKIP protected compute migration: insufficient inherited CPU lanes for the complete concurrent fixture reservations", flush=True)
+        return
+    compute_farm = directory / "compute migration"
+    compute_farm.mkdir()
+    compute_source = compute_farm / "legacy.plot"
+    compute_source.write_bytes(legacy)
+    compute_reader = directory / "compute reader"
+    (compute_reader / "config").mkdir(parents=True)
+    (compute_reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n", encoding="utf-8")
+    (compute_reader / "fixture.json").write_text(json.dumps({"roots": [str(compute_farm)],
+                                                            "plot_public_key": COMPUTE_FARMING_PLOT_KEY}), encoding="utf-8")
+    compute_adapter = ["--chia-root", compute_reader, "--chia-executable", executable]
+    compute_inventory = directory / "compute inventory.plan"
+    compute_catalog = json.loads(run("plan", "--inventory", compute_farm, *compute_adapter,
+                                     "--save-plan", compute_inventory, "--json").stdout)
+    membership = directory / "migration ' compute é membership"
+    run("compute", "create", "--no-start", "--directory", membership, "--name", "protected migration fixture")
+    # Leave saved caps unset so command limits can exercise the reviewed
+    # physical envelope without additional membership limits.
+    run("compute", "configure", "--directory", membership, "--interface", "lo", "--discovery", "off",
+        "--offer-backend", "cpu", "--offer-cpus", 0, "--offer-ram", 0, "--max-brokers", 16)
+    import ssl
+    credentials = membership / "credentials.pem"
+    if not credentials.exists():
+        credentials = membership / "cert.pem"
+    certificate = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+                            credentials.read_text(encoding="utf-8"), re.S).group()
+    identity = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
+    compute_profile = json.loads(json.dumps(profile))
+    compute_resources = compute_profile["farm_resources"]
+    for resource in compute_resources["resources"]:
+        if resource["kind"] == "cpu":
+            resource["capacity"] = cpus
+    for workload, current in zip(compute_resources["workloads"], compute_catalog["farm_resources"]["workloads"]):
+        workload.update(id=current["id"], plot_count=current["plot_count"])
+    native = compute_resources["native"]
+    native.update(engine="external", max_ram_bytes=2 * ram, max_batch_members=2, max_group_members=2,
+                  scratch_resources=disks, construction=demands(2 * ram + 64 * mib, phase_cpu),
+                  verification=demands(2 * ram + 64 * mib, phase_cpu),
+                  compute_owner_identity=identity, compute_broker_identity=identity, compute_broker_host=compute_catalog["host"])
+    native["compute_services"] = demands(192 * mib)
+    native["compute_services"][-1].update(resident_units=128 * mib, transient_units=64 * mib)
+    native["compute_workers"] = [{"tls_identity": identity, "host": compute_catalog["host"], "gpu_identity": "",
+                                  "cpu_threads": 2, "slots": 1, "host_bytes": ram // 2, "gpu_bytes": 0,
+                                  "standing_host_bytes": 256 * mib, "standing_gpu_bytes": 0,
+                                  "allowed_kinds": ["generate-cpu", "encode"],
+                                  "reservation": [{"resource": cpu, "reserved_units": 2, "bounded": True},
+                                                  {"resource": memory, "resident_units": 256 * mib,
+                                                   "transient_units": ram // 2 - 256 * mib, "bounded": True}]}]
+    compute_file = directory / "protected compute profile.json"
+    compute_file.write_text(json.dumps(compute_profile), encoding="utf-8")
+    compute_options = list(external_options)
+    for key, value in (("--compute", "auto"), ("--group-members", 2), ("--max-total-members", 2),
+                       ("--batch-members", 2), ("-M", 2 * ram), ("--capacity-bytes", 2 * ram + 256 * mib)):
+        compute_options[compute_options.index(key) + 1] = value
+    compute_options += ["--compute-directory", membership, "--compute-owner-id", "protected-migration-owner",
+                        "--offer-ram", "1G", "--offer-cpus", 2, "--offer-slots", 1,
+                        "--offer-backend", "cpu", "--compute-codec-ram", "64M", "--compute-inflight", 1,
+                        "--compute-timeout-ms", 120000]
+    remote_setup_file = directory / "remote selection.json"
+    remote_setup = json.loads(run("plan", compute_farm, "--replot", compute_inventory, "--harvester", compute_file,
+                                  *compute_adapter, *options, "--compute", "auto", "--compute-directory", membership,
+                                  "--compute-local", "off", "--compute-broker", "127.0.0.1:1",
+                                  "--save-profile", remote_setup_file, "--json").stdout)
+    for field in ("continue_setup_command", "next_command"):
+        selected = shlex.split(remote_setup[field])
+        for key, value in (("--compute-directory", str(membership)), ("--compute-local", "off"),
+                           ("--compute-broker", "127.0.0.1:1")):
+            assert selected[selected.index(key) + 1] == value
+    continued = shlex.split(remote_setup["continue_setup_command"])[1:]
+    continued[continued.index("--save-profile") + 1] = str(directory / "remote continued.json")
+    remote_continued = json.loads(run(*continued, "--json").stdout)
+    continued_options = shlex.split(remote_continued["next_command"])
+    assert continued_options[continued_options.index("--compute-local") + 1] == "off"
+    assert json.loads(remote_setup_file.read_text())["compute_settings"]["options"]["--compute-directory"] == str(membership)
+    ordinary = directory / "ordinary shared scheduler"
+    ordinary.mkdir()
+    # The two-thread offer is a ceiling. Ordinary generation fits it to the
+    # job's one shared thread. Reviewed migration has a separate worker grant.
+    ordinary_plan = json.loads(run("plan", ordinary, *compute_options, "--json").stdout)
+    assert ordinary_plan["feasible"]
+    assert not list(ordinary.iterdir()), "ordinary plan preview changed its destination"
+    compute_review = directory / "protected compute.plan"
+    before = snapshot(compute_farm)
+    uncovered_profile = json.loads(json.dumps(compute_profile))
+    for field in ("compute_owner_identity", "compute_broker_identity", "compute_broker_host", "compute_services", "compute_workers"):
+        uncovered_profile["farm_resources"]["native"].pop(field)
+    uncovered_file = directory / "uncovered compute profile.json"
+    uncovered_file.write_text(json.dumps(uncovered_profile), encoding="utf-8")
+    uncovered = json.loads(run("plan", compute_farm, "--replot", compute_inventory, "--harvester", uncovered_file,
+                              *compute_adapter, *compute_options, "--json", code=2).stdout)
+    assert not uncovered["feasible"] and any("compute worker has no reviewed physical service reservation" in reason
+                                            for reason in uncovered["infeasibility_reasons"])
+    assert snapshot(compute_farm) == before
+    compute_credit = compute_catalog["plots"][0]["identity"]["allocated_bytes"]
+    saved_compute_file = directory / "saved compute selection.json"
+    compute_setup = json.loads(run("plan", compute_farm, "--replot", compute_inventory, "--harvester", compute_file,
+                                  *compute_adapter, *compute_options, "--reclaim-before-bytes", compute_credit,
+                                  "--save-profile", saved_compute_file, "--json").stdout)
+    continued = shlex.split(compute_setup["next_command"])[1:]
+    continued[continued.index("--save-plan") + 1] = str(compute_review)
+    cpu_node = available_cpu_node(run("devices").stdout)
+    conflict = run(*continued, "--devices", cpu_node, "--compute-local", "off", "--json", code=2)
+    assert "conflicts with selected local devices" in conflict.stderr and not compute_review.exists()
+    reviewed_compute = json.loads(run(*continued, "--devices", cpu_node, "--json").stdout)
+    assert reviewed_compute["feasible"] and reviewed_compute["native_request"]["compute_enabled"] and snapshot(compute_farm) == before
+    assert str(membership) not in compute_review.read_text(), "portable review contains private compute connection settings"
+    raised_offer = list(compute_options)
+    raised_offer[raised_offer.index("--offer-ram") + 1] = "2G"
+    capped = json.loads(run("plan", "--from-plan", compute_review, "--harvester", compute_file,
+                           *compute_adapter, *raised_offer, "--json").stdout)
+    assert capped["feasible"] and 0 < capped["native_request"]["compute_offer_ram_bytes"] <= native["compute_workers"][0]["host_bytes"]
+    assert snapshot(compute_farm) == before, "adaptive compute preview changed its destination"
+    huge_offer = list(compute_options)
+    huge_offer[huge_offer.index("--offer-cpus") + 1] = 1025
+    refused_huge = run("fill", compute_review, "--harvester", compute_file, *compute_adapter, *huge_offer, *keys, code=2)
+    assert "--offer-cpus must be between 0 and 1024" in refused_huge.stdout + refused_huge.stderr
+    assert snapshot(compute_farm) == before and not private_record(compute_farm, "grow-replot.plan").exists()
+    bad_offer = list(compute_options)
+    bad_offer[bad_offer.index("--offer-ram") + 1] = "128M"
+    refusal = run("fill", compute_review, "--harvester", compute_file, *compute_adapter, *bad_offer, *keys, code=2)
+    assert "infeasible under the current execution binding" in refusal.stdout + refusal.stderr
+    assert snapshot(compute_farm) == before and not private_record(compute_farm, "grow-replot.plan").exists(), "bad local offer claimed a source before executor admission"
+    execute = shlex.split(reviewed_compute["next_command"])[1:]
+    assert execute[execute.index("--devices") + 1] == cpu_node
+    assert "--reclaim-before-bytes" not in execute, "execution command repeated a saved review selection"
+    run(*execute, *keys, point="replot-local-bindings-durable", code=86)
+    assert not private_record(compute_farm, "grow-replot.plan").exists()
+    replot_artifacts(compute_farm, reviewed_compute["job_id"]).joinpath("local-bindings").unlink()
+    run(*execute, *keys, point="replot-local-bindings-durable", code=86)
+    unrelated = private_record(compute_farm, "unrelated")
+    unrelated.write_text("preserve unrelated bookkeeping", encoding="utf-8")
+    stopped = snapshot(compute_farm)
+    resume_compute = ["fill", compute_review]
+    if not durable_root:
+        # Without export handles the portable review cannot restore its scratch paths.
+        resume_compute += ["--temp-dir", external_scratch, "--destination-temp", "on"]
+    refusal = run(*resume_compute, *keys, code=2)
+    assert "unrelated bookkeeping" in refusal.stdout + refusal.stderr, refusal.stdout + refusal.stderr
+    assert snapshot(compute_farm) == stopped
+    unrelated.unlink()
+    run(*resume_compute, *keys, point="replot-journal-all-staged", code=86)
+    # Resume from the private local binding with neither the reusable profile
+    # nor any compute flags, even though enrollment is outside the default path.
+    run(*resume_compute, "--devices", cpu_node, point="replot-replacement-verified", code=86)
+    run(*resume_compute)
+    compute_final = Path(reviewed_compute["batches"][0]["path"])
+    assert not compute_source.exists() and header(compute_final)[3] == 2
+    proof = run("verify", compute_final, "--full", "--trials", 100)
+    found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+    assert found and int(found[1]) > 0
+    if reference:
+        group, k, strength, count, meta, memo = header(compute_final)
+        raw_directory = directory / "compute reference fragments"
+        raw_directory.mkdir()
+        raw = []
+        for index in range(count):
+            path = raw_directory / f"{index}.plot2"
+            run("test", k, group, strength, index, meta, "--raw", "-m", memo, "-o", raw_directory, "-N", path.name)
+            raw.append(path)
+        inputs = raw_directory / "group.inputs"
+        inputs.write_text(f"{k} {strength} {meta} {group} {memo}\n" +
+                          "".join(json.dumps(str(path), ensure_ascii=False) + "\n" for path in raw), encoding="utf-8")
+        canonical = raw_directory / "canonical.gplot"
+        comparison = subprocess.run([str(reference), "assemble-only", str(inputs), str(canonical), "512"],
+                                    capture_output=True, text=True, encoding="utf-8", timeout=180)
+        assert comparison.returncode == 0, (comparison.stdout, comparison.stderr)
+        assert digest(canonical) == digest(compute_final), "protected compute migration differs from the independent assembler"
+    print("PASS saved-pool protected migration, adaptive offer caps, complete worker reservations, preclaim refusal, owner-key recovery, real multi-member contributions and full proofs", flush=True)
+    # The same enrolled service also needs no manual graph or codec estimate
+    # when starting an automatic job with the default execution limits.
+    automatic_compute = directory / "automatic compute migration"
+    automatic_compute.mkdir()
+    (automatic_compute / "legacy.plot").write_bytes(legacy)
+    (compute_reader / "fixture.json").write_text(json.dumps({"roots": [str(automatic_compute)],
+                                                            "plot_public_key": COMPUTE_FARMING_PLOT_KEY}), encoding="utf-8")
+    (compute_reader / "config/config.yaml").write_text(
+        "self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n  - " +
+        json.dumps(str(automatic_compute)) + "\n", encoding="utf-8")
+    automatic_options = [automatic_compute, "--replot", *compute_adapter, "-k", 18,
+                         "--group-members", 1, "--max-total-members", 1, "--max-groups", 1, "--headroom-bytes", 0,
+                         "--compute-directory", membership, "--offer-backend", "cpu",
+                         "--compute-owner-id", "protected-migration-owner"]
+    automatic_preview = json.loads(run("plan", *automatic_options, "--json").stdout)
+    assert automatic_preview["resource_policy"] == "adaptive" and automatic_preview["feasible"], automatic_preview
+    automatic_file = directory / "automatic compute profile.json"
+    automatic_setup = json.loads(run("plan", *automatic_options, "--save-profile", automatic_file, "--json").stdout)
+    assert not automatic_setup["resource_preparation"]["missing"], automatic_setup["resource_preparation"]
+    run("fill", *automatic_options, *keys, point="replot-job-prepared", code=86)
+    run("fill", automatic_compute, "--devices", cpu_node)
+    automatic_output, = automatic_compute.glob("*.gplot")
+    assert not (automatic_compute / "legacy.plot").exists()
+    run("verify", automatic_output, "--full", "--trials", 100)
+    print("PASS automatic enrolled-compute setup, default limits, saved selections and full proofs", flush=True)
+
+
+def check_compute(binary, root):
+    # Reuse the established TLS and process lifecycle fixtures.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("group_pool_test", Path(__file__).with_name("group-pool-test.py"))
+    pool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pool)
+    ca, identities = pool.certificates(root / "tls")
+    broker_port, worker_port = pool.port(), pool.port()
+    endpoint, worker_endpoint = f"127.0.0.1:{broker_port}", f"127.0.0.1:{worker_port}"
+    processes = []
+
+    def verify(path, trials):
+        result = pool.run([binary, "verify", path, "--full", "--trials", trials, "--config", os.devnull])
+        proof = re.search(r"(\d+) full proofs validated", (result.stdout + result.stderr).lower())
+        assert proof and int(proof[1]) > 0
+
+    def start(args, name):
+        process = pool.Process([binary, *args, "--config", os.devnull], root / (name + ".log"))
+        processes.append(process)
+        return process
+
+    try:
+        cert, key = identities["broker"]
+        broker = start(["compute", "broker", "--listen", endpoint, "--tls-ca", ca,
+                        "--tls-cert", cert, "--tls-key", key], "broker")
+        pool.wait_listener(broker, broker_port)
+        cert, key = identities["worker-a"]
+        worker = start(["compute", "join", "--broker", endpoint, "--listen", worker_endpoint,
+                        "--advertise", worker_endpoint, "--ca", ca, "--cert", cert, "--key", key,
+                        "--offer-cpus", 2, "--offer-slots", 2, "--offer-ram", 1024 * 1024 * 1024,
+                        "--generation-threads", 1, "--offer-backend", "cpu"], "worker")
+        pool.wait_listener(worker, worker_port)
+        common = ["plot", "-k", 18, "-n", 1, "-f", FARMER, "--pool-ph", POOL,
+                  "--group-members", 3, "--backend", "cpu", "--max-host-ram", "512M", "--workers", 2,
+                  "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--quiet"]
+        staged = [*common, "--construction", "staged", "--batch-members", 2]
+        owners = []
+        for owner in ("owner-a", "owner-b"):
+            cert, key = identities[owner]
+            network = ["--compute-broker", endpoint, "--compute-owner-id", owner,
+                       "--compute-ca", ca, "--compute-cert", cert, "--compute-key", key,
+                       "--compute-inflight", 2, "--compute-codec-ram", 0, "--compute-timeout-ms", 120000]
+            owners.append((owner, network, start([*staged, "-S", SEED, "-o", root / owner, *network], owner)))
+        paths = []
+        for owner, network, process in owners:
+            path = Path(process.finish().strip())
+            assert path.is_file() and header(path)[3] == 3
+            paths.append(path)
+            scoped = hashlib.sha256(b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(SEED) + owner.encode()).hexdigest()
+            result = pool.run([binary, *staged, "-S", scoped, "-o", root / (owner + "-local"), "--config", os.devnull])
+            local = Path(result.stdout.strip())
+            assert digest(local) == digest(path), "remote group differs from local construction"
+            verify(path, 100)
+        assert header(paths[0])[0] != header(paths[1])[0], "owners reused a group identity"
+        print("PASS two simultaneous plotting owners share one compute worker, byte parity and full proofs", flush=True)
+        fresh = [binary, *common, "--construction", "incremental", "--batch-members", 3,
+                 "-S", SEED, "-o", root / "remote recovered", *network, "--config", os.devnull]
+        pool.run(fresh, point="direct-committed", code=86)
+        recovered = Path(pool.run([*fresh, "--resume"]).stdout.strip())
+        assert digest(recovered) == digest(local), "recovered packed batch differs from local construction"
+        print("PASS interrupted packed compute batch recovers to the ordinary group bytes", flush=True)
+        baseline, destination, scratch = (root / name for name in ("capacity reference", "remote capacity", "remote scratch"))
+        for directory in (baseline, destination, scratch):
+            directory.mkdir()
+        options = ["-k", 22, "-f", FARMER, "--pool-ph", POOL, "--group-members", 1, "--leave-free", 0,
+                   "--construction", "external", "--temp-dir", scratch, "--temp-capacity-bytes", "128M",
+                   "--window-bytes", "64K", "--checkpoint-bytes", "64K", "-M", "1G", "-j", 2,
+                   "--backend", "cpu", "--json", "--config", os.devnull]
+        pool.run([binary, "fill", baseline, *options, "--seed", scoped, "--compute", "off",
+                  "--capacity-bytes", "64M", "--max-groups", 1, "--max-total-members", 1])
+        reference, = baseline.rglob("*.gplot")
+        result = pool.run([binary, "fill", destination, *options, "--seed", SEED, *network, "--compute-local", "off",
+                           "--capacity-bytes", reference.stat().st_size * 3 // 2, "--max-groups", 2, "--max-total-members", 2])
+        report = json.loads(result.stdout.splitlines()[-1])
+        assert report["members"] == report["generated_members"] == report["pool_partial_capacity_probes"] == 1, report
+        plot, = destination.rglob("*.gplot")
+        assert digest(plot) == digest(reference)
+        print("PASS remote capacity probes preserve the published prefix across group rollover", flush=True)
+        # A remote worker can fill the next group's RAM pocket while the only
+        # destination is writing. Every successor still enters the ordinary writer.
+        series = ["-k", 22, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "--group-members", 1,
+                  "--batch-members", 1, "--leave-free", 0, "--max-groups", 3, "--max-total-members", 3,
+                  "--capacity-bytes", "192M", "--destination-temp", "off", "--construction", "incremental",
+                  "--window-bytes", "64K", "--checkpoint-bytes", "64K", "-M", "1G", "-j", 2,
+                  "--compute-output", "packed", "--backend", "cpu", "--compute-local", "off", *network,
+                  "--json", "--config", os.devnull]
+        def intervals(log, phase):
+            return [(int(begin), int(end)) for begin, end in
+                    re.findall(r"phase=" + phase + r" [^\n]*?begin_ns=(\d+) end_ns=(\d+)", log)]
+
+        hashes = []
+        for name, overrides in (("serial", ["--generation-overlap", "off"]), ("overlap", [])):
+            target = root / ("ram-series-" + name)
+            target.mkdir()
+            process = pool.Process([binary, "fill", target, *series, *overrides, "--phase-timing", "on"], root / (target.name + ".log"))
+            processes.append(process)
+            log = process.finish()
+            report = json.loads(log.splitlines()[-1])
+            assert report["members"] == report["generated_members"] == report["pool_packed_members"] == 3
+            paths = sorted(target.rglob("*.gplot"))
+            assert len(paths) == 3
+            hashes.append([digest(path) for path in paths])
+            writes, publications, receives = (intervals(log, phase) for phase in ("fresh_payload", "publish", "ram_successor_receive"))
+            assert len(writes) == len(publications) == 3
+            assert all(writes[i][1] <= publications[i][0] <= publications[i][1] <= writes[i + 1][0] for i in range(2))
+            if name == "overlap":
+                assert receives and report["generation_overlap_members"] == len(receives)
+                assert any(start <= receiving < end for start, end in writes for receiving, _ in receives)
+                assert report["peak_modeled_bytes"] <= 1 << 30 and report["scratch_peak_bytes"] == 0
+                for path in paths:
+                    verify(path, 100)
+            else:
+                assert not receives and not report["generation_overlap_members"]
+        assert hashes[0] == hashes[1], "prefetched RAM successors differ from ordinary publication"
+        print("PASS authenticated RAM successor generation overlaps ordered single-destination writes with byte parity", flush=True)
+        peers = [root / ("ram-peer-" + str(i)) for i in range(2)]
+        for peer in peers:
+            peer.mkdir()
+        reference_peers = [root / ("ram-peer-reference-" + str(i)) for i in range(2)]
+        for peer in reference_peers:
+            peer.mkdir()
+        pool.run([binary, "fill", *reference_peers, *series, "--generation-overlap", "off"])
+        process = pool.Process([binary, "fill", *peers, *series, "--phase-timing", "on"], root / "ram-peers.log")
+        processes.append(process)
+        log = process.finish()
+        report = json.loads(log.splitlines()[-1])
+        assert report["members"] == report["generated_members"] == report["pool_packed_members"] == 6
+        assert report["peak_modeled_bytes"] <= 1 << 30 and report["scratch_peak_bytes"] == 0
+        # The fixture's two directories share one physical writer. Both ready
+        # lanes must have a foreground grant before either gets its next group.
+        assert report["destinations"] == report["peak_active_destinations"] == 2 and report["writer_groups"] == 1
+        grants = [row for row in log.splitlines() if row.startswith("[grow-controller-timing] phase=grant ")]
+        assert len(grants) == 6 and all(any(peer.name in row for row in grants[:2]) for peer in peers)
+        writes, publications = [], []
+        for peer, reference_peer in zip(peers, reference_peers):
+            lane = "\n".join(row for row in log.splitlines() if peer.name in row)
+            writes.append(intervals(lane, "fresh_payload"))
+            publications.append(intervals(lane, "publish"))
+            assert len(writes[-1]) == len(publications[-1]) == 3
+            assert all(writes[-1][i][1] <= publications[-1][i][0] <= publications[-1][i][1] <= writes[-1][i + 1][0]
+                       for i in range(2))
+            outputs, ordinary = sorted(peer.glob("*.gplot")), sorted(reference_peer.glob("*.gplot"))
+            assert len(outputs) == len(ordinary) == 3
+            for path, reference_path in zip(outputs, ordinary):
+                assert digest(path) == digest(reference_path)
+                verify(path, 100)
+        # A fast writer may have no measured service left when the other lane
+        # relinquishes its receive slot. Any optional input still belongs to
+        # the interval between the start of its predecessor and its own write.
+        receives = re.findall(r"phase=ram_successor_receive owner=(\d+) begin_ns=(\d+) end_ns=(\d+)", log)
+        assert report["generation_overlap_members"] == len(receives)
+        for owner, begin, end in receives:
+            assert int(owner) < len(peers)
+            lane = writes[int(owner)]
+            assert any(lane[i][0] <= int(begin) < int(end) <= lane[i + 1][0] for i in range(len(lane) - 1))
+        limited = root / "ram-limited"
+        limited.mkdir()
+        result = pool.run([binary, "fill", limited, *series, "-M", "120M", "--max-groups", 2, "--max-total-members", 2])
+        report = json.loads(result.stdout.splitlines()[-1])
+        assert report["members"] == report["generated_members"] == 2 and report["peak_modeled_bytes"] <= 120 << 20
+        assert not report["generation_overlap_batches"] and not report["generation_overlap_members"]
+        print("PASS ready peer priority, ordered RAM successors on busy lanes and constrained-RAM fallback", flush=True)
+        wide = common.copy()
+        wide[wide.index("--group-members") + 1] = 65
+        wide[wide.index("--max-host-ram") + 1] = "1G"
+        wide[wide.index("--window-bytes") + 1] = "1M"
+        wide[wide.index("--checkpoint-bytes") + 1] = "32M"
+        path = Path(pool.run([binary, *wide, "--construction", "external", "--temp-dir", scratch,
+                              "--batch-members", 65, "-S", SEED, "-o", root / "wide contributions",
+                              *network, "--compute-local", "off", "--config", os.devnull], timeout=360).stdout.strip())
+        assert header(path)[3] == 65
+        verify(path, 16)
+        print("PASS external compute groups spanning the contribution run limit", flush=True)
+    finally:
+        for process in reversed(processes):
+            process.stop()
+
+
+def check_automatic_compute(binary, root):
+    """Saved membership, embedded brokers, discovery and shared executors."""
+    import socket
+
+    directory = root / "automatic-compute"
+    directory.mkdir()
+    states = {name: directory / name for name in ("first", "second", "worker")}
+    processes = []
+    counter = 0
+
+    def command(*args):
+        return [str(binary), *map(str, args), "--config", os.devnull]
+
+    def environment(name):
+        env = dict(os.environ)
+        env["XDG_CONFIG_HOME"] = str(states[name])
+        env.pop("XCHPLOT2_GROW_FAILPOINT", None)
+        return env
+
+    def run(name, *args, code=0):
+        nonlocal counter
+        result = subprocess.run(command(*args), env=environment(name), capture_output=True, text=True, encoding="utf-8", timeout=180)
+        counter += 1
+        (directory / f"{counter:03d}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
+        assert "PRIVATE KEY" not in result.stdout + result.stderr
+        return result
+
+    def start(name, label, *args):
+        path = directory / (label + ".log")
+        stream = path.open("w")
+        process = subprocess.Popen(command(*args), env=environment(name), stdout=stream, stderr=subprocess.STDOUT)
+        processes.append((process, stream, path))
+        return process, path
+
+    def finish(process, path, service=None):
+        deadline = time.monotonic() + 180
+        while process.poll() is None:
+            if service:
+                required, log = service
+                assert required.poll() is None, log.read_text(encoding="utf-8")
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(process.args, 180)
+            time.sleep(0.1)
+        result = process.returncode
+        output = path.read_text(encoding="utf-8")
+        assert result == 0, (result, output)
+        paths = [Path(line) for line in output.splitlines() if line.endswith(".gplot")]
+        assert paths and all(p.is_file() for p in paths), output
+        return paths
+
+    def stop(process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+
+    keys = ["-f", FARMER, "--pool-ph", POOL]
+    limits = ["--devices", "cpu", "--max-host-ram", "1G", "--workers", 2,
+              "--window-bytes", "64K", "--checkpoint-bytes", "64K",
+              "--compute-timeout-ms", 60000, "--quiet"]
+    plot = ["plot", "-k", 18, *keys, *limits]
+    try:
+        run("first", "compute", "create", "--no-start", "--name", "storage A")
+        for name in ("second", "worker"):
+            invitation = directory / (name + ".invite")
+            run("first", "compute", "invite", invitation, "--name", name)
+            if name == "second":
+                run(name, "compute", "plotting", "add-pool", "--invitation", invitation)
+            if os.name != "nt":
+                assert invitation.stat().st_mode & 0o777 == 0o600
+        for name in ("first", "second"):
+            run(name, "compute", "configure", "--interface", "lo", "--offer-backend", "cpu",
+                "--offer-cpus", 1, "--offer-ram", "512M")
+        # A saved listener must also work when concurrent jobs share one executor.
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            worker_port = port_socket.getsockname()[1]
+        run("first", "compute", "configure", "--worker-port", worker_port)
+        refused = run("second", "compute", "join", "--max-brokers", 128, code=1)
+        assert "reduce --max-brokers or increase --offer-ram" in refused.stderr, refused
+        subscription = json.loads(run("second", "compute", "status", "--json").stdout)
+        assert subscription["plotting_source"] and subscription["defaults"]["broker"] == "auto"
+        preview = directory / "preview"
+        preview.mkdir()
+        before = {name: snapshot(state) for name, state in states.items()}
+        automatic_profile = directory / "harvester.json"
+        exported = run("first", "plan", "--save-profile", automatic_profile, "-M", "16M", "--quiet")
+        assert automatic_profile.is_file() and not exported.stdout and not exported.stderr
+        assert all(snapshot(states[name]) == saved for name, saved in before.items()), "profile export changed compute settings"
+        plan_options = [preview, "-k", 18, "--group-members", 2, "--max-total-members", 3,
+                        "--capacity-bytes", "64M", "--headroom-bytes", 0, *limits, "--json"]
+        plan = run("first", "plan", *plan_options)
+        dry_fill = run("first", "fill", *plan_options, "--plan-only")
+        assert json.loads(plan.stdout) == json.loads(dry_fill.stdout)
+        assert not list(preview.iterdir()) and all(snapshot(states[name]) == saved for name, saved in before.items())
+        automatic_review = directory / "automatic.plan"
+        run("first", "plan", *plan_options, "--save-plan", automatic_review)
+        assert automatic_review.is_file() and not list(preview.iterdir())
+        assert all(snapshot(states[name]) == saved for name, saved in before.items()), "saved review started compute services"
+
+        # No worker or dedicated broker is running: a normal plot still works.
+        made = run("first", *plot, "--max-host-ram", "512M", "--checkpoint-bytes", "auto",
+                   "-S", SEED, "-o", directory / "local")
+        output = Path(made.stdout.strip())
+        assert output.is_file() and header(output)[3] == 1 and not made.stderr
+        profile = (states["first"] / "xchplot2/compute/profile").read_text(encoding="utf-8").splitlines()
+        node = shlex.split(profile[1])[1]
+        scoped = hashlib.sha256(b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(SEED) + node.encode()).hexdigest()
+        local = Path(run("first", *plot, "--compute", "off", "-S", scoped, "-o", directory / "reference").stdout.strip())
+        assert digest(local) == digest(output), "automatic local executor changed plot bytes"
+        run("first", "grow", output, "--max-members", 3, *limits)
+        assert header(output)[3] == 3
+        run("first", "verify", output, "--full", "--trials", 100)
+        filled = run("first", "fill", "--from-plan", automatic_review, *keys, "-S", SEED, *limits)
+        fill_paths = [Path(line) for line in filled.stdout.splitlines() if line.endswith(".gplot")]
+        assert len(fill_paths) == 2 and sum(header(path)[3] for path in fill_paths) == 3, filled
+        print("PASS saved enrollment, read-only plans and automatic local plot/fill/grow", flush=True)
+
+        # Both storage machines broker their own work; a worker can arrive later.
+        jobs = [start(name, name + "-remote", *plot, "--group-members", 3, "-S", SEED,
+                      "--compute-local", "off", "-o", directory / (name + "-remote"))
+                for name in ("first", "second")]
+        time.sleep(0.5)
+        assert all(process.poll() is None for process, _ in jobs), [path.read_text(encoding="utf-8") for _, path in jobs]
+        worker, worker_log = start("worker", "shared-worker", "compute", "join", directory / "worker.invite",
+                                   "--interface", "lo", "--offer-backend", "cpu", "--offer-cpus", 1,
+                                   "--offer-ram", "512M", "--max-brokers", 16, "--worker-port", 0)
+        remote_paths = [finish(process, path, (worker, worker_log))[0] for process, path in jobs]
+        assert all(header(path)[3] == 3 for path in remote_paths)
+        assert header(remote_paths[0])[0] != header(remote_paths[1])[0]
+        assert worker.poll() is None, worker_log.read_text(encoding="utf-8")
+        for path in remote_paths:
+            run("first", "verify", path, "--full", "--trials", 100)
+        print("PASS worker arrival and one worker shared by two automatic brokers", flush=True)
+
+        mixed = directory / "mixed local and enrolled fill"
+        mixed.mkdir()
+        mixed_plan = directory / "mixed.plan"
+        cpu_node = available_cpu_node(run("first", "devices").stdout)
+        mixed_limits = list(limits)
+        mixed_limits[mixed_limits.index("--devices") + 1] = cpu_node
+        review = run("first", "plan", mixed, *plan_options[1:], "--devices", cpu_node, "--save-plan", mixed_plan)
+        assert json.loads(review.stdout)["devices_requested"] == cpu_node and not list(mixed.iterdir())
+        made = run("first", "fill", "--from-plan", mixed_plan, *keys, "-S", SEED, *mixed_limits)
+        mixed_paths = [Path(line) for line in made.stdout.splitlines() if line.endswith(".gplot")]
+        assert sorted(map(digest, mixed_paths)) == sorted(map(digest, fill_paths))
+        print("PASS selected local NUMA and enrolled worker fill with matching CPU bytes", flush=True)
+
+        # A saved dedicated broker replaces the per-job broker.
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        broker, broker_log = start("first", "dedicated-broker", "compute", "broker", "--listen", f"127.0.0.1:{port}",
+                                   "--worker-ms", 3000, "--lease-ms", 3000)
+        # A remote-only owner with a dedicated broker needs no LAN discovery.
+        run("second", "compute", "configure", "--broker", f"127.0.0.1:{port}",
+            "--interface", f"xch-no-if-{port}")
+        result = run("second", *plot, "--compute-local", "off", "-o", directory / "dedicated", "--no-quiet", "-v")
+        assert "Using broker 127.0.0.1:" in result.stderr and "Automatic broker" not in result.stderr
+        assert "LAN discovery" not in result.stderr, result.stderr
+        run("second", "compute", "configure", "--interface", "lo")
+        assert Path(result.stdout.strip()).is_file()
+        assert broker.poll() is None, broker_log.read_text(encoding="utf-8")
+        # Compare the two forms on the same already connected worker.
+        output_limits = [*limits, "--no-quiet", "--json", "-k", 18, "--construction", "incremental",
+                         "--compute-local", "off", "--group-members", 2, "--max-total-members", 2,
+                         "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
+        for form in ("packed", "encoded"):
+            target = directory / ("output " + form)
+            target.mkdir()
+            made = run("second", "fill", target, *output_limits, "--compute-output", form, *keys, "-S", SEED)
+            metrics = json.loads(made.stdout.splitlines()[-1])
+            assert metrics["new_durable_members"] == 2
+            if form == "encoded":
+                assert metrics["pool_fresh_groups"] == 1, metrics
+            else:
+                assert metrics["pool_packed_members"] == 2, metrics
+        preview = directory / "output comparison"
+        preview.mkdir()
+        prediction = json.loads(run("second", "plan", preview, *output_limits).stdout)["completion_forecast"]
+        outputs = prediction["incremental_worker_output_history"]
+        assert all(outputs[form]["samples"] >= 1 and outputs[form]["fast_seconds_per_member"] > 0 for form in ("packed", "encoded"))
+        assert prediction["source"] == "observed-worker-output-range", prediction
+        assert 0 < prediction["seconds_low"] <= prediction["seconds"] <= prediction["seconds_high"], prediction
+        changed = run("second", "plan", preview, *output_limits, "--compute-timeout-ms", 30000)
+        other = json.loads(changed.stdout)["completion_forecast"]["incremental_worker_output_history"]
+        assert all(not other[form]["samples"] for form in ("packed", "encoded")), other
+        assert not list(preview.iterdir())
+        print("PASS pooled preflight compares completed encoded-group and packed-member fills", flush=True)
+
+        explicit = [*plot, "--compute-owner-id", "storage-test", "--compute-local", "off",
+                    "-S", SEED, "-o", directory / "explicit-owner"]
+        owned = Path(run("second", *explicit).stdout.strip())
+        before = digest(owned)
+        assert Path(run("second", *explicit, "--resume").stdout.strip()) == owned
+        assert digest(owned) == before
+        scoped_owner = hashlib.sha256(b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(SEED) + b"storage-test").hexdigest()
+        reference = Path(run("second", *plot, "--compute", "off", "-S", scoped_owner,
+                             "-o", directory / "explicit-reference").stdout.strip())
+        assert digest(reference) == before, "explicit owner namespace was not preserved"
+        # Kill a frozen worker while the owner is waiting on its lease. A new
+        # process with the same enrolled identity takes over after expiration.
+        if os.name == "nt":
+            worker.kill()
+            worker.wait(timeout=10)
+        else:
+            worker.send_signal(signal.SIGSTOP)
+        recovering, recovering_log = start("second", "worker-restart", *plot, "--group-members", 3, "-S", SEED,
+                                            "--compute-local", "off", "--compute-socket-timeout-ms", 1000,
+                                            "-o", directory / "worker-restart")
+        time.sleep(0.3)
+        assert recovering.poll() is None, recovering_log.read_text(encoding="utf-8")
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(timeout=10)
+        worker, worker_log = start("worker", "restarted-worker", "compute", "join")
+        recovered = finish(recovering, recovering_log, (worker, worker_log))[0]
+        assert digest(recovered) == digest(remote_paths[1]), "worker loss changed the recovered group"
+        stop(worker)
+        stop(broker)
+        # A dedicated broker outage still permits the configured local
+        # executor to finish through the existing bounded fallback.
+        fallback = run("second", *plot, "--compute-socket-timeout-ms", 1000,
+                       "-o", directory / "broker-outage")
+        run("second", "verify", Path(fallback.stdout.strip()), "--full", "--trials", 100)
+        run("second", "compute", "configure", "--broker", "auto")
+        print("PASS worker replacement and local progress during dedicated broker outage", flush=True)
+
+        # Concurrent local jobs can each finish within the machine's generation budget.
+        same_host = [start("first", f"same-host-{i}", *plot, "--group-members", 3, "-n", 2,
+                           "-o", directory / f"same-host-{i}") for i in range(2)]
+        for process, path in same_host:
+            assert len(finish(process, path)) == 2
+        print("PASS dedicated broker selection and concurrent local plotting jobs", flush=True)
+    except Exception:
+        # Temporary fixture directories are removed on failure. Preserve the
+        # broker, worker and owner diagnostics in the install/release job log.
+        for process, stream, path in processes:
+            try:
+                stream.flush()
+                print(f"Automatic compute process {path.name} (exit={process.poll()}):\n" +
+                      path.read_text(encoding="utf-8", errors="replace"), file=sys.stderr, flush=True)
+            except OSError as error:
+                print(f"Cannot read process log {path.name}:", error, file=sys.stderr, flush=True)
+        raise
+    finally:
+        for process, stream, _ in reversed(processes):
+            stop(process)
+            stream.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--compute", action="store_true", help="also test authenticated loopback compute sharing (needs openssl)")
+    parser.add_argument("--automatic-compute", action="store_true", help="test saved enrollment and automatic LAN compute over loopback")
+    parser.add_argument("--scratch", type=Path, default=Path.cwd(), help="existing directory on real disk")
+    parser.add_argument("--suite", choices=("all", "groups", "farm"), default="all",
+                        help="run grouped plotting or the independent farm policy and recovery cases")
+    args = parser.parse_args()
+    if args.suite == "farm" and (args.compute or args.automatic_compute or args.reference):
+        parser.error("--compute, --automatic-compute and --reference apply to the group suite")
+    allocated_console = False
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        allocated_console = kernel.AllocConsole()
+        if not allocated_console and ctypes.get_last_error() != 5:
+            raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        scratch = args.scratch.resolve()
+        # Give Python a removable tree even when Windows long paths are disabled.
+        with tempfile.TemporaryDirectory(prefix="xchplot2 group é-", dir=inspection_path(scratch)) as temporary:
+            work = scratch / Path(temporary).name
+            os.environ["XDG_CONFIG_HOME"] = str(Path(work) / "empty-compute-settings")
+            os.environ["XDG_STATE_HOME"] = str(Path(work) / "migration-state")
+            os.environ["XDG_CACHE_HOME"] = str(Path(work) / "performance-cache")
+            if os.name == "nt":
+                local_data = Path(work) / "local-app-data"
+                local_data.mkdir()
+                os.environ["LOCALAPPDATA"] = str(local_data)
+            if args.suite != "farm":
+                check_dashboard(args.binary.resolve(), Path(work))
+            check(args.binary.resolve(), Path(work), args.reference.resolve() if args.reference else None, args.suite)
+            if args.suite == "farm":
+                return
+            if sys.platform == "linux":
+                check_replot(args.binary.resolve(), Path(work), args.reference.resolve() if args.reference else None)
+            if args.compute:
+                check_compute(args.binary.resolve(), Path(work))
+            if args.automatic_compute:
+                check_automatic_compute(args.binary.resolve(), Path(work))
+    finally:
+        if allocated_console:
+            kernel.FreeConsole()
+
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--mount-fixture"]:
+        check_mount_boundaries(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
+    elif sys.argv[1:2] == ["--replot-rpc-fixture"]:
+        replot_rpc_fixture(sys.argv[2:])
+    else:
+        main()

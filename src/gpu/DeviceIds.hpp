@@ -1,12 +1,12 @@
 // DeviceIds.hpp — synthetic device-id sentinels shared between the
-// CLI / BatchPlotter (host code) and the per-thread device binder.
-// Real GPU ids are 0..N-1; negative values are reserved for selectors
-// that don't correspond to a numbered device.
+// CLI / BatchPlotter (host code) and SyclBackend (per-thread queue
+// routing). Real GPU ids are 0..N-1; negative values are reserved
+// for selectors that don't correspond to a numbered device.
 //
-// On main this header lives alongside SyclBackend.hpp and is consumed
-// by the SYCL queue() routing. The cuda-only branch has no SYCL
-// backend — only kCpuDeviceId is used here, by BatchPlotter, to
-// dispatch a CPU worker through pos2-chip's Plotter (see CpuPlotter.cpp).
+// Lives in src/gpu/ rather than src/host/ because SyclBackend.hpp
+// (which can't include host-side headers) is the authoritative
+// consumer; BatchPlotter / cli.cpp pull the same constants from
+// here so the two sides agree on the encoding.
 
 #pragma once
 
@@ -14,14 +14,14 @@
 
 namespace pos2gpu {
 
-// The thread-local CUDA device starts unbound; bind_current_device()
-// in BatchPlotter pins it to a specific GPU index when the worker
-// is GPU-backed. -1 means "use whatever CUDA picks by default".
+// Default thread-local value of sycl_backend::current_device_id_ref().
+// queue() picks sycl::gpu_selector_v in this case — the single-device
+// zero-config path users see when --devices is not passed.
 inline constexpr int kDefaultGpuId = -1;
 
-// Routes BatchPlotter to dispatch the worker through pos2-chip's CPU
-// Plotter (no CUDA calls, no GPU at runtime) on host NUMA node 0. Set
-// by `cpu` / `cpu0` in --devices, or by --cpu.
+// A CPU plotter on host NUMA node 0. BatchPlotter pushes this into
+// device_ids when `cpu` / `cpu0` appears in --devices, so the
+// multi-device fan-out treats a CPU node like just-another-device.
 //
 // Historically this was "the CPU", singular — correct, because every
 // box we ran on had one node. It is now node 0 specifically, and the
@@ -30,9 +30,9 @@ inline constexpr int kCpuDeviceId = -2;
 
 // CPU node n encodes as kCpuDeviceId - n: node 0 = -2, node 1 = -3, ...
 // Growing DOWNWARD keeps node 0 on the historical -2 and leaves -1
-// (kDefaultGpuId) alone. Negative ids below -1 are therefore CPU nodes
-// and nothing else — do not add a third sentinel family here without
-// changing this encoding, because is_cpu_device() claims the whole range.
+// (kDefaultGpuId) alone. Negative ids below -1 are therefore CPU nodes and
+// nothing else — do not add a third sentinel family here without changing
+// this encoding, because is_cpu_device() below claims the whole range.
 inline constexpr int cpu_device_id(int numa_node)
 {
     return kCpuDeviceId - numa_node;

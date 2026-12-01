@@ -24,6 +24,11 @@ The parity binaries under `tools/parity/` are the correctness gate:
 - Backend-specific sort and bucket tests cover vendor kernels and scratch.
 - `plot_file_parity` covers the writer/reader round-trip.
 - Host tests cover memory budgets, spill storage, recovery, and reporting.
+- Group and farm fixtures cover durable construction, resume, retirement,
+  destination reservations, and the harvester resource limits used during migration.
+- Compute fixtures cover signed membership, broker and worker discovery,
+  admission, handoff and recovery. The network fixtures run authenticated
+  peers over loopback.
 
 Kernel, sort, and plot-format changes must pass parity at k=22 and k=28.
 Output bytes must remain identical to the pinned CPU reference. The
@@ -61,6 +66,7 @@ src/gpu/                  GPU kernels and sort backends
 src/host/
 ├── GpuPipeline           Xs → T1 → T2 → T3 orchestration
 ├── GpuBufferPool         persistent device buffers and host drain slots
+├── CpuTables / CpuPlotMemory   native CPU member generation and RAM admission
 ├── BatchPlotter          workers, memory admission, and writer queues
 ├── BatchManifest         saved identities and recovery manifests
 └── PlotFileWriterParallel  CPU reference boundary, writer, and verification
@@ -160,7 +166,7 @@ desktop, can still inflate driver memory measurements.
 `gpu_ci_info` obtains each k=28 floor from the production backend, including
 sort scratch, and records physical/free VRAM and the safety margin. The
 boundary script requires a positive driver-reported peak within the allowed
-budget, independently of allocator bookkeeping. `POS2GPU_VRAM_MARGIN_MB`
+budget, independently of allocator bookkeeping. `--vram-margin SIZE`
 remains available for driver/hardware calibration; record why a runner needs
 a different value. Other plotting overrides and self-test bypasses are
 removed by the harness.
@@ -177,8 +183,8 @@ the plotter.
 python3 scripts/test/gpu-ci-test.py
 python3 scripts/test/gpu-ci.py build --backend cuda --suite quick --logs /tmp/gpu-quick
 python3 scripts/test/gpu-ci.py build --backend cuda --suite correctness --logs /tmp/gpu-correctness
-python3 scripts/test/gpu-ci.py build --backend hip --suite vram --logs /tmp/gpu-vram
-python3 scripts/test/gpu-ci.py build --backend level_zero --suite physical --physical-vram-mib 8192 --logs /tmp/gpu-physical
+python3 scripts/test/gpu-ci.py build --backend cuda --suite vram --logs /tmp/gpu-vram
+python3 scripts/test/gpu-ci.py build --backend cuda --suite physical --physical-vram-mib 8192 --logs /tmp/gpu-physical
 ```
 
 Actions retain build logs, device inventory, CTest JUnit results, per-tier
@@ -216,8 +222,7 @@ whose provenance is incomplete.
 Repository lint checks workflow syntax, spelling, tracked Markdown, and links
 to local files and section headings. Dependabot groups updates to the three
 lint actions in one weekly PR per target branch when updates are available.
-Dependabot also checks the release Rust version on both branches. A change
-to that pin runs all four archive checks.
+Dependabot also checks the release Rust toolchain for each maintained branch.
 Keygen dependency PRs run Rust tests, all six distro Cargo installs, and
 Linux and Windows archive checks on x86-64 and ARM64.
 
@@ -243,9 +248,9 @@ release notes and release attachments unless explicitly requested. Before
 publishing, review the final notes and asset list for relevance to users.
 
 The release workflow builds the standalone CMake executable in
-`ci/release/Containerfile` with Ubuntu 22.04, CUDA 12.9.1, and CMake 3.28.3.
-Linux and Windows use the same [release Rust version](ci/release/rust-toolchain).
-CUDA targets are explicit in `scripts/build-release.sh`; keep
+`ci/release/Containerfile` with Ubuntu 22.04, CUDA 12.9.1, CMake 3.28.3 and
+the [release Rust version](ci/release/rust-toolchain). CUDA targets are explicit
+in `scripts/build-release.sh`. Keep
 the compatibility requirements in `INSTALL.md` and the archive README in
 sync when changing them. `cargo-about` collects the Rust dependency licenses
 and fails on unresolved licenses.
@@ -263,9 +268,9 @@ ARM64 includes every numeric GPU architecture reported by its compiler.
 The release matrix runs both architectures and checks each extracted archive
 on its matching Ubuntu runtime. Manual runs can select Linux or Windows.
 For pull requests, platform-specific packaging changes run on the affected OS.
-When only the release Rust version or keygen Cargo manifests change, Windows
-builds the shipped executable and every target used by the archive checks.
-Source changes, tags and manual builds compile the full target set.
+Changes limited to the release Rust version or keygen Cargo manifests build
+the shipped Windows executable and its archive-test targets. Source changes,
+tags and manual builds compile all targets and retain matching qualification tools.
 For native Windows, install the [Windows build tools](INSTALL.md#windows)
 and PowerShell 7.3+, then run:
 
@@ -288,10 +293,10 @@ from `PATH` and checks the executable's CPU architecture. The ARM64 build
 uses NVIDIA's checksum-verified component archives and includes every GPU
 architecture reported by its compiler. Windows GPU plotting and spill behavior need qualification on
 Windows hardware before the archive is advertised for those devices.
+The Windows build uses native Perl to build static OpenSSL 3 libraries.
 For affected CUDA 12.x headers, CMake applies NVIDIA's
 [64-bit PTX operand fix](https://github.com/NVIDIA/cccl/commit/270f4100dceeb6345f74fd374695e78bb0a48082)
-to a build-local copy; `BUILDINFO.txt` records the backport. The installed
-toolkit stays intact.
+to a build-local copy. The private build inventory records the backport.
 
 PR and manual runs retain both platforms' archives as workflow artifacts.
 Keep the version in `Cargo.toml`, `Cargo.lock`, and `CMakeLists.txt` identical
@@ -305,14 +310,23 @@ publication.
 
 The workflow runs host tests and tests the extracted archive on Ubuntu 22.04
 without a GPU toolkit. Run `scripts/test/release.py ARCHIVE.tar.gz` to repeat
-the archive, CPU plotting, and full-proof check. For GPU qualification, use
-the packaged executable for k=22 and k=28 CPU byte comparisons, full proofs,
-and the tier, spill, and recovery checks described above. Keep qualification
-results and detailed logs in local records or CI artifacts, and keep generated
-plots out of the tree.
-`gpu-ci.py --binary /path/to/extracted/bin/xchplot2` uses the package for
-plotting and verification while retaining the build's parity and inventory
-tools. Both must come from the same source revision and toolchain.
+the archive, CPU plotting, and full-proof check. On a CUDA host, use the exact
+archive and its adjacent `.sha256` with the original build or the matching
+`qualification-PLATFORM-ARCH` Actions artifact. Extract the latter's tarball
+and pass its directory as the build argument. It contains the test
+executables, CTest inventory, GPU probe, and `candidate.sha256` identifying
+the archive and its private build inventory.
+
+```bash
+python3 scripts/test/gpu-ci.py build/release --backend cuda --suite correctness \
+    --archive build/release/dist/ARCHIVE.tar.gz --scratch /scratch --logs /tmp/release-cuda
+```
+
+Use the same command on Windows with paths to the matching tools, ZIP, logs
+and scratch directory. The correctness suite verifies k=22 and k=28 against
+the CPU reference and checks full proofs. Run the memory-limit suites on
+an isolated supported GPU. Keep qualification results and detailed logs in
+local records or CI artifacts.
 
 ## Commit style
 
@@ -330,11 +344,16 @@ rejected). The *what* is in the diff.
 
 ## Scope of changes
 
+- Select storage operations by the capabilities of the mounted filesystem.
+  Use a safe fallback when an optimization such as preallocation is unavailable.
+  If an operation cannot preserve an existing plot, a private key, or recoverable
+  state, leave the data intact and tell the user which path or option to change.
+  Exercise interruption and resume when changing how files are published.
 - Keep unrelated refactors out of correctness or performance commits.
 - Performance changes should cite before/after numbers on a named GPU
   at a specified `k`.
-- New runtime knobs go in `REFERENCE.md`'s
-  [environment table](REFERENCE.md#environment-variables) so users can discover them.
+- Document new command-line options in their command's `REFERENCE.md` section
+  and shared plotting options in [plotting controls](REFERENCE.md#plotting-controls).
 
 ## PRs
 
@@ -350,6 +369,6 @@ Open an issue with:
 
 - Exact command line and the full stderr output.
 - GPU model and VRAM (`nvidia-smi -L`).
-- Build flavor: container (`CUDA_ARCH`), Cargo, or CMake; include toolkit
+- Build flavor: container (`--cuda-arch`), Cargo, or CMake; include toolkit
   and driver versions.
 - Whether parity tests pass on your build.

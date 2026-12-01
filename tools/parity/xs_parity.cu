@@ -31,7 +31,7 @@ using pos2gpu::parity::derive_plot_id;
     cudaError_t err = (call);                                                                \
     if (err != cudaSuccess) {                                                                \
         std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__,                \
-                     cudaGetErrorString(err));                                               \
+                     pos2gpu::cuda_error_text(err).c_str());                                 \
         std::exit(2);                                                                        \
     }                                                                                        \
 } while (0)
@@ -80,7 +80,7 @@ bool run_for(uint32_t seed, int k, bool testnet)
         /*d_temp_storage=*/nullptr,
         &temp_bytes);
     if (err != cudaSuccess) {
-        std::fprintf(stderr, "  query temp_bytes failed: %s\n", cudaGetErrorString(err));
+        std::fprintf(stderr, "  query temp_bytes failed: %s\n", pos2gpu::cuda_error_text(err).c_str());
         return false;
     }
 
@@ -90,7 +90,7 @@ bool run_for(uint32_t seed, int k, bool testnet)
     err = pos2gpu::launch_construct_xs(
         plot_id.data(), k, testnet, d_out, d_temp, &temp_bytes);
     if (err != cudaSuccess) {
-        std::fprintf(stderr, "  launch failed: %s\n", cudaGetErrorString(err));
+        std::fprintf(stderr, "  launch failed: %s\n", pos2gpu::cuda_error_text(err).c_str());
         cudaFree(d_temp); cudaFree(d_out);
         return false;
     }

@@ -12,7 +12,7 @@ int main()
     constexpr std::uint64_t MiB = 1ULL << 20, GiB = 1ULL << 30;
     constexpr std::uint64_t buffer = 256 * MiB;
     std::array tiers{StreamingTier::Plain, StreamingTier::Compact,
-                     StreamingTier::Minimal, StreamingTier::Tiny, StreamingTier::Pinned};
+                     StreamingTier::Minimal, StreamingTier::Tiny};
     for (int k = 18; k <= 28; k += 2) {
         for (auto tier : tiers) {
             auto const peak = streaming_base_peak_bytes(k, tier);
@@ -25,6 +25,10 @@ int main()
     }
     // Small plots retain the full partition tile and proportionally more
     // overflow capacity. Scaling the k=28 byte count alone underestimates both.
+    auto const index_growth = match_index_bytes(1u << 11, 7) - match_index_bytes(16, 8);
+    assert(streaming_match_index_bits(11, 7) == 7);
+    assert(streaming_base_peak_bytes(18, StreamingTier::Tiny, 9) ==
+           streaming_base_peak_bytes(18, StreamingTier::Tiny, 2) + index_growth);
     assert(streaming_base_peak_bytes(22, StreamingTier::Tiny) == 42 * MiB);
     assert(streaming_base_peak_bytes(26, StreamingTier::Tiny) == 288 * MiB);
     assert(streaming_base_peak_bytes(26, StreamingTier::Plain) >= 1848 * MiB);
@@ -46,13 +50,6 @@ int main()
     assert(vram_fits(12 * GiB - 390 * MiB, 10468 * MiB, buffer));
     assert(!vram_fits(std::numeric_limits<std::uint64_t>::max(),
                       std::numeric_limits<std::uint64_t>::max(), 1));
-    assert(vram_mib_bytes("256", "buffer") == buffer);
-    for (auto value : {"", "0", "-1", "+1", " 1", "128junk", "18446744073709551615"}) {
-        bool threw = false;
-        try { vram_mib_bytes(value, "buffer"); }
-        catch (std::invalid_argument const&) { threw = true; }
-        assert(threw);
-    }
     for (int k : {-1, 0, 17, 19, 30, 32, 33}) {
         bool threw = false;
         try { streaming_base_peak_bytes(k, StreamingTier::Tiny); }

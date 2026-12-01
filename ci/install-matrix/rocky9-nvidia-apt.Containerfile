@@ -4,7 +4,7 @@
 FROM docker.io/rockylinux:9
 
 RUN dnf install -y --setopt=install_weak_deps=False --allowerasing \
-    cmake git curl ca-certificates gcc-c++ make pkgconf-pkg-config dnf-plugins-core \
+    cmake git curl ca-certificates gcc-c++ openssl-devel make pkgconf-pkg-config dnf-plugins-core \
     && dnf clean all
 
 RUN dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/cuda-rhel9.repo && \

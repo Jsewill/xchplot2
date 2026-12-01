@@ -7,6 +7,30 @@ standard deviation (σ). Output size was approximately 0.921 GiB/plot.
 These measurements use the pre-1.0 cipher and raw format, not current `.gplot`
 output. Use [`xchplot2 bench`](REFERENCE.md#benchmarking) to measure your system.
 
+## Native CPU plotting
+
+### Batched CPU matching
+
+On a shared Core Ultra 7 270K Plus, the CUDA-only CPU batch command
+published the same k=28, strength-2 member in 37.03 seconds with the
+original native generator and 28.21 seconds with batched matching. Each
+build ran once on the same four pinned E-cores. Timing includes process
+startup, encoding, writing and publication. Both runs used 7.84 GiB of
+peak process RAM and matched the independent pos2-chip file byte for byte.
+
+### Initial native CPU measurements
+
+On November 24, 2026, the CUDA-only batch command published a k=28,
+strength-2 member in 36.83 seconds at 7.84 GiB peak process RAM, using four
+pinned E-cores on a shared Core Ultra 7 270K Plus. The 1,002,771,036-byte
+file matched the independent pos2-chip reference and passed full-proof checks.
+
+On a Ryzen 7 5800X and RTX 3070 while farming 17,886 plots, twelve k=24
+members took 38.51 seconds CPU-only, 11.05 and 11.12 seconds GPU-only,
+and 9.35 and 9.31 seconds together. The mixed runs used four host cores
+and one test HDD. The CPU published two members and the GPU published ten,
+averaging 0.78 seconds per member across the whole job.
+
 ## GPU results
 
 | GPU / build | Tier | Time, s/plot (mean ± σ) | Driver VRAM, MiB | Host RSS, GiB |

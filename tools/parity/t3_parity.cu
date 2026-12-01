@@ -33,7 +33,7 @@ using pos2gpu::parity::derive_plot_id;
     cudaError_t err = (call);                                                                \
     if (err != cudaSuccess) {                                                                \
         std::fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,                   \
-                     cudaGetErrorString(err));                                               \
+                     pos2gpu::cuda_error_text(err).c_str());                                 \
         std::exit(2);                                                                        \
     }                                                                                        \
 } while (0)
@@ -218,6 +218,7 @@ int main()
         std::array<uint8_t, 32> id{};
         for (auto& b : id) b = 0xab;
         all_ok = run_for_id(id, "plot_id=0xab*32", /*k=*/18, /*strength=*/2) && all_ok;
+        all_ok = run_for_id(id, "short target index", /*k=*/18, /*strength=*/9) && all_ok;
     }
     for (uint32_t seed : {
             1u, 2u, 3u, 5u, 7u, 11u, 13u, 17u,

@@ -40,7 +40,7 @@ def main():
                        "--out", output, "--farmer-pk", farmer,
                        f"--pool-{mode}", "42" * 32 if mode == "ph" else farmer,
                        "--seed", seed, "--k", 18, "--strength", strength,
-                       "--meta-group", meta, "--group-size", count, "--plot-index", base,
+                       "--collection", meta, "--group-size", count, "--plot-index", base,
                        "--devices", args.devices, "--tier", args.tier]
             result = run(command)
             assert all(f"PASS group member={base + i} " in result.stdout for i in range(count))
@@ -61,7 +61,15 @@ def main():
             run(command + ["--testnet"], False)
             run(command + ["--seed", ""], False)
             run(command + ["--resume", "--seed", " ".join(["AA"] * 32)])
-            run(command + ["--resume", "--meta-group", 1], False)
+            run(command + ["--resume", "--collection", 1], False)
+
+            assert job["request"]["collection"] == meta
+            job["request"]["meta_group"] = job["request"].pop("collection")
+            legacy = json.dumps(job, sort_keys=True, indent=2) + "\n"
+            job_path.write_text(legacy)
+            run(command + ["--resume", "-g", meta])
+            assert job_path.read_text() == legacy
+            run(command + ["--resume", "--collection", 1], False)
 
             # Recover a partially completed job with the original shared keys.
             output.unlink()
@@ -81,6 +89,24 @@ def main():
             run(command + ["--resume"], False)
             assert digest(output) == group_hash
             raw[0].write_bytes(raw_bytes)
+            inputs = raw_dir / "group.inputs"
+            assembled = root / f"{mode}-assembly-only.gplot"
+            run([args.reference.resolve(), "assemble-only", inputs, assembled, 16])
+            assert digest(assembled) == group_hash
+            run([args.reference.resolve(), "verify", inputs, assembled, 512])
+            assert not list(root.glob("xchplot2-group-index-*"))
+            # Sequential index validation must still reject gaps/overlap and
+            # truncated payloads before creating an output.
+            index = 51 + raw_bytes[42]
+            offset = int.from_bytes(raw_bytes[index:index + 8], "little")
+            corruptions = [raw_bytes[:index] + (offset + 1).to_bytes(8, "little") + raw_bytes[index + 8:],
+                           raw_bytes[:-1], raw_bytes + b"trailing"]
+            rejected = root / f"{mode}-bad-raw.gplot"
+            for corrupt in corruptions:
+                raw[0].write_bytes(corrupt)
+                run([args.reference.resolve(), "assemble-only", inputs, rejected, 16], False)
+                assert not rejected.exists()
+            raw[0].write_bytes(raw_bytes)
             edited = json.loads(job_path.read_text())
             edited["derived"]["members"].reverse()
             job_path.write_text(json.dumps(edited))
@@ -91,7 +117,6 @@ def main():
             run(command + ["--resume"], False)
 
             # Reject an index larger than the modeled budget before raw reads.
-            inputs = raw_dir / "group.inputs"
             limited = root / "over-budget.inputs"
             lines = inputs.read_text().splitlines()
             lines[0] = "28" + lines[0][2:]
@@ -100,6 +125,8 @@ def main():
             result = run([args.reference.resolve(), "assemble", limited, partial, 16], False)
             assert "RAM budget" in result.stderr
             assert not partial.exists()
+            result = run([args.reference.resolve(), "check-raw", limited, "-", 16], False)
+            assert "RAM budget" in result.stderr
         # Files share keys, but every member in both unseeded jobs is unique.
         fresh = []
         members = set()
@@ -116,7 +143,7 @@ def main():
             saved = [path.read_bytes() for path in job_paths]
             jobs = [json.loads(data) for data in saved]
             assert jobs[0]["request"]["files"] == 2
-            assert [job["request"]["meta_group"] for job in jobs] == [0, 0]
+            assert [job["request"]["collection"] for job in jobs] == [0, 0]
             assert [job["request"].get("plot_index", 0) for job in jobs] == [0, 2]
             assert jobs[0]["seed"] == jobs[1]["seed"]
             assert jobs[0]["derived"]["group_id"] == jobs[1]["derived"]["group_id"]
@@ -131,7 +158,7 @@ def main():
             fresh.append(jobs[0]["derived"])
             run(command + ["--resume", "--files", 1], False)
             for options in [["--files", 0], ["--files", 32769], ["--plot-index", 65533],
-                            ["--plot-index", -1], ["--plot-index", 65536], ["--meta-group", 256]]:
+                            ["--plot-index", -1], ["--plot-index", 65536], ["--collection", 256]]:
                 run(command + options, False)
 
             # An interruption before the next file's job exists keeps the shared seed.

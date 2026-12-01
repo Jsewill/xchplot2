@@ -1,0 +1,682 @@
+#include "host/GroupPublication.hpp"
+#include <fstream>
+#include <iostream>
+#include <random>
+
+using namespace group_grow;
+namespace fs = std::filesystem;
+void check(bool value, char const* message) { if (!value) throw std::runtime_error(message); }
+template<class Function> void rejects(Function action, char const* message)
+{
+    bool rejected = false;
+    try { action(); } catch (std::runtime_error const&) { rejected = true; }
+    check(rejected, message);
+}
+struct Directory
+{
+    fs::path path;
+    std::vector<fs::path> nested;
+    Directory()
+    {
+        std::random_device random;
+        for (unsigned attempt = 0; attempt < 32; ++attempt)
+        {
+            path = fs::temp_directory_path() / ("group-farm-metadata-test-" + std::to_string(random()) + '-' + std::to_string(random()));
+            if (!file_io::make_directory(path)) return;
+            check(errno == EEXIST, "cannot create metadata test directory");
+        }
+        throw std::runtime_error("cannot create unique metadata test directory");
+    }
+    ~Directory()
+    {
+        for (auto it = nested.rbegin(); it != nested.rend(); ++it) file_io::remove_directory(*it);
+        std::error_code error; fs::remove_all(path, error);
+    }
+};
+void record(fs::path const& path)
+{ std::ofstream file(path); file << "unchanged legacy bytes\n"; check(bool(file), "cannot write metadata test record"); }
+#ifdef XCHPLOT2_GROUP_MOVE_FAULTS
+bool disable_exclusive_rename = false, disable_links = false, interrupt_unlink = false, disable_attributes = false;
+std::string no_rename_root;
+bool interrupt_locator = false, occupy_locator = false;
+int probe_error = 0;
+bool fail_probe_sync = false;
+fs::path failed_directory, failed_account_parent;
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd)
+{
+    if (fail_probe_sync || !failed_directory.empty() || !failed_account_parent.empty()) {
+        auto const path = fs::read_symlink("/proc/self/fd/" + std::to_string(fd));
+        if ((fail_probe_sync && path.filename().native().starts_with(".xchplot2-index-")) || path == failed_directory ||
+            (!failed_account_parent.empty() && path.parent_path() == failed_account_parent && path.filename().native().size() == 64 && fs::is_empty(path))) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return __real_fsync(fd);
+}
+extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
+extern "C" int __wrap_renameat2(int a, char const* from, int b, char const* to, unsigned flags)
+{
+    if (flags == RENAME_NOREPLACE && disable_exclusive_rename) { errno = EOPNOTSUPP; return -1; }
+    if (flags == RENAME_NOREPLACE && !no_rename_root.empty()) {
+        auto source = fs::path(from);
+        if (!source.is_absolute() && a != AT_FDCWD) source = fs::read_symlink("/proc/self/fd/" + std::to_string(a)) / source;
+        if (source.native().starts_with(no_rename_root)) { errno = probe_error ? probe_error : EINVAL; return -1; }
+    }
+    return __real_renameat2(a, from, b, to, flags);
+}
+extern "C" int __real_linkat(int, char const*, int, char const*, int);
+extern "C" int __wrap_linkat(int a, char const* from, int b, char const* to, int flags)
+{
+    if (disable_links) { errno = EOPNOTSUPP; return -1; }
+    if (occupy_locator && std::string_view(to) == ".xchplot2") {
+        int const fd = ::openat(b, to, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        check(fd >= 0 && ::write(fd, "occupied", 8) == 8 && !::close(fd), "cannot occupy fixture locator");
+    }
+    return __real_linkat(a, from, b, to, flags);
+}
+extern "C" int __real_unlinkat(int, char const*, int);
+extern "C" int __wrap_unlinkat(int fd, char const* name, int flags)
+{
+    if (!flags && (interrupt_unlink || (interrupt_locator && std::string_view(name).starts_with("plot.partial.")))) {
+        errno = EIO; return -1;
+    }
+    return __real_unlinkat(fd, name, flags);
+}
+extern "C" int __real_fsetxattr(int, char const*, void const*, size_t, int);
+extern "C" int __wrap_fsetxattr(int fd, char const* name, void const* bytes, size_t length, int flags)
+{
+    if (disable_attributes && !std::strcmp(name, publication::linked_move::attribute)) { errno = EOPNOTSUPP; return -1; }
+    return __real_fsetxattr(fd, name, bytes, length, flags);
+}
+void recoverable_publication(fs::path const& directory)
+{
+    fs::create_directory(directory);
+    auto const released = directory / "former-claim"; fs::create_directory(released);
+    record(released / "entry"); fs::remove(released / "entry");
+    failed_directory = released;
+    try { publication::remove_empty_directory(released); throw std::runtime_error("group directory writeback was skipped"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EIO, "group cleanup changed the underlying error"); }
+    failed_directory.clear();
+    check(fs::is_directory(released) && publication::remove_empty_directory(released), "failed writeback recycled a group directory");
+    disable_exclusive_rename = true;
+    auto const unsupported = directory / "unsupported.gplot";
+    disable_links = true;
+    rejects([&] { publication::open(unsupported, file_io::create | file_io::exclusive | file_io::read_write, true); },
+        "unsupported publication was admitted for construction");
+    disable_links = false;
+    check(fs::is_empty(directory), "publication preflight created a group or left a failed probe");
+    for (auto const& name : {std::string("compact.gplot"), std::string(publication::component_limit(directory), 'L')})
+    {
+        auto const target = directory / name;
+        int fd = publication::open(target, file_io::create | file_io::exclusive | file_io::read_write, true);
+        char const payload[] = "the completed members";
+        check(fd >= 0 && ::write(fd, payload, sizeof(payload)) == sizeof(payload) && !file_io::close_file(fd), "cannot make fallback publication fixture");
+        fs::path const hidden = publication::partial(target);
+        auto const intact = [&](fs::path const& path) {
+            std::ifstream f(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {}) == std::string(payload, sizeof(payload));
+        };
+        record(target); // Independently occupied destination. Never overwrite.
+        rejects([&] { publication::publish(target); }, "occupied publication target was replaced");
+        check(intact(hidden) && !intact(target), "collision damaged a group publication");
+        check(fs::remove(target), "cannot remove competing test group");
+        disable_attributes = true;
+        rejects([&] { publication::publish(target); }, "missing publication receipts were ignored");
+        disable_attributes = false;
+        check(intact(hidden) && !fs::exists(target), "missing attributes exposed an incomplete group");
+        disable_links = true;
+        rejects([&] { publication::publish(target); }, "missing publication hard links were ignored");
+        disable_links = false;
+        check(intact(hidden) && !fs::exists(target), "missing hard links overwrote the source");
+        publication::recover(target); // An intent written before linking can resume.
+        check(intact(target) && !fs::exists(hidden), "original publication did not resume");
+        for (bool hide : {true, false})
+        {
+            interrupt_unlink = true;
+            rejects([&] { if (hide) publication::hide(target); else publication::publish(target); }, "interrupted namespace move reported success");
+            interrupt_unlink = false;
+            check(fs::equivalent(target, hidden) && fs::hard_link_count(hidden) == 2, "interruption did not retain both original names");
+            rejects([&] { (void)publication::path(target); }, "read-only group lookup silently repaired the move");
+            auto const extra = directory / "independent-link";
+            fs::create_hard_link(hidden, extra);
+            rejects([&] { publication::recover(target); }, "an unrecorded third alias was removed");
+            check(fs::hard_link_count(extra) == 3 && fs::remove(extra), "unexpected alias changed during recovery");
+            int owner = ::open(target.c_str(), O_RDONLY | O_CLOEXEC);
+            check(owner >= 0 && !::flock(owner, LOCK_EX | LOCK_NB), "cannot acquire group fixture lease");
+            rejects([&] { publication::recover(target); }, "recovery changed a locked publisher's group");
+            ::close(owner);
+            if (name == "compact.gplot" && hide) {
+                auto const copy = directory.parent_path() / "copied-publication";
+                fs::create_directory(copy); fs::copy_file(target, copy / name);
+                auto const alternate = copy / (name + ".partial");
+                fs::create_hard_link(copy / name, alternate);
+                std::array<char, 4096> intent{};
+                auto const bytes = ::getxattr(target.c_str(), publication::linked_move::attribute, intent.data(), intent.size());
+                check(bytes > 0 && !::setxattr(alternate.c_str(), publication::linked_move::attribute, intent.data(), size_t(bytes), XATTR_CREATE),
+                    "could not reproduce a copied publication receipt");
+                rejects([&] { publication::recover(copy / name); }, "a replacement directory adopted the original move");
+                check(fs::equivalent(copy / name, alternate) && intact(alternate), "copy recovery changed an unrelated group");
+                auto const moved = directory.parent_path() / "renamed-publication";
+                fs::rename(directory, moved);
+                publication::recover(moved / name);
+                fs::rename(moved, directory);
+            } else publication::recover(target);
+            check(intact(hide ? hidden : target) && !fs::exists(hide ? target : hidden), "recovery used the wrong direction");
+        }
+        fs::create_hard_link(target, hidden);
+        publication::recover(target);
+        rejects([&] { (void)publication::path(target); }, "an unmarked pair was treated as a pending move");
+        check(fs::equivalent(hidden, target) && intact(target), "recovery consumed an unmarked file");
+        check(fs::remove(hidden) && fs::remove(target), "could not release the protected group test");
+    }
+    disable_exclusive_rename = false;
+}
+#endif
+#ifdef GROUP_METADATA_TEST_PUBLIC_STORAGE
+// A fixed-mode mount ignores the requested permissions and gives the root a
+// new inode on remount. Limit the syscall substitutions to one test directory.
+static std::string public_fixture;
+static fs::path nfs_publication_fixture;
+static bool renumber_fixture = false, force_public_files = true;
+extern "C" int __real_mkstemp(char*);
+extern "C" int __wrap_mkstemp(char* pattern)
+{
+    int const fd = __real_mkstemp(pattern);
+    if (fd >= 0 && force_public_files && !public_fixture.empty() && fs::path(pattern).parent_path() == public_fixture)
+        check(!::fchmod(fd, 0666), "cannot simulate public volume file permissions");
+    return fd;
+}
+extern "C" int __real_fstatfs(int, struct statfs*);
+extern "C" int __wrap_fstatfs(int fd, struct statfs* result)
+{
+    int const code = __real_fstatfs(fd, result);
+    if (!code && (!public_fixture.empty() || !nfs_publication_fixture.empty())) {
+        std::error_code ec;
+        auto const path = fs::read_symlink("/proc/self/fd/" + std::to_string(fd), ec);
+        if (!ec && !public_fixture.empty() && path == public_fixture) result->f_type = file_io::exfat_magic;
+        if (!ec && !nfs_publication_fixture.empty() && path.parent_path() == nfs_publication_fixture) result->f_type = NFS_SUPER_MAGIC;
+    }
+    return code;
+}
+extern "C" int __real_stat(char const*, struct stat*);
+extern "C" int __real_statx(int, char const*, int, unsigned, struct statx*);
+extern "C" int __wrap_statx(int dirfd, char const* path, int flags, unsigned mask, struct statx* value)
+{
+    int const code = __real_statx(dirfd, path, flags, mask, value);
+    // On exFAT, renaming a child advances the parent directory's creation time.
+    if (!code && renumber_fixture && !public_fixture.empty() && fs::path(path) == fs::path(public_fixture) / ".xchplot2" &&
+        S_ISDIR(value->stx_mode)) value->stx_btime.tv_sec += 60;
+    return code;
+}
+extern "C" int __wrap_stat(char const* path, struct stat* value)
+{
+    int const code = __real_stat(path, value);
+    if (!code && renumber_fixture && public_fixture == path) value->st_ino += 123;
+    return code;
+}
+#ifdef XCHPLOT2_GROUP_MOVE_FAULTS
+void nfs_writer_lease(fs::path const& scratch)
+{
+    nfs_publication_fixture = scratch / "server-links"; fs::create_directory(nfs_publication_fixture);
+    farm::inventory_detail::RootHandle root(nfs_publication_fixture);
+    farm::inventory_detail::Handle owner, contender;
+    auto const lock = [&](int mode, auto& handle) { return lock_nfs_farming_directory(root.handle.fd,
+        mode | LOCK_NB, file_io::FileUse::group, handle); };
+    check(!lock(LOCK_EX, owner) && lock(LOCK_SH, contender) && errno == EWOULDBLOCK, "NFS coordinator did not exclude an independent writer");
+    owner = {};
+    check(!lock(LOCK_SH, contender), "released NFS directory lock could not be reused"); contender = {};
+    auto const sentinel = nfs_publication_fixture / ".xchplot2.directory.lock";
+    record(sentinel);
+    rejects([&] { (void)lock(LOCK_EX, owner); }, "NFS publication adopted a foreign directory lock file");
+    check(fs::file_size(sentinel) == std::string_view("unchanged legacy bytes\n").size(), "NFS lock handling changed a foreign file");
+    auto const output = nfs_publication_fixture / "test.gplot";
+    fs::path const source = publication::partial(output);
+    record(source);
+    int writer = ::open(source.c_str(), O_RDWR | O_CLOEXEC);
+    check(writer >= 0 && !::flock(writer, LOCK_EX | LOCK_NB), "cannot acquire fallback writer lease");
+    disable_exclusive_rename = true; interrupt_unlink = true;
+    rejects([&] { publication::publish(output, &writer); }, "interrupted NFS publication reported success");
+    interrupt_unlink = false;
+    check(fs::equivalent(source, output) && fs::read_symlink("/proc/self/fd/" + std::to_string(writer)) == output,
+        "NFS writer did not move its lease to the surviving name before unlinking");
+    rejects([&] { publication::recover(output); }, "recovery bypassed the transferred NFS writer lease");
+    ::close(writer); publication::recover(output);
+    check(!fs::exists(source) && fs::hard_link_count(output) == 1, "NFS publication did not recover under a single surviving name");
+    writer = ::open(output.c_str(), O_RDWR | O_CLOEXEC);
+    check(writer >= 0 && !::flock(writer, LOCK_EX | LOCK_NB), "cannot reopen published NFS fixture");
+    publication::hide(output, &writer);
+    check(!fs::exists(output) && fs::hard_link_count(source) == 1 &&
+        fs::read_symlink("/proc/self/fd/" + std::to_string(writer)) == source, "NFS growth did not retain its private writer lease");
+    ::close(writer); disable_exclusive_rename = false; nfs_publication_fixture.clear();
+}
+#endif
+void public_state(fs::path const& scratch)
+{
+#ifdef XCHPLOT2_GROUP_MOVE_FAULTS
+    nfs_writer_lease(scratch);
+#endif
+    check(farming_path_on_mount("/old/plots", "/old", "/") == farming_path_on_mount("/new/plots", "/new", "/") &&
+        farming_path_on_mount("/bind", "/bind", "/plots") == fs::path("/plots"),
+        "remount and bind spellings lost the same directory on its volume");
+    rejects([] { (void)farming_path_on_mount("/other/plots", "/old", "/"); }, "unrelated path identified a mount directory");
+    auto const output = scratch / "public-farm", copy = scratch / "public-copy", account = scratch / "account-state";
+    fs::create_directory(output); fs::create_directory(copy);
+    public_fixture = output.string();
+    auto const* previous = std::getenv("XDG_STATE_HOME");
+    std::optional<std::string> saved = previous ? std::optional<std::string>{previous} : std::nullopt;
+    struct Restore {
+        std::optional<std::string>& state;
+        ~Restore() {
+            if (state) ::setenv("XDG_STATE_HOME", state->c_str(), 1); else ::unsetenv("XDG_STATE_HOME");
+            public_fixture.clear(); renumber_fixture = false; force_public_files = true;
+        }
+    } restore{saved};
+    check(!::setenv("XDG_STATE_HOME", account.c_str(), 1), "cannot select fixture account");
+    rejects([&] { pos2gpu::PlotOutputTemp record(output / "keys.tsv", pos2gpu::OutputAccess::private_record); },
+        "fixed public permissions admitted a private file");
+    check(fs::is_empty(output), "refusing a public private record left a temporary or destination");
+    auto const initial = farm_metadata_detail::native_directory_identity(output);
+    FarmingMetadataDirectory first(output);
+    first.require_fresh();
+    {
+        struct RestoreMask { mode_t mask = ::umask(0); ~RestoreMask() { ::umask(mask); } } mask;
+        first.create();
+    }
+    first.check();
+    auto const app = account / "xchplot2";
+    struct stat app_info{};
+    check(!::stat(app.c_str(), &app_info) && !(app_info.st_mode & 0077), "permissive umask exposed the account state namespace");
+    check(!::chmod(app.c_str(), 0777), "cannot simulate writable account namespace");
+    rejects([&] { (void)farm_metadata_detail::account_state_directory("new-private-area", true); },
+        "writable account namespace accepted a private location");
+    check(!fs::exists(app / "new-private-area") && !::chmod(app.c_str(), 0700), "unsafe account state was not refused before creation");
+    check(first.account_pin && first.path.parent_path().parent_path() == account / "xchplot2/farms",
+        "public farm records escaped protected account storage");
+    record(first.path / "grow-farm.plan");
+    auto const locator = output / ".xchplot2";
+    check(farm_metadata_detail::location_key(locator).size() == 64 && !fs::exists(output / "grow-farm.plan"),
+        "public destination exposed a private farm plan");
+    FarmingMetadataDirectory again(output);
+    check(again.recorded && again.path == first.path, "immediate farm recovery lost its first private plan");
+    renumber_fixture = true;
+    check(farm_metadata_detail::native_directory_identity(output) != initial &&
+        farm_metadata_detail::farm_account_binding(output).second == initial,
+        "remount recovery used a transient directory inode for the saved job");
+    FarmingMetadataDirectory remounted(output); remounted.check();
+    fs::copy_file(locator, copy / ".xchplot2");
+    rejects([&] { FarmingMetadataDirectory foreign(copy); }, "copying a public locator transferred its private farm");
+
+    auto const secured = scratch / "owned-farm";
+    fs::create_directory(secured);
+    public_fixture = secured.string(); force_public_files = false; renumber_fixture = false;
+    auto const before = farm_metadata_detail::native_directory_identity(secured);
+    FarmingMetadataDirectory owned(secured); owned.create(); owned.require_fresh();
+    check(!owned.account_pin && owned.on_volume_identity == before, "owner-only volume lost its local farm identity");
+    renumber_fixture = true;
+    FarmingMetadataDirectory same_disk(secured); same_disk.require_fresh();
+    check(farm_metadata_detail::native_directory_identity(secured) != before && same_disk.on_volume_identity == before,
+        "owner-only farm identity did not survive regenerated inode numbers");
+    auto copied = scratch / "owned-copy";
+    fs::create_directory(copied);
+    fs::copy(owned.path, copied / ".xchplot2", fs::copy_options::recursive);
+    rejects([&] { FarmingMetadataDirectory wrong(copied); }, "copied private records took over a different farm");
+    for (auto const& [source, replacement] : {std::pair{output, copy}, std::pair{secured, copied}}) {
+        rejects([&] { FarmingMetadataDirectory online(replacement, false, true, source); },
+            "an online source authorized a copied farming binding");
+        fs::rename(source, fs::path(source.string() + "-offline"));
+        FarmingMetadataDirectory review(replacement, false, true, source);
+        check(review.relocation && review.relocation->source_identity == (source == output ? initial : before),
+            "relocation review lost the original saved identity");
+        auto const binding = review.relocation->binding;
+        auto const original = farm_metadata_detail::read_location_record(binding, 256 * 1024);
+        check(review.directory_identity() == farm_metadata_detail::native_directory_identity(replacement) &&
+            farm_metadata_detail::read_location_record(binding, 256 * 1024) == original, "read-only review updated the binding");
+        rejects([&] { FarmingMetadataDirectory ordinary(replacement); }, "ordinary lookup inherited a reviewer's access");
+        auto lock = review.lock_relocation(); review.publish_relocation();
+        FarmingMetadataDirectory accepted(replacement);
+        check(accepted.directory_identity() == review.directory_identity() &&
+            farm_metadata_detail::read_location_record(binding, 256 * 1024) != original, "reviewed binding was not published");
+    }
+#ifdef XCHPLOT2_GROUP_MOVE_FAULTS
+    auto const share = scratch / "no-exclusive-rename";
+    fs::create_directory(share);
+    no_rename_root = share.string() + '/';
+    auto const interrupted = share / "interrupted";
+    fs::create_directory(interrupted);
+    FarmingMetadataDirectory publishing(interrupted);
+    interrupt_locator = true;
+    rejects([&] { publishing.create(); }, "interrupted farm locator reported success");
+    interrupt_locator = false;
+    auto const marker = interrupted / ".xchplot2";
+    check(fs::hard_link_count(marker) == 2, "missing interrupted locator names");
+    FarmingMetadataDirectory recovering(interrupted);
+    check(recovering.account_pin && !recovering.recorded && recovering.allocation(), "exclusive-rename refusal lost protected farm state");
+    fs::path sibling;
+    for (auto const& entry : fs::directory_iterator(interrupted))
+        if (entry.path() != marker && fs::equivalent(entry.path(), marker)) sibling = entry.path();
+    check(!sibling.empty(), "read-only lookup removed the temporary locator");
+    auto const receipt = recovering.account_pin->path / farm_metadata_detail::locator_receipt_name;
+    auto const preserved = recovering.account_pin->path / "preserved-receipt";
+    fs::rename(receipt, preserved);
+    rejects([&] { recovering.create(); }, "unrecorded locator aliases were accepted");
+    check(fs::equivalent(sibling, marker), "unrecorded locator aliases changed");
+    fs::rename(preserved, receipt);
+    auto const extra = interrupted / "unrelated";
+    fs::create_hard_link(marker, extra);
+    rejects([&] { recovering.create(); }, "a third locator link was accepted");
+    check(fs::hard_link_count(marker) == 3 && fs::remove(extra), "recovery discarded an unowned alias");
+    fs::rename(sibling, extra);
+    rejects([&] { recovering.create(); }, "recovery accepted a different second name");
+    check(fs::equivalent(extra, marker), "recovery consumed a different second name");
+    fs::rename(extra, sibling);
+    auto const original = interrupted / "preserved";
+    fs::rename(marker, original); fs::remove(sibling);
+    fs::copy_file(original, marker); fs::create_hard_link(marker, sibling);
+    rejects([&] { recovering.create(); }, "copied public contents forged a two-name receipt");
+    check(fs::hard_link_count(marker) == 2, "a substituted locator was modified");
+    fs::remove(sibling); fs::remove(marker); fs::rename(original, marker); fs::create_hard_link(marker, sibling);
+    recovering.create();
+    check(fs::hard_link_count(marker) == 1 && !fs::exists(sibling), "writer did not finish the authenticated publication");
+    fs::create_hard_link(marker, sibling);
+    rejects([&] { recovering.create(); }, "an already consumed receipt authorized another unlink");
+    check(fs::hard_link_count(marker) == 2 && fs::remove(sibling), "a replayed locator alias changed");
+    record(recovering.path / "grow-farm.plan");
+    FarmingMetadataDirectory resumed(interrupted);
+    check(resumed.recorded && resumed.path == recovering.path, "the recovered journal moved");
+
+    auto const occupied = share / "occupied"; fs::create_directory(occupied);
+    occupy_locator = true;
+    rejects([&] { FarmingMetadataDirectory(occupied).create(); }, "a competing locator was overwritten");
+    occupy_locator = false;
+    check(farm_metadata_detail::read_location_record(occupied / ".xchplot2", 8) == "occupied", "competing locator changed");
+    auto const unsupported = share / "unsupported"; fs::create_directory(unsupported);
+    probe_error = EIO;
+    try { FarmingMetadataDirectory(unsupported).create(); throw std::runtime_error("journal probe hid an I/O failure"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EIO, "journal probe changed its I/O error"); }
+    probe_error = 0;
+    check(fs::is_empty(unsupported), "failed journal probe left temporary files");
+    fail_probe_sync = true;
+    try { FarmingMetadataDirectory(unsupported).create(); throw std::runtime_error("journal probe skipped its directory writeback"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EIO, "journal probe hid a directory sync failure"); }
+    fail_probe_sync = false;
+    auto remaining = fs::directory_iterator(unsupported);
+    check(remaining != fs::directory_iterator{}, "failed directory writeback recycled the probe");
+    auto const probe = remaining->path();
+    check(probe.filename().native().starts_with(".xchplot2-index-") && fs::is_empty(probe) && ++remaining == fs::directory_iterator{},
+        "failed directory writeback recycled the probe or published farm state");
+    fs::remove(probe);
+    auto const farms = account / "xchplot2/farms";
+    auto const accounts = std::distance(fs::directory_iterator(farms), fs::directory_iterator{});
+    disable_links = true;
+    rejects([&] { FarmingMetadataDirectory(unsupported).create(); }, "a locator with no exclusive publication was admitted");
+    disable_links = false;
+    check(fs::is_empty(unsupported) && std::distance(fs::directory_iterator(farms), fs::directory_iterator{}) == accounts,
+        "failed locator publication leaked its destination or private records");
+    failed_account_parent = farms; disable_links = true;
+    try { FarmingMetadataDirectory(unsupported).create(); throw std::runtime_error("unavailable locator publication succeeded"); }
+    catch (fs::filesystem_error const& error) { check(error.code().value() == EOPNOTSUPP, "failed account cleanup changed the publication error"); }
+    failed_account_parent.clear(); disable_links = false;
+    check(fs::is_empty(unsupported) && std::distance(fs::directory_iterator(farms), fs::directory_iterator{}) == accounts + 1,
+        "failed writeback recycled the private account directory");
+    disable_exclusive_rename = true;
+    rejects([&] { FarmingMetadataDirectory(unsupported).create(); }, "an incapable account filesystem was admitted");
+    disable_exclusive_rename = false;
+    check(fs::is_empty(unsupported), "unsupported account storage left a published farm");
+    no_rename_root.clear();
+#endif
+}
+#endif
+
+void shared_checkpoints(fs::path const& directory)
+{
+    fs::create_directory(directory);
+    auto const target = directory / std::string(publication::component_limit(directory), 'p');
+    auto const name = target.filename(), own = directory / farm_metadata_detail::group_index_name();
+    auto const foreign = directory / (own.filename() == ".xchplot2-work-42" ? ".xchplot2-work-43" : ".xchplot2-work-42");
+    auto const legacy = directory / farm_metadata_detail::group_work_directory;
+    auto const staged = directory / ".xchplot2-index-1rJ2k3";
+    fs::create_directory(staged);
+    rejects([&] { require_unmanaged_group_output(staged / "plot"); }, "writer entered an unfinished name index");
+    require_unmanaged_group_output(directory / ".xchplot2-index-1234567" / "plot");
+    bool visited = false;
+    publication::for_each_entry(directory, [](auto const&) { return true; }, [&](auto const&, auto const&) { visited = true; });
+    check(!visited, "unfinished index was inspected as a checkpoint or output");
+    check(!file_io::make_directory(foreign) && !file_io::make_directory(foreign / "other"), "cannot create shared fixture");
+    rejects([&] { require_unmanaged_group_output(foreign / "other" / "group.partial"); }, "writer entered another owner's workspace");
+    auto create = [&] {
+        int fd = publication::open(target, file_io::create | file_io::exclusive | file_io::read_write, true);
+        check(fd >= 0 && !file_io::close_file(fd), "unrelated workspace blocked a new private checkpoint");
+    };
+    create();
+    check(file_io::native_path(publication::path(target)) == own / name / "group.partial", "new checkpoint used the wrong index");
+#ifdef _WIN32
+    std::wstring short_name(32768, L'\0');
+    DWORD const length = ::GetShortPathNameW(pos2gpu::private_storage_path(own).c_str(), short_name.data(), DWORD(short_name.size()));
+    check(length && length < short_name.size(), "cannot query native spelling of group filename index");
+    short_name.resize(length);
+    rejects([&] { require_unmanaged_group_output(fs::path(short_name) / "other"); }, "short name escaped the group filename index");
+#endif
+    publication::publish(target);
+    check(!farm_metadata_detail::present(own / name) && farm_metadata_detail::present(target), "empty publication claim was retained");
+    check(!file_io::unlink_file(target) && !file_io::make_directory(foreign / name), "cannot create competing claim");
+    rejects([&] { (void)publication::path(target); }, "foreign target claim was ignored");
+    check(!file_io::remove_directory(foreign / name) && !file_io::make_directory(legacy) &&
+        !file_io::make_directory(legacy / name), "cannot create legacy workspace");
+    create();
+    check(file_io::native_path(publication::path(target)) == legacy / name / "group.partial", "older checkpoint moved to a new index");
+    check(!file_io::make_directory(own / name), "cannot create conflicting workspace");
+    rejects([&] { (void)publication::path(target); }, "simultaneous new and legacy claims were accepted");
+    check(!file_io::remove_directory(own / name), "cannot restore legacy fixture");
+    publication::publish(target);
+    check(farm_metadata_detail::present(target) && !farm_metadata_detail::present(legacy / name / "group.partial"),
+        "legacy checkpoint could not be published");
+    check(!file_io::unlink_file(target), "cannot remove completed metadata fixture");
+}
+#ifdef __linux__
+void casefolded_checkpoints(fs::path const& path)
+{
+    fs::create_directory(path);
+    farm::inventory_detail::Handle directory(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    int flags = 0;
+    if (::ioctl(directory.fd, FS_IOC_GETFLAGS, &flags)) return;
+    flags |= FS_CASEFOLD_FL;
+    if (::ioctl(directory.fd, FS_IOC_SETFLAGS, &flags)) return;
+    fs::create_directory(path / ".xchplot2-index-K12345");
+    rejects([&] { require_unmanaged_group_output(path / ".xchplot2-index-K12345" / "plot"); },
+        "case-folded spelling exposed an unfinished name index");
+    record(path / "unrelated.partial");
+    for (bool long_first : {false, true})
+    {
+        auto const stem = std::string(237, long_first ? 'a' : 'b');
+        auto const short_name = path / (stem + "KK.gplot"), long_name = path / (stem + "KK.gplot");
+        auto const& original = long_first ? long_name : short_name;
+        auto const& alias = long_first ? short_name : long_name;
+        int fd = publication::open(original, file_io::create | file_io::exclusive | file_io::read_write, true);
+        check(fd >= 0 && !file_io::close_file(fd), "cannot create case-folded checkpoint");
+        check(publication::pending(alias) && fs::equivalent(publication::path(alias), publication::path(original)),
+            "case-folded spellings selected different checkpoints");
+        publication::publish(alias);
+        check(fs::equivalent(original, alias) && !publication::pending(original), "case-folded publication lost its original name");
+    }
+}
+#endif
+int main() try
+{
+    Directory fixture;
+#ifdef GROUP_METADATA_TEST_PUBLIC_STORAGE
+    public_state(fixture.path);
+#endif
+    auto const fresh = fixture.path / "fresh", legacy = fixture.path / "legacy", missing = fixture.path / "missing";
+    fs::create_directory(fresh); fs::create_directory(legacy); fs::create_directory(missing);
+    shared_checkpoints(fixture.path / "shared-checkpoints");
+#ifdef XCHPLOT2_GROUP_MOVE_FAULTS
+    recoverable_publication(fixture.path / "recoverable-publication");
+#endif
+#ifdef __linux__
+    casefolded_checkpoints(fixture.path / "casefold");
+#endif
+    std::string const job(64, 'a');
+    check(farming_metadata_namespace(fresh / ".xchplot2") &&
+        farming_metadata_namespace(fresh / ".xchplot2" / "replot-absent" / "nested") &&
+        farming_metadata_namespace(fresh / ".xchplot2-work" / "plot.gplot" / "group.partial") &&
+        !farming_metadata_namespace(fresh / ".xchplot2-other"), "reserved destination namespace classification differs");
+    check(!fs::exists(fresh / ".xchplot2") && !fs::exists(fresh / ".xchplot2-work"),
+        "namespace classification created an absent directory");
+    for (auto const& name : {std::string(".xchplot2"), std::string(".xchplot2-work"), ".xchplot2-replot-" + job, ".xchplot2-retire-" + job})
+    {
+        rejects([&] { require_unmanaged_group_output(fresh / name); }, "standalone writer claimed a reserved directory name");
+        check(!fs::exists(fresh / name), "rejected standalone filename created bookkeeping");
+    }
+    require_unmanaged_group_output(fresh / ".xchplot2-other");
+#ifdef _WIN32
+    check(farming_metadata_namespace(fresh / ".XCHPLOT2" / "nested"), "reserved namespace ignored Windows case equivalence");
+    rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2. "); }, "standalone filename ignored Windows name equivalence");
+    rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2-WORK. " / "plot"); },
+        "standalone output ignored the Win32 spelling of the private group directory");
+#else
+    auto const uppercase = fresh / ".XCHPLOT2-WORK";
+    fs::create_directory(uppercase);
+    check(farming_metadata_namespace(uppercase) == fs::exists(fresh / ".xchplot2-work"),
+        "private group directory selection disagrees with native case sensitivity");
+#endif
+    {
+        FarmingMetadataDirectory metadata(fresh);
+        check(!metadata.legacy && !metadata.recorded && metadata.path == fresh / ".xchplot2",
+            "fresh metadata did not select the private namespace");
+        metadata.check();
+        FarmingReplotDirectory migration(fresh, job, false);
+        check(!migration.pin && !fs::exists(fresh / ".xchplot2"), "read-only metadata discovery created a directory");
+    }
+    {
+        FarmingMetadataDirectory metadata(fresh); metadata.create();
+        check(fs::is_directory(metadata.path) && !metadata.recorded, "private metadata directory was not created");
+        FarmingReplotDirectory migration(fresh, job, true);
+        check(migration.path == fresh / ".xchplot2" / ("replot-" + job) && migration.pin,
+            "migration bookkeeping escaped its private destination namespace");
+        (void)metadata.allocation(); (void)migration.allocation();
+        metadata.check(); migration.check();
+        rejects([&] { require_farming_export_path(metadata.path / "review.plan"); },
+            "portable review claimed the private recovery namespace");
+        rejects([&] { require_farming_export_path(migration.path / "successor.plan"); },
+            "portable successor claimed the private job namespace");
+        for (auto const* name : {"grow-replot.plan", "grow-replot.review", "grow-farm.plan.next", "grow-farm.update.controls"})
+        {
+            rejects([&] { require_farming_export_path(fresh / name); }, "portable export claimed an absent recovery record");
+            rejects([&] { require_unmanaged_group_output(fresh / name); }, "standalone output claimed an absent recovery record");
+            check(!fs::exists(fresh / name), "refused output created a recovery record");
+        }
+        require_farming_export_path(fixture.path / "review.plan");
+        check(!fs::exists(metadata.path / "review.plan") && !fs::exists(migration.path / "successor.plan"),
+            "reserved review path validation wrote a file");
+    }
+    auto const orphan = fixture.path / "orphan"; fs::create_directory(orphan);
+    {
+        FarmingMetadataDirectory metadata(orphan); metadata.create();
+        record(metadata.path / "unrelated");
+        rejects([&] { metadata.require_fresh(); }, "fresh job adopted populated bookkeeping without its saved record");
+        check(fs::exists(metadata.path / "unrelated") && !fs::exists(metadata.path / "grow-farm.plan"),
+            "fresh namespace rejection changed orphan bookkeeping");
+    }
+    record(legacy / "grow-farm.plan.next");
+    {
+        // An unrelated private directory cannot relocate an established job.
+        FarmingMetadataDirectory empty(missing); empty.create();
+        record(missing / ".xchplot2" / "unrelated");
+        std::vector<fs::path> roots{missing, legacy};
+        check(farming_metadata_legacy(roots), "pending legacy record did not bind missing replicas");
+        FarmingMetadataDirectory copy(missing, farming_metadata_legacy(roots));
+        check(copy.legacy && copy.path == missing, "missing legacy replica moved to a different metadata layout");
+        copy.create(); copy.check();
+        check(!fs::exists(missing / ".xchplot2" / "grow-farm.plan"), "legacy recovery created a replacement private record");
+    }
+    {
+        FarmingMetadataDirectory saved(legacy);
+        check(saved.legacy && saved.recorded && saved.path == legacy && !saved.allocation(), "legacy record changed its path or allocation");
+        saved.create(); saved.check();
+        check(!fs::exists(legacy / ".xchplot2"), "legacy metadata discovery or execution created a new directory");
+        FarmingReplotDirectory migration(legacy, job, true);
+        check(migration.path == legacy / (".xchplot2-replot-" + job), "legacy migration bookkeeping changed location");
+    }
+    record(fresh / ".xchplot2" / "grow-replot.plan");
+    rejects([&] { std::vector<fs::path> roots{legacy, fresh}; (void)farming_metadata_legacy(roots); },
+        "conflicting replica layouts were accepted");
+    record(fresh / "grow-farm.plan");
+    rejects([&] { FarmingMetadataDirectory metadata(fresh); }, "simultaneous legacy/private fixed records were accepted");
+    fs::remove(fresh / "grow-farm.plan");
+    auto const unavailable = fixture.path / "offline";
+    {
+        FarmingMetadataDirectory metadata(unavailable, true);
+        FarmingReplotDirectory migration(unavailable, job, false, true);
+        check(!metadata.root_pin && !migration.pin && !fs::exists(unavailable), "read-only missing destination was recreated");
+    }
+    auto const invalid = fixture.path / "invalid"; fs::create_directory(invalid);
+    record(invalid / ".xchplot2");
+    rejects([&] { FarmingMetadataDirectory metadata(invalid); }, "regular file was accepted as a metadata directory");
+    fs::remove(invalid / ".xchplot2");
+#ifndef _WIN32
+    auto const shared = fixture.path / "shared", alias = fixture.path / "shared-link";
+    fs::create_directory(shared);
+    fs::create_directory_symlink(shared, alias);
+    auto const target = alias / "short.gplot", private_root = shared / ".xchplot2-work";
+    fs::create_directory(private_root);
+    fs::permissions(private_root, fs::perms::none);
+    if (!farm_metadata_detail::casefold_directory(shared)) {
+        record(shared / "short.gplot.partial");
+        publication::publish(target);
+        publication::sync_private_parent(target);
+        check(fs::is_regular_file(shared / "short.gplot") && !publication::pending(target),
+            "publication through a directory link required an unrelated private workspace");
+        publication::hide(target);
+        fs::create_symlink(shared / "unrelated", target);
+        rejects([&] { publication::publish(target); }, "publication replaced a final symlink");
+        check(fs::is_symlink(target) && fs::is_regular_file(shared / "short.gplot.partial"), "conflicting output changed");
+        fs::remove(target);
+        publication::publish(target);
+    }
+    fs::permissions(private_root, fs::perms::owner_all);
+    fs::create_directory_symlink(fresh / ".xchplot2", fixture.path / "metadata-alias");
+    check(farming_metadata_namespace(fixture.path / "metadata-alias" / "nested"), "canonical alias escaped reserved namespace");
+    fs::remove(fixture.path / "metadata-alias");
+    fs::create_directory_symlink(fresh / ".xchplot2", invalid / ".xchplot2");
+    rejects([&] { FarmingMetadataDirectory metadata(invalid); }, "metadata directory followed a symbolic link");
+    fs::remove(invalid / ".xchplot2");
+    fs::create_directory(invalid / ".xchplot2");
+    fs::permissions(invalid / ".xchplot2", fs::perms::owner_all | fs::perms::group_read);
+    rejects([&] { FarmingMetadataDirectory metadata(invalid); }, "non-private metadata directory permissions were accepted");
+    fs::permissions(invalid / ".xchplot2", fs::perms::owner_all);
+    {
+        FarmingMetadataDirectory metadata(invalid);
+        fs::rename(metadata.path, invalid / "retained"); fs::create_directory(metadata.path);
+        fs::permissions(metadata.path, fs::perms::owner_all);
+        rejects([&] { metadata.check(); }, "metadata directory native substitution bypassed its pin");
+    }
+    fs::remove(invalid / ".xchplot2");
+    fs::rename(invalid / "retained", invalid / ".xchplot2");
+    {
+        FarmingReplotDirectory metadata(invalid, job, true);
+        fs::rename(metadata.path, invalid / ".xchplot2" / "retained"); fs::create_directory(metadata.path);
+        fs::permissions(metadata.path, fs::perms::owner_all);
+        rejects([&] { metadata.check(); }, "migration directory native substitution bypassed its pin");
+    }
+#endif
+    auto long_path = fixture.path;
+#ifdef _WIN32
+    auto const dos = fs::absolute(long_path).make_preferred().native();
+    if (!dos.starts_with(L"\\\\?\\")) long_path = fs::path(L"\\\\?\\" + dos);
+#endif
+    for (unsigned depth = 0; depth < 8; ++depth) {
+        long_path /= std::string(80, 'p');
+        check(!file_io::make_directory(long_path), "cannot create long metadata fixture directory");
+        fixture.nested.push_back(long_path);
+    }
+    {
+        FarmingReplotDirectory metadata(long_path, job, false);
+        check(farming_metadata_memory_bound(long_path, job) > farming_metadata_memory_bound(fixture.path, job) &&
+            !farm_metadata_detail::present(long_path / ".xchplot2"), "long-path metadata memory or read-only behavior changed");
+    }
+    std::cout << "private farm metadata, legacy layouts and native directory pins passed\n";
+    return 0;
+}
+catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }

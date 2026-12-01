@@ -6,6 +6,7 @@ on:
       - .github/workflows/release.yml
       - CMakeLists.txt
       - LICENSE
+      - NOTICE
       - cmake/**
       - ci/release/**
       - keygen-rs/**
@@ -16,7 +17,10 @@ on:
       - scripts/build-release.sh
       - scripts/build-release.ps1
       - scripts/test/release.py
-      - scripts/test/windows.py
+      - scripts/test/recovery.py
+      - scripts/test/group-cli.py
+      - scripts/test/compute-cli.py
+      - scripts/test/group-pool-test.py
   push:
     tags: ['v*-cuda-only']
   workflow_dispatch:
@@ -26,12 +30,17 @@ on:
         type: choice
         default: all
         options: [all, linux, windows]
+      architecture:
+        description: Host CPU architecture
+        type: choice
+        default: all
+        options: [all, x86_64, aarch64]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.platform || 'all' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.platform || 'all' }}-${{ inputs.architecture || 'all' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -60,16 +69,16 @@ jobs:
               - '!ci/release/rust-toolchain'
             shared:
               - '.github/workflows/release.yml'
-              - '{CMakeLists.txt,LICENSE}'
+              - '{CMakeLists.txt,LICENSE,NOTICE}'
               - 'cmake/**'
-              - 'ci/release/{licenses.hbs,rust-toolchain}'
+              - 'ci/release/{licenses.hbs,rust-toolchain,qualification-tools.py}'
               - 'keygen-rs/**'
               - 'src/**'
               - 'tools/**'
               - '!tools/xchplot2/*.{rc,manifest}'
               - 'contrib/pos2-*.patch'
               - 'contrib/cccl-arch-list.patch'
-              - 'scripts/test/release.py'
+              - 'scripts/test/{release,recovery,group-cli,compute-cli,group-pool-test}.py'
             linux:
               - 'ci/release/{Containerfile,README.txt}'
               - 'scripts/build-release.sh'
@@ -77,7 +86,6 @@ jobs:
               - 'ci/release/*.ps1'
               - 'ci/release/{README.windows.txt,microsoft-runtime.txt}'
               - 'scripts/build-release.ps1'
-              - 'scripts/test/windows.py'
               - 'tools/xchplot2/*.{rc,manifest}'
               - 'contrib/cccl-windows-ptx.patch'
 
@@ -90,17 +98,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+        arch: ${{ fromJSON(inputs.architecture && inputs.architecture != 'all' && format('["{0}"]', inputs.architecture) || '["x86_64", "aarch64"]') }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
       - name: Build release image
         run: docker build -t xchplot2-release -f ci/release/Containerfile ci/release
       - name: Build and package
+        id: package
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
@@ -108,17 +114,32 @@ jobs:
             bash scripts/build-release.sh
       - name: Check extracted archive on the oldest supported runtime
         run: |
-          docker run --rm -v "$PWD:/src:ro" -w /src ubuntu:22.04 bash -euc '
+          docker run --rm --mount type=volume,dst=/scratch -v "$PWD:/src:ro" -w /src ubuntu:22.04 bash -euc '
             apt-get update
-            apt-get install -y --no-install-recommends python3 libstdc++6
-            python3 scripts/test/release.py build/release/dist/*.tar.gz
+            apt-get install -y --no-install-recommends python3 libstdc++6 libssl3
+            python3 scripts/test/release.py build/release/dist/*.tar.gz --scratch /scratch
           '
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: linux-${{ matrix.arch }}-cuda
           path: |
             build/release/dist/*.tar.gz
             build/release/dist/*.sha256
+          if-no-files-found: error
+
+      - name: Retain matching qualification tools
+        id: qualification
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src xchplot2-release \
+            python3 ci/release/qualification-tools.py build/release linux-qualification.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.qualification.outcome == 'success' }}
+        with:
+          name: qualification-linux-${{ matrix.arch }}
+          path: linux-qualification.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   windows-cuda:
@@ -132,13 +153,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            runner: windows-2022
-          - arch: aarch64
-            runner: windows-11-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+        arch: ${{ fromJSON(inputs.architecture && inputs.architecture != 'all' && format('["{0}"]', inputs.architecture) || '["x86_64", "aarch64"]') }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2022' }}
+    timeout-minutes: 240
     defaults:
       run:
         shell: pwsh
@@ -157,21 +174,22 @@ jobs:
       - name: Install CUDA 13.4.2 ARM64 compiler and runtime headers
         if: matrix.arch == 'aarch64'
         run: ./ci/release/install-cuda-arm64.ps1
-      - name: Install release Rust tooling
+      - name: Install release Rust
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $rustVersion = (Get-Content -Raw ci/release/rust-toolchain).Trim()
+          $rustVersion = (Get-Content ci/release/rust-toolchain -Raw).Trim()
           rustup toolchain install $rustVersion --profile minimal
           rustup default $rustVersion
+          (Join-Path $env:GITHUB_WORKSPACE 'build/windows-cargo-tools/bin') >> $env:GITHUB_PATH
       - uses: actions/cache@v6
         id: cargo-about
         with:
-          path: ~/.cargo/bin/cargo-about.exe
+          path: build/windows-cargo-tools/bin/cargo-about.exe
           key: windows-${{ matrix.arch }}-cargo-about-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('ci/release/rust-toolchain') }}
       - name: Install release notice generator
         if: steps.cargo-about.outputs.cache-hit != 'true'
-        run: cargo install --locked --features cli cargo-about --version $env:CARGO_ABOUT_VERSION
+        run: cargo install --root build/windows-cargo-tools --locked --features cli cargo-about --version $env:CARGO_ABOUT_VERSION
       - name: Build and package
+        id: package
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           PACKAGE_TARGETS_ONLY: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full_build == 'false' }}
@@ -181,10 +199,12 @@ jobs:
       - name: Check extracted archive without toolkit libraries on PATH
         run: |
           $python = (Get-Command python.exe).Source
+          $scratch = $env:RUNNER_TEMP
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $archive = (Get-ChildItem build/release-windows/dist/*.zip).FullName
-          & $python scripts/test/release.py $archive
+          & $python scripts/test/release.py $archive --scratch $scratch
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: windows-${{ matrix.arch }}-cuda
           path: |
@@ -192,10 +212,23 @@ jobs:
             build/release-windows/dist/*.sha256
           if-no-files-found: error
 
+      - name: Retain matching qualification tools
+        id: qualification
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.full_build == 'true') }}
+        run: python ci/release/qualification-tools.py build/release-windows windows-qualification.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.qualification.outcome == 'success' }}
+        with:
+          name: qualification-windows-${{ matrix.arch }}
+          path: windows-qualification.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
   draft:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     needs: [linux-cuda, windows-cuda]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     concurrency:
       group: binary-release
       cancel-in-progress: false
@@ -205,7 +238,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: '*-cuda'
+          pattern: '{linux,windows}-*-cuda'
           merge-multiple: true
           path: dist
       - name: Attach archives to the shared draft release
@@ -213,14 +246,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           RELEASE_TAG="${RELEASE_TAG%-cuda-only}"
-          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
-            if [[ "$draft" != true ]]; then
-              echo "Release $RELEASE_TAG is already published" >&2
-              exit 1
-            fi
-            gh release upload "$RELEASE_TAG" dist/*
-          else
-            gh release create "$RELEASE_TAG" dist/* \
-              --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+          if ! release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft); then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+            release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft)
           fi
+          if [[ $(jq -r .isDraft <<< "$release") != true ]]; then
+            echo "Release $RELEASE_TAG is already published" >&2
+            exit 1
+          fi
+          id=$(jq -r .databaseId <<< "$release")
+          assets=$(gh api --paginate "repos/{owner}/{repo}/releases/$id/assets" | jq -s 'add // []')
+          pending=()
+          starters=()
+          for path in dist/*; do
+            name=${path##*/}
+            asset=$(jq -c --arg name "$name" '.[] | select(.name == $name)' <<< "$assets")
+            if [[ -n "$asset" ]]; then
+              asset_id=$(jq -r .id <<< "$asset")
+              if jq -e '.state == "starter" and .size == 0' <<< "$asset" >/dev/null; then
+                starters+=("$asset_id")
+              elif jq -e '.state == "uploaded"' <<< "$asset" >/dev/null; then
+                digest=$(jq -r '.digest // ""' <<< "$asset")
+                if [[ -z "$digest" ]]; then
+                  remote=$(gh api -H 'Accept: application/octet-stream' "repos/{owner}/{repo}/releases/assets/$asset_id" | sha256sum)
+                  digest="sha256:${remote%% *}"
+                fi
+                local_sum=$(sha256sum < "$path")
+                if [[ "$digest" == "sha256:${local_sum%% *}" ]]; then continue; fi
+                echo "Existing draft asset $name differs from this build" >&2
+                exit 1
+              else
+                echo "Draft asset $name has an unexpected upload state" >&2
+                exit 1
+              fi
+            fi
+            pending+=("$path")
+          done
+          for asset_id in "${starters[@]}"; do
+            gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$asset_id"
+          done
+          if (( ${#pending[@]} )); then gh release upload "$RELEASE_TAG" "${pending[@]}"; fi

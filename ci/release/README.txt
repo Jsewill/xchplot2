@@ -13,12 +13,12 @@ Extract the archive, then run:
   ./bin/xchplot2 devices
 
 The CUDA runtime is linked into the executable. No CUDA toolkit is needed.
-BUILDINFO.txt records the source revisions, compilers, and GPU targets.
-GPU targets describe compiled coverage; consult the benchmark report for
-hardware measurements and the release notes for qualification results.
+Use xchplot2 --version to identify the installed build.
+Use xchplot2 plan to preview drive layouts, xchplot2 fill to populate them,
+and xchplot2 compute to enroll workers or manage shared plotting.
 
 Usage and installation: https://github.com/Jsewill/xchplot2/tree/cuda-only
-Command reference: https://github.com/Jsewill/xchplot2/blob/cuda-only/REFERENCE.md
+Commands and shared compute: https://github.com/Jsewill/xchplot2/blob/cuda-only/REFERENCE.md
 Benchmarks: https://github.com/Jsewill/xchplot2/blob/cuda-only/BENCHMARKS.md
 Report issues: https://github.com/Jsewill/xchplot2/issues
 

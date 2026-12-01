@@ -36,26 +36,21 @@
 // nothing at runtime, so these buffers really are the whole footprint. Plus
 // ~6.6 GB pinned *host* (3 rotating slots), which costs no VRAM.
 //
-// With the 128 MiB gate margin that is an 11612 MiB floor, so it does fit a
-// Navi 22 / RTX 4080 12 GB — but only just, and only since the margin was
-// corrected from 512 (which put the floor at 11996 and locked those cards out
-// of the path this header claims they run). D2H/Xs overlap wants a further
-// 2080 MiB on top; below that the pool aliases d_pair_b and runs anyway.
-//
-// Pre-split this peaked at ~12.7 GB device because pair_bytes was a single
-// max(pairings, xs_temp) and applied to BOTH d_pair_a and d_pair_b,
-// double-counting the Xs scratch.
-//
-// Note: T1/T2/T3 match kernels report temp_bytes = 0 (no scratch needed).
-// Only the Xs phase wants ~4.4 GB of scratch, and we alias d_pair_b for that.
+// The pool gate reserves the configured VRAM margin outside this footprint.
+// Optional D2H overlap needs an additional cap * sizeof(uint64_t). T1/T2/T3
+// matching uses scratch that is idle in the corresponding phase.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <optional>
+#include <string>
 
 namespace pos2gpu {
+
+std::string fmt_alloc_bytes(size_t bytes);
 
 // Typed exception for the "pool sizing exceeds available device VRAM"
 // case. Callers that want to fall back to the streaming pipeline when
@@ -68,31 +63,11 @@ struct InsufficientVramError : std::runtime_error {
     size_t total_bytes    = 0;
 };
 
-// Free VRAM the pool gate leaves unclaimed, in bytes. 128 MiB, overridable with
-// POS2GPU_VRAM_MARGIN_MB. Matches the SYCL tree's vram_safety_margin().
-//
-// This margin is NOT an accounting fudge for unmodelled allocations. The pooled
-// path (run_gpu_pipeline) allocates nothing at runtime — every device byte it
-// touches comes from the buffers sized in this ctor — so required_device_bytes
-// is its complete device footprint, and the driver agrees to within 8 MiB.
-// What the margin actually buys is tolerance for *other tenants* on the card
-// taking VRAM after the gate has already waved us through.
-//
-// It was 512 MiB, which double-counted the CUDA context: cudaMemGetInfo reports
-// free *after* context creation, so the ~390 MiB context is already excluded
-// from free_b — the margin was reserving it a second time. That cost every card
-// 384 MiB of capability for nothing, and at k=28 it is the difference between a
-// 12 GiB card getting the pooled path and being pushed onto streaming.
-//
-// DO NOT unify this with BatchPlotter's kFloorMarginBytes (256 MiB), which
-// looks like the same number and is not. The streaming tiers run under the
-// budgeted allocator in GpuPipeline.cu, which holds kStreamSafetyBytes
-// (128 MiB) back from its own budget; a streaming floor of peak+256 therefore
-// yields a working budget of peak+128. Cut that to 128 and the budget collapses
-// to exactly peak, with nothing left for allocation granularity, and the tier
-// OOMs on its first rounded-up request. The pooled path has no such allocator
-// and no such holdback, which is why it can run on the thinner margin.
+// Device headroom retained for the runtime and other workloads (--vram-margin).
 size_t vram_safety_margin();
+struct DeviceMemInfo { size_t free_bytes = 0, total_bytes = 0; };
+DeviceMemInfo query_device_memory();
+std::optional<size_t> worker_gpu_headroom(int device, size_t resident = 0, bool permit_runtime_only = false);
 
 // Modelled HOST-RAM peak of each streaming tier, in bytes.
 //
@@ -134,30 +109,10 @@ size_t streaming_compact_host_bytes(int k);
 size_t streaming_minimal_host_bytes(int k);
 size_t streaming_tiny_host_bytes(int k);
 
-// Host RAM to leave for the rest of the box when admitting a streaming tier.
-// XCHPLOT2_HOST_RESERVE_MB overrides; default 512 MiB.
-//
-// Distinct from host_reserve_bytes() in BatchPlotter.cpp, which is the CPU
-// workers' XCHPLOT2_CPU_RESERVE_MB and defaults to zero. Same shape, different
-// question, different knob — do not unify them.
+// Host RAM retained for other workloads when admitting a streaming tier.
 size_t streaming_host_reserve();
 
-struct GpuBufferPool {
-    // Allocates all buffers sized for (k, strength, testnet). Throws
-    // InsufficientVramError when the sized pool will not fit in free
-    // device VRAM; throws std::runtime_error on any other CUDA
-    // allocation or API failure.
-    GpuBufferPool(int k, int strength, bool testnet);
-    ~GpuBufferPool();
-
-    GpuBufferPool(GpuBufferPool const&) = delete;
-    GpuBufferPool& operator=(GpuBufferPool const&) = delete;
-
-    // Configuration this pool was sized for — callers must match.
-    int  k = 0;
-    int  strength = 0;
-    bool testnet = false;
-
+struct GpuPoolSizing {
     // Derived sizes (for diagnostics / assertions).
     uint64_t total_xs           = 0;
     uint64_t cap                = 0;
@@ -167,6 +122,30 @@ struct GpuBufferPool {
     size_t   xs_temp_bytes      = 0; // scratch size the Xs phase asks for
     size_t   sort_scratch_bytes = 0;
     size_t   pinned_bytes       = 0; // per pinned buffer
+
+    size_t device_bytes() const { return storage_bytes + pair_a_bytes + pair_b_bytes + sort_scratch_bytes + sizeof(uint64_t); }
+};
+
+struct GpuBufferPool : GpuPoolSizing {
+    using Sizing = GpuPoolSizing;
+    static Sizing sizing(int k, bool testnet = false);
+    uint64_t* ensure_pinned(int slot);
+    void release_pinned(int slot);
+    // Allocates all buffers sized for (k, strength, testnet). Throws
+    // InsufficientVramError when the sized pool will not fit in free
+    // device VRAM; throws std::runtime_error on any other CUDA
+    // allocation or API failure.
+    GpuBufferPool(int k, int strength, bool testnet, uint64_t device_limit = 0,
+                  int pinned_slots = kNumPinnedBuffers, bool allow_overlap = true);
+    ~GpuBufferPool();
+
+    GpuBufferPool(GpuBufferPool const&) = delete;
+    GpuBufferPool& operator=(GpuBufferPool const&) = delete;
+
+    // Configuration this pool was sized for — callers must match.
+    int  k = 0;
+    int  strength = 0;
+    bool testnet = false;
 
     // Every device byte this pool holds. The pooled path allocates nothing at
     // runtime, so these two are its complete device footprint — which is what
@@ -196,13 +175,8 @@ struct GpuBufferPool {
     static constexpr int kNumPinnedBuffers = 3;
     uint64_t* h_pinned_t3[kNumPinnedBuffers] = {};
 
-    // Optional dedicated fragment buffer for overlapping the final D2H
-    // with the next plot's Xs phase (P3). Auto-enabled when free VRAM
-    // covers pool + cap*8 + vram_safety_margin(); POS2GPU_NO_D2H_OVERLAP=1
-    // forces the aliased (d_pair_b) path. When overlap_d2h is false,
-    // d_frags_dedicated is null and behaviour matches the pre-P3 pool.
-    // A card sitting exactly on the pool's floor gets the aliased path —
-    // the overlap is a speed-up bought with spare VRAM, never a requirement.
+    // Overlap the final D2H with the next plot when the caller enables it
+    // and the additional buffer fits. Otherwise T3 reuses d_pair_b.
     void*     d_frags_dedicated = nullptr;
     bool      overlap_d2h       = false;
     // Opaque cudaEvent_t / cudaStream_t handles (void* so this header
@@ -212,6 +186,9 @@ struct GpuBufferPool {
     void*     e_t3_sorted       = nullptr; // cudaEvent_t
     void*     e_evacuated       = nullptr; // cudaEvent_t
     void*     e_d2h_done        = nullptr; // cudaEvent_t
+
+private:
+    void release_allocations(bool partial = false) noexcept;
 };
 
 } // namespace pos2gpu

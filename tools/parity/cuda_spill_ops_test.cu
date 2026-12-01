@@ -16,6 +16,7 @@
 // currently blocks byte-parity on this branch — which is exactly why it can be
 // landed and trusted before that is fixed.
 
+#include "gpu/CudaErrorText.hpp"
 #include "host/CudaSpillHostOps.hpp"
 #include "host/SpillEngine.hpp"
 
@@ -43,7 +44,7 @@ void check(bool ok, char const* what)
         cudaError_t const e_ = (expr);                                         \
         if (e_ != cudaSuccess) {                                               \
             std::fprintf(stderr, "%s:%d: %s -> %s\n", __FILE__, __LINE__,      \
-                         #expr, cudaGetErrorString(e_));                       \
+                         #expr, pos2gpu::cuda_error_text(e_).c_str());         \
             std::exit(2);                                                      \
         }                                                                      \
     } while (0)

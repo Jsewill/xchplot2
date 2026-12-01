@@ -21,6 +21,7 @@
 // logic and pass against the current one.
 
 #include "host/SpillEngine.hpp"
+#include <utility>
 #include "host/TempFile.hpp"
 
 #include <algorithm>
@@ -55,23 +56,31 @@ void check(bool ok, char const* what)
 // which is the point of the interface.
 struct MemOps final : pos2gpu::SpillHostOps
 {
-    int live = 0;
+    int live = 0, fail_after = -1;
+    std::vector<void*> staging;
 
     void* alloc_staging(std::size_t bytes, char const*) override
     {
+        if (live == fail_after) throw std::bad_alloc();
         void* p = std::malloc(bytes);
         if (!p) throw std::bad_alloc();
         ++live;
+        staging.push_back(p);
         return p;
     }
-    void free_staging(void* p) override
+    void free_staging(void* p, bool) noexcept override
     {
         if (!p) return;
+        staging.erase(std::remove(staging.begin(), staging.end(), p), staging.end());
         std::free(p);
         --live;
     }
     void copy_blocking(void* dst, void const* src, std::size_t bytes) override
     {
+        if ((std::find(staging.begin(), staging.end(), dst) == staging.end() &&
+             std::find(staging.begin(), staging.end(), src) == staging.end()) ||
+            bytes > pos2gpu::SpillEngine::kStageBytes)
+            throw std::runtime_error("device copy bypassed the staging window");
         std::memcpy(dst, src, bytes);
     }
 };
@@ -85,18 +94,10 @@ struct EngineWithThreads
 
     explicit EngineWithThreads(int threads)
     {
-        std::string const n = std::to_string(threads);
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_SPILL_IO_THREADS", n.c_str());
-#else
-        ::setenv("XCHPLOT2_SPILL_IO_THREADS", n.c_str(), 1);
-#endif
-        eng = std::make_unique<pos2gpu::SpillEngine>(ops, /*quiet=*/true);
-#ifdef _WIN32
-        ::_putenv_s("XCHPLOT2_SPILL_IO_THREADS", "");
-#else
-        ::unsetenv("XCHPLOT2_SPILL_IO_THREADS");
-#endif
+        auto& count = pos2gpu::plot_runtime_options().spill_io_threads;
+        auto previous = std::exchange(count, unsigned(threads));
+        eng = std::make_unique<pos2gpu::SpillEngine>(ops, true);
+        count = previous;
     }
     pos2gpu::SpillEngine& operator*() { return *eng; }
 };
@@ -218,6 +219,37 @@ int main()
         a.read_to_device(mid.data(), half, 1024);
         check(std::equal(mid.begin(), mid.end(), a_src.begin() + half),
               "a sub-range read lands at entry_off * elem");
+    }
+
+    // Mapped tables share the same windows, including a partial final chunk.
+    // CPU edits must survive H2D, and an earlier deferred file write must
+    // finish before a mapped transfer reuses its window.
+    {
+        EngineWithThreads e(2);
+        std::size_t const bytes = kWin * 5 / 2 + 17;
+        std::vector<std::uint8_t> src(bytes), dst(bytes, 0);
+        for (std::size_t i = 0; i < bytes; ++i)
+            src[i] = static_cast<std::uint8_t>((i * 37) ^ (i >> 12));
+        pos2gpu::TempFile file;
+        auto* mapped = static_cast<std::uint8_t*>(file.map(bytes));
+
+        auto const pending = ramp(1024, 0x9876ull);
+        SpillBuffer other(*e, sizeof(std::uint64_t), pending.size());
+        e.eng->io_delay_us = 20000;
+        other.write_from_device(pending.data(), 0, pending.size());
+        e.eng->copy_to_mapped(mapped, src.data(), bytes);
+        check(std::memcmp(mapped, src.data(), bytes) == 0,
+              "device-to-mapped copy uses staging across full and partial windows");
+        for (std::size_t i = 0; i < bytes; ++i) mapped[i] ^= 0x5a;
+        e.eng->copy_from_mapped(dst.data(), mapped, bytes);
+        for (auto& value : src) value ^= 0x5a;
+        check(dst == src, "mapped CPU edits survive the staged device copy");
+
+        std::vector<std::uint64_t> reread(pending.size());
+        other.file.pread_at(0, reread.data(), reread.size() * sizeof(std::uint64_t));
+        check(reread == pending, "mapped transfers preserve pending writes on shared windows");
+        check(e.ops.live == SpillEngine::kNumWindows,
+              "mapped transfers reuse the existing pinned windows");
     }
 
     // ---------------------------------------------------------------
@@ -359,6 +391,12 @@ int main()
                   "the engine holds exactly kNumWindows staging windows");
         }
         check(ops.live == 0, "every staging window is returned on destruction");
+        ops.fail_after = 1;
+        bool refused = false;
+        try { SpillEngine eng(ops, true); }
+        catch (std::bad_alloc const&) { refused = true; }
+        check(refused && ops.live == 0,
+              "second staging allocation failure returns the first window and propagates");
     }
 
     // The optional readback check must report the exact differing byte.

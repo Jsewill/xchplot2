@@ -13,6 +13,7 @@
 #include "gpu/AesHashGpu.cuh"
 #include "gpu/T2Kernel.cuh"
 #include "host/PoolSizing.hpp"
+#include "host/PlotParameters.hpp"
 
 #include <cuda_runtime.h>
 #include <climits>
@@ -28,6 +29,8 @@ T2MatchParams make_t2_params(int k, int strength)
     p.num_section_bits      = (k < 28) ? 2 : (k - 26);
     p.num_match_key_bits    = strength; // T2 uses strength match_key bits
     p.num_match_target_bits = k - p.num_section_bits - p.num_match_key_bits;
+    if (supported_plot_parameters(k, strength))
+        p.fine_bits = streaming_match_index_bits(p.num_section_bits + p.num_match_key_bits, p.num_match_target_bits);
     return p;
 }
 
@@ -131,13 +134,14 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     uint32_t* __restrict__ out_xbits,
     unsigned long long* __restrict__ out_count,
     uint64_t out_capacity,
-    uint32_t bucket_begin)
+    uint32_t bucket_begin, uint32_t bucket_end)
 {
     XCHPLOT2_AES_SMEM_DECL(sT);
     XCHPLOT2_AES_SMEM_LOAD(sT);
     __syncthreads();
 
-    uint32_t bucket_id   = bucket_begin + blockIdx.y;
+    uint32_t bucket_id   = bucket_begin + blockIdx.y + gridDim.y * blockIdx.z;
+    if (bucket_id >= bucket_end) return;
     uint32_t section_l   = bucket_id / num_match_keys;
     uint32_t match_key_r = bucket_id % num_match_keys;
 
@@ -246,13 +250,14 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets_split(
     uint32_t* __restrict__ out_xbits,
     unsigned long long* __restrict__ out_count,
     uint64_t out_capacity,
-    uint32_t bucket_begin)
+    uint32_t bucket_begin, uint32_t bucket_end)
 {
     XCHPLOT2_AES_SMEM_DECL(sT);
     XCHPLOT2_AES_SMEM_LOAD(sT);
     __syncthreads();
 
-    uint32_t bucket_id   = bucket_begin + blockIdx.y;
+    uint32_t bucket_id   = bucket_begin + blockIdx.y + gridDim.y * blockIdx.z;
+    if (bucket_id >= bucket_end) return;
     uint32_t section_l   = bucket_id / num_match_keys;
     uint32_t match_key_r = bucket_id % num_match_keys;
 
@@ -331,8 +336,6 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets_split(
 
 namespace {
 
-constexpr int kT2FineBits = 8;
-
 struct T2Derived {
     uint32_t num_sections;
     uint32_t num_match_keys;
@@ -348,21 +351,15 @@ struct T2Derived {
     uint64_t l_count_max;
 };
 
-// Shift-safety guard — must pass BEFORE derive_t2 is called: derive_t2
-// evaluates (1u << num_section_bits) and (1u << num_match_key_bits),
-// and both derive_t2 and the kernels shift by num_match_target_bits.
-// A large strength (CLI accepts up to 63) makes num_match_target_bits
-// = k - section_bits - strength negative and num_match_key_bits ≥ 32 —
-// negative/oversized shifts are UB, so reject them up front (including
-// on the size-query path, which previously skipped the late guard).
-// num_match_target_bits > kT2FineBits additionally guarantees the
-// fine-bucket pre-index leaves at least one bit of bsearch range.
+// Check shifts before deriving bucket counts, including on a sizing query.
 bool t2_params_shift_safe(T2MatchParams const& params)
 {
-    return params.num_section_bits      >= 0 && params.num_section_bits   < 32
-        && params.num_match_key_bits    >= 0 && params.num_match_key_bits < 32
-        && params.num_match_target_bits >  kT2FineBits
-        && params.num_match_target_bits <= 32;
+    return supported_plot_parameters(params.k, params.strength) &&
+        params.num_section_bits > 0 && params.num_match_key_bits > 0 &&
+        params.num_section_bits < 32 && params.num_match_key_bits < 32 &&
+        params.num_match_target_bits > 0 && params.num_match_target_bits <= params.k &&
+        params.fine_bits >= 0 && params.fine_bits <= params.num_match_target_bits &&
+        params.num_section_bits + params.num_match_key_bits + params.fine_bits < 32;
 }
 
 T2Derived derive_t2(T2MatchParams const& params)
@@ -371,7 +368,7 @@ T2Derived derive_t2(T2MatchParams const& params)
     d.num_sections    = 1u << params.num_section_bits;
     d.num_match_keys  = 1u << params.num_match_key_bits;
     d.num_buckets     = d.num_sections * d.num_match_keys;
-    uint64_t const fine_count = 1ull << kT2FineBits;
+    uint64_t const fine_count = 1ull << params.fine_bits;
     d.fine_entries    = uint64_t(d.num_buckets) * fine_count + 1;
     d.bucket_bytes    = sizeof(uint64_t) * (d.num_buckets + 1);
     d.fine_bytes      = sizeof(uint64_t) * d.fine_entries;
@@ -429,11 +426,11 @@ cudaError_t launch_t2_match_prepare(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
 
-    uint32_t fine_threads_total = d.num_buckets * uint32_t(1ull << kT2FineBits);
+    uint32_t fine_threads_total = d.num_buckets * uint32_t(1ull << params.fine_bits);
     unsigned fine_blocks = (fine_threads_total + 255) / 256;
     compute_fine_bucket_offsets<<<fine_blocks, 256, 0, stream>>>(
         d_sorted_mi, d_offsets,
-        params.num_match_target_bits, kT2FineBits,
+        params.num_match_target_bits, params.fine_bits,
         d.num_buckets, d_fine_offsets);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
@@ -476,7 +473,8 @@ cudaError_t launch_t2_match_range(
     constexpr int kThreads = 256;
     uint64_t blocks_x_u64 = (d.l_count_max + kThreads - 1) / kThreads;
     if (blocks_x_u64 > UINT_MAX) return cudaErrorInvalidValue;
-    dim3 grid(static_cast<unsigned>(blocks_x_u64), num_buckets_in_range, 1);
+    unsigned const grid_y = std::min(num_buckets_in_range, 65535u);
+    dim3 grid(static_cast<unsigned>(blocks_x_u64), grid_y, (num_buckets_in_range + grid_y - 1) / grid_y);
 
     auto const* d_offsets      = reinterpret_cast<uint64_t const*>(d_temp_storage);
     auto const* d_fine_offsets = d_offsets + (d.num_buckets + 1);
@@ -488,12 +486,12 @@ cudaError_t launch_t2_match_range(
         d_offsets, d_fine_offsets,
         d.num_match_keys,
         params.k, params.num_section_bits,
-        params.num_match_target_bits, kT2FineBits,
+        params.num_match_target_bits, params.fine_bits,
         d.target_mask, d.num_test_bits, d.num_info_bits, d.half_k,
         d_out_meta, d_out_mi, d_out_xbits,
         reinterpret_cast<unsigned long long*>(d_out_count),
         capacity,
-        bucket_begin);
+        bucket_begin, bucket_end);
     return cudaGetLastError();
 }
 
@@ -547,7 +545,8 @@ cudaError_t launch_t2_match_section_pair_split_range(
     constexpr int kThreads = 256;
     uint64_t blocks_x_u64 = (d.l_count_max + kThreads - 1) / kThreads;
     if (blocks_x_u64 > UINT_MAX) return cudaErrorInvalidValue;
-    dim3 grid(static_cast<unsigned>(blocks_x_u64), num_buckets_in_range, 1);
+    unsigned const grid_y = std::min(num_buckets_in_range, 65535u);
+    dim3 grid(static_cast<unsigned>(blocks_x_u64), grid_y, (num_buckets_in_range + grid_y - 1) / grid_y);
 
     auto const* d_offsets      = reinterpret_cast<uint64_t const*>(d_temp_storage);
     auto const* d_fine_offsets = d_offsets + (d.num_buckets + 1);
@@ -561,12 +560,12 @@ cudaError_t launch_t2_match_section_pair_split_range(
         d_offsets, d_fine_offsets,
         d.num_match_keys,
         params.k, params.num_section_bits,
-        params.num_match_target_bits, kT2FineBits,
+        params.num_match_target_bits, params.fine_bits,
         d.target_mask, d.num_test_bits, d.num_info_bits, d.half_k,
         d_out_meta, d_out_mi, d_out_xbits,
         reinterpret_cast<unsigned long long*>(d_out_count),
         capacity,
-        bucket_begin);
+        bucket_begin, bucket_end);
     return cudaGetLastError();
 }
 

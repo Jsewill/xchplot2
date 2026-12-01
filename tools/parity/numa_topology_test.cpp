@@ -131,6 +131,12 @@ int main()
                 all_ok = check(pos2gpu::pin_thread_to_cpus({before[0]}),
                                "scoped: narrowed to one cpu inside the scope")
                          && all_ok;
+                all_ok = check(pos2gpu::pin_thread_to_cpus(before) && !pos2gpu::pin_thread_to_cpus({before[1]}),
+                               "scoped: a wider or disjoint node cannot escape the inherited CPU mask") && all_ok;
+                auto const available = pos2gpu::available_numa_nodes();
+                all_ok = check(available.size() == 1 && available.front().cpus == std::vector<int>{before[0]} &&
+                               pos2gpu::available_cpu_threads() == 1,
+                               "scoped: selectable nodes contain only the inherited CPU") && all_ok;
                 all_ok = check(pos2gpu::current_thread_cpus().size() == 1,
                                "scoped: the narrowing actually took effect")
                          && all_ok;

@@ -6,7 +6,7 @@ FROM docker.io/fedora:41
 
 RUN dnf install -y --setopt=install_weak_deps=False \
     @development-tools cmake git curl ca-certificates \
-    pkgconf-pkg-config gcc-c++ \
+    pkgconf-pkg-config gcc-c++ openssl-devel \
     && dnf clean all
 
 RUN dnf config-manager addrepo --from-repofile=https://developer.download.nvidia.com/compute/cuda/repos/fedora41/x86_64/cuda-fedora41.repo && \

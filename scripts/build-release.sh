@@ -18,6 +18,7 @@ build_dir="${1:-build/release}"
 mkdir -p "$build_dir/licenses"
 build_dir="$(cd "$build_dir" && pwd)"
 
+cp /usr/share/doc/libssl-dev/copyright "$build_dir/licenses/libssl-dev.txt"
 cp /usr/share/doc/cuda-cudart-12-9/copyright "$build_dir/licenses/cuda.txt"
 curl --proto '=https' --tlsv1.2 -sSfL --retry 5 \
     https://raw.githubusercontent.com/NVIDIA/cccl/v2.8.2/LICENSE \
@@ -36,5 +37,5 @@ cmake -S . -B "$build_dir" -G Ninja \
     -DXCHPLOT2_PACKAGE=ON -DXCHPLOT2_LICENSE_DIR="$build_dir/licenses"
 cmake --build "$build_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
-    -R '^(bench_stats_test|numa_topology_test|temp_file_test|spill_engine_test|spill_coverage_test|host_guard_test|host_spill_policy_test|vram_budget_test|cli_host_test|plot_file_parity|solver_filter_parity)$'
+    -LE '^cuda-required$'
 cpack --config "$build_dir/CPackConfig.cmake" -B "$build_dir/dist"

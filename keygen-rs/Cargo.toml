@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 publish = false
 
+# The CMake-built static library has its own lockfile and release profile.
+[workspace]
+
 [lib]
 crate-type = ["staticlib"]
 

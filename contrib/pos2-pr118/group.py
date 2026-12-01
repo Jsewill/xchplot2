@@ -60,7 +60,7 @@ def main():
     parser.add_argument("--seed", help="32-byte seed in hex; random by default")
     parser.add_argument("--k", type=int, default=28)
     parser.add_argument("--strength", type=int, default=2)
-    parser.add_argument("--meta-group", type=int, default=0, help="shared meta group (default: 0)")
+    parser.add_argument("--collection", "-g", type=int, default=0, help="shared collection number (default: 0)")
     parser.add_argument("--plot-index", type=int, default=0, help="first member's index (default: 0)")
     parser.add_argument("--group-size", type=int, required=True, help="members per file")
     parser.add_argument("--files", type=int, default=1, help="files sharing one group ID (default: 1)")
@@ -75,8 +75,8 @@ def main():
         parser.error("PR #118 removes testnet mode; it cannot be used for grouped output")
     if not 18 <= args.k <= 28 or args.k % 2 or not 1 <= args.group_size <= 65535:
         parser.error("even k in 18..28 and group size in 1..65535 required")
-    if not 0 <= args.meta_group <= 255 or not 2 <= args.strength <= args.k - 3:
-        parser.error("invalid strength or meta group")
+    if not 0 <= args.collection <= 255 or not 2 <= args.strength <= args.k - 3:
+        parser.error("invalid strength or collection")
     if args.files < 1 or not 0 <= args.plot_index <= 65535 or args.plot_index + args.files * args.group_size > 65536:
         parser.error("--files must be positive and member indices must fit in 0..65535")
     if not 16 <= args.max_group_ram <= 1048576:
@@ -116,7 +116,7 @@ def main():
         job_path = Path(str(output) + ".job.json")
         raw_dir = Path(str(output) + ".raw")
         request = dict(revision=revision, k=args.k, strength=args.strength,
-                       meta_group=args.meta_group, count=args.group_size,
+                       collection=args.collection, count=args.group_size,
                        farmer=farmer.hex(), pool=pool_key.hex(), output=str(output))
         if plot_index_base:
             request["plot_index"] = plot_index_base
@@ -127,6 +127,8 @@ def main():
             if job_path.stat().st_size > args.group_size * 256 + 4096:
                 parser.error("saved group job exceeds the membership size bound")
             job = json.loads(job_path.read_text(encoding="utf-8"))
+            if isinstance(job["request"], dict) and "meta_group" in job["request"]:
+                request["meta_group"] = request.pop("collection")
             if job["request"] != request or (seed is not None and job["seed"] != seed):
                 parser.error("saved group job does not match the requested keys, parameters, or seed")
         elif args.resume and (file_index == 0 or output.exists()):
@@ -135,7 +137,7 @@ def main():
             job = dict(request=request, seed=seed if seed is not None else secrets.token_hex(32))
         seed = job["seed"]
         # Re-derive and compare all identities on every resume; never trust edited IDs.
-        prepared = run([reference, "prepare", args.k, args.strength, args.meta_group,
+        prepared = run([reference, "prepare", args.k, args.strength, args.collection,
                         args.group_size, plot_index_base],
                        input=f"{seed} {farmer.hex()} {pool_key.hex()}\n",
                        capture_output=True, text=True).stdout.splitlines()
@@ -143,7 +145,7 @@ def main():
         ids = prepared[1:]
         if len(ids) != args.group_size or any(
                 identity != hashlib.sha256(bytes.fromhex(group_id) + (plot_index_base + index).to_bytes(2, "big")
-                                           + bytes([args.meta_group])).hexdigest()
+                                           + bytes([args.collection])).hexdigest()
                 for index, identity in enumerate(ids)):
             raise RuntimeError("reference returned inconsistent member identities")
         if shared_identity is not None and shared_identity != (group_id, memo):
@@ -161,12 +163,12 @@ def main():
         paths = [raw_dir / f"{identity}.plot2" for identity in ids]
         manifest = raw_dir / "batch.tsv"
         save(manifest, "# private experimental group members\n" + "".join(
-            f"{args.k} {args.strength} {index} {args.meta_group} raw-v2 {group_id} {memo} "
+            f"{args.k} {args.strength} {index} {args.collection} raw-v2 {group_id} {memo} "
             f"{quoted(raw_dir)} {quoted(path.name)}\n"
             for index, (identity, path) in enumerate(zip(ids, paths), start=plot_index_base)))
         inputs = raw_dir / "group.inputs"
         base_field = f" {plot_index_base}" if plot_index_base else ""
-        save(inputs, f"{args.k} {args.strength} {args.meta_group} {group_id} {memo}{base_field}\n"
+        save(inputs, f"{args.k} {args.strength} {args.collection} {group_id} {memo}{base_field}\n"
              + "".join(quoted(path) + "\n" for path in paths))
         config = raw_dir / "empty.conf"
         save(config, "")

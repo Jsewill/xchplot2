@@ -2,6 +2,7 @@
 // (small, deterministic) and copied to constant memory.
 
 #include "gpu/AesGpu.cuh"
+#include "gpu/CudaError.hpp"
 #include <array>
 #include <stdexcept>
 #include <string>
@@ -82,9 +83,7 @@ void copy_to_symbol_or_throw(void const* symbol, void const* src,
 {
     cudaError_t const err = cudaMemcpyToSymbol(symbol, src, bytes);
     if (err != cudaSuccess) {
-        throw std::runtime_error(
-            std::string("initialize_aes_tables: cudaMemcpyToSymbol(") +
-            name + ") failed: " + cudaGetErrorString(err));
+        throw CudaError(err, std::string("initialize_aes_tables: cudaMemcpyToSymbol(") + name + ")");
     }
 }
 

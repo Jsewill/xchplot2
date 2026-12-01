@@ -5,7 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # The CUDA base image already contains the release toolkit.
 RUN rm -f /etc/apt/sources.list.d/cuda*.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates curl git ninja-build python3-pip \
+        build-essential ca-certificates curl git ninja-build python3-pip libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN python3 -m pip install --no-cache-dir cmake==3.28.3
 COPY rust-toolchain /tmp/release-rust-toolchain

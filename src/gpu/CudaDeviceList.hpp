@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,6 +23,8 @@ struct CudaDeviceInfo {
     int           sm_count;       // multiProcessorCount
     int           cc_major;       // major compute capability
     int           cc_minor;       // minor compute capability
+    bool          host_unified_memory = false;
+    std::string   activity_luid;
 };
 
 struct CudaDeviceQueryResult {
@@ -33,5 +37,28 @@ struct CudaDeviceQueryResult {
 };
 
 CudaDeviceQueryResult list_cuda_devices();
+
+struct GpuDeviceInfo {
+    std::size_t   id;
+    std::string   name;
+    std::string   backend;          // Backend recorded in the shared worker protocol.
+    bool          is_cuda_backend;  // Uses the native CUDA backend.
+    bool          host_unified_memory; // device shares the host memory system
+    std::uint64_t vram_bytes;
+    unsigned      cu_count;         // max_compute_units
+    bool          auto_dispatchable; // chosen by --devices gpu/all with a working memory probe
+    // Physical PCI function from the selected backend's native device, when
+    // supported. Empty means unknown; ordinals and names are not identities.
+    std::string   physical_identity;
+    std::string   activity_luid; // Windows PDH adapter and optional physical node prefix.
+    bool          memory_probe_available = true; // Plot admission requires a matching driver counter.
+    std::string   plotting_error; // Driver prerequisites missing for this device.
+    bool          requires_explicit_index = false; // Unqualified for automatic production plotting.
+};
+
+std::vector<GpuDeviceInfo> list_gpu_devices();
+int default_gpu_device();
+std::string gpu_physical_identity(int device_id);
+std::string gpu_pci_identity(std::array<unsigned, 4> const& address);
 
 } // namespace pos2gpu

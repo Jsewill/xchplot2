@@ -3,10 +3,31 @@ Copyright (c) 2026 Abraham Sewill
 Distributed under the MIT License (see LICENSE).
 
 This product includes or links against software developed by third
-parties under the licenses listed below. None of the upstream projects
-ship a NOTICE file at the time of writing, so attribution is provided
-here directly.
+parties under the licenses and attributions listed below.
 
+================================================================================
+pos2-chip
+    https://github.com/Chia-Network/pos2-chip
+    Copyright (c) Chia Network Inc.
+    Licensed under the Apache License, Version 2.0.
+
+    Fetched at build time via CMake FetchContent (see CMakeLists.txt).
+    Header surface and the FSE static library from lib/fse are linked
+    into xchplot2 binaries.
+================================================================================
+chia (mdns
+    https://github.com/mjansson/mdns
+    Written by Mattias Jansson. Released under the Unlicense.
+
+    The pinned header-only library supplies LAN service discovery.
+    Fetched at build time via cmake/ComputePool.cmake.
+================================================================================
+OpenSSL 3
+    https://www.openssl.org/
+    Copyright The OpenSSL Project Authors.
+    Licensed under the Apache License, Version 2.0.
+
+    Shared compute uses TLS and certificate enrollment through OpenSSL.
 ================================================================================
 pos2-chip
     https://github.com/Chia-Network/pos2-chip
