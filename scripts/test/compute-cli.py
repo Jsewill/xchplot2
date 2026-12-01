@@ -690,9 +690,9 @@ def check(binary, root, service_manager=False):
         run("authority", "configure", "--broker-policy", "open")
         print("PASS open defaults and all broker/join policy combinations on a running broker", flush=True)
         until(lambda: "accepting plotting work." in worker.log.read_text(encoding="utf-8"))
-        live = until(lambda: (value if (value := status("owner", "--worker", worker_address))["workers"] else None))
-        worker_node = live["workers"][0]["node_id"]
-        assert live["workers"][0]["broker_limit"] == 32
+        primary_worker = until(lambda: next(iter(status("owner", "--worker", worker_address)["workers"]), None))
+        worker_node = primary_worker["node_id"]
+        assert primary_worker["broker_limit"] == 32
         common = run("owner", "status", "--worker", worker_address).stdout
         detailed = run("owner", "status", "--worker", worker_address, "-v").stdout
         quiet = run("owner", "status", "--worker", worker_address, "-q").stdout
@@ -986,7 +986,7 @@ def check(binary, root, service_manager=False):
         # starting a short job that expects both workers to contribute.
         def primary_accepting():
             broker, = status("authority", "--broker", broker_address)["brokers"]
-            return any(w["identity"] == live["workers"][0]["identity"] and w["admission"] == "accepting"
+            return any(w["identity"] == primary_worker["identity"] and w["admission"] == "accepting"
                        for w in broker["workers"])
 
         until(primary_accepting)
@@ -999,8 +999,8 @@ def check(binary, root, service_manager=False):
         services.append(both)
         deliveries = both.finish()
         workers_used = set(re.findall(r"\[grow-pool-task\] worker=(\S+)\s", deliveries))
-        expected_workers = {live["workers"][0]["identity"], fitted["identity"]}
-        assert live["workers"][0]["capacity"]["slots"] == fitted["capacity"]["slots"] == 1
+        expected_workers = {primary_worker["identity"], fitted["identity"]}
+        assert primary_worker["capacity"]["slots"] == fitted["capacity"]["slots"] == 1
         assert workers_used == expected_workers, (workers_used, expected_workers, deliveries)
         report, = [r for line in deliveries.splitlines() if line.startswith("{") and "pool_packed_members" in (r := json.loads(line))]
         assert report["pool_packed_members"] == 8 and report["pool_peak_active_generation"] >= 2, report
@@ -1067,8 +1067,9 @@ def check(binary, root, service_manager=False):
         rows = json.loads(run("fresh-fill", "discover", "--interface", "lo", "--timeout-ms", 100, "--json").stdout)["pools"]
         row, = [item for item in rows if item["pool_id"] == first["pool_id"]]
         assert row["plotting_source"] and row["plotting_scope"] == "ordinary-fill", row
-        live = json.loads(pool.run([binary, "status", destination, "--live", "--json", "--config", os.devnull]).stdout)["compute"]
-        assert live["scope"] == "active-job" and live["generation_backend"] == "cpu" and live["brokers_observed"] == 1, live
+        fill_compute = json.loads(pool.run([binary, "status", destination, "--live", "--json", "--config", os.devnull]).stdout)["compute"]
+        assert fill_compute["scope"] == "active-job" and fill_compute["generation_backend"] == "cpu", fill_compute
+        assert fill_compute["brokers_observed"] == 1, fill_compute
         broker, = first["brokers"]
         assert broker["authenticated"] and broker["pool_id"] == first["pool_id"], broker
         if os.name != "nt":
@@ -1574,7 +1575,7 @@ def check(binary, root, service_manager=False):
         run("worker", "resume", "--worker", worker_address)
 
         # Replace one enrolled leaf without changing its stable storage namespace.
-        before = live["workers"][0]["identity"]
+        before = primary_worker["identity"]
         request, replacement = root / "renew.request", root / "renew.response"
         run("worker", "renew-request", request)
         before_failed_export = (directories["authority"] / "credentials.pem").read_bytes()
