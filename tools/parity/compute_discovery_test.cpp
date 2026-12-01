@@ -3,12 +3,16 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#include "compute_pool_fixture.hpp"
+#include <algorithm>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <thread>
 
@@ -88,26 +92,109 @@ int main()
         DiscoveryOptions options; options.pool_id = random_token(); options.node_id = random_token().substr(0, 32);
         auto const enrolled_pool = options.pool_id;
         options.name = "test storage"; options.server_name = "pool.local"; options.interfaces = {"lo"};
+        {
+            pool_test::Directory directory;
+            auto ca = pool_test::issue(directory.path, "ca");
+            auto node = pool_test::issue(directory.path, "broker", &ca);
+            auto tls = pool_test::tls(ca, node);
+            tls.share_on({"lo"});
+            Listener listener({"localhost", 0}, tls);
+#ifdef _WIN32
+            DWORD index = 0;
+            auto const alias = windows_firewall_alias("lo");
+            if (::GetBestInterface(htonl(INADDR_LOOPBACK), &index) != NO_ERROR || !index ||
+                windows_firewall_alias(std::to_string(index)) != alias || windows_firewall_alias(alias) != alias)
+                throw std::runtime_error("Windows firewall rules lost the saved loopback adapter alias or interface index");
+#endif
+            auto bound = listener.bound_endpoints();
+            for (auto const& route : bound)
+            {
+                if (!numeric_host(route.host) || route.port != listener.endpoint().port || route.server_name != "localhost")
+                    throw std::runtime_error("hostname listener lost its bound route or certificate name");
+                auto accept = std::async(std::launch::async, [&] { return listener.accept(1500); });
+                auto peer = Channel::connect(route, tls);
+                if (!accept.get()) throw std::runtime_error("hostname listener rejected its bound route");
+            }
+            ComputeDiscovery browser(options);
+            auto named = options; named.role = "broker"; named.listeners = bound;
+            ComputeDiscovery announcer(named);
+            eventually([&] { return !browser.brokers().empty(); }, "hostname broker was not discovered over loopback");
+            for (auto const& route : browser.brokers())
+                if (std::none_of(bound.begin(), bound.end(), [&](auto const& local) { return local.host == route.host && local.port == route.port; }))
+                    throw std::runtime_error("hostname broker advertised an unbound route");
+            if (bound.size() > 1)
+            {
+                Listener occupied({bound.front().host, 0}, tls);
+                Listener partial({"localhost", occupied.endpoint().port}, tls);
+                for (auto const& route : partial.bound_endpoints())
+                    if (route.host == occupied.endpoint().host || route.port != occupied.endpoint().port)
+                        throw std::runtime_error("hostname listener reported an occupied address");
+                for (auto const& busy : bound)
+                {
+                    bool const busy_ipv6 = busy.host.find(':') != std::string::npos;
+                    auto other = std::find_if(bound.begin(), bound.end(), [&](auto const& route)
+                    { return (route.host.find(':') != std::string::npos) != busy_ipv6; });
+                    if (other == bound.end()) continue;
+                    Listener blocker({busy.host, 0}, tls);
+                    auto const port = blocker.endpoint().port;
+                    Listener wildcard({"::", port}, tls);
+                    if (wildcard.bound_endpoints() != std::vector<Endpoint>{{busy_ipv6 ? "0.0.0.0" : "::", port}})
+                        throw std::runtime_error("wildcard listener lost an available family or reported an occupied family");
+                    auto const local = wildcard.route_address(blocker.endpoint(), std::chrono::steady_clock::now() + std::chrono::seconds(1));
+                    if (local != other->host) throw std::runtime_error("worker route used the occupied address family");
+                    auto accept = std::async(std::launch::async, [&] { return wildcard.accept(1500); });
+                    auto peer = Channel::connect({other->host, port, other->server_name}, tls);
+                    if (!accept.get()) throw std::runtime_error("single-family wildcard rejected its available route");
+                }
+            }
+        }
         ComputeDiscovery browser(options);
         if (browser.status() != "LAN discovery active") throw std::runtime_error(browser.status());
-        options.role = "broker"; options.endpoint = {"127.0.0.1", 18444};
+        options.role = "broker"; options.listeners = {{"127.0.0.1", 18444}};
         auto first = std::make_unique<ComputeDiscovery>(options);
         eventually([&] { return browser.brokers().size() == 1; }, "broker was not discovered over loopback multicast");
         auto endpoint = browser.brokers().front();
         if (endpoint.host != "127.0.0.1" || endpoint.port != 18444 || endpoint.server_name != "pool.local")
             throw std::runtime_error("discovery changed the route or trusted TLS name");
-        options.endpoint.port = 18445;
+        options.listeners.front().port = 18445;
         auto second = std::make_unique<ComputeDiscovery>(options);
         eventually([&] { return browser.brokers().size() == 2; }, "concurrent brokers on one machine collided");
-        options.pool_id = random_token(); options.endpoint.port = 18446;
+        options.pool_id = random_token(); options.listeners.front().port = 18446; options.pairing = true;
         ComputeDiscovery other_pool(options);
+        DiscoveryOptions public_options; public_options.interfaces = {"lo"};
+        ComputeDiscovery public_browser(public_options);
+        eventually([&]
+        {
+            bool enrolled = false, other = false;
+            for (auto const& service : public_browser.services())
+            {
+                if (service.role != "broker" || !service.endpoint.server_name.empty())
+                    throw std::runtime_error("public discovery supplied a trusted route");
+                enrolled |= service.pool_id == enrolled_pool && service.endpoint.port == 18445 && !service.pairing;
+                other |= service.pool_id == options.pool_id && service.endpoint.port == 18446 && service.pairing;
+            }
+            return enrolled && other;
+        }, "public discovery did not find both independent pools");
+        auto inventory = public_browser.pools();
+        auto choices = pool_choices(inventory, {}, PairingPolicy::Invite);
+        for (auto const& id : {enrolled_pool, options.pool_id})
+            if (std::count_if(choices.begin(), choices.end(), [&](auto const& p) { return p.id == id; }) != 1)
+                throw std::runtime_error("public discovery did not provide one choice for each advertised test pool");
+        if (std::any_of(choices.begin(), choices.end(), [](auto const& p) { return p.selectable(); }))
+            throw std::runtime_error("a private-invitation minimum allowed a first-time join");
+        PoolIdentity member; member.pool_id = enrolled_pool; member.defaults.plotting_source = true;
+        auto saved = pool_choices(inventory, std::span(&member, 1), PairingPolicy::Invite);
+        auto selected = std::find_if(saved.begin(), saved.end(), [&](auto const& p) { return p.id == enrolled_pool; });
+        if (selected == saved.end() || !selected->enrolled || !selected->worker_default || !selected->plotting_source || !selected->selectable())
+            throw std::runtime_error("a private advertised pool hid a usable saved enrollment");
+        if (!public_browser.brokers().empty()) throw std::runtime_error("public announcements entered authenticated broker selection");
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         if (browser.brokers().size() != 2) throw std::runtime_error("discovery included a foreign pool");
         first.reset();
         eventually([&] { return browser.brokers().size() == 1 && browser.brokers().front().port == 18445; },
             "departing broker was not removed");
         second.reset(); eventually([&] { return browser.brokers().empty(); }, "last broker remained after goodbye");
-        auto const route_instance = "route-test._xchplot2-broker._tcp.local.";
+        auto const route_instance = "route-" + options.node_id + "._xchplot2-broker._tcp.local.";
         response("127.0.0.2", options.pool_id, route_instance, 30);
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         if (!browser.brokers().empty()) throw std::runtime_error("discovery included a foreign packet pool");

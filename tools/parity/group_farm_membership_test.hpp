@@ -190,7 +190,7 @@ inline void connected_grant_exhaustion(fs::path const& parent, bool model_limit)
     args.window = args.checkpoint_bytes = 64 * 1024; args.construction = "incremental"; args.quiet = true;
     args.seed = std::string(64, 'a'); args.pool_ph = std::string(64, 'b');
     args.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
-    if (model_limit) args.meta = 0; // One eligible family cannot admit a second fixed-meta file.
+    if (model_limit) args.collection = 0; // One eligible family cannot admit a second fixed-collection file.
     Keys keys(args); auto initial_job = farming_arguments(args); auto planned = farming_run(args, &keys, initial_job);
     auto const original = planned->state; auto state = original; planned.reset();
     // A smaller, jointly admitted forecast with the same ample byte quota
@@ -228,7 +228,7 @@ inline void connected_grant_exhaustion(fs::path const& parent, bool model_limit)
     {
         check(final.sealed_files == 1 && final.fill_stop == "farming-limit" && saved.body == body,
             "refused connected grant renewal published an infeasible policy or lost its completed output");
-        auto const output = group_path(root, 0); auto const stamp = stream_state::stamp(output);
+        auto const output = member_group_path(root, 0, farming_identity(keys, completed, final, 0)); auto const stamp = stream_state::stamp(output);
         check(run_farming(args) == 0 && stream_state::stamp(output) == stamp &&
             read_farming_state(metadata.path / "grow-farm.plan", args.max_ram).body == body,
             "a stopped model-limit resume changed its completed payload or retried the refused policy");
@@ -252,10 +252,12 @@ inline void prepared_expansion(fs::path const& parent)
     args.seed = std::string(64, 'a'); args.pool_ph = std::string(64, 'b');
     args.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
     check(run_farming(args) == 0, "prepared expansion fixture did not complete its original members");
-    auto const left_output = stream_state::stamp(group_path(left, 0)), right_output = stream_state::stamp(group_path(right, 0));
     auto review_args = args; review_args.target = added; review_args.destinations = {right, left};
     review_args.plan_only = review_args.update = true;
     Keys keys(review_args); auto review_job = farming_arguments(review_args); auto reviewed = farming_run(review_args, &keys, review_job);
+    auto const left_path = reviewed->path(0, 0, reviewed->identity(keys, 0, 0));
+    auto const right_path = reviewed->path(1, 0, reviewed->identity(keys, 1, 0));
+    auto const left_output = stream_state::stamp(left_path), right_output = stream_state::stamp(right_path);
     auto const state = reviewed->state; auto const body = farming_state_text(state); auto const digest = stream_state::digest(body);
     check(reviewed->feasible() && state.directories.size() == 3 && state.policy_revision == state.revision,
         "prepared expansion fixture omitted its jointly admitted successor policy");
@@ -270,7 +272,7 @@ inline void prepared_expansion(fs::path const& parent)
     }
     args.target = added; args.destinations.clear(); args.resume = args.resume_set = true;
     check(run_farming(args) == 0, "partially published expansion did not recover through its added destination");
-    check(stream_state::stamp(group_path(left, 0)) == left_output && stream_state::stamp(group_path(right, 0)) == right_output,
+    check(stream_state::stamp(left_path) == left_output && stream_state::stamp(right_path) == right_output,
         "prepared expansion recovery changed an original completed payload");
     for (size_t lane = 0; lane < state.directories.size(); ++lane)
     {
@@ -355,15 +357,17 @@ inline void offline_grant_return(fs::path const& parent, bool restart)
     try
     {
         start(); auto sequence = wait_for_stop(0);
-        auto const first = stream_state::stamp(group_path(left, 0)), second = stream_state::stamp(group_path(left, 1));
+        auto const first_path = member_group_path(left, 0, farming_identity(keys, state, state.directories[0], 0));
+        auto const second_path = member_group_path(left, 1, farming_identity(keys, state, state.directories[0], 1));
+        auto const first = stream_state::stamp(first_path), second = stream_state::stamp(second_path);
         check(read_farming_state(farming_metadata_path(left, "grow-farm.plan", false), args.max_ram).body == body &&
             read_farming_state(farming_metadata_path(offline, "grow-farm.plan", false), args.max_ram).body == body,
             "offline grant exhaustion rewrote the replicated policy");
         if (restart)
         {
             stop(); auto explicit_resume = args; explicit_resume.resume = explicit_resume.resume_set = explicit_resume.allow_missing = true;
-            check(run_farming(explicit_resume) == 4 && stream_state::stamp(group_path(left, 0)) == first &&
-                stream_state::stamp(group_path(left, 1)) == second,
+            check(run_farming(explicit_resume) == 4 && stream_state::stamp(first_path) == first &&
+                stream_state::stamp(second_path) == second,
                 "explicit missing-peer resume waited automatically or changed completed payloads");
             FarmingMetadataDirectory metadata(left, false); sequence = load_farming_progress(metadata, args.max_ram)->progress.sequence;
             start(); (void)wait_for_stop(sequence);
@@ -379,7 +383,7 @@ inline void offline_grant_return(fs::path const& parent, bool restart)
         check(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0, "returned peer did not release the saved grant wait");
         FarmingMetadataDirectory metadata(left, false); auto const progress = load_farming_progress(metadata, args.max_ram);
         check(progress && progress->progress.summary.completed_files > 2 && progress->progress.fill_stop == "capacity" &&
-            stream_state::stamp(group_path(left, 0)) == first && stream_state::stamp(group_path(left, 1)) == second &&
+            stream_state::stamp(first_path) == first && stream_state::stamp(second_path) == second &&
             read_farming_state(metadata.path / "grow-farm.plan", args.max_ram).digest ==
                 read_farming_state(farming_metadata_path(right, "grow-farm.plan", false), args.max_ram).digest,
             "automatic fill forgot exhausted grants after a peer return or coordinator restart");
@@ -432,12 +436,12 @@ inline void run(fs::path const& parent)
     auto const expanded = state.directories[0].grant_extents;
     (void)expand_farming_grants(state, 64 * 1024 * 1024);
     check(state.directories[0].grant_extents == expanded, "reservation sizing repeatedly enlarged an independent grant");
-    auto joint = before; joint.config.fixed_meta = true; joint.config.group_members_override = 1;
+    auto joint = before; joint.config.fixed_collection = true; joint.config.group_members_override = 1;
     joint.config.max_eligible_families_per_resource = 3;
     for (size_t lane = 0; lane < joint.directories.size(); ++lane)
     {
         auto& directory = joint.directories[lane]; directory.extents = {1}; directory.layout.files = directory.layout.total_members = 1;
-        directory.layout.group_members = directory.layout.meta_slots = 1;
+        directory.layout.group_members = directory.layout.collection_slots = 1;
         directory.layout.resource_rank = uint16_t(lane); directory.layout.resource_lanes = 2;
         directory.resource = directory.storage.resource = 0; directory.layout.schedule = 0;
     }

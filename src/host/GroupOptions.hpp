@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -7,6 +8,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,7 +17,30 @@
 namespace group_grow { struct FarmingProfile; struct WorkerConfig; struct WorkerTaskAdmission; struct ProgressRegistry; class DiskIoGovernor; struct WorkerIdentityReservation; class DashboardTerminal; class DashboardJob; }
 
 namespace pos2gpu {
+inline std::vector<std::string> farming_alternative_names(std::string const& requested)
+{
+    std::vector<std::string> result;
+    size_t first = 0;
+    while (first < requested.size())
+    {
+        auto const comma = requested.find(',', first);
+        auto name = requested.substr(first, comma == std::string::npos ? std::string::npos : comma - first);
+        bool const known = name == "capacity" || name == "memory" || name == "eligible-groups" ||
+            name == "deadline" || name == "cpu-cores" || name == "lookup-workers";
+        if (!known || std::find(result.begin(), result.end(), name) != result.end())
+            throw std::invalid_argument("--alternative requires distinct assessed resource names, or capacity alone");
+        result.push_back(std::move(name));
+        if (comma == std::string::npos) break;
+        first = comma + 1;
+        if (first == requested.size()) throw std::invalid_argument("--alternative has an empty name");
+    }
+    if (result.empty() || (result.size() > 1 && std::find(result.begin(), result.end(), "capacity") != result.end()))
+        throw std::invalid_argument("capacity must be selected alone; resource alternatives can be comma-separated");
+    return result;
+}
+
 class ComputeSession;
+class PlottingWorkerIdentity;
 struct GroupLocalDevice
 {
     int device = 0;
@@ -28,11 +54,13 @@ struct GroupComputeOptions
     std::string compute_mode = "auto", pool_directory, pool_server_name, pool_session_owner;
     bool automatic_compute = false, automatic_local_compute = true, pool_owner_explicit = false;
     std::shared_ptr<ComputeSession> compute_session;
+    std::shared_ptr<PlottingWorkerIdentity> plotting_worker_identity;
     std::shared_ptr<group_grow::WorkerIdentityReservation> compute_worker_reservation;
     std::function<void()> compute_admit_session;
     std::function<void(group_grow::WorkerConfig const&)> compute_admit_worker;
     std::function<void(group_grow::WorkerTaskAdmission const&)> compute_admit_task;
     std::string pool_offer_backend = "cpu", pool_output = "auto";
+    std::vector<GroupLocalDevice> automatic_devices;
     unsigned pool_writers = 0;
     uint64_t pool_offer_ram = 0, pool_offer_cpus = 0, pool_offer_vram = 0, pool_offer_slots = 1, pool_inflight = 64;
     uint64_t pool_offer_ram_limit = 0, pool_offer_cpu_limit = 0, pool_offer_vram_limit = 0;
@@ -43,6 +71,8 @@ struct GroupComputeOptions
 
 struct GroupOptions : GroupComputeOptions
 {
+    std::function<void(std::filesystem::path const&, std::string const&, bool, std::stop_token,
+        std::function<void(std::string)> const&)> change_plotting_pool;
     std::string command;
     bool json = false, quiet = false, verbose = false, progress = false, report_metrics = true;
     bool tui = false;
@@ -52,6 +82,8 @@ struct GroupOptions : GroupComputeOptions
     std::shared_ptr<group_grow::ProgressRegistry> parent_progress;
     std::function<bool()> cancelled;
     std::function<void(std::filesystem::path const&, uint16_t, uint64_t, bool)> on_output;
+    // Migration constructs at a private stage and publishes through its journal.
+    bool migration_stage = false;
     std::filesystem::path target, fixtures, manifest, save_plan, from_plan, save_profile;
     std::filesystem::path replot_inventory;
     bool replot = false, discover_farm = false, discover_farm_set = false;
@@ -60,6 +92,7 @@ struct GroupOptions : GroupComputeOptions
     uint64_t farm_adapter_timeout_ms = 30000;
     bool farm_adapter_set = false, farm_adapter_timeout_set = false;
     bool chia_root_set = false, chia_executable_set = false, farming_profile_set = false;
+    bool deferred_reader_selection = false;
     uint64_t reclaim_before_bytes = 0;
     bool reclaim_before_set = false;
     std::vector<std::filesystem::path> replot_source_roots, replot_exclude_roots;
@@ -83,8 +116,8 @@ struct GroupOptions : GroupComputeOptions
     std::optional<std::string> group, memo;
     std::optional<std::string> farmer, pool_pk, pool_ph, pool_address, seed;
     std::optional<std::string> seed_owner;
-    std::optional<uint64_t> k, strength, meta;
-    bool k_set = false, strength_set = false, meta_set = false;
+    std::optional<uint64_t> k, strength, collection;
+    bool k_set = false, strength_set = false, collection_set = false;
     // Zero is resolved from available host memory before planning or plotting.
     uint64_t max_ram = 0;
     // Preserve an explicit combined budget while migration re-observes its
@@ -96,8 +129,11 @@ struct GroupOptions : GroupComputeOptions
     uint64_t group_members = 0, max_groups = UINT64_MAX, max_total_members = UINT64_MAX;
     static constexpr uint64_t default_checkpoint_bytes = 256ull * 1024 * 1024;
     uint64_t checkpoint_bytes = default_checkpoint_bytes, device = 0;
-    std::string devices;
+    // Protected runs have already bound their reviewed physical GPU.
+    int gpu_device_id() const { return device_set || protected_resources ? int(device) : -1; }
+    std::string devices, local_device_backend;
     std::vector<GroupLocalDevice> local_devices;
+    auto const& generation_devices() const { return local_devices.empty() ? automatic_devices : local_devices; }
     // A reviewed migration runs a single producer. Its CPU generator can
     // inherit the union of the selected NUMA nodes within that same grant.
     std::vector<int> producer_cpu_affinity;
@@ -110,6 +146,8 @@ struct GroupOptions : GroupComputeOptions
     // The CLI resolves its default after reading explicit temporary directories.
     std::string destination_temp = "off";
     bool destination_temp_set = false;
+    bool temporary_from_policy = false;
+    std::filesystem::path unavailable_scratch;
     bool io_overlap = true, generation_overlap = true, cache_release = true;
     bool window_set = false, checkpoint_set = false, generation_overlap_auto = true;
     bool backend_set = false;
@@ -141,6 +179,10 @@ struct GroupOptions : GroupComputeOptions
     std::string compute_requested_backend;
 };
 
-void configure_group_compute(GroupOptions&);
+// Resolve saved plotting sources and local offers before validating the job budget.
+bool saved_compute_available(std::filesystem::path const& directory = {}, std::string* storage_owner = nullptr);
+void prepare_group_compute(GroupOptions&, bool use_saved_pool = true);
+void configure_group_compute(GroupOptions&, bool use_saved_pool = true);
+void configure_group_reader_options(GroupOptions&, bool migration);
 
 } // namespace pos2gpu

@@ -2,6 +2,7 @@
 #include "host/GroupDashboard.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupStorage.hpp"
+#include <cmath>
 #include <ctime>
 #include <fstream>
 #include <map>
@@ -11,6 +12,8 @@
 #endif
 #ifdef _WIN32
 #include <psapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #endif
 
 namespace group_grow
@@ -76,6 +79,7 @@ class HardwareTelemetry
         using Device = void*;
         using QueryCount = int (*)(unsigned*);
         using GetDevice = int (*)(unsigned, Device*);
+        using PciDevice = int (*)(char const*, Device*);
         using GetUtil = int (*)(Device, Util*);
         using GetMemory = int (*)(Device, Memory*);
         using GetSensor = int (*)(Device, unsigned, unsigned*);
@@ -86,6 +90,7 @@ class HardwareTelemetry
         }
         QueryCount count = symbol<QueryCount>("nvmlDeviceGetCount_v2");
         GetDevice device = symbol<GetDevice>("nvmlDeviceGetHandleByIndex_v2");
+        PciDevice pci_device = symbol<PciDevice>("nvmlDeviceGetHandleByPciBusId_v2");
         GetUtil utilization = symbol<GetUtil>("nvmlDeviceGetUtilizationRates");
         GetMemory memory = symbol<GetMemory>("nvmlDeviceGetMemoryInfo");
         GetSensor clock = symbol<GetSensor>("nvmlDeviceGetClockInfo");
@@ -104,8 +109,77 @@ class HardwareTelemetry
         }
     };
     Nvml nvml_;
+#elif defined(_WIN32)
+    struct GpuCounters
+    {
+        HMODULE library = LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        template<class T> T symbol(char const* name)
+        { return library ? reinterpret_cast<T>(GetProcAddress(library, name)) : nullptr; }
+        decltype(&PdhOpenQueryW) open = symbol<decltype(open)>("PdhOpenQueryW");
+        decltype(&PdhAddEnglishCounterW) add = symbol<decltype(add)>("PdhAddEnglishCounterW");
+        decltype(&PdhCollectQueryData) collect = symbol<decltype(collect)>("PdhCollectQueryData");
+        decltype(&PdhGetFormattedCounterArrayW) values = symbol<decltype(values)>("PdhGetFormattedCounterArrayW");
+        decltype(&PdhCloseQuery) close = symbol<decltype(close)>("PdhCloseQuery");
+        PDH_HQUERY query{};
+        PDH_HCOUNTER counter{};
+        GpuCounters()
+        {
+            if (open && add && collect && values && close && open(nullptr, 0, &query) == ERROR_SUCCESS)
+                add(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter);
+        }
+        ~GpuCounters() { if (query) close(query); if (library) FreeLibrary(library); }
+    };
+    std::optional<GpuCounters> gpu_counters_;
 #endif
   public:
+    // An unavailable sensor cannot establish an idle interval.
+    std::optional<unsigned> gpu_busy_percent(std::string const& adapter)
+    {
+        if (adapter.empty()) return {};
+#ifdef __linux__
+        if (!adapter.starts_with("pci:")) return {};
+        auto const address = adapter.substr(4);
+        if (address.size() != 12 || address[4] != ':' || address[7] != ':' || address[10] != '.' ||
+            address.find_first_not_of("0123456789abcdefABCDEF:.") != address.npos) return {};
+        Nvml::Device device{};
+        Nvml::Util usage{};
+        if (nvml_.ready && nvml_.pci_device && nvml_.utilization &&
+            !nvml_.pci_device(address.c_str(), &device) && !nvml_.utilization(device, &usage) && usage.gpu <= 100)
+            return usage.gpu;
+        auto busy = number(std::filesystem::path("/sys/bus/pci/devices") / address / "gpu_busy_percent");
+        if (busy && *busy <= 100) return unsigned(*busy);
+#elif defined(_WIN32)
+        std::wstring const prefix(adapter.begin(), adapter.end());
+        if (!gpu_counters_) gpu_counters_.emplace();
+        auto& pdh = *gpu_counters_;
+        if (!pdh.counter || pdh.collect(pdh.query) != ERROR_SUCCESS) return {};
+        DWORD size = 0, count = 0;
+        if (pdh.values(pdh.counter, PDH_FMT_DOUBLE, &size, &count, nullptr) != PDH_MORE_DATA || size > (16U << 20)) return {};
+        std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> buffer((size + sizeof(PDH_FMT_COUNTERVALUE_ITEM_W) - 1) / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W));
+        if (pdh.values(pdh.counter, PDH_FMT_DOUBLE, &size, &count, buffer.data()) != ERROR_SUCCESS) return {};
+        // Windows supplies one counter per process and engine. Work from two
+        // processes on the same engine contributes to the same utilization.
+        std::optional<unsigned> peak;
+        std::map<std::wstring_view, double> engines;
+        for (DWORD i = 0; i < count; ++i)
+        {
+            auto const& value = buffer[i].FmtValue;
+            if (!buffer[i].szName) continue;
+            std::wstring_view name(buffer[i].szName);
+            auto luid = name.find(L"luid_");
+            if (luid == name.npos || name.size() - luid < prefix.size() ||
+                ::CompareStringOrdinal(name.data() + luid, int(prefix.size()), prefix.data(),
+                                       int(prefix.size()), TRUE) != CSTR_EQUAL) continue;
+            if ((value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA) ||
+                !(value.doubleValue >= 0 && value.doubleValue <= 100)) return {};
+            auto& engine = engines[name.substr(luid)];
+            engine = std::min(100., engine + value.doubleValue);
+            peak = std::max(peak.value_or(0), unsigned(std::ceil(engine)));
+        }
+        return peak;
+#endif
+        return {};
+    }
     void add(StorageDevice const& device)
     {
 #ifdef __linux__
@@ -176,8 +250,8 @@ class HardwareTelemetry
             add("Owner CPU  collecting interval   budget " + std::to_string(cpus) + " threads");
         auto mib = [](uint64_t bytes) { return std::to_string(bytes / (1024 * 1024)) + " MiB"; };
         add("Owner RAM  " + (rss ? mib(*rss) + " resident" : "resident unknown") + "   plotting cap " + mib(ram));
-        auto const available = profile_detail::available_memory();
-        if (available) add("Available host memory  " + mib(available));
+        auto const host_memory = profile_detail::memory_bound();
+        if (host_memory.observed) add("Available host memory  " + mib(host_memory.available));
 #ifdef __linux__
         std::map<std::string, Io> next;
         struct ControllerTraffic

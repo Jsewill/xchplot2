@@ -13,11 +13,15 @@
 
 #include "host/BenchStats.hpp"
 #include "host/GpuPlotter.hpp"
+#include "host/PlotFileWriterParallel.hpp"
+#include "host/VramBudget.hpp"
 #include "host/MultiGpuPipelineParallel.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,7 +33,7 @@ struct BatchEntry {
     int k = 28;
     int strength = 2;
     int plot_index = 0;
-    int meta_group = 0;
+    int collection = 0;
     bool testnet = false; // retained for explicit rejection of obsolete callers
     bool raw = false; // raw v2 members are temporary inputs to group assembly
     bool grouped = false; // recoverable group construction, including one-member jobs
@@ -95,8 +99,8 @@ struct BatchResult {
 //                       a 3x-faster GPU finishes roughly 3x the plots of
 //                       its CPU peer. Nothing here hands each worker an
 //                       equal share, and callers must not assume one.
-//   use_all_devices   — enumerate all SYCL GPU devices at runtime and
-//                       use them. Overrides device_ids. Useful when the
+//   use_all_devices   — include the GPUs eligible for automatic dispatch
+//                       alongside explicit device_ids. Useful when the
 //                       caller doesn't know the host's device count up
 //                       front (e.g. `--devices all` on the CLI).
 //   cpu_workers       — how many CPU workers run ON EACH selected CPU node.
@@ -121,7 +125,7 @@ struct BatchResult {
 //                         0 — none, whatever --devices asked for. This is the one
 //                             way a count speaks to selection, and it is what
 //                             `--no-cpu` used to be.
-//                         N > 0 — exactly N per node (still RAM-trimmed).
+//                         N > 0 — up to N per node, within host RAM and CPU quota.
 //                       Each worker is one CPU-node id in device_ids — see
 //                       cpu_device_id() in src/gpu/DeviceIds.hpp — so they are
 //                       ordinary work-queue workers. Set via
@@ -130,41 +134,12 @@ struct BatchResult {
 //                       The default allows fewer CPU workers beside GPUs, which also
 //                       use host CPU for compression. Each live CPU member needs
 //                       its own table allocation, independently of the GPU tier.
-//   streaming_tier    — optional manual override for the streaming
-//                       pipeline tier (when the GPU pool doesn't fit).
-//                       Accepted values: "plain" (~7.24 GB floor at k=28,
-//                       ~10-15% faster), "compact" (~5.33 GB floor, fits
-//                       on tight 8 GB cards), "minimal" (~3.76 GB floor,
-//                       4 GB cards), "tiny" (~1.5 GB floor target, sub-
-//                       4 GB cards — scaffolding only as of this commit;
-//                       runs the minimal-tier path until tighter slicing
-//                       lands). Empty string = auto (pick the largest
-//                       tier that fits free VRAM). Equivalent to
-//                       XCHPLOT2_STREAMING_TIER env var but settable via
-//                       --tier on the CLI; the struct field takes
-//                       precedence over the env var.
-//   shard_plot        — opt in to single-plot multi-GPU mode. Default
-//                       (false) keeps the existing work-queue dispatch:
-//                       N workers, one plot each, round-robin. With
-//                       shard_plot=true, the workers form a "team" and
-//                       run plots one at a time, each owning a shard
-//                       of every plot. Phase 1 scaffold lands the
-//                       option but only supports N=1 (no-op fall-through
-//                       to single-GPU); N > 1 throws a clear error
-//                       until later phases implement the real sharding.
-//                       See docs/multi-gpu-single-plot-*.md for the
-//                       design.
-//   shard_strategy    — partition strategy when shard_plot is on.
-//                       Reserved for the multi-GPU work; "bucket" is
-//                       the planned default (output-bucket partition
-//                       with distributed radix sort). "section_l" is
-//                       the alternative (input-section partition with
-//                       gather-sort-scatter). Ignored when N=1.
-// Phase 2.4 batch-strategy picker. Auto = pick at runtime based on
-// device VRAM and k. WorkQueue = N independent plotters round-robin
-// (default for equal-VRAM PCIe-only rigs where each card fits the
-// pool). PipelinePlot = N-stage split (--pipeline-plot semantics).
-// ShardPlot = single-plot multi-GPU (--shard-plot semantics).
+//   streaming_tier    — select a streaming tier explicitly or admit the fastest
+//                       tier that fits the available device and host memory.
+//   shard_plot        — divide one member's tables among the selected GPUs.
+//   pipeline_plot     — divide member generation into stages on two or three GPUs.
+// Auto runs independent workers on the devices that fit. Cooperative
+// strategies require an explicit request.
 enum class BatchStrategy {
     Auto,
     WorkQueue,
@@ -179,10 +154,13 @@ inline constexpr int kCpuWorkersMax  = -2;  // as many as fit in RAM, capped at 
 
 struct BatchOptions {
     bool verbose           = false;
+    bool check_vram_by_default = false; // Work-queue benchmarks check GPU workers.
     bool tui               = false;
     std::function<bool(group_grow::DashboardFrame)> display_progress;
     bool skip_existing     = false;
     bool continue_on_error = false;
+    // Identifies a file this run renamed, even if confirming durability fails.
+    PlotVisibleCallback on_plot_visible;
     // Called after publication or a successful resume check, including before
     // a later batch failure. Workers may call concurrently.
     std::function<void(BatchEntry const&)> on_plot_ready;
@@ -236,23 +214,14 @@ struct BatchOptions {
     // `streaming_tier` for those devices.
     std::string all_gpus_tier;
 
-    // Host-RAM disk-offload budget (--max-host-ram / XCHPLOT2_MAX_HOST_RAM).
-    // When `has_max_host_ram` is set, the streaming pipeline's large cold
-    // pinned tables are spilled to a TempFile-backed disk home, chosen
-    // largest-first until the modelled resident host peak fits under
-    // `max_host_ram` bytes. 0 = "min" (spill everything routable, lowest
-    // floor). Unset (has_max_host_ram == false) = current behaviour, no
-    // spill. --temp-dir feeds XCHPLOT2_TEMP_DIR (honoured by TempFile).
+    // Aggregate modeled working memory for the work queue (--max-host-ram).
+    // Limits native CPU concurrency, GPU drain buffers and streaming GPU
+    // tables. Zero requests the minimum footprint, including GPU disk spill.
     bool     has_max_host_ram = false;
     uint64_t max_host_ram     = 0;   // bytes; 0 = min when has_max_host_ram
 
-    // Automatic disk-offload (--no-auto-spill / XCHPLOT2_NO_AUTO_SPILL=1 turn
-    // it off). When no budget was named AND the tier does not fit host RAM,
-    // adopt the host's own free RAM as the budget and spill into it rather
-    // than refusing to plot. It fires only where the alternative is a hard
-    // error, so it cannot slow a run that already works — which is why the
-    // default is on. Off restores the "refuse" behaviour for anyone who would
-    // rather be told no than plot at disk speed.
+    // Longer batches can spill cold tables to preserve writer overlap. When
+    // automatic spill is off, an unforced output ring may still shrink to fit.
     bool     auto_host_ram_spill = true;
 
     // Phase 2.4: explicit strategy (Auto = picker decides). Legacy
@@ -320,39 +289,22 @@ struct BatchOptions {
 // Parse a manifest file in the format described in tools/xchplot2/main.cpp
 // (tab-separated, one plot per line). Throws std::runtime_error on bad input.
 void validate_batch_entry(BatchEntry const& entry);
-std::vector<BatchEntry> parse_manifest(std::string const& path);
+void validate_batch_output_name(std::string const& name);
+void check_unique_batch_outputs(std::vector<BatchEntry> const& entries);
+std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot_job = nullptr,
+    std::optional<std::string>* seed_owner = nullptr);
+// Automatic discovery ignores other users' private manifests.
+std::filesystem::path private_plot_job_directory(std::filesystem::path const& destination, bool create);
+std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::optional<std::string>& seed_owner);
 // Publish a job manifest before plotting (owner-only on POSIX). Never replaces a
 // different job; an identical existing manifest is safe to reuse.
-void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries);
+void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries,
+    std::optional<std::string> const& seed_owner = {});
 
 // Run the staggered pipeline. Producer/consumer share a queue of depth 1.
 // The first plot pays the full GPU+FSE cost; subsequent plots overlap.
 BatchResult run_batch(std::vector<BatchEntry> const& entries,
                       BatchOptions const& opts);
-
-// Phase 2.4 auto-strategy picker. Heuristic:
-//   N == 1                              → WorkQueue
-//   smallest device VRAM < tiny peak    → PipelinePlot (work-queue won't fit)
-//   else                                → WorkQueue
-// shard_plot is never auto-selected (niche; remains explicit opt-in).
-//
-// `reason_out`, if non-null, gets a short human-readable string for
-// `[strategy] auto-picked X because Y` verbose printout.
-//
-// `vram_for_device` is the injectable VRAM lookup (test seam). The
-// default-form overload uses sycl_backend's usable_gpu_devices.
-struct StrategyPickInputs {
-    std::vector<int> device_ids;
-    int              k;
-};
-BatchStrategy select_strategy(
-    StrategyPickInputs const&                inputs,
-    std::function<std::uint64_t(int)> const& vram_for_device,
-    std::string*                             reason_out = nullptr);
-
-BatchStrategy select_strategy(
-    StrategyPickInputs const& inputs,
-    std::string*              reason_out = nullptr);
 
 // Names for a worker list, one per entry, in the same order.
 //
@@ -387,24 +339,35 @@ std::uint64_t cpu_worker_peak_bytes(int k, int strength);
 std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 k,
                                        int                 strength,
-                                       std::string*        gate_note = nullptr);
+                                       std::string*        gate_note = nullptr,
+                                       std::vector<std::string>* rejected = nullptr);
 
-// Filter a resolved device list down to the devices that can actually run a
-// kernel, so one unusable GPU doesn't abort a run the others could finish.
-// Each id is probed on its own thread (the SYCL queue is thread_local); ids
-// that throw are omitted and, if `dropped` is non-null, appended to it as
-// "<label>: <reason>". Negative ids — CPU nodes and the default-GPU sentinel —
-// pass through unprobed. Probing costs a queue construction and its first-use
-// JIT per device, so callers should only do it when a fallback exists.
-std::vector<int> usable_batch_devices(std::vector<int> const&   device_ids,
+// Check each GPU on a separate thread because its SYCL queue is thread-local.
+// The lookup returns current usable bytes and the required backend-specific
+// tier peak. CPU workers pass through, and each rejected GPU gets a reason.
+std::vector<int> usable_batch_devices(BatchOptions const& opts, std::vector<int> const& device_ids,
+                                      std::function<std::pair<size_t, size_t>(int, StreamingTier)> const& budget,
                                       std::vector<std::string>* dropped = nullptr);
 
-// Resolve the effective strategy the same way run_batch does
-// (explicit opts.strategy > legacy shard/pipeline bools > heuristic).
-BatchStrategy resolve_batch_strategy(BatchOptions const& opts,
-                                     std::vector<int> const& device_ids,
-                                     int k,
-                                     std::string* reason_out = nullptr);
+inline BatchStrategy resolve_batch_strategy(BatchOptions const& opts, std::string* reason_out = nullptr)
+{
+    if (opts.strategy != BatchStrategy::Auto) {
+        if (reason_out) *reason_out = "explicit --strategy override";
+        return opts.strategy;
+    }
+    if (opts.shard_plot) {
+        if (reason_out) *reason_out = "legacy --shard-plot opt-in";
+        return BatchStrategy::ShardPlot;
+    }
+    if (opts.pipeline_plot) {
+        if (reason_out) *reason_out = "legacy --pipeline-plot opt-in";
+        return BatchStrategy::PipelinePlot;
+    }
+    // Pipeline stages currently have the same full Tiny admission floor as a
+    // standalone worker. Splitting a plot cannot admit a smaller device.
+    if (reason_out) *reason_out = "independent workers use the tiers that fit each device";
+    return BatchStrategy::WorkQueue;
+}
 
 // Number of concurrently-plotting workers run_batch will spawn for
 // these options (shard-plot and pipeline-plot act as one team = 1).

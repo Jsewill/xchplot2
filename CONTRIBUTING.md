@@ -85,9 +85,9 @@ After a functional change, spot-check a real output with full proofs:
 xchplot2 verify /path/to/output.gplot --full --trials 100
 ```
 
-Default `verify` samples quality chains; `--full` also reconstructs and
-validates full proofs. An empty sample fails. Sampling does not inspect every
-part of a file, so use a matching CPU output for byte parity. For example,
+Default `verify` samples quality chains. `--full` also reconstructs and
+validates full proofs. If the sample is inconclusive, increase `--trials`
+and retry. Use a matching CPU output for byte parity. For example,
 this synthetic group fixture uses the same ID, memo, and plot parameters:
 
 ```bash
@@ -207,7 +207,9 @@ x86-64 and Arm64. Installer changes exercise every native and WSL install in
 the table, including the three Cargo toolchain bootstrap cases. Changes to
 the build system or its toolchains also rebuild the five production containers.
 GPU source changes exercise those containers alongside the representative
-install. Containerfile and container-only test changes run the container matrix.
+install. Changes to the Containerfile, Compose services or build helper run
+the container matrix. The CPU lane uses the Compose entrypoint to generate a
+plot, verify full proofs and reopen saved compute settings in a fresh container.
 Weekly and manual runs cover all installs and containers. The
 [binary release job](#binary-releases) checks native Windows separately.
 
@@ -220,6 +222,10 @@ The grouped suite covers read-only plans, all construction engines' crash
 recovery, saved enrollment, several brokers sharing a worker, worker
 replacement and broker outages. The compute suite checks authenticated status,
 pause/drain/resume, renewal, revocation and background service commands.
+The compute fixtures cover first-time LAN pairing through a dedicated broker,
+CLI and dashboard approval, and adding an independent pool to a queued fill.
+They verify completed plots with full proofs and exercise continued work when
+a pool leaves.
 Linux service checks use an isolated test manager. Native Windows archive
 checks run the same suites on NTFS, including a temporary Task Scheduler task
 with `--service-manager`; the harness removes that task before returning.
@@ -249,6 +255,13 @@ Hosted WSL2 jobs also lack GPUs; actual WSL GPU support depends on the card
 and its Windows driver. Vendor kernel execution and production plotting use
 the GPU suites below.
 
+Apple Silicon qualification is pending. On a Mac with the experimental
+AdaptiveCpp Metal backend, build the generic SYCL target, check the matching
+kernels against the CPU reference, then generate and verify a full plot
+member. Record peak unified memory and time per completed member.
+The upstream build requirements are in the
+[AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md).
+
 ## GPU CI
 
 Hosted PR jobs lint and build without GPU hardware. `GPU hardware` runs only
@@ -267,8 +280,8 @@ runners.
 
 | Suite | When | Checks |
 | --- | --- | --- |
-| `quick` | Branch pushes; manual | All CTest tests, then k=18 CPU byte parity and 100 full-proof challenges for every tier and disk-spill variant |
-| `correctness` | Manual; shared GPU | All CTest tests, then k=28 CPU byte parity and full proofs for every tier and spill variant, with the production VRAM caps |
+| `quick` | Branch pushes and manual runs | CTest cases for the selected backend, then k=18 CPU byte parity and 100 full-proof challenges for every tier and disk-spill variant |
+| `correctness` | Manual runs on a shared GPU | CTest cases for the selected backend, then k=28 CPU byte parity and full proofs for every tier and spill variant, with the production VRAM caps |
 | `vram` | Daily, 04:17 UTC; manual | Quick CTest tests, three k=28 plots at each tier's budget, rejection 1 MiB below it, then k=28 CPU byte parity and full proofs for every tier and spill variant |
 | `physical` | Sunday, 07:47 UTC; manual | Actual 2/4/6/8 GiB capacity, every k=28 tier that fits, plus three uncapped auto-tier plots with full-proof verification |
 
@@ -280,19 +293,35 @@ require an isolated GPU; the summary records which policy ran. A correctness
 pass does not qualify memory usage.
 
 Integrated GPUs with shared host memory can run `quick` and `correctness`
-when their capacity permits. Their counters include CPU and cache activity,
-so `vram` and `physical` reject them. A runtime allocation cap does not qualify
-as a physical dedicated VRAM capacity.
+on backends supported by automatic dispatch when their capacity permits.
+The suite declines integrated Intel Level Zero before kernel execution.
+Shared-memory counters include CPU and cache activity. The `vram` and
+`physical` suites require verified dedicated memory. If the probe reports
+`memory_kind=unknown`, use `quick` or `correctness`. The `physical` suite
+also checks the device's actual capacity.
 
-Every suite also compares two k=18 raw-member vectors against CPU output on each
-selected tier and spill variant: strength 3 with an all-`ff` group ID, maximum
-index/collection (65535/255), and a patterned 255-byte memo; strength 4 with a
-group ID containing bytes `00` through `1f` and index/collection 1/1. Each path must
+Every suite also compares three k=18 raw-member vectors against CPU output on each
+selected tier and spill variant. Strength 3 uses an all-`ff` group ID, maximum
+index/collection (65535/255), and a patterned 255-byte memo. Strength 4 uses a
+group ID containing bytes `00` through `1f` and index/collection 1/1. Strength 9
+exercises the smaller match index required at this test size. Each path must
 report positive solved full proofs. The summary records vector parameters,
 reference hashes, and proof counts. Production k=28 checks and original log
 names remain intact. The baseline writes an official single-member `.gplot`; the boundary
 vectors write temporary raw-v2 members. PoS2 1.0 removes testnet-specific
 proof parameters.
+
+On the SYCL build, `quick`, `correctness` and the daily `vram` suite also
+run a grouped GPU batch containing strengths 2 and 3. Each output must
+match its CPU reference byte for byte and yield a positive full-proof count.
+The daily case uses the production k=28 size for both rows.
+
+Archive runs of `correctness`, `vram`, and `physical` also compare k=22 group
+files to the CPU reference and validate full proofs on each selected path.
+Archive `correctness` records tiers exceeding the device's total capacity
+and requires enough free memory to test every tier it can support.
+CUDA lanes run native CUDA and portable parity tests. HIP, Level Zero, and
+OpenCL lanes run the portable tests and select their backend explicitly.
 
 By default, the default branch schedules both `main` and `cuda-only`, because
 [GitHub schedules run only on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
@@ -326,7 +355,9 @@ runs, including AMD and Intel:
 Keep entries for the capacities and vendors you intend to certify. Missing
 runner labels leave jobs queued; no GPU or a wrong backend fails the job.
 Physical capacity comes from the device inventory, so a software-capped 24 GiB
-GPU cannot pass a 2 GiB lane. A physical card with no fitting k=28 tier fails.
+GPU cannot pass a 2 GiB lane. The lane requires enough free VRAM for every
+k=28 tier that fits the card's physical capacity. A card with no fitting
+tier fails.
 
 Install the project's build dependencies before registering runners: CMake
 3.24+, a supported C++ compiler, Rust, Python 3.11+, and the matching GPU
@@ -394,7 +425,7 @@ uncertified.
 `gpu_ci_info` obtains each k=28 floor from the production backend, including
 sort scratch, and records physical/free VRAM and the safety margin. The
 boundary script requires a positive driver-reported peak within the allowed
-budget, independently of allocator bookkeeping. `POS2GPU_VRAM_MARGIN_MB`
+budget, independently of allocator bookkeeping. `--vram-margin SIZE`
 remains available for driver/hardware calibration; record why a runner needs
 a different value. Other plotting overrides and self-test bypasses are
 removed by the harness.
@@ -406,6 +437,12 @@ Use `--max-host-ram-gib 18` to budget 18 GiB for boundary and normal tier
 plots; explicit spill cases still use `min`. This limits modelled pinned and
 anonymous allocations, not total RSS. A container limit can separately bound
 total memory use.
+
+On `main`, the `quick` and `correctness` suites also run a single grouped
+manifest with strength 2 and strength 3 rows. Each output must match its
+CPU reference byte for byte and return full proofs. The quick fixture
+changes from k=18 to k=20 in the same manifest. The correctness fixture
+uses the production k=28 for both strengths.
 
 Use `--scratch /path/to/disk` to select another existing directory. RAM-backed
 filesystems such as tmpfs cannot validate disk spilling and are rejected by
@@ -603,33 +640,58 @@ variant, memory-pressure rejection, cancellation and recovery using the
 extracted archive on Windows hardware.
 
 Run `scripts/test/release.py ARCHIVE.tar.gz` (or `ARCHIVE.zip` on Windows)
-for the archive and CPU checks. It also compares the SYCL plotting pipeline
+from a writable directory on disk for the archive and CPU checks. Use
+`--scratch DIR` to choose another existing directory for extraction, plots
+and spill. On Windows, use an uncompressed, unencrypted scratch directory
+with persistent ACLs for the test pool credentials and spill files.
+The archive check also compares the SYCL plotting pipeline
 on OpenMP against the CPU reference, covering CUDA-enabled builds without
 an NVIDIA driver.
 Add `--sycl-probe build/release-linux/tools/sanity/hellosycl` to test kernel execution
 (use `build/release-windows/tools/sanity/hellosycl.exe` on Windows).
-For GPU qualification on Linux, run the existing GPU suite against the
-exact archive and its matching release build:
+For GPU qualification, use the exact archive and its matching build or
+retained qualification tools on the target operating system.
 
 ```bash
 python3 scripts/test/gpu-ci.py build/release-linux --backend cuda --suite quick \
     --archive build/release-linux/dist/ARCHIVE.tar.gz --logs /tmp/release-cuda
 ```
 
-The adjacent `ARCHIVE.tar.gz.sha256` must match, and the archive's
-`BUILDINFO.txt` must equal the build's file before any inventory or test
-executable runs. Keep the original release build's inventory and parity tools;
-a separately compiled build with a different source revision or toolchain
-cannot qualify the archive. The packaged runtime libraries take precedence
+On Windows ARM64, run the OpenCL check with a supported adapter and CTest on `PATH`.
+
+```powershell
+python scripts/test/gpu-ci.py build/release-windows --backend opencl --suite correctness `
+    --archive D:/releases/ARCHIVE.zip --scratch D:/plot-test --logs D:/qualification
+```
+
+The archive must match its adjacent `.sha256`. The original build or retained
+qualification tools also provide `candidate.sha256`, which identifies both the
+archive and its private `BUILDINFO.txt` inventory. GPU qualification also
+compares the packaged CLI's version and source revision with the inventory.
+Use the inventory and parity tools from the build that produced the archive.
+Full binary-release jobs retain a separate `qualification-PLATFORM-ARCH`
+Actions artifact. Extract its tarball to a directory on disk and pass that
+directory as the build argument. It contains
+the same build's test executables, CTest inventory, GPU probe, and candidate
+checksum. Use the public archive and checksum from that same workflow run.
+The packaged runtime libraries take precedence
 over installed toolchain libraries for these checks.
-Use `correctness` for k=28 archive byte comparisons and proofs on a shared GPU,
+Use `correctness` for k=22 and k=28 archive byte comparisons and proofs on a shared GPU,
 and record memory qualification separately. Run the `vram` and `physical` suites
-on isolated supported GPUs as described above
-for k=28, every fitting tier, and spill variants. Perform the required k=22
-byte comparisons and full proofs with the same extracted archive as well.
+on isolated supported GPUs as described above for memory limits and spill variants.
 The `--binary` option remains
 available for an already extracted executable, but does not record archive
-identity or enforce the matching `BUILDINFO.txt` check.
+identity or verify the qualification inventory.
+
+The single-GPU suites exercise both pipeline roles on one adapter. On a host
+with two supported GPUs, identify their distinct physical IDs with
+`xchplot2 devices -v`. Run the matching `sycl_pipeline_parallel_parity`
+executable with `--batch --k 22 --dev-first 0 --dev-second 1`, substituting
+the visible indices. On a peer-capable pair, exercise device-memory handoff by running the same
+single-member manifest through the extracted CLI with `xchplot2 batch MANIFEST --devices 0,1
+--pipeline-plot --pipeline-peer-copy on` and compare the resulting plot
+against the CPU run in a separate output directory. Use `verify --full`
+on the GPU result.
 
 Keep `summary.json` and relevant inventory, parity, boundary, and proof logs
 in local qualification records or CI artifacts. Archive runs record the archive
@@ -654,11 +716,16 @@ rejected). The *what* is in the diff.
 
 ## Scope of changes
 
+- Select storage operations by the capabilities of the mounted filesystem.
+  Use a safe fallback when an optimization such as preallocation is unavailable.
+  If an operation cannot preserve an existing plot, a private key, or recoverable
+  state, leave the data intact and tell the user which path or option to change.
+  Exercise interruption and resume when changing how files are published.
 - Keep unrelated refactors out of correctness or performance commits.
 - Performance changes should cite before/after numbers on a named GPU
   at a specified `k`.
-- New runtime knobs go in `REFERENCE.md`'s
-  [environment table](REFERENCE.md#environment-variables) so users can discover them.
+- Document new runtime flags in command help and the
+  [plotting controls](REFERENCE.md#plotting-controls).
 
 ## PRs
 
@@ -674,6 +741,6 @@ Open an issue with:
 
 - Exact command line and the full stderr output.
 - GPU vendor + model + VRAM (`nvidia-smi -L` / `rocminfo | grep gfx`).
-- Build flavor: container (service name + `ACPP_GFX` / `CUDA_ARCH`),
+- Build flavor: container (service name and `--amd-target` or `--cuda-arch`),
   native `scripts/install-deps.sh`, or `cargo install`.
 - Whether parity tests pass on your build.

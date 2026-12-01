@@ -491,16 +491,17 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
     require(request.standing_gpu_bytes == (request.backend == "gpu" && !request.compute_enabled ? n.standing_gpu_bytes : 0) &&
             (profile.adaptive || request.backend != "gpu" || request.compute_enabled || request.standing_gpu_bytes),
             "GPU migration requires a reviewed standing native GPU residency bound");
-    auto mappings = [&](std::vector<std::string> const& actual, std::vector<std::string> const& saved)
+    auto mappings = [&](std::vector<std::string> const& actual, std::vector<std::string> const& saved, char const* mismatch)
     {
         require(actual.size() <= max_resources && saved.size() <= max_resources, "too many native physical mappings");
         std::set<size_t> expected, observed;
         for (auto const& id : saved) expected.insert(graph.find(id));
         for (auto const& id : actual) observed.insert(graph.find(id));
-        require(expected == observed, "native physical output or scratch mapping differs from resource envelope");
+        require(expected == observed, mismatch);
     };
-    mappings(request.output_resources, n.output_resources); mappings(request.scratch_resources, n.scratch_resources);
-    mappings(request.source_resources, n.source_resources);
+    mappings(request.output_resources, n.output_resources, "native physical output mapping differs from resource envelope");
+    mappings(request.scratch_resources, n.scratch_resources, "native physical scratch mapping differs from resource envelope");
+    mappings(request.source_resources, n.source_resources, "native physical source mapping differs from resource envelope");
     std::optional<size_t> selected_gpu, selected_vram;
     if (request.gpu_bytes || request.verification_gpu_bytes || request.standing_gpu_bytes)
     {
@@ -1268,7 +1269,7 @@ inline ResourcePreparation prepare_resource_declarations(Profile const& profile)
             "compute", path, "Select the enrolled owner and broker identities and the broker's physical host; repeat setup with the selected broker running or use its known local automatic broker.");
         demands(native.compute_services, path + ".compute_services");
         need(native.compute_workers.empty(), "compute", path + ".compute_workers",
-            "Start an enrolled helper with compute setup INVITATION, then repeat setup to import its authenticated hardware and executor partition.");
+            "Start an enrolled worker with compute join INVITATION, then repeat setup to import its authenticated hardware and executor partition.");
         for (auto const& worker : native.compute_workers)
             need(worker.host != native.host && std::none_of(worker.reservation.begin(), worker.reservation.end(), [&](auto const& demand)
                 { return graph.resources[graph.find(demand.resource)].kind == ResourceKind::network && demand.reserved_units && demand.bounded; }),
@@ -1294,7 +1295,7 @@ inline ResourcePreparation prepare_resource_declarations(Profile const& profile)
 inline void write_resource_preparation_json(std::ostream& out, ResourcePreparation const& value)
 {
     validate_resource_preparation(value);
-    auto quote = [&](std::string const& text) { pos2gpu::write_json_string(out, text); };
+    auto quote = [&](std::string const& text) { pos2gpu::write_json_text(out, text); };
     out << "{\"assessment_required\":true,\"facts\":["; bool comma = false;
     for (auto const& fact : value.facts)
     {
@@ -1358,7 +1359,7 @@ inline void write_demands(std::ostream& out, std::vector<Demand> const& demands)
     out << '['; bool comma = false;
     for (auto const& d : demands)
     {
-        if (comma) out << ','; comma = true; out << "{\"resource\":"; pos2gpu::write_json_string(out, d.resource);
+        if (comma) out << ','; comma = true; out << "{\"resource\":"; pos2gpu::write_json_text(out, d.resource);
         out << ",\"resident_units\":" << d.resident_units << ",\"transient_units\":" << d.transient_units
             << ",\"reserved_units\":" << d.reserved_units << ",\"required_units\":" << d.required_units
             << ",\"work_us\":" << d.work_us << ",\"blocking_us\":" << d.blocking_us
@@ -1447,7 +1448,7 @@ inline NativeEnvelope parse_native(profile_detail::Json const& object)
 }
 inline void write_native(std::ostream& out, NativeEnvelope const& n)
 {
-    auto quote = [&](std::string const& s) { pos2gpu::write_json_string(out, s); };
+    auto quote = [&](std::string const& s) { pos2gpu::write_json_text(out, s); };
     out << "{\"bounded\":" << (n.bounded ? "true" : "false") << ",\"scope_complete\":" << (n.scope_complete ? "true" : "false")
         << ",\"covers_future_filter\":" << (n.covers_future_filter ? "true" : "false")
         << ",\"phase_totals_include_controller\":" << (n.phase_totals_include_controller ? "true" : "false")
@@ -1456,7 +1457,7 @@ inline void write_native(std::ostream& out, NativeEnvelope const& n)
     if (!n.service_hosts.empty())
     {
         out << ",\"service_hosts\":{"; bool comma = false;
-        for (auto const& [role, host] : n.service_hosts) { if (comma) out << ','; comma = true; quote(role); out << ':'; quote(host); }
+        for (auto const& [role, host] : n.service_hosts) { if (comma) out << ','; comma = true; pos2gpu::write_json_key(out, role); quote(host); }
         out << '}';
     }
     out << ",\"gpu_compute_resource\":"; quote(n.gpu_compute_resource); out << ",\"gpu_memory_resource\":"; quote(n.gpu_memory_resource);
@@ -1571,7 +1572,7 @@ inline Profile read_profile(std::istream& input, uint64_t max_memory_bytes = pro
 {
     resource_detail::require(max_memory_bytes >= 4096, "mixed farm profile parsing grant is too small");
     auto const text = profile_detail::read_text(input, std::min(profile_byte_limit, max_memory_bytes / 8));
-    auto const object = profile_detail::JsonReader(text, max_memory_bytes / 2).read();
+    auto const object = profile_detail::JsonReader(text, max_memory_bytes / 2).read_native();
     auto result = parse_profile(object);
     resource_detail::require(profile_memory(result) <= max_memory_bytes / 4, "mixed farm profile exceeds its retained memory grant");
     return result;
@@ -1865,7 +1866,7 @@ inline std::vector<RankedVictim> rank_victims(Profile const& profile, Stage cons
 inline void write_profile_json(std::ostream& out, Profile const& profile)
 {
     resource_detail::validate(profile);
-    auto quote = [&](std::string const& s) { pos2gpu::write_json_string(out, s); };
+    auto quote = [&](std::string const& s) { pos2gpu::write_json_text(out, s); };
     out << "{\"schema\":" << (profile.adaptive ? adaptive_resource_schema : resource_schema);
     if (profile.adaptive) out << ",\"policy\":\"adaptive\"";
     out << ",\"source\":"; quote(profile.source);
@@ -1916,7 +1917,7 @@ inline void write_profile_json(std::ostream& out, Profile const& profile)
 }
 inline void write_assessment_json(std::ostream& out, Assessment const& result)
 {
-    auto quote = [&](std::string const& s) { pos2gpu::write_json_string(out, s); };
+    auto quote = [&](std::string const& s) { pos2gpu::write_json_text(out, s); };
     out << "{\"feasible\":" << (result.feasible ? "true" : "false")
         << ",\"assessment\":\"" << (result.adaptive ? "adaptive-allocation-limits" : "conditional-declared-envelopes")
         << "\",\"foreign_queues_controlled\":false,\"gpu_preemption_guaranteed\":false"
@@ -1936,7 +1937,7 @@ inline void write_assessment_json(std::ostream& out, Assessment const& result)
             << ",\"serialized_work_us\":" << m.serialized_work_us << ",\"blocking_us\":" << m.blocking_us << ",\"drain_us\":" << m.drain_us
             << ",\"period_us\":" << m.period_us << ",\"deadline_us\":" << m.deadline_us << ",\"worst_stages\":{";
         bool stage_comma = false;
-        for (auto const& [field, stage] : m.worst_stages) { if (stage_comma) out << ','; stage_comma = true; quote(field); out << ':'; quote(stage); }
+        for (auto const& [field, stage] : m.worst_stages) { if (stage_comma) out << ','; stage_comma = true; pos2gpu::write_json_key(out, field); quote(stage); }
         out << "}}";
     }
     out << "]}";
@@ -2405,18 +2406,59 @@ inline std::optional<uint64_t> private_working_set(HANDLE process = ::GetCurrent
     if (!query || query(process, process_vm_counters, &vm, sizeof(vm), &returned) < 0 || returned != sizeof(vm)) return {};
     return resident(vm.private_working_set, vm.working_set, vm.private_commit);
 }
-inline bool process_affinity_within(DWORD_PTR allowed)
+inline std::string windows_scope_name(std::vector<KAFFINITY> const& masks)
 {
-    DWORD_PTR actual = 0, system = 0;
-    return ::GetActiveProcessorGroupCount() == 1 &&
-        ::GetProcessAffinityMask(::GetCurrentProcess(), &actual, &system) && actual && !(actual & ~allowed);
+    std::string name;
+    for (size_t group = 0; group < masks.size(); ++group) if (masks[group])
+        name += std::to_string(group) + ':' + std::to_string(masks[group]) + ',';
+    return name;
 }
-inline std::optional<std::string> proof_affinity(SupervisedProcess const& process, DWORD_PTR allowed)
+inline std::optional<std::string> proof_affinity(SupervisedProcess const& process, profile_detail::WindowsCpuScope const& allowed)
 {
-    DWORD_PTR actual = 0, system = 0;
-    if (!process.handle || !process.generation || ::GetActiveProcessorGroupCount() != 1 ||
-        !::GetProcessAffinityMask(process.handle, &actual, &system) || !actual || (actual & ~allowed)) return {};
-    return std::to_string(actual);
+    if (!process.handle || !process.generation) return {};
+    auto const actual = profile_detail::windows_cpu_scope(process.handle);
+    if (!actual || !allowed.contains_process(*actual)) return {};
+    return windows_scope_name(actual->hard);
+}
+inline bool windows_group_counters(KAFFINITY mask, std::span<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION const> records,
+    CpuObservation& value)
+{
+    if (std::bit_width(mask) > records.size()) return false;
+    for (; mask; mask &= mask - 1)
+    {
+        auto const& record = records[std::countr_zero(mask)];
+        if (record.IdleTime.QuadPart < 0 || record.KernelTime.QuadPart < record.IdleTime.QuadPart ||
+            record.UserTime.QuadPart < 0) return false;
+        value.total = add(value.total, add(uint64_t(record.KernelTime.QuadPart), uint64_t(record.UserTime.QuadPart)));
+        value.idle = add(value.idle, uint64_t(record.IdleTime.QuadPart));
+    }
+    return true;
+}
+inline bool windows_cpu_counters(profile_detail::WindowsCpuScope const& scope, CpuObservation& value)
+{
+    using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    using QueryGroup = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PVOID, ULONG, PULONG);
+    auto const module = ::GetModuleHandleW(L"ntdll.dll");
+    static auto const query = reinterpret_cast<Query>(::GetProcAddress(module, "NtQuerySystemInformation"));
+    static auto const query_group = reinterpret_cast<QueryGroup>(::GetProcAddress(module, "NtQuerySystemInformationEx"));
+    for (USHORT group = 0; group < scope.usable.size(); ++group)
+    {
+        auto const mask = scope.usable[group]; if (!mask) continue;
+        DWORD const count = ::GetActiveProcessorCount(group);
+        std::array<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, sizeof(KAFFINITY) * CHAR_BIT> records{};
+        if (count > records.size()) return false;
+        ULONG returned = 0;
+        // The legacy query addresses the caller's group only. Never use
+        // those records for the same bit positions in another group.
+        if (scope.usable.size() == 1 && query)
+        {
+            if (query(SystemProcessorPerformanceInformation, records.data(), ULONG(sizeof(records)), &returned) < 0) return false;
+        }
+        else if (!query_group || query_group(SystemProcessorPerformanceInformation, &group, sizeof(group),
+            records.data(), ULONG(sizeof(records)), &returned) < 0) return false;
+        if (returned != count * sizeof(records.front()) || !windows_group_counters(mask, {records.data(), count}, value)) return false;
+    }
+    return value.processors != 0;
 }
 #elif defined(__linux__)
 inline std::optional<uint64_t> process_cpu_ns()
@@ -2462,18 +2504,6 @@ inline std::optional<uint64_t> proof_cpu_ns(SupervisedProcess const& process)
         value.tv_sec < 0 || value.tv_nsec < 0 || value.tv_nsec >= 1000000000) return {};
     return add(multiply(uint64_t(value.tv_sec), 1000000000), uint64_t(value.tv_nsec));
 }
-inline std::optional<uint64_t> kib_field(std::string const& path, std::string_view field)
-{
-    std::ifstream input(path); if (!input) return {};
-    auto const text = profile_detail::read_text(input, 65536); std::istringstream lines(text); std::string line;
-    while (std::getline(lines, line)) if (line.starts_with(field))
-    {
-        std::istringstream fields(line.substr(field.size())); uint64_t value; std::string unit, extra;
-        if (fields >> value >> unit && unit == "kB" && !(fields >> extra)) return multiply(value, 1024);
-        return {};
-    }
-    return {};
-}
 #endif
 } // namespace resource_detail
 
@@ -2491,11 +2521,14 @@ class LocalPressureSampler
     uint64_t recovery_generation_ = 0;
     std::optional<uint64_t> own_anon_;
     std::optional<uint64_t> child_anon_;
+    uint64_t cpu_processors_ = 0, host_capacity_ = 0;
 public:
     explicit LocalPressureSampler(std::string host, uint64_t epoch = 1) : host_(std::move(host)), epoch_(epoch)
     { resource_detail::text(host_, true); resource_detail::require(epoch_, "local telemetry epoch must be positive"); }
     std::optional<uint64_t> own_anon_bytes() const { return own_anon_; }
     std::optional<uint64_t> child_anon_bytes() const { return child_anon_; }
+    uint64_t cpu_processors() const { return cpu_processors_; }
+    uint64_t host_capacity() const { return host_capacity_; }
     Telemetry sample(Profile const& profile, Clock::time_point now = Clock::now(), uint64_t active_cpu_lanes = 0,
         SupervisedProcess const* proof = nullptr, bool observe_parent_memory = false)
     {
@@ -2513,8 +2546,9 @@ public:
 #ifdef _WIN32
         auto const private_before = active || observe_parent_memory ? private_working_set() : std::optional<uint64_t>{};
         auto const child_before = proof ? private_working_set(proof->handle) : std::optional<uint64_t>{};
-        MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
-        if (GlobalMemoryStatusEx(&memory)) available = memory.ullAvailPhys;
+        auto const memory = profile_detail::memory_bound();
+        host_capacity_ = memory.capacity;
+        if (memory.observed) available = memory.available;
         if (active || observe_parent_memory)
         {
             auto const private_after = private_working_set();
@@ -2526,42 +2560,21 @@ public:
             if (!child_before || !child_after) throw ProcessObservationUnavailable();
             child_anon_ = std::min(*child_before, *child_after);
         }
-        DWORD_PTR allowed = 0, system = 0;
-        DWORD const count = ::GetActiveProcessorCount(0);
-        if (::GetActiveProcessorGroupCount() == 1 && count && count <= sizeof(DWORD_PTR) * CHAR_BIT &&
-            ::GetProcessAffinityMask(::GetCurrentProcess(), &allowed, &system) && allowed)
+        auto const allowed = profile_detail::windows_cpu_scope();
+        if (allowed && allowed->processors())
         {
-            // GetSystemTimes aggregates CPUs outside a restricted affinity.
-            // Query the documented per-processor records dynamically and use
-            // only the known single group's selected processors. Unsupported
-            // layouts/counters remain unknown and cannot satisfy admission.
-            using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-            auto const module = ::GetModuleHandleW(L"ntdll.dll");
-            auto const query = module ? reinterpret_cast<Query>(::GetProcAddress(module, "NtQuerySystemInformation")) : nullptr;
-            std::array<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, sizeof(DWORD_PTR) * CHAR_BIT> records{};
-            ULONG returned = 0;
-            CpuObservation value; value.at = now; value.processors = uint64_t(std::popcount(allowed));
+            CpuObservation value; value.at = now; value.processors = allowed->processors();
             value.units_per_second = 10000000;
-            auto const child_scope_before = proof ? proof_affinity(*proof, allowed) : std::optional<std::string>{};
+            cpu_scope = windows_scope_name(allowed->usable);
+            auto const child_scope_before = proof ? proof_affinity(*proof, *allowed) : std::optional<std::string>{};
             value.before_wall = Clock::now(); value.own_before_ns = process_cpu_ns();
             auto const child_cpu_before = proof ? process_cpu_ns(proof->handle) : std::optional<uint64_t>{};
-            bool valid = process_affinity_within(allowed) && query &&
-                query(SystemProcessorPerformanceInformation, records.data(), ULONG(sizeof(records)), &returned) >= 0 &&
-                returned == count * sizeof(records.front());
-            for (DWORD id = 0; id < count && valid; ++id) if (allowed & (DWORD_PTR(1) << id))
-            {
-                auto const& record = records[id];
-                if (record.IdleTime.QuadPart < 0 || record.KernelTime.QuadPart < record.IdleTime.QuadPart || record.UserTime.QuadPart < 0)
-                { valid = false; break; }
-                value.total = add(value.total, add(uint64_t(record.KernelTime.QuadPart), uint64_t(record.UserTime.QuadPart)));
-                value.idle = add(value.idle, uint64_t(record.IdleTime.QuadPart));
-                cpu_scope += std::to_string(id) + ',';
-            }
+            bool const valid = windows_cpu_counters(*allowed, value);
             auto const child_cpu_after = proof ? process_cpu_ns(proof->handle) : std::optional<uint64_t>{};
             value.own_after_ns = process_cpu_ns(); value.after_wall = Clock::now();
             if (proof)
             {
-                auto const child_scope_after = proof_affinity(*proof, allowed);
+                auto const child_scope_after = proof_affinity(*proof, *allowed);
                 if (!child_scope_before || child_scope_before != child_scope_after || !child_cpu_before || !child_cpu_after)
                     throw ProcessObservationUnavailable();
                 if (value.own_before_ns) *value.own_before_ns = add(*value.own_before_ns, *child_cpu_before);
@@ -2569,27 +2582,30 @@ public:
                 value.own_counter_padding_ns = 200;
                 cpu_scope += "/proof:" + std::to_string(proof->generation) + ':' + *child_scope_before;
             }
-            own_scope = process_affinity_within(allowed);
-            value.own_scope_known = valid && own_scope && value.own_before_ns && value.own_after_ns &&
+            auto const after = profile_detail::windows_cpu_scope();
+            own_scope = after && allowed->contains_process(*allowed) && allowed->contains_process(*after);
+            value.own_scope_known = own_scope && value.own_before_ns && value.own_after_ns &&
                 *value.own_after_ns >= *value.own_before_ns;
             value.scope = cpu_scope.substr(0, cpu_scope.find("/proof:"));
-            if (valid) cpu = value;
+            if (valid && after && allowed->usable == after->usable) cpu = value;
         }
+        else if (proof) throw ProcessObservationUnavailable();
 #elif defined(__linux__)
         // Bracket the available-memory observation. Credit only private
         // anonymous pages observed at both sides, never file RSS/page cache.
-        auto const anon_before = active || observe_parent_memory ? kib_field("/proc/self/status", "RssAnon:") : std::optional<uint64_t>{};
+        auto const anon_before = active || observe_parent_memory ? profile_detail::linux_status_bytes("/proc/self/status", "RssAnon:") : std::optional<uint64_t>{};
         auto const child_path = proof ? "/proc/" + std::to_string(proof->pid) + "/status" : std::string{};
-        auto const child_before = proof ? kib_field(child_path, "RssAnon:") : std::optional<uint64_t>{};
-        available = profile_detail::available_memory();
+        auto const child_before = proof ? profile_detail::linux_status_bytes(child_path, "RssAnon:") : std::optional<uint64_t>{};
+        auto const memory = profile_detail::memory_bound();
+        available = memory.available; host_capacity_ = memory.capacity;
         if (active || observe_parent_memory)
         {
-            auto const anon_after = kib_field("/proc/self/status", "RssAnon:");
+            auto const anon_after = profile_detail::linux_status_bytes("/proc/self/status", "RssAnon:");
             if (anon_before && anon_after) own_anon_ = std::min(*anon_before, *anon_after);
         }
         if (proof)
         {
-            auto const child_after = kib_field(child_path, "RssAnon:");
+            auto const child_after = profile_detail::linux_status_bytes(child_path, "RssAnon:");
             if (!child_before || !child_after) throw ProcessObservationUnavailable();
             child_anon_ = std::min(*child_before, *child_after);
         }
@@ -2643,10 +2659,17 @@ public:
         if (cpu_scope_ && *cpu_scope_ != cpu_scope) epoch_ = add(epoch_, 1);
         cpu_scope_ = cpu_scope; result.epoch = epoch_;
         raw_cpu_history_.observe(cpu, profile.gate.max_age_ms);
+        cpu_processors_ = cpu ? cpu->processors : 0;
         if (cpu) cpu->scope = cpu_scope;
         cpu_history_.observe(cpu, profile.gate.max_age_ms);
         auto const collected = Clock::now();
         auto pressure = cpu_history_.reading(collected, profile.gate.max_age_ms, cpu_scope, active_cpu_lanes, own_scope);
+#ifdef _WIN32
+        // A thread may override a process default CPU set. When its hard
+        // affinity extends outside the observed CPUs, grant no process credit.
+        if (!pressure && cpu && !own_scope)
+            pressure = raw_cpu_history_.reading(collected, profile.gate.max_age_ms, cpu_scope.substr(0, cpu_scope.find("/proof:")), 0, false);
+#endif
         // A new child's CPU history needs a fresh interval. Until then retain
         // the complete observed system pressure, giving no own-work discount.
         if (!pressure && proof && cpu && cpu->own_scope_known)

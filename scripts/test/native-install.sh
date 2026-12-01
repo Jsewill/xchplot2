@@ -22,8 +22,8 @@ esac
 if [[ "${1:-}" == --no-acpp ]]; then
     export ACPP_PREFIX="$HOME/.local"
 fi
-bash scripts/install-deps.sh --gpu "$gpu" "$@"
 acpp_prefix=${ACPP_PREFIX:-/opt/adaptivecpp}
+bash scripts/install-deps.sh --gpu "$gpu" --acpp-prefix "$acpp_prefix" "$@"
 export PATH="$HOME/.cargo/bin:$acpp_prefix/bin:$PATH"
 # Hosted runners have no GPU to detect. SSCP compilation is portable;
 # vendor kernel execution remains covered by the GPU hardware workflow.

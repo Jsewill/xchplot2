@@ -5,6 +5,7 @@
 #include "host/GroupStorage.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
+#include "gpu/DeviceIds.hpp"
 #include "compute_pool_fixture.hpp"
 #include <deque>
 #include <iostream>
@@ -88,6 +89,8 @@ void planning_feedback()
     auto train = [&](Planning& planning, WorkerTaskObservation const& value, pool::Endpoint const& endpoint)
     { for (unsigned i = 0; i < 3; ++i) observe(planning, value, endpoint); };
     auto& planning = new_planner();
+    auto impossible = fast; impossible.strength = 16; train(planning, impossible, route);
+    require(hint(planning, 18, 16).batch == 1, "impossible generation trained the worker delivery estimate");
     auto missing = fast; missing.transfer_ns = 0; train(planning, missing, route);
     require(hint(planning).batch == 1 && hint(planning).concurrency == 2,
         "missing delivery phase evidence trained a generation policy");
@@ -605,11 +608,11 @@ void planning_feedback()
     {
         auto& pair = new_planner();
         pair.capacity(18, 2, roster, 0, now);
-        auto quick = fast_packed, helper = slow_packed;
+        auto quick = fast_packed, second_route = slow_packed;
         quick.execution_ns = 300; quick.transfer_ns = 100;
-        helper.execution_ns = 4000; helper.transfer_ns = 4000;
-        helper.generation = {4000, 4000, 4000, 0};
-        train(pair, quick, route); train(pair, helper, route);
+        second_route.execution_ns = 4000; second_route.transfer_ns = 4000;
+        second_route.generation = {4000, 4000, 4000, 0};
+        train(pair, quick, route); train(pair, second_route, route);
         auto ordinary = [&](unsigned paid)
         {
             WorkerPackedRoute target;
@@ -628,7 +631,7 @@ void planning_feedback()
         require(pair.dispatch_width(18, 2, pool::Kind::GenerateAny, Output::Packed, 3, 3, 2, 3, 1, now, 0, &unpriced, true) == 3 &&
             unpriced.route.identity.empty(), "a measured GPU priced the unmeasured CPU backend on the same worker");
         pair.capacity(18, 2, roster, pair.selections(), now);
-        helper.execution_ns = 200; helper.transfer_ns = 200; observe(pair, helper, route);
+        second_route.execution_ns = 200; second_route.transfer_ns = 200; observe(pair, second_route, route);
         WorkerPackedRoute open;
         require(pair.dispatch_width(18, 2, quick.kind, Output::Packed, 3, 3, 2, 3, 1, now, 0, &open, true) == 3 &&
             open.route.identity.empty(), "a competitive measured singleton was pinned behind the incumbent");
@@ -689,7 +692,7 @@ void planning_feedback()
         { return joining.dispatch_width(18, 2, pool::Kind::GenerateGpu, Output::Packed, 3, 3, 3, 3, 1,
             now + std::chrono::nanoseconds(ns), 0, &planned); };
         require(width(100) == 1 && width(10000) == 3 && planned.route.identity == fast_packed.worker_identity,
-            "a second measured helper kept a fast route on singletons during another worker's long first transfer");
+            "a second measured worker kept a fast route on singletons during another worker's long first transfer");
         auto active_fast = joining.selected(fast_packed, route, now + std::chrono::nanoseconds(9700));
         require(width(10000) == 3 && planned.route.identity == fast_packed.worker_identity,
             "a wide batch stopped following the earlier measured release when an unpriced slot was occupied");
@@ -760,11 +763,11 @@ void planning_feedback()
     {
         auto& shared_link = new_planner();
         shared_link.capacity(18, 2, roster, 0, now);
-        auto full = triple, shorter = packed_pair, helper = alternate;
+        auto full = triple, shorter = packed_pair, singleton_route = alternate;
         full.generation = {1, 1800, 1800, 0}; shorter.generation = {1, 1200, 1200, 0};
-        helper.generation = {1, 8000, 8000, 0};
-        full.ingress_interface = shorter.ingress_interface = helper.ingress_interface = 7;
-        train(shared_link, full, route); train(shared_link, shorter, route); train(shared_link, helper, route);
+        singleton_route.generation = {1, 8000, 8000, 0};
+        full.ingress_interface = shorter.ingress_interface = singleton_route.ingress_interface = 7;
+        train(shared_link, full, route); train(shared_link, shorter, route); train(shared_link, singleton_route, route);
         shared_link.selected(full, route, now);
         require(!shared_link.useful_packed_singleton(18, 2, pool::Kind::GenerateGpu, 3, 2, now,
             now + std::chrono::nanoseconds(12000), assigned_singleton), "a saturated shared ingress funded another packed receiver");
@@ -941,9 +944,63 @@ void network_deadlines()
     auto mismatched_key = tls; mismatched_key.key_file = pool_test::utf8_path(other_key.key_file);
     rejects([&] { pool::validate_tls_credentials(mismatched_key); });
     {
+        auto const member = pool::create_pool(directory.path / "task-table", "storage");
+        pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = member.tls; options.max_tasks = 1;
+        RunningBroker first(options), second(options);
+        auto primary = first.server.endpoint(), alternate = second.server.endpoint();
+        primary.server_name = alternate.server_name = member.server_name;
+        WorkerConfig worker; worker.listen = {"127.0.0.1", 0}; worker.brokers = {primary, alternate}; worker.tls = member.tls;
+        worker.server_name = member.server_name;
+        worker.capacity = {1, 1, uint64_t(512) << 20, 0}; worker.available_resources = pool_test::fixed_resources(worker.capacity);
+        WorkerService service(worker); service.start();
+        pool::BrokerClient full(primary, member.tls); auto blocker = full.open_owner("queued-gpu");
+        pool::Task gpu; gpu.kind = pool::Kind::GenerateGpu; gpu.task_id = "no-gpu"; gpu.resources.host_bytes = 1;
+        gpu.compatibility = worker_compatibility();
+        require(!full.acquire(blocker, gpu), "CPU worker accepted the GPU task");
+        WorkerClientConfig config; config.broker = primary; config.tls = member.tls; config.owner_id = "pinned";
+        config.generation_kind = pool::Kind::GenerateCpu; config.task_timeout_ms = 5000;
+        WorkerClient pinned(config);
+        std::array<uint8_t, 32> id{};
+        auto generate = [&](WorkerClient& client, WorkerCancellation cancel = {})
+        {
+            size_t tiles = 0;
+            client.generate_packed(18, 2, {&id, 1}, [&](auto const&, auto) { ++tiles; }, cancel);
+            return tiles;
+        };
+        auto short_wait = deadline(); bool expired = false;
+        try { (void)generate(pinned, short_wait); }
+        catch (WorkerTaskTimeout const&) { expired = true; }
+        require(expired && Clock::now() >= short_wait.deadline && full.status().queued == 1,
+            "full task table ended a pinned request early or displaced the queued GPU job");
+        std::atomic<bool> add_alternate{false};
+        config.owner_id = "movable"; config.owner_brokers = [&]
+        {
+            std::vector<pool::OwnerBrokerRoute> routes{{primary, member.tls}};
+            if (add_alternate.load()) routes.push_back({alternate, member.tls});
+            return routes;
+        };
+        WorkerClient movable(config);
+        auto waiting = std::async(std::launch::async, [&] { return generate(pinned); });
+        auto moving = std::async(std::launch::async, [&] { return generate(movable); });
+        require(moving.wait_for(std::chrono::milliseconds(150)) != std::future_status::ready,
+            "remote-only request returned while its only broker was full");
+        add_alternate.store(true);
+        auto const received = moving.get();
+        require(received && full.status().queued == 1 && waiting.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready,
+            "an alternate did not serve the request while the pinned job waited");
+        full.cancel(blocker, gpu.task_id, gpu.attempt);
+        require(waiting.get() == received, "pinned request did not complete when the task slot reopened");
+    }
+    {
         pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = tls;
+        options.max_owners = 1;
         auto broker = std::make_unique<RunningBroker>(options);
         WorkerClientConfig config; config.broker = options.listen = broker->server.endpoint(); config.tls = tls;
+        for (auto name : {"first-job", "next-job"})
+        {
+            config.owner_id = name; WorkerClient named(config);
+            require(bool(named.generation_capacity(18, 2).roster), "completed named job kept the broker's only owner slot");
+        }
         config.owner_id = "idle-discovery"; WorkerClient client(config);
         require(bool(client.generation_capacity(18, 2).roster), "cold discovery did not open its owner session");
         broker.reset(); broker = std::make_unique<RunningBroker>(options);
@@ -1246,7 +1303,7 @@ void assigned_local_and_fencing()
     RunningBroker broker(options);
     auto data_tls = tls; data_tls.max_frame_bytes = 4096;
     WorkerConfig offer; offer.broker = broker.server.endpoint(); offer.listen = {"127.0.0.1", 0}; offer.tls = data_tls;
-    offer.capacity = {2, 4, uint64_t(2) << 30, 0}; offer.generation_threads = 1;
+    offer.capacity = {2, 4, uint64_t(2) << 30, 0}; offer.generation_threads = 1; offer.task_timeout_ms = 30000;
     offer.available_resources = pool_test::fixed_resources(offer.capacity);
     WorkerService service(offer); service.start();
     WorkerClientConfig config; config.broker = offer.broker; config.tls = data_tls;
@@ -1282,6 +1339,7 @@ void assigned_local_and_fencing()
         "ordinary local assignment used wire payload or omitted its observation");
     WorkerTaskObservation remote_observation;
     auto remote_config = config; remote_config.local_service = nullptr; remote_config.owner_id = "remote-observation-owner";
+    remote_config.tls = tls; // Upload to a worker with the smaller frame and task limits.
     remote_config.observe = [&](auto const& value) { remote_observation = value; };
     WorkerClient remote(remote_config); sink_ns = 0;
     remote.generate(18, 2, id, [&](auto const&, uint64_t)
@@ -1370,7 +1428,7 @@ void assigned_local_and_fencing()
     for (size_t i = 0; i < full_raw.size(); ++i)
     { full_raw[i] = {i * range + 1, i * range + 2, i * range + 3}; full_regions[i] = full_raw[i];
       full_window[i] = {i, {}, 0, {}, {&full_regions[i], 1}}; }
-    auto full_encoded = wire.encode(18, full_window, uint64_t(1) << 20, {}, {}, [&](auto output)
+    auto full_encoded = remote.encode(18, full_window, uint64_t(1) << 20, {}, {}, [&](auto output)
     {
         require(output.size() == full_window.size(), "full bounded codec window was truncated");
         for (size_t i = 0; i < output.size(); ++i)
@@ -1657,14 +1715,17 @@ void expired_cleanup()
         RunningBroker broker(options());
         WorkerConfig worker; worker.broker = broker.server.endpoint(); worker.listen = {"127.0.0.1", 0}; worker.tls = tls;
         worker.capacity = {1, 1, uint64_t(2) << 30, 0}; worker.cpu_scheduler = std::make_shared<CodecScheduler>(1);
+        worker.task_timeout_ms = 150;
         worker.available_resources = pool_test::fixed_resources(worker.capacity);
         WorkerService service(worker); service.start();
         WorkerClientConfig config; config.broker = worker.broker; config.tls = tls;
         config.owner_id = "running-cleanup-owner"; WorkerClient client(config);
         {
             CodecScheduler::Lease pressure(worker.cpu_scheduler.get());
-            auto cancel = deadline();
-            bounded_failure([&] { (void)client.encode(18, {&chunk, 1}, uint64_t(1) << 20, cancel); });
+            auto const start = Clock::now(); bool timed_out = false;
+            try { (void)client.encode(18, {&chunk, 1}, uint64_t(1) << 20); }
+            catch (WorkerTaskTimeout const&) { timed_out = true; }
+            require(timed_out && Clock::now() - start < std::chrono::seconds(1), "worker task cap did not bound remote codec admission");
         }
         pool::BrokerClient controller(worker.broker, tls); following(controller, 1);
         config.owner_id = "running-direct-cleanup-owner"; config.local_service = &service;
@@ -1862,12 +1923,101 @@ void adaptive_resources()
     require(low.capacity.host_bytes < high.capacity.host_bytes && low.capacity.cpu_threads == 1 &&
         high.hardware.partition.host_bytes == config.capacity.host_bytes && low.hardware.partition == high.hardware.partition,
         "worker confused live capacity with its stable complete service ceiling");
+    auto const one_cpu = service.local_generation_offer(18, 2, 1);
+    require(!service.local_generation_offer(18, 16, 1).demand.slots &&
+        !service.local_generation_offer(28, 18, 1).demand.slots, "local worker offered impossible generation");
+    cpus.store(0);
+    auto const stopped = service.status(); auto const local = service.local_generation_offer(18, 2, 1);
+    require(!stopped.capacity.cpu_threads && stopped.admission == pool::WorkerAdmission::Paused && stopped.hold == WorkerHold::Resources &&
+        !local.capacity.cpu_threads && !local.demand.cpu_threads && !local.demand.slots && !local.max_batch_members,
+        "worker advertised a generation lane while every CPU permit was unavailable");
+    require(one_cpu.demand.cpu_threads == 1 && one_cpu.demand.host_bytes && local.demand.host_bytes == one_cpu.demand.host_bytes &&
+        !service.local_generation_offer(18, 2, config.max_batch_members + 1).demand.host_bytes,
+        "private scheduling lost the supported one-CPU task cost while waiting for CPU headroom");
+    std::array<uint8_t, 32> id{};
+    rejects([&] { service.generate_local(18, 2, id, [](auto const&, auto) {}, {}); });
+    require(!service.status().accepted_tasks, "worker accepted a task while every CPU permit was unavailable");
     ram.store(uint64_t(2) << 30); cpus.store(4); auto const recovered = service.status();
-    require(recovered.capacity == high.capacity, "worker resource offer did not recover without restarting its identity");
+    require(recovered.capacity == high.capacity && recovered.admission == pool::WorkerAdmission::Accepting && recovered.hold == WorkerHold::Unknown &&
+        service.local_generation_offer(18, 2, 1).demand.cpu_threads == recovered.capacity.cpu_threads,
+        "worker resource offer did not recover without restarting its identity");
+    config.idle_only = true;
+    WorkerService idle(config);
+    auto const starting = idle.status();
+    require(starting.capacity.cpu_threads && starting.waiting_for_idle == true &&
+        starting.admission == pool::WorkerAdmission::Paused && starting.hold == WorkerHold::Idle,
+        "idle-only worker admitted work before observing a quiet interval");
     WorkerConfig automatic; default_worker_resources(automatic);
-    require(automatic.capacity.cpu_threads == std::max(1u, profile_detail::logical_cpus()) &&
+    require(automatic.capacity.cpu_threads == profile_detail::affinity_cpus() &&
         automatic.capacity.host_bytes == profile_detail::physical_memory(),
         "automatic worker retained a fixed half-host or fixed RAM default");
+}
+
+void authenticated_cpu_capacity()
+{
+    pool_test::Directory directory;
+    auto ca = pool_test::issue(directory.path, "capacity-ca");
+    auto identity = pool_test::issue(directory.path, "capacity-worker", &ca);
+    auto tls = pool_test::tls(ca, identity); tls.timeout_ms = 3000;
+    pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = tls;
+    RunningBroker broker(options); pool::BrokerClient controller(broker.server.endpoint(), tls);
+    WorkerConfig config; config.listen = {"127.0.0.1", 0}; config.tls = tls; config.max_brokers = 1;
+    config.capacity = {1, 1, uint64_t(512) << 20, 0}; config.cpu_scheduler = std::make_shared<CodecScheduler>(1);
+    enum class Sampling { Registration, Changing, Stable };
+    std::atomic<Sampling> sampling{Sampling::Registration}; std::atomic<unsigned> available{1};
+    thread_local bool refreshing = false;
+    config.discover_brokers = [&] { refreshing = true; return std::vector{broker.server.endpoint()}; };
+    config.available_resources = [&, capacity = config.capacity](unsigned)
+    {
+        auto value = capacity;
+        if (sampling == Sampling::Registration) value.cpu_threads = refreshing ? 1 : 0;
+        else if (sampling == Sampling::Changing)
+        {
+            thread_local unsigned reading = 0;
+            value.cpu_threads = reading++ % 3 == 0 ? 1 : 0;
+        }
+        else value.cpu_threads = available.load();
+        return value;
+    };
+    WorkerService service(config); service.start();
+    auto const registered = controller.status().worker_records;
+    require(registered.size() == 1 && registered[0].capacity.cpu_threads == 1 &&
+        registered[0].admission == pool::WorkerAdmission::Accepting, "broker registration mixed two CPU observations");
+    sampling = Sampling::Changing;
+    for (int i = 0; i < 6; ++i)
+    {
+        auto const observed = WorkerService::remote_status(service.endpoint(), tls);
+        require(observed.baseline_host_bytes == observed.hardware.standing_host_bytes, "authenticated status mixed standing memory observations");
+        require(!observed.active.cpu_threads && (observed.capacity.cpu_threads ?
+            observed.admission == pool::WorkerAdmission::Accepting :
+            observed.admission == pool::WorkerAdmission::Paused && observed.hold == WorkerHold::Resources),
+            "authenticated status mixed two CPU observations");
+    }
+    sampling = Sampling::Stable;
+    std::future<void> work;
+    {
+        // CpuWork acquires a service permit before this shared scheduler.
+        CodecScheduler::Lease pressure(config.cpu_scheduler.get());
+        WorkerCancellation cancel; cancel.deadline = Clock::now() + std::chrono::seconds(10);
+        work = std::async(std::launch::async, [&service, cancel]
+        { service.generate_local(18, 2, {}, [](auto const&, auto) {}, cancel); });
+        while (!service.status().active.cpu_threads) { cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        available = 0;
+        auto const held = WorkerService::remote_status(service.endpoint(), tls);
+        require(held.capacity.cpu_threads == 1 && held.active.cpu_threads == 1 && held.hold == WorkerHold::Resources &&
+            held.admission == pool::WorkerAdmission::Paused, "worker lost committed CPUs or admitted new work under pressure");
+        auto const local = service.local_generation_offer(18, 2, 1);
+        require(local.capacity.cpu_threads == 1 && local.demand.host_bytes && !local.demand.cpu_threads &&
+            !local.demand.slots && !local.max_batch_members, "local offer counted a committed CPU as new headroom");
+        for (;;)
+        {
+            auto const records = controller.status().worker_records;
+            if (records.size() == 1 && records[0].capacity.cpu_threads == 1 && records[0].admission == pool::WorkerAdmission::Paused) break;
+            cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        available = 1;
+    }
+    work.get();
 }
 
 void session_memory_ownership()
@@ -1877,6 +2027,27 @@ void session_memory_ownership()
     auto defaults = identity.defaults; defaults.discovery = false; defaults.interfaces = {"lo"}; defaults.max_brokers = 16;
     defaults.cpus = 2; defaults.host_bytes = uint64_t(1) << 30;
     pool::configure_pool(identity, defaults);
+    {
+        auto limits = defaults;
+        limits.cpus = limits.slots = 1; limits.host_bytes = uint64_t(80) << 20;
+        limits.gpu_bytes = uint64_t(16) << 20; limits.backend = "cpu";
+        pool::configure_pool(identity, limits);
+        for (auto const& [ram_mib, use_pool] : {std::pair{512u, true}, {512u, false}, {160u, true}})
+        {
+            pos2gpu::GroupOptions local; local.pool_directory = pool_test::utf8_path(identity.directory);
+            local.command = "fill"; local.directory_farm = true; local.max_ram = uint64_t(ram_mib) << 20; local.workers = 4;
+            local.local_devices.push_back({pos2gpu::cpu_device_id(0), "auto", {}});
+            local.pool_offer_slots = 4; local.compute_settings["--offer-slots"] = "4";
+            pos2gpu::prepare_group_compute(local, use_pool);
+            require(local.local_compute && local.automatic_compute == (use_pool && ram_mib == 512) &&
+                local.pool_offer_ram == limits.host_bytes && local.pool_offer_cpus == limits.cpus &&
+                local.pool_offer_slots == limits.slots && local.pool_offer_vram == limits.gpu_bytes &&
+                local.pool_offer_backend == limits.backend, "selected pool ceilings changed during private fallback");
+            if (!local.automatic_compute)
+                require(local.seed_owner == identity.node_id, "private fallback changed the enrolled seed scope");
+        }
+        pool::configure_pool(identity, defaults);
+    }
     {
         pos2gpu::GroupOptions remote; remote.pool_directory = pool_test::utf8_path(identity.directory);
         remote.max_ram = uint64_t(512) << 20; remote.workers = 2; remote.backend = "cpu"; remote.backend_set = true;
@@ -1922,10 +2093,20 @@ void session_memory_ownership()
         "an already-running worker identity granted its foreign pages to another session");
 }
 
-void automatic_pool_growth()
+void automatic_pool_growth(bool separate_pool = false)
 {
     pool_test::Directory directory;
-    auto owner_id = pool::create_pool(directory.path / "owner", "storage");
+    std::optional<RunningBroker> primary_broker;
+    auto owner_id = [&]
+    {
+        if (!separate_pool) return pool::create_pool(directory.path / "owner", "storage");
+        auto source = pool::create_pool(directory.path / "issuer", "first pool");
+        auto invitation = directory.path / "first.invite"; pool::invite_pool(source, invitation, "storage");
+        pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = source.tls;
+        primary_broker.emplace(std::move(options));
+        pool::ComputeDefaults defaults; defaults.broker = pool::endpoint_text(primary_broker->server.endpoint());
+        return pool::join_pool(invitation, directory.path / "owner", pool::JoinMode::Create, defaults);
+    }();
     auto options = [&](pool::PoolIdentity const& identity)
     {
         auto defaults = identity.defaults; defaults.interfaces = {"lo"}; defaults.max_brokers = 2;
@@ -1934,6 +2115,8 @@ void automatic_pool_growth()
         pos2gpu::GroupOptions args; args.pool_directory = pool_test::utf8_path(identity.directory);
         args.max_ram = uint64_t(2) << 30; args.workers = 2; args.backend = "cpu"; args.backend_set = true;
         args.pool_frame_bytes = args.window = 65536; args.pool_timeout_ms = 20000;
+        // This fixture starts an explicit broker/worker session, including for a lending-only enrollment.
+        args.pool_broker = defaults.broker.empty() ? "auto" : defaults.broker;
         pos2gpu::prepare_group_compute(args); return args;
     };
     auto offer = [](pos2gpu::GroupOptions const& args)
@@ -1946,7 +2129,18 @@ void automatic_pool_growth()
     pos2gpu::ComputeSession session(args);
     WorkerClientConfig config; config.broker = pool::parse_endpoint(args.pool_broker);
     config.broker.server_name = owner_id.server_name; config.tls = owner_id.tls;
-    config.owner_id = args.pool_session_owner; config.ephemeral_owner = true;
+    config.owner_id = separate_pool ? "storage-a" : args.pool_session_owner;
+    config.ephemeral_owner = !separate_pool;
+    config.owner_brokers = [&]
+    {
+        auto routes = session.owner_brokers();
+        if (separate_pool && std::any_of(routes.begin(), routes.end(), [&](auto const& peer) { return peer.endpoint == config.broker; }))
+        {
+            auto alias = config.broker; alias.host = "localhost";
+            routes.push_back({std::move(alias), owner_id.tls, {}, owner_id.pool_id});
+        }
+        return routes;
+    };
     config.generation_kind = pool::Kind::GenerateCpu; config.task_timeout_ms = 20000;
     config.local_service_provider = [&] { return session.local_worker(); };
     std::mutex mutex; std::vector<WorkerTaskObservation> deliveries; std::vector<size_t> rosters;
@@ -1954,6 +2148,14 @@ void automatic_pool_growth()
     config.generation_capacity_changed = [&](uint8_t, uint8_t, WorkerGenerationCapacity const& value)
     { if (value.roster && value.roster->complete) { std::lock_guard lock(mutex); rosters.push_back(value.roster->routes.size()); } };
     WorkerClient client(config);
+    if (separate_pool)
+    {
+        require(args.pool_owner == owner_id.node_id && session.owner_brokers().empty(),
+            "a lending-only primary changed the seed owner or entered the plotting routes");
+        pool::set_plotting_source(owner_id, owner_id, true);
+        auto until = Clock::now() + std::chrono::seconds(5);
+        while (session.owner_brokers().empty() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     auto empty = client.generation_capacity(18, 2);
     require(empty.roster && empty.roster->complete && empty.roster->routes.empty() && !empty.slots,
         "cold automatic owner did not expose its empty broker before the first worker arrived");
@@ -1973,11 +2175,23 @@ void automatic_pool_growth()
         });
         return data;
     };
-    auto cold = std::async(std::launch::async, [&] { return generate(false); });
     pool::BrokerClient control(config.broker, config.tls);
+    // Actual submissions reclaim an explicit owner displaced in the same
+    // broker epoch. Its aliases must use the replacement session together.
+    if (separate_pool) (void)control.open_owner(config.owner_id);
+    auto cold = std::async(std::launch::async, [&] { return generate(false); });
     auto const queued_by = Clock::now() + std::chrono::seconds(5);
     while (!control.status().queued && Clock::now() < queued_by) std::this_thread::sleep_for(std::chrono::milliseconds(25));
     require(control.status().queued == 1, "empty broker failed to retain the pending owner's request");
+    if (separate_pool)
+    {
+        pool::set_plotting_source(owner_id, owner_id, false);
+        auto until = Clock::now() + std::chrono::seconds(5);
+        while (control.status().queued && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(!control.status().queued && cold.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready,
+            "a remote-only plotting job left a queued task on the removed primary source or stopped waiting for a source");
+        pool::set_plotting_source(owner_id, owner_id, true);
+    }
     session.offer_local(offer(args));
     auto baseline = cold.get();
     auto original = std::async(std::launch::async, [&] { return generate(true); });
@@ -1998,30 +2212,68 @@ void automatic_pool_growth()
         return false;
     };
     // Enroll and start the peer after an actual lease has delivered its
-    // first output. Both normal plotting sessions advertise on loopback.
-    auto invitation = directory.path / "addition.invite"; pool::invite_pool(owner_id, invitation, "addition");
-    auto helper_id = pool::join_pool(invitation, directory.path / "addition");
-    auto const helper_identity = pool::certificate_identity(helper_id.tls.cert_file);
+    // first output. The additional worker advertises on loopback.
+    auto invitation = directory.path / "addition.invite";
+    std::optional<pool::PoolIdentity> subscription;
+    auto second_worker_id = [&]
+    {
+        if (!separate_pool)
+        {
+            pool::invite_pool(owner_id, invitation, "addition");
+            return pool::join_pool(invitation, directory.path / "addition");
+        }
+        auto other = pool::create_pool(directory.path / "addition", "independent pool");
+        pool::invite_pool(other, invitation, "storage");
+        subscription = pool::join_pool(invitation, owner_id.directory, pool::JoinMode::AddPool);
+        auto saved = subscription->defaults; saved.interfaces = {"lo"}; saved.broker = "127.0.0.1:1";
+        pool::configure_pool(*subscription, saved);
+        pool::set_plotting_source(owner_id, *subscription, true);
+        require(subscription->pool_id != owner_id.pool_id && pool::load_pool(owner_id.directory)->node_id == owner_id.node_id,
+            "joining a second pool replaced the plotting identity");
+        return other;
+    }();
+    auto const second_worker_identity = pool::certificate_identity(second_worker_id.tls.cert_file);
     std::vector<uint64_t> remote;
     size_t receipts_before_release;
     {
-        auto helper_args = options(helper_id); pos2gpu::ComputeSession helper(helper_args);
-        helper.offer_local(offer(helper_args));
+        auto second_worker_args = options(second_worker_id); pos2gpu::ComputeSession second_worker(second_worker_args);
+        second_worker.offer_local(offer(second_worker_args));
         remote = generate(false, 2);
         require(wait_for_roster([](auto const& roster) { return roster.routes.size() == 2; }),
-            "the owner did not report both workers while the helper was present");
+            "the owner did not report both workers while the second worker was present");
+        require(client.generation_capacity(18, 2).slots == 2,
+            "shared broker registrations duplicated the two one-slot worker offers");
+        if (separate_pool)
+        {
+            auto second_endpoint = pool::parse_endpoint(second_worker_args.pool_broker);
+            second_endpoint.server_name = subscription->server_name;
+            auto const secondary = pool::BrokerClient(second_endpoint, subscription->tls).status({pool::StatusSection::Owners});
+            auto const first = control.status({pool::StatusSection::Owners});
+            require(first.owner_records.size() == 1 && first.owner_records.front().owner_id == config.owner_id &&
+                secondary.owner_records.size() == 1 && secondary.owner_records.front().owner_id == config.owner_id,
+                "aliases or an independent pool changed the explicit scheduling owner");
+            // The original lease is still delivering. Its retirement affects
+            // only future work; the independently enrolled source stays usable.
+            pool::set_plotting_source(owner_id, owner_id, false);
+            require(wait_for_roster([&](auto const& roster) { return roster.routes.size() == 1 &&
+                roster.routes.front().identity == second_worker_identity; }), "removed primary kept offering new work");
+            pool::set_plotting_source(owner_id, owner_id, true);
+            pool::set_plotting_source(owner_id, *subscription, false);
+            require(wait_for_roster([&](auto const& roster) { return roster == *initial.roster; }),
+                "a removed secondary kept supplying capacity while its broker and worker were online");
+        }
         std::lock_guard lock(mutex);
         require(!deliveries.empty() && deliveries.front().local_direct && deliveries.front().work_units == 1,
             "the cold member did not finish on the original worker");
         unsigned members = 0;
         for (auto const& received : std::span(deliveries).subspan(1))
         {
-            require(received.worker_identity == helper_identity && !received.local_direct &&
+            require(received.worker_identity == second_worker_identity && !received.local_direct &&
                 received.member_id_count && received.work_units == received.member_id_count,
-                "a held original worker or another executor supplied the helper's members");
+                "a held original worker or another executor supplied the second worker's members");
             members += received.member_id_count;
         }
-        require(members == 2, "the authenticated helper did not deliver both members while the original worker was held");
+        require(members == 2, "the authenticated second worker did not deliver both members while the original worker was held");
         receipts_before_release = deliveries.size();
     }
     release.set_value(); auto local = original.get();
@@ -2267,6 +2519,24 @@ void status_inspection()
     require(local_intent.local_worker_intent == "paused" && !local_intent.checked && local_intent.status == "unavailable" &&
         pool::load_worker_intent(enrolled) == pool::WorkerIntent::Paused,
         "saved admission intent was reported as live capacity or changed by inspection");
+    pool::set_plotting_source(enrolled, enrolled, false);
+    require(inspect().status == "no-plotting-sources", "remote-only inspection treated a lending enrollment as a plotting source");
+    args.local_compute = true;
+    auto local = inspect();
+    require(local.status == "local-execution-selected" && !local.blocking,
+        "a job with local devices was blocked by an empty plotting pool list");
+    args.local_compute = false;
+    pool::set_plotting_source(enrolled, enrolled, true);
+    auto other = pool::create_pool(directory.path / "other", "other broker");
+    auto invitation = directory.path / "other.invite";
+    pool::invite_pool(other, invitation, "status worker");
+    auto worker = pool::join_pool(invitation, enrolled.directory, pool::JoinMode::AddPool, defaults);
+    defaults.worker_pool = worker.pool_id;
+    pool::configure_pool(enrolled, defaults);
+    pool::save_worker_intent(worker, pool::WorkerIntent::Draining);
+    auto switched = inspect();
+    require(switched.worker_pool_id == worker.pool_id && switched.local_worker_intent == "draining" &&
+        pool::load_worker_intent(enrolled) == pool::WorkerIntent::Paused, "job status read the primary pool's worker intent");
     auto ca = pool_test::issue(directory.path, "status-ca");
     auto identity = pool_test::issue(directory.path, "status-host", &ca);
     auto tls = pool_test::tls(ca, identity);
@@ -2290,8 +2560,9 @@ void status_inspection()
     offer.compatibility = worker_compatibility(); offer.codec_compatibility = worker_compatibility(pool::Kind::Pack);
     offer.admission = pool::WorkerAdmission::Paused; control.register_worker(offer);
     auto paused = inspect();
-    require(paused.status == "admission-closed" && paused.paused == 1 && !paused.accepting_generation && !paused.accepting_codec && paused.next_action.find("compute resume") != std::string::npos,
-        "paused compatible workers appeared open to new work or lacked a concrete resume action");
+    require(paused.status == "admission-closed" && paused.paused == 1 && !paused.accepting_generation && !paused.accepting_codec &&
+        paused.reason.find("unknown") != std::string::npos && paused.next_action.find("compute resume") == std::string::npos,
+        "a registry-only pause was attributed to an unobserved operator action");
     control.worker_admission(offer.instance, pool::WorkerAdmission::Drained);
     auto drained = inspect();
     require(drained.status == "admission-closed" && drained.drained == 1 && !drained.accepting_generation,
@@ -2300,6 +2571,11 @@ void status_inspection()
     auto accepting = inspect(); auto after = control.status();
     require(accepting.status == "compatible-workers-observed" && accepting.accepting_generation == 1 && accepting.accepting_codec == 1 &&
         !after.owners && !after.jobs, "status inspection created owner sessions/tasks or failed to report compatible admission");
+    args.backend_set = true; args.backend = "gpu";
+    auto gpu_only = inspect();
+    require(gpu_only.blocking && !gpu_only.accepting_generation && gpu_only.accepting_codec == 1 &&
+        gpu_only.reason.find("GPU generation") != std::string::npos, "a CPU-only offer appeared to accept a GPU-only job");
+    args.backend_set = false;
     control.unregister_worker(offer.instance);
     offer.admission = pool::WorkerAdmission::Accepting;
     offer.capabilities |= pool::capability(pool::Kind::GenerateGpu);
@@ -2312,8 +2588,11 @@ void status_inspection()
         "live status dropped the GPU recovery cause or withdrew accepting CPU work");
     args.pool_broker = "localhost:" + std::to_string(broker.server.endpoint().port);
     auto hostname = inspect();
-    require(!hostname.complete && !hostname.checked && !hostname.issues.empty() && hostname.issues.front().reason.find("numeric") != std::string::npos,
-        "bounded inspection silently used unbounded hostname resolution");
+    require(hostname.complete && hostname.checked && hostname.workers == recovering.workers,
+        "live compute inspection did not authenticate a hostname within its deadline");
+    args.pool_server_name = "wrong-certificate.example";
+    require(!inspect().checked, "hostname inspection lost TLS server name verification");
+    args.pool_server_name.clear();
     {
         StalledPeer peer(tls); args.pool_broker = "127.0.0.1:" + std::to_string(peer.listener.endpoint().port);
         auto const began = Clock::now();
@@ -2335,33 +2614,87 @@ void status_inspection()
         WorkerService service(worker); service.start();
         pool::DiscoveryOptions announcement; announcement.pool_id = member.pool_id; announcement.node_id = member.node_id;
         announcement.name = member.name; announcement.server_name = member.server_name;
-        announcement.interfaces = {"lo"}; announcement.role = "worker"; announcement.endpoint = service.endpoint();
+        announcement.interfaces = {"lo"}; announcement.role = "worker"; announcement.listeners = service.bound_endpoints();
         pool::ComputeDiscovery advertised(announcement);
         require(advertised.status() == "LAN discovery active", "unbrokered worker fixture cannot advertise over loopback multicast");
         pos2gpu::GroupOptions observer; observer.max_ram = uint64_t(64) << 20;
         observer.pool_directory = pool_test::utf8_path(member.directory);
         auto const found = inspect_group_compute(observer, Clock::now() + std::chrono::seconds(3));
         auto const idle = service.status();
-        if (!found.checked || found.status != "compatible-workers-observed" || found.workers != 1)
+        if (!found.checked || found.status != "unavailable" || found.direct_workers != 1)
         {
             std::cerr << "unbrokered inspection: " << found.status << "; " << found.reason << "; discovery=" << found.discovery
                 << "; workers=" << found.workers << "; brokers=" << found.brokers << '\n';
             for (auto const& issue : found.issues) std::cerr << issue.endpoint << ": " << issue.reason << '\n';
         }
-        require(found.checked && found.status == "compatible-workers-observed" && !found.brokers && found.workers == 1 &&
+        require(found.checked && found.status == "unavailable" && !found.brokers && found.workers == 1 &&
+            found.direct_workers == 1 && !found.registered_workers && !found.accepting_generation && !found.accepting_codec &&
             found.worker_resources.size() == 1 && found.worker_resources.front().identity == pool::certificate_identity(member.tls.cert_file) &&
             found.worker_resources.front().host == profile_detail::host_name() &&
             found.worker_resources.front().host_bytes == worker.capacity.host_bytes &&
             found.worker_resources.front().cpus == worker.capacity.cpu_threads &&
             !idle.accepted_tasks && !idle.known_brokers && !idle.active.cpu_threads && !idle.active.slots && !idle.active.host_bytes,
             "unbrokered discovery failed to authenticate hardware scope or started owner/task work");
+        pool::BrokerOptions selected; selected.listen = {"127.0.0.1", 0}; selected.tls = member.tls;
+        RunningBroker registry(selected);
+        settings.broker = pool::endpoint_text(registry.server.endpoint());
+        pool::configure_pool(member, settings);
+        auto observe = [&] { return inspect_group_compute(observer, Clock::now() + std::chrono::seconds(3)); };
+        auto detached = observe();
+        require(detached.complete && detached.blocking && detached.status == "no-workers" && detached.brokers == 1 &&
+            detached.direct_workers == 1 && !detached.registered_workers && !detached.accepting_generation,
+            "a directly observed worker masked an empty selected broker");
+        offer.instance = idle.instance; offer.endpoint = {"127.0.0.1", service.endpoint().port, member.server_name};
+        auto route = registry.server.endpoint(); route.server_name = member.server_name;
+        pool::BrokerClient(route, member.tls).register_worker(offer);
+        auto registered = observe();
+        require(registered.complete && !registered.blocking && registered.workers == 1 && registered.registered_workers == 1 &&
+            registered.direct_workers == 1 && registered.accepting_generation == 1 && registered.accepting_codec == 1,
+            "worker observed directly and through the selected broker did not count as one registered worker");
+        auto primary = pool::create_pool(directory.path / "plotting-host", "additional observer");
+        pool::set_plotting_source(primary, primary, false);
+        auto invitation = directory.path / "observe-additional.invite";
+        pool::invite_pool(member, invitation, "additional plotting host");
+        auto source = pool::join_pool(invitation, primary.directory, pool::JoinMode::AddPool, settings);
+        pool::set_plotting_source(primary, source, true);
+        observer.pool_directory = pool_test::utf8_path(primary.directory);
+        auto additional = observe();
+        require(additional.complete && additional.brokers == 1 && additional.registered_workers == 1 &&
+            additional.direct_workers == 1 && additional.accepting_generation == 1,
+            "inspection lost the selected additional pool's registration or direct worker observation");
+        RunningBroker alternate(selected);
+        auto second_route = alternate.server.endpoint(); second_route.server_name = member.server_name;
+        pool::BrokerClient first(route, member.tls), second(second_route, member.tls);
+        second.register_worker(offer);
+        announcement.role = "broker"; announcement.listeners = alternate.server.bound_endpoints();
+        pool::ComputeDiscovery advertise_broker(announcement);
+        for (bool first_accepts : {false, true})
+        {
+            auto open = pool::WorkerAdmission::Accepting, closed = pool::WorkerAdmission::Paused;
+            first.worker_admission(offer.instance, first_accepts ? open : closed);
+            second.worker_admission(offer.instance, first_accepts ? closed : open);
+            auto mixed = observe();
+            require(mixed.complete && mixed.status == "compatible-workers-observed" && mixed.brokers == 2 &&
+                mixed.workers == 1 && mixed.registered_workers == 1 && mixed.direct_workers == 1 &&
+                mixed.accepting_generation == 1 && mixed.accepting_codec == 1 && mixed.mixed_admission == 1 &&
+                !mixed.paused && mixed.worker_resources.front().admission == "varies by broker",
+                "registration order hid a compatible accepting route or counted the worker twice");
+        }
+        second.unregister_worker(offer.instance);
+        offer.compatibility = "different-generation"; second.register_worker(offer);
+        first.worker_admission(offer.instance, pool::WorkerAdmission::Paused);
+        auto mismatch = observe();
+        require(mismatch.complete && mismatch.status == "admission-closed" && mismatch.blocking && !mismatch.accepting_generation &&
+            mismatch.accepting_codec == 1 && mismatch.incompatible == 1 && mismatch.mixed_admission == 1,
+            "an accepting incompatible route borrowed a generation contract from a paused broker registration");
     }
 }
 } // namespace
 
 int main() try
 {
-    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
+    automatic_pool_growth(true);
+    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); authenticated_cpu_capacity(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
     std::cout << "client retry ownership, bounded cache and absolute task deadlines passed\n";
     return 0;
 }

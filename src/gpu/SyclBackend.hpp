@@ -35,6 +35,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace pos2gpu::sycl_backend {
@@ -50,40 +51,96 @@ namespace pos2gpu::sycl_backend {
 // std::runtime_error as the primary signal.
 // Async errors are also COUNTED, not just logged — see AsyncErrorLog.hpp for
 // why. This is the only place that writes the log.
-inline void async_error_handler(sycl::exception_list exns) noexcept
+inline void async_error_handler(sycl::exception_list exns, std::string_view backend) noexcept
 {
+    // The allocation lock excludes other application mallocs. If the runtime
+    // reports several matching failures we cannot identify the optional one.
+    std::exception_ptr refusal;
+    if (delivering_allocation_refusal) {
+        for (auto const& ep : exns) {
+            try { std::rethrow_exception(ep); }
+            catch (sycl::exception const& e) {
+                if (is_device_allocation_refusal(e, backend)) {
+                    if (refusal) { refusal = nullptr; break; }
+                    refusal = ep;
+                }
+            }
+            catch (...) {}
+        }
+    }
     for (std::exception_ptr const& ep : exns) {
+        if (ep == refusal) continue;
         try { std::rethrow_exception(ep); }
         catch (sycl::exception const& e) {
             std::fprintf(stderr, "[sycl async] %s\n", e.what());
-            record_async_error(e.what());
+            record_async_error(e.what(), backend);
         }
         catch (std::exception const& e) {
             std::fprintf(stderr, "[sycl async] %s\n", e.what());
-            record_async_error(e.what());
+            record_async_error(e.what(), backend);
         }
         catch (...) {
             std::fprintf(stderr, "[sycl async] (unknown exception type)\n");
-            record_async_error("(unknown exception type)");
+            record_async_error("(unknown exception type)", backend);
         }
     }
 }
 
-inline auto queue_error_handler()
+inline char const* backend_name(sycl::backend backend)
 {
-    return [scope = scoped_async_errors()](sycl::exception_list errors) noexcept {
+    switch (backend) {
+        case sycl::backend::cuda: return "cuda";
+        case sycl::backend::hip: return "hip";
+        case sycl::backend::level_zero: return "level_zero";
+        case sycl::backend::ocl: return "opencl";
+        case sycl::backend::omp: return "omp";
+        default: return "?";
+    }
+}
+
+inline auto queue_error_handler(sycl::device const& device)
+{
+    return [scope = capture_async_errors(), backend = backend_name(device.get_backend())](sycl::exception_list errors) noexcept {
         ScopedAsyncErrors bind(scope);
-        async_error_handler(std::move(errors));
+        async_error_handler(std::move(errors), backend);
     };
+}
+
+// Queue destruction dispatches the same errors, including for transient
+// queues used by grouped transfers and explicit sharding.
+struct QueueDeleter {
+    void operator()(sycl::queue* q) const noexcept {
+        std::lock_guard lock(async_dispatch_mutex());
+        delete q;
+    }
+};
+using QueuePtr = std::unique_ptr<sycl::queue, QueueDeleter>;
+
+template<class... Args>
+QueuePtr make_queue(Args&&... args)
+{
+    return QueuePtr(new sycl::queue(std::forward<Args>(args)...));
+}
+
+inline void finish_queue(sycl::queue& q)
+{
+    q.wait();
+    deliver_async_errors(q);
+}
+
+inline void finish_copy(sycl::queue& q, sycl::event& event)
+{
+    event.wait();
+    // AdaptiveCpp's event does not retain the submitting queue's handler.
+    deliver_async_errors(q);
 }
 
 // Per-thread target device id. A worker thread sets this once at startup
 // via set_current_device_id() so that its subsequent queue() call returns
 // a queue bound to the requested device. Sentinel values:
-//   kDefaultGpuId (-1)  : sycl::gpu_selector_v (single-device default,
-//                         pre-multi-GPU zero-config path)
+//   kDefaultGpuId (-1)  : the highest-CU GPU eligible for automatic dispatch
 //   kCpuDeviceId  (-2)  : AdaptiveCpp's OpenMP host device when exercising the
-//                         SYCL kernels with XCHPLOT2_SYCL_CPU_BENCH=1. Normal
+//                         SYCL kernels with --sycl-cpu-test on. Normal
 //                         CPU workers call the native C++ generator.
 //   0..N-1              : explicit GPU index from
 //                         sycl::device::get_devices(gpu)
@@ -123,20 +180,19 @@ inline std::vector<sycl::device> usable_gpu_devices()
     return devs;
 }
 
+bool opencl_memory_probe(sycl::device const& device, size_t& free, size_t& total, bool physical, size_t resident = 0);
+char const* opencl_plotting_error(sycl::device const& device);
+
 // Minimum max_compute_units for a GPU to be eligible for AUTOMATIC dispatch
 // (--devices gpu/all and the zero-config default). An integrated GPU -- an AMD
 // APU's 1-CU Raphael iGPU, say -- sits far below any discrete card (an Arc A310
 // is 6 Xe-cores, an RX 6400 is 12 CUs, the Arc B580 is 160). Auto-dispatching a
 // plot to one crawls, and the tier picker would size buffers against the system
-// RAM the iGPU presents as VRAM. Overridable via XCHPLOT2_MIN_GPU_CUS; an
+// RAM the iGPU presents as VRAM. An
 // explicit --devices <index> bypasses the filter, so such a device stays
 // targetable on purpose.
 inline int min_auto_dispatch_cus()
 {
-    if (char const* e = std::getenv("XCHPLOT2_MIN_GPU_CUS")) {
-        int const v = std::atoi(e);
-        if (v >= 0) return v;
-    }
     return 4;
 }
 
@@ -146,22 +202,9 @@ inline bool is_auto_dispatchable(sycl::device const& d)
     return static_cast<int>(cus) >= min_auto_dispatch_cus();
 }
 
-// Indices into usable_gpu_devices() eligible for automatic dispatch -- the tiny
-// integrated GPUs filtered out. Falls back to EVERY device if the filter would
-// leave nothing, so a box whose only GPU is an iGPU can still plot on it.
-// Callers that expand "gpu"/"all" or pick the default GPU use this; the explicit
-// --devices <index> path indexes usable_gpu_devices() directly, so its indices
-// stay stable and any device stays targetable.
-inline std::vector<int> auto_dispatchable_indices()
-{
-    auto const devs = usable_gpu_devices();
-    std::vector<int> out;
-    for (int i = 0; i < static_cast<int>(devs.size()); ++i)
-        if (is_auto_dispatchable(devs[i])) out.push_back(i);
-    if (out.empty())
-        for (int i = 0; i < static_cast<int>(devs.size()); ++i) out.push_back(i);
-    return out;
-}
+// Visible indices eligible for automatic plotting. Each needs a measured
+// memory budget. Backends for the same known adapter share one worker.
+std::vector<int> auto_dispatchable_indices();
 
 // The single GPU an implicit (zero-config) run should use: the BIGGEST
 // auto-dispatchable one by compute units, ties going to the lowest index.
@@ -179,7 +222,7 @@ inline int default_dispatch_index()
 {
     auto const devs = usable_gpu_devices();
     auto const idx  = auto_dispatchable_indices();
-    if (idx.empty()) return 0;
+    if (idx.empty()) return kDefaultGpuId;
     int      best    = idx.front();
     unsigned best_cu = 0;
     for (int i : idx) {
@@ -195,19 +238,14 @@ inline int default_dispatch_index()
 // lets us defer construction until the thread has had a chance to set
 // its device id.
 //
-// gpu_selector_v ensures the CUDA-backed GPU (or whichever AdaptiveCpp
-// was configured for) is picked over the OpenMP host device. cpu_selector_v
-// bypasses GPU enumeration entirely and lands on AdaptiveCpp's OMP backend
-// (CPU build path, ACPP_TARGETS=omp).
+// The implicit GPU uses the same index as the memory probe. A CPU selector
+// bypasses GPU enumeration and binds the AdaptiveCpp host device.
 //
 // Runs a one-shot dispatch sanity check on first construction (see
 // validate_kernel_dispatch below). If AdaptiveCpp's HIP / CUDA backend
 // on this host produces a no-op kernel stub at JIT/AOT time, the throw
 // surfaces here — at the first GPU work request — instead of much later
 // as a confusing "T1 match produced 0 entries" / streaming-tier error.
-// Set POS2GPU_SKIP_SELFTEST=1 to bypass; useful when you've already
-// validated the device this session and want lower startup overhead
-// across many short-lived processes.
 // Forward-declared type used purely as the SYCL kernel name for the
 // selftest body in SyclBackend.cpp. AdaptiveCpp uses the type identity
 // to key kernel-launcher registration; the class is never defined.
@@ -224,7 +262,8 @@ void validate_kernel_dispatch(sycl::queue& q);
 inline sycl::queue& queue()
 {
     struct QueueOwner {
-        std::unordered_map<int, std::unique_ptr<sycl::queue>> queues;
+        std::unordered_map<int, QueuePtr> queues;
+        QueueOwner() { (void)capture_async_errors(); } // diagnostics outlive queue destruction on this thread
         ~QueueOwner() {
             for (auto const& [id, q] : queues) {
                 if (!q) continue;
@@ -253,7 +292,7 @@ inline sycl::queue& queue()
             // the CUDA backend live, devs.front() is the GPU — so asking for
             // the CPU device silently handed back the GPU, and the whole
             // pipeline ran there while every log line still said "[batch:cpu]".
-            // XCHPLOT2_SYCL_CPU_BENCH=1 reported 8.05 s/plot at k=28 for a
+            // --sycl-cpu-test on reported 8.05 s/plot at k=28 for a
             // "CPU" that was an RTX 4090. A benchmark that can hand you the
             // wrong device is worse than one that refuses to run, so:
             // *never* return a GPU here. Filter for a non-GPU device and throw
@@ -276,29 +315,20 @@ inline sycl::queue& queue()
                     " the OpenMP backend (ACPP_TARGETS must include omp), or"
                     " run with ACPP_VISIBILITY_MASK=omp.");
             }
-            q = std::make_unique<sycl::queue>(*host_dev, queue_error_handler());
-        } else if (id < 0) {
-            // Default GPU: prefer an auto-dispatchable card so a zero-config run
-            // skips a tiny iGPU, but never reject outright -- an iGPU-only box
-            // must still land somewhere. Higher score wins; among peers, more
-            // compute units. (SYCL's gpu_selector_v gives no such guarantee.)
-            auto const default_gpu_scorer = [](sycl::device const& d) -> int {
-                if (!d.is_gpu()) return -1;
-                int const cus = static_cast<int>(
-                    d.get_info<sycl::info::device::max_compute_units>());
-                return (is_auto_dispatchable(d) ? 1000000 : 1) + cus;
-            };
-            q = std::make_unique<sycl::queue>(default_gpu_scorer,
-                                              queue_error_handler());
+            q = make_queue(*host_dev, queue_error_handler(*host_dev));
         } else {
             auto devices = usable_gpu_devices();
-            if (id >= static_cast<int>(devices.size())) {
+            int const chosen = id < 0 ? default_dispatch_index() : id;
+            if (chosen < 0)
+                throw std::runtime_error("no GPU with plotting support and a measured memory budget; see xchplot2 devices -v");
+            if (chosen >= static_cast<int>(devices.size())) {
                 throw std::runtime_error(
-                    "sycl_backend::queue: device id " + std::to_string(id) +
+                    "sycl_backend::queue: device id " + std::to_string(chosen) +
                     " out of range (found " + std::to_string(devices.size()) +
                     " usable GPU device(s))");
             }
-            q = std::make_unique<sycl::queue>(devices[id], queue_error_handler());
+            if (auto reason = opencl_plotting_error(devices[chosen])) throw std::runtime_error(reason);
+            q = make_queue(devices[chosen], queue_error_handler(devices[chosen]));
         }
         validate_kernel_dispatch(*q);
     }
@@ -341,7 +371,7 @@ inline uint32_t* aes_tables_device(sycl::queue& q)
         sT_host[2 * 256 + i] = pos2gpu::aes_tables::T2[i];
         sT_host[3 * 256 + i] = pos2gpu::aes_tables::T3[i];
     }
-    std::shared_ptr<uint32_t> tables(sycl::malloc_device<uint32_t>(4 * 256, q),
+    std::shared_ptr<uint32_t> tables(sycl_backend::malloc_device<uint32_t>(4 * 256, q),
         [context](uint32_t* p) {
             try { if (p) sycl::free(p, context); }
             catch (std::exception const& e) { record_async_error(e.what()); }

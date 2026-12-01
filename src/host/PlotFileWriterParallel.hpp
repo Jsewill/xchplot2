@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "host/PlotOutputTemp.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -25,12 +26,19 @@
 namespace pos2gpu {
 
 struct BatchEntry;
+using PlotVisibleCallback = std::function<void(BatchEntry const&, PublishedPlotFile)>;
 std::array<uint8_t, 32> plot_id_for_group(
-    std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t meta_group);
-// Bounded header/chunk-index validation; checks identity when resuming a batch.
-bool plot_file_matches(std::string const& filename, BatchEntry const& expected);
+    std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection);
+// Bounded header/chunk-index validation. An optional pre-validation file
+// identity lets a resume caller confirm the same plot after its directory sync.
+bool plot_file_matches(std::string const& filename, BatchEntry const& expected,
+    group_grow::file_io::Stat* observed = nullptr);
+// Before admitting a row, an occupied output must have its single-member
+// identity and memo. The writer checks again under the publication lock.
+void check_plot_destination(std::string const& filename, BatchEntry const& expected);
 
-// Writes a single-member .gplot, or a raw-v2 member for assembly. Returns bytes written.
+// Publishes a single-member .gplot, or a raw-v2 member for assembly.
+// Returns the byte count after the data and publication name are durable.
 //
 // `t3_fragments` must already be sorted by proof_fragment (low 2k bits) —
 // matching what GpuPipeline / pos2-chip's CPU plotter produce.
@@ -38,12 +46,15 @@ bool plot_file_matches(std::string const& filename, BatchEntry const& expected);
 // `entry` contains the group identity, derived member ID, parameters, and memo.
 // No upstream types cross this boundary.
 //
-// `thread_count == 0` uses std::thread::hardware_concurrency().
+// `thread_count == 0` uses the shared pool sized from the available logical CPUs.
+// A caller that can abandon this member supplies a cancellation check.
 size_t write_plot_file_parallel(
     std::string const& filename,
     std::span<uint64_t const> t3_fragments,
     BatchEntry const& entry,
-    unsigned thread_count = 0);
+    unsigned thread_count = 0,
+    std::function<void()> const& check_cancelled = {},
+    PlotVisibleCallback const& on_visible = {});
 
 // Construct the shared compression pool NOW, on the calling thread.
 //
@@ -96,7 +107,8 @@ struct VerifyResult {
 };
 
 // Samples quality chains. With full=true, solve and validate a full proof for
-// every returned chain; a chain without a valid full proof throws.
+// every returned chain; a chain without a valid full proof throws. Cancellation
+// returns the results of the fully verified trials so far.
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full = false);
 
 // Check a complete ordinary v2 group's header, payload bounds and canonical

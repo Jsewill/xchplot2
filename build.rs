@@ -12,114 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// Ask `nvidia-smi` for the local GPU's compute capability and return it as
-/// a CMake-style integer (e.g. "89" for an sm_89 RTX 4090, "120" for an
-/// sm_120 RTX 5090). Returns None on any failure — no nvidia-smi, no GPU,
-/// driver issue — so callers can fall back cleanly.
-fn detect_cuda_arch() -> Option<String> {
-    let out = Command::new("nvidia-smi")
+/// Pass the full inventory to the same target policy as standalone CMake.
+fn cuda_capabilities() -> String {
+    Command::new("nvidia-smi")
         .args(["--query-gpu=compute_cap", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = std::str::from_utf8(&out.stdout).ok()?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // If multiple GPUs, just use the first; user can override with
-    // $CUDA_ARCHITECTURES (which accepts CMake's `89;120` multi-arch syntax)
-    // if they need a fat binary.
-    let first = s.lines().next()?.trim();
-    let cap: f32 = first.parse().ok()?;        // "8.9" -> 8.9
-    let arch = (cap * 10.0).round() as u32;    // -> 89
-    Some(arch.to_string())
-}
-
-/// Same probe as `detect_cuda_arch`, but filters out NVIDIA GPUs
-/// below our README-documented minimum compute capability (sm_50,
-/// Maxwell first-gen / GTX 750-class). The floor used to be sm_61 on
-/// the assumption that AdaptiveCpp's `half.hpp` referenced FP16
-/// intrinsics (`__hadd` / `__hsub` / `__hmul` / `__hdiv` / `__hlt` /
-/// `__hgt`) only available on sm_53+ — but those intrinsics are
-/// *implemented* in `cuda_fp16.hpp` via `NV_IF_ELSE_TARGET(NV_PROVIDES_SM_53, …)`
-/// with a fp32 emulation fallback for pre-sm_53 cards. CUDA 12.x
-/// toolkits compile cleanly for sm_50/52/53. The real floor is the
-/// toolkit's own codegen support: CUDA 12.x supports sm_50-90+,
-/// CUDA 13.x dropped sm_50-72 (CMakeLists' nvcc-vs-arch preflight
-/// catches that pairing with a FATAL_ERROR + fix block).
-///
-/// Returns Some(arch) only when nvidia-smi reports a card at or
-/// above our minimum; emits a cargo:warning and returns None
-/// otherwise so callers fall through to the AMD / Intel detection.
-///
-/// Memoized: three call sites want this answer (ACPP_TARGETS, the
-/// XCHPLOT2_BUILD_CUDA selector, and the preflight failure message), and
-/// the uncached version forked nvidia-smi once per call AND re-emitted its
-/// cargo:warnings each time — a host with a sub-sm_50 card printed the same
-/// "below our minimum" paragraph twice.
-fn usable_nvidia_arch() -> Option<String> {
-    static ARCH: OnceLock<Option<String>> = OnceLock::new();
-    ARCH.get_or_init(usable_nvidia_arch_probe).clone()
-}
-
-fn usable_nvidia_arch_probe() -> Option<String> {
-    let arch = match detect_cuda_arch() {
-        Some(a) => a,
-        None => {
-            // nvidia-smi missing or its `--query-gpu=compute_cap` query
-            // failed. Fall back to a sysfs PCI probe so hosts with old
-            // drivers or partial enumeration still get NVIDIA-aware
-            // build flags. We can't know the real compute_cap from
-            // sysfs, so honor $CUDA_ARCHITECTURES if set; otherwise
-            // default to sm_75 (Turing — works on every CUDA toolkit
-            // 12.x or 13.x without the Maxwell/Pascal/Volta drop).
-            if !nvidia_gpu_present() {
-                return None;
-            }
-            let (fallback_arch, source) = match env::var("CUDA_ARCHITECTURES")
-                .ok()
-                .and_then(|s| min_arch(&s))
-            {
-                Some(a) => (a.to_string(), "$CUDA_ARCHITECTURES"),
-                None => ("75".to_string(), "default (Turing)"),
-            };
-            println!(
-                "cargo:warning=xchplot2: nvidia-smi --query-gpu=compute_cap \
-                 failed, but /sys/class/drm reports an NVIDIA GPU (vendor \
-                 0x10de). Falling back to sm_{fallback_arch} ({source}). If \
-                 your card is older or newer, set $CUDA_ARCHITECTURES \
-                 explicitly (e.g. CUDA_ARCHITECTURES=89 for an RTX 4090) \
-                 — autodetect can't read the compute_cap from sysfs alone.");
-            fallback_arch
-        }
-    };
-    let n: u32 = arch.parse().ok()?;
-    if n < 50 {
-        println!(
-            "cargo:warning=xchplot2: nvidia-smi detected sm_{arch} — below our \
-             minimum supported compute capability (sm_50 / Maxwell). CUDA 11.x \
-             was the last toolkit to compile for Kepler (sm_30-37); we don't \
-             support that path. Ignoring NVIDIA for default targeting; if \
-             this card is your only GPU, force the build with \
-             CUDA_ARCHITECTURES={arch} + XCHPLOT2_BUILD_CUDA=ON and an \
-             appropriately-old CUDA toolkit, or fall back to \
-             ACPP_TARGETS=omp for AdaptiveCpp's CPU OpenMP backend.");
-        return None;
-    }
-    if n < 75 && detect_nvcc_major().map(|m| m >= 13).unwrap_or(false) {
-        println!(
-            "cargo:warning=xchplot2: nvidia-smi detected sm_{arch} (Maxwell / \
-             Pascal / Volta) but nvcc is CUDA 13.x, which dropped codegen \
-             for sm_50-72. Ignoring NVIDIA for default targeting; install \
-             CUDA 12.9 (last toolkit with Maxwell-Volta support) and re-run, \
-             or use scripts/build-container.sh which auto-pins the right \
-             base image. CMakeLists' preflight will FATAL_ERROR with the \
-             exact remediation if you force-build anyway.");
-        return None;
-    }
-    Some(arch)
+        .output().ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok()).unwrap_or_default()
 }
 
 /// Canonical CUDA Toolkit install prefixes — the same roots that
@@ -236,23 +134,6 @@ fn detect_nvcc_major() -> Option<u32> {
     None
 }
 
-/// Parse one CMake CUDA_ARCHITECTURES token to its integer arch,
-/// tolerating the `sm_`/`compute_` prefixes Cargo users pass through and
-/// the `-real`/`-virtual` suffixes CMake accepts ("sm_90" / "compute_90"
-/// / "90-virtual" -> 90). None for non-numeric tokens ("native", "all").
-fn arch_num(tok: &str) -> Option<u32> {
-    let t = tok.trim()
-        .trim_start_matches("sm_")
-        .trim_start_matches("compute_");
-    t.split('-').next().unwrap_or(t).parse().ok()
-}
-
-/// Minimum integer arch from a CMake-style CUDA_ARCHITECTURES list
-/// ("61", "61;86", "61;86;120"). None when nothing parses.
-fn min_arch(arch_list: &str) -> Option<u32> {
-    arch_list.split(';').filter_map(arch_num).min()
-}
-
 /// Probe /sys/class/drm for a display-class PCI device with Intel's
 /// vendor ID (0x8086). Used as a heuristic to default
 /// XCHPLOT2_BUILD_CUDA=OFF on Intel hosts, mirroring what rocminfo
@@ -280,13 +161,7 @@ fn detect_intel_gpu() -> bool {
     false
 }
 
-/// Does the host have any NVIDIA GPU? Sysfs PCI vendor-ID probe (0x10de)
-/// — same fallback shape as `amd_gpu_present()`. Used by
-/// `usable_nvidia_arch()` to recover when `nvidia-smi --query-gpu=
-/// compute_cap` fails (older driver, partial enumeration, container
-/// missing nvidia-smi binary, etc.) but the host clearly has an NVIDIA
-/// card. Doesn't tell us the compute_cap; callers fall back to
-/// `$CUDA_ARCHITECTURES` or a sensible default if this returns true.
+/// PCI fallback when nvidia-smi cannot report compute capabilities.
 fn nvidia_gpu_present() -> bool {
     let entries = match std::fs::read_dir("/sys/class/drm") {
         Ok(d) => d,
@@ -358,14 +233,15 @@ fn amd_gpu_present() -> bool {
     false
 }
 
-/// Ask rocminfo for the first AMD GPU architecture. TargetSelection.cmake
-/// applies RDNA1 defaults and the legacy opt-in overrides.
+/// Supply each AMD architecture so TargetSelection.cmake can select a
+/// portable target on mixed-ISA hosts.
 fn detect_amd_gfx() -> Option<String> {
     let out = Command::new("rocminfo").output().ok()?;
     if !out.status.success() { return None; }
     let text = std::str::from_utf8(&out.stdout).ok()?;
-    text.lines().filter_map(|line| line.trim().strip_prefix("Name:"))
-        .map(str::trim).find(|name| name.starts_with("gfx")).map(String::from)
+    let targets: Vec<_> = text.lines().filter_map(|line| line.trim().strip_prefix("Name:"))
+        .map(str::trim).filter(|name| name.starts_with("gfx")).collect();
+    Some(targets.join(";"))
 }
 
 /// Probe whether `cmd` is on PATH and runnable. Used by preflight()
@@ -420,30 +296,10 @@ fn main() {
     let cmake_build  = out_dir.join("cmake-build");
     std::fs::create_dir_all(&cmake_build).expect("create cmake-build dir");
 
-    // Architecture precedence:
-    //   1. $CUDA_ARCHITECTURES if set (lets the user pick or list multiple).
-    //   2. nvidia-smi probe of the build machine's local GPU.
-    //   3. 89 (sm_89, RTX 4090 / Ada Lovelace) as a sensible default for
-    //      machines without nvidia-smi (e.g. CI, headless package builds).
-    //
-    // Reported below rather than here: every CMAKE_CUDA_ARCHITECTURES
-    // consumer in CMakeLists.txt sits inside an `if(XCHPLOT2_BUILD_CUDA)`,
-    // so on an AMD / Intel host this value is inert. Announcing
-    // "building for CUDA arch 89 (fallback (no nvidia-smi))" before we've
-    // decided BUILD_CUDA made a missing nvidia-smi look like the cause of
-    // any later failure, and sent non-NVIDIA users hunting for a driver
-    // they don't need.
-    let (cuda_arch, arch_source) = match env::var("CUDA_ARCHITECTURES") {
-        Ok(v) => (v, "$CUDA_ARCHITECTURES"),
-        Err(_) => match detect_cuda_arch() {
-            Some(v) => (v, "nvidia-smi probe"),
-            None    => ("89".to_string(), "fallback (no nvidia-smi)"),
-        },
-    };
-
-    // Keep platform probes and prerequisite diagnostics here; CMake owns
-    // the target policy shared with standalone builds.
-    let nvidia_gpu = usable_nvidia_arch().is_some();
+    // Cargo accepts a target override for cross-builds. The CMake configure
+    // resolves automatic targets against the selected nvcc, including PTX.
+    let cuda_arch = env::var("CUDA_ARCHITECTURES").ok().filter(|v| !v.is_empty())
+        .or_else(|| env::var("CUDAARCHS").ok().filter(|v| !v.is_empty()));
     let amd_gpu = amd_gpu_present();
     let intel_gpu = detect_intel_gpu();
     let selection = cmake_build.join("target-selection.txt");
@@ -454,12 +310,17 @@ fn main() {
             manifest_dir.join("scripts/build-container.sh").display());
     }
     let mut select = Command::new("cmake");
-    select.arg(format!("-DX2_HAVE_NVIDIA={nvidia_gpu}"))
+    select.arg(format!("-DX2_HAVE_NVIDIA={}", nvidia_gpu_present()))
+        .arg(format!("-DX2_CUDA_CAPABILITIES={}", cuda_capabilities()))
+        .arg(format!("-DX2_NVCC_MAJOR={}", detect_nvcc_major().unwrap_or(0)))
         .arg(format!("-DX2_HAVE_AMD={amd_gpu}"))
         .arg(format!("-DX2_HAVE_INTEL={intel_gpu}"))
         .arg(format!("-DX2_HAVE_NVCC={}", detect_nvcc()))
         .arg(format!("-DX2_AMD_GFX={}", detect_amd_gfx().unwrap_or_default()))
         .arg(format!("-DX2_SELECTION_OUTPUT={}", selection.display()));
+    if let Some(arch) = &cuda_arch {
+        select.arg(format!("-DCMAKE_CUDA_ARCHITECTURES={arch}"));
+    }
     for var in ["ACPP_TARGETS", "XCHPLOT2_BUILD_CUDA"] {
         if let Ok(value) = env::var(var) {
             select.arg(format!("-D{var}={value}"));
@@ -472,8 +333,16 @@ fn main() {
     let mut values = selected.lines();
     let acpp_targets = values.next().expect("AdaptiveCpp target selection").to_string();
     let build_cuda = values.next().expect("CUDA build selection").to_string();
+    let nvidia_gpu = matches!(values.next(), Some("ON" | "true"));
+    let detected_arch = values.next().filter(|value| !value.is_empty());
+    let cuda_arch = cuda_arch.as_deref().or(detected_arch);
     println!("cargo:warning=xchplot2: ACPP_TARGETS={acpp_targets}");
     println!("cargo:warning=xchplot2: XCHPLOT2_BUILD_CUDA={build_cuda}");
+    if build_cuda == "ON" {
+        if let Some(arches) = cuda_arch {
+            println!("cargo:warning=xchplot2: CUDA target architectures: {arches}");
+        }
+    }
 
     // (prose label, matching service in compose.yaml). None = nothing
     // enumerable — headless CI, or a container without /sys/class/drm.
@@ -486,12 +355,6 @@ fn main() {
     } else {
         None
     };
-
-    // Deferred from the arch block above: only meaningful once we know the
-    // CUDA TUs are actually being compiled.
-    if build_cuda == "ON" {
-        println!("cargo:warning=xchplot2: building for CUDA arch {cuda_arch} ({arch_source})");
-    }
 
     // Preflight critical system deps BEFORE configuring dependencies. Cargo
     // install users land here without reading README.md's Build
@@ -522,10 +385,7 @@ fn main() {
                  {install_deps}"
         );
 
-        // Say plainly that this isn't an NVIDIA problem when we've already
-        // routed the build away from CUDA. Without it, the arch line
-        // further up ("fallback (no nvidia-smi)") reads as the cause and
-        // AMD / Intel users go install a driver that changes nothing.
+        // Show which host dependencies the chosen non-NVIDIA backend uses.
         let vendor_note = match vendor {
             Some((label, _)) if label != "NVIDIA" => format!(
                 "None of the above is NVIDIA-specific. This build already selected the \
@@ -581,9 +441,13 @@ fn main() {
             "-B", cmake_build.to_str().unwrap(),
             "-DCMAKE_BUILD_TYPE=Release",
         ])
-        .arg(format!("-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}"))
         .arg(format!("-DACPP_TARGETS={acpp_targets}"))
         .arg(format!("-DXCHPLOT2_BUILD_CUDA={build_cuda}"));
+    if let Some(arch) = cuda_arch {
+        configure.arg(format!("-DCMAKE_CUDA_ARCHITECTURES={arch}"));
+    } else {
+        configure.arg("-UCMAKE_CUDA_ARCHITECTURES");
+    }
     if let Ok(value) = env::var("WITH_LEVEL_ZERO_BACKEND") {
         configure.arg(format!("-DWITH_LEVEL_ZERO_BACKEND={value}"));
     } else {
@@ -905,8 +769,10 @@ fn main() {
 
     // ---- rebuild triggers ----
     for p in &[
-        "src", "tools", "keygen-rs/src", "keygen-rs/Cargo.toml",
+        "src", "tools", "keygen-rs/src", "keygen-rs/include", "keygen-rs/Cargo.toml",
         "keygen-rs/Cargo.lock", "CMakeLists.txt", "cmake", "contrib", "build.rs",
+        "ci/release/adaptivecpp-level-zero-events.patch",
+        "ci/release/adaptivecpp-level-zero-event-lifetime.patch",
     ] {
         println!("cargo:rerun-if-changed={p}");
     }
@@ -932,6 +798,7 @@ fn main() {
     for var in &[
         "CMAKE_BUILD_PARALLEL_LEVEL",
         "CUDA_ARCHITECTURES",
+        "CUDAARCHS",
         "CUDAToolkit_ROOT",
         "PATH",
         "CUDA_PATH",
@@ -942,8 +809,6 @@ fn main() {
         "ROCM_PATH",
         "XCHPLOT2_BUILD_CUDA",
         "WITH_LEVEL_ZERO_BACKEND",
-        "XCHPLOT2_FORCE_GFX_SPOOF",
-        "XCHPLOT2_NO_GFX_SPOOF",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }

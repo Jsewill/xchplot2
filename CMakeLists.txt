@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(pos2-gpu VERSION 0.14.1 LANGUAGES C CXX)
+project(pos2-gpu VERSION 0.15.0 LANGUAGES C CXX)
 include(cmake/BuildVersion.cmake)
 
 if(WIN32)
@@ -71,14 +71,9 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Standalone probes feed the same policy used by Cargo's platform probes.
 execute_process(
     COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits
-    OUTPUT_VARIABLE _xchplot2_cuda_cap
+    OUTPUT_VARIABLE X2_CUDA_CAPABILITIES
     OUTPUT_STRIP_TRAILING_WHITESPACE
-    RESULT_VARIABLE _xchplot2_nvsmi_rc
     ERROR_QUIET)
-set(_xchplot2_have_nvidia FALSE)
-if(_xchplot2_nvsmi_rc EQUAL 0 AND _xchplot2_cuda_cap)
-    set(_xchplot2_have_nvidia TRUE)
-endif()
 
 execute_process(
     COMMAND rocminfo
@@ -87,14 +82,15 @@ execute_process(
     ERROR_QUIET)
 set(_xchplot2_gfx "")
 if(_xchplot2_rocminfo_rc EQUAL 0)
-    string(REGEX MATCH "Name:[ \t]+gfx[0-9a-f]+" _xchplot2_gfx_match "${_xchplot2_rocm_out}")
-    string(REGEX REPLACE "Name:[ \t]+" "" _xchplot2_gfx "${_xchplot2_gfx_match}")
+    string(REGEX MATCHALL "(^|\n)[ \t]*Name:[ \t]+gfx[0-9a-f]+" _xchplot2_gfx "${_xchplot2_rocm_out}")
+    list(TRANSFORM _xchplot2_gfx REPLACE "^[\n \t]*Name:[ \t]+" "")
 endif()
 
 # PCI fallbacks count GPUs even when vendor utilities are unavailable.
 # Skip connector nodes, matching the Cargo probes.
 set(_xchplot2_have_intel FALSE)
 set(_xchplot2_have_amd FALSE)
+set(X2_HAVE_NVIDIA FALSE)
 if(_xchplot2_gfx)
     set(_xchplot2_have_amd TRUE)
 endif()
@@ -108,7 +104,7 @@ foreach(_xchplot2_card IN LISTS _xchplot2_drm_cards)
         file(READ "${_xchplot2_card}/device/vendor" _xchplot2_vid)
         string(STRIP "${_xchplot2_vid}" _xchplot2_vid)
         if(_xchplot2_vid STREQUAL "0x10de")
-            set(_xchplot2_have_nvidia TRUE)
+            set(X2_HAVE_NVIDIA TRUE)
         elseif(_xchplot2_vid STREQUAL "0x1002")
             set(_xchplot2_have_amd TRUE)
         elseif(_xchplot2_vid STREQUAL "0x8086")
@@ -130,16 +126,14 @@ if(_xchplot2_nvcc_probe)
         RESULT_VARIABLE _x2_nvcc_rc OUTPUT_VARIABLE _x2_nvcc_version ERROR_QUIET)
     if(_x2_nvcc_rc EQUAL 0)
         set(X2_HAVE_NVCC TRUE)
+        if(_x2_nvcc_version MATCHES "release ([0-9]+)")
+            set(X2_NVCC_MAJOR "${CMAKE_MATCH_1}")
+        endif()
     endif()
 endif()
-# Unusable NVIDIA hardware must not claim the CUDA path over AMD/Intel.
-if(_xchplot2_cuda_cap MATCHES "^([0-9]+)\\.([0-9]+)")
-    math(EXPR _x2_arch "${CMAKE_MATCH_1} * 10 + ${CMAKE_MATCH_2}")
-    if(_x2_arch LESS 50 OR (_x2_arch LESS 75 AND _x2_nvcc_version MATCHES "release 1[3-9]\\."))
-        set(_xchplot2_have_nvidia FALSE)
-    endif()
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}")
 endif()
-set(X2_HAVE_NVIDIA ${_xchplot2_have_nvidia})
 set(X2_HAVE_AMD ${_xchplot2_have_amd})
 set(X2_HAVE_INTEL ${_xchplot2_have_intel})
 set(X2_AMD_GFX "${_xchplot2_gfx}")
@@ -232,9 +226,8 @@ option(XCHPLOT2_INSTRUMENT_MATCH "Instrument T3 match_all_buckets with clock64 b
 #   1. NVIDIA: stay on "generic" (LLVM SSCP). Empirically a few percent
 #      faster than cuda:sm_XX on our kernels at k=28 — SSCP's runtime
 #      specialization beats the CUDA-AOT path for this workload.
-#   2. AMD:    rocminfo Name: gfxXXXX → hip:gfxXXXX. SSCP's HIP path is
-#      less mature, so AOT-compiling for the actual gfx target is the
-#      safer pick on AMD.
+#   2. AMD: AOT for a single detected ISA, except RDNA1. A mixed set
+#      of AMD architectures and RDNA1 use generic.
 #   3. Fallback: generic (works everywhere; JITs on first use).
 # Override with -DACPP_TARGETS=... on the cmake command line.
 #
@@ -306,7 +299,7 @@ option(XCHPLOT2_FETCH_ADAPTIVECPP "Fall back to FetchContent if AdaptiveCpp not 
 
 # HINTS /opt/adaptivecpp matches scripts/install-deps.sh's default install
 # prefix, and ENV ACPP_PREFIX honours users who installed to a custom
-# location with `ACPP_PREFIX=/elsewhere ./scripts/install-deps.sh`. Without
+# location with `./scripts/install-deps.sh --acpp-prefix /elsewhere`. Without
 # these, find_package wouldn't search /opt (not a standard CMake path), the
 # user would have to remember to `export CMAKE_PREFIX_PATH=/opt/adaptivecpp`
 # between running install-deps.sh and the build (the script can't set env
@@ -476,20 +469,18 @@ if(NOT AdaptiveCpp_FOUND)
             SOURCE_DIR    "${CMAKE_BINARY_DIR}/_deps/adaptivecpp-src"
             BINARY_DIR    "${CMAKE_BINARY_DIR}/_deps/adaptivecpp-build"
         )
-        # Backport the Level Zero event-pool fix before building the runtime.
+        # Use the same patch checks as the dependency installer.
         find_package(Git REQUIRED)
-        file(READ "${adaptivecpp_SOURCE_DIR}/src/runtime/ze/ze_hardware_manager.cpp" _x2_ze_source)
-        if(NOT _x2_ze_source MATCHES "if\\(_num_used_events >= _pool_size\\)")
-            execute_process(COMMAND "${GIT_EXECUTABLE}" apply
-                "${CMAKE_CURRENT_SOURCE_DIR}/ci/release/adaptivecpp-level-zero-events.patch"
-                WORKING_DIRECTORY "${adaptivecpp_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
-        endif()
-        file(READ "${adaptivecpp_SOURCE_DIR}/src/runtime/ze/ze_queue.cpp" _x2_ze_queue_source)
-        if(NOT _x2_ze_queue_source MATCHES "void ze_queue::prepare_submission")
-            execute_process(COMMAND "${GIT_EXECUTABLE}" apply
-                "${CMAKE_CURRENT_SOURCE_DIR}/ci/release/adaptivecpp-level-zero-event-lifetime.patch"
-                WORKING_DIRECTORY "${adaptivecpp_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
-        endif()
+        foreach(_x2_patch IN ITEMS adaptivecpp-level-zero-events.patch adaptivecpp-level-zero-event-lifetime.patch)
+            set(_x2_patch_file "${CMAKE_CURRENT_SOURCE_DIR}/ci/release/${_x2_patch}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_x2_patch_file}")
+            execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_x2_patch_file}"
+                WORKING_DIRECTORY "${adaptivecpp_SOURCE_DIR}" RESULT_VARIABLE _x2_needs_patch ERROR_QUIET)
+            if(_x2_needs_patch)
+                execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${_x2_patch_file}"
+                    WORKING_DIRECTORY "${adaptivecpp_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+            endif()
+        endforeach()
         set(_x2_acpp_prefix "$ENV{ACPP_PREFIX}")
         if(NOT _x2_acpp_prefix)
             set(_x2_acpp_prefix "$ENV{HOME}/.local")
@@ -701,49 +692,26 @@ add_subdirectory("${POS2_CHIP_DIR}/lib/fse" "${CMAKE_BINARY_DIR}/fse" EXCLUDE_FR
 # Keep the upstream checkout intact. Its solver treats a statistical candidate
 # estimate as a hard cap; apply the growing-buffer fix to a build-local copy.
 set(_pos2_solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver")
-foreach(_header Solver.hpp ParallelRadixSort.hpp ProofSolverTimings.hpp)
-    configure_file("${POS2_CHIP_DIR}/src/solve/${_header}"
-                   "${_pos2_solver_dir}/solve/${_header}" COPYONLY)
-endforeach()
 find_package(Git REQUIRED)
-# Keep git apply in the copied header trees. Finding the source repository
-# through a parent directory can silently skip these build-local patch paths.
-# Remove an unused ARM header that collides with NVCC and enable MSVC ARM64 AES.
-# Relative includes require one complete header tree, without mixed originals.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-    file(COPY "${POS2_CHIP_DIR}/src/" DESTINATION "${_pos2_solver_dir}")
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-        "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-        "${GIT_EXECUTABLE}" apply --ignore-space-change
-        "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
-        WORKING_DIRECTORY "${_pos2_solver_dir}" COMMAND_ERROR_IS_FATAL ANY)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch")
-endif()
+include(cmake/PatchedHeaders.cmake)
+xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}"
+    HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
+    ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
+    PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch")
 # CCCL 2.x uses long2 for 64-bit PTX operands; Windows long is only 32 bits.
 # Backport NVIDIA's fix to a build-local header, as with the solver below.
 if(WIN32 AND XCHPLOT2_BUILD_CUDA)
     set(_cccl_header_name "cuda/__ptx/instructions/generated/clusterlaunchcontrol.h")
-    find_file(_cccl_header "${_cccl_header_name}"
+    find_path(_cccl_header_dir "${_cccl_header_name}"
         PATHS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH NO_CACHE)
-    if(_cccl_header)
-        file(READ "${_cccl_header}" _cccl_text)
+    if(_cccl_header_dir)
+        file(READ "${_cccl_header_dir}/${_cccl_header_name}" _cccl_text)
         if(_cccl_text MATCHES "reinterpret_cast<long2")
             message(STATUS "Applying CCCL Windows PTX operand fix")
             set(_cccl_dir "${CMAKE_CURRENT_BINARY_DIR}/cccl-windows")
-            configure_file("${_cccl_header}" "${_cccl_dir}/${_cccl_header_name}" COPYONLY)
-            execute_process(
-                COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-                    "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-                    "${GIT_EXECUTABLE}" apply --ignore-space-change
-                    "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-windows-ptx.patch"
-                WORKING_DIRECTORY "${_cccl_dir}"
-                RESULT_VARIABLE _cccl_patch_result ERROR_VARIABLE _cccl_patch_error)
-            if(NOT _cccl_patch_result EQUAL 0)
-                message(FATAL_ERROR "CCCL Windows PTX patch failed: ${_cccl_patch_error}")
-            endif()
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-windows-ptx.patch")
+            xchplot2_patch_headers("${_cccl_header_dir}" "${_cccl_dir}" HEADERS "${_cccl_header_name}"
+                PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-windows-ptx.patch")
             include_directories(BEFORE "${_cccl_dir}")
             set(_cccl_patch_applied TRUE)
         endif()
@@ -752,46 +720,21 @@ endif()
 if(XCHPLOT2_BUILD_CUDA)
     # CCCL 2.8 omits a macro needed by CUDA 12.9's complete ARM GPU target list.
     set(_cccl_header_name "cuda/std/__cccl/preprocessor.h")
-    find_file(_cccl_arch_header "${_cccl_header_name}"
+    find_path(_cccl_arch_header_dir "${_cccl_header_name}"
         PATHS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH NO_CACHE)
-    if(_cccl_arch_header)
-        file(READ "${_cccl_arch_header}" _cccl_text)
+    if(_cccl_arch_header_dir)
+        file(READ "${_cccl_arch_header_dir}/${_cccl_header_name}" _cccl_text)
         if(_cccl_text MATCHES "#define _CCCL_PP_SPLICE_WITH_IMPL21" AND
            NOT _cccl_text MATCHES "#define _CCCL_PP_SPLICE_WITH_IMPL20")
             message(STATUS "Applying CCCL GPU architecture list fix")
             set(_cccl_dir "${CMAKE_CURRENT_BINARY_DIR}/cccl-arch-list")
-            configure_file("${_cccl_arch_header}" "${_cccl_dir}/${_cccl_header_name}" COPYONLY)
-            execute_process(
-                COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-                    "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-                    "${GIT_EXECUTABLE}" apply --ignore-space-change
-                    "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-arch-list.patch"
-                WORKING_DIRECTORY "${_cccl_dir}"
-                RESULT_VARIABLE _cccl_patch_result ERROR_VARIABLE _cccl_patch_error)
-            if(NOT _cccl_patch_result EQUAL 0)
-                message(FATAL_ERROR "CCCL architecture list patch failed: ${_cccl_patch_error}")
-            endif()
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-arch-list.patch")
+            xchplot2_patch_headers("${_cccl_arch_header_dir}" "${_cccl_dir}" HEADERS "${_cccl_header_name}"
+                PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/contrib/cccl-arch-list.patch")
             include_directories(BEFORE "${_cccl_dir}")
             set(_cccl_arch_patch_applied TRUE)
         endif()
     endif()
 endif()
-foreach(_solver_patch pos2-solver-candidates.patch pos2-solver-thread-limit.patch)
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E env --unset=GIT_DIR --unset=GIT_WORK_TREE
-            "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-            "${GIT_EXECUTABLE}" apply --ignore-space-change "${CMAKE_CURRENT_SOURCE_DIR}/contrib/${_solver_patch}"
-        WORKING_DIRECTORY "${_pos2_solver_dir}"
-        RESULT_VARIABLE _solver_patch_result
-        ERROR_VARIABLE _solver_patch_error)
-    if(NOT _solver_patch_result EQUAL 0)
-        message(FATAL_ERROR "pos2-chip solver patch failed: ${_solver_patch_error}")
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/contrib/${_solver_patch}")
-endforeach()
 add_library(pos2_sha256 STATIC "${POS2_CHIP_DIR}/src/pos/sha/sha256.c")
 add_library(pos2_chip_headers INTERFACE)
 target_include_directories(pos2_chip_headers INTERFACE
@@ -923,8 +866,11 @@ if(WIN32)
     include(CheckCXXSourceCompiles)
     check_cxx_source_compiles("#include <dxcore_interface.h>
         int main() { return int(DXCoreAdapterState::AdapterMemoryUsageBytes); }" XCHPLOT2_DXCORE_MEMORY)
-    if(XCHPLOT2_WINDOWS_HIP_INCLUDE AND XCHPLOT2_DXCORE_MEMORY)
+    if(XCHPLOT2_DXCORE_MEMORY)
         target_sources(pos2_gpu PRIVATE src/host/WindowsHipBudget.cpp)
+        target_compile_definitions(pos2_gpu PRIVATE XCHPLOT2_DXCORE_MEMORY=1)
+    endif()
+    if(XCHPLOT2_WINDOWS_HIP_INCLUDE AND XCHPLOT2_DXCORE_MEMORY)
         # The versioned HIP properties type is used in this host-only source, away from CUDA headers.
         set_source_files_properties(src/host/WindowsHipBudget.cpp PROPERTIES
             INCLUDE_DIRECTORIES "${XCHPLOT2_WINDOWS_HIP_INCLUDE}" COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__=1")
@@ -952,14 +898,8 @@ x2_add_sycl_to_target(TARGET pos2_gpu SOURCES ${POS2_GPU_SYCL_SRC})
 # slower on amdgcn (Xs gen alone was 200 ms / ~25% of wall on RX 6700
 # XT before this fix).
 #
-# An earlier attempt at -O3 was reverted because parity tests appeared
-# to fail with it — but that diagnosis was confounded by an unrelated
-# build-time bug (compose.yaml's silent ACPP_GFX default to gfx1100
-# made every "broken" rebuild produce kernels for the wrong amdgcn
-# ISA, which executed as no-ops regardless of opt level). With
-# ACPP_GFX now enforced via ${VAR:?} in compose.yaml, -O3 should be
-# testable cleanly. Drop to -O2 here if it actually does fail at -O3
-# under correct gfx targeting.
+# Earlier apparent optimization failures were traced to kernels built
+# for the wrong AMD ISA.
 target_compile_options(pos2_gpu PRIVATE
     $<$<CONFIG:Release>:-O3>
     $<$<CONFIG:RelWithDebInfo>:-O2>
@@ -985,6 +925,27 @@ else()
     endif()
 endif()
 target_include_directories(pos2_gpu PRIVATE ${_xchplot2_cuda_include})
+
+# Keep native SDK headers out of the SYCL translation units. Both probes are optional.
+target_sources(pos2_gpu PRIVATE src/gpu/NativeGpuMemory.cpp)
+find_path(XCHPLOT2_MEMORY_CUDA_INCLUDE cuda.h HINTS ${CUDAToolkit_INCLUDE_DIRS} ENV CUDA_PATH
+    PATHS /usr/local/cuda /opt/cuda PATH_SUFFIXES include)
+if(XCHPLOT2_MEMORY_CUDA_INCLUDE)
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${XCHPLOT2_MEMORY_CUDA_INCLUDE}")
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS XCHPLOT2_MEMORY_CUDA=1)
+endif()
+find_path(XCHPLOT2_MEMORY_HIP_INCLUDE hip/hip_runtime_api.h
+    HINTS ${XCHPLOT2_HIP_RUNTIME_H} ${XCHPLOT2_WINDOWS_HIP_INCLUDE} ENV HIP_PATH ENV ROCM_PATH
+    PATHS /opt/rocm PATH_SUFFIXES include)
+if(XCHPLOT2_MEMORY_HIP_INCLUDE)
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${XCHPLOT2_MEMORY_HIP_INCLUDE}")
+    set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS XCHPLOT2_MEMORY_HIP=1 __HIP_PLATFORM_AMD__=1)
+endif()
+
 if(XCHPLOT2_BUILD_CUDA)
     # OBJECT lib doesn't inherit pos2_gpu's PUBLIC includes via
     # $<TARGET_OBJECTS:> (only the .o files travel), so propagate the
@@ -1217,7 +1178,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     pos2_grow_identity(xchplot2_groups "${POS2_CHIP_DIR}" GPU NETWORK)
     target_sources(xchplot2_cli PRIVATE tools/xchplot2/group_options.cpp tools/xchplot2/group_commands.cpp
         tools/xchplot2/compute_broker.cpp tools/xchplot2/compute_worker.cpp tools/xchplot2/compute_commands.cpp
-        tools/xchplot2/compute_membership.cpp tools/xchplot2/compute_status.cpp)
+        tools/xchplot2/compute_membership.cpp tools/xchplot2/compute_status.cpp tools/xchplot2/compute_pairing.cpp)
     if(WIN32)
         target_sources(xchplot2_cli PRIVATE tools/xchplot2/compute_service_windows.cpp)
         target_link_libraries(xchplot2_cli PUBLIC taskschd oleaut32 uuid)
@@ -1233,9 +1194,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
         CONTENT "$<TARGET_FILE:OpenSSL::SSL>\n$<TARGET_FILE:OpenSSL::Crypto>\n")
     include(cmake/GroupTests.cmake)
     pos2_group_tests("${POS2_CHIP_DIR}" "${_pos2_grow_include}")
-    foreach(target pos2_pr118_grow_codec_test pos2_pr118_grow_staging_test
-                   pos2_pr118_grow_external_test pos2_pr118_grow_scratch_test pos2_pr118_grow_inventory_test pos2_pr118_grow_merge_test
-                   pos2_pr118_grow_checkpoint_fixture pos2_pr118_grow_checkpoint_compatibility_test
+    foreach(target ${pos2_group_hash_tests}
                    pos2_pr118_grow_worker_test pos2_pr118_grow_worker_client_test compute_compatibility_test)
         if(TARGET ${target})
             target_link_libraries(${target} PRIVATE pos2_keygen)
@@ -1752,7 +1711,6 @@ add_executable(gpu_ci_info tools/sanity/gpu_ci_info.cpp)
 if(XCHPLOT2_BUILD_CUDA)
     target_sources(gpu_ci_info PRIVATE $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
 endif()
-target_compile_definitions(gpu_ci_info PRIVATE XCHPLOT2_GPU_CI_SYCL=1)
 target_link_libraries(gpu_ci_info PRIVATE pos2_gpu_host)
 set_target_properties(gpu_ci_info PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/sanity")
@@ -1760,6 +1718,7 @@ set_target_properties(gpu_ci_info PROPERTIES
 
 add_executable(sycl_twophase_budget_test tools/parity/sycl_twophase_budget_test.cpp)
 target_include_directories(sycl_twophase_budget_test PRIVATE src)
+target_link_libraries(sycl_twophase_budget_test PRIVATE Threads::Threads)
 x2_add_sycl_to_target(TARGET sycl_twophase_budget_test
                      SOURCES tools/parity/sycl_twophase_budget_test.cpp)
 

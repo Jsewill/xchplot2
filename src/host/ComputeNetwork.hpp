@@ -31,8 +31,7 @@ struct Endpoint
 struct TlsOptions
 {
     std::string ca_file, cert_file, key_file;
-    // Per-operation socket/TLS/frame timeout. OS hostname resolution remains
-    // synchronous; the task deadline cannot interrupt it.
+    // Per-operation timeout, including hostname resolution and TLS setup.
     unsigned timeout_ms = 30000;
     uint32_t max_frame_bytes = 1048576;
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
@@ -42,17 +41,49 @@ struct TlsOptions
     // Evaluate active LAN interfaces on each accept so automatic sharing
     // follows interface changes. Explicit names above are also allowed.
     bool listen_lan = false;
+    void share_on(std::vector<std::string> const& interfaces)
+    {
+        listen_lan = interfaces.empty();
+        listen_interfaces = interfaces;
+        listen_interfaces.push_back("lo");
+    }
     // Saved enrollment enforces local revocation; policies are exchanged when
     // both authenticated peers advertise saved enrollment.
     std::string membership_directory;
     // Diagnostic probes enforce saved membership without learning/persisting
     // peer policies. No policy exchange is negotiated on these channels.
     bool read_only_membership = false;
-    // Opt in on direct generation channels. Older peers keep the original
-    // empty result terminator when TLS does not negotiate the timed protocol.
-    bool generation_timing = false;
+    // Direct task channels negotiate the smaller frame and execution limits.
+    // Broker, diagnostic and enrollment channels use zero.
+    uint32_t worker_task_timeout_ms = 0;
+    // Only an enrolled broker listener may negotiate the isolated enrollment protocol.
+    bool pairing_listener = false;
 };
-// A numeric route avoids the synchronous hostname resolver. Scoped IPv6
+inline constexpr uint32_t max_socket_timeout_ms = 3600000;
+inline constexpr uint32_t max_network_frame_bytes = 67108864;
+inline constexpr uint32_t min_worker_frame_bytes = 4096;
+inline void validate_transport_limits(uint64_t timeout_ms, uint64_t frame_bytes)
+{
+    if (!timeout_ms || timeout_ms > max_socket_timeout_ms)
+        throw std::runtime_error("network socket timeout must be between 1 and 3600000 milliseconds");
+    if (!frame_bytes || frame_bytes > max_network_frame_bytes)
+        throw std::runtime_error("network frame limit must be between 1 and 67108864 bytes");
+}
+// A plotting owner selects the endpoint and its enrollment together. Multiple
+// addresses within a pool can describe alternate routes to the same broker.
+struct OwnerBrokerRoute
+{
+    Endpoint endpoint;
+    TlsOptions tls;
+    std::string instance, pool_id;
+};
+// Leave a share of the overall deadline for each untried route.
+inline auto route_deadline(std::chrono::steady_clock::time_point deadline, size_t remaining)
+{
+    auto const now = std::chrono::steady_clock::now();
+    return remaining <= 1 || now >= deadline ? deadline : now + (deadline - now) / int64_t(remaining);
+}
+// A numeric route avoids a hostname lookup. Scoped IPv6
 // interface suffixes are local routing information and are accepted here.
 bool numeric_host(std::string const&);
 // Network integers are big-endian. Strings and blobs carry bounded lengths;
@@ -97,7 +128,7 @@ private:
 };
 enum class Message : uint16_t
 {
-    Control = 1, Reply = 2, Error = 3, Policy = 4,
+    Control = 1, Reply = 2, Error = 3, Policy = 4, Pairing = 5,
     Work = 16, Result = 17, Data = 18, End = 19, Cancel = 20
 };
 struct Frame { Message type; std::vector<uint8_t> payload; };
@@ -116,6 +147,10 @@ public:
     static Channel connect(Endpoint const&, TlsOptions const&,
                            std::string const& expected_peer = {},
                            std::chrono::steady_clock::time_point connect_deadline = std::chrono::steady_clock::time_point::max());
+    static Channel connect_pairing(Endpoint const&, std::string const& expected_pool, std::chrono::steady_clock::time_point deadline);
+    bool pairing() const;
+    std::string const& pairing_pool() const;
+    std::string const& pairing_authority() const;
     void send(Message, std::span<uint8_t const> payload);
     Frame receive();
     // Run the callback before the first socket wait or before returning a
@@ -141,6 +176,7 @@ public:
     uint32_t ingress_interface() const noexcept;
     std::string local_address() const;
     bool generation_timing() const;
+    uint32_t worker_task_timeout_ms() const;
     std::string const& peer_node_id() const;
     explicit operator bool() const noexcept { return bool(impl_); }
     uint32_t max_frame_bytes() const;
@@ -149,6 +185,8 @@ public:
     static uint64_t memory_bytes(uint32_t max_frame_bytes);
     void close() noexcept;
 private:
+    static Channel connect_impl(Endpoint const&, TlsOptions const&, std::string const& pin,
+        std::chrono::steady_clock::time_point deadline, bool pairing);
     struct Impl;
     explicit Channel(std::unique_ptr<Impl>);
     std::unique_ptr<Impl> impl_;
@@ -164,7 +202,12 @@ public:
     // Polling accept returns an empty channel on timeout, allowing shutdown.
     // Each accepted handshake and each frame has one absolute deadline.
     Channel accept(unsigned poll_ms = 250);
+    bool pending() const;
     Endpoint endpoint() const;
+    // Numeric addresses and the common port for successful binds.
+    std::vector<Endpoint> bound_endpoints() const;
+    // Select a bound, permitted address on the interface used to reach a peer.
+    std::string route_address(Endpoint const& peer, std::chrono::steady_clock::time_point deadline) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -175,7 +218,36 @@ std::string certificate_identity(std::string const& cert_file);
 // listener or connection, for deterministic embedding preflight.
 void validate_tls_credentials(TlsOptions const&);
 std::string certificate_node_id(std::string const& cert_file);
-Endpoint parse_endpoint(std::string const&);
+std::string endpoint_text(Endpoint const&);
+#ifdef _WIN32
+std::string windows_firewall_alias(std::string const& saved_interface);
+#endif
+struct ListenerAddress
+{
+    std::string host, interface_name;
+};
+// Resolve the configured bind for printed firewall rules without opening a
+// listener. A scoped IPv6 address carries its interface separately.
+std::vector<ListenerAddress> listener_addresses(Endpoint const&, std::chrono::steady_clock::time_point deadline);
+inline Endpoint parse_endpoint(std::string const& value)
+{
+    auto require = [](bool ok, char const* message) { if (!ok) throw std::runtime_error(message); };
+    size_t delimiter = value.rfind(':');
+    require(delimiter != std::string::npos && delimiter && delimiter + 1 < value.size() && value.size() - delimiter - 1 <= 5, "endpoint must be HOST:PORT");
+    std::string host = value.substr(0, delimiter);
+    if (host.front() == '[')
+    { require(host.back() == ']', "invalid bracketed endpoint"); host = host.substr(1, host.size() - 2); }
+    else require(host.find(':') == std::string::npos, "IPv6 endpoint must use brackets");
+    uint32_t port = 0;
+    for (size_t i = delimiter + 1; i < value.size(); ++i)
+    {
+        require(value[i] >= '0' && value[i] <= '9', "invalid endpoint port");
+        port = port * 10 + uint32_t(value[i] - '0'); require(port <= UINT16_MAX, "endpoint port out of range");
+    }
+    require(!host.empty() && port, "endpoint requires host and nonzero port");
+    return {std::move(host), uint16_t(port)};
+}
 // Address of the local interface used to reach this peer; sends no data.
-std::string local_address(Endpoint const&, uint32_t* physical_interface = nullptr);
+std::string local_address(Endpoint const&, std::chrono::steady_clock::time_point deadline,
+                          uint32_t* physical_interface = nullptr);
 } // namespace group_grow::pool

@@ -2,7 +2,8 @@
 # Build a SYCL archive inside ci/release/Containerfile.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-llvm=${XCHPLOT2_RELEASE_LLVM:-20}
+llvm=$(llvm-config --version)
+llvm=${llvm%%.*}
 arch=$(uname -m)
 libdir=/usr/lib/"$arch"-linux-gnu
 cuda_host_cxx=/usr/bin/g++
@@ -57,7 +58,7 @@ for package in "${packages[@]}"; do
 done
 printf 'AdaptiveCpp: %s\nLLVM: %s\n' \
     "$(cat /opt/release-licenses/adaptivecpp-revision.txt)" \
-    "$(/usr/lib/llvm-"$llvm"/bin/llvm-config --version)" > "$build_dir/runtime-info.txt"
+    "$(llvm-config --version)" > "$build_dir/runtime-info.txt"
 printf 'AdaptiveCpp CUDA targets: ci/release/adaptivecpp-cuda-llvm20.patch\n' >> "$build_dir/runtime-info.txt"
 dpkg-query -W -f='${Package}: ${Version}\n' "libllvm$llvm" \
     "${packages[@]}" >> "$build_dir/runtime-info.txt"

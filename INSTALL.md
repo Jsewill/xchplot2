@@ -21,9 +21,11 @@ CUDA build, use the [`cuda-only` installation guide](https://github.com/Jsewill/
 
 ## Binary archives
 
-The v0.14.1 release archives predate the grouped plotting and shared-compute
-commands on `main`. Build from source using the [native](#native-install),
-[container](#container) or [Windows](#windows) instructions for those features.
+Grouped plotting, `plan`, `fill` and shared compute are included in the SYCL
+archives starting with 0.15.0. Choose the archive for your operating system
+and CPU architecture. You can also build from `main` using the
+[native Linux](#native-install), [container](#container) or [Windows](#windows)
+instructions.
 
 Download the combined Linux x86-64 or ARM64 `sycl.tar.gz` archive
 and its `.sha256` file from [GitHub Releases](https://github.com/Jsewill/xchplot2/releases).
@@ -52,9 +54,10 @@ and known limitations.
 
 ARM64 includes CUDA (Linux SBSA), HIP, Level Zero, and OpenCL backends.
 OpenCL devices must support SPIR-V, Intel USM or fine-grained system SVM,
-and 64-bit atomics. A bundled backend does not supply a GPU driver: each
-device needs a driver for the host architecture. GPU plotting on ARM64
-remains experimental.
+and 64-bit atomics. Plotting also needs an identifiable adapter with a
+supported free-memory counter. Each device needs a driver for the host
+architecture. GPU plotting on ARM64 remains experimental. See
+[memory requirements](REFERENCE.md#memory-requirements).
 
 The experimental Windows x86-64 `sycl.zip` includes NVIDIA, AMD, and Intel
 backends together. Extract it and run `.\bin\xchplot2.exe devices`; keep the
@@ -64,34 +67,34 @@ runtime DLLs are bundled. No CUDA, HIP/ROCm, or oneAPI SDK installation is neede
 Install the normal graphics driver: NVIDIA 576.57+, AMD Adrenalin with the
 HIP 6 runtime, or Intel's graphics driver with Level Zero support.
 It requires Windows 10 22H2, Windows 11, or Server 2022/2025, an AES/SSSE3/SSE4.1
-CPU, and an ACL-capable filesystem for plots and spill. Ordinary plots support
-NTFS/ReFS; grouped construction requires local NTFS. Windows GPU plotting
+CPU, and a writable destination. If the destination cannot protect a job
+manifest, the application keeps it in the current account's local state.
+Windows GPU plotting
 remains experimental. See [Windows](#windows) for source builds and known
 limitations.
 
 The experimental Windows ARM64 ZIP requires Windows 11 ARM64. It includes
 CUDA 13.4.2 (Turing and newer), Level Zero, and OpenCL, with native ARM64
 runtime libraries and the same plotting features. Each backend requires a
-compatible ARM64 graphics driver. OpenCL has the SPIR-V, USM/SVM, and 64-bit
-atomic requirements described above. AMD's Windows HIP SDK does not supply
+compatible ARM64 graphics driver. OpenCL has the same SPIR-V, USM/SVM, 64-bit
+atomic and live free-memory requirements described above. AMD's Windows HIP SDK does not supply
 an ARM64 runtime, so this archive does not include HIP. GPU plotting remains
 experimental.
 
 Apple Silicon GPU builds are not available. AdaptiveCpp's experimental
 [Metal backend](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md)
-lacks the 64-bit atomics used by the plotting kernels.
+emulates the 64-bit atomics used by the matching kernels. Plot correctness,
+performance and unified-memory budgeting still need testing on Apple Silicon.
 
 `licenses/` contains dependency notices. Releases without binary assets require
 a source build.
 
 ## Container
 
-Easiest path — `scripts/build-container.sh` does host-side GPU
-probing and feeds the right env vars to `compose build`. If you're
-starting from a fresh host, `scripts/install-container-deps.sh`
-installs the engine + GPU passthrough bits first (podman + GPU probe
-+ `nvidia-container-toolkit` / video-render groups, as appropriate;
-no native CUDA / ROCm / LLVM / AdaptiveCpp on the host):
+On a fresh host, `scripts/install-container-deps.sh` installs the engine,
+GPU discovery tools and driver passthrough. `scripts/build-container.sh`
+detects the GPU on the host and passes the target to Compose as build
+arguments. CUDA, ROCm, LLVM and AdaptiveCpp build inside the image.
 
 ```bash
 ./scripts/install-container-deps.sh    # one-time: engine + GPU passthrough
@@ -99,49 +102,54 @@ no native CUDA / ROCm / LLVM / AdaptiveCpp on the host):
 podman compose run --rm cuda plot -k 28 -n 10 -f <farmer-pk> -c <pool-contract> -o /out
 ```
 
-**The script handles a handful of host-side decisions that bare
-`podman compose build` can't:**
+The build helper checks `nvidia-smi`, `rocminfo` and Intel display controllers
+reported by Linux sysfs or `lspci`, in that order. For NVIDIA it includes
+every detected capability from `sm_50` upward and selects CUDA 12.9 when a
+Maxwell, Pascal or Volta target needs it. For AMD it selects the detected ISA for a
+single supported target and uses AdaptiveCpp's generic target for RDNA1
+or a mixture of AMD architectures.
 
-- **Vendor pick** (cuda / rocm / intel / cpu) from nvidia-smi /
-  rocminfo, or `--gpu cpu` to force CPU.
-- **Multi-GPU fat binary** (e.g. `CUDA_ARCH="61;86"` on a
-  1070+3060 rig) — compose alone defaults to a single arch.
-- **Pascal/Volta auto-pin** to `nvidia/cuda:12.9.1-devel-ubuntu24.04`
-  when min arch < 75. CUDA 13 dropped sub-Turing codegen, so a Pascal
-  user without this pin hits a build-time `Unsupported gpu
-  architecture 'compute_61'` error inside the container.
-- **AMD `ACPP_GFX` detection** from rocminfo, including the legacy RDNA1
-  spoof. RDNA1 users should follow [AMD target selection](#amd-target-selection).
-- **`--no-cache`** pass-through to force a clean rebuild after a
-  toolchain bump.
-
-You CAN run `podman compose build` directly — it just means setting
-those env vars yourself. The compose YAML's defaults are conservative
-(CUDA 13.0, sm_89, no AMD target without `ACPP_GFX`), so plain
-`podman compose build cuda` only "just works" on Turing-or-newer
-NVIDIA hosts. Anything else needs the script or the equivalent
-manual env:
-
-[`compose.yaml`](compose.yaml) defines four vendor-specific services
-sharing one [`Containerfile`](Containerfile); the script just runs
-`compose build` against whichever matches your hardware. Override
-manually if you prefer:
+Use explicit build flags to target another machine. Select Docker with
+`--engine docker` or set parallel compilation jobs with `--jobs N`
+(default 2).
+For existing build scripts, replace `ACPP_GFX` with `--amd-target` and
+`CUDA_ARCH` with `--cuda-arch`. Use `--base-devel` and `--base-runtime`
+for custom base images.
 
 ```bash
-# NVIDIA (default sm_89; override via $CUDA_ARCH=120 etc.)
-podman compose build cuda
-
-# AMD ROCm — set $ACPP_GFX from `rocminfo | grep gfx`.
-ACPP_GFX=gfx1031 podman compose build rocm    # Navi 22
-ACPP_GFX=gfx1100 podman compose build rocm    # Navi 31
-
-# Intel Level Zero; see the known limitations in REFERENCE.md.
-podman compose build intel
-
-# CPU-only (no GPU; AdaptiveCpp OpenMP backend).
-# CPU plotting is opt-in; see REFERENCE.md for worker controls.
-podman compose build cpu
+./scripts/build-container.sh --gpu nvidia --cuda-arch '61;86'
+./scripts/build-container.sh --gpu amd --amd-target gfx1031
+./scripts/build-container.sh --gpu intel
+./scripts/build-container.sh --gpu cpu
 ```
+
+For a direct Compose build, the CUDA service defaults to sm_89 and the AMD
+service defaults to generic. Use Compose build arguments for an override.
+
+```bash
+podman compose build --build-arg CUDA_ARCH=120 cuda
+podman compose build --build-arg ACPP_TARGETS=hip:gfx1031 rocm
+```
+
+All four images run the normal CLI as their entrypoint. Pass plotting flags
+after the service name. The Compose services share volumes for configuration,
+pool memberships and migration recovery state. Each project keeps its own
+volumes across runs. To use a host configuration file, mount it and pass
+`--config` with its path inside the container. On Linux, a foreground worker
+can use host networking for LAN discovery and a named volume for enrollment.
+
+```bash
+podman compose run --rm cpu bench --devices cpu --cpu-workers 1 -k 22 -n 1 --keep -o /out
+podman run --rm --network host --hostname "$(hostname)" -v xchplot2-worker:/root/.config/xchplot2 \
+    xchplot2:cpu compute join --offer-backend cpu --lend-when idle
+```
+
+Migration recovery checks the controller's hostname, user, state directory
+and destination mounts. Before preparing a migration, set the service's
+`hostname` to the host's stable name in `compose.override.yaml` and keep
+those mounts at the same paths on subsequent runs. With `podman run`, pass
+`--hostname "$(hostname)"` and mount the controller's state at
+`/root/.local/state/xchplot2`. See [replacing an existing farm](REFERENCE.md#replacing-an-existing-farm).
 
 Plot files land in `./plots/` on the host. The container also bundles
 the parity tests (`sycl_sort_parity`, `sycl_g_x_parity`, etc.) under
@@ -171,22 +179,10 @@ subsequent rebuilds reuse the cached layers. The container uses the host GPU and
 The ROCm container requires the correct GPU target and access to KFD/DRI.
 These notes describe the setup and fallback used on the tested ROCm stack:
 
-1. **`ACPP_GFX` must be set** to your GPU's gfx target. The kernels
-   are AOT-compiled for a specific amdgcn ISA at build time. If the
-   wrong arch is baked in, HIP loads the fatbinary without complaint
-   but the kernels execute as silent no-ops at runtime — sort returns
-   input unchanged, AES match finds zero matches, plots look valid
-   but contain non-canonical proofs that won't qualify against real
-   challenges. `compose.yaml` defaults `ACPP_GFX` to a placeholder
-   string that AdaptiveCpp's HIP backend rejects loudly at build
-   time, so an unset value fails fast with the placeholder visible
-   in the error rather than silently using a default like `gfx1100`.
-   Common values (`rocminfo | grep gfx` to confirm yours):
-
-   - `gfx1030` — RDNA2 Navi 21 (RX 6800 / 6800 XT / 6900 XT)
-   - `gfx1031` — RDNA2 Navi 22 (RX 6700 XT / 6700 / 6800M)
-   - `gfx1100` — RDNA3 Navi 31 (RX 7900 XTX / XT)
-   - `gfx1101` — RDNA3 Navi 32 (RX 7800 XT / 7700 XT)
+1. The build helper reads the target from `rocminfo`. Use
+   `--amd-target gfx1031` to build specifically for Navi 22 or
+   `--amd-target generic` for a portable image. See
+   [AMD target selection](#amd-target-selection).
 
 2. **Permissions for runs.** The compose service relaxes seccomp and adds
    `SYS_ADMIN`. The rootful `--privileged` examples below are a fallback
@@ -197,16 +193,10 @@ These notes describe the setup and fallback used on the tested ROCm stack:
    host→device copy, even though `rocminfo` works fine. Builds don't
    need GPU access and can stay rootless if you prefer.
 
-3. **`sudo` strips environment variables by default**, including
-   the `ACPP_GFX` you set in your shell. So a bare
-   `sudo podman compose build rocm` loses it. Either invoke the
-   build script (it sets the var inside the sudo'd shell where
-   compose can see it) or pass the var through explicitly.
-
 The recommended invocation pair, in order of how short each one is:
 
 ```bash
-# Build (autodetects ACPP_GFX from rocminfo — works under sudo too):
+# Build using host detection:
 sudo ./scripts/build-container.sh
 
 # Run a single test plot at k=22:
@@ -226,13 +216,13 @@ If `sudo` doesn't carry `/opt/rocm/bin` on your distro and the build
 script can't find `rocminfo`, set the target explicitly:
 
 ```bash
-sudo ACPP_GFX=gfx1031 ./scripts/build-container.sh         # explicit, no rocminfo needed
+sudo ./scripts/build-container.sh --gpu amd --amd-target gfx1031
 ```
 
 Or skip the script entirely:
 
 ```bash
-sudo ACPP_GFX=gfx1031 podman compose build rocm
+sudo podman compose build --build-arg ACPP_TARGETS=hip:gfx1031 rocm
 ```
 
 For convenience, drop a wrapper at `~/.local/bin/xchplot2-amd`:
@@ -270,13 +260,19 @@ fallback then builds and installs AdaptiveCpp to `~/.local` (or
 Cargo uses these system dependencies; it does not run
 the system package manager itself.
 
-Use `./scripts/install-deps.sh --gpu nvidia` (or `amd`) to install that vendor's
-toolchain without adding Level Zero for an unused Intel GPU. Automatic setup
-includes detected Intel hardware. `WITH_LEVEL_ZERO_BACKEND=ON` or `OFF` overrides
-that choice for the installer and Cargo's automatic AdaptiveCpp build; direct
-CMake builds accept `-DWITH_LEVEL_ZERO_BACKEND=ON` or `OFF`.
-These settings affect a new AdaptiveCpp build; an existing installation retains
-its compiled backends.
+Use `./scripts/install-deps.sh --gpu nvidia` or `--gpu amd` to select that
+vendor's toolchain. Automatic setup also includes detected Intel hardware.
+Pass `--level-zero on` or `--level-zero off` to the installer to override
+its Intel selection. On NVIDIA systems, `--cuda-root DIR` uses an existing
+toolkit containing `bin/nvcc` and skips CUDA package installation. On native
+Arm64, apt and dnf use NVIDIA's SBSA repository when installing CUDA on a
+supported distribution. Fedora ARM64 needs an existing toolkit or a configured
+repository that supplies `cuda-toolkit`. Jetson users can supply their JetPack toolkit.
+Other build options include
+`--acpp-prefix DIR` and `--acpp-ref REF`. Use `--rebuild-acpp` to apply a new
+selection to an existing installation. Cargo's automatic AdaptiveCpp build
+accepts `WITH_LEVEL_ZERO_BACKEND=ON` or `OFF`. For CMake use
+`-DWITH_LEVEL_ZERO_BACKEND=ON` or `OFF`.
 
 Before building AdaptiveCpp, Cargo, CMake and the installer check that the
 selected LLVM compiler can compile and link C++20 and OpenMP programs. Missing
@@ -350,9 +346,10 @@ NVIDIA documents the removal of pre-Turing code generation in the
 and the new Blackwell targets in the
 [CUDA 12.8 features](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-features-archive/index.html).
 
-On an older toolkit, Cargo can fall back to PTX for its highest supported
-architecture and let the driver JIT it. Use a matching toolkit for native
-code generation.
+When nvcc lacks native code generation for a detected GPU, Cargo and CMake
+can use PTX from the highest compatible architecture that nvcc supports.
+The driver compiles that PTX on the GPU's host. Other supported GPUs in the
+same binary keep their native code.
 
 ## Cargo install
 
@@ -401,21 +398,22 @@ cargo install --git https://github.com/Jsewill/xchplot2 --locked
 The application links the CUDA runtime statically. AdaptiveCpp still needs
 its installed runtime libraries and a compatible GPU driver.
 
-`build.rs` auto-detects the local GPU's compute capability by querying
-`nvidia-smi --query-gpu=compute_cap` and builds for only that
-architecture. That keeps the binary small and the build fast when the
-install and the target GPU are the same machine.
+Cargo and CMake query `nvidia-smi --query-gpu=compute_cap` and target
+every distinct supported capability on the build host. They skip detected
+cards below `sm_50`. CUDA 13 and newer also skip pre-Turing cards. On a
+mixed Maxwell, Pascal or Volta and Turing-or-newer host, use CUDA 12.9 to
+include both generations in one build.
 
 If auto-detection fails (no `nvidia-smi` in `PATH`, or
 `nvidia-smi` can't see a GPU — common when building inside a container
 or on a headless build host that lacks the CUDA driver), the build
-falls back to `sm_89`. Note that arch-detect picks *which CUDA arch* —
-*whether* CUDA TUs build at all is a separate vendor-aware decision
-(see `XCHPLOT2_BUILD_CUDA` in [Environment variables](REFERENCE.md#environment-variables)).
+falls back to `sm_89`. Hosts with a supported NVIDIA card build the CUDA sources by default.
+AMD and Intel hosts skip them. A headless build uses nvcc availability.
+Override this choice with `XCHPLOT2_BUILD_CUDA=ON` or `OFF` for Cargo or
+`-DXCHPLOT2_BUILD_CUDA=ON` or `OFF` for CMake.
 
-If you need to target a GPU that isn't the one doing the build — or if
-you want a single "fat build" binary that covers multiple
-architectures — override with `$CUDA_ARCHITECTURES`:
+For a cross-build, set the target list with `CUDA_ARCHITECTURES` for
+Cargo or `-DCMAKE_CUDA_ARCHITECTURES` for CMake.
 
 ```bash
 # Fat build for Ada (4090) and Blackwell (5090):
@@ -450,20 +448,28 @@ including the W5700 and RX 5700 series):
 
 | Build path | Default AMD target |
 |---|---|
-| Cargo / direct CMake | Share target selection: RDNA1 and mixed-vendor hosts select `generic`; a sole AMD target selects `hip:gfxXXXX`. Explicit `ACPP_TARGETS` (Cargo) or `-DACPP_TARGETS` (CMake) takes precedence. |
-| `scripts/build-container.sh` | Detects `ACPP_GFX`; RDNA1 is still changed to the legacy `gfx1013` AOT spoof. An explicit `ACPP_GFX` is used unchanged. |
-| `podman compose build rocm` | AOT only: requires `ACPP_GFX`, then passes `hip:$ACPP_GFX`. A host `ACPP_TARGETS` value does not override this compose argument. |
+| Cargo / direct CMake | A single detected AMD ISA selects `hip:gfxXXXX`. RDNA1, mixed architectures, mixed vendors and unknown targets use `generic`. Override with `ACPP_TARGETS` (Cargo) or `-DACPP_TARGETS` (CMake). |
+| `scripts/build-container.sh` | Detects the host GPU. RDNA1, mixed AMD targets and unknown AMD targets use `generic`. Use `--gpu amd --amd-target gfx1031` to cross-build. |
+| `podman compose build rocm` | Defaults to `generic`. Use `--build-arg ACPP_TARGETS=hip:gfx1031` for a specific GPU. |
 
-For RDNA1, use the [native installation](#native-install) and the generic
-SSCP path. The legacy spoof produced no-op kernels on a reported W5700 with
-ROCm 6 and AdaptiveCpp 25.10. Avoid that spoof unless it has been validated
-on your GPU and toolchain.
+For NVIDIA cross-builds use `scripts/build-container.sh --gpu nvidia --cuda-arch '61;86'`.
+The helper selects a compatible toolkit for the oldest selected architecture.
 
-Cargo and direct CMake preserve two environment overrides for already validated stacks:
-`XCHPLOT2_FORCE_GFX_SPOOF=1` selects the legacy `gfx1013` spoof;
-`XCHPLOT2_NO_GFX_SPOOF=1` selects the GPU's actual AOT target, which the
-toolchain may reject. An explicit `ACPP_TARGETS` (Cargo) or
-`-DACPP_TARGETS` (CMake) takes precedence.
+### Radeon RX 6700 XT on Linux
+
+The RX 6700 XT (`gfx1031`) is outside AMD's [Linux ROCm 7.1.1 Radeon support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.1.1/docs/compatibility/compatibilityrad/native_linux/native_linux_compatibility.html).
+For ordinary k=28 plotting on this architecture, xchplot2 0.15 uses one
+64 MiB pinned transfer window per GPU worker and pageable writer slots.
+The streaming tiers copy intermediate host tables using the GPU's compute
+units. The worker includes its transfer window in host RAM admission.
+
+Earlier builds can abort on Linux `7.2.15-1-omarchy` when the kernel journal
+reports an `amdgpu` page fault on `SDMA0`. If that fault occurs, prefix the
+plotting command with `HSA_ENABLE_SDMA=0` and verify the resulting file with
+`xchplot2 verify FILE --full`. The setting selects ROCr's kernel copy path
+for that process.
+See the [ROCr transfer setting](https://rocm.docs.amd.com/projects/ROCR-Runtime/en/docs-7.1.1/api-reference/environment_variables.html)
+and the [upstream Radeon driver report](https://github.com/ROCm/rocm-systems/issues/16406).
 
 ## Windows
 
@@ -516,9 +522,12 @@ AdaptiveCpp's CMake launcher expects their GNU-style command line.
 The generic-only Windows CPU JIT requires Visual Studio's static CRT libraries
 at runtime; the packaged application avoids that dependency.
 
-Use an ACL-capable filesystem (NTFS/ReFS) for ordinary plots, manifests and
-spill. Grouped construction and recovery require local NTFS; sparse,
-compressed, encrypted and network-backed group storage is rejected. The
+Choose a writable output volume and use ACL-capable storage for an explicitly
+selected private manifest and spill. On a destination such as exFAT, Windows
+applies the volume's access rules to plot files and keeps private job records
+under `%LOCALAPPDATA%\xchplot2`. Grouped files require reliable identity,
+locking and write-through publication. See the
+[grouped storage limits](REFERENCE.md#grouped-plotting-and-drive-filling). The
 Windows group and background-service ports remain experimental. See the
 [shared-compute reference](REFERENCE.md#shared-compute) for enrollment,
 services and firewall requirements.
@@ -544,10 +553,9 @@ and supplies its missing Windows Level Zero build/install handling.
 LLVM 20 matches HIP SDK 6.4.2's compiler. The package includes compiler
 libraries; the AMD graphics driver supplies the HIP runtime, following
 [AMD's deployment guidance](https://rocm.docs.amd.com/projects/install-on-windows/en/docs-6.4.2/conceptual/deployment-guidelines.html).
-The RX 6700 XT (`gfx1031`) is listed for
+AMD lists the RX 6700 XT (`gfx1031`) for
 [Windows HIP runtime support](https://rocm.docs.amd.com/projects/install-on-windows/en/docs-6.4.2/reference/system-requirements.html).
-Its plotting path still needs hardware qualification. Extra ROCm math
-libraries are not required.
+The HIP runtime and bundled compiler libraries cover xchplot2's AMD dependencies.
 
 Intel uses Level Zero; support depends on the GPU and its graphics driver.
 See [binary release checks](CONTRIBUTING.md#binary-releases) for the developer

@@ -16,7 +16,6 @@
 #include <unordered_map>
 #ifdef _WIN32
 #include "host/WindowsFile.hpp"
-#include <shlobj.h>
 #include <winioctl.h>
 #include <sys/stat.h>
 #ifdef interface
@@ -37,6 +36,13 @@
 namespace group_grow::file_io
 {
 namespace fs = std::filesystem;
+#ifdef __linux__
+// The kernel recognizes exFAT even when the build host has older UAPI headers.
+inline constexpr uint32_t exfat_magic = 0x2011bab0;
+#endif
+// Ordinary plots retain full Windows file IDs. Existing group checkpoints
+// also require identities representable by their persisted 64-bit fields.
+enum class FileUse { group, ordinary, group_plot };
 inline void start_writeback(int fd, uint64_t offset, uint64_t bytes)
 {
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
@@ -51,6 +57,48 @@ inline fs::path native_path(std::string const& path) { return native_path(path.c
 inline fs::path const& native_path(fs::path const& path) { return path; }
 inline std::string path_text(fs::path const& path)
 { auto const text = path.u8string(); return {reinterpret_cast<char const*>(text.data()), text.size()}; }
+inline bool is_absolute_path(fs::path const& path)
+{
+#ifdef _WIN32
+    // MinGW can parse the leading separators of a UNC or verbatim path as
+    // drive-relative. Preserve its native anchor.
+    if (pos2gpu::windows_namespace_path(path)) return true;
+#endif
+    return path.is_absolute();
+}
+// On Windows absolute() can reduce parent traversals before opening any
+// directories. Resolve only the anchor, including for drive-relative names.
+inline fs::path absolute_path(fs::path const& path)
+{
+    if (is_absolute_path(path)) return path;
+    if (path.empty()) return fs::absolute(path);
+    return fs::absolute(path.root_path() / ".").lexically_normal() / path.relative_path();
+}
+// Resolve each parent traversal using the native filesystem rules. Keep
+// subsequent missing output names and links the caller must open no-follow.
+inline fs::path normalized_absolute(fs::path const& path)
+{
+    auto const absolute = absolute_path(path);
+#ifdef _WIN32
+    if (pos2gpu::windows_namespace_path(absolute)) return pos2gpu::full_windows_path(absolute);
+#endif
+    if (std::find(absolute.begin(), absolute.end(), "..") == absolute.end()) return absolute.lexically_normal();
+    auto result = absolute.root_path();
+    for (auto const& component : absolute.relative_path())
+    {
+        result /= component;
+        if (component == "..") result = fs::canonical(result);
+    }
+    return result.lexically_normal();
+}
+inline fs::path resolved_path(fs::path const& path)
+{
+#ifdef _WIN32
+    return pos2gpu::weakly_canonical_storage_path(normalized_absolute(path));
+#else
+    return fs::weakly_canonical(normalized_absolute(path));
+#endif
+}
 #ifdef _WIN32
 inline fs::path native_path(wchar_t const* path) { return fs::path(path); }
 using Offset = int64_t;
@@ -58,7 +106,7 @@ using Count = intptr_t;
 inline constexpr size_t max_transfer = MAXDWORD;
 inline constexpr int read_only = _O_RDONLY, read_write = _O_RDWR, create = _O_CREAT, exclusive = _O_EXCL;
 inline constexpr int directory = 1 << 24, no_follow = 1 << 25, close_on_exec = _O_NOINHERIT;
-inline constexpr int lock_exclusive = 2, lock_nonblocking = 4, keep_size = 1, punch_hole = 2;
+inline constexpr int lock_shared = 1, lock_exclusive = 2, lock_nonblocking = 4, keep_size = 1, punch_hole = 2;
 struct Timestamp { int64_t tv_sec = 0; long tv_nsec = 0; };
 struct Stat
 {
@@ -66,7 +114,21 @@ struct Stat
     int64_t st_size = 0, st_blocks = 0, st_blksize = 0;
     unsigned st_mode = 0;
     Timestamp st_mtim, st_ctim;
+    uint64_t st_ino_high = 0;
+    bool packed_group_inode = false;
 };
+inline uint64_t native_inode_low(Stat const& value)
+{ return value.packed_group_inode ? uint32_t(value.st_ino) : value.st_ino; }
+
+// Group checkpoints store one 64-bit file number. ReFS uses two words, and
+// places directory identifiers in the high word even on a new volume. Only
+// pack IDs whose full native value round-trips, including high-zero values.
+inline bool refs_group_inode(uint64_t low, uint64_t high, uint64_t& inode)
+{
+    if (low > UINT32_MAX || high > UINT32_MAX) return false;
+    inode = (high << 32) | low;
+    return true;
+}
 struct Space { uint64_t f_bsize = 0, f_frsize = 0, f_blocks = 0, f_bavail = 0; };
 struct IoVec { void* iov_base; size_t iov_len; };
 inline bool is_regular(unsigned mode) { return mode == _S_IFREG; }
@@ -76,6 +138,7 @@ inline int failed(DWORD error = ::GetLastError())
     switch (error)
     {
     case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
+    case ERROR_FILENAME_EXCED_RANGE: errno = ENAMETOOLONG; break;
     case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: errno = EEXIST; break;
     case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL: errno = ENOSPC; break;
     case ERROR_ACCESS_DENIED: case ERROR_PRIVILEGE_NOT_HELD: errno = EACCES; break;
@@ -99,8 +162,7 @@ inline bool ntfs(HANDLE file)
     std::wstring final(32768, L'\0');
     DWORD const length = ::GetFinalPathNameByHandleW(file, final.data(), DWORD(final.size()), VOLUME_NAME_DOS);
     if (!length || length >= final.size()) { failed(); return false; }
-    // Recovery identities use NTFS's exact volume serial and file index.
-    // Remote volumes and filesystems with larger IDs have a different model.
+    // Ordinary read-only resume may rely on local NTFS write-through rename.
     if (final.compare(0, 8, L"\\\\?\\UNC\\") == 0) { errno = ENOTSUP; return false; }
     return true;
 }
@@ -112,23 +174,71 @@ inline Timestamp timestamp(LARGE_INTEGER value)
     if (fraction < 0) { --seconds; fraction += ticks; }
     return {seconds, long(fraction * 100)};
 }
-inline int inspect_handle(HANDLE file, Stat* out)
+inline int legacy_file_id(HANDLE file, BY_HANDLE_FILE_INFORMATION const& identity, bool directory, FILE_ID_INFO& result)
+{
+    wchar_t name[32]{};
+    if (!::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, nullptr, name, DWORD(std::size(name))))
+        return failed();
+    std::wstring_view const filesystem(name);
+    // NTFS has a documented 64-bit file index. ReFS requires the full 128-bit ID.
+    if (filesystem != L"NTFS" && filesystem != L"FAT" && filesystem != L"FAT32" && filesystem != L"exFAT")
+    { errno = ENOTSUP; return -1; }
+    uint64_t const index = (uint64_t(identity.nFileIndexHigh) << 32) | identity.nFileIndexLow;
+    if (!index) {
+        if (!directory) { errno = ENOTSUP; return -1; }
+        if (filesystem == L"NTFS") {
+            FILE_NAME_INFO root{};
+            if (!::GetFileInformationByHandleEx(file, FileNameInfo, &root, sizeof(root)) ||
+                root.FileNameLength != sizeof(wchar_t) || root.FileName[0] != L'\\') { errno = ENOTSUP; return -1; }
+        }
+    }
+    result = {};
+    result.VolumeSerialNumber = identity.dwVolumeSerialNumber;
+    std::memcpy(result.FileId.Identifier, &index, sizeof(index));
+    return 0;
+}
+inline int inspect_handle(HANDLE file, Stat* out, FileUse use = FileUse::group,
+                          bool* wide_refs_id = nullptr, bool* legacy_id = nullptr)
 {
     BY_HANDLE_FILE_INFORMATION identity{}; FILE_BASIC_INFO basic{}; FILE_STANDARD_INFO allocation{};
     FILE_ID_INFO native_identity{};
     if (!::GetFileInformationByHandle(file, &identity) ||
         !::GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) ||
-        !::GetFileInformationByHandleEx(file, FileStandardInfo, &allocation, sizeof(allocation)) ||
-        !::GetFileInformationByHandleEx(file, FileIdInfo, &native_identity, sizeof(native_identity))) return failed();
-    if (!ntfs(file)) return -1;
+        !::GetFileInformationByHandleEx(file, FileStandardInfo, &allocation, sizeof(allocation))) return failed();
+    if (!::GetFileInformationByHandleEx(file, FileIdInfo, &native_identity, sizeof(native_identity))) {
+        DWORD const error = ::GetLastError();
+        if (error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION && error != ERROR_INVALID_PARAMETER)
+            return failed(error);
+        if (legacy_file_id(file, identity, allocation.Directory, native_identity)) return -1;
+        if (legacy_id) *legacy_id = true;
+    }
+    uint64_t inode = 0; std::memcpy(&inode, native_identity.FileId.Identifier, sizeof(inode));
+    if (use == FileUse::ordinary)
+    {
+        unsigned const mode = identity.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? 0u : unsigned(allocation.Directory ? _S_IFDIR : _S_IFREG);
+        *out = {native_identity.VolumeSerialNumber, inode, identity.nNumberOfLinks, allocation.EndOfFile.QuadPart,
+            allocation.AllocationSize.QuadPart / 512, 0, mode, timestamp(basic.LastWriteTime), timestamp(basic.ChangeTime)};
+        std::memcpy(&out->st_ino_high, native_identity.FileId.Identifier + sizeof(inode), sizeof(out->st_ino_high));
+        return 0;
+    }
     if (identity.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED))
     { errno = ENOTSUP; return -1; }
-    uint64_t inode = 0; std::memcpy(&inode, native_identity.FileId.Identifier, sizeof(inode));
-    for (size_t index = sizeof(inode); index < sizeof(native_identity.FileId.Identifier); ++index)
-        if (native_identity.FileId.Identifier[index]) { errno = ENOTSUP; return -1; }
+    uint64_t high = 0;
+    std::memcpy(&high, native_identity.FileId.Identifier + sizeof(inode), sizeof(high));
+    if (high || inode > UINT32_MAX) {
+        wchar_t filesystem[32]{};
+        if (!::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, nullptr, filesystem, DWORD(std::size(filesystem))))
+            return failed();
+        if (std::wstring_view(filesystem) == L"ReFS") {
+            if (!refs_group_inode(inode, high, inode)) {
+                if (wide_refs_id) *wide_refs_id = true;
+                errno = EOVERFLOW; return -1;
+            }
+        } else if (high) { errno = EOVERFLOW; return -1; }
+    }
     DWORD sectors = 0, bytes = 0, free = 0, total = 0;
     std::wstring name(32768, L'\0');
-    DWORD const count = ::GetFinalPathNameByHandleW(file, name.data(), DWORD(name.size()), VOLUME_NAME_DOS);
+    DWORD const count = ::GetFinalPathNameByHandleW(file, name.data(), DWORD(name.size()), VOLUME_NAME_DOS | FILE_NAME_OPENED);
     if (!count || count >= name.size()) return failed(); name.resize(count);
     std::wstring volume(32768, L'\0');
     if (!::GetVolumePathNameW(name.c_str(), volume.data(), DWORD(volume.size())) ||
@@ -136,23 +246,43 @@ inline int inspect_handle(HANDLE file, Stat* out)
     *out = {native_identity.VolumeSerialNumber, inode,
         identity.nNumberOfLinks, allocation.EndOfFile.QuadPart, allocation.AllocationSize.QuadPart / 512,
         int64_t(sectors) * bytes, unsigned(allocation.Directory ? _S_IFDIR : _S_IFREG),
-        timestamp(basic.LastWriteTime), timestamp(basic.ChangeTime)};
+        timestamp(basic.LastWriteTime), timestamp(basic.ChangeTime), high, high != 0};
     return 0;
 }
-inline int inspect_fd(int fd, Stat* out) { return inspect_handle(handle(fd), out); }
-template <typename Path> inline int inspect_link(Path const& path, Stat* out)
+inline int inspect_fd(int fd, Stat* out, FileUse use = FileUse::group) { return inspect_handle(handle(fd), out, use); }
+template <typename Path> inline int inspect_link(Path const& path, Stat* out, FileUse use = FileUse::group, bool* wide_refs_id = nullptr)
 {
-    HANDLE file = ::CreateFileW(native_path(path).c_str(), FILE_READ_ATTRIBUTES,
+    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path)).c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (file == INVALID_HANDLE_VALUE) return failed();
-    int const result = inspect_handle(file, out); int const saved = errno; ::CloseHandle(file); errno = saved; return result;
+    int const result = inspect_handle(file, out, use, wide_refs_id); int const saved = errno; ::CloseHandle(file); errno = saved; return result;
+}
+inline void require_group_id_width(bool wide_refs_id, fs::path const& path)
+{
+    if (wide_refs_id) throw std::runtime_error("ReFS file identifier is too wide for grouped recovery at " + path_text(path) +
+        ". Choose another directory or volume for grouped construction. Ordinary single-member plots can use this destination.");
+}
+// Report only the known ReFS encoding limit. The caller still owns every other
+// I/O, missing-file and corruption diagnostic, including the original errno.
+inline void check_named_group_id(fs::path const& path)
+{
+    bool wide_refs_id = false;
+    int const previous = errno;
+    Stat info{}; (void)inspect_link(path, &info, FileUse::group, &wide_refs_id);
+    errno = previous;
+    require_group_id_width(wide_refs_id, path);
+}
+inline void check_group_destination(fs::path const& path)
+{
+    if (path.empty()) return;
+    check_named_group_id(path);
+    if (path.has_parent_path() && path != path.parent_path()) check_named_group_id(path.parent_path());
 }
 template <typename Path> inline int inspect_path(Path const& path, Stat* out) { return inspect_link(path, out); }
 inline int space_handle(HANDLE file, Space* out)
 {
-    if (!ntfs(file)) return -1;
-    std::wstring path(32768, L'\0'); DWORD const count = ::GetFinalPathNameByHandleW(file, path.data(), DWORD(path.size()), VOLUME_NAME_DOS);
+    std::wstring path(32768, L'\0'); DWORD const count = ::GetFinalPathNameByHandleW(file, path.data(), DWORD(path.size()), VOLUME_NAME_DOS | FILE_NAME_OPENED);
     if (!count || count >= path.size()) return failed(); path.resize(count);
     std::wstring volume(32768, L'\0'); DWORD sectors = 0, bytes = 0, available = 0, total = 0;
     ULARGE_INTEGER user_free{}, all{}, free{};
@@ -166,13 +296,13 @@ inline int space_handle(HANDLE file, Space* out)
 inline int space_fd(int fd, Space* out) { return space_handle(handle(fd), out); }
 template <typename Path> inline int space_path(Path const& path, Space* out)
 {
-    HANDLE file = ::CreateFileW(native_path(path).c_str(), FILE_READ_ATTRIBUTES,
+    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path)).c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return failed();
     int const result = space_handle(file, out); int const saved = errno; ::CloseHandle(file); errno = saved; return result;
 }
-template <typename Path> inline int open_file(Path const& path, int flags, unsigned = 0600)
+template <typename Path> inline int open_file(Path const& path, int flags, unsigned = 0600, FileUse use = FileUse::group)
 {
     auto const name = native_path(path); HANDLE file = INVALID_HANDLE_VALUE;
     bool const dir = flags & directory;
@@ -183,17 +313,19 @@ template <typename Path> inline int open_file(Path const& path, int flags, unsig
         if (flags & create)
         {
             // Inspect the existing parent before creating a destination.
-            Stat parent{}; if (inspect_link(name.parent_path().empty() ? fs::path(L".") : name.parent_path(), &parent)) return -1;
-            file = pos2gpu::create_private_file_handle(name, access, flags & exclusive ? CREATE_NEW : OPEN_ALWAYS, attributes);
+            Stat parent{}; if (inspect_link(name.parent_path().empty() ? fs::path(L".") : name.parent_path(), &parent, use)) return -1;
+            file = pos2gpu::create_storage_file_handle(name, access, flags & exclusive ? CREATE_NEW : OPEN_ALWAYS, attributes,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                use == FileUse::group_plot ? pos2gpu::OutputAccess::destination : pos2gpu::OutputAccess::private_record);
         }
-        else file = ::CreateFileW(name.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        else file = ::CreateFileW(pos2gpu::private_storage_path(name).c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, attributes, nullptr);
     }
     catch (std::system_error const& error) { return failed(DWORD(error.code().value())); }
     catch (std::exception const&) { errno = EACCES; return -1; }
     if (file == INVALID_HANDLE_VALUE) return failed();
     Stat value{};
-    if (inspect_handle(file, &value) || is_directory(value.st_mode) != dir)
+    if (inspect_handle(file, &value, use) || !(dir ? is_directory(value.st_mode) : is_regular(value.st_mode)))
     { int const saved = errno; ::CloseHandle(file); errno = saved ? saved : EINVAL; return -1; }
     int const fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(file), _O_BINARY | _O_NOINHERIT | (flags & read_write ? _O_RDWR : _O_RDONLY));
     if (fd < 0) ::CloseHandle(file); return fd;
@@ -206,26 +338,73 @@ inline int close_file(int fd)
       if (found != directory_locks.end()) { ::CloseHandle(found->second); directory_locks.erase(found); } }
     return ::_close(fd);
 }
-inline int lock_file(int fd, int)
+inline DWORD file_range_lock(HANDLE file, int flags)
 {
-    Stat value{}; if (inspect_fd(fd, &value)) return -1;
-    HANDLE file = handle(fd); bool const dir = is_directory(value.st_mode);
-    if (dir)
-    {
-        PWSTR base = nullptr;
-        if (FAILED(::SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &base))) { errno = EACCES; return -1; }
-        fs::path path = fs::path(base) / (L"xchplot2-group-" + std::to_wstring(value.st_dev) + L"-" + std::to_wstring(value.st_ino) + L".lock");
-        ::CoTaskMemFree(base);
-        try { file = pos2gpu::create_private_file_handle(path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, 0, FILE_SHARE_READ | FILE_SHARE_WRITE); }
-        catch (std::system_error const& error) { return failed(DWORD(error.code().value())); }
-        catch (...) { errno = EACCES; return -1; }
-    }
-    // Existing upstream readers never touch this sentinel beyond the allowed
-    // signed file range. Windows byte-range locks are not advisory locks.
+    // Normal readers never access this byte beyond the largest supported plot.
     OVERLAPPED range{}; range.Offset = UINT32_MAX; range.OffsetHigh = INT32_MAX;
-    if (!::LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range))
-    { DWORD const error = ::GetLastError(); if (dir) ::CloseHandle(file); return failed(error); }
-    if (dir) { std::lock_guard lock(locks_mutex); directory_locks.emplace(fd, file); }
+    range.hEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!range.hEvent) return ::GetLastError();
+    BOOL done = flags ? ::LockFileEx(file, LOCKFILE_FAIL_IMMEDIATELY |
+        ((flags & lock_exclusive) ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, 1, 0, &range)
+        : ::UnlockFileEx(file, 0, 1, 0, &range);
+    if (!done && ::GetLastError() == ERROR_IO_PENDING) {
+        DWORD transferred = 0;
+        done = ::GetOverlappedResult(file, &range, &transferred, TRUE);
+    }
+    DWORD const error = done ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(range.hEvent);
+    return error;
+}
+inline int lock_file(int fd, int flags, FileUse use = FileUse::group)
+{
+    HANDLE const file = handle(fd);
+    Stat value{}; bool legacy_id = false;
+    if (inspect_handle(file, &value, use, nullptr, &legacy_id)) return -1;
+    if (is_directory(value.st_mode)) {
+        std::wstring path(32768, L'\0');
+        auto const count = ::GetFinalPathNameByHandleW(file, path.data(), DWORD(path.size()), VOLUME_NAME_DOS | FILE_NAME_OPENED);
+        if (!count || count >= path.size()) return failed();
+        path.resize(count);
+        auto const name = fs::path(path) / L".xchplot2.directory.lock";
+        // Local paths, SMB aliases and different accounts must all reach the
+        // same object. Share modes exclude other holders even on providers
+        // without byte-range locks and keep the sentinel from being replaced.
+        DWORD const sharing = (flags & lock_exclusive) ? 0 : FILE_SHARE_READ;
+        HANDLE const sentinel = ::CreateFileW(name.c_str(), GENERIC_READ, sharing, nullptr, OPEN_ALWAYS,
+            FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (sentinel == INVALID_HANDLE_VALUE) {
+            DWORD const error = ::GetLastError();
+            if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) return failed(error);
+            throw fs::filesystem_error("cannot open the shared plotting lock. Allow each plotting account to open it "
+                "and to create it when missing", name, {int(error), std::system_category()});
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!::GetFileInformationByHandle(sentinel, &info)) {
+            DWORD const error = ::GetLastError(); ::CloseHandle(sentinel); return failed(error);
+        }
+        if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow) {
+            ::CloseHandle(sentinel);
+            throw std::runtime_error("The shared plotting lock must be an empty regular file with a single link: " + path_text(name));
+        }
+        std::lock_guard lock(locks_mutex);
+        if (!directory_locks.emplace(fd, sentinel).second) { ::CloseHandle(sentinel); errno = EBUSY; return -1; }
+        return 0;
+    }
+    DWORD const error = file_range_lock(file, flags);
+    if (error) return failed(error);
+    if (legacy_id) {
+        // Some filters supply a legacy ID and acknowledge every range lock.
+        // A second exclusive lock must conflict with our shared or exclusive lock.
+        DWORD const overlap = file_range_lock(file, lock_exclusive);
+        if (overlap != ERROR_LOCK_VIOLATION && overlap != ERROR_SHARING_VIOLATION) {
+            if (!overlap) (void)file_range_lock(file, 0);
+            (void)file_range_lock(file, 0);
+            if (overlap) return failed(overlap);
+            throw std::runtime_error("This filesystem does not enforce file locks. Use a fresh filename for an ordinary plot "
+                "or choose a destination that supports file locking for grouped construction and replacement.");
+        }
+    }
     return 0;
 }
 inline Count positioned(int fd, void* data, size_t bytes, Offset offset, bool writing)
@@ -260,6 +439,17 @@ inline Count write_file(int fd, void const* data, size_t bytes)
     if (written > 0 && ::_lseeki64(fd, offset + written, SEEK_SET) < 0) return -1;
     return written;
 }
+inline int confirm_truncated_allocation(int fd, Offset bytes)
+{
+    Stat actual{};
+    if (inspect_fd(fd, &actual)) return -1;
+    if (actual.st_size != bytes || actual.st_blksize <= 0 || actual.st_blocks < 0)
+    { errno = EIO; return -1; }
+    uint64_t const unit = uint64_t(actual.st_blksize);
+    uint64_t const clusters = uint64_t(bytes) / unit + (uint64_t(bytes) % unit != 0);
+    if (uint64_t(actual.st_blocks) * 512 > clusters * unit) { errno = ENOTSUP; return -1; }
+    return 0;
+}
 inline int resize_file(int fd, Offset bytes)
 {
     if (bytes < 0) { errno = EINVAL; return -1; }
@@ -272,7 +462,15 @@ inline int resize_file(int fd, Offset bytes)
     if (bytes <= current.EndOfFile.QuadPart)
     {
         FILE_ALLOCATION_INFO allocation{}; allocation.AllocationSize.QuadPart = bytes;
-        if (!::SetFileInformationByHandle(handle(fd), FileAllocationInfo, &allocation, sizeof(allocation))) return failed();
+        if (!::SetFileInformationByHandle(handle(fd), FileAllocationInfo, &allocation, sizeof(allocation)))
+        {
+            DWORD const error = ::GetLastError();
+            if (error != ERROR_INVALID_FUNCTION && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_PARAMETER)
+                return failed(error);
+            // Some volumes release whole clusters when setting EOF alone.
+            // Check the handle before accepting the unsupported allocation request.
+            return confirm_truncated_allocation(fd, bytes);
+        }
     }
     return 0;
 }
@@ -297,9 +495,9 @@ inline int allocate_file(int fd, int mode, Offset offset, Offset bytes)
     if (!mode && current.st_size < end) return resize_file(fd, end);
     return 0;
 }
-inline int flush(int fd)
+inline int flush(int fd, FileUse use = FileUse::group)
 {
-    Stat value{}; if (inspect_fd(fd, &value)) return -1;
+    Stat value{}; if (inspect_fd(fd, &value, use)) return -1;
     // Windows namespace operations below are write-through requests. There
     // is no POSIX directory-fsync emulation or ignored FlushFileBuffers error.
     if (is_directory(value.st_mode)) return 0;
@@ -313,17 +511,22 @@ template <typename Path> inline int rename_file(Path const& from, Path const& to
 }
 template <typename Path> inline int remove_path(Path const& path, bool dir)
 {
-    HANDLE file = ::CreateFileW(native_path(path).c_str(), DELETE | FILE_READ_ATTRIBUTES,
+    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path), dir).c_str(), DELETE | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH | (dir ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
     if (file == INVALID_HANDLE_VALUE) return failed();
     Stat value{}; if (inspect_handle(file, &value) || is_directory(value.st_mode) != dir)
     { int const saved = errno; ::CloseHandle(file); errno = saved ? saved : EINVAL; return -1; }
     struct Disposition { DWORD flags; } disposition{1u | 2u};
-    // FileDispositionInfoEx and POSIX deletion are required, with no weaker
-    // DeleteFile fallback. Closing this handle removes the namespace link.
-    BOOL const deleted = ::SetFileInformationByHandle(file, FILE_INFO_BY_HANDLE_CLASS(21), &disposition, sizeof(disposition));
-    DWORD const error = deleted ? ERROR_SUCCESS : ::GetLastError();
+    // Keep deletion bound to the inspected handle on every provider.
+    BOOL deleted = ::SetFileInformationByHandle(file, FILE_INFO_BY_HANDLE_CLASS(21), &disposition, sizeof(disposition));
+    DWORD error = deleted ? ERROR_SUCCESS : ::GetLastError();
+    if (!deleted && (error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION || error == ERROR_INVALID_PARAMETER)) {
+        // Request deletion on this same checked handle on older providers.
+        FILE_DISPOSITION_INFO classic{}; classic.DeleteFile = TRUE;
+        deleted = ::SetFileInformationByHandle(file, FileDispositionInfo, &classic, sizeof(classic));
+        error = deleted ? ERROR_SUCCESS : ::GetLastError();
+    }
     BOOL const closed = ::CloseHandle(file); if (!deleted) return failed(error); return closed ? 0 : failed();
 }
 template <typename Path> inline int unlink_file(Path const& path) { return remove_path(path, false); }
@@ -358,19 +561,19 @@ using Count = ssize_t;
 inline constexpr size_t max_transfer = SSIZE_MAX;
 inline constexpr int read_only = O_RDONLY, read_write = O_RDWR, create = O_CREAT, exclusive = O_EXCL;
 inline constexpr int directory = O_DIRECTORY, no_follow = O_NOFOLLOW, close_on_exec = O_CLOEXEC;
-inline constexpr int lock_exclusive = LOCK_EX, lock_nonblocking = LOCK_NB;
+inline constexpr int lock_shared = LOCK_SH, lock_exclusive = LOCK_EX, lock_nonblocking = LOCK_NB;
 #ifdef __linux__
 inline constexpr int keep_size = FALLOC_FL_KEEP_SIZE, punch_hole = FALLOC_FL_PUNCH_HOLE;
 #endif
 inline bool is_regular(unsigned mode) { return S_ISREG(mode); }
 inline bool is_directory(unsigned mode) { return S_ISDIR(mode); }
 inline long page_size() { return ::sysconf(_SC_PAGESIZE); }
-template <typename Path> inline int open_file(Path const& path, int flags, unsigned mode = 0600) { return ::open(native_path(path).c_str(), flags, mode); }
+template <typename Path> inline int open_file(Path const& path, int flags, unsigned mode = 0600, FileUse = FileUse::group) { return ::open(native_path(path).c_str(), flags, mode); }
 inline int close_file(int fd) { return ::close(fd); }
-inline int lock_file(int fd, int flags) { return ::flock(fd, flags); }
+inline int lock_file(int fd, int flags, FileUse = FileUse::group) { return ::flock(fd, flags); }
 template <typename Path> inline int inspect_path(Path const& path, Stat* out) { return ::stat(native_path(path).c_str(), out); }
-template <typename Path> inline int inspect_link(Path const& path, Stat* out) { return ::lstat(native_path(path).c_str(), out); }
-inline int inspect_fd(int fd, Stat* out) { return ::fstat(fd, out); }
+template <typename Path> inline int inspect_link(Path const& path, Stat* out, FileUse = FileUse::group) { return ::lstat(native_path(path).c_str(), out); }
+inline int inspect_fd(int fd, Stat* out, FileUse = FileUse::group) { return ::fstat(fd, out); }
 template <typename Path> inline int space_path(Path const& path, Space* out) { return ::statvfs(native_path(path).c_str(), out); }
 inline int space_fd(int fd, Space* out) { return ::fstatvfs(fd, out); }
 inline Count read_at(int fd, void* data, size_t bytes, Offset offset) { return ::pread(fd, data, bytes, offset); }
@@ -378,22 +581,105 @@ inline Count write_at(int fd, void const* data, size_t bytes, Offset offset) { r
 inline Count writev_at(int fd, IoVec const* vectors, int count, Offset offset) { return ::pwritev(fd, vectors, count, offset); }
 inline Count write_file(int fd, void const* data, size_t bytes) { return ::write(fd, data, bytes); }
 inline int resize_file(int fd, Offset bytes) { return ::ftruncate(fd, bytes); }
-inline int flush(int fd) { return ::fsync(fd); }
+inline int flush(int fd, FileUse = FileUse::group)
+{
+    int result;
+    do { result = ::fsync(fd); } while (result && errno == EINTR);
+#ifdef __linux__
+    if (result && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS)) {
+        // Some drivers only implement a filesystem-wide writeback barrier.
+        // Keep I/O and capacity errors from either barrier visible to callers.
+        int const error = errno;
+        Stat info{};
+        if (::fstat(fd, &info)) return -1;
+        if (S_ISREG(info.st_mode) || S_ISDIR(info.st_mode)) {
+            do { result = ::syncfs(fd); } while (result && errno == EINTR);
+            return result;
+        }
+        errno = error;
+    }
+#endif
+    return result;
+}
 #ifdef __linux__
 inline int allocate_file(int fd, int mode, Offset offset, Offset bytes) { return ::fallocate(fd, mode, offset, bytes); }
 #endif
-template <typename Path> inline int rename_file(Path const& from, Path const& to, bool replace = true)
+inline int rename_no_replace_at(int from_directory, char const* from, int to_directory, char const* to)
 {
-    if (replace) return ::rename(native_path(from).c_str(), native_path(to).c_str());
 #ifdef __linux__
-    return ::renameat2(AT_FDCWD, native_path(from).c_str(), AT_FDCWD, native_path(to).c_str(), RENAME_NOREPLACE);
+    return ::renameat2(from_directory, from, to_directory, to, RENAME_NOREPLACE);
+#elif defined(__APPLE__)
+    return ::renameatx_np(from_directory, from, to_directory, to, RENAME_EXCL);
 #else
     errno = ENOTSUP; return -1;
 #endif
+}
+template <typename Path> inline int rename_file(Path const& from, Path const& to, bool replace = true)
+{
+    if (replace) return ::rename(native_path(from).c_str(), native_path(to).c_str());
+    return rename_no_replace_at(AT_FDCWD, native_path(from).c_str(), AT_FDCWD, native_path(to).c_str());
 }
 template <typename Path> inline int unlink_file(Path const& path) { return ::unlink(native_path(path).c_str()); }
 template <typename Path> inline int remove_directory(Path const& path) { return ::rmdir(native_path(path).c_str()); }
 template <typename Path> inline int make_directory(Path const& path, unsigned mode = 0700) { return ::mkdir(native_path(path).c_str(), mode); }
 inline int temp_file(char* pattern) { return ::mkstemp(pattern); }
 #endif
+
+// Only for completed regular files under a disposable private temporary name.
+// A link publishes all bytes atomically even if this filesystem lacks exclusive
+// rename. After interruption the extra temporary name is safe to discard.
+inline int publish_temporary_file(fs::path const& from, fs::path const& to, bool replace = false,
+                                  bool* published = nullptr)
+{
+    int const result = rename_file(from, to, replace);
+    if (!result && published) *published = true;
+#ifndef _WIN32
+    if (result && !replace && (errno == ENOSYS || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EINVAL)) {
+        if (::link(from.c_str(), to.c_str())) return -1;
+        if (published) *published = true;
+        return ::unlink(from.c_str());
+    }
+#endif
+    return result;
+}
+
+inline auto modified_time(Stat const& value)
+{
+#ifdef __APPLE__
+    return value.st_mtimespec;
+#else
+    return value.st_mtim;
+#endif
+}
+inline bool same_file(Stat const& a, Stat const& b)
+{
+#ifdef _WIN32
+    return a.st_dev == b.st_dev && a.st_ino_high == b.st_ino_high && native_inode_low(a) == native_inode_low(b);
+#else
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+#endif
+}
+
+// Own the descriptor through both operations. A failed close can also report
+// delayed I/O errors, and must never be retried on a possibly reused fd.
+inline void sync_and_close(int fd, fs::path const& path, char const* description, FileUse use = FileUse::group)
+{
+    int const sync_error = flush(fd, use) ? errno : 0;
+    int const close_error = close_file(fd) ? errno : 0;
+    if (sync_error) throw fs::filesystem_error(std::string("sync ") + description, path, {sync_error, std::generic_category()});
+    if (close_error) throw fs::filesystem_error(std::string("close ") + description, path, {close_error, std::generic_category()});
+}
+inline void sync_directory(fs::path const& path, char const* description, int traversal = no_follow, Stat* observed = nullptr,
+                           FileUse use = FileUse::group)
+{
+    auto const name = path.empty() ? fs::path(".") : path;
+    int const fd = open_file(name, read_only | directory | close_on_exec | traversal, 0600, use);
+    if (fd < 0) throw fs::filesystem_error(std::string("open ") + description, name, {errno, std::generic_category()});
+    if (observed && inspect_fd(fd, observed, use)) {
+        int const error = errno;
+        close_file(fd);
+        throw fs::filesystem_error(std::string("inspect ") + description, name, {error, std::generic_category()});
+    }
+    sync_and_close(fd, name, description, use);
+}
 } // namespace group_grow::file_io

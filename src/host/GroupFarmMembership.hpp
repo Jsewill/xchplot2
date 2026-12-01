@@ -261,7 +261,7 @@ inline char const* farming_independent_policy_reason()
 inline bool valid_farming_independent_policy_revision(FarmingState const& before, FarmingState const& after)
 {
     if (before.version < 9 || after.version < 9 || after.directories.size() < before.directories.size() ||
-        before.shared_scratch_possible != after.shared_scratch_possible ||
+        before.shared_scratch_possible != after.shared_scratch_possible || before.scratch != after.scratch ||
         before.conservative_storage_topology != after.conservative_storage_topology) return false;
     for (size_t lane = 0; lane < before.directories.size(); ++lane)
     {

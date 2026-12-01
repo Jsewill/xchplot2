@@ -33,9 +33,8 @@ decisions, hardware activity and worker deliveries. From another terminal,
 at any depth. See [drive filling](REFERENCE.md#grouped-plotting-and-drive-filling)
 for recovery and policy changes. [Shared compute](REFERENCE.md#shared-compute)
 lets enrolled machines contribute CPU/GPU capacity to multiple plotting hosts.
-These features are available in `main` source builds; the v0.14.1 release
-archives predate them. Follow the [installation guide](INSTALL.md) to build
-from source.
+These commands are included in `main` source builds and in the SYCL packages
+starting with version 0.15.0.
 
 [Quick start](#quick-start) · [Hardware](#hardware-compatibility) ·
 [Build](#build) · [Commands](#use) · [Performance](#performance) ·
@@ -83,7 +82,7 @@ for CPU-reference comparisons.
 | NVIDIA | Maxwell or newer via CUDA/CUB. Pre-Turing GPUs require a CUDA 12.x build. |
 | AMD | AdaptiveCpp HIP with a compatible ROCm runtime and driver. RDNA1 needs the [target-selection guidance](INSTALL.md#amd-target-selection). |
 | Intel | AdaptiveCpp Level Zero; see the [required settings and limitations](REFERENCE.md#troubleshooting). Use CPU plotting on integrated Intel GPUs for production. |
-| VRAM | Tiny's base k=28 floor is 1,228 MiB free after context creation, including the default 128 MiB buffer. Backend sort scratch can raise it. |
+| VRAM | At k28 and the default strength of 2, Tiny requires at least 1,228 MiB free after context creation, including the default 128 MiB buffer. Higher strengths and backend sort scratch can raise this floor. |
 | Host RAM | Depends on tier and worker count. Lower VRAM tiers generally use more host RAM; see [memory requirements](REFERENCE.md#memory-requirements). |
 | CPU plotting | Opt in with `--devices cpu`, `--devices all`, or `--cpu`; uses xchplot2’s native C++ member generator. |
 | OS | Linux; WSL2 requires support from the GPU vendor. [Native Windows builds](INSTALL.md#windows) are experimental. macOS is unsupported. |
@@ -126,26 +125,45 @@ recover old plots already deleted under the allowance.
 |---|---|
 | [xchplot2 compute](REFERENCE.md#shared-compute) | Set up sharing, offer capacity, or run a dedicated broker |
 
-Run `xchplot2 compute setup` on the plotting host before starting its first
-shared job. You can add a helper while the plotter is running.
+A normal `fill` uses the plotting machine's available CPU, GPU and RAM
+automatically. For a shared job, run `xchplot2 compute create` once on the
+plotting host to start its broker. The plotter generates members locally
+while workers generate other members of the same job.
 
-1. On the pool administrator, run `xchplot2 compute invite helper.invite --name helper`.
-2. Transfer that invitation privately to the helper and run `xchplot2 compute setup helper.invite` there.
-3. Open **Workers** in the dashboard to see when the helper becomes eligible
-   and when it delivers its first validated work. Press `a` in the
-   dashboard to bring up these commands.
+1. On a worker, run `xchplot2 compute join`. Add `--background` to keep
+   lending after closing the terminal and at future logins. Add `--lend-when idle`
+   to wait for low CPU and GPU activity before taking new tasks.
+2. One eligible pool is selected automatically on first use. If several are
+   available, choose with `xchplot2 compute join --tui`, or run
+   `xchplot2 compute discover` and pass `--pool ID`.
+3. Open **Workers** on the plotting host to see the worker's first validated
+   delivery. Run `xchplot2 compute leave` on the worker to finish accepted work
+   and stop lending.
+
+Any machine that can reach an open broker can request membership. To require
+approval, set `xchplot2 compute configure --broker-policy approve` or press
+`a`, then `p`, in the broker's plotting dashboard. A worker can set its own
+minimum with `--join-policy`. The stricter setting wins.
+[Enrollment policies](REFERENCE.md#shared-compute)
+
+A single `fill` can use the local machine and workers from several pools at
+once. On the plotting machine, run `xchplot2 compute plotting add-pool ID`
+for each pool. In the live dashboard, press `a`, then `b`, select a pool and
+press `s` to change its plotting subscription. A local fill can attach its
+first pool at a recoverable boundary when its memory budget permits. Use
+`compute plotting remove-pool ID` to stop assigning new work to that pool.
 
 For one group, one drive or a whole farm, the scheduler aims to finish the
 last requested file as soon as possible. It uses observed generation,
 transfer, encoding and storage times to assign work, and adjusts those
 assignments as workers join, leave or change how much work they can take.
 GPU workers update the plot sizes they can produce as other applications
-take or release video memory. A helper on a slow link can shorten
+take or release video memory. A worker on a slow link can shorten
 a large fill even when a small job would finish before its first member
 arrived. The Overview and final summary show elapsed seconds per newly
 published member. A resumed job counts inherited members separately.
 
-For a temporary helper, `xchplot2 compute worker --join helper.invite` runs
+For a temporary worker, `xchplot2 compute join worker.invite` runs
 in the foreground. For broker discovery, direct addresses and firewall ports,
 see the [network guide](REFERENCE.md#networks-and-dedicated-brokers).
 
@@ -202,7 +220,7 @@ estimates.
 | Guide | Contents |
 |---|---|
 | [Installation](INSTALL.md) | Dependencies, containers, Cargo/CMake, Windows and WSL2 |
-| [Command reference](REFERENCE.md) | All commands, configuration, devices, memory, environment variables, troubleshooting |
+| [Command reference](REFERENCE.md) | All commands, configuration, devices, memory, plotting controls and troubleshooting |
 | [Benchmark results](BENCHMARKS.md) | Dated measurements, methodology, and memory use |
 | [Contributing](CONTRIBUTING.md) | Architecture, local tests, CI, and contribution conventions |
 | [Compatibility and reference tools](contrib/pos2-pr118/README.md) | Upstream compatibility, independent checks, and the experimental reader extension |

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "host/GroupPlotter.hpp"
+#include <filesystem>
+#include <optional>
 
 namespace pos2gpu {
 inline bool is_group_command(std::string_view command)
@@ -34,14 +36,88 @@ inline bool group_path_list_option(std::string_view option)
 {
     return option == "--temp-dirs" || option == "--exclude-destination" || option == "--farm-config";
 }
+struct FarmOptionScope
+{
+    explicit FarmOptionScope(std::string_view command) : status_command(command == "status"),
+        action(command == "pause" || command == "drain" || command == "resume" || command == "retire"),
+        status(status_command) {}
+    bool status_command, action, status, live = false;
+    bool metadata_only = false, assess_jobs = false, calibrate = false, calibration_worker = false, inventory = false;
+
+    void select(std::string_view key)
+    {
+        if (key == "--status" || key == "--no-status") status = status_command || key == "--status";
+        else if (key == "--live" || key == "--no-live") live = key == "--live";
+        else if (key == "--metadata-only" || key == "--no-metadata-only") metadata_only = key == "--metadata-only";
+        else if (key == "--assess-jobs" || key == "--no-assess-jobs") assess_jobs = key == "--assess-jobs";
+        else if (key == "--calibrate" || key == "--no-calibrate") calibrate = key == "--calibrate";
+        else if (key == "--calibration-worker") calibration_worker = true;
+        else if (key == "--inventory" || key == "--no-inventory") inventory = key == "--inventory";
+    }
+    bool inspection() const { return metadata_only || assess_jobs || calibrate || inventory; }
+    // Only active configured mode switches need to reach the parser. Keep
+    // conflicting active switches together so it can diagnose the conflict.
+    std::optional<bool> configured_mode(std::string_view key) const
+    {
+        if (key == "--status" || key == "--no-status") return status && key == "--status";
+        if (key == "--metadata-only" || key == "--no-metadata-only") return metadata_only && key == "--metadata-only";
+        if (key == "--assess-jobs" || key == "--no-assess-jobs") return assess_jobs && key == "--assess-jobs";
+        if (key == "--calibrate" || key == "--no-calibrate") return calibrate && key == "--calibrate";
+        if (key == "--inventory" || key == "--no-inventory") return inventory && key == "--inventory";
+        return {};
+    }
+    char const* restriction(std::string_view key) const
+    {
+        if (!status && !action && !inspection()) return nullptr;
+        if (key == "--json" || (!calibration_worker && (key == "--max-host-ram" || key == "-M" || key == "--no-json" ||
+            key == "--quiet" || key == "--no-quiet" || key == "-q" || key == "--verbose" || key == "--no-verbose" || key == "-v")))
+            return nullptr;
+        if (status || action)
+        {
+            if (key == "--timeout-ms" && status && !live) return "--timeout-ms requires status --live";
+            bool const status_input = status && (key == "--status" || key == "--no-status" || key == "--watch" ||
+                key == "--no-watch" || key == "--tui" || key == "--no-tui" || key == "--inspect" || key == "--no-inspect" ||
+                key == "--live" || key == "--no-live" || key == "--timeout-ms" || (live && (key == "--compute" ||
+                key == "--compute-directory" || key == "--compute-broker" || key == "--harvester" || key == "--farm-adapter" ||
+                key == "--chia-root" || key == "--chia-executable")));
+            bool const action_input = action && (key == "--destination" || key == "--policy-only" || key == "--no-policy-only");
+            if (!status_input && !action_input && key != "--from-plan" && key != "-F" && key != "--manifest")
+                return action ? "farm control accepts only one job selector, --destination, --policy-only and display or memory controls" :
+                    "farm status accepts a job selector, display or memory controls, and explicit --live query inputs";
+        }
+        if (inspection())
+        {
+            bool const worker_option = key == "--calibration-worker" || key == "--calibration-samples" ||
+                key == "--calibration-timeout-ms" || key == "--calibration-memory-bytes" || key == "--replot-proof-worker" ||
+                key == "--replot-structure-worker" || key == "--replot-proof-cpus" || key == "--replot-proof-solves";
+            bool const calibration_input = !calibration_worker && (key == "--save-profile" || key == "--harvester" ||
+                key == "--chia-root" || key == "--chia-executable" || key.starts_with("--farming-"));
+            bool const inventory_input = inventory && (key == "--inventory" || key == "--no-inventory" || key == "--save-plan" ||
+                key == "--paths-from" || key == "--paths0-from" || key == "--harvester" || key == "--chia-root" || key == "--chia-executable" ||
+                key == "--discover-farm" || key == "--no-discover-farm" || key == "--farm-config" || key == "--resource-setting" ||
+                key == "--save-profile" || key == "--farm-adapter" || key == "--farm-adapter-timeout-ms");
+            if (!(key == "--metadata-only" || key == "--no-metadata-only" || key == "--assess-jobs" || key == "--no-assess-jobs" ||
+                key == "--calibrate" || key == "--no-calibrate" || (calibrate && (worker_option || calibration_input)) ||
+                inventory_input || (metadata_only && (key == "--from-plan" || key == "-F" || key == "--manifest"))))
+                return "saved metadata, joint assessment and calibration modes accept only their explicit inputs and controls";
+        }
+        return nullptr;
+    }
+};
 GroupOptions parse_group_options(int argc, char** argv, std::string_view command = {});
 GroupOptions group_batch_options(BatchOptions const&, std::vector<std::string> const&);
 int run_group_command(std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started);
 int run_compute_broker(int argc, char** argv);
 int run_compute_worker(int argc, char** argv);
-int run_compute_setup(int argc, char** argv);
+int run_compute_pool_command(int argc, char** argv);
 int run_compute_firewall(int argc, char** argv);
+void change_dashboard_plotting_pool(std::filesystem::path const&, std::string const&, bool,
+    std::stop_token, std::function<void(std::string)> const&);
 int run_compute_membership(int argc, char** argv);
+int run_compute_discover(int argc, char** argv);
+int run_compute_approval(int argc, char** argv);
 int run_compute_status(int argc, char** argv);
-int run_compute_service(int argc, char** argv);
+struct ComputeOutputOptions;
+int set_worker_service(std::filesystem::path const&, bool install, ComputeOutputOptions const&);
+int run_compute_service(int argc, char** argv, bool manage_worker_lifetime = true, bool restart_installed = false);
 } // namespace pos2gpu

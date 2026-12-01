@@ -1,6 +1,7 @@
 // Optional same-file compressed contributions followed by one canonical pack.
 // This trades explicit extra disk workspace for avoiding repeated group rewrites.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupEngine.hpp"
 
 namespace group_grow
@@ -313,10 +314,10 @@ class StagingEngine
     }
     void validate_header(Header const& header) const
     {
-        require(header.magic == PlotGroupFile::MAGIC && header.k >= 18 && header.k <= 28 && !(header.k & 1) &&
-            header.strength >= 2 && header.strength <= 63, "invalid staging group identity");
+        require(header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(header.k, header.strength), "invalid staging group identity");
         if (inspection_limits_) inspection_limits_->check(inspection_memory_bytes(header.k));
-        require(memory_bytes(header.k, config_) <= config_.memory_limit_bytes,
+        if (!inspection_limits_ || inspection_limits_->assess_recovery)
+            require(memory_bytes(header.k, config_) <= config_.memory_limit_bytes,
                 "staging codec/index/windows exceed memory budget");
     }
     uint64_t canonical_bound(uint64_t symbols, uint16_t members) const
@@ -358,36 +359,13 @@ class StagingEngine
         require(leb <= bytes && ans && ans < bytes - leb, "invalid staged ANS bounds");
         return {ans, leb};
     }
-    void reserve(uint64_t bytes)
+    char const* reserve(uint64_t bytes)
     {
         check_path(); require(bytes <= config_.capacity_bytes, "staging workspace exceeds capacity");
 #ifdef __linux__
-        // Like Engine, reject reflinked old extents before overwrite admission.
-        if (size())
-        {
-            alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
-            uint64_t position = 0;
-            while (position < size())
-            {
-                data.fill(0); auto* map = reinterpret_cast<struct fiemap*>(data.data());
-                map->fm_start = position; map->fm_length = size() - position;
-                map->fm_flags = FIEMAP_FLAG_SYNC; map->fm_extent_count = 64;
-                int const status = ::ioctl(fd_, FS_IOC_FIEMAP, map);
-                if (status)
-                {
-                    require(!cow_ && (errno == EOPNOTSUPP || errno == ENOTTY || errno == ENOSYS),
-                        "cannot inspect staging target sharing"); break;
-                }
-                if (!map->fm_mapped_extents) break;
-                auto* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
-                for (uint32_t i = 0; i < map->fm_mapped_extents; ++i)
-                    require(!(extents[i].fe_flags & FIEMAP_EXTENT_SHARED), "shared staging target requires unsharing");
-                auto const& last = extents[map->fm_mapped_extents - 1];
-                uint64_t const next = grow_add(last.fe_logical, last.fe_length);
-                require(next > position, "invalid staging extent map"); position = next;
-                if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
-            }
-        }
+        uint64_t const shared = possible_shared_prefix(fd_, size(),
+            "shared staging target requires unsharing", "cannot inspect staging target sharing");
+        if (shared) cow_ = true;
         // CoW overwrites need additional currently-free blocks even after the
         // file's unwritten extents were reserved. Bound one checkpoint interval.
         if (cow_)
@@ -397,16 +375,19 @@ class StagingEngine
             uint64_t const extra = grow_add(grow_add(std::max<uint64_t>(config_.checkpoint_bytes, sizeof(Header)),
                 grow_add(config_.codec_bytes, config_.window_bytes)), multiply(alignment_, 2));
             uint64_t const growth = bytes > size() ? bytes - size() : 0;
-            uint64_t const needed = grow_add(growth, extra);
-            require(needed / space.f_frsize + (needed % space.f_frsize != 0) <= space.f_bavail,
-                    "staging physical CoW workspace exceeds available space");
+            uint64_t const needed = grow_add(grow_add(growth, shared), extra);
+            if (needed / space.f_frsize + (needed % space.f_frsize != 0) > space.f_bavail)
+                return "staging copy-on-write workspace exceeds available space. Use --construction incremental";
         }
 #endif
 #if defined(__linux__) || defined(_WIN32)
         int status;
         do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
+        if (status && pos2gpu::unsupported_reservation(errno))
+            return "filesystem cannot reserve staged workspace while preserving file length. Use --construction incremental";
         require(!status, "staging physical allocation preflight failed without changing original bytes");
         sync(); grow_failpoint("stage-allocated");
+        return nullptr;
 #else
         throw std::runtime_error("same-file staging requires supported native physical allocation");
 #endif
@@ -572,6 +553,7 @@ public:
     // Only final contribution emission consumes input; sizing and rejected
     // admission keep the full batch available to the caller.
     void consumed(std::function<void(uint64_t)> callback) { consumed_ = std::move(callback); }
+    int& publication_handle() { return fd_; }
     void confirm_identity()
     {
         check_path(); require(size() <= config_.capacity_bytes && identity_.bytes <= config_.capacity_bytes &&
@@ -605,8 +587,7 @@ inline StagingEngine::StagingEngine(std::string path, Config config, bool resume
         alignment_ = std::max({uint64_t(record_bytes), uint64_t(page), uint64_t(info.st_blksize),
             uint64_t(allocation.f_bsize), uint64_t(allocation.f_frsize)});
 #ifdef __linux__
-        struct statfs filesystem{}; require(!::fstatfs(fd_, &filesystem), "cannot inspect staging filesystem");
-        cow_ = unsigned(filesystem.f_type) == 0x9123683eu;
+        cow_ = growth_needs_cow_headroom(fd_);
 #endif
         discover(resume, initial);
     }
@@ -654,7 +635,7 @@ inline ConstructionInspection StagingEngine::inspect(std::string const& path, Co
         construction_build_text(engine.record_.build), !compatible_record(engine.record_), checkpoint_compatibility());
     result.committed_members = engine.committed_member_count(); result.can_append = engine.can_append();
     result.inspection_memory_bytes = inspection_memory_bytes(result.identity.header.k);
-    result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config);
+    if (limits.assess_recovery) result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config);
     result.authority_digest = construction_digest(result, authority, "staged");
     require(construction_stamp(engine.fd_, path) == result.target, "staging target changed during inspection"); return result;
 }
@@ -969,7 +950,7 @@ inline AppendResult StagingEngine::append(Members members)
     uint64_t const end = grow_add(begin, run_bytes), storage = slots_end(aligned(grow_add(end, bound)));
     AppendResult result{storage <= config_.capacity_bytes, false, bound, storage, {}, {}};
     if (!result.accepted) { result.reason = "compressed staging and canonical packing workspace exceed capacity"; return result; }
-    reserve(storage);
+    if (auto const* reason = reserve(storage)) return {false, false, bound, storage, reason, {}};
     if (!active_)
     {
         tail_records_ = false;
@@ -986,10 +967,8 @@ inline AppendResult StagingEngine::append(Members members)
         {
             Header bootstrap = identity_.header; bootstrap.version = construction_version;
             write_value(0, bootstrap); write_at(sizeof(Header), identity_.memo); sync();
-            auto parent = file_io::native_path(path_).parent_path(); if (parent.empty()) parent = ".";
-            int directory = file_io::open_file(parent.c_str(), file_io::read_only | file_io::close_on_exec | file_io::directory);
-            require(directory >= 0, "cannot open staging parent directory"); int status = file_io::flush(directory); file_io::close_file(directory);
-            require(!status, "cannot sync staging parent directory"); grow_failpoint("stage-bootstrap");
+            file_io::sync_directory(file_io::native_path(publication::path(path_)).parent_path(), "staging parent directory", 0);
+            grow_failpoint("stage-bootstrap");
         }
         truncate(storage);
         checkpoint(); active_ = true;

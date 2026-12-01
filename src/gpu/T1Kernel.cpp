@@ -17,9 +17,11 @@
 //             { meta = (x_l << k) | x_r, match_info = pair.r[0] mask k }
 
 #include "host/PoolSizing.hpp"
+#include "host/PlotParameters.hpp"
 
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchDispatch.hpp"
 #include "gpu/T1Kernel.cuh"
 #include "gpu/T1Offsets.cuh"
 
@@ -30,6 +32,7 @@ namespace pos2gpu {
 
 T1MatchParams make_t1_params(int k, int strength)
 {
+    validate_plot_parameters(k, strength);
     T1MatchParams p{};
     p.k                     = k;
     p.strength              = strength;
@@ -49,9 +52,6 @@ struct T1Derived {
     uint32_t num_sections;
     uint32_t num_match_keys;
     uint32_t num_buckets;
-    uint64_t fine_entries;
-    size_t   bucket_bytes;
-    size_t   fine_bytes;
     size_t   temp_needed;
     uint32_t target_mask;
     uint64_t l_count_max;
@@ -66,11 +66,7 @@ T1Derived derive_t1(T1MatchParams const& params)
     d.num_sections    = 1u << params.num_section_bits;
     d.num_match_keys  = 1u << params.num_match_key_bits;
     d.num_buckets     = d.num_sections * d.num_match_keys;
-    uint64_t const fine_count = 1ull << params.fine_bits;
-    d.fine_entries    = uint64_t(d.num_buckets) * fine_count + 1;
-    d.bucket_bytes    = sizeof(uint64_t) * (d.num_buckets + 1);
-    d.fine_bytes      = sizeof(uint64_t) * d.fine_entries;
-    d.temp_needed     = d.bucket_bytes + d.fine_bytes;
+    d.temp_needed     = match_index_bytes(d.num_buckets, params.fine_bits);
     d.target_mask     = (params.num_match_target_bits >= 32)
                           ? 0xFFFFFFFFu
                           : ((1u << params.num_match_target_bits) - 1u);
@@ -92,8 +88,7 @@ void launch_t1_match_prepare(
     sycl::queue& q)
 {
     if (!plot_id_bytes || !temp_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
 
     T1Derived const d = derive_t1(params);
 
@@ -134,8 +129,7 @@ void launch_t1_match_range(
 {
     (void)total;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_sorted_xs || !d_out_meta || !d_out_mi || !d_out_count)
         throw std::invalid_argument("invalid argument to launch wrapper");
@@ -157,18 +151,19 @@ void launch_t1_match_range(
     int const num_test_bits     = params.num_match_key_bits;
     int const num_info_bits     = params.k;
 
-    launch_t1_match_all_buckets(
-        keys, d_sorted_xs,
-        const_cast<uint64_t const*>(d_offsets),
-        const_cast<uint64_t const*>(d_fine_offsets),
-        d.num_match_keys, d.num_buckets,
-        params.k, params.num_section_bits,
-        params.num_match_target_bits, params.fine_bits,
-        extra_rounds_bits, d.target_mask,
-        num_test_bits, num_info_bits,
-        d_out_meta, d_out_mi, d_out_count,
-        capacity, d.l_count_max,
-        bucket_begin, bucket_end, q);
+    for_t1_match_dispatch(bucket_begin, bucket_end, static_cast<uint32_t>(blocks_x_u64),
+        extra_rounds_bits, q.get_device().get_backend() == sycl::backend::level_zero,
+        [&](uint32_t first, uint32_t end, uint32_t left_group, uint32_t groups) {
+            launch_t1_match_all_buckets(
+                keys, d_sorted_xs, d_offsets, d_fine_offsets,
+                d.num_match_keys, d.num_buckets,
+                params.k, params.num_section_bits,
+                params.num_match_target_bits, params.fine_bits,
+                extra_rounds_bits, d.target_mask,
+                num_test_bits, num_info_bits,
+                d_out_meta, d_out_mi, d_out_count, capacity,
+                left_group, groups, first, end, q);
+        });
 }
 
 void launch_t1_match(

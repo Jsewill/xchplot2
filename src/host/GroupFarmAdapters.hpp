@@ -150,9 +150,9 @@ inline void RetirementConfigurationAllowance::authorize(HarvesterAdapterOptions 
 {
     inventory_detail::require(std::find_if(inventory_.roots.begin(), inventory_.roots.end(), [&](auto const& reviewed)
         { return &reviewed == &root; }) != inventory_.roots.end(), "retirement allowance requires a borrowed reviewed source root");
-    auto path = options.root.lexically_normal();
+    inventory_detail::require(options.root.is_absolute(), "retirement allowance requires the explicit local reader root");
+    auto path = file_io::normalized_absolute(options.root);
     if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
-    inventory_detail::require(path.is_absolute(), "retirement allowance requires the explicit local reader root");
     if (auto binding = options.services.find("harvester"); binding != options.services.end())
         inventory_detail::require(binding->second.root == options.root, "retirement allowance source reader binding is inconsistent");
     directories_[stream_state::digest(file_io::path_text(path))].insert(root.path);
@@ -161,7 +161,7 @@ inline void RetirementConfigurationAllowance::retain(HarvesterAdapterOptions con
 {
     inventory_detail::bounded_text(directory); auto const path = file_io::native_path(directory);
     inventory_detail::require(path.is_absolute() && file_io::path_text(path.lexically_normal()) == directory, "retained target directory must be normalized and absolute");
-    auto root = options.root.lexically_normal();
+    auto root = file_io::normalized_absolute(options.root);
     if (root != root.root_path() && root.filename().empty()) root = root.parent_path();
     retained_[stream_state::digest(file_io::path_text(root))].insert(directory);
     uint64_t bytes = memory_bound(inventory_);
@@ -203,7 +203,7 @@ struct ReplacementExpectation
     InventoryFileIdentity identity;
     std::string group_id, farmer_public_key, pool_public_key, pool_contract_puzzle_hash, network, genesis_challenge;
     std::string target_route, reader_version, reader_identity, network_version, farmer_version, solver_version;
-    uint8_t k = 0, strength = 0, meta_group = 0;
+    uint8_t k = 0, strength = 0, collection = 0;
     uint16_t members = 0;
 };
 struct ReplacementReadiness
@@ -212,10 +212,17 @@ struct ReplacementReadiness
     std::string status = "unavailable", reason, version, network, host, captured_at, method;
     InventoryFileIdentity identity;
 };
+// Retirement uses consensus constants from the live node. Saved inventories
+// carry the absolute bounds so an offline plan can describe a future strength.
+struct LiveNetworkProjection : NetworkProjection
+{
+    std::optional<uint8_t> initial_filter_bits;
+    std::vector<uint32_t> filter_reduction_heights;
+};
 struct TargetNetworkReadiness
 {
     bool ready = false, retryable = false;
-    NetworkProjection observed;
+    LiveNetworkProjection observed;
     std::string reason;
 };
 struct TargetServiceExpectation
@@ -237,7 +244,7 @@ struct OtherHarvesterObservation
 struct TargetPrerequisites
 {
     bool ready = false, retryable = false;
-    NetworkProjection observed;
+    LiveNetworkProjection observed;
     std::string reason, pool_mode;
     TargetPoolState pool;
     std::vector<OtherHarvesterObservation> other_harvesters;
@@ -276,11 +283,28 @@ namespace adapter_detail
 {
 using inventory_detail::require;
 using Json = profile_detail::Json;
-inline std::string hex_string(Json const& value, size_t bytes)
+using profile_detail::hex_string;
+using profile_detail::normalize_native_plots;
+// Packed readers can omit these fields. Current RPCs expose both, and the
+// farmer's completed view must establish the exact size of a multi-member replacement.
+inline void require_group_metadata(Json const& row, uint8_t collection, uint16_t members, bool farmer_confirmation = false)
 {
-    auto text = profile_detail::text(value); if (text.starts_with("0x")) text.erase(0, 2);
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-    require(inventory_detail::hex(text, bytes), "native farm adapter returned an invalid public identifier"); return text;
+    auto check = [&](char const* name, uint64_t expected)
+    {
+        if (auto const* value = profile_detail::field(row, name))
+        {
+            auto const reported = profile_detail::integer(*value);
+            if (reported != expected)
+                throw std::runtime_error("reader reported " + std::string(name) + "=" + std::to_string(reported) + " for " +
+                    inventory_detail::string(row, "filename") + ", but the PoS2 header records " + std::to_string(expected) +
+                    ". Refresh the reader's plot cache. For Chia, stop the harvester, "
+                    "move cache/plot_manager_v2.dat aside under its Chia root if present and restart it. After plot sync, "
+                    "confirm group_size and meta_group in harvester get_plots and farmer get_harvesters");
+        }
+    };
+    check("collection", collection); check("meta_group", collection); check("group_size", members);
+    require(!farmer_confirmation || members == 1 || profile_detail::field(row, "group_size"),
+        "connected farmer lacks exact multi-member group metadata; this replacement is unsupported");
 }
 // Canonical bounded public RPC projection, including loaded population and
 // failure lists. Retain only its digest between the phase's capture/final fence.
@@ -337,9 +361,9 @@ inline std::string implementation_identity(std::filesystem::path const& path, In
         "native farm executable changed while fingerprinting");
     std::array<uint8_t, 32> digest{}; sha256_sum(&hash, digest.data()); return group_tools::hex(digest);
 }
-// This is optional retirement compatibility, not the configuration parser
-// used to admit RPC. Accept only conventional block YAML, with bounded aliases
-// to already completed nodes. Unsupported syntax keeps the strict byte identity.
+// Directory discovery and optional retirement compatibility accept conventional
+// Chia block YAML, with bounded aliases to already completed nodes. Unsupported
+// syntax keeps retirement tied to the strict byte identity.
 struct RetirementConfig
 { std::string identity; std::vector<std::string> directories; };
 class RetirementConfigReader
@@ -350,7 +374,7 @@ class RetirementConfigReader
         std::map<std::string, std::shared_ptr<Node>> fields;
         std::vector<std::shared_ptr<Node>> items;
     };
-    struct Line { size_t indent; std::string text; };
+    struct Line { size_t indent; std::string text; bool adjacent; };
     std::vector<Line> lines_;
     std::map<std::string, std::shared_ptr<Node>> anchors_;
     size_t at_ = 0, nodes_ = 0;
@@ -359,18 +383,38 @@ class RetirementConfigReader
     { require(bytes <= limit_ - std::min(bytes_, limit_), "retirement configuration exceeds its parse grant"); bytes_ += bytes; }
     static std::string_view trim(std::string_view value) { return profile_detail::trim(value); }
     static bool sequence(std::string_view value) { return value == "-" || value.starts_with("- "); }
-    static size_t colon(std::string_view value)
+    static size_t delimiter(std::string_view value, char wanted, char& quote, size_t& escaped_end)
     {
-        char quote = 0;
+        bool start = true, flow = false;
         for (size_t i = 0; i < value.size(); ++i)
         {
             char const c = value[i];
-            if (quote == '"' && c == '\\') { require(i + 1 < value.size(), "incomplete YAML escape"); ++i; continue; }
+            if (quote == '"' && c == '\\') { escaped_end = ++i + 1; continue; }
             if (quote == '\'' && c == '\'' && i + 1 < value.size() && value[i + 1] == '\'') { ++i; continue; }
-            if (quote) { if (c == quote) quote = 0; continue; }
-            if (c == '\'' || c == '"') { quote = c; continue; }
-            if (c == ':' && (i + 1 == value.size() || value[i + 1] == ' ')) return i;
+            if (quote) { if (c == quote) { quote = 0; start = false; } continue; }
+            if (c == '#' && (!i || value[i - 1] == ' ')) return wanted == '#' ? i : value.npos;
+            bool const followed_by_space = i + 1 == value.size() || value[i + 1] == ' ';
+            if (c == ':' && followed_by_space) { if (wanted == ':') return i; start = true; continue; }
+            if (start && c == '[') { flow = true; continue; }
+            if (flow && c == ',') { start = true; continue; }
+            if (flow && c == ']') flow = false;
+            if (start && c == '-' && followed_by_space) continue;
+            if (start && c == '&')
+            {
+                i = value.find(' ', i);
+                if (i == value.npos) return value.npos;
+                continue;
+            }
+            if (start && (c == '\'' || c == '"')) quote = c;
+            if (c != ' ') start = false;
         }
+        return value.npos;
+    }
+    static size_t colon(std::string_view value)
+    {
+        char quote = 0; size_t escaped_end = 0;
+        auto split = delimiter(value, ':', quote, escaped_end);
+        if (split != value.npos) return split;
         require(!quote, "unterminated YAML scalar"); return value.npos;
     }
     static std::string scalar(std::string_view value)
@@ -381,7 +425,7 @@ class RetirementConfigReader
         {
             require(value.size() >= 2 && value.back() == value.front(), "unsupported YAML quoted scalar");
             if (value.front() == '"')
-            { auto parsed = profile_detail::JsonReader(std::string(value), 8 * value.size() + 1024).read(); return "s" + profile_detail::text(parsed); }
+            { return "s" + profile_detail::JsonReader(value, 8 * value.size() + 1024).yaml_string(); }
             std::string result = "s";
             for (size_t i = 1; i + 1 < value.size(); ++i)
             {
@@ -393,7 +437,7 @@ class RetirementConfigReader
         for (auto text : {"true", "True", "TRUE", "yes", "Yes", "YES", "on", "On", "ON"}) if (value == text) return "b1";
         for (auto text : {"false", "False", "FALSE", "no", "No", "NO", "off", "Off", "OFF"}) if (value == text) return "b0";
         require(value != "-" && value != ":" && !value.starts_with("- ") &&
-            value.find_first_of("[]{}!|>\"'`@") == value.npos && value.front() != '?' && value.front() != '%' &&
+            value.find_first_of("[]{},!|>\"'`@") != 0 && value.front() != '?' && value.front() != '%' &&
             value.front() != '&' && value.front() != '*' && value.find(": ") == value.npos, "unsupported YAML scalar syntax");
         auto digits = value; bool const negative = digits.front() == '-';
         if (digits.front() == '+' || digits.front() == '-') digits.remove_prefix(1);
@@ -426,7 +470,19 @@ class RetirementConfigReader
                     std::ostringstream out; out << 'f' << std::hexfloat << number; return out.str();
                 }
             }
-            require(digits.find_first_of("_:-") == digits.npos && !digits.starts_with("0x") && !digits.starts_with("0X") &&
+            // PyYAML can resolve colon-separated numbers as base-60 values.
+            // A non-decimal component, a CIDR suffix or a component outside
+            // the resolver's 0..59 range makes an IPv6 address plain text.
+            auto components = digits.substr(0, digits.find('.'));
+            auto colon = components.find(':');
+            bool base60 = colon != components.npos && digits.find_first_not_of("0123456789:.") == digits.npos;
+            while (base60 && colon != components.npos)
+            {
+                components.remove_prefix(colon + 1); colon = components.find(':');
+                auto part = components.substr(0, colon);
+                base60 = part.size() == 1 || (part.size() == 2 && part.front() <= '5');
+            }
+            require(!base60 && digits.find_first_of("_-") == digits.npos && !digits.starts_with("0x") && !digits.starts_with("0X") &&
                 !digits.starts_with("0o") && !digits.starts_with("0O") && !digits.starts_with("0b") && !digits.starts_with("0B"),
                 "ambiguous YAML numeric scalar");
         }
@@ -437,6 +493,39 @@ class RetirementConfigReader
     }
     std::shared_ptr<Node> node(char kind)
     { require(++nodes_ <= 16384, "retirement configuration exceeds its node bound"); charge(sizeof(Node) + 256); auto result = std::make_shared<Node>(); result->kind = kind; return result; }
+    std::shared_ptr<Node> scalar_list(std::string_view text)
+    {
+        require(text.ends_with(']'), "unsupported YAML flow sequence");
+        auto list = node('l'); text = trim(text.substr(1, text.size() - 2));
+        while (!text.empty())
+        {
+            size_t end = 0;
+            if (text.front() == '"' || text.front() == '\'')
+            {
+                auto const quote = text.front(); end = 1;
+                while (end < text.size())
+                {
+                    auto const c = text[end++];
+                    if (quote == '"' && c == '\\' && end < text.size()) { ++end; continue; }
+                    if (c != quote) continue;
+                    if (quote == '\'' && end < text.size() && text[end] == quote) { ++end; continue; }
+                    break;
+                }
+            }
+            else
+            {
+                end = text.find(','); if (end == text.npos) end = text.size();
+                auto const plain = trim(text.substr(0, end));
+                require(!plain.empty() && !plain.ends_with(':') && plain.find_first_of("[]{}") == plain.npos,
+                    "unsupported YAML flow sequence member");
+            }
+            auto member = node('s'); member->scalar = scalar(text.substr(0, end));
+            charge(2 * member->scalar.capacity() + 64); list->items.push_back(std::move(member)); list->depth = 2;
+            text = trim(text.substr(end)); if (text.empty()) break;
+            require(text.front() == ',', "unsupported YAML flow sequence separator"); text = trim(text.substr(1));
+        }
+        return list;
+    }
     std::shared_ptr<Node> value(std::string_view text, size_t indent, size_t depth, bool mapping_value = false)
     {
         require(depth <= 64, "retirement configuration exceeds its depth bound"); text = trim(text); std::string anchor;
@@ -463,7 +552,7 @@ class RetirementConfigReader
         }
         else if (text.empty() && at_ < lines_.size() && (lines_[at_].indent > indent ||
             (mapping_value && lines_[at_].indent == indent && sequence(lines_[at_].text)))) result = block(lines_[at_].indent, depth + 1);
-        else if (text == "[]") result = node('l');
+        else if (text.starts_with('[')) result = scalar_list(text);
         else if (text == "{}") result = node('m');
         else { result = node('s'); result->scalar = scalar(text); charge(2 * result->scalar.capacity()); }
         if (!anchor.empty()) { charge(anchor.capacity() + 128); anchors_.emplace(std::move(anchor), result); }
@@ -493,6 +582,21 @@ class RetirementConfigReader
                 while (at_ < lines_.size() && lines_[at_].indent == indent + 2 && !sequence(lines_[at_].text))
                 { auto next = lines_[at_++].text; field(*row, next, indent + 2, depth + 1); }
                 result->items.push_back(std::move(row));
+            }
+            else if (!rest.empty() && rest.find_first_of("[]{}!&*|>\"'") != 0 &&
+                at_ < lines_.size() && lines_[at_].indent > indent)
+            {
+                // PyYAML wraps a long plain path at a space. Accept only
+                // consecutive block-scalar text lines with an unambiguous fold.
+                std::string folded(rest);
+                while (at_ < lines_.size() && lines_[at_].indent > indent)
+                {
+                    auto const& line = lines_[at_++];
+                    require(line.adjacent && line.text.find_first_of("-?:[]{},!&*|>\"'") != 0 &&
+                        colon(line.text) == line.text.npos, "unsupported YAML scalar continuation");
+                    folded += ' '; folded += line.text;
+                }
+                result->items.push_back(value(folded, indent, depth));
             }
             else result->items.push_back(value(rest, indent, depth));
             require(result->items.back()->depth < 64, "retirement configuration alias depth exceeds its bound");
@@ -531,21 +635,36 @@ public:
         for (size_t i = 0; i < contents.size(); ++i) if (contents[i] == '\r')
             require(i + 1 < contents.size() && contents[i + 1] == '\n', "unsupported bare YAML carriage return");
         charge(contents.size()); std::istringstream input{std::string(contents)};
+        bool adjacent = false;
         for (std::string line; std::getline(input, line);)
         {
-            require(line.find('\t') == line.npos, "unsupported YAML indentation"); char quote = 0;
-            for (size_t i = 0; i < line.size(); ++i)
+            if (line.ends_with('\r')) line.pop_back();
+            auto const indent = line.find_first_not_of(' ');
+            char quote = 0; size_t begin = 0; bool comment = false;
+            for (;;)
             {
-                char const c = line[i];
-                if (quote == '"' && c == '\\') { require(i + 1 < line.size(), "incomplete YAML escape"); ++i; continue; }
-                if (quote == '\'' && c == '\'' && i + 1 < line.size() && line[i + 1] == '\'') { ++i; continue; }
-                if (quote) { if (c == quote) quote = 0; continue; }
-                if (c == '\'' || c == '"') quote = c;
-                else if (c == '#' && (!i || line[i - 1] == ' ')) { line.resize(i); break; }
+                auto const part = std::string_view(line).substr(begin);
+                require(part.find('\t') == part.npos, "unsupported YAML indentation");
+                size_t escaped_end = 0; auto const split = delimiter(part, '#', quote, escaped_end);
+                if (split != part.npos) { line.resize(begin + split); comment = true; }
+                if (!quote) break;
+                std::string next;
+                require(bool(std::getline(input, next)), "unterminated YAML quoted scalar");
+                if (next.ends_with('\r')) next.pop_back();
+                auto const first = next.find_first_not_of(' ');
+                require(first != next.npos && first > indent, "unsupported multiline YAML scalar");
+                if (escaped_end > part.size()) line.pop_back();
+                else
+                {
+                    while (line.size() > begin + escaped_end && line.ends_with(' ')) line.pop_back();
+                    line += ' ';
+                }
+                begin = line.size(); line.append(next, first);
             }
-            require(!quote, "unsupported multiline YAML scalar"); auto text = trim(line); if (text.empty()) continue;
+            auto text = trim(line); if (text.empty()) { adjacent = false; continue; }
             require(text != "---" && text != "..." && !text.starts_with('%'), "unsupported YAML directive");
-            charge(2 * line.capacity() + sizeof(Line) + 64); lines_.push_back({line.find_first_not_of(' '), std::string(text)});
+            charge(2 * line.capacity() + sizeof(Line) + 64); lines_.push_back({indent, std::string(text), adjacent});
+            adjacent = !comment;
         }
     }
     std::optional<std::string> log_filename()
@@ -574,6 +693,7 @@ public:
         for (auto const& dir : dirs->second->items)
         {
             require(dir->kind == 's' && dir->scalar.starts_with('s'), "plot directory is not text"); auto path = dir->scalar.substr(1);
+            inventory_detail::bounded_text(path);
             if (strict_paths) require(file_io::native_path(path).is_absolute() && file_io::path_text(file_io::native_path(path).lexically_normal()) == path &&
                 std::find(result.directories.begin(), result.directories.end(), path) == result.directories.end(), "plot directories are not unique normalized absolute paths");
             result.directories.push_back(std::move(path));
@@ -586,6 +706,7 @@ inline RetirementConfig retirement_config(std::string_view contents, uint64_t li
     try { return RetirementConfigReader(contents, limit).read(); }
     catch (std::exception const&) { return {}; }
 }
+inline constexpr char process_memory_shortage[] = "native farm adapter memory grant is too small for its private process and response parser";
 class Session
 {
     HarvesterAdapterOptions options_;
@@ -602,7 +723,7 @@ public:
         : options_(options), until_(calibration_process::deadline(options.limits.timeout_ms)), root_(options.root), config_(root_, "config/config.yaml")
     {
         inventory_detail::validate_limits(options.limits);
-        require(options.limits.memory_bytes >= 32 * 1024 * 1024, "native farm adapter private process/parse grant is too small");
+        require(options.limits.memory_bytes >= 32 * 1024 * 1024, process_memory_shortage);
         require(options.root.is_absolute() && options.executable.is_absolute(), "native farm adapter requires explicit absolute executable and Chia root");
         config_stamp_ = inventory_detail::stamp(inventory_detail::stat(config_.handle));
         require(config_stamp_.bytes <= std::min<uint64_t>(1024 * 1024, options.limits.memory_bytes / 32), "native farm adapter config exceeds its byte bound");
@@ -717,7 +838,15 @@ public:
         }
         auto parsed = profile_detail::JsonReader(result.output, options_.limits.memory_bytes / 8, options_.limits.memory_bytes / 4096).read();
         auto const* success = profile_detail::field(parsed, "success");
-        require_service_available(success && profile_detail::boolean(*success), "native " + std::string(service) + " RPC did not report success"); return parsed;
+        require_service_available(success && profile_detail::boolean(*success), "native " + std::string(service) + " RPC did not report success");
+        if (operation == AdapterOperation::harvester_plots) normalize_native_plots(parsed.fields.at("plots"), options_.limits.max_files);
+        if (operation == AdapterOperation::farmer_harvesters)
+        {
+            auto& harvesters = parsed.fields.at("harvesters");
+            require(harvesters.kind == Json::array, "native farmer registry lacks its harvester list");
+            for (auto& receiver : harvesters.items) normalize_native_plots(receiver.fields.at("plots"), options_.limits.max_files);
+        }
+        return parsed;
     }
     std::string source() const
     {
@@ -769,9 +898,9 @@ inline bool matches_reviewed_reader(Session const& session, HarvesterAdapterOpti
         return session.matches_reader_identity(current->identity) && current->version == version && current->reader == name(options.kind);
     return session.matches_reader_identity(plot.reader_identity) && plot.reader_version == version && plot.reader == name(options.kind);
 }
-inline NetworkProjection projection(Session& session)
+inline LiveNetworkProjection projection(Session& session)
 {
-    NetworkProjection result; result.source = session.source(); result.captured_at = inventory_detail::timestamp();
+    LiveNetworkProjection result; result.source = session.source(); result.captured_at = inventory_detail::timestamp();
     result.version = version(session.rpc(AdapterOperation::full_node_version));
     result.reader_version = version(session.rpc(AdapterOperation::harvester_version)); result.reader_identity = session.reader_identity();
     auto network = session.rpc(AdapterOperation::full_node_network); result.network = inventory_detail::string(network, "network_name");
@@ -782,9 +911,23 @@ inline NetworkProjection projection(Session& session)
     result.plot_size = inventory_detail::integer(constants, "PLOT_SIZE_V2");
     require(!result.network.empty() && result.min_strength <= result.max_strength && result.max_strength <= 255 && result.plot_size >= 18 && result.plot_size <= 50,
         "native network constants have unsupported v2 parameters");
+    auto const* bits = profile_detail::field(constants, "NUMBER_ZERO_BITS_PLOT_FILTER_V2");
+    auto const* heights = profile_detail::field(constants, "PLOT_FILTER_V2_RELATIVE_HEIGHT");
+    if (bits && heights)
+    {
+        auto const initial = profile_detail::integer(*bits);
+        require(initial <= UINT8_MAX && heights->kind == Json::array, "invalid live PoS2 filter schedule");
+        result.initial_filter_bits = uint8_t(initial);
+        for (auto const& entry : heights->items)
+        {
+            auto const height = profile_detail::integer(entry);
+            require(height <= UINT32_MAX, "invalid live PoS2 filter reduction height");
+            result.filter_reduction_heights.push_back(uint32_t(height));
+        }
+    }
     result.available = true; return result;
 }
-inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, NetworkProjection const& projection)
+inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, LiveNetworkProjection const& projection)
 {
     require(projection.available && expected.network == projection.network && expected.genesis_challenge == projection.genesis_challenge,
         "replacement target network/genesis differs from the reviewed live network");
@@ -796,10 +939,27 @@ inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& 
     auto const& sync = inventory_detail::required_field(state, "sync");
     require_service_available(inventory_detail::boolean(sync, "synced") && !inventory_detail::boolean(sync, "sync_mode"), "replacement requires a synced full node outside sync mode");
     auto const& peak = inventory_detail::required_field(state, "peak");
-    auto const last_transaction = inventory_detail::integer(peak, "prev_transaction_block_height");
-    require(peak.kind == Json::object && last_transaction > projection.hard_fork2_height && last_transaction <= UINT32_MAX,
+    auto const& peak_time = inventory_detail::required_field(peak, "timestamp");
+    auto const peak_height = inventory_detail::integer(peak, "height");
+    // Chia broadcasts its most recent transaction block at each signage point.
+    // A peak with its own timestamp is itself that transaction block.
+    auto const last_transaction = peak_time.kind == Json::null ? inventory_detail::integer(peak, "prev_transaction_block_height") : peak_height;
+    require(peak_height <= UINT32_MAX && last_transaction <= peak_height, "invalid transaction height in the live full-node peak");
+    require(last_transaction >= projection.hard_fork2_height,
         "replacement PoS2 consensus is not active at the observed last transaction height");
-    auto const& peak_time = inventory_detail::required_field(peak, "timestamp"); uint64_t timestamp = 0;
+    require(projection.initial_filter_bits.has_value(), "live full node did not report the PoS2 filter schedule required for replacement eligibility");
+    // Chia's max_plot_strength subtracts the base filter bits still in effect.
+    // Offsets are fork-relative and the first reached entry counts all remaining reductions.
+    auto const relative_height = last_transaction - projection.hard_fork2_height;
+    auto const& heights = projection.filter_reduction_heights;
+    auto const reached = relative_height == 0 ? heights.end() :
+        std::find_if(heights.begin(), heights.end(), [&](uint32_t offset) { return relative_height >= offset; });
+    int const initial = *projection.initial_filter_bits;
+    int const remaining_bits = initial - int(std::min<size_t>(initial, size_t(heights.end() - reached)));
+    int const active_max = int(projection.max_strength) - remaining_bits;
+    require(int(expected.strength) <= active_max, "replacement strength " + std::to_string(expected.strength) +
+        " exceeds the active maximum " + std::to_string(active_max) + " at last transaction height " + std::to_string(last_transaction));
+    uint64_t timestamp = 0;
     if (peak_time.kind != Json::null) timestamp = profile_detail::integer(peak_time);
     else
     {
@@ -816,7 +976,7 @@ inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& 
     return timestamp;
 }
 inline uint64_t reviewed_target(Session& session, HarvesterAdapterOptions const& options, NetworkProjection const& reviewed,
-    NetworkProjection const& observed, uint8_t k, uint8_t strength)
+    LiveNetworkProjection const& observed, uint8_t k, uint8_t strength)
 {
     require(reviewed.available && session.matches_reader_identity(reviewed.reader_identity) && reviewed.reader_version == observed.reader_version &&
         reviewed.version == observed.version && (reviewed.target_route.empty() || reviewed.target_route == options.harvester),
@@ -827,8 +987,8 @@ inline uint64_t reviewed_target(Session& session, HarvesterAdapterOptions const&
 inline void require_publication(ReplacementExpectation const& expected, ReplacementPublication const& publication)
 {
     require(publication.path == expected.path && publication.identity == expected.identity &&
-        inventory_detail::hex(publication.review_digest, 32) && expected.path.extension() == ".plot2",
-        "replacement requires the private journal's immutable first .plot2 publication receipt");
+        inventory_detail::hex(publication.review_digest, 32) && (expected.path.extension() == ".gplot" || expected.path.extension() == ".plot2"),
+        "replacement requires the private journal's immutable publication receipt");
 }
 inline long double service_time(Json const& object, char const* field, bool positive = false)
 {
@@ -836,6 +996,23 @@ inline long double service_time(Json const& object, char const* field, bool posi
     auto const now = std::chrono::duration<long double>(std::chrono::system_clock::now().time_since_epoch()).count();
     require((positive ? value > 0 : value >= 0) && value <= now, "target service timestamp is missing, invalid or in the future");
     return value;
+}
+inline long double completed_receiver_sync(Json const& row, bool summary, char const* pending)
+{
+    auto const& syncing = inventory_detail::required_field(row, "syncing");
+    require(syncing.kind == Json::null || syncing.kind == Json::object, "target farmer returned an invalid receiver synchronization state");
+    auto const& last = inventory_detail::required_field(row, "last_sync_time");
+    if (last.kind == Json::null)
+    {
+        // Chia creates an empty receiver before it starts the initial sync.
+        auto const& plots = inventory_detail::required_field(row, "plots");
+        require(summary ? profile_detail::integer(plots) == 0 : plots.kind == Json::array && plots.items.empty(),
+            "target farmer reports plots without a completed receiver synchronization");
+        throw FarmServiceUnavailable(pending);
+    }
+    auto const generation = service_time(row, "last_sync_time", true);
+    require_service_available(syncing.kind == Json::null, pending);
+    return generation;
 }
 inline std::string loopback_peer(std::string_view host)
 {
@@ -966,8 +1143,7 @@ class TargetServices
                 "target farmer receiver differs from its matched live harvester connection"); found = &row;
         }
         require_service_available(found, "target farmer has no synchronized receiver for the connected selected harvester");
-        require_service_available(inventory_detail::required_field(*found, "syncing").kind == Json::null, "target farmer harvester synchronization is still in progress");
-        (void)service_time(*found, "last_sync_time", true); return *found;
+        return *found;
     }
 public:
     std::string pool_mode;
@@ -1012,7 +1188,7 @@ public:
         pool_route();
         harvesters_ = session.rpc(summary_only ? AdapterOperation::farmer_harvesters_summary : AdapterOperation::farmer_harvesters);
         receiver_ = &receiver(harvesters_);
-        generation_ = service_time(*receiver_, "last_sync_time", true);
+        generation_ = completed_receiver_sync(*receiver_, summary_only, "target farmer has not completed synchronization with the selected harvester");
         auto const& rows = inventory_detail::required_field(harvesters_, "harvesters");
         for (auto const& row : rows.items)
         {
@@ -1022,9 +1198,7 @@ public:
             else
             { require(plots.kind == Json::array && plots.items.size() <= options.limits.max_files, "target farmer plot view exceeds its bound"); files = plots.items.size(); }
             if (&row == receiver_) continue;
-            require_service_available(inventory_detail::required_field(row, "syncing").kind == Json::null,
-                "another harvester synchronization is incomplete; even an empty partial view has unknown workload");
-            (void)service_time(row, "last_sync_time", true);
+            auto const generation = completed_receiver_sync(row, summary_only, "another harvester has not completed synchronization and its workload is unknown");
             if (!files) continue;
             auto const& connection = inventory_detail::required_field(row, "connection");
             OtherHarvesterObservation other;
@@ -1039,7 +1213,7 @@ public:
                 other.members += members;
             }
             require(other_generations_.emplace(other.node_id, ReceiverGeneration{other.peer_host,
-                inventory_detail::integer(connection, "port"), other.files, service_time(row, "last_sync_time", true)}).second,
+                inventory_detail::integer(connection, "port"), other.files, generation}).second,
                 "target farmer reports duplicate harvester receivers");
             other_harvesters.push_back(std::move(other));
         }
@@ -1056,21 +1230,20 @@ public:
         {
             auto summary = session_.rpc(AdapterOperation::farmer_harvesters_summary);
             auto const& selected = receiver(summary);
-            require_service_available(service_time(selected, "last_sync_time", true) == generation_, "target farmer synchronization generation changed during the readiness snapshot");
+            require_service_available(completed_receiver_sync(selected, true, "target farmer has not completed synchronization with the selected harvester") == generation_,
+                "target farmer synchronization generation changed during the readiness snapshot");
             size_t observed = 0;
             for (auto const& row : inventory_detail::required_field(summary, "harvesters").items)
             {
                 if (&row == &selected) continue;
-                require_service_available(inventory_detail::required_field(row, "syncing").kind == Json::null,
-                    "another harvester began synchronization during readiness observation; its workload is unknown");
-                (void)service_time(row, "last_sync_time", true);
+                auto const generation = completed_receiver_sync(row, true, "another harvester has not completed synchronization and its workload is unknown");
                 auto const files = inventory_detail::integer(row, "plots"); if (!files) continue;
                 auto const& connection = inventory_detail::required_field(row, "connection");
                 auto const id = hex_string(inventory_detail::required_field(connection, "node_id"), 32);
                 auto found = other_generations_.find(id);
                 require(found != other_generations_.end() && found->second.files == files &&
                     found->second.host == inventory_detail::string(connection, "host") && found->second.port == inventory_detail::integer(connection, "port") &&
-                    found->second.generation == service_time(row, "last_sync_time", true),
+                    found->second.generation == generation,
                     "another harvester's observed workload changed during readiness observation");
                 ++observed;
             }
@@ -1125,7 +1298,7 @@ public:
             if (!filename || stream_state::stamp(config) != stamp) return;
             inventory_detail::bounded_text(*filename);
             auto path = file_io::native_path(*filename);
-            path_ = (path.is_absolute() ? path : options.root / path).lexically_normal();
+            path_ = file_io::normalized_absolute(path.is_absolute() ? path : options.root / path);
             inventory_detail::bounded_text(file_io::path_text(path_));
             config_ = config; config_stamp_ = stamp;
             auto parsed = adapter_detail::retirement_config(contents, memory_bytes / 2);
@@ -1141,6 +1314,17 @@ public:
         catch (std::exception const&) { path_.clear(); }
     }
     std::filesystem::path const& path() const { return path_; }
+    // A standalone worker follows its explicitly selected local reader. Keep
+    // the live cursor across equivalent configuration rewrites.
+    bool refresh_local_configuration(HarvesterAdapterOptions const& options)
+    {
+        try { if (!path_.empty() && stream_state::stamp(config_) == config_stamp_) return false; }
+        catch (std::exception const&) {}
+        FarmingLogSampler updated(options, true);
+        if (updated.path_ == path_ && updated.config_identity_ == config_identity_)
+        { config_stamp_ = updated.config_stamp_; return false; }
+        *this = std::move(updated); return true;
+    }
     std::optional<uint64_t> sample(Clock::time_point now = Clock::now(),
         std::chrono::system_clock::time_point wall = std::chrono::system_clock::now(),
         std::function<void(FarmingServiceRecord const&)> const& observe = {})
@@ -1265,7 +1449,7 @@ public:
             auto const start = prefix.find_last_not_of("0123456789");
             auto const suffix = line.substr(total + std::string_view(" s. Total ").size());
             auto const last = suffix.find(" plots");
-            record.counts_known = start != prefix.npos && prefix[start] == ' ' && last != suffix.npos &&
+            record.counts_known = start != prefix.npos && (prefix[start] == ' ' || prefix.substr(0, start + 1).ends_with(" ...")) && last != suffix.npos &&
                 number_at(prefix.substr(start + 1), record.eligible) && number_at(suffix.substr(0, last), record.loaded) &&
                 record.eligible <= record.loaded;
         }
@@ -1473,7 +1657,11 @@ public:
             {
                 auto const& plot = *at->second;
                 if ((plot.harvester.empty() || options.harvester.empty() || plot.harvester == options.harvester) &&
-                    (plot.plot_id.empty() || plot.plot_id == id)) { covered = true; break; }
+                    (plot.plot_id.empty() || plot.plot_id == id))
+                {
+                    if (plot.algorithm == PlotAlgorithm::pos2) adapter_detail::require_group_metadata(native, plot.collection, plot.members);
+                    covered = true; break;
+                }
             }
             inventory_detail::require(covered || (published && published(name, id)),
                 "loaded plot is outside the reviewed reader/catalog scope; inventory every loaded source root and review the complete workload");
@@ -1499,7 +1687,7 @@ inline FarmAdapterTable parse_farm_adapters(profile_detail::Json const& document
     auto path = [&](std::string const& text)
     {
         bounded_text(text); auto value = file_io::native_path(text);
-        require(value.is_absolute(), "local farm adapter paths must be explicit absolute paths"); value = value.lexically_normal();
+        require(value.is_absolute(), "local farm adapter paths must be explicit absolute paths"); value = file_io::normalized_absolute(value);
         if (value != value.root_path() && value.filename().empty()) value = value.parent_path(); return value;
     };
     for (auto const& value : routes.items)
@@ -1547,14 +1735,14 @@ inline FarmAdapterTable parse_farm_adapters(profile_detail::Json const& document
 inline FarmAdapterTable read_farm_adapters(std::istream& in, InventoryLimits const& limits = {})
 {
     inventory_detail::validate_limits(limits); auto text = profile_detail::read_text(in, std::min(limits.max_output_bytes, limits.memory_bytes / 16));
-    auto parsed = profile_detail::JsonReader(text, limits.memory_bytes / 2).read(); return parse_farm_adapters(parsed, limits);
+    auto parsed = profile_detail::JsonReader(text, limits.memory_bytes / 2).read_native(); return parse_farm_adapters(parsed, limits);
 }
 // Local profile export only. Public inventories and migration reviews retain
 // reader provenance but never serialize executable/configuration authority.
 inline void write_farm_adapters_json(std::ostream& out, FarmAdapterTable const& table)
 {
     inventory_detail::require(!table.routes.empty() && table.routes.size() <= 64, "invalid local farm adapter export scope");
-    auto quote = [&](std::string const& text) { pos2gpu::write_json_string(out, text); };
+    auto quote = [&](std::string const& text) { pos2gpu::write_json_text(out, text); };
     out << "{\"schema\":1,\"target_route\":"; quote(table.target_route); out << ",\"routes\":["; bool comma = false;
     for (auto const& route : table.routes)
     {
@@ -1572,7 +1760,7 @@ inline void write_farm_adapters_json(std::ostream& out, FarmAdapterTable const& 
             out << ",\"services\":{"; bool service_comma = false;
             for (auto const& [role, binding] : options.services)
             {
-                if (service_comma) out << ','; service_comma = true; quote(role); out << ":{\"root\":"; quote(file_io::path_text(binding.root));
+                if (service_comma) out << ','; service_comma = true; pos2gpu::write_json_key(out, role); out << "{\"root\":"; quote(file_io::path_text(binding.root));
                 out << ",\"rpc_host\":"; quote(binding.rpc_host); out << ",\"host\":"; quote(binding.host);
                 if (!binding.node_id.empty()) { out << ",\"node_id\":"; quote(binding.node_id); }
                 if (!binding.farmer_node_id.empty()) { out << ",\"farmer_node_id\":"; quote(binding.farmer_node_id); }
@@ -1695,7 +1883,12 @@ inline void require_plot_scope(Session& session, Json const& plots, FarmInventor
             if (filename.size() <= offset || filename.compare(0, prefix.size(), prefix) ||
                 (!separator && filename[prefix.size()] != '/' && filename[prefix.size()] != '\\')) continue;
             auto const found = paths.find({root, std::string_view(filename).substr(offset)});
-            if (found != paths.end() && (found->second->plot_id.empty() || found->second->plot_id == id)) { covered = true; break; }
+            if (found != paths.end() && (found->second->plot_id.empty() || found->second->plot_id == id))
+            {
+                auto const& plot = *found->second;
+                if (plot.algorithm == PlotAlgorithm::pos2) require_group_metadata(native, plot.collection, plot.members);
+                covered = true; break;
+            }
         }
         inventory_detail::require(covered || (published && published(filename, id)),
             "loaded plot is outside the reviewed reader/catalog scope; inventory every loaded source root and review the complete workload");
@@ -1877,6 +2070,7 @@ inline void observe_inventory(FarmInventory& inventory, HarvesterAdapterOptions 
         inventory_detail::require(size <= 255, "native reader returned invalid plot parameters");
         if (plot.header_validated) inventory_detail::require(size == (plot.algorithm == PlotAlgorithm::pos1 ? plot.k : uint64_t(0x80 | plot.strength)),
             "native reader and public header plot parameters disagree");
+        if (plot.algorithm == PlotAlgorithm::pos2) require_group_metadata(native, plot.collection, plot.members);
         if (!plot.header_validated && size >= 18 && size <= 50) { plot.algorithm = PlotAlgorithm::pos1; plot.k = uint8_t(size); }
         if (auto const* compression = profile_detail::field(native, "compression_level"))
         {
@@ -2115,8 +2309,7 @@ inline void require_matching_catalog_metadata(Json const& native, InventoryPlot 
         else if (name != std::string_view("plot_public_key") && (!reviewed.pool_public_key.empty() || !reviewed.pool_contract_puzzle_hash.empty()))
             require(!field || field->kind == Json::null, "fresh reader added an incompatible original pool route");
     }
-    if (reviewed.algorithm == PlotAlgorithm::pos2) if (auto const* members = profile_detail::field(native, "group_size"))
-        require(profile_detail::integer(*members) == reviewed.members, "fresh reader changed an original group membership");
+    if (reviewed.algorithm == PlotAlgorithm::pos2) require_group_metadata(native, reviewed.collection, reviewed.members);
 }
 } // namespace adapter_detail
 inline uint64_t replot_reader_refresh_memory_bound(FarmInventory const& inventory)
@@ -2380,7 +2573,7 @@ inline SourceRetirementObservation observe_sources_retired(HarvesterAdapterOptio
 }
 inline SourceRetirementObservation observe_source_retired(HarvesterAdapterOptions const& options, InventoryRoot const& root, InventoryPlot const& plot)
 {
-    FarmInventory inventory; inventory.version = file_io::has_durable_identity(root.durable) ? 2 : 1;
+    FarmInventory inventory;
     inventory.roots.push_back(root); inventory.plots.push_back(plot); inventory.plots[0].root = 0;
     std::array<uint64_t, 1> indices{0}; return observe_sources_retired(options, inventory, indices);
 }
@@ -2391,7 +2584,7 @@ class TargetReadinessSnapshot
 {
     HarvesterAdapterOptions options_;
     adapter_detail::Session session_;
-    NetworkProjection projection_;
+    LiveNetworkProjection projection_;
     std::string reviewed_reader_identity_;
     adapter_detail::Json response_;
     TargetServiceExpectation service_;
@@ -2490,11 +2683,15 @@ public:
             inventory_detail::RootHandle root(expected.path.parent_path());
             auto file = inventory_detail::observe(root, file_io::path_text(expected.path.filename()), options_.limits);
             inventory_detail::require(matches_inventory_identity(expected.identity, file.identity) && file.header_validated && file.algorithm == PlotAlgorithm::pos2 &&
-                file.plot_id == expected.group_id && file.k == expected.k && file.strength == expected.strength && file.meta_group == expected.meta_group && file.members == expected.members &&
+                file.plot_id == expected.group_id && file.k == expected.k && file.strength == expected.strength && file.collection == expected.collection && file.members == expected.members &&
                 file.farmer_public_key == expected.farmer_public_key && file.pool_public_key == expected.pool_public_key && file.pool_contract_puzzle_hash == expected.pool_contract_puzzle_hash,
                 "replacement file/header/public keys differ from the reviewed exact output");
             auto const at = loaded_.find(file_io::path_text(expected.path));
             auto const farmer_at = farmer_loaded_.find(file_io::path_text(expected.path));
+            if (at == loaded_.end() && expected.path.extension() == ".plot2")
+                throw std::runtime_error("the harvester does not load this receipt-bound legacy .plot2: " +
+                    file_io::path_text(expected.path) + ". Preserve the original and its journal. Copy the group as a .gplot to a separate "
+                    "configured plot directory, verify the copy and its harvester/farmer registration, then review remaining sources for a different destination");
             require_service_available(at != loaded_.end(), "exact replacement is not loaded by the configured harvester");
             require_service_available(farmer_at != farmer_loaded_.end(), "exact replacement has not reached the connected farmer's completed plot synchronization");
             for (auto const* record : {at->second.plot, farmer_at->second})
@@ -2503,13 +2700,7 @@ public:
                 inventory_detail::require(adapter_detail::hex_string(inventory_detail::required_field(p, "plot_id"), 32) == expected.group_id &&
                     inventory_detail::integer(p, "file_size") == expected.identity.stamp.bytes && inventory_detail::integer(p, "size") == uint64_t(0x80 | expected.strength) &&
                     inventory_detail::integer(p, "time_modified") == uint64_t(expected.identity.stamp.mtime), "native harvester replacement ID/parameters differ");
-                for (auto field : {"collection", "meta_group"})
-                    if (auto const* collection = profile_detail::field(p, field))
-                        inventory_detail::require(profile_detail::integer(*collection) == expected.meta_group, "native harvester replacement collection differs");
-                if (auto const* count = profile_detail::field(p, "group_size"))
-                    inventory_detail::require(profile_detail::integer(*count) == expected.members, "target service replacement group membership differs");
-                else inventory_detail::require(record != farmer_at->second || expected.members == 1,
-                    "connected farmer lacks exact multi-member group metadata; this replacement is unsupported");
+                adapter_detail::require_group_metadata(p, expected.collection, expected.members, record == farmer_at->second);
                 auto const* pool = profile_detail::field(p, expected.pool_public_key.empty() ? "pool_contract_puzzle_hash" : "pool_public_key");
                 inventory_detail::require(pool && adapter_detail::hex_string(*pool, expected.pool_public_key.empty() ? 32 : 48) ==
                     (expected.pool_public_key.empty() ? expected.pool_contract_puzzle_hash : expected.pool_public_key), "native harvester replacement pool route differs");
@@ -2538,7 +2729,7 @@ inline ReplacementReadiness observe_replacement_readiness(HarvesterAdapterOption
     result.captured_at = inventory_detail::timestamp(); result.method = "authenticated-configured-native-rpc";
     try
     {
-        inventory_detail::require(publication.has_value(), "replacement requires the private journal's immutable first .plot2 publication receipt");
+        inventory_detail::require(publication.has_value(), "replacement requires the private journal's immutable publication receipt");
         adapter_detail::require_publication(expected, *publication);
         NetworkProjection reviewed; reviewed.available = true; reviewed.network = expected.network; reviewed.genesis_challenge = expected.genesis_challenge;
         reviewed.reader_identity = expected.reader_identity; reviewed.reader_version = expected.reader_version;

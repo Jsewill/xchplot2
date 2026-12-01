@@ -410,17 +410,19 @@ chain input { type filter hook input priority 0; policy accept; meta l4proto tcp
 
 def enroll(nodes, interfaces=None):
     first = nodes[0]
-    first.run("compute", "init", "--name", first.name)
-    for node in nodes[1:]:
-        invitation = first.root / (node.name + ".invite")
-        first.run("compute", "invite", invitation, "--name", node.name)
-        target = node.root / "invitation"
-        node.write(target, first.read(invitation))
-        node.run("compute", "join", target)
+    first.run("compute", "create", "--no-start", "--name", first.name)
     for index, node in enumerate(nodes):
-        options = ["--backend", "cpu", "--cpus", 1, "--host-bytes", "512M"]
+        options = ["--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M"]
         for interface in (interfaces[index] if interfaces else []):
             options += ["--interface", interface]
+        if index:
+            invitation = first.root / (node.name + ".invite")
+            first.run("compute", "invite", invitation, "--name", node.name)
+            target = node.root / "invitation"
+            node.write(target, first.read(invitation))
+            if index == 2:
+                return ["compute", "join", target, *options, "--max-brokers", 8, "--max-frame-bytes", 65536]
+            node.run("compute", "plotting", "add-pool", "--invitation", target)
         node.run("compute", "configure", *options)
 
 
@@ -429,10 +431,6 @@ def plot_options(node, label, seed=SEED, device="cpu"):
             "--group-members", 3, "--devices", device, "--max-host-ram", "1G", "--workers", 2,
             "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--compute-timeout-ms", 120000,
             "--compute-socket-timeout-ms", 1000, "--quiet", "-o", node.root / label]
-
-
-def worker_options():
-    return ["compute", "worker", "--max-brokers", 8, "--max-frame-bytes", 65536]
 
 
 def forwarded_port(origin, nodes, logs):
@@ -465,7 +463,7 @@ def forwarded_port(origin, nodes, logs):
 
 
 def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
-    enroll(nodes, [host.get("interfaces", []) for host in hosts] if hosts else None)
+    worker_options = enroll(nodes, [host.get("interfaces", []) for host in hosts] if hosts else None)
     references = []
     for node in nodes[:2]:
         profile = node.read(node.root / "config/xchplot2/compute/profile").decode().splitlines()
@@ -502,8 +500,8 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
             nodes[1].run("compute", "configure", "--broker", endpoint, "--discovery", "off")
             if forwarded:
                 nodes[0].run("compute", "configure", "--broker", endpoint, "--discovery", "off")
-            nodes[2].run("compute", "status", "--broker", endpoint, "--timeout-ms", 3000, "--json")
-            direct_worker = nodes[2].start("worker-" + family, *worker_options(), *worker_listen,
+            nodes[1].run("compute", "status", "--broker", endpoint, "--timeout-ms", 3000, "--json")
+            direct_worker = nodes[2].start("worker-" + family, *worker_options, *worker_listen,
                                            "--broker", endpoint, "--discovery", "off")
             selected = nodes[:2] if forwarded else nodes[1:2]
             jobs = [(node, node.start("direct-" + family, *plot_options(node, "direct-" + family), "--compute-local", "off"))
@@ -527,9 +525,10 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
                 worker_listen = ["--listen", worker_endpoint, "--advertise", worker_endpoint]
             broker = nodes[0].start("gpu-broker", "compute", "broker", "--listen", endpoint)
             nodes[1].run("compute", "configure", "--broker", endpoint, "--discovery", "off")
-            gpu_worker = worker_node.start("gpu-worker", *worker_options(), *worker_listen, "--broker", endpoint,
-                                          "--discovery", "off", "--backend", "gpu", "--tier", "tiny",
-                                          "--host-bytes", hosts[2].get("gpu_host_bytes", "8G"),
+            worker_node.run("compute", "configure", "--offer-backend", "gpu", "--offer-ram", hosts[2].get("gpu_host_bytes", "8G"))
+            gpu_worker = worker_node.start("gpu-worker", *worker_options, *worker_listen, "--broker", endpoint,
+                                          "--discovery", "off", "--offer-backend", "gpu", "--tier", "tiny",
+                                          "--offer-ram", hosts[2].get("gpu_host_bytes", "8G"),
                                           "--task-timeout-ms", 600000, "--tls-timeout-ms", 60000)
             # Backend initialization can JIT its first kernels before the
             # listener exists. Give startup its own bound before task timing.
@@ -541,7 +540,7 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
                 if worker_node.poll(gpu_worker) is not None or time.monotonic() >= ready_until:
                     raise RuntimeError("GPU worker did not become ready:\n" + output)
                 time.sleep(1)
-            job = nodes[1].start("remote-gpu", *plot_options(nodes[1], "remote-gpu", device="gpu0"),
+            job = nodes[1].start("remote-gpu", *plot_options(nodes[1], "remote-gpu", device="gpu"),
                                  "--compute-local", "off", "--compute-timeout-ms", 600000,
                                  "--compute-socket-timeout-ms", 60000)
             compare(nodes[1], nodes[1].finish(job, timeout=900), 1,
@@ -555,17 +554,21 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
         if forwarded:
             return
         nodes[1].run("compute", "configure", "--broker", "auto", "--discovery", "on")
+        nodes[2].run("compute", "configure", "--broker", "auto", "--discovery", "on", "--offer-backend", "cpu", "--offer-ram", "512M")
         nodes[2].environment["ACPP_VISIBILITY_MASK"] = hosts[2].get("environment", {}).get("ACPP_VISIBILITY_MASK", "omp")
 
-    worker = nodes[2].start("automatic-worker", *worker_options())
+    worker = nodes[2].start("automatic-worker", *worker_options)
     if network:
-        status = nodes[0].run("compute", "status")
-        if not any(address in status for address in ("fd42:", "fe80:")):
-            raise AssertionError("worker was not discovered over IPv6 multicast")
+        # Status reports a worker once even if several routes authenticate.
+        # Browse the secondary link over IPv6 alone to verify that route.
+        nodes[0].run("compute", "configure", "--interface", "lan1")
+        network.command(0, "ip", "addr", "del", "192.0.3.2/24", "dev", "lan1")
         secondary = json.loads(network.command(0, "ip", "-j", "link", "show", "lan1"))[0]["ifindex"]
-        if "192.0.3.4" not in status and "fd42:3::" not in status and \
-                f"%{secondary}:" not in status and f"%{secondary}]" not in status:
-            raise AssertionError("worker was not discovered over the secondary NIC")
+        status = json.loads(nodes[0].run("compute", "status", "--json"))
+        if not any(item["endpoint"].startswith("[fd42:3::") or f"%{secondary}]" in item["endpoint"] for item in status["workers"]):
+            raise AssertionError("worker was not discovered over IPv6 on the secondary NIC")
+        network.command(0, "ip", "addr", "add", "192.0.3.2/24", "dev", "lan1")
+        nodes[0].run("compute", "configure", "--interface", "auto")
     jobs = [node.start("automatic", *plot_options(node, "automatic"), "--compute-local", "off") for node in nodes[:2]]
     for index, (node, job) in enumerate(zip(nodes, jobs)):
         compare(node, node.finish(job), index, "concurrent automatic brokers")
@@ -575,7 +578,7 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
         # A listener bound only to a routable IPv6 address cannot accept the
         # kernel's usual link-local multicast source as its discovered route.
         nodes[2].stop(worker)
-        ipv6_worker = nodes[2].start("bound-ipv6-worker", *worker_options(), "--listen", "[fd42:2::4]:18449")
+        ipv6_worker = nodes[2].start("bound-ipv6-worker", *worker_options, "--listen", "[fd42:2::4]:18449")
         status = json.loads(nodes[0].run("compute", "status", "--json"))
         if not any(item["endpoint"] == "[fd42:2::4]:18449" and item.get("authenticated") for item in status["workers"]):
             raise AssertionError("IPv6-bound worker advertised a route outside its listener address")
@@ -588,8 +591,66 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
         compare(nodes[1], nodes[1].finish(job), 1, "IPv6-bound broker and worker discovery")
         nodes[1].run("compute", "configure", "--broker", "auto")
         nodes[0].stop(ipv6_broker)
+        for lane in ("lan0", "lan1"):
+            network.command(0, "ip", "-6", "addr", "add", "fe80::1844/64", "dev", lane, "nodad")
+        scoped_endpoint = "[fe80::1844%lan1]:18448"
+        scoped = nodes[0].start("scoped-broker", "compute", "broker", "--listen", scoped_endpoint,
+                                "--interface", "lan0", "--interface", "lan1")
+        index = json.loads(network.command(2, "ip", "-j", "link", "show", "lan1"))[0]["ifindex"]
+        status = json.loads(nodes[2].run("compute", "status", "--json"))
+        assert {item["endpoint"] for item in status["brokers"] if item["endpoint"].endswith(":18448")} == {
+            f"[fe80::1844%{index}]:18448"}, status
+        assert not any(item["endpoint"].endswith(":18448") for item in status["errors"]), status
         nodes[2].stop(ipv6_worker)
-        worker = nodes[2].start("automatic-worker-restored", *worker_options())
+        # The broker relays a wildcard worker's only address on this link.
+        # The plotting host uses a different zone and has another active NIC.
+        owner_index = json.loads(network.command(1, "ip", "-j", "link", "show", "lan1"))[0]["ifindex"]
+        assert owner_index != index
+        network.command(2, "ip", "addr", "del", "192.0.3.4/24", "dev", "lan1")
+        network.command(2, "ip", "-6", "addr", "del", "fd42:3::4/64", "dev", "lan1")
+        link = json.loads(network.command(2, "ip", "-j", "-6", "addr", "show", "dev", "lan1", "scope", "link"))
+        host = link[0]["addr_info"][0]["local"]
+        # The same address on the other link belongs to a different pool member.
+        network.command(0, "ip", "-6", "addr", "add", f"{host}/64", "dev", "lan0", "nodad")
+        alias = f"[{host}%lan0]:18452"
+        alias_broker = nodes[0].start("link-local-alias", "compute", "broker", "--listen", alias, "--discovery", "off")
+        link_worker = nodes[2].start("link-local-worker", *worker_options, "--listen", "[::]:18452",
+                                     "--broker", scoped_endpoint, "--discovery", "off")
+        nodes[1].run("compute", "configure", "--broker", scoped_endpoint, "--discovery", "off")
+        def registered_worker(port):
+            deadline = time.monotonic() + 15
+            while True:
+                status = json.loads(nodes[1].run("compute", "status", "--broker", scoped_endpoint, "--json"))
+                for broker in status["brokers"]:
+                    for record in broker["workers"]:
+                        if record["endpoint"].endswith(f":{port}") and any(
+                            w["identity"] == record["identity"] and w["instance"] == record["instance"] and w["authenticated"]
+                            for w in status["workers"]
+                        ):
+                            return record["endpoint"]
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"link-local worker did not authenticate: {status}")
+                time.sleep(0.1)
+
+        assert registered_worker(18452) == f"[{host}]:18452"
+        report = json.loads(nodes[1].run("compute", "status", "--broker", alias, "--json"))
+        assert report["brokers"][0]["endpoint"] == alias and report["brokers"][0]["authenticated"], report
+        job = nodes[1].start("link-local", *plot_options(nodes[1], "link-local"), "--compute-local", "off")
+        compare(nodes[1], nodes[1].finish(job), 1, "link-local IPv6 worker with different interface indices")
+        nodes[2].stop(link_worker)
+        nodes[0].stop(alias_broker)
+        network.command(0, "ip", "-6", "addr", "del", f"{host}/64", "dev", "lan0")
+        for port, advertised in ((18453, []), (18454, ["--advertise", f"[{host}%{owner_index}]:18454"])):
+            bound = nodes[2].start(f"scoped-worker-{port}", *worker_options, "--listen", f"[{host}%lan1]:{port}",
+                                   "--broker", scoped_endpoint, "--discovery", "off", *advertised)
+            assert registered_worker(port) == (advertised[-1] if advertised else f"[{host}]:{port}")
+            nodes[2].stop(bound)
+        nodes[0].stop(scoped)
+        network.command(2, "ip", "addr", "add", "192.0.3.4/24", "dev", "lan1")
+        network.command(2, "ip", "-6", "addr", "add", "fd42:3::4/64", "dev", "lan1", "nodad")
+        for node in nodes[1:]:
+            node.run("compute", "configure", "--broker", "auto", "--discovery", "on")
+        worker = nodes[2].start("automatic-worker-restored", *worker_options)
         network.command(0, "ip", "addr", "add", "192.0.2.22/24", "dev", "lan0")
         secondary_broker = nodes[0].start("secondary-broker", "compute", "broker", "--listen", "192.0.2.22:18446")
         status = nodes[2].run("compute", "status")
@@ -598,6 +659,15 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
         nodes[1].run("compute", "configure", "--broker", "192.0.2.22:18446")
         job = nodes[1].start("secondary-address", *plot_options(nodes[1], "secondary-address"), "--compute-local", "off")
         compare(nodes[1], nodes[1].finish(job), 1, "broker bound to secondary IPv4 address")
+        # The existing IPv4 listener occupies this port. The wildcard can
+        # still publish IPv6. Neither service can accept on the primary IPv4 address.
+        wildcard = nodes[0].start("ipv6-only-wildcard", "compute", "broker", "--listen", "[::]:18446", "--interface", "lan0")
+        report = json.loads(nodes[2].run("compute", "discover", "--interface", "lan0", "--json"))
+        routes = {route for pool in report["pools"] for broker in pool["brokers"] for route in broker["endpoints"]
+                  if route.endswith(":18446")}
+        assert {route for route in routes if not route.startswith("[")} == {"192.0.2.22:18446"} and any(
+            route.startswith("[") for route in routes), report
+        nodes[0].stop(wildcard)
         nodes[1].run("compute", "configure", "--broker", "auto")
         nodes[0].stop(secondary_broker)
         # An actual isolated firewall drops both established and new TCP flows.
@@ -618,9 +688,35 @@ def qualify(nodes, summary, network=None, hosts=None, forwarded=False):
         job = nodes[1].start("changed-address", *plot_options(nodes[1], "changed-address"), "--compute-local", "off")
         compare(nodes[1], nodes[1].finish(job), 1, "NIC loss and IPv4 address change")
         network.command(2, "ip", "link", "set", "lan0", "up")
+        network.command(2, "ip", "-6", "addr", "replace", "fd42:2::4/64", "dev", "lan0", "nodad")
         print("PASS isolated TCP firewall reconnect, NIC loss and address refresh", flush=True)
     nodes[2].stop(worker)
     if network:
+        # Probe both NICs of the same wildcard listener. The client has the
+        # pool's credentials. The server uses explicit TLS and no profile.
+        for role, node, port in (("broker", nodes[0], 18450), ("worker", nodes[2], 18451)):
+            identity = node.root / "config/xchplot2/compute"
+            ca, pem = identity / "ca.pem", identity / "credentials.pem"
+            direct = (["broker", "--tls-ca", ca, "--tls-cert", pem, "--tls-key", pem] if role == "broker" else
+                      ["join", "--ca", ca, "--cert", pem, "--key", pem, "--broker", "127.0.0.1:18444",
+                       "--offer-backend", "cpu", "--offer-ram", "512M", "--offer-cpus", 1])
+            service = node.start("direct-" + role, "compute", *direct, "--listen", f"[::]:{port}", "--interface", "lan0",
+                                 "--directory", node.root / "direct-tls")
+            deadline = time.monotonic() + 15
+            while "listening on" not in node.read(node.root / ("direct-" + role + ".log"), missing_ok=True).decode():
+                if node.poll(service) is not None or time.monotonic() >= deadline:
+                    raise AssertionError(f"explicit TLS {role} did not listen")
+                time.sleep(0.05)
+            suffix = 2 if role == "broker" else 4
+            routes = [(f"192.0.2.{suffix}:{port}", f"192.0.3.{suffix}:{port}"),
+                      (f"[fd42:2::{suffix}]:{port}", f"[fd42:3::{suffix}]:{port}")]
+            if role == "broker":
+                routes.append((f"[fe80::1844%lan0]:{port}", f"[fe80::1844%lan1]:{port}"))
+            for selected, excluded in routes:
+                report = json.loads(nodes[1].run("compute", "status", "--" + role, selected, "--" + role, excluded, "--json"))
+                assert [item["endpoint"] for item in report[role + "s"]] == [selected], report
+                assert [item["endpoint"] for item in report["errors"]] == [excluded], report
+            node.stop(service)
         network.routed_worker()
         direct_connections()
 

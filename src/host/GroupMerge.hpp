@@ -48,9 +48,12 @@ class MergeEngine
         : arena_(std::move(path), cfg, MergeState::ReadOnly{}, limits, initial, target, authority)
     {
         require(cfg.merge_inputs == 2 || cfg.merge_inputs == 4, "merged input count must be two or four");
-        require(required_memory() <= cfg.memory_limit_bytes, "merge workspace exceeds memory budget");
-        require(!arena_.active || (arena_.state.chunk_bound <= cfg.window_bytes && arena_.state.codec_required <= cfg.codec_bytes),
-            "saved merge chunks exceed codec/window budgets; restore the original budgets");
+        if (limits.assess_recovery)
+        {
+            require(required_memory() <= cfg.memory_limit_bytes, "merge workspace exceeds memory budget");
+            require(!arena_.active || (arena_.state.chunk_bound <= cfg.window_bytes && arena_.state.codec_required <= cfg.codec_bytes),
+                "saved merge chunks exceed codec/window budgets; restore the original budgets");
+        }
     }
 
     uint8_t k() const { return arena_.identity.header.k; }
@@ -375,7 +378,8 @@ public:
         result.committed_members = engine.committed_member_count(); result.can_append = engine.can_append();
         result.inspection_memory_bytes = engine.arena_.active ? grow_add(MergeState::multiply(engine.arena_.state.slot_bytes, 4),
             grow_add(MergeState::multiply(engine.arena_.map.size(), 32), 65536)) : Engine::inspection_memory_bytes(engine.k());
-        limits.check(result.inspection_memory_bytes); result.recovery_memory_bytes = engine.required_memory();
+        limits.check(result.inspection_memory_bytes);
+        if (limits.assess_recovery) result.recovery_memory_bytes = engine.required_memory();
         result.authority_digest = construction_digest(result, authority, "merged");
         require(construction_stamp(engine.arena_.fd_, path) == result.target, "merged destination changed during inspection"); return result;
     }
@@ -401,6 +405,7 @@ public:
             "merged worker grant exceeds memory admission");
         arena_.config.workers = workers;
     }
+    int& publication_handle() { return arena_.publication_handle(); }
     void confirm_identity() { arena_.confirm(); confirmed_ = true; }
     AppendResult append(Members members);
     Result finish();
@@ -903,8 +908,10 @@ inline AppendResult MergeEngine::append(Members members)
             "merged final chunk exceeds codec/window admission"; return result;
     }
     planning.finish(); PhaseTimer encoding(arena_.stats, WorkPhase::encode, config().progress);
-    if (!arena_.active) arena_.initialize(arena_.state, plan.peak);
-    else { arena_.restore_extent(); arena_.reserve(std::max(plan.peak, arena_.state.storage_bytes)); }
+    char const* reason;
+    if (!arena_.active) reason = arena_.initialize(arena_.state, plan.peak);
+    else { arena_.restore_extent(); reason = arena_.reserve(std::max(plan.peak, arena_.state.storage_bytes)); }
+    if (reason) return {false, false, plan.canonical, plan.peak, reason, {}};
     auto& state = arena_.state;
     require(state.run_count < MergeState::max_runs, "balanced merge run limit exceeded");
     // Provisional packets use only blocks free in the committed map. Until

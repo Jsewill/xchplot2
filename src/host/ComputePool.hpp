@@ -8,9 +8,29 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace group_grow::pool
 {
+struct PairingRequest;
+inline bool identifier(std::string_view value, size_t limit)
+{
+    return !value.empty() && value.size() <= limit &&
+        value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") == value.npos;
+}
+inline bool printable_name(std::string_view value, size_t limit)
+{
+    return !value.empty() && value.size() <= limit &&
+        std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= 32 && c != 127; });
+}
+inline bool valid_saved_interface(std::string_view name)
+{
+#ifdef _WIN32
+    return printable_name(name, 256);
+#else
+    return identifier(name, 15);
+#endif
+}
 inline constexpr uint32_t protocol_version = 8;
 inline constexpr size_t max_retry_failures = 16;
 inline constexpr uint32_t max_generation_batch_members = 8;
@@ -22,7 +42,9 @@ inline constexpr uint64_t default_codec_task_bytes = uint64_t(64) << 20;
 // ordinal, old membership/blob length and contribution/new-member counts.
 inline constexpr uint32_t codec_window_header_bytes = 4, codec_chunk_header_bytes = 18;
 enum class FailureCode : uint8_t { UnsupportedResources = 1, RefusedBeforeBegin };
+class WorkerRegistrationConflict : public std::runtime_error { using std::runtime_error::runtime_error; };
 class CapacityReserved : public std::runtime_error { using std::runtime_error::runtime_error; };
+class TaskTableFull : public std::runtime_error { using std::runtime_error::runtime_error; };
 class UnsupportedResources : public std::runtime_error
 {
 public:
@@ -73,7 +95,7 @@ struct Resources
 struct GenerationProfile
 {
     Kind kind = Kind::GenerateGpu;
-    uint8_t k = 18, strength = 0;
+    uint8_t k = 18, strength = 2;
     uint32_t cpu_threads = 1;
     // Single member's dynamic peak, excluding retained service allocations
     // already removed from offer.capacity. Smaller thread grants retain this
@@ -133,7 +155,7 @@ struct Task
     // observed delivery cost and checks each codec worker's input bound.
     uint64_t work_units = 1;
     Kind kind = Kind::GenerateCpu;
-    uint8_t k = 18, strength = 0;
+    uint8_t k = 18, strength = 2;
     Resources resources;
     // Pack's exact serialized input chunk count and requested receive bound.
     // Generation tasks leave both zero. Retries preserve these fields.
@@ -305,6 +327,9 @@ class BrokerClient
 {
 public:
     BrokerClient(Endpoint endpoint, TlsOptions tls, unsigned channels = control_channel_limit);
+    // Independent broker and trust identity within this owner's existing
+    // control-channel budget. Idle connections can be reused by their issuer.
+    BrokerClient for_peer(Endpoint endpoint, TlsOptions tls) const;
     // Independent per-task copy; concurrent callers keep the shared base
     // client unchanged. A nested bound can only shorten its parent deadline.
     BrokerClient with_deadline(std::chrono::steady_clock::time_point) const;
@@ -315,7 +340,13 @@ public:
     // copies still share their channels, including during broker outages.
     bool shared() const noexcept;
     void disconnect_idle();
-    OwnerSession open_owner(std::string const& owner_id, bool ephemeral = false);
+    OwnerSession open_owner(std::string const& owner_id, bool ephemeral = false, std::string* broker_identity = nullptr);
+    // Authenticated process identity, empty for older brokers. Probe a known
+    // epoch on those peers without opening or fencing an owner there.
+    std::string epoch(std::string* broker_identity = nullptr);
+    bool matches_epoch(std::string const& epoch, std::string const& broker_identity);
+    std::vector<PairingRequest> pairing_requests(std::string const& pool_id);
+    void pairing_decision(std::string const& request, std::span<uint8_t const> signed_decision);
     void close_owner(OwnerSession const&);
     std::optional<Lease> acquire(OwnerSession const&, Task const&,
         std::chrono::steady_clock::time_point other_work_until = {});
@@ -383,7 +414,11 @@ private:
     struct Connections;
     std::vector<uint8_t> call_profiles(std::span<GenerationProfile const>, std::function<Writer(bool)> const&,
         std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr);
-    std::vector<uint8_t> call(Writer const&, std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr);
+    enum class Request { Mutation, Observation, Acquisition };
+    std::vector<uint8_t> call(Writer const&, std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr,
+        Request = Request::Mutation);
+    std::vector<uint8_t> observe(Writer const& writer, std::string* peer_identity = nullptr)
+    { return call(writer, peer_identity, nullptr, Request::Observation); }
     Endpoint endpoint_;
     TlsOptions tls_;
     std::shared_ptr<Connections> connections_;
@@ -414,8 +449,10 @@ public:
     BrokerServer(BrokerServer const&) = delete;
     BrokerServer& operator=(BrokerServer const&) = delete;
     Endpoint endpoint() const;
+    Endpoint local_endpoint() const;
+    std::vector<Endpoint> bound_endpoints() const;
     // Stop and join the serving thread before destroying this object.
-    void serve(std::atomic<bool> const& stop);
+    void serve(std::atomic<bool> const& stop, std::function<void()> const& ready = {});
     // Useful for embedding in an existing service loop.
     void serve_once();
 private:

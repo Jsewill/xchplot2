@@ -1,12 +1,17 @@
+#include "host/PlotRuntimeOptions.hpp"
 // Real coordinator, fake GPU execution. A timeout turns a deadlock into failure.
 #undef NDEBUG
 #include "host/MultiGpuPipelineParallel.hpp"
 #include "host/MultiGpuShardBufferPool.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/HostPinnedPool.hpp"
+#include "gpu/MatchDispatch.hpp"
 #include "gpu/TwoPhaseScratch.hpp"
 #include "host/Cancel.hpp"
 #include "host/VramBudget.hpp"
+#include "host/PoolSizing.hpp"
+#include "gpu/SyclBackend.hpp"
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -16,12 +21,63 @@
 #include <thread>
 
 namespace {
-thread_local int device = 0;
+using sycl::bound_device;
 int failing_device = -1;
 uint64_t free_vram = 8ULL << 30;
 std::atomic<int> calls{0};
 bool deny_host_reserve = false;
 bool device_boundary = false;
+bool consumer_tiny = false, consumer_full_sort = false;
+
+void match_dispatches()
+{
+    using namespace pos2gpu;
+    for (int k = 18; k <= 28; k += 2) {
+        auto const groups = static_cast<uint32_t>((max_pairs_per_section(k, 2) + 255) / 256);
+        for (int strength = 2; supported_plot_strength(k, strength); ++strength) {
+            for (bool level_zero : {false, true}) {
+                std::array<uint32_t, 16> covered{};
+                unsigned launches = 0;
+                // Start and end inside sections, as a sharded caller can.
+                for_t1_match_dispatch(3, 14, groups, strength - 2, level_zero,
+                    [&](uint32_t first, uint32_t end, uint32_t left, uint32_t count) {
+                        assert(3 <= first && first < end && end <= 14);
+                        assert(count && left < groups && count <= groups - left);
+                        if (level_zero) {
+                            auto const work = (uint64_t{end - first} * count) << (strength - 2);
+                            assert(work <= (1u << 19));
+                        }
+                        for (auto bucket = first; bucket < end; ++bucket) {
+                            assert(covered[bucket] == left);
+                            covered[bucket] += count;
+                        }
+                        ++launches;
+                    });
+                for (unsigned bucket = 3; bucket < 14; ++bucket) assert(covered[bucket] == groups);
+                if (!level_zero || (k <= 24 && strength == 2)) assert(launches == 1);
+                if (level_zero && k == 28 && strength == 2) assert(launches == 11);
+
+                // T2/T3 increase the number of buckets with strength and keep
+                // base AES rounds. Their fused kernel always gets a whole L section.
+                auto const limits = match_dispatch_limits(groups, 0, level_zero);
+                assert(limits.left_groups == groups);
+                uint32_t const end = (4u << strength) - 2;
+                uint32_t next = 3;
+                for_match_buckets(next, end, limits.buckets, [&](uint32_t first, uint32_t count) {
+                    assert(first == next && count && count <= end - first && count <= 65535);
+                    if (level_zero) {
+                        assert(uint64_t{count} * groups <= (1u << 19));
+                        if (k == 28) assert(count == 1);
+                    } else {
+                        assert(count == std::min(end - first, 65535u));
+                    }
+                    next += count;
+                });
+                assert(next == end);
+            }
+        }
+    }
+}
 
 void failed_native_frees()
 {
@@ -49,6 +105,14 @@ void failed_native_frees()
     retire_worker_twophase_scratch(q);
     release_twophase_scratch(q); // The queue owner can still run after worker teardown.
     assert(retained.device == 408 && sycl::allocations.empty() && twophase_map().find(&q) == twophase_map().end());
+    {
+        ShardBufferPool pool(&q);
+        auto const before = retained.device;
+        sycl::fail_free = pool.ensure_bytes("shard", 16);
+        try { pool.ensure_bytes("shard", 32); assert(false); } catch (sycl::exception const&) {}
+        assert(!pool.total_bytes() && retained.device == before + 16);
+        assert(pool.ensure_bytes("shard", 32));
+    }
 
     try {
         HostPinnedPool pool;
@@ -66,6 +130,23 @@ void failed_native_frees()
 
 void shard_pool_failures()
 {
+    struct Shard { sycl::queue* queue; };
+    unsigned waits[2]{};
+    sycl::queue first{&waits[0]}, second{&waits[1]};
+    std::array<Shard, 2> shards{{{&first}, {&second}}};
+    for (auto failure : {sycl::allocation_failure::null, sycl::allocation_failure::exception}) {
+        try {
+            auto keys = pos2gpu::allocate_shard_usm<uint32_t>(16, first, "keys");
+            auto bounce = pos2gpu::allocate_shard_usm<uint64_t>(32, second, "host buffer", true);
+            pos2gpu::DrainShardQueuesOnError guard(shards);
+            sycl::fail_allocation = failure;
+            auto scratch = pos2gpu::allocate_shard_usm<void>(64, second, "scratch");
+            assert(false);
+        } catch (std::runtime_error const&) {}
+        sycl::fail_allocation = sycl::allocation_failure::none;
+        assert(waits[0] == 1 && waits[1] == 1 && sycl::allocations.empty());
+        waits[0] = waits[1] = 0;
+    }
     sycl::queue q;
     for (int kind : {0, 1, 2}) {
         for (int failure : {0, 1, 2}) {
@@ -99,26 +180,61 @@ void shard_pool_failures()
     }
     assert(sycl::allocations.empty());
 }
+
+void optional_scratch_failures()
+{
+    using namespace pos2gpu::sycl_backend;
+    using Failure = sycl::allocation_failure;
+    sycl::queue q;
+    set_twophase_budget(q, 812);
+    for (auto failure : {Failure::null, Failure::exception, Failure::device_loss, Failure::invalid}) {
+        sycl::fail_allocation = failure;
+        sycl::successful_before_failure = 2;
+        bool const recoverable = failure == Failure::null || failure == Failure::exception;
+        try {
+            assert(!acquire_twophase_scratch(q, 100) && recoverable);
+        } catch (sycl::exception const& error) {
+            assert(!recoverable);
+            assert(std::string_view(error.what()).find(failure == Failure::device_loss ?
+                "CUDA_ERROR_ILLEGAL_ADDRESS" : "CUDA:1") != std::string_view::npos);
+        }
+        assert(!twophase_bytes_held(q) && sycl::allocations.empty());
+        sycl::fail_allocation = Failure::none;
+        assert(acquire_twophase_scratch(q, 100));
+        release_twophase_scratch(q);
+        set_twophase_budget(q, 812);
+    }
+    release_twophase_scratch(q);
+}
 }
 namespace pos2gpu {
-void bind_current_device(int id) { device = id; }
+void bind_current_device(int id) { bound_device = id; }
 void host_pinned_reserve_check(size_t, char const*)
 {
     if (deny_host_reserve) throw std::runtime_error("injected host reserve denial");
 }
-DeviceMemInfo query_device_memory() { return {.free_bytes = free_vram, .total_bytes = 8ULL << 30}; }
+DeviceMemInfo query_device_memory()
+{
+    size_t const total = sycl_backend::gpu_devices.at(bound_device).memory;
+    size_t const available = std::min<size_t>(free_vram, total);
+    return {.free_bytes = available - std::min(available, sycl::resident_bytes(bound_device)), .total_bytes = total};
+}
 size_t vram_safety_margin() { return 128ULL << 20; }
-size_t streaming_peak_bytes(int k) { return streaming_base_peak_bytes(k, StreamingTier::Compact); }
-size_t streaming_minimal_peak_bytes(int k) { return streaming_base_peak_bytes(k, StreamingTier::Minimal); }
-size_t streaming_tiny_peak_bytes(int k) { return streaming_base_peak_bytes(k, StreamingTier::Tiny); }
+size_t streaming_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Compact, strength); }
+size_t streaming_minimal_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Minimal, strength); }
+size_t streaming_tiny_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Tiny, strength); }
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const&, uint64_t* dst, size_t,
                                              StreamingPinnedScratch const& scratch)
 {
     ++calls;
-    if (device == failing_device) throw std::runtime_error("injected stage failure");
+    if (bound_device == failing_device) throw std::runtime_error("injected stage failure");
     assert(!sycl::is_device_allocation(scratch.h_keys_merged));
     assert(sycl::is_device_allocation(scratch.h_t2_meta) == device_boundary);
     assert(sycl::is_device_allocation(scratch.h_t2_xbits) == device_boundary);
+    if (scratch.start_at_t3_match) {
+        consumer_tiny = scratch.tiny_mode;
+        consumer_full_sort = scratch.t3_sort_full_cap;
+    }
     dst[0] = 42;
     GpuPipelineResult r;
     r.external_fragments_ptr = dst; r.external_fragments_count = 1;
@@ -130,16 +246,14 @@ int main(int argc, char** argv)
 {
     using namespace pos2gpu;
     bool const peer_copy = argc == 2 && std::string_view(argv[1]) == "--peer-copy";
-#ifdef _WIN32
-    _putenv_s("POS2GPU_PIPELINE_PEER_COPY", peer_copy ? "1" : "0");
-#else
-    setenv("POS2GPU_PIPELINE_PEER_COPY", peer_copy ? "1" : "0", 1);
-#endif
+    pos2gpu::plot_runtime_options().pipeline_peer_copy = peer_copy;
     std::thread([] {
         std::this_thread::sleep_for(std::chrono::seconds{15});
         std::_Exit(1);
     }).detach();
+    match_dispatches();
     failed_native_frees();
+    optional_scratch_failures();
     shard_pool_failures();
     std::vector<GpuPipelineConfig> configs(5);
     for (auto& c : configs) c.k = 18;
@@ -154,6 +268,18 @@ int main(int argc, char** argv)
                 for (auto const& result : r) assert(result.fragments_storage == std::vector<uint64_t>{42});
             } catch (std::runtime_error const&) { threw = true; }
             assert(threw == (fail >= 0));
+        }
+        // The batch caller can account for a failed row and recycle its slot.
+        // Without a callback the same stage error above still propagates.
+        failing_device = int(devices.size()) - 1;
+        for (bool keep_going : {false, true}) {
+            std::atomic<int> failed{0};
+            auto results = run_pipeline_parallel_batch(configs, devices, 1, {}, {}, {}, nullptr,
+                [&](int i, std::exception const& e) {
+                    assert(i == failed++ && std::string_view(e.what()) == "injected stage failure");
+                }, [&] { return !keep_going && failed.load(); });
+            assert(failed == (keep_going ? int(configs.size()) : 1));
+            for (auto const& r : results) assert(r.fragments_storage.empty());
         }
         failing_device = -1;
         bool threw = false;
@@ -172,6 +298,40 @@ int main(int argc, char** argv)
         catch (std::runtime_error const&) { threw = true; }
         assert(threw && calls == 0);
         free_vram = 8ULL << 30;
+
+        // A manifest submits each contiguous shape separately. Reject only
+        // the middle run, before a stage can claim or publish any of its rows.
+        for (int resource = 0; resource < 4; ++resource) {
+            std::vector<int> completed, failed;
+            int start = 0;
+            for (int k : {18, 22, 18}) {
+                bool const middle = k == 22;
+                free_vram = resource == 0 ? (186ULL << 20) : (8ULL << 30);
+                deny_host_reserve = middle && resource == 1;
+                sycl::fail_allocation = !middle ? sycl::allocation_failure::none :
+                    resource == 2 ? sycl::allocation_failure::null :
+                    resource == 3 ? sycl::allocation_failure::exception : sycl::allocation_failure::none;
+                GpuPipelineConfig cfg; cfg.k = k;
+                std::vector<GpuPipelineConfig> shape(middle ? 2 : 1, cfg);
+                run_pipeline_parallel_batch(shape, devices, 1,
+                    std::vector<PipelineStageTier>(devices.size(), PipelineStageTier::Minimal),
+                    [&](int i, auto result) {
+                        assert(result.fragments_storage == std::vector<uint64_t>{42});
+                        completed.push_back(start + i);
+                    }, {}, nullptr, [&](int i, std::exception const&) { failed.push_back(start + i); });
+                start += int(shape.size());
+            }
+            assert((completed == std::vector<int>{0, 3}) && (failed == std::vector<int>{1, 2}));
+        }
+        sycl::fail_allocation = sycl::allocation_failure::device_loss;
+        threw = false;
+        try {
+            run_pipeline_parallel_batch(configs, devices, 1, {}, {}, {}, nullptr,
+                [](int, std::exception const&) { assert(false && "device loss reported as row admission"); });
+        } catch (sycl::exception const& e) { threw = is_gpu_device_loss(e.what()); }
+        assert(threw);
+        sycl::fail_allocation = sycl::allocation_failure::none;
+        free_vram = 8ULL << 30;
     }
     device_boundary = peer_copy;
     for (auto first : {PipelineStageTier::Tiny, PipelineStageTier::Minimal}) {
@@ -181,6 +341,80 @@ int main(int argc, char** argv)
             auto batch = run_pipeline_parallel_batch(configs, {0, 1}, 2, {first, second});
             for (auto const& result : batch) assert(result.fragments_storage == std::vector<uint64_t>{42});
         }
+    }
+    if (peer_copy) {
+        // The T2 handoff lives on the consumer. At k28 the usual big-card
+        // producer cannot use the little card as its peer-copy receiver.
+        auto& devices = sycl_backend::gpu_devices;
+        auto const original_devices = devices;
+        devices = {{12ULL << 30}, {4ULL << 30}, {2ULL << 30}};
+        free_vram = 12ULL << 30;
+        auto const tiny = PipelineStageTier::Tiny, minimal = PipelineStageTier::Minimal;
+        auto place = [&](int depth, std::vector<PipelineStageTier> const& tiers = {}) {
+            return select_pipeline_devices({0, 1}, 28, 2, depth, tiers).dev_ids;
+        };
+        std::vector<int> const usual{0, 1}, swapped{1, 0};
+        assert(place(2) == swapped && place(2, {tiny, minimal}) == swapped);
+        std::vector<GpuPipelineConfig> k28(2);
+        for (auto& cfg : k28) cfg.k = 28;
+        sycl::simulate_buffers = true;
+        for (auto tiers : {std::vector<PipelineStageTier>{}, {tiny, tiny}, {tiny, minimal}}) {
+            auto const order = select_pipeline_devices(usual, 28, 2, 2, tiers).dev_ids;
+            assert(order == swapped);
+            auto const rows = run_pipeline_parallel_batch(k28, order, 2, tiers);
+            for (auto const& row : rows) assert(row.fragments_storage == std::vector<uint64_t>{42});
+            assert(rows.size() == k28.size() && sycl::allocations.empty());
+        }
+        sycl::simulate_buffers = false;
+        // A smaller shape fits the original assignment. An impossible cap
+        // or stage tier leaves the runtime to report its admission failure.
+        assert(select_pipeline_devices(usual, 18, 2, 2, {}).dev_ids == usual);
+        plot_runtime_options().max_vram = 4ULL << 30;
+        assert(place(2) == usual);
+        plot_runtime_options().max_vram = 0;
+        auto const k28_boundary = match_phase_capacity(28, 2) * (sizeof(uint64_t) + sizeof(uint32_t));
+        devices[1].memory = k28_boundary + streaming_tiny_peak_bytes(28, 2) + vram_safety_margin();
+        assert(place(1) == usual && place(2) == swapped);
+        --devices[1].memory;
+        assert(place(1) == swapped);
+        free_vram = 4ULL << 30;
+        assert(place(1) == usual);
+        free_vram = 12ULL << 30;
+        // Three stages use host memory for transfer. Stage-indexed tiers can
+        // still require the largest adapter to run the final stage.
+        devices[1].memory = devices[2].memory;
+        auto three = select_pipeline_devices({0, 1, 2}, 28, 2, 2, {tiny, tiny, minimal}).dev_ids;
+        assert(three.back() == 0);
+        devices = original_devices;
+        free_vram = 8ULL << 30;
+
+        GpuPipelineConfig cfg;
+        cfg.k = 22;
+        cfg.strength = 9;
+        auto const boundary = match_phase_capacity(cfg.k, 2) * (sizeof(uint64_t) + sizeof(uint32_t));
+        auto& limit = plot_runtime_options().max_vram;
+        for (auto tier : {PipelineStageTier::Tiny, PipelineStageTier::Minimal}) {
+            auto const peak = tier == PipelineStageTier::Tiny ? streaming_tiny_peak_bytes(cfg.k, cfg.strength)
+                                                               : streaming_minimal_peak_bytes(cfg.k, cfg.strength);
+            for (int depth : {1, 2}) {
+                limit = free_vram = uint64_t(depth) * boundary + peak + vram_safety_margin();
+                auto lower = cfg; lower.strength = 2;
+                run_pipeline_parallel_batch({lower, cfg}, {0, 1}, depth);
+                assert(consumer_tiny == (tier == PipelineStageTier::Tiny) && !consumer_full_sort);
+                --limit;
+                bool refused = false;
+                try { run_pipeline_parallel_batch({lower, cfg}, {0, 1}, depth, {PipelineStageTier::Tiny, tier}); }
+                catch (InsufficientVramError const&) { refused = true; }
+                assert(refused);
+                if (depth == 1) {
+                    refused = false;
+                    try { run_pipeline_parallel_split(cfg, {0, 1}, {PipelineStageTier::Tiny, tier}); }
+                    catch (InsufficientVramError const&) { refused = true; }
+                    assert(refused);
+                }
+            }
+        }
+        limit = 0; free_vram = 8ULL << 30;
     }
     assert(sycl::allocations.empty());
     std::cout << "Pipeline: failures, cancellation, memory rejection, pool recovery and boundary storage passed\n";

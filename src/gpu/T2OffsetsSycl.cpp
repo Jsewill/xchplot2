@@ -2,6 +2,7 @@
 // kernels. Pattern mirrors T1OffsetsSycl.cpp; reuses the shared SYCL
 // queue + AES-table USM buffer from SyclBackend.hpp.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "gpu/MatchKernelCommon.cuh"
 #include "gpu/SyclBackend.hpp"
 #include "gpu/T2Offsets.cuh"
@@ -117,7 +118,6 @@ namespace {
 //     candidate does exactly one pairing AES + test + the T2 output
 //     (meta / match_info / x_bits).
 // Tiled one bucket at a time so the candidate scratch stays bounded.
-// Default-on (POS2GPU_T2_TWOPHASE=0 disables).
 //
 // Returns false when a bucket overflowed the candidate scratch — the
 // caller rewinds the output counter and re-runs the range through the
@@ -153,10 +153,7 @@ namespace {
     size_t const blocks_x = static_cast<size_t>(
         (l_count_max + threads - 1) / threads);
 
-    bool const dbg = [] {
-        char const* v = std::getenv("POS2GPU_T2_TWOPHASE_DEBUG");
-        return v && v[0] == '1';
-    }();
+    bool const dbg = pos2gpu::plot_runtime_options().gpu_trace;
 
     // Per-bucket candidate scratch: {u32 l, u32 r}. The test filter passes
     // one in num_match_keys candidates. Shared sizing keeps headroom above
@@ -353,18 +350,6 @@ namespace {
     return overflowed == 0;
 }
 
-bool t2_twophase_enabled()
-{
-    // Default ON — same divergence rationale as T3 (see
-    // t3_twophase_enabled in T3OffsetsSycl.cpp). POS2GPU_T2_TWOPHASE=0
-    // falls back to the single-kernel path.
-    static bool const enabled = [] {
-        char const* v = std::getenv("POS2GPU_T2_TWOPHASE");
-        return !(v && v[0] == '0');
-    }();
-    return enabled;
-}
-
 } // namespace
 
 void launch_t2_match_all_buckets(
@@ -395,7 +380,6 @@ void launch_t2_match_all_buckets(
 {
     (void)num_buckets; // only the [begin, end) sub-range is iterated
     if (bucket_end <= bucket_begin) return;
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
@@ -404,7 +388,7 @@ void launch_t2_match_all_buckets(
     // row indices as u32, which wraps at k = 32 stream capacities. On
     // candidate-scratch overflow (skewed buckets), rewind the output
     // counter and redo the range through the single-kernel path.
-    if (t2_twophase_enabled() && out_capacity <= UINT32_MAX) {
+    if (out_capacity <= UINT32_MAX) {
         uint64_t saved_count = 0;
         q.memcpy(&saved_count, d_out_count, sizeof(uint64_t)).wait();
         if (run_t2_match_twophase(
@@ -419,19 +403,18 @@ void launch_t2_match_all_buckets(
     }
 
     constexpr size_t threads = 256;
-    uint64_t blocks_x_u64    = (l_count_max + threads - 1) / threads;
-    size_t   const blocks_x  = static_cast<size_t>(blocks_x_u64);
+    uint32_t const blocks_x = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
 
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
-    q.submit([&](sycl::handler& h) {
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks_x, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         sycl::local_accessor<uint32_t, 1> sT_local{
             sycl::range<1>{4 * 256}, h};
 
         h.parallel_for(
             sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
+                sycl::range<2>{ static_cast<size_t>(count),
                                 blocks_x * threads },
                 sycl::range<2>{ 1, threads }
             },
@@ -444,7 +427,7 @@ void launch_t2_match_all_buckets(
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                uint32_t bucket_id   = bucket_begin + static_cast<uint32_t>(it.get_group(0));
+                uint32_t bucket_id   = first + static_cast<uint32_t>(it.get_group(0));
                 uint32_t section_l   = bucket_id / num_match_keys;
                 uint32_t match_key_r = bucket_id % num_match_keys;
 
@@ -513,7 +496,7 @@ void launch_t2_match_all_buckets(
                     d_out_xbits[out_idx] = x_bits;
                 }
             });
-    }).wait();
+    });
 }
 
 void launch_t2_match_section_pair_split(
@@ -547,24 +530,22 @@ void launch_t2_match_section_pair_split(
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
     constexpr size_t threads = 256;
-    uint64_t blocks_x_u64    = (l_count_max + threads - 1) / threads;
-    size_t   const blocks_x  = static_cast<size_t>(blocks_x_u64);
+    uint32_t const blocks_x = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
 
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
 
-    q.submit([&](sycl::handler& h) {
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks_x, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         sycl::local_accessor<uint32_t, 1> sT_local{
             sycl::range<1>{4 * 256}, h};
 
         h.parallel_for(
             sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
+                sycl::range<2>{ static_cast<size_t>(count),
                                 blocks_x * threads },
                 sycl::range<2>{ 1, threads }
             },
@@ -577,7 +558,7 @@ void launch_t2_match_section_pair_split(
                 }
                 it.barrier(sycl::access::fence_space::local_space);
 
-                uint32_t bucket_id   = bucket_begin + static_cast<uint32_t>(it.get_group(0));
+                uint32_t bucket_id   = first + static_cast<uint32_t>(it.get_group(0));
                 uint32_t section_l   = bucket_id / num_match_keys;
                 uint32_t match_key_r = bucket_id % num_match_keys;
 
@@ -655,7 +636,7 @@ void launch_t2_match_section_pair_split(
                     d_out_xbits[out_idx] = x_bits;
                 }
             });
-    }).wait();
+    });
 }
 
 } // namespace pos2gpu

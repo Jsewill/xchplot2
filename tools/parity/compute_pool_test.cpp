@@ -1,4 +1,5 @@
 #include "host/ComputePool.hpp"
+#include "host/PlotParameters.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -25,6 +26,22 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+
+#ifdef GROW_TEST_WRAP_GETADDRINFO
+#include <netdb.h>
+static std::atomic<unsigned> slow_lookups{0};
+extern "C" int __real_getaddrinfo(char const*, char const*, addrinfo const*, addrinfo**);
+extern "C" int __wrap_getaddrinfo(char const* host, char const* port, addrinfo const* hints, addrinfo** result)
+{
+    if (host && std::string_view(host).starts_with("slow-resolver-"))
+    {
+        ++slow_lookups;
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        return EAI_AGAIN;
+    }
+    return __real_getaddrinfo(host, port, hints, result);
+}
+#endif
 
 using namespace group_grow::pool;
 namespace fs = std::filesystem;
@@ -172,7 +189,8 @@ void transport(TlsOptions server_tls, TlsOptions const& client_tls, TlsOptions c
     });
     auto channel = Channel::connect(listener.endpoint(), client_tls, identity);
     uint32_t ingress = UINT32_MAX;
-    require(local_address(listener.endpoint(), &ingress) == channel.local_address() && ingress == channel.ingress_interface(),
+    require(local_address(listener.endpoint(), std::chrono::steady_clock::now() + std::chrono::seconds(1), &ingress) ==
+            channel.local_address() && ingress == channel.ingress_interface(),
         "the route forecast did not match the authenticated loopback socket");
     Writer message; message.string("direct result");
     channel.send(Message::Data, message.data()); auto frame = channel.receive();
@@ -181,13 +199,18 @@ void transport(TlsOptions server_tls, TlsOptions const& client_tls, TlsOptions c
     for (auto [server_offers, client_offers] : {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}})
     {
         auto server = server_tls, client = client_tls;
-        server.generation_timing = server_offers; client.generation_timing = client_offers;
+        server.worker_task_timeout_ms = server_offers ? 1000 : 0;
+        client.worker_task_timeout_ms = client_offers ? 2000 : 0;
+        client.max_frame_bytes = 4096;
         Listener peer({"127.0.0.1", 0}, server);
         auto accepted = std::async(std::launch::async, [&]
-        { auto incoming = peer.accept(1000); require(bool(incoming), "missing timing peer"); return incoming.generation_timing(); });
+        { return peer.accept(1000); });
         auto connection = Channel::connect(peer.endpoint(), client, identity);
-        require(connection.generation_timing() == (server_offers && client_offers) &&
-            accepted.get() == connection.generation_timing(), "generation timing was not negotiated by both peers");
+        auto incoming = accepted.get(); bool const negotiated = server_offers && client_offers;
+        require(incoming && incoming.generation_timing() == negotiated && connection.generation_timing() == negotiated &&
+            incoming.max_frame_bytes() == (negotiated ? client.max_frame_bytes : server.max_frame_bytes) &&
+            connection.worker_task_timeout_ms() == (negotiated ? server.worker_task_timeout_ms : client.worker_task_timeout_ms),
+            "worker timing and task limits did not follow mutual protocol negotiation");
     }
     auto closed_peer = std::async(std::launch::async, [&] { auto incoming = listener.accept(1000); incoming.close(); });
     auto broken = Channel::connect(listener.endpoint(), client_tls, identity); closed_peer.get();
@@ -244,6 +267,28 @@ void cn_only(TlsOptions const& server_tls, TlsOptions const& client_tls)
 }
 void task_deadlines(TlsOptions server_tls, TlsOptions client_tls)
 {
+#ifdef GROW_TEST_WRAP_GETADDRINFO
+    {
+        using Clock = std::chrono::steady_clock;
+        auto const start = Clock::now();
+        transient_rejects([&] { (void)local_address({"slow-resolver-a", 1}, Clock::now() + std::chrono::milliseconds(50)); });
+        for (auto host : {"slow-resolver-a", "slow-resolver-b", "slow-resolver-c", "slow-resolver-d", "slow-resolver-e"})
+        {
+            auto bounded = client_tls; bounded.deadline = Clock::now() + std::chrono::milliseconds(50);
+            transient_rejects([&] { (void)Channel::connect({host, 1}, bounded); });
+        }
+        require(Clock::now() - start < std::chrono::seconds(1) && slow_lookups == 4,
+            "timed-out hostname lookups blocked the caller or escaped the resolver limit");
+        BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = server_tls;
+        RunningBroker broker(std::move(options));
+        require(!BrokerClient(broker.server.endpoint(), client_tls).status().identity.empty(),
+            "busy hostname lookups prevented a numeric fallback from authenticating");
+        auto hostname = broker.server.endpoint(); hostname.host = "localhost";
+        auto resolving_tls = client_tls; resolving_tls.timeout_ms = 4000;
+        auto client = BrokerClient(hostname, resolving_tls).with_deadline(Clock::now() + std::chrono::seconds(4));
+        require(!client.status().identity.empty(), "a healthy hostname did not recover a resolver slot within its deadline");
+    }
+#endif
     // A queued tile must reach its caller while the peer is idle. Time spent
     // delivering it is local work, including when it exceeds the socket timeout.
     {
@@ -364,7 +409,12 @@ void broker(BrokerOptions options, TlsOptions const& a_tls, TlsOptions const& b_
     RunningBroker running(options); auto endpoint = running.server.endpoint();
     BrokerClient a(endpoint, a_tls), b(endpoint, b_tls), wa(endpoint, wa_tls), wb(endpoint, wb_tls);
     wa.register_worker(offer("worker-a", 42001)); wb.register_worker(offer("worker-b", 42002));
-    auto owner_a = a.open_owner("jbod-a"), owner_b = b.open_owner("jbod-b");
+    std::string peer;
+    auto owner_a = a.open_owner("jbod-a", false, &peer), owner_b = b.open_owner("jbod-b");
+    require(peer == certificate_identity(options.tls.cert_file) && a.epoch() == owner_a.epoch &&
+        a.matches_epoch(owner_a.epoch, peer) && !a.matches_epoch(random_token(), peer) &&
+        !a.matches_epoch(owner_a.epoch, certificate_identity(b_tls.cert_file)),
+        "the legacy epoch probe did not bind the broker process and certificate");
     auto a1 = a.acquire(owner_a, task("a1", 1)); auto a2 = a.acquire(owner_a, task("a2", 2));
     require(a1 && a2 && a1->worker_identity != a2->worker_identity, "owner could not draw from every eligible worker");
     auto worker = [&](Lease const& lease) -> BrokerClient&
@@ -886,6 +936,17 @@ void adaptive_generation_capacity(BrokerOptions options, TlsOptions const& owner
     request = task("registered-pressure", 4); request.resources.cpu_threads = 0;
     auto registered = owner.acquire(session, request);
     require(registered && registered->task.resources.cpu_threads == 1, "new registered capacity revision retained stale generation fanout");
+    require(worker.begin(*registered, registered->owner_identity), "registered generation lease did not begin");
+    auto withdrawn = original; withdrawn.capacity.cpu_threads = 0; ++withdrawn.capacity_revision;
+    worker.finish(*registered, CapacityUpdate{withdrawn.capacity, withdrawn.capacity_revision, withdrawn.generation_profiles});
+    request = task("withdrawn-cpus", 5); request.resources.cpu_threads = 0;
+    require(!owner.generation_hint(session, request) && !owner.acquire(session, request),
+        "zero CPU capacity update allowed new work between worker heartbeats");
+    withdrawn.admission = WorkerAdmission::Paused; worker.register_worker(withdrawn);
+    auto const status = worker.status().worker_records.at(0);
+    require(!status.capacity.cpu_threads && status.admission == WorkerAdmission::Paused, "broker concealed zero CPU capacity");
+    original.capacity_revision = withdrawn.capacity_revision + 1; worker.register_worker(original);
+    require(bool(owner.acquire(session, request)), "zero CPU offer did not recover its pending job");
     owner.cancel(session, request.task_id, request.attempt);
 }
 
@@ -978,6 +1039,29 @@ void batched_profiles(BrokerOptions options, TlsOptions const& owner_tls, TlsOpt
     RunningBroker running(options); auto endpoint = running.server.endpoint();
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     auto batch = offer("batch-profile", 49502); batch.capacity = {2, 2, 4096, 0};
+    auto generic = batch; generic.instance = "without-generation-profiles"; worker.register_worker(generic);
+    auto bounds = owner.open_owner("generation-parameters");
+    for (auto const& [k, strength] : {std::pair{18, 0}, {18, 1}, {18, 16}, {28, 18}})
+    {
+        auto request = task("impossible"); request.k = uint8_t(k); request.strength = uint8_t(strength);
+        auto invalid = profile(Kind::GenerateCpu); invalid.k = request.k; invalid.strength = request.strength;
+        auto advertised = batch; advertised.generation_profiles = {invalid};
+        permanent_rejects([&] { worker.register_worker(advertised); }, "compute broker: invalid generation resource profile");
+        permanent_rejects([&] { (void)owner.acquire(bounds, request); }, "compute broker: invalid compute task");
+        require(!owner.generation_hint(bounds, request), "unprofiled CPU reported capacity for impossible generation");
+    }
+    uint64_t sequence = 0;
+    for (auto const& [k, strength] : {std::pair{18, 15}, {28, 17}})
+    {
+        auto request = task("permitted-" + std::to_string(k), ++sequence); request.k = uint8_t(k); request.strength = uint8_t(strength);
+        auto lease = owner.acquire(bounds, request);
+        require(lease && worker.begin(*lease, lease->owner_identity), "unprofiled CPU rejected the highest supported strength");
+        worker.finish(*lease);
+    }
+    auto codec = pack_task("legacy-codec", ++sequence); codec.strength = 0;
+    auto encoded = owner.acquire(bounds, codec);
+    require(encoded && worker.begin(*encoded, encoded->owner_identity), "codec request required a generation strength");
+    worker.finish(*encoded); owner.close_owner(bounds); worker.unregister_worker(generic.instance);
     auto model = profile(Kind::GenerateCpu); model.member_host_bytes = 512; model.max_batch_members = 4;
     batch.generation_profiles = {model};
     auto invalid = batch; invalid.generation_profiles.push_back(model);
@@ -1297,9 +1381,9 @@ void independent_members(BrokerOptions options, TlsOptions const& owner_tls, Tls
     request.sequence++; request.task_id = "waiting-singleton"; request.work_units = 1;
     auto triple_tail = request; triple_tail.sequence++; triple_tail.task_id = "next-independent-triple";
     triple_tail.work_units = 3; triple_tail.independent_members = true;
-    require(!owner.acquire(session, request) && !owner.acquire(session, triple_tail), "a known slow helper claimed the initial tail");
+    require(!owner.acquire(session, request) && !owner.acquire(session, triple_tail), "a known slow worker claimed the initial tail");
     std::this_thread::sleep_until(joint_started + std::chrono::milliseconds(730));
-    require(!owner.acquire(session, request), "a joint pair overrun dispatched the last singleton to the slow helper");
+    require(!owner.acquire(session, request), "a joint pair overrun dispatched the last singleton to the slow worker");
     worker.finish(*pair_tail);
     auto last_single = owner.acquire(session, request);
     require(last_single && last_single->worker_identity == wired, "the waiting singleton failed to follow the joint pair");
@@ -1881,6 +1965,7 @@ void brief_idle_preserves_debt(BrokerOptions options, TlsOptions const& first_tl
     {
         auto request = task("steady-" + std::to_string(sequence), sequence); auto grant = steady.acquire(steady_owner, request);
         require(grant && worker.begin(*grant, grant->owner_identity), "brief idle erased batch service debt");
+        if (sequence == 3) { batch.close_owner(batch_owner); batch_owner = batch.open_owner("batch"); }
         require(!batch.acquire(batch_owner, returning), "batch owner evaded its member charge by becoming idle"); worker.finish(*grant);
     }
     for (uint64_t sequence = 6; sequence <= 9; ++sequence) steady.cancel(steady_owner, "steady-" + std::to_string(sequence), 1);
@@ -1896,6 +1981,16 @@ void persistent_control(BrokerOptions options, TlsOptions const& owner_tls, TlsO
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     worker.register_worker(offer("persistent", 49504)); auto session = owner.open_owner("persistent");
     auto request = task("probe");
+    {
+        BrokerClient first(endpoint, owner_tls, 1);
+        auto second = first.for_peer(endpoint, worker_tls);
+        auto a = first.open_owner("single-channel-owner");
+        auto b = second.open_owner("single-channel-peer");
+        require(second.generation_hint(b, request) == 1, "second identity could not reuse its control channel");
+        rejects([&] { (void)second.generation_hint(a, request); });
+        require(first.generation_hint(a, request) == 1 && first.metrics().connections == 3,
+            "switching identity on a shared slot did not establish three separately authenticated connections");
+    }
     for (unsigned i = 0; i < 32; ++i) require(owner.generation_hint(session, request) == 1, "idle channels occupied control handlers");
     auto short_task = owner.with_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
     require(short_task.generation_hint(session, request) == 1, "bounded persistent request failed");
@@ -1911,16 +2006,69 @@ void persistent_control(BrokerOptions options, TlsOptions const& owner_tls, TlsO
     BrokerClient small_worker(endpoint, small_frames);
     auto profiled = offer("persistent", 49504);
     for (uint8_t k = 18; k <= 28; k += 2)
-        for (uint8_t strength = 0; strength <= 32; ++strength)
+        for (uint8_t strength = 2; pos2gpu::supported_plot_strength(k, strength); ++strength)
         { auto value = profile(Kind::GenerateCpu); value.k = k; value.strength = strength; profiled.generation_profiles.push_back(value); }
     profiled.capacity_revision = 2;
     small_worker.register_worker(profiled);
     require(small_worker.metrics().request_bytes > small_frames.max_frame_bytes,
         "small data frames did not exercise independent control profile bounds");
 }
+void saturated_control(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& first_tls, TlsOptions const& second_tls)
+{
+    options.control_threads = 1; options.max_workers = 2;
+    for (unsigned limit : {1u, 2u})
+    {
+        options.max_connections = limit;
+        RunningBroker running(options); auto endpoint = running.server.endpoint();
+        BrokerClient first(endpoint, first_tls), second(endpoint, second_tls), owner(endpoint, owner_tls);
+        auto a = offer("first", 49504), b = offer("second", 49505);
+        first.register_worker(a);
+        require(first.heartbeat(a.instance, a.capacity_revision) && first.metrics().connections == 1,
+            "broker discarded an idle channel without demand for another connection");
+        second.register_worker(b);
+        require(owner.status().workers == 2, "persistent worker channels blocked a new status client");
+        auto session = owner.open_owner("saturated");
+        auto lease = owner.acquire(session, task("generate"));
+        require(bool(lease), "persistent workers blocked owner submission");
+        auto& worker = lease->worker_instance == a.instance ? first : second;
+        require(worker.begin(*lease, lease->owner_identity), "worker could not reconnect to start its lease");
+        worker.renew(*lease); worker.finish(*lease);
+        require(first.heartbeat(a.instance, a.capacity_revision) && second.heartbeat(b.instance, b.capacity_revision) &&
+            owner.status().workers == 2, "connection rotation lost a worker registration");
+        auto snapshots = [&]
+        {
+            for (unsigned i = 0; i < 8; ++i)
+            {
+                BrokerClient status(endpoint, owner_tls, 1);
+                require(!status.epoch().empty() && status.status().workers == 2,
+                    "a competing status query could not finish on the bounded broker");
+            }
+        };
+        auto competing = std::async(std::launch::async, snapshots);
+        snapshots(); competing.get();
+    }
+}
 void control_faults(BrokerOptions options, TlsOptions const& client_tls)
 {
     using Clock = std::chrono::steady_clock;
+    {
+        Listener listener({"127.0.0.1", 0}, options.tls); BrokerClient client(listener.endpoint(), client_tls);
+        auto epoch = random_token();
+        auto peer = std::async(std::launch::async, [&]
+        {
+            Writer reply; reply.string(epoch);
+            auto warm = listener.accept(1000);
+            require(warm && warm.receive().type == Message::Control, "missing initial epoch query");
+            warm.send(Message::Reply, reply.data());
+            require(warm.receive().type == Message::Control, "missing reused epoch query");
+            warm.close();
+            auto fresh = listener.accept(1000);
+            require(fresh && fresh.receive().type == Message::Control, "read-only query did not reconnect");
+            fresh.send(Message::Reply, reply.data());
+        });
+        require(client.epoch() == epoch && client.epoch() == epoch, "read-only query lost a reclaimed control channel");
+        peer.get();
+    }
     {
         options.idle_ms = 20;
         RunningBroker running(options); BrokerClient client(running.server.endpoint(), client_tls);
@@ -1976,13 +2124,52 @@ void stale_delivery(BrokerOptions options, TlsOptions const& owner_tls, TlsOptio
     RunningBroker running(options); auto endpoint = running.server.endpoint();
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     worker.register_worker(offer("stale-delivery", 49505)); auto session = owner.open_owner("stale-delivery");
+    auto stale = [&](Lease const& lease)
+    {
+        try { owner.delivered(lease, {1000000, 32, 1024}); } catch (StaleDelivery const&) { return true; }
+        return false;
+    };
+    auto duplicate = [&](Lease const& lease)
+    {
+        permanent_rejects([&] { owner.delivered(lease, {1000000, 32, 1024}); },
+            "compute broker: invalid or repeated delivery observation");
+    };
     auto grant = owner.acquire(session, task("stale"));
     require(grant && worker.begin(*grant, grant->owner_identity), "stale delivery task did not begin");
     owner.open_owner("stale-delivery");
-    bool stale = false;
-    try { owner.delivered(*grant, {1000000, 32, 1024}); } catch (StaleDelivery const&) { stale = true; }
-    require(stale, "fenced delivery was indistinguishable from a transient broker outage");
+    require(stale(*grant), "fenced delivery was indistinguishable from a transient broker outage");
     worker.finish(*grant);
+
+    session = owner.open_owner("worker-handoff");
+    auto finished = owner.acquire(session, task("completed", 1));
+    require(finished && worker.begin(*finished, finished->owner_identity), "handoff task did not begin");
+    worker.finish(*finished);
+    auto unfinished = owner.acquire(session, task("unfinished", 2));
+    require(unfinished && worker.begin(*unfinished, unfinished->owner_identity), "unfinished handoff task did not begin");
+    worker.unregister_worker(finished->worker_instance);
+    auto replacement = offer("replacement", 49505);
+    worker.register_worker(replacement);
+    auto altered = *finished; altered.worker_instance = replacement.instance;
+    rejects([&] { owner.delivered(altered, {1000000, 32, 1024}); });
+    rejects([&] { worker.delivered(*finished, {1000000, 32, 1024}); });
+    require(stale(*unfinished), "unfinished lease survived worker departure");
+    owner.delivered(*finished, {1000000, 32, 1024}, std::string(64, 'd'));
+    duplicate(*finished);
+
+    auto early = owner.acquire(session, task("early-receipt", 3));
+    require(early && worker.begin(*early, early->owner_identity), "early receipt task did not begin");
+    owner.delivered(*early, {1000000, 32, 1024}); worker.finish(*early);
+    duplicate(*early);
+    auto rejected = owner.acquire(session, task("rejected", 4));
+    require(rejected && rejected->worker_instance == replacement.instance && worker.begin(*rejected, rejected->owner_identity),
+        "replacement did not receive its own lease");
+    worker.reject(*rejected, FailureCode::UnsupportedResources);
+    auto cancelled = owner.acquire(session, task("cancelled", 5));
+    require(bool(cancelled), "unstarted cancellation grant missing");
+    owner.cancel(session, cancelled->task.task_id, cancelled->task.attempt);
+    require(stale(*rejected) && stale(*cancelled), "unfinished results were accepted from a registered worker");
+    worker.unregister_worker(replacement.instance);
+    require(stale(*rejected) && stale(*cancelled), "unfinished results were accepted after worker departure");
 }
 void compact_heartbeat(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
 {
@@ -1991,7 +2178,7 @@ void compact_heartbeat(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     auto advertised = offer("heartbeat-original", 49506);
     for (uint8_t k = 18; k <= 28; k += 2)
-        for (uint8_t strength = 0; strength <= 32; ++strength)
+        for (uint8_t strength = 2; pos2gpu::supported_plot_strength(k, strength); ++strength)
         { auto value = profile(Kind::GenerateCpu); value.k = k; value.strength = strength; advertised.generation_profiles.push_back(value); }
     require(!worker.heartbeat(advertised.instance, 1), "unknown heartbeat registered a worker implicitly");
     worker.register_worker(advertised); auto before = worker.metrics();
@@ -2007,7 +2194,11 @@ void compact_heartbeat(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     auto session = owner.open_owner("heartbeat");
     auto lease = owner.acquire(session, task("live")); require(bool(lease), "live compact-heartbeat worker was unavailable");
     owner.cancel(session, lease->task.task_id, lease->task.attempt);
-    // A different process using the certificate cannot keep this instance alive.
+    // A different process using the certificate cannot replace or refresh this instance.
+    auto replacement = advertised; replacement.instance = "heartbeat-replacement";
+    bool conflict = false;
+    try { worker.register_worker(replacement); } catch (WorkerRegistrationConflict const&) { conflict = true; }
+    require(conflict, "a live worker registration must identify a conflicting replacement");
     for (unsigned i = 0; i < 6; ++i)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -2123,6 +2314,21 @@ void automatic_lifecycle(BrokerOptions options, TlsOptions const& owner_tls, Tls
     auto persistent = owner.open_owner("persistent");
     std::this_thread::sleep_for(std::chrono::milliseconds(650));
     (void)owner.generation_hint(persistent, task("hint"));
+    rejects([&] { (void)owner.open_owner("new-job"); });
+    auto busy = owner.acquire(persistent, task("running"));
+    require(busy && worker.begin(*busy, busy->owner_identity), "named owner never started its task");
+    for (int i = 0; i < 3; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        worker.renew(*busy);
+    }
+    rejects([&] { (void)owner.open_owner("new-job"); });
+    worker.finish(*busy);
+    rejects([&] { (void)owner.open_owner("new-job"); }); // Delivery can still arrive.
+    std::this_thread::sleep_for(std::chrono::milliseconds(650));
+    auto replacement = owner.open_owner("new-job");
+    rejects([&] { owner.close_owner(persistent); });
+    (void)owner.generation_hint(replacement, task("hint"));
 }
 void restart(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
 {
@@ -2187,14 +2393,14 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
     };
     auto const busy = admission(session, second);
     require(busy.registered == 1 && busy.eligible == 1 && !busy.available_slots && !busy.other_owner_tasks &&
-        busy.waiting[size_t(WaitReason::SlotReserved)] == 1, "an occupied helper appeared ready for a second grant");
+        busy.waiting[size_t(WaitReason::SlotReserved)] == 1, "an occupied worker appeared ready for a second grant");
     auto observer = owner.open_owner("other-observer", true);
     require(admission(observer, second).other_owner_tasks == 1, "another owner's reservation was invisible");
     owner.close_owner(observer);
     auto incompatible = second; incompatible.compatibility = "unrelated-format";
     auto const mismatch = admission(session, incompatible);
     require(mismatch.registered == 1 && !mismatch.eligible && mismatch.waiting[size_t(WaitReason::Incompatible)] == 1,
-        "a registered incompatible helper disappeared from the admission summary");
+        "a registered incompatible worker disappeared from the admission summary");
     page = owner.status({StatusSection::Jobs}); bool found_reserved = false;
     for (auto const& job : page.job_records) found_reserved |= job.state == JobState::Queued && job.waiting == WaitReason::SlotReserved;
     require(found_reserved, "status did not identify the reserved slot");
@@ -2204,7 +2410,7 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
     worker.worker_admission(offered.instance, WorkerAdmission::Paused);
     auto const paused = admission(session, second);
     require(paused.registered == 1 && !paused.eligible && paused.waiting[size_t(WaitReason::WorkerPaused)] == 1,
-        "a paused helper looked unregistered or available");
+        "a paused worker looked unregistered or available");
     bool awaiting_admission = false;
     require(!worker.begin(*lease, lease->owner_identity, &awaiting_admission) && awaiting_admission,
         "paused broker lost the live grant or admitted it prematurely");
@@ -2231,9 +2437,9 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
         "status leaked private task or authorization material");
     worker.finish(*lease);
     owner.cancel(session, second.task_id, second.attempt);
-    require(admission(session, second).available_slots == 1, "a released helper still appeared occupied");
+    require(admission(session, second).available_slots == 1, "a released worker still appeared occupied");
     require(worker.retire_worker(offered.instance) && owner.status().worker_records.empty(), "idle authority did not retire after reservations finished");
-    require(!admission(session, second).registered, "a withdrawn helper remained visible as registered");
+    require(!admission(session, second).registered, "a withdrawn worker remained visible as registered");
     for (unsigned index = 0; index < 40; ++index) owner.open_owner("paged-owner-" + std::to_string(index));
     uint64_t cursor = 0, seen = 0;
     do { auto owners = owner.status({StatusSection::Owners, cursor, 7}); require(owners.owner_records.size() <= 7, "unbounded owner status page");
@@ -2362,6 +2568,7 @@ int main() try
     idle_lending_fairness(options, a_tls, b_tls, tls(ca, wa));
     brief_idle_preserves_debt(options, a_tls, b_tls, tls(ca, wa));
     persistent_control(options, a_tls, tls(ca, wa));
+    saturated_control(options, a_tls, tls(ca, wa), tls(ca, wb));
     control_faults(options, a_tls);
     stale_delivery(options, a_tls, tls(ca, wa));
     compact_heartbeat(options, a_tls, tls(ca, wa));

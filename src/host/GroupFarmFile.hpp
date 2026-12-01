@@ -48,24 +48,31 @@ struct Handle
 inline file_io::Stat stat(Handle const& handle)
 { file_io::Stat result{}; require(!file_io::inspect_fd(handle.fd, &result), "cannot inspect farm inventory handle"); return result; }
 #ifdef _WIN32
-inline Handle windows_open(fs::path const& path, bool directory, bool retirement = false)
+inline Handle windows_open(fs::path const& path, bool directory, bool retirement = false, bool share_delete = false)
 {
     // Held ancestors deny delete/rename. Held files also deny writes, so an
     // adapter observes the same object throughout its bounded operation.
-    HANDLE native = ::CreateFileW(path.c_str(), GENERIC_READ | (retirement ? GENERIC_WRITE | DELETE : 0),
-        directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    // A retirement directory needs flush access. Only the source file needs
+    // DELETE access for a handle-relative rename or disposition.
+    DWORD const access = GENERIC_READ | (retirement ? GENERIC_WRITE : 0) | (retirement && !directory ? DELETE : 0);
+    HANDLE native = ::CreateFileW(pos2gpu::private_storage_path(path, directory).c_str(), access,
+        (directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ) | (share_delete ? FILE_SHARE_DELETE : 0), nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED) |
             (retirement ? FILE_FLAG_WRITE_THROUGH : 0), nullptr);
     if (native == INVALID_HANDLE_VALUE)
     {
         auto const error = ::GetLastError();
-        throw std::runtime_error(retirement && error == ERROR_SHARING_VIOLATION ?
+        throw std::runtime_error(retirement && !directory && error == ERROR_SHARING_VIOLATION ?
             "source is open without retirement sharing; unload the source root, keep its reader RPC available, and resume the saved migration" :
             "cannot pin farm inventory source (Windows error " + std::to_string(error) + ')');
     }
     int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(native), _O_RDONLY | _O_BINARY);
     if (fd < 0) { ::CloseHandle(native); throw std::runtime_error("cannot retain farm inventory handle"); }
-    Handle result(fd); auto const s = stat(result);
+    Handle result(fd);
+    file_io::Stat s{}; bool wide_refs_id = false;
+    int const inspected = file_io::inspect_handle(native, &s, file_io::FileUse::group, &wide_refs_id);
+    file_io::require_group_id_width(wide_refs_id, path);
+    require(!inspected, "cannot inspect farm inventory handle");
     require(directory ? file_io::is_directory(s.st_mode) : file_io::is_regular(s.st_mode), "unsupported farm inventory file type");
     return result;
 }
@@ -79,16 +86,61 @@ struct RootHandle
 #endif
     explicit RootHandle(fs::path const& input)
     {
-        path = fs::absolute(input).lexically_normal();
+#ifdef _WIN32
+        // MinGW treats an extended drive prefix as a relative path during
+        // lexical normalization. Walk the DOS drive components and preserve
+        // the caller's extended spelling for every native, no-follow open.
+        auto normalized = input;
+        if (!input.native().starts_with(L"\\\\?\\")) normalized.make_preferred();
+        auto const& name = normalized.native();
+        if (auto const root_length = pos2gpu::windows_share_root_length(name)) {
+            auto const share = fs::path(name.substr(0, root_length));
+            auto current = share;
+            ancestors.push_back(windows_open(current, true));
+            for (auto const& part : fs::path(name.substr(root_length))) {
+                if (part == "." || part.empty()) continue;
+                if (part == "..") {
+                    require(!name.starts_with(L"\\\\?\\"), "invalid extended farming directory component");
+                    if (current != share) current = current.parent_path();
+                } else current /= part;
+                ancestors.push_back(windows_open(current, true));
+            }
+            path = current;
+            handle = windows_open(path, true);
+            return;
+        }
+        bool const extended = name.starts_with(L"\\\\?\\") && name.size() >= 7 &&
+            ((name[4] >= L'A' && name[4] <= L'Z') || (name[4] >= L'a' && name[4] <= L'z')) &&
+            name[5] == L':' && name[6] == L'\\';
+        auto const drive_path = extended ? fs::path(name.substr(4)) : input;
+        if (extended) {
+            require(name.find(L'/') == name.npos, "invalid extended farming directory separator");
+            for (auto const& part : drive_path.relative_path())
+                require(part != "." && part != "..", "invalid extended farming directory component");
+        }
+        path = file_io::absolute_path(drive_path);
+#else
+        path = file_io::absolute_path(input);
+#endif
         if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
 #ifdef _WIN32
-        fs::path current = path.root_path(); ancestors.push_back(windows_open(current, true));
-        for (auto const& part : path.relative_path()) { current /= part; ancestors.push_back(windows_open(current, true)); }
+        auto native = [&](fs::path const& value) { return extended ? fs::path(L"\\\\?\\" + value.native()) : value; };
+        fs::path current = path.root_path(); ancestors.push_back(windows_open(native(current), true));
+        for (auto const& part : path.relative_path())
+        {
+            if (part == ".") continue;
+            if (part == "..") current = current.parent_path();
+            else current /= part;
+            ancestors.push_back(windows_open(native(current), true));
+        }
+        path = native(current);
         handle = windows_open(path, true);
 #else
         handle = Handle(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
         for (auto const& component : path.relative_path())
             handle = Handle(::openat(handle.fd, component.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        path = path.lexically_normal();
+        if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
 #endif
     }
     void matches(InventoryRoot const& root) const;
@@ -101,7 +153,7 @@ struct SourceHandle
 #ifdef _WIN32
     std::vector<Handle> ancestors;
 #endif
-    SourceHandle(RootHandle const& root, std::string const& name, bool retirement = false)
+    SourceHandle(RootHandle const& root, std::string const& name, bool retirement = false, bool share_delete = false)
     {
         auto const value = relative(name);
         basename = file_io::path_text(value.filename());
@@ -109,7 +161,7 @@ struct SourceHandle
         auto current = root.path;
         for (auto const& part : value.parent_path()) { current /= part; ancestors.push_back(windows_open(current, true)); }
         parent = windows_open(current, true);
-        handle = windows_open(root.path / value, false, retirement);
+        handle = windows_open(root.path / value, false, retirement, share_delete);
 #else
         parent = Handle(::fcntl(root.handle.fd, F_DUPFD_CLOEXEC, 3));
         for (auto const& part : value.parent_path())
@@ -142,7 +194,7 @@ inline std::string saved_plan_header(fs::path const& path)
             modified.tv_sec, changed.tv_sec, uint32_t(modified.tv_nsec), uint32_t(changed.tv_nsec)};
     };
     auto const saved = fields(observed(path));
-    RootHandle root(fs::absolute(path).parent_path()); SourceHandle source(root, file_io::path_text(path.filename()));
+    RootHandle root(file_io::absolute_path(path).parent_path()); SourceHandle source(root, file_io::path_text(path.filename()));
     require(fields(stat(source.handle)) == saved, "saved plan changed before its type check");
     std::array<char, 64> line{}; size_t read = 0;
     while (read < line.size())
@@ -160,7 +212,8 @@ inline bool is_replot_review(fs::path const& path)
 {
     auto const header = saved_plan_header(path);
     return header == "ordinary-group-replot-review-v1" || header == "ordinary-group-replot-review-v2" || header == "ordinary-group-replot-review-v3" ||
-        header == "ordinary-group-replot-review-v4" || header == "ordinary-group-replot-job-v1" ||
+        header == "ordinary-group-replot-review-v4" || header == "ordinary-group-replot-review-v5" || header == "ordinary-group-replot-review-v6" ||
+        header == "ordinary-group-replot-job-v1" ||
         header == "ordinary-group-replot-revalidation-v1" || header == "ordinary-group-replot-revalidation-v2" || header == "ordinary-group-replot-revalidation-v3";
 }
 } // namespace inventory_detail

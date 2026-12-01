@@ -2,6 +2,7 @@
 // checkpoint publishes output and consumed input positions together. Freed
 // blocks are not reused until that checkpoint has reached stable storage.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupStorage.hpp"
 
 namespace group_grow
@@ -85,6 +86,7 @@ public:
     }
 
     explicit MergeState(std::string path, Config cfg, bool resume, std::optional<Identity> initial);
+    int& publication_handle() { return fd_; }
     ~MergeState();
     MergeState(MergeState const&) = delete;
     MergeState& operator=(MergeState const&) = delete;
@@ -126,8 +128,8 @@ public:
     Record layout(uint64_t block_bytes) const;
     uint64_t required_bytes(Record const& record, uint64_t payload) const;
     void prepare(Record record);
-    void initialize(Record record, uint64_t bytes);
-    void reserve(uint64_t bytes);
+    char const* initialize(Record record, uint64_t bytes);
+    char const* reserve(uint64_t bytes);
     void checkpoint(std::string const& label);
     void relocate_checkpoint();
     void publish();
@@ -430,7 +432,9 @@ MergeState::load(uint64_t slots, uint64_t slot_bytes, std::array<uint8_t, 32>* a
 {
     if (slot_bytes < sizeof(Record) + 32 || slot_bytes % alignment_ || slots % alignment_ ||
         slots > size() || slot_bytes > (size() - slots) / 2) return {};
-    require(slot_bytes <= config.memory_limit_bytes / 4 && slot_bytes <= SIZE_MAX,
+    uint64_t const grant = inspection_limits_ && !inspection_limits_->assess_recovery ?
+        inspection_limits_->memory_bytes : config.memory_limit_bytes;
+    require(slot_bytes <= grant / 4 && slot_bytes <= SIZE_MAX,
             "merge checkpoints exceed memory budget");
     if (inspection_limits_) inspection_limits_->check(grow_add(multiply(slot_bytes, 4), 65536));
     std::optional<std::pair<Record, std::vector<uint32_t>>> result;
@@ -491,15 +495,15 @@ inline bool MergeState::pending(std::string const& path)
 inline void MergeState::load_ordinary(Header header)
 {
     require(header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION &&
-        header.k >= 18 && header.k <= 28 && !(header.k & 1) && header.group_size &&
-        header.strength >= 2 && header.strength <= header.k - 3, "invalid ordinary merge source");
+        pos2gpu::supported_plot_parameters(header.k, header.strength) && header.group_size, "invalid ordinary merge source");
     identity.header = header; identity.memo.resize(header.memo_length); read(sizeof(Header), identity.memo);
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(header.k);
     if (inspection_limits_) inspection_limits_->check(Engine::inspection_memory_bytes(header.k));
     require(header.chunk_index_offset >= sizeof(Header) + header.memo_length && header.chunk_index_offset < size(),
             "invalid ordinary merge source index");
     uint64_t const available = std::min(size() - header.chunk_index_offset, multiply(chunks, 8));
-    require(multiply(chunks, 24) <= config.memory_limit_bytes, "ordinary merge index exceeds memory budget");
+    if (!inspection_limits_ || inspection_limits_->assess_recovery)
+        require(multiply(chunks, 24) <= config.memory_limit_bytes, "ordinary merge index exceeds memory budget");
     std::vector<uint64_t> words(size_t((available + 7) / 8), 0), sizes(size_t(chunks), 0);
     read(header.chunk_index_offset, {reinterpret_cast<uint8_t*>(words.data()), size_t(available)});
     BitReader bits(words, available * 8);
@@ -549,8 +553,7 @@ inline MergeState::MergeState(std::string path, Config cfg, bool resume, std::op
             uint64_t(allocation.f_bsize), uint64_t(allocation.f_frsize)});
         expected_bytes_ = size();
 #ifdef __linux__
-        struct statfs filesystem{}; require(!::fstatfs(fd_, &filesystem), "cannot inspect merge filesystem");
-        cow_ = unsigned(filesystem.f_type) == 0x9123683eu;
+        cow_ = growth_needs_cow_headroom(fd_);
 #endif
         discover(resume, std::move(initial));
     }
@@ -639,8 +642,7 @@ inline void MergeState::discover(bool resume, std::optional<Identity> initial,
         identity.header.version = PlotGroupFile::FORMAT_VERSION;
         identity.header.chunk_index_offset = sizeof(Header) + identity.memo.size(); identity.bytes = 0;
     }
-    require(identity.header.magic == PlotGroupFile::MAGIC && identity.header.k >= 18 && identity.header.k <= 28 &&
-        !(identity.header.k & 1) && identity.header.strength >= 2 && identity.header.strength <= identity.header.k - 3,
+    require(identity.header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(identity.header.k, identity.header.strength),
         "invalid merge identity");
 }
 
@@ -719,18 +721,16 @@ inline void MergeState::prepare(Record record)
     // Read-only admission may walk the original source before reserve().
     state.block_limit = state.map_count;
 }
-inline void MergeState::initialize(Record record, uint64_t bytes)
+inline char const* MergeState::initialize(Record record, uint64_t bytes)
 {
     require(!active && confirmed_, "invalid merge initialization"); restore_extent(); prepare(record);
-    reserve(bytes);
+    if (auto const* reason = reserve(bytes)) return reason;
     if (!identity.bytes)
     {
         Header header = identity.header; header.version = bootstrap_version; header.chunk_index_offset = state.anchor;
         value(0, header); write(sizeof(Header), identity.memo); sync();
-        auto parent = file_io::native_path(path_).parent_path(); if (parent.empty()) parent = ".";
-        int directory = file_io::open_file(parent.c_str(), file_io::read_only | file_io::close_on_exec | file_io::directory);
-        require(directory >= 0, "cannot open merge parent directory"); int status = file_io::flush(directory); file_io::close_file(directory);
-        require(!status, "cannot sync merge parent directory"); grow_failpoint("merge-bootstrap");
+        file_io::sync_directory(file_io::native_path(publication::path(path_)).parent_path(), "merge parent directory", 0);
+        grow_failpoint("merge-bootstrap");
     }
     locators(state.anchor, state.anchor + 2 * alignment_);
     locators(state.storage_bytes - 2 * alignment_, state.anchor + 2 * alignment_);
@@ -738,48 +738,32 @@ inline void MergeState::initialize(Record record, uint64_t bytes)
     Header header = identity.header; header.version = construction_version; header.chunk_index_offset = state.anchor;
     value(0, header); sync(); active = true;
     identity.pending = true; identity.pending_peak_bytes = state.storage_bytes;
+    return nullptr;
 }
-inline void MergeState::reserve(uint64_t bytes)
+inline char const* MergeState::reserve(uint64_t bytes)
 {
     require(confirmed_ && bytes <= config.capacity_bytes && bytes >= footer_bytes(), "merge workspace exceeds capacity");
     check_path();
 #ifdef __linux__
-    if (size())
-    {
-        alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
-        for (uint64_t position = 0; position < size();)
-        {
-            data.fill(0); auto* query = reinterpret_cast<struct fiemap*>(data.data());
-            query->fm_start = position; query->fm_length = size() - position;
-            query->fm_flags = FIEMAP_FLAG_SYNC; query->fm_extent_count = 64;
-            if (::ioctl(fd_, FS_IOC_FIEMAP, query))
-            {
-                require(!cow_ && (errno == EOPNOTSUPP || errno == ENOTTY || errno == ENOSYS), "cannot inspect merge target sharing"); break;
-            }
-            if (!query->fm_mapped_extents) break;
-            auto* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
-            for (uint32_t i = 0; i < query->fm_mapped_extents; ++i)
-                require(!(extents[i].fe_flags & FIEMAP_EXTENT_SHARED), "shared merge target requires unsharing");
-            auto const& last = extents[query->fm_mapped_extents - 1];
-            uint64_t const next = grow_add(last.fe_logical, last.fe_length);
-            require(next > position, "invalid merge extent map"); position = next;
-            if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
-        }
-    }
+    uint64_t const shared = possible_shared_prefix(fd_, size(),
+        "shared merge target requires unsharing", "cannot inspect merge target sharing");
+    if (shared) cow_ = true;
     if (cow_)
     {
         file_io::Space space{}; require(!file_io::space_fd(fd_, &space) && space.f_frsize, "cannot inspect merge CoW headroom");
         uint64_t const transaction = std::min(config.checkpoint_bytes, state.transaction_bytes);
         uint64_t const extra = grow_add(std::max(transaction, state.block_bytes),
             grow_add(config.codec_bytes, grow_add(config.window_bytes, footer_bytes())));
-        uint64_t const needed = grow_add(bytes > size() ? bytes - size() : 0, extra);
-        require(needed / space.f_frsize + (needed % space.f_frsize != 0) <= space.f_bavail,
-                "merge physical CoW workspace exceeds available space");
+        uint64_t const needed = grow_add(grow_add(bytes > size() ? bytes - size() : 0, shared), extra);
+        if (needed / space.f_frsize + (needed % space.f_frsize != 0) > space.f_bavail)
+            return "merged copy-on-write workspace exceeds available space. Use --construction incremental";
     }
 #endif
 #if defined(__linux__) || defined(_WIN32)
     int status;
     do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
+    if (status && pos2gpu::unsupported_reservation(errno))
+        return "filesystem cannot reserve merged workspace while preserving file length. Use --construction incremental";
     require(!status, "merge physical allocation preflight failed without changing committed bytes");
     sync(); grow_failpoint("merge-allocated");
 #else
@@ -794,6 +778,7 @@ inline void MergeState::reserve(uint64_t bytes)
     // discoverable locators at the new end before any old footer is reused.
     if (active)
     { locators(state.storage_bytes - 2 * alignment_, state.anchor + 2 * alignment_); sync(); }
+    return nullptr;
 }
 inline void MergeState::checkpoint_bytes()
 {
@@ -924,8 +909,7 @@ inline void MergeState::validate() const
         state.members >= state.original.group_size && state.target.group_size == state.members &&
         state.original.magic == PlotGroupFile::MAGIC && state.target.magic == PlotGroupFile::MAGIC &&
         state.original.version == PlotGroupFile::FORMAT_VERSION && state.target.version == PlotGroupFile::FORMAT_VERSION &&
-        state.original.k >= 18 && state.original.k <= 28 && !(state.original.k & 1) &&
-        state.original.strength >= 2 && state.original.strength <= state.original.k - 3 &&
+        pos2gpu::supported_plot_parameters(state.original.k, state.original.strength) &&
         state.original.group_id == state.target.group_id && state.original.k == state.target.k &&
         state.original.strength == state.target.strength && state.original.meta_group == state.target.meta_group &&
         state.original.memo_length == state.target.memo_length &&

@@ -10,6 +10,7 @@
 // cancel_requested() is cheap enough to call from tight loops.
 
 #pragma once
+#include <stdexcept>
 
 namespace pos2gpu {
 
@@ -23,6 +24,15 @@ void install_cancel_signal_handlers();
 // True if a cancelling signal has been received since program start
 // (or since reset_cancel_for_tests()).
 bool cancel_requested() noexcept;
+
+struct PlotInterrupted : std::runtime_error {
+    PlotInterrupted() : std::runtime_error("plotting interrupted") {}
+};
+
+inline void check_plot_cancelled()
+{
+    if (cancel_requested()) throw PlotInterrupted{};
+}
 
 // Programmatic cancel — sets the same flag the signal handler does,
 // without the user-facing "Press Ctrl-C again" message. Intended for

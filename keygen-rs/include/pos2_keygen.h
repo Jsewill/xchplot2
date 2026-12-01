@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,7 +38,7 @@ extern "C" {
 //   pool_key_ptr + pool_kind   : 48B pool PK (POS2_POOL_PK) or 32B pool
 //                                contract puzzle hash (POS2_POOL_PH).
 //                                Both pool modes include the V2 taproot term.
-//   strength, plot_index, meta_group : v2 proof-of-space parameters.
+//   strength, plot_index, collection : v2 proof-of-space parameters.
 //
 // Outputs:
 //   out_plot_id                : 32 bytes.
@@ -52,18 +53,22 @@ int pos2_keygen_derive_plot(
     const uint8_t* seed_ptr, size_t seed_len,
     const uint8_t* farmer_pk_ptr,
     const uint8_t* pool_key_ptr, int pool_kind,
-    uint8_t strength, uint16_t plot_index, uint8_t meta_group,
+    uint8_t strength, uint16_t plot_index, uint8_t collection,
     uint8_t* out_plot_id,
     uint8_t* out_memo_buf, size_t* inout_memo_len);
 
 // Shared group identity and memo using the current key/taproot derivation.
-// Same inputs/outputs as derive_plot, without per-member index/meta_group.
+// Same inputs/outputs as derive_plot, without per-member index/collection.
 int pos2_keygen_derive_group(
     const uint8_t* seed_ptr, size_t seed_len,
     const uint8_t* farmer_pk_ptr,
     const uint8_t* pool_key_ptr, int pool_kind,
     uint8_t strength, uint8_t out_group_id[32],
     uint8_t* out_memo_buf, size_t* inout_memo_len);
+
+// Verify the saved pool, farmer and master keys against the recorded group.
+bool pos2_keygen_matches_memo(const uint8_t* memo, size_t memo_len,
+    uint8_t strength, const uint8_t group_id[32]);
 
 // Decode a Chia bech32m address ("xch1..." mainnet or "txch1..." testnet)
 // into a 32-byte puzzle hash. `address` must be a NUL-terminated C string.

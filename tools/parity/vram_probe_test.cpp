@@ -11,6 +11,8 @@
 // Pure integer arithmetic — no SYCL, CUDA, Level Zero, or device.
 
 #include "host/VramProbe.hpp"
+#include "gpu/OpenClMemory.hpp"
+#include <cstring>
 
 #include <cstdint>
 #include <cstdio>
@@ -40,7 +42,7 @@ void check_eq(std::uint64_t got, std::uint64_t want, char const* what)
 
 void test_arc_b580_idle()
 {
-    // Intel Arc B580, idle, as reported by POS2GPU_VRAM_PROBE_DEBUG=1:
+    // Intel Arc B580, idle, as reported by --gpu-trace on:
     //   sysman size 12216 MiB, sysman free 11688 MiB, global_mem_size 11605 MiB
     // Free EXCEEDS global_mem_size because sysman measures physical memory and
     // 611 MiB of the card is not allocatable. Bounding free by global_mem_size
@@ -211,6 +213,104 @@ void test_integrated_memory()
           "integrated: reject unavailable driver reading");
 }
 
+#if defined(CL_DEVICE_IL_VERSION) && defined(CL_DEVICE_GLOBAL_FREE_MEMORY_AMD)
+struct MockOpenClDevice {
+    char const* name;
+    uint32_t unified;
+    size_t free_kib;
+    bool atomics = true;
+    bool usm = true;
+    bool spirv = true;
+    cl_device_svm_capabilities svm = 0;
+};
+MockOpenClDevice opencl_devices[] = {{"GPU A", 0, 256}, {"GPU B", 0, 0}};
+
+cl_int CL_API_CALL mock_platforms(cl_uint, cl_platform_id* result, cl_uint* count)
+{
+    if (count) *count = 1;
+    if (result) *result = reinterpret_cast<cl_platform_id>(opencl_devices);
+    return CL_SUCCESS;
+}
+cl_int CL_API_CALL mock_devices(cl_platform_id, cl_device_type, cl_uint, cl_device_id* result, cl_uint* count)
+{
+    if (count) *count = 2;
+    if (result) {
+        result[0] = reinterpret_cast<cl_device_id>(&opencl_devices[0]);
+        result[1] = reinterpret_cast<cl_device_id>(&opencl_devices[1]);
+    }
+    return CL_SUCCESS;
+}
+cl_int CL_API_CALL mock_info(cl_device_id id, cl_device_info key, size_t size, void* value, size_t* bytes)
+{
+    auto const& dev = *reinterpret_cast<MockOpenClDevice const*>(id);
+    auto copy = [&](void const* data, size_t n) {
+        if (bytes) *bytes = n;
+        if (!value) return CL_SUCCESS;
+        if (n > size) return CL_INVALID_VALUE;
+        std::memcpy(value, data, n);
+        return CL_SUCCESS;
+    };
+    uint32_t const vendor = 0x1002, cus = 64;
+    cl_ulong const total = MiB;
+    std::string extensions = "cl_amd_device_attribute_query cl_khr_pci_bus_info";
+    if (dev.atomics) extensions += " cl_khr_int64_base_atomics";
+    if (dev.usm) extensions += " cl_intel_unified_shared_memory";
+    char const* il = dev.spirv ? "SPIR-V_1.2" : "";
+    size_t const free[] = {dev.free_kib, dev.free_kib / 2};
+    switch (key) {
+        case CL_DEVICE_NAME: return copy(dev.name, std::strlen(dev.name) + 1);
+        case CL_DEVICE_VENDOR_ID: return copy(&vendor, sizeof(vendor));
+        case CL_DEVICE_MAX_COMPUTE_UNITS: return copy(&cus, sizeof(cus));
+        case CL_DEVICE_GLOBAL_MEM_SIZE: return copy(&total, sizeof(total));
+        case CL_DEVICE_EXTENSIONS: return copy(extensions.c_str(), extensions.size() + 1);
+        case CL_DEVICE_IL_VERSION: return copy(il, std::strlen(il) + 1);
+        case CL_DEVICE_SVM_CAPABILITIES: return copy(&dev.svm, sizeof(dev.svm));
+        case CL_DEVICE_HOST_UNIFIED_MEMORY: return copy(&dev.unified, sizeof(dev.unified));
+#ifdef CL_DEVICE_PCI_BUS_INFO_KHR
+        case CL_DEVICE_PCI_BUS_INFO_KHR: {
+            std::array<unsigned, 4> const pci{0, 0x1b, 0, 0};
+            return copy(pci.data(), sizeof(pci));
+        }
+#endif
+        case CL_DEVICE_GLOBAL_FREE_MEMORY_AMD: return copy(free, sizeof(free));
+        default: return CL_INVALID_VALUE;
+    }
+}
+void test_opencl()
+{
+    auto probe = [] { return pos2gpu::match_opencl_device("GPU B", 0x1002, 64, MiB,
+                                                          mock_platforms, mock_devices, mock_info); };
+    auto cl = probe();
+    size_t free = 1, total = 0;
+    check(!cl.plotting_error && cl.memory(free, total, false) && !free && total == MiB,
+          "OpenCL: selects the matching GPU and preserves its valid zero reading");
+#ifdef CL_DEVICE_PCI_BUS_INFO_KHR
+    check(cl.has_pci && cl.pci[1] == 0x1b, "OpenCL: reads the selected device PCI address");
+#endif
+    opencl_devices[1].atomics = false;
+    check(probe().plotting_error, "OpenCL: unavailable 64-bit atomics prevent kernel admission");
+    opencl_devices[1].atomics = true;
+    opencl_devices[1].usm = false;
+    check(probe().plotting_error, "OpenCL: missing Intel USM and system SVM prevent kernel admission");
+    opencl_devices[1].svm = CL_DEVICE_SVM_FINE_GRAIN_SYSTEM;
+    check(!probe().plotting_error, "OpenCL: fine-grained system SVM satisfies the allocator requirement");
+    opencl_devices[1].usm = true;
+    opencl_devices[1].spirv = false;
+    check(probe().plotting_error, "OpenCL: missing SPIR-V prevents kernel admission");
+    opencl_devices[1].spirv = true;
+    opencl_devices[1].free_kib = 300;
+    check(cl.memory(free, total, true) && free == 300 * 1024, "OpenCL: live, device-specific free KiB");
+    opencl_devices[1].free_kib = 2048;
+    check(!cl.memory(free, total, false), "OpenCL: invalid counter exceeds allocation capacity");
+    opencl_devices[1].free_kib = 128;
+    opencl_devices[1].unified = 1;
+    check(probe().memory(free, total, false) && !probe().memory(free, total, true),
+          "OpenCL: shared counter cannot measure a dedicated GPU peak");
+    opencl_devices[0].name = opencl_devices[1].name;
+    check(!probe().device, "OpenCL: ambiguous visible GPU fails closed");
+}
+#endif
+
 void test_windows_hip_worker()
 {
     using pos2gpu::windows_hip_worker_node;
@@ -236,6 +336,62 @@ void test_windows_hip_worker()
           "Windows HIP: oversubscription leaves zero headroom");
 }
 
+void test_runtime_device_selection()
+{
+    static int bound, get_error, fail_set, read_error, queries, switches;
+    static size_t target_free, target_total;
+    bound = get_error = read_error = queries = switches = 0;
+    fail_set = -1;
+    target_free = MiB; target_total = 2 * MiB;
+    pos2gpu::RuntimeMemoryProbe<int> const probe{
+        [](int* previous) { *previous = bound; return get_error; },
+        [](int device) {
+            ++switches;
+            if (device == fail_set) return 1;
+            bound = device;
+            return 0;
+        },
+        [](size_t* free, size_t* total) {
+            ++queries;
+            *free = bound == 1 ? target_free : 7 * MiB;
+            *total = bound == 1 ? target_total : 8 * MiB;
+            return read_error;
+        }};
+    size_t free = 0, total = 0;
+    check(probe.read(1, free, total) && free == target_free && total == target_total &&
+          bound == 0 && queries == 1 && switches == 2, "CUDA/HIP: query the target and restore the caller's adapter");
+    auto rejected = [&](pos2gpu::RuntimeMemoryProbe<int> api, int reads) {
+        queries = 0;
+        free = 11; total = 22;
+        return !api.read(1, free, total) && free == 11 && total == 22 && queries == reads;
+    };
+    auto api = probe;
+    api.get_device = nullptr;
+    check(rejected(api, 0), "CUDA/HIP: missing device getter cannot establish the target");
+    get_error = 1;
+    check(rejected(probe, 0), "CUDA/HIP: failed device getter cannot credit the current adapter");
+    get_error = 0; bound = -1;
+    check(rejected(probe, 0), "CUDA/HIP: an invalid original ordinal cannot be restored");
+    bound = 0;
+    api = probe; api.set_device = nullptr;
+    check(rejected(api, 0), "CUDA/HIP: missing device setter prevents a required switch");
+    fail_set = 1;
+    check(rejected(probe, 0), "CUDA/HIP: failed target switch cannot credit the current adapter");
+    fail_set = 0;
+    check(rejected(probe, 1), "CUDA/HIP: refuse a result if restoring the previous adapter failed");
+    bound = 0; fail_set = -1; read_error = 1;
+    check(rejected(probe, 1) && bound == 0, "CUDA/HIP: restore the caller's adapter after a failed query");
+    read_error = 0; bound = 1; switches = 0; target_free = 0;
+    check(api.read(1, free, total) && !free && total == target_total && !switches,
+          "CUDA/HIP: the bound target needs no setter, including under full memory pressure");
+    api = probe; api.mem_get_info = nullptr;
+    check(rejected(api, 0), "CUDA/HIP: missing memory query");
+    target_free = target_total + 1;
+    check(rejected(probe, 1), "CUDA/HIP: free exceeds total");
+    target_free = target_total = 0;
+    check(rejected(probe, 1), "CUDA/HIP: invalid zero total");
+}
+
 } // namespace
 
 int main()
@@ -248,6 +404,10 @@ int main()
     test_unknown_global_mem();
     test_integrated_memory();
     test_windows_hip_worker();
+    test_runtime_device_selection();
+#if defined(CL_DEVICE_IL_VERSION) && defined(CL_DEVICE_GLOBAL_FREE_MEMORY_AMD)
+    test_opencl();
+#endif
 
     if (failures) {
         std::printf("\n%d FAILURE(S)\n", failures);

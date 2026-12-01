@@ -1,3 +1,5 @@
+#include "host/PlotParameters.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupGpu.hpp"
 #include "host/GpuCleanup.hpp"
 #include "host/GroupGpuPacked.hpp"
@@ -31,7 +33,7 @@ namespace
 constexpr uint64_t runtime_host_bytes = uint64_t(1300) << 20;
 // Match the production spill engine's aggregate pinned staging allocation.
 // The device drain splits it into alternating windows without growing the budget.
-constexpr uint64_t transfer_window_bytes = uint64_t(64) << 20;
+constexpr uint64_t transfer_window_bytes = pos2gpu::GpuFragmentSink::window_bytes;
 
 bool locked_host_allocations(sycl::queue const& queue)
 {
@@ -95,6 +97,7 @@ struct OutputWallTimings
 
 struct TimedCopyEvent
 {
+    sycl::queue& queue;
     sycl::event event;
     OutputWallTimings& wall;
     bool profile_event;
@@ -102,7 +105,7 @@ struct TimedCopyEvent
     {
         {
             AddWallTime const timing(wall.transfer_wait_ns, wall.enabled);
-            event.wait_and_throw();
+            pos2gpu::sycl_backend::finish_copy(queue, event);
         }
         if (profile_event)
         {
@@ -134,21 +137,21 @@ struct FreePinned
 using PinnedU64 = std::unique_ptr<uint64_t, FreePinned<uint64_t, pos2gpu::streaming_free_pinned_uint64>>;
 using PinnedU32 = std::unique_ptr<uint32_t, FreePinned<uint32_t, pos2gpu::streaming_free_pinned_uint32>>;
 
-uint64_t device_peak(int k, std::string const& tier)
+uint64_t device_peak(int k, int strength, std::string const& tier)
 {
-    if (tier == "plain") return pos2gpu::streaming_plain_peak_bytes(k);
-    if (tier == "compact") return pos2gpu::streaming_peak_bytes(k);
-    if (tier == "minimal") return pos2gpu::streaming_minimal_peak_bytes(k);
-    if (tier == "tiny") return pos2gpu::streaming_tiny_peak_bytes(k);
-    return pos2gpu::streaming_pinned_peak_bytes(k);
+    if (tier == "plain") return pos2gpu::streaming_plain_peak_bytes(k, strength);
+    if (tier == "compact") return pos2gpu::streaming_peak_bytes(k, strength);
+    if (tier == "minimal") return pos2gpu::streaming_minimal_peak_bytes(k, strength);
+    if (tier == "tiny") return pos2gpu::streaming_tiny_peak_bytes(k, strength);
+    return pos2gpu::streaming_pinned_peak_bytes(k, strength);
 }
 
-uint64_t host_peak(int k, std::string const& tier)
+uint64_t host_peak(int k, int strength, std::string const& tier)
 {
     if (tier == "pool" || tier == "plain") return pos2gpu::streaming_plain_host_bytes(k);
     if (tier == "compact") return pos2gpu::streaming_compact_host_bytes(k);
-    if (tier == "minimal") return pos2gpu::streaming_minimal_host_bytes(k);
-    return pos2gpu::streaming_tiny_host_bytes(k);
+    if (tier == "minimal") return pos2gpu::streaming_minimal_host_bytes(k, strength);
+    return pos2gpu::streaming_tiny_host_bytes(k, strength);
 }
 // The mandatory floor includes lazy tables and the same margin as preflight.
 // Candidate scratch can also use smaller runtime allocations below its full
@@ -197,7 +200,7 @@ struct GpuProducer::Impl
     detail::OutputHandoff handoff;
     std::string selected;
     std::unique_ptr<pos2gpu::GpuBufferPool> pool;
-    std::unique_ptr<sycl::queue> copy_queue;
+    pos2gpu::sycl_backend::QueuePtr copy_queue;
     uint64_t* device_output = nullptr;
     uint64_t* device_packed = nullptr;
     uint64_t packed_scratch_words = 0;
@@ -208,20 +211,15 @@ struct GpuProducer::Impl
     Impl(int k_, int strength_, GpuProducerOptions options_)
         : k(k_), strength(strength_), options(std::move(options_)), capacity(0)
     {
-        char const* const phase_timing = std::getenv("POS2GPU_PHASE_TIMING");
-        profile = options.profile || (phase_timing && phase_timing[0] == '1');
-        if (k < 18 || k > 28 || (k & 1) || strength < 2 || strength > k - 3)
-            throw std::invalid_argument("GPU producer requires even k in [18, 28] and strength in [2, k-3]");
-        if (options.tier != "auto" && options.tier != "pool" && options.tier != "plain" &&
-            options.tier != "compact" && options.tier != "minimal" &&
-            options.tier != "tiny" && options.tier != "pinned")
+        profile = options.profile || pos2gpu::plot_runtime_options().phase_timing;
+        pos2gpu::validate_plot_parameters(k, strength);
+        if (!valid_gpu_tier(options.tier))
             throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
         if (pos2gpu::host_guard_on())
-            throw std::invalid_argument("GPU growth RAM admission requires XCHPLOT2_HOST_GUARD to be disabled");
+            throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");
+        if (options.device_id == -1) options.device_id = pos2gpu::default_gpu_device();
         if (options.device_id < 0 || options.device_id >= pos2gpu::gpu_device_count())
             throw std::invalid_argument("GPU device index is outside the available GPU inventory");
-        if (char const* v = std::getenv("XCHPLOT2_SPILL_T1META"); v && v[0] == '1')
-            throw std::invalid_argument("same-file GPU growth does not permit XCHPLOT2_SPILL_T1META disk offload");
         pos2gpu::bind_current_device(options.device_id);
         capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
         for (auto* buffer : {&output, &meta, &t3, &t2_meta}) buffer->get_deleter().bytes = capacity * sizeof(uint64_t);
@@ -258,33 +256,44 @@ struct GpuProducer::Impl
                     // This optional allocation must not turn an otherwise
                     // admitted pooled run into CPU/streaming fallback when a
                     // concurrent GPU tenant takes the extra headroom.
+                    pos2gpu::sycl_backend::QueuePtr candidate_queue;
                     try
                     {
                         // Construct the optional queue before allocating its
                         // slot, so queue failure has no device allocation to
                         // unwind. Both failures leave the serial pool usable.
-                        std::unique_ptr<sycl::queue> candidate_queue;
                         if (profile)
                         {
                             try
                             {
-                                candidate_queue = std::make_unique<sycl::queue>(queue->get_context(),
-                                    queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(),
+                                candidate_queue = pos2gpu::sycl_backend::make_queue(queue->get_context(),
+                                    queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(queue->get_device()),
                                     sycl::property_list{sycl::property::queue::in_order{},
                                                         sycl::property::queue::enable_profiling{}});
                                 copy_event_profiling = true;
                             }
-                            catch (sycl::exception const&) {}
+                            catch (sycl::exception const& e) { if (pos2gpu::is_gpu_device_loss(e.what())) throw; }
                         }
                         if (!candidate_queue)
-                            candidate_queue = std::make_unique<sycl::queue>(queue->get_context(),
-                                queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(),
+                            candidate_queue = pos2gpu::sycl_backend::make_queue(queue->get_context(),
+                                queue->get_device(), pos2gpu::sycl_backend::queue_error_handler(queue->get_device()),
                                 sycl::property::queue::in_order{});
-                        auto* candidate_output = sycl::malloc_device<uint64_t>(capacity, *queue);
+                    }
+                    catch (std::exception const& e) { if (pos2gpu::is_gpu_device_loss(e.what())) throw; }
+                    if (candidate_queue)
+                    {
+                        auto allocate = [&](size_t count) {
+                            return pos2gpu::sycl_backend::try_device_allocation(*queue, [&] {
+                                return sycl::malloc_device<uint64_t>(count, *queue);
+                            });
+                        };
+                        auto release = [&](uint64_t* ptr) {
+                            pos2gpu::release_gpu_memory("GPU device output", capacity * sizeof(uint64_t),
+                                &pos2gpu::GpuCleanupCharges::device, [&] { sycl::free(ptr, *queue); }, true);
+                        };
+                        std::unique_ptr<uint64_t, decltype(release)> candidate_output(allocate(capacity), release);
                         if (candidate_output)
                         {
-                            device_output = candidate_output;
-                            copy_queue = std::move(candidate_queue);
                             // Reserve the slot and the lazy pair_a together,
                             // then grant only the remaining match scratch.
                             twophase_budget_bytes = overlap_budget;
@@ -296,20 +305,17 @@ struct GpuProducer::Impl
                             {
                                 uint64_t const words = (transfer_capacity() + 1) / 2;
                                 uint64_t const packed_budget = overlap_budget - words * sizeof(uint64_t);
-                                try
+                                device_packed = allocate(words);
+                                if (device_packed)
                                 {
-                                    device_packed = sycl::malloc_device<uint64_t>(words, *queue);
-                                    if (device_packed)
-                                    {
-                                        packed_scratch_words = words;
-                                        twophase_budget_bytes = packed_budget;
-                                    }
+                                    packed_scratch_words = words;
+                                    twophase_budget_bytes = packed_budget;
                                 }
-                                catch (std::exception const&) {}
                             }
+                            device_output = candidate_output.release();
+                            copy_queue = std::move(candidate_queue);
                         }
                     }
-                    catch (std::exception const&) {}
                 }
                 selected = "pool";
                 return;
@@ -328,12 +334,14 @@ struct GpuProducer::Impl
             for (char const* candidate : {"plain", "compact", "minimal", "tiny"})
             {
                 selected = candidate;
-                if (pos2gpu::vram_fits(memory.free_bytes, device_peak(k, selected), margin)) break;
+                if (pos2gpu::vram_fits(memory.free_bytes, device_peak(k, strength, selected), margin)) break;
             }
         }
-        auto const required = device_peak(k, selected);
+        auto const required = device_peak(k, strength, selected);
         if (!pos2gpu::vram_fits(memory.free_bytes, required, margin))
-            throw pos2gpu::InsufficientVramError("GPU growth tier peak plus VRAM buffer exceeds free device memory");
+            throw pos2gpu::InsufficientVramError(selected + " tier needs " +
+                pos2gpu::fmt_alloc_bytes(pos2gpu::vram_peak_with_margin(required, margin)) +
+                " including the VRAM buffer. The plotting budget is " + pos2gpu::fmt_alloc_bytes(memory.free_bytes));
         base_device_floor = required + margin;
         twophase_budget_bytes = pos2gpu::vram_scratch_budget(memory.free_bytes, required, margin);
     }
@@ -360,13 +368,13 @@ struct GpuProducer::Impl
         cleanup("GPU output", [&] { handoff.finish(); });
         // Borrowed and tiled pipelines can fail at a host-side check before
         // their last wait. Surface pending driver errors before releasing USM.
-        cleanup("GPU generation queue", [&] { queue->wait_and_throw(); });
+        cleanup("GPU generation queue", [&] { pos2gpu::sycl_backend::finish_queue(*queue); });
         if (device_output)
         {
             // A completed wait can still report an asynchronous error. Attempt
             // every remaining wait/free independently instead of leaking all
             // later resources after the first error.
-            cleanup("GPU copy queue", [&] { copy_queue->wait_and_throw(); });
+            cleanup("GPU copy queue", [&] { pos2gpu::sycl_backend::finish_queue(*copy_queue); });
             pos2gpu::release_gpu_memory("GPU device output", capacity * sizeof(uint64_t), &pos2gpu::GpuCleanupCharges::device,
                 [&] { sycl::free(device_output, *queue); });
             if (device_packed)
@@ -384,7 +392,7 @@ struct GpuProducer::Impl
 
     void check_backend_result() const
     {
-        queue->throw_asynchronous();
+        pos2gpu::sycl_backend::deliver_async_errors(*queue);
         if (pos2gpu::async_error_count())
             throw std::runtime_error("GPU member generation reported an asynchronous backend error: " +
                                      pos2gpu::first_async_error());
@@ -428,6 +436,7 @@ struct GpuProducer::Impl
         result.strength = strength;
         result.profile = options.profile;
         result.host_threads = options.host_threads;
+        result.reserve_host_threads = options.reserve_host_threads;
         result.twophase_budget_bytes = twophase_budget_bytes;
         return result;
     }
@@ -477,7 +486,7 @@ struct GpuProducer::Impl
     void release(PinnedU64& buffer)
     {
         if (!buffer) return;
-        queue->wait_and_throw();
+        pos2gpu::sycl_backend::finish_queue(*queue);
         auto* owned = buffer.release();
         pos2gpu::checked_gpu_free(buffer.get_deleter().bytes, &pos2gpu::GpuCleanupCharges::host,
             [&] { pos2gpu::streaming_free_pinned_uint64(owned); });
@@ -503,16 +512,15 @@ GpuProducer::~GpuProducer() = default;
 std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int strength,
     GpuProducerOptions const& options, bool current)
 {
-    if (k < 18 || k > 28 || (k & 1) || strength < 2 || strength > k - 3)
-        throw std::invalid_argument("GPU producer requires even k in [18, 28] and strength in [2, k-3]");
-    if (options.tier != "auto" && options.tier != "pool" && options.tier != "plain" &&
-        options.tier != "compact" && options.tier != "minimal" && options.tier != "tiny" && options.tier != "pinned")
+    pos2gpu::validate_plot_parameters(k, strength);
+    if (!valid_gpu_tier(options.tier))
         throw std::invalid_argument("GPU tier must be auto, pool, plain, compact, minimal, tiny, or pinned");
     if (pos2gpu::host_guard_on())
-        throw std::invalid_argument("GPU growth RAM admission requires XCHPLOT2_HOST_GUARD to be disabled");
-    if (char const* v = std::getenv("XCHPLOT2_SPILL_T1META"); v && v[0] == '1')
-        throw std::invalid_argument("same-file GPU growth does not permit XCHPLOT2_SPILL_T1META disk offload");
-    pos2gpu::bind_current_device(options.device_id);
+        throw std::invalid_argument("GPU growth RAM admission requires --host-guard off");
+    int const device = options.device_id == -1 ? pos2gpu::default_gpu_device() : options.device_id;
+    if (device < 0 || device >= pos2gpu::gpu_device_count())
+        throw std::invalid_argument("GPU device index is outside the available GPU inventory");
+    pos2gpu::bind_current_device(device);
     auto const adapter_host_bytes = runtime_host_bytes + sizeof(Impl);
     uint64_t room = UINT64_MAX;
     if (current)
@@ -522,7 +530,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     }
     auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
     auto const margin = pos2gpu::vram_safety_margin();
-    auto const identity = pos2gpu::gpu_physical_identity(options.device_id);
+    auto const identity = pos2gpu::gpu_physical_identity(device);
     std::vector<GpuProducerPreflight> result;
     auto append = [&](char const* tier, uint64_t device, uint64_t host)
     {
@@ -541,7 +549,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     for (auto tier : {"plain", "compact", "minimal", "tiny", "pinned"})
         if (options.tier == tier || (options.tier == "auto" && std::string_view(tier) != "pinned"))
         {
-            append(tier, device_peak(k, tier), std::max(host_peak(k, tier), adapter_host_bytes + capacity * sizeof(uint64_t)));
+            append(tier, device_peak(k, strength, tier), std::max(host_peak(k, strength, tier), adapter_host_bytes + capacity * sizeof(uint64_t)));
             if (current && !result.empty()) break;
         }
     return result;
@@ -604,7 +612,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
     }
     // Production host estimates include rotating drains and compression/index
     // scratch. Keep that conservative bound for borrowed generation as well.
-    return std::max(host_peak(impl_->k, impl_->selected), planned);
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
@@ -616,7 +624,7 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     // The production bound also includes host-sort buffers and cached streaming
     // tables. Do not subtract them or claim the device-sort output saving for
     // the tiny/pinned host-sort paths.
-    return std::max(host_peak(impl_->k, impl_->selected), retained) + window;
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), retained) + window;
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
 uint64_t GpuProducer::locked_host_output_bytes() const
@@ -856,7 +864,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         impl_->check_backend_result();
         if (!result.fragments().empty() || result.t3_count > impl_->capacity)
             throw std::logic_error("GPU producer device output returned invalid fragment storage or count");
-        auto pending = impl_->handoff.launch([impl = impl_.get(), count = result.t3_count, member = wall.member, scope = pos2gpu::scoped_async_errors(),
+        auto pending = impl_->handoff.launch([impl = impl_.get(), count = result.t3_count, member = wall.member, scope = pos2gpu::capture_async_errors(),
                                       consume = std::move(consume), consume_packed = std::move(consume_packed)]() mutable
         {
             pos2gpu::ScopedAsyncErrors bind(scope);
@@ -873,10 +881,11 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                         throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
                     (void)detail::launch_validate_packed_fragments(impl->k, impl->device_output, count,
                                                                   impl->device_packed, queue);
-                    TimedCopyEvent metadata{queue.memcpy(impl->transfer.get(), impl->device_packed,
+                    TimedCopyEvent metadata{queue, queue.memcpy(impl->transfer.get(), impl->device_packed,
                         layout.metadata_words * sizeof(uint64_t)), wall, impl->copy_event_profiling};
                     wall.bytes += layout.metadata_words * sizeof(uint64_t);
                     metadata.wait_and_throw();
+                    pos2gpu::check_gpu_output();
                     PackedMemberValidation validation;
                     auto const* summaries = reinterpret_cast<PackedMemberValidation const*>(
                         impl->transfer.get() + layout.boundary_words);
@@ -926,8 +935,8 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                         AddWallTime const timing(wall.submit_ns, wall.enabled);
                         auto event = queue.memcpy(tile.data(), impl->device_packed, tile.size_bytes());
                         wall.bytes += tile.size_bytes();
-                        return TimedCopyEvent{std::move(event), wall, impl->copy_event_profiling};
-                    }, [&] { queue.wait_and_throw(); });
+                        return TimedCopyEvent{queue, std::move(event), wall, impl->copy_event_profiling};
+                    }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
                     if (pos2gpu::async_error_count())
                         throw std::runtime_error("GPU compact output reported an asynchronous backend error: " +
                                                  pos2gpu::first_async_error());
@@ -936,7 +945,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                 }
                 catch (...)
                 {
-                    try { queue.wait_and_throw(); } catch (...) {}
+                    try { pos2gpu::sycl_backend::finish_queue(queue); } catch (...) {}
                     throw;
                 }
             }
@@ -960,8 +969,8 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
                 AddWallTime const timing(wall.submit_ns, wall.enabled);
                 auto event = queue.memcpy(tile.data(), impl->device_output + offset, tile.size_bytes());
                 wall.bytes += tile.size_bytes();
-                return TimedCopyEvent{std::move(event), wall, impl->copy_event_profiling};
-            }, [&] { queue.wait_and_throw(); });
+                return TimedCopyEvent{queue, std::move(event), wall, impl->copy_event_profiling};
+            }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
             // The production handler records asynchronous errors rather than
             // throwing from the callback. Never publish completion after one.
             if (pos2gpu::async_error_count())
@@ -978,9 +987,9 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         // A failed next generation may coexist with the prior consumer. Wait
         // both queues and that consumer before exposing the failure or reuse.
         // Preserve the original generation/callback error if cleanup also fails.
-        try { impl_->queue->wait_and_throw(); } catch (...) {}
+        try { pos2gpu::sycl_backend::finish_queue(*impl_->queue); } catch (...) {}
         try { impl_->handoff.finish(); } catch (...) {}
-        try { impl_->copy_queue->wait_and_throw(); } catch (...) {}
+        try { pos2gpu::sycl_backend::finish_queue(*impl_->copy_queue); } catch (...) {}
         throw;
     }
 }

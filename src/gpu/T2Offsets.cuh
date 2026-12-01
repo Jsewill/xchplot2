@@ -1,6 +1,4 @@
-// T2Offsets.cuh — backend-dispatched wrappers for T2's three kernels.
-// Parallel to T1Offsets.cuh; selected at configure time via XCHPLOT2_BACKEND
-// (T2OffsetsCuda.cu vs T2OffsetsSycl.cpp).
+// Bucket offsets and matching for T2, implemented in T2OffsetsSycl.cpp.
 //
 // T2's input stream is SoA (uint64 meta + uint32 match_info) rather than
 // T1's AoS XsCandidateGpu, so the bucket/fine-offset wrappers take the
@@ -10,6 +8,7 @@
 #pragma once
 
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchDispatch.hpp"
 
 #include <cstdint>
 
@@ -17,6 +16,19 @@
 #include <sycl/sycl.hpp>
 
 namespace pos2gpu {
+
+// Each supported T2/T3 left section fits one base-round dispatch. Split
+// the bucket rows while preserving the output cursor across submissions.
+template<class Submit>
+void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t left_groups,
+                          Submit submit)
+{
+    auto const limits = match_dispatch_limits(left_groups, 0,
+        q.get_device().get_backend() == sycl::backend::level_zero);
+    for_match_buckets(begin, end, limits.buckets, [&](uint32_t first, uint32_t count) {
+        q.submit([&](sycl::handler& h) { submit(h, first, count); }).wait();
+    });
+}
 
 void launch_t2_compute_bucket_offsets(
     uint32_t const* d_sorted_mi,

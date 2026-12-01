@@ -14,6 +14,40 @@ import tempfile
 import zipfile
 
 
+def archive_runtime(source, binary):
+    variable = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
+    runtime = str(binary.parent if os.name == "nt" else binary.parent.parent / "lib")
+    return {variable: runtime + (os.pathsep + source[variable] if source.get(variable) else "")}
+
+
+def archive_workspace(scratch):
+    directory = scratch.resolve(strict=True)
+    if not directory.is_dir():
+        raise ValueError(f"{directory} is not a directory")
+    if sys.platform.startswith("linux"):
+        # Match the tmpfs, ramfs and hugetlbfs check in GroupStorage.hpp.
+        magic = subprocess.check_output(["stat", "-f", "-c", "%t", "--", directory], text=True)
+        if (int(magic, 16) & 0xffffffff) in (0x01021994, 0x858458f6, 0x958458f6):
+            raise ValueError(f"{directory} is on a RAM-backed filesystem")
+    elif os.name == "nt":
+        import ctypes
+        import stat
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        volume = ctypes.create_unicode_buffer(32768)
+        features = ctypes.c_uint32()
+        if not kernel.GetVolumePathNameW(str(directory), volume, len(volume)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel.GetVolumeInformationW(volume, None, 0, None, None, ctypes.byref(features), None, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if kernel.GetDriveTypeW(volume) == 6:  # DRIVE_RAMDISK
+            raise ValueError(f"{directory} is on a RAM-backed filesystem")
+        if not features.value & 0x00000008:  # FILE_PERSISTENT_ACLS
+            raise ValueError(f"choose a scratch directory that can protect the test pool credentials and spill files: {directory}")
+        if directory.stat().st_file_attributes & (stat.FILE_ATTRIBUTE_COMPRESSED | stat.FILE_ATTRIBUTE_ENCRYPTED):
+            raise ValueError(f"{directory} must be uncompressed and unencrypted for grouped plotting")
+    return tempfile.TemporaryDirectory(prefix="xchplot2 release é-", dir=directory)
+
+
 def extract_archive(archive_path, work):
     digest = hashlib.sha256()
     with archive_path.open("rb") as archive:
@@ -59,7 +93,7 @@ def check_cli_suites(binary, work):
             results.append(farm.result())
     else:
         results.append(run_suite("group-cli.py", group_options, 60 * 60))
-    results.append(run_suite("compute-cli.py", ["--scratch", work, *service_options], 420))
+    results.append(run_suite("compute-cli.py", ["--scratch", work, *service_options], 15 * 60))
     failures = [error for error in results if error]
     if failures:
         raise SystemExit("\n".join(failures))
@@ -70,12 +104,24 @@ def main():
     parser.add_argument("archive", type=pathlib.Path)
     parser.add_argument("--sycl-probe", type=pathlib.Path,
                         help="Matching build/tools/sanity/hellosycl executable")
+    parser.add_argument("--scratch", type=pathlib.Path, default=pathlib.Path.cwd(),
+                        help="Existing disk-backed directory for extraction, plots and spill (default: current directory)")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="xchplot2 release é-") as temporary:
+    try:
+        workspace = archive_workspace(args.scratch)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(f"choose a writable disk-backed directory with --scratch: {error}")
+    with workspace as temporary:
         work = pathlib.Path(temporary)
+        # Recovery, JIT and child CLI processes also create temporary files.
+        os.environ["TMPDIR"] = temporary
+        if os.name == "nt":
+            os.environ["TMP"] = os.environ["TEMP"] = temporary
         package, _ = extract_archive(args.archive, work)
         arm64 = platform.machine().lower() in ("aarch64", "arm64")
-        for name in ("BUILDINFO.txt", "README.txt", "licenses/LICENSE", "licenses/rust.txt",
+        for internal in ("BUILDINFO.txt", "candidate.sha256"):
+            assert not (package / internal).exists(), f"Public archive includes qualification file {internal}"
+        for name in ("README.txt", "licenses/LICENSE", "licenses/rust.txt",
                      "licenses/pos2-chip.txt", "licenses/fse.txt", "licenses/aes.txt",
                      "licenses/adaptivecpp.txt", "licenses/adaptivecpp-third-party.txt",
                      "licenses/adaptivecpp-cuda-llvm20.txt",
@@ -258,11 +304,17 @@ with os.add_dll_directory(str(directory)) if os.name == "nt" else contextlib.nul
         reference = (work / "reference.gplot").read_bytes()
         assert (work / "cpu.gplot").read_bytes() == reference, "CPU batch differs from single plot"
         manifest.write_text(f"18 2 0 0 gplot-v2 {group_id} {memo} . sycl.gplot\n")
-        subprocess.run([binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
-                        "--no-progress", "--config", os.devnull],
-                       cwd=work, env=dict(os.environ, ACPP_VISIBILITY_MASK="omp",
-                                          XCHPLOT2_SYCL_CPU_BENCH="1"),
-                       check=True, timeout=180)
+        sycl_batch = [binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
+                      "--no-progress", "--verbose", "--sycl-cpu-test", "on", "--config", os.devnull]
+        env = dict(os.environ, ACPP_VISIBILITY_MASK="omp")
+        strict = subprocess.run([*sycl_batch, "--check-vram", "on"], cwd=work, env=env,
+                                capture_output=True, timeout=180)
+        assert strict.returncode and b"The SYCL CPU worker uses host RAM" in strict.stderr, strict.stderr
+        assert not (work / "sycl.gplot").exists()
+        result = subprocess.run(sycl_batch, cwd=work, env=env, stderr=subprocess.PIPE, timeout=180)
+        sys.stderr.buffer.write(result.stderr)
+        result.check_returncode()
+        assert b"ram: peak" not in result.stderr, "SYCL CPU host RAM was reported as a device-memory peak"
         assert (work / "sycl.gplot").read_bytes() == reference, "SYCL plot differs from CPU reference"
         if os.name == "nt":
             assert (package / "licenses/microsoft-runtime.txt").stat().st_size > 0

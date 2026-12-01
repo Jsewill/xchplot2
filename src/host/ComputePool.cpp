@@ -1,5 +1,8 @@
 #include "host/ComputePool.hpp"
+#include "host/SharedSnapshot.hpp"
+#include "host/ComputeIdentity.hpp"
 #include "host/GroupHarvesterProfile.hpp"
+#include "host/PlotParameters.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -45,8 +48,11 @@ using Clock = std::chrono::steady_clock;
 constexpr char broker_restarted[] = "broker restarted; open a new owner session";
 void require(bool value, char const* message) { if (!value) throw std::runtime_error(message); }
 enum class ErrorCode : uint8_t { Invalid = 1, StaleOwner = 2, StaleDelivery = 3, StaleLease = 4 };
+constexpr char worker_registration_conflict[] = "another worker instance already uses this node certificate";
+constexpr char task_table_full[] = "broker task capacity is full";
 enum class BeginResult : uint8_t { Stale, Running, AwaitingAdmission };
-enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute };
+enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute, PairingList, PairingDecision, Epoch };
+constexpr size_t max_pairing_requests = 16;
 class UnknownOperation : public std::runtime_error { using std::runtime_error::runtime_error; };
 class UnsupportedProfiles : public std::runtime_error { using std::runtime_error::runtime_error; };
 class UnsupportedBacklog : public std::runtime_error { using std::runtime_error::runtime_error; };
@@ -150,13 +156,6 @@ std::optional<CapacityUpdate> read_update(Reader& reader)
     if (profiles) result.generation_profiles = read_profiles(reader);
     return result;
 }
-bool identifier(std::string const& value, size_t limit)
-{
-    if (value.empty() || value.size() > limit) return false;
-    return std::all_of(value.begin(), value.end(), [](unsigned char c)
-    { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-        c == '.' || c == '_' || c == '-' || c == ':'; });
-}
 bool fits(Resources const& value, Resources const& capacity)
 {
     return value.cpu_threads <= capacity.cpu_threads && value.slots <= capacity.slots &&
@@ -193,13 +192,26 @@ Lease read_lease(Reader& reader)
 }
 struct BrokerClient::Connections
 {
-    struct Slot { Channel channel; bool busy = false; uint64_t route_revision = 0; };
-    std::array<Slot, control_channel_limit> slots;
-    unsigned limit;
+    struct Slot
+    {
+        Channel channel;
+        std::weak_ptr<Connections> peer;
+        uint64_t route_revision = 0;
+        Clock::time_point last_used{};
+        bool busy = false;
+    };
+    struct Channels
+    {
+        std::array<Slot, control_channel_limit> slots;
+        unsigned limit;
+        std::mutex mutex;
+        std::condition_variable changed;
+        ControlMetrics metrics;
+        explicit Channels(unsigned count) : limit(count)
+        { require(limit && limit <= control_channel_limit, "invalid broker control channel limit"); }
+    };
+    std::shared_ptr<Channels> channels;
     TlsOptions creator_tls;
-    std::mutex mutex;
-    std::condition_variable changed;
-    ControlMetrics metrics;
     Endpoint endpoint;
     uint64_t route_revision = 1;
     // Each request records unsupported operations against the broker it queried.
@@ -208,24 +220,30 @@ struct BrokerClient::Connections
     {
         std::atomic<bool> routes{true}, backlog{true}, gpu_recovery{true}, finite{true}, paths{true}, tier_profiles{true}, publication{true};
     };
-    std::atomic<std::shared_ptr<GenerationApi>> generation_api{std::make_shared<GenerationApi>()};
-    explicit Connections(Endpoint route, TlsOptions value, unsigned channels) : limit(channels), creator_tls(std::move(value)), endpoint(std::move(route))
+    SharedSnapshot<GenerationApi> generation_api{std::make_shared<GenerationApi>()};
+    explicit Connections(Endpoint route, TlsOptions value, std::shared_ptr<Channels> budget) :
+        channels(std::move(budget)), creator_tls(std::move(value)), endpoint(std::move(route))
     {
-        require(limit && limit <= control_channel_limit, "invalid broker control channel limit");
         // Control messages have their own fixed bound. A worker's smaller
         // bulk-transfer window must still carry its bounded resource profiles.
         creator_tls.max_frame_bytes = 65536;
     }
 };
 BrokerClient::BrokerClient(Endpoint endpoint, TlsOptions tls, unsigned channels) : endpoint_(std::move(endpoint)), tls_(std::move(tls)),
-    connections_(std::make_shared<Connections>(endpoint_, tls_, channels)) {}
+    connections_(std::make_shared<Connections>(endpoint_, tls_, std::make_shared<Connections::Channels>(channels))) {}
+BrokerClient BrokerClient::for_peer(Endpoint endpoint, TlsOptions tls) const
+{
+    auto result = *this; result.endpoint_ = std::move(endpoint); result.tls_ = std::move(tls);
+    result.connections_ = std::make_shared<Connections>(result.endpoint_, result.tls_, connections_->channels);
+    return result;
+}
 BrokerClient BrokerClient::with_deadline(std::chrono::steady_clock::time_point until) const
 {
     auto result = *this; result.tls_.deadline = std::min(tls_.deadline, until); return result;
 }
 void BrokerClient::reroute(Endpoint const& endpoint)
 {
-    std::lock_guard lock(connections_->mutex);
+    std::lock_guard lock(connections_->channels->mutex);
     if (connections_->endpoint == endpoint) return;
     require(connections_->route_revision != UINT64_MAX, "broker route revision exhausted");
     connections_->endpoint = endpoint; ++connections_->route_revision;
@@ -234,23 +252,31 @@ void BrokerClient::reroute(Endpoint const& endpoint)
 bool BrokerClient::shared() const noexcept { return connections_.use_count() != 1; }
 void BrokerClient::disconnect_idle()
 {
-    std::lock_guard lock(connections_->mutex);
-    for (auto const& slot : connections_->slots) require(!slot.busy, "broker control request is still active");
-    for (auto& slot : connections_->slots) slot.channel.close();
+    auto& shared = *connections_->channels;
+    std::lock_guard lock(shared.mutex);
+    for (auto const& slot : shared.slots) if (slot.peer.lock() == connections_)
+        require(!slot.busy, "broker control request is still active");
+    for (auto& slot : shared.slots) if (slot.peer.lock() == connections_) slot.channel.close();
 }
-std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_identity, std::string* peer_node_id)
+std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_identity, std::string* peer_node_id, Request request)
 {
     require(writer.data().size() <= 65536, "broker request is too large");
     auto const started = Clock::now();
     auto const until = std::min(tls_.deadline, started + std::chrono::milliseconds(tls_.timeout_ms));
-    auto& shared = *connections_;
+    auto& shared = *connections_->channels;
     std::unique_lock lock(shared.mutex);
     auto idle = [&]() -> Connections::Slot*
     {
-        // Reuse the existing authenticated channel before opening another.
-        for (auto& slot : std::span(shared.slots).first(shared.limit)) if (!slot.busy && slot.channel) return &slot;
-        for (auto& slot : std::span(shared.slots).first(shared.limit)) if (!slot.busy) return &slot;
-        return nullptr;
+        // Retain warm connections across interleaved pools. A different
+        // issuer always closes the old TLS channel before authenticating.
+        Connections::Slot* oldest = nullptr;
+        for (auto& slot : std::span(shared.slots).first(shared.limit))
+        {
+            if (slot.busy) continue;
+            if (slot.channel && slot.peer.lock() == connections_ && slot.route_revision == connections_->route_revision) return &slot;
+            if (!oldest || slot.last_used < oldest->last_used) oldest = &slot;
+        }
+        return oldest;
     };
     Connections::Slot* slot = nullptr;
     while (!(slot = idle()))
@@ -258,23 +284,41 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
             throw TransientTransport("broker control admission timed out");
     if (Clock::now() >= until) throw TransientTransport("broker control request timed out");
     slot->busy = true;
-    auto const endpoint = shared.endpoint; auto const route_revision = shared.route_revision;
+    auto const endpoint = connections_->endpoint;
+    bool const replace = slot->peer.lock() != connections_ || slot->route_revision != connections_->route_revision;
+    slot->peer = connections_; slot->route_revision = connections_->route_revision;
     shared.metrics.wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count());
     ++shared.metrics.requests; shared.metrics.request_bytes += writer.data().size();
     lock.unlock();
     Frame frame;
     try
     {
-        if (slot->route_revision != route_revision) { slot->channel.close(); slot->route_revision = route_revision; }
+        if (replace) slot->channel.close();
         if (slot->channel && slot->channel.peer_closed()) slot->channel.close();
+        auto exchange = [&]
+        {
+            slot->channel.reset_deadline(until);
+            slot->channel.send(Message::Control, writer.data()); frame = slot->channel.receive();
+        };
+        if (slot->channel)
+        {
+            { std::lock_guard guard(shared.mutex); ++shared.metrics.reused; }
+            try { exchange(); }
+            catch (TransientTransport const&)
+            {
+                // An idle channel can be reclaimed after the EOF probe. Only
+                // observations can repeat after an ambiguous send or reply.
+                if (request != Request::Observation || Clock::now() >= until) throw;
+                slot->channel.close();
+                std::lock_guard guard(shared.mutex); ++shared.metrics.requests; shared.metrics.request_bytes += writer.data().size();
+            }
+        }
         if (!slot->channel)
         {
-            slot->channel = Channel::connect(endpoint, shared.creator_tls, {}, until);
+            slot->channel = Channel::connect(endpoint, connections_->creator_tls, {}, until);
             { std::lock_guard guard(shared.mutex); ++shared.metrics.connections; }
+            exchange();
         }
-        else { std::lock_guard guard(shared.mutex); ++shared.metrics.reused; }
-        slot->channel.reset_deadline(until);
-        slot->channel.send(Message::Control, writer.data()); frame = slot->channel.receive();
         if (peer_identity) *peer_identity = slot->channel.peer_identity();
         if (peer_node_id) *peer_node_id = slot->channel.peer_node_id();
     }
@@ -285,7 +329,7 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
         shared.changed.notify_one(); throw;
     }
     {
-        std::lock_guard guard(shared.mutex); shared.metrics.response_bytes += frame.payload.size(); slot->busy = false;
+        std::lock_guard guard(shared.mutex); shared.metrics.response_bytes += frame.payload.size(); slot->last_used = Clock::now(); slot->busy = false;
     }
     shared.changed.notify_one();
     if (frame.type == Message::Error)
@@ -297,6 +341,12 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
         if (code == ErrorCode::StaleOwner) throw StaleOwnerSession("compute broker: " + message);
         if (code == ErrorCode::StaleDelivery) throw StaleDelivery("compute broker: " + message);
         if (code == ErrorCode::StaleLease) throw StaleLease("compute broker: " + message);
+        // V8 brokers refuse a full table before creating the row or consuming
+        // its sequence. Only that authenticated Acquire response proves it safe to resubmit.
+        if (request == Request::Acquisition && code == ErrorCode::Invalid && message == task_table_full)
+            throw TaskTableFull("compute broker: " + message);
+        if (code == ErrorCode::Invalid && message == worker_registration_conflict)
+            throw WorkerRegistrationConflict("compute broker: " + message);
         if (message == "unknown broker operation") throw UnknownOperation("compute broker: " + message);
         if (message == "broker resource accounting underflow") throw CapacityReserved("compute broker: " + message);
         if (message == "invalid generation resource profile" || message == "independent members require a GPU profile")
@@ -308,17 +358,51 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
     return std::move(frame.payload);
 }
 ControlMetrics BrokerClient::metrics() const
-{ std::lock_guard lock(connections_->mutex); return connections_->metrics; }
+{ std::lock_guard lock(connections_->channels->mutex); return connections_->channels->metrics; }
 uint64_t BrokerClient::memory_bytes(unsigned channels)
 {
     require(channels && channels <= control_channel_limit, "invalid broker control channel limit");
     return channels * (Channel::memory_bytes(65536) + 131072);
 }
-OwnerSession BrokerClient::open_owner(std::string const& owner_id, bool ephemeral)
+std::vector<PairingRequest> BrokerClient::pairing_requests(std::string const& pool_id)
 {
-    auto writer = request(Operation::OpenOwner); writer.string(owner_id); writer.u8(ephemeral); auto bytes = call(writer);
+    Writer out; out.u32(protocol_version); out.u8(uint8_t(Operation::PairingList)); auto data = observe(out); Reader in(data);
+    auto count = in.u8(); require(count <= max_pairing_requests, "invalid pending pairing count");
+    std::vector<PairingRequest> result;
+    for (unsigned i = 0; i < count; ++i) result.push_back(read_pairing_request(in.bytes(pairing_request_limit), pool_id));
+    in.finish(); return result;
+}
+void BrokerClient::pairing_decision(std::string const& request, std::span<uint8_t const> signed_decision)
+{
+    Writer out; out.u32(protocol_version); out.u8(uint8_t(Operation::PairingDecision)); out.string(request); out.bytes(signed_decision);
+    auto data = call(out); Reader in(data); in.finish();
+}
+OwnerSession BrokerClient::open_owner(std::string const& owner_id, bool ephemeral, std::string* broker_identity)
+{
+    auto writer = request(Operation::OpenOwner); writer.string(owner_id); writer.u8(ephemeral); auto bytes = call(writer, broker_identity);
     Reader reader(bytes); auto result = read_session(reader); reader.finish();
     connections_->generation_api.store(std::make_shared<Connections::GenerationApi>()); return result;
+}
+std::string BrokerClient::epoch(std::string* broker_identity)
+{
+    try
+    {
+        auto bytes = observe(request(Operation::Epoch), broker_identity); Reader in(bytes); auto value = in.string(64); in.finish();
+        require(!value.empty(), "broker omitted its epoch"); return value;
+    }
+    catch (UnknownOperation const&) { return {}; }
+}
+bool BrokerClient::matches_epoch(std::string const& epoch, std::string const& broker_identity)
+{
+    // Older brokers check the restart epoch before the owner token on their
+    // read-only generation hint. Send no session secret to a prospective alias.
+    auto probe = request(Operation::GenerationHint);
+    write_session(probe, {{}, {}, epoch, 0}); write_task(probe, {});
+    std::string peer;
+    try { (void)observe(probe, &peer); }
+    catch (BrokerRestarted const&) { return false; }
+    catch (StaleOwnerSession const&) { return peer == broker_identity; }
+    throw std::runtime_error("broker accepted an empty owner token");
 }
 void BrokerClient::close_owner(OwnerSession const& session)
 { auto writer = request(Operation::CloseOwner); write_session(writer, session); auto bytes = call(writer); Reader(bytes).finish(); }
@@ -345,7 +429,7 @@ std::optional<Lease> BrokerClient::acquire(OwnerSession const& owner, Task const
     }
     writer.u32(remaining); writer.u32(backlog);
     std::string peer, node; std::vector<uint8_t> bytes;
-    try { bytes = call(writer, &peer, &node); }
+    try { bytes = call(writer, &peer, &node, Request::Acquisition); }
     catch (UnknownOperation const&)
     {
         if (!finite) throw;
@@ -384,7 +468,7 @@ std::optional<std::pair<std::string, Kind>> BrokerClient::finite_packed_route(Ow
     if (!api->finite.load()) return {};
     auto writer = request(Operation::FinitePackedRoute); write_session(writer, owner); write_task(writer, task);
     std::vector<uint8_t> bytes;
-    try { bytes = call(writer); }
+    try { bytes = observe(writer); }
     catch (UnknownOperation const&) { api->finite.store(false); return {}; }
     Reader reader(bytes); auto const identity = reader.string(64);
     if (identity.empty()) { reader.finish(); return {}; }
@@ -398,7 +482,7 @@ std::optional<PublicationRoute> BrokerClient::publication_route(OwnerSession con
     if (!api->publication.load()) return {};
     auto writer = request(Operation::PublicationRoute); write_session(writer, owner); write_task(writer, task);
     std::vector<uint8_t> bytes;
-    try { bytes = call(writer); }
+    try { bytes = observe(writer); }
     catch (UnknownOperation const&) { api->publication.store(false); return {}; }
     Reader in(bytes); PublicationRoute route; route.identity = in.string(64);
     if (route.identity.empty()) { in.finish(); return {}; }
@@ -417,7 +501,7 @@ uint32_t BrokerClient::generation_hint(OwnerSession const& owner, Task const& ta
     {
         auto writer = request(op); write_session(writer, owner); write_task(writer, task);
         if (availability) writer.string(codec);
-        return call(writer);
+        return observe(writer);
     };
     auto const api = connections_->generation_api.load();
     bool routes = roster && api->routes.load();
@@ -641,7 +725,7 @@ BrokerStatusPage BrokerClient::status(StatusRequest const& query)
     auto page = [&](Operation op)
     {
         auto writer = request(op); writer.u8(uint8_t(query.section)); writer.u64(query.cursor); writer.u32(query.limit);
-        return call(writer, &result.identity);
+        return observe(writer, &result.identity);
     };
     auto const api = connections_->generation_api.load();
     bool recovery = query.section == StatusSection::Workers && api->gpu_recovery.load();
@@ -718,6 +802,72 @@ char const* wait_reason_name(WaitReason value)
 
 struct BrokerServer::Impl
 {
+    struct PendingPair
+    {
+        std::string ticket;
+        PairingRequest request;
+        std::vector<uint8_t> decision;
+        bool approved = false;
+    };
+    std::mutex pairing_mutex;
+    std::vector<PendingPair> pairing_requests;
+    std::optional<PoolIdentity> pairing_identity;
+    std::string pairing_ca;
+    void expire_pairing()
+    {
+        auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        std::erase_if(pairing_requests, [&](auto const& item) { return item.request.expires <= uint64_t(now); });
+    }
+    Writer poll_pairing(std::span<uint8_t const> message)
+    {
+        Writer out(pairing_reply_limit);
+        auto minimum = saved_broker_policy(*pairing_identity);
+        auto offer_policy = [&]
+        {
+            out.u8(uint8_t(PairingReply::Policy)); out.u8(uint8_t(minimum)); out.u8(pairing_identity->can_invite);
+        };
+        if (message.empty()) { offer_policy(); return out; }
+        Reader in(message); auto ticket = in.string(64); auto encoded = in.bytes(pairing_request_limit); in.finish();
+        require(ticket.size() == 64 && ticket.find_first_not_of("0123456789abcdef") == ticket.npos, "invalid pairing ticket");
+        std::lock_guard lock(pairing_mutex); expire_pairing();
+        auto existing = std::find_if(pairing_requests.begin(), pairing_requests.end(), [&](auto const& item) { return item.ticket == ticket; });
+        if (encoded.empty())
+        {
+            require(existing != pairing_requests.end() && !existing->decision.empty(), "no completed pairing for this ticket");
+            pairing_requests.erase(existing); out.u8(uint8_t(PairingReply::Pending));
+            return out;
+        }
+        if (existing == pairing_requests.end())
+        {
+            require(pairing_requests.size() < max_pairing_requests, "the pending pairing list is full; try again in five minutes");
+            auto request = read_pairing_request(encoded, pairing_identity->pool_id);
+            if (request.policy < minimum) { offer_policy(); return out; }
+            require(std::none_of(pairing_requests.begin(), pairing_requests.end(), [&](auto const& item)
+                { return item.request.digest == request.digest; }), "pairing request already has a ticket");
+            pairing_requests.push_back({std::move(ticket), std::move(request), {}, false});
+            existing = std::prev(pairing_requests.end());
+        }
+        else require(std::ranges::equal(existing->request.encoded, encoded), "pairing ticket belongs to a different request");
+        if (existing->decision.empty())
+        {
+            if (existing->request.policy < minimum)
+            { pairing_requests.erase(existing); offer_policy(); return out; }
+            if (pairing_identity->can_invite && existing->request.policy == PairingPolicy::Open)
+            {
+                try { existing->decision = decide_pairing(*pairing_identity, existing->request, true, {}, PairingPolicy::Open); }
+                catch (PairingRequirement const& required)
+                { minimum = required.policy; pairing_requests.erase(existing); offer_policy(); return out; }
+                existing->approved = true;
+            }
+        }
+        if (existing->decision.empty()) out.u8(uint8_t(PairingReply::Pending));
+        else
+        {
+            out.u8(uint8_t(PairingReply::Decided)); out.bytes(existing->decision);
+            out.bytes(existing->approved ? pool_policy(options.tls.membership_directory) : std::vector<uint8_t>{});
+        }
+        return out;
+    }
     using State = JobState;
     struct History
     {
@@ -813,6 +963,7 @@ struct BrokerServer::Impl
         std::string owner;
         uint64_t status_id = 0;
         uint64_t assignment = 0;
+        long double owner_service = 0;
         Task requested;
         std::optional<Lease> lease;
         State state = State::Queued;
@@ -833,6 +984,7 @@ struct BrokerServer::Impl
     struct IdleChannel { Channel channel; Clock::time_point touched; };
     std::deque<IdleChannel> idle_channels;
     size_t connections = 0;
+    bool prefer_new_connection = false;
     Clock::time_point next_maintenance{};
     std::map<std::string, Worker> workers;
     std::map<std::string, Owner> owners;
@@ -841,6 +993,11 @@ struct BrokerServer::Impl
     {
         broker_identity = certificate_identity(options.tls.cert_file);
         broker_node_id = certificate_node_id(options.tls.cert_file);
+        if (options.tls.pairing_listener)
+        {
+            pairing_identity = load_pool(std::filesystem::path(reinterpret_cast<char8_t const*>(options.tls.membership_directory.c_str())));
+            require(bool(pairing_identity), "pairing broker needs saved enrollment"); pairing_ca = public_pool_authority(*pairing_identity);
+        }
         require(options.lease_ms && options.lease_ms <= 3600000 && options.worker_ms && options.worker_ms <= 3600000 &&
             options.max_workers && options.max_workers <= 4096 && options.max_owners && options.max_owners <= 4096 &&
             options.max_tasks && options.max_tasks <= 1048576 && options.control_threads && options.control_threads <= 64 &&
@@ -884,11 +1041,13 @@ struct BrokerServer::Impl
             it = workers.erase(it);
         }
         std::erase_if(owners, [&](auto const& item)
-        {
-            if (!item.second.ephemeral || now - item.second.seen < std::chrono::milliseconds(options.lease_ms)) return false;
-            return std::none_of(jobs.begin(), jobs.end(), [&](auto const& job)
-            { return job.second.owner == item.first && (reserved(job.second) || job.second.state == State::Queued); });
-        });
+        { return item.second.ephemeral && idle_owner(item.first, item.second, now); });
+    }
+    bool idle_owner(std::string const& key, Owner const& owner, Clock::time_point now) const
+    {
+        return now - owner.seen >= std::chrono::milliseconds(options.lease_ms) &&
+            std::none_of(jobs.begin(), jobs.end(), [&](auto const& job)
+            { return job.second.owner == key && (reserved(job.second) || job.second.state == State::Queued); });
     }
     Owner& owner(std::string const& identity, OwnerSession const& session)
     {
@@ -950,7 +1109,9 @@ struct BrokerServer::Impl
         auto reject = [&](WaitReason value) -> std::optional<Candidate> { if (reason) *reason = value; return {}; };
         if (task.compatibility != (task.kind == Kind::Pack ? offer.codec_compatibility : offer.compatibility))
             return reject(WaitReason::Incompatible);
-        if (task.k < offer.min_k || task.k > offer.max_k) return reject(WaitReason::UnsupportedParameters);
+        if (task.k < offer.min_k || task.k > offer.max_k ||
+            (task.kind != Kind::Pack && !pos2gpu::supported_plot_parameters(task.k, task.strength)))
+            return reject(WaitReason::UnsupportedParameters);
         auto candidate = [&](Kind kind) -> std::optional<Candidate>
         {
             if (!(offer.capabilities & capability(kind))) return reject(WaitReason::UnsupportedKind);
@@ -1260,7 +1421,8 @@ struct BrokerServer::Impl
                 if (!job.observed) pending_delivery[job.lease->worker_identity].push_back(&job);
             }
             else if (job.state == State::Finished && job.unreported_finish != Clock::time_point{} &&
-                job.unreported_finish > recent && active_owner(job)) pending_delivery[job.lease->worker_identity].push_back(&job);
+                job.lease->task.kind != Kind::Pack && job.unreported_finish > recent && active_owner(job))
+                pending_delivery[job.lease->worker_identity].push_back(&job);
         for (auto& [owner, queue] : queued)
             std::sort(queue.begin(), queue.end(), [](Job const* a, Job const* b)
             { return a->requested.sequence < b->requested.sequence; });
@@ -1403,6 +1565,7 @@ struct BrokerServer::Impl
                     auto const share = options.owner_shares.find(owner.session.owner_id);
                     owner.service += static_cast<long double>(job.requested.kind == Kind::Pack ? 1 : job.requested.work_units) /
                         (share == options.owner_shares.end() ? 1 : share->second);
+                    job.owner_service = owner.service;
                     // Reconsider all waiting owners after every assignment.
                     break;
                 }
@@ -1412,7 +1575,7 @@ struct BrokerServer::Impl
     }
     void check_capacity(std::string const& identity, Resources capacity, Job const* releasing = nullptr) const
     {
-        require(capacity.cpu_threads && capacity.slots && capacity.host_bytes, "invalid refreshed worker capacity");
+        require(capacity.slots && capacity.host_bytes, "invalid refreshed worker capacity");
         for (auto const& [key, job] : jobs)
             if (&job != releasing && reserved(job) && job.lease->worker_identity == identity)
                 subtract(capacity, job.lease->task.resources);
@@ -1425,7 +1588,7 @@ struct BrokerServer::Impl
             auto const& value = *it;
             require((value.kind == Kind::GenerateCpu || value.kind == Kind::GenerateGpu) &&
                 (offer.capabilities & capability(value.kind)) && value.k >= offer.min_k && value.k <= offer.max_k &&
-                !(value.k & 1) && value.strength <= 32 && value.cpu_threads == (threads ? threads : offer.generation_threads) &&
+                pos2gpu::supported_plot_parameters(value.k, value.strength) && value.cpu_threads == (threads ? threads : offer.generation_threads) &&
                 value.resources.cpu_threads == value.cpu_threads && value.resources.slots == 1 && value.resources.host_bytes &&
                 (value.kind == Kind::GenerateGpu || (!value.resources.gpu_bytes && !value.independent_unavailable)) &&
                 value.max_batch_members && value.max_batch_members <= max_generation_batch_members,
@@ -1450,8 +1613,8 @@ struct BrokerServer::Impl
                 *update->generation_profiles == offer.generation_profiles), "capacity revision changed its value"); return;
         }
         auto const threads = update->generation_profiles && !update->generation_profiles->empty() ?
-            update->generation_profiles->front().cpu_threads : std::min(offer.generation_threads, update->capacity.cpu_threads);
-        require(threads && threads <= update->capacity.cpu_threads,
+            update->generation_profiles->front().cpu_threads : std::min(offer.generation_threads, std::max(1u, update->capacity.cpu_threads));
+        require(threads && threads <= std::max(1u, update->capacity.cpu_threads),
             "capacity is below the worker generation CPU policy");
         if (update->generation_profiles) check_profiles(offer, *update->generation_profiles, threads);
         else check_profiles(offer, offer.generation_profiles, threads);
@@ -1582,8 +1745,31 @@ struct BrokerServer::Impl
         auto const operation = Operation(reader.u8()); Writer response(65536); expire();
         switch (operation)
         {
+        case Operation::PairingList:
+        {
+            require(options.tls.pairing_listener, "broker pairing is off; use a private invitation or start the broker with --pairing on");
+            reader.finish(); std::lock_guard lock(pairing_mutex); expire_pairing();
+            auto minimum = saved_broker_policy(*pairing_identity);
+            auto pending = [&](auto const& p) { return p.decision.empty() && p.request.policy >= minimum; };
+            response.u8(uint8_t(std::count_if(pairing_requests.begin(), pairing_requests.end(), pending)));
+            for (auto const& p : pairing_requests) if (pending(p)) response.bytes(p.request.encoded);
+            break;
+        }
+        case Operation::PairingDecision:
+        {
+            auto id = reader.string(64); auto decision = reader.bytes(pairing_decision_limit); reader.finish();
+            std::lock_guard lock(pairing_mutex); expire_pairing();
+            auto p = std::find_if(pairing_requests.begin(), pairing_requests.end(), [&](auto const& entry) { return entry.request.digest == id; });
+            require(p != pairing_requests.end(), "pairing request expired or belongs to another broker");
+            bool approved = false;
+            try { approved = !verify_pairing_decision(pairing_ca, p->request, decision, {}, saved_broker_policy(*pairing_identity)).empty(); }
+            catch (PairingRequirement const&) {} // Forward the signed requirement without issuing membership.
+            require(p->decision.empty() || p->approved == approved, "this pairing request was already decided");
+            p->approved = approved; p->decision.assign(decision.begin(), decision.end()); break;
+        }
         case Operation::Status:
         case Operation::StatusGpuRecovery: status(reader, response, operation == Operation::StatusGpuRecovery); break;
+        case Operation::Epoch: reader.finish(); response.string(epoch); break;
         case Operation::WorkerAdmission:
         {
             auto const instance = reader.string(64); auto const admission = WorkerAdmission(reader.u8()); reader.finish();
@@ -1597,14 +1783,29 @@ struct BrokerServer::Impl
             auto id = reader.string(256); auto ephemeral = reader.u8(); reader.finish();
             require(identifier(id, 256) && ephemeral <= 1, "invalid coordinator identity");
             auto const key = owner_key(identity, id);
-            if (!owners.contains(key)) require(owners.size() < options.max_owners, "broker owner capacity is full");
+            auto const previous = owners.find(key);
+            auto oldest = owners.end();
+            if (previous == owners.end() && owners.size() == options.max_owners)
+            {
+                // Idle named sessions can reconnect until another owner needs the slot.
+                auto const now = Clock::now();
+                for (auto it = owners.begin(); it != owners.end(); ++it)
+                    if ((oldest == owners.end() || it->second.seen < oldest->second.seen) && idle_owner(it->first, it->second, now))
+                        oldest = it;
+                require(oldest != owners.end(), "broker owner capacity is full");
+            }
             require(generation != UINT64_MAX, "broker owner generation exhausted");
             OwnerSession session{id, random_token(), epoch, ++generation};
-            auto const previous = owners.find(key);
-            auto const service = previous == owners.end() ? service_floor : std::max(previous->second.service, service_floor);
+            auto service = previous == owners.end() ? service_floor : std::max(previous->second.service, service_floor);
             for (auto& [task, job] : jobs) if (job.owner == key)
-            { job.state = reserved(job) ? State::Cancelled : State::Finished; job.touched = Clock::now(); }
-            owners[key] = Owner{identity, session, 0, service, bool(ephemeral)}; write_session(response, session); break;
+            {
+                // Returning owners retain their recent scheduling charges after closing a session.
+                service = std::max(service, job.owner_service);
+                job.state = reserved(job) ? State::Cancelled : State::Finished; job.touched = Clock::now();
+            }
+            owners[key] = Owner{identity, session, 0, service, bool(ephemeral)};
+            if (oldest != owners.end()) owners.erase(oldest);
+            write_session(response, session); break;
         }
         case Operation::CloseOwner:
         {
@@ -1631,7 +1832,8 @@ struct BrokerServer::Impl
             auto const other_work_until = ahead ? now + std::chrono::milliseconds(ahead) : Clock::time_point{};
             auto& source = owner(identity, session);
             require(identifier(task.task_id, 256) && identifier(task.compatibility, 256) && task.attempt && task.sequence && task.work_units &&
-                task.k >= 18 && task.k <= 28 && !(task.k & 1) && task.strength <= 32 && task.resources.slots &&
+                pos2gpu::supported_plot_k(task.k) && (task.kind == Kind::Pack ? task.strength <= 32 :
+                    pos2gpu::supported_plot_strength(task.k, task.strength)) && task.resources.slots &&
                 task.resources.host_bytes && (task.kind == Kind::GenerateCpu || task.kind == Kind::GenerateGpu ||
                     task.kind == Kind::GenerateAny || task.kind == Kind::Pack) &&
                 (task.kind != Kind::Pack || task.resources.cpu_threads == 1) &&
@@ -1650,7 +1852,7 @@ struct BrokerServer::Impl
             if (it == jobs.end())
             {
                 require(task.sequence > source.highest_sequence, "stale task sequence");
-                require(make_room(), "broker task capacity is full");
+                require(make_room(), task_table_full);
                 source.highest_sequence = task.sequence;
                 require(next_status_id != UINT64_MAX, "broker diagnostic sequence exhausted");
                 Job job; job.status_id = ++next_status_id; job.owner = owner_key(identity, session.owner_id); job.requested = task; job.touched = Clock::now();
@@ -1729,9 +1931,9 @@ struct BrokerServer::Impl
                 (!(offer.capabilities & capability(Kind::Pack)) || identifier(offer.codec_compatibility, 256)) &&
                 offer.producer_build.size() <= 128 && !offer.endpoint.host.empty() &&
                 offer.endpoint.port && offer.endpoint.host != "0.0.0.0" && offer.endpoint.host != "::" &&
-                offer.capacity.cpu_threads && offer.capacity.slots && offer.capacity.host_bytes && offer.capacity_revision &&
+                offer.capacity.slots && offer.capacity.host_bytes && offer.capacity_revision &&
                 offer.admission >= WorkerAdmission::Accepting && offer.admission <= WorkerAdmission::Drained &&
-                offer.generation_threads && offer.generation_threads <= offer.capacity.cpu_threads &&
+                offer.generation_threads && offer.generation_threads <= std::max(1u, offer.capacity.cpu_threads) &&
                 offer.min_k >= 18 && offer.max_k <= 28 && offer.min_k <= offer.max_k &&
                 !(offer.min_k & 1) && !(offer.max_k & 1) &&
                 offer.capabilities && !(offer.capabilities & ~(capability(Kind::GenerateCpu) | capability(Kind::GenerateGpu) |
@@ -1741,7 +1943,7 @@ struct BrokerServer::Impl
                 offer.codec_limits.max_task_bytes <= UINT32_MAX), "invalid worker codec limits");
             check_profiles(offer, offer.generation_profiles);
             if (!offer.hardware.host.empty())
-                require(offer.hardware.logical_cpus && offer.hardware.partition.cpu_threads >= offer.capacity.cpu_threads &&
+                require((offer.hardware.logical_cpus || !offer.capacity.cpu_threads) && offer.hardware.partition.cpu_threads >= offer.capacity.cpu_threads &&
                     offer.hardware.partition.slots >= offer.capacity.slots &&
                     offer.hardware.partition.host_bytes >= offer.capacity.host_bytes &&
                     offer.hardware.partition.gpu_bytes >= offer.capacity.gpu_bytes &&
@@ -1753,7 +1955,7 @@ struct BrokerServer::Impl
                 "GPU offer needs a generation resource profile");
             auto it = workers.find(identity);
             if (it == workers.end()) require(workers.size() < options.max_workers, "broker worker capacity is full");
-            else require(it->second.offer.instance == offer.instance, "another worker instance already uses this node certificate");
+            else require(it->second.offer.instance == offer.instance, worker_registration_conflict);
             if (it == workers.end())
             {
                 check_capacity(identity, offer.capacity);
@@ -1874,7 +2076,9 @@ struct BrokerServer::Impl
             if (job.state != State::Finished)
             {
                 update_capacity(lease, update, job);
-                if (job.state == State::Running && !job.observed && lease.task.kind != Kind::Pack)
+                // Leave the owner its delivery window after a long-running lease.
+                if (active_owner(job)) owners.at(job.owner).seen = Clock::now();
+                if (job.state == State::Running && !job.observed)
                     job.unreported_finish = Clock::now();
             }
             job.state = State::Finished; job.touched = Clock::now(); schedule(); break;
@@ -1937,9 +2141,12 @@ struct BrokerServer::Impl
                     throw StaleDelivery("delivery observation owner or lease was fenced");
                 require(elapsed && output && !job.observed, "invalid or repeated delivery observation");
                 auto worker = workers.find(lease.worker_identity);
-                if (worker == workers.end() || worker->second.offer.instance != lease.worker_instance)
-                    throw StaleDelivery("delivery worker registration expired");
-                if (worker->second.offer.endpoint == lease.endpoint && job.granted_at >= worker->second.route_since)
+                bool const current = worker != workers.end() && worker->second.offer.instance == lease.worker_instance;
+                // A drained worker can leave after Finish while its owner is validating the result.
+                if (job.state == State::Finished && job.unreported_finish == Clock::time_point{})
+                    throw StaleDelivery("compute lease finished without a pending result");
+                if (job.state == State::Running && !current) throw StaleDelivery("delivery worker registration expired");
+                if (current && worker->second.offer.endpoint == lease.endpoint && job.granted_at >= worker->second.route_since)
                     history(worker->second, lease.task, lease.task.kind, job.owner, lease.task.resources.cpu_threads).add({elapsed, input, output}, lease.task.work_units, lease.task.resources, std::move(origin));
                 job.observed = true; job.unreported_finish = {}; break;
             }
@@ -2210,10 +2417,20 @@ struct BrokerServer::Impl
 BrokerServer::BrokerServer(BrokerOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
 BrokerServer::~BrokerServer() = default;
 Endpoint BrokerServer::endpoint() const { return impl_->listener.endpoint(); }
+Endpoint BrokerServer::local_endpoint() const
+{
+    auto const bound = bound_endpoints();
+    auto ipv4 = std::find_if(bound.begin(), bound.end(), [](auto const& e) { return e.host == "0.0.0.0"; });
+    auto local = ipv4 == bound.end() ? bound.front() : *ipv4;
+    if (local.host == "::") local.host = "::1";
+    else if (local.host == "0.0.0.0") local.host = "127.0.0.1";
+    return local;
+}
+std::vector<Endpoint> BrokerServer::bound_endpoints() const { return impl_->listener.bound_endpoints(); }
 void BrokerServer::serve_once()
 {
     Channel channel;
-    bool counted = false, reusable = false;
+    bool counted = false, reusable = false, yield_connection = false;
     try
     {
         {
@@ -2230,20 +2447,42 @@ void BrokerServer::serve_once()
                 channels[count++] = &it->channel; ++it;
             }
             auto const ready = Channel::first_readable(std::span(channels).first(count));
-            if (ready < count)
+            bool const pending = count && (ready == count || impl_->prefer_new_connection) && impl_->listener.pending();
+            bool const full = impl_->connections == impl_->options.max_connections;
+            if (ready < count && (!pending || (full && ready == 0)))
             {
                 auto selected = impl_->idle_channels.begin() + ready;
                 channel = std::move(selected->channel); impl_->idle_channels.erase(selected); counted = true;
+                // The oldest channel already has a request. Deliver its reply
+                // before releasing the slot to the waiting connection.
+                yield_connection = pending && full;
+                impl_->prefer_new_connection = true;
             }
-            if (!channel && impl_->connections < impl_->options.max_connections)
-            { ++impl_->connections; counted = true; }
+            else if (!full || pending)
+            {
+                // Recycle the least recently used idle channel only on demand.
+                // Close it before accepting, even with a one-connection limit.
+                if (full) impl_->idle_channels.pop_front();
+                else ++impl_->connections;
+                counted = true; impl_->prefer_new_connection = false;
+            }
         }
         if (!counted) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); return; }
         if (!channel) channel = impl_->listener.accept(2);
         if (!channel)
         { std::lock_guard lock(impl_->mutex); --impl_->connections; return; }
         channel.reset_deadline(Clock::time_point::max());
-        auto frame = channel.receive(); require(frame.type == Message::Control, "broker requires a control frame");
+        auto frame = channel.receive();
+        if (channel.pairing())
+        {
+            Writer reply(pairing_reply_limit);
+            try { reply = impl_->poll_pairing(frame.payload); }
+            catch (std::exception const& error) { reply.u8(uint8_t(PairingReply::Error)); reply.string(std::string(error.what()).substr(0, 240)); }
+            channel.send(Message::Pairing, reply.data());
+            channel.close();
+            std::lock_guard lock(impl_->mutex); --impl_->connections; return;
+        }
+        require(frame.type == Message::Control, "broker requires a control frame");
         reusable = true;
         Writer response(65536);
         { std::lock_guard lock(impl_->mutex); response = impl_->process(channel.peer_identity(), frame.payload); }
@@ -2261,10 +2500,10 @@ void BrokerServer::serve_once()
         catch (...) { reusable = false; }
     }
     std::lock_guard lock(impl_->mutex);
-    if (channel && reusable) impl_->idle_channels.push_back({std::move(channel), Clock::now()});
-    else if (counted) --impl_->connections;
+    if (channel && reusable && !yield_connection) impl_->idle_channels.push_back({std::move(channel), Clock::now()});
+    else if (counted) { channel.close(); --impl_->connections; }
 }
-void BrokerServer::serve(std::atomic<bool> const& stop)
+void BrokerServer::serve(std::atomic<bool> const& stop, std::function<void()> const& ready)
 {
     std::atomic<bool> failed{false};
     std::vector<std::thread> handlers;
@@ -2273,6 +2512,7 @@ void BrokerServer::serve(std::atomic<bool> const& stop)
     {
         for (unsigned i = 0; i < impl_->options.control_threads; ++i) handlers.emplace_back([&]
         { while (!stop.load(std::memory_order_relaxed) && !failed.load(std::memory_order_relaxed)) serve_once(); });
+        if (ready) ready();
     }
     catch (...)
     {

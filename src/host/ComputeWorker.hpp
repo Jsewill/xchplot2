@@ -235,8 +235,8 @@ struct WorkerConfig
     pool::TlsOptions tls;
     pool::Resources capacity;
     std::string backend = "cpu", tier = "auto";
-    int device = 0;
-    bool gpu_capacity_measured = false;
+    int device = -1; // Automatic GPU selection unless an ordinal was supplied.
+    bool automatic_host_ram = false, gpu_capacity_measured = false, idle_only = false;
     // Optional CPU/NUMA selection. CPU generation restores the caller's mask
     // after scoped pinning; GPU runtime/codec threads keep their own policy.
     std::vector<int> cpu_affinity;
@@ -265,6 +265,8 @@ struct WorkerConfig
 };
 
 enum class WorkerControl : uint8_t { Pause = 1, Drain, Resume };
+enum class WorkerHold : uint8_t { Unknown, Operator, Farming, Idle, Resources, Leaving };
+char const* worker_hold_name(WorkerHold);
 struct WorkerStatus
 {
     std::string identity, node_id, instance;
@@ -278,9 +280,12 @@ struct WorkerStatus
     uint64_t broker_limit = 0, known_brokers = 0, healthy_brokers = 0, deferred_brokers = 0;
     uint64_t broker_transport_bytes = 0;
     bool broker_saturated = false;
+    // An authenticated broker still has the previous instance registered.
+    bool registration_conflict = false;
     std::string gpu_recovery;
     pool::WorkerHardware hardware;
-    std::optional<bool> farming_pressure;
+    std::optional<bool> farming_pressure, waiting_for_idle;
+    WorkerHold hold = WorkerHold::Unknown;
 };
 struct WorkerTaskAdmission
 {
@@ -296,6 +301,10 @@ struct WorkerLocalOffer
     unsigned max_batch_members = 0;
     std::string gpu_recovery;
     bool gpu_headroom_limited = false;
+    bool waiting_for_headroom() const { return gpu_headroom_limited || (!capacity.cpu_threads && demand.host_bytes); }
+    // CPU generation retains earlier results, boundaries and transport at every thread width.
+    uint64_t cpu_task_overhead = 0;
+    pool::Resources grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes) const;
 };
 class WorkerAdmissionRejected : public std::runtime_error
 {
@@ -311,23 +320,28 @@ public:
 class WorkerService
 {
 public:
+    static constexpr uint64_t controller_bytes = 1ULL << 20;
     explicit WorkerService(WorkerConfig);
     ~WorkerService();
     WorkerService(WorkerService const&) = delete;
     WorkerService& operator=(WorkerService const&) = delete;
-    void start();
+    static std::unique_ptr<pool::Listener> bind_listener(WorkerConfig const&);
+    void start(std::unique_ptr<pool::Listener> listener = {});
     void stop();
+    // Close admission and retain broker registrations until every accepted lease finishes.
+    void drain_and_stop();
     // Reserve before constructing a GPU executor, so concurrent plotters can
     // reuse an existing service without allocating a second local producer.
     static std::shared_ptr<WorkerIdentityReservation> reserve_identity(std::string const& certificate);
     pool::Endpoint endpoint() const;
+    std::vector<pool::Endpoint> bound_endpoints() const;
     bool owns(pool::Lease const&) const;
     WorkerStatus status() const;
     WorkerLocalOffer local_generation_offer(uint8_t k, uint8_t strength, unsigned members) const;
     WorkerStatus control(WorkerControl);
-    static WorkerStatus remote_status(pool::Endpoint const&, pool::TlsOptions const&);
+    static WorkerStatus remote_status(pool::Endpoint const&, pool::TlsOptions const&, std::string const& expected_peer = {});
     // Mutations require the running worker's authenticated machine identity.
-    static WorkerStatus remote_control(pool::Endpoint const&, pool::TlsOptions const&, WorkerControl);
+    static WorkerStatus remote_control(pool::Endpoint const&, pool::TlsOptions const&, WorkerControl, std::string const& expected_peer = {});
     // Same executor and admission as remote calls, including during broker
     // outages. No independent fallback producer may bypass these resources.
     void generate_local(uint8_t k, uint8_t strength,
@@ -352,6 +366,8 @@ private:
 };
 int run_worker_gpu_child(char const* handle, char const* bytes);
 void default_worker_resources(WorkerConfig&);
+// Check finalized limits before changing a saved worker or starting a service.
+void validate_worker_config(WorkerConfig const&);
 // Complete startup service/transport and selected GPU runtime host allowance,
 // inside capacity.host_bytes rather than additional to that total partition.
 // An explicitly shared scheduler must also cover the complete offered CPUs.
@@ -374,6 +390,9 @@ struct WorkerLocalGrant
 struct WorkerClientConfig
 {
     pool::Endpoint broker;
+    // Automatic plotting returns its complete current selection, including
+    // the primary broker while that enrollment is a plotting source.
+    std::function<std::vector<pool::OwnerBrokerRoute>()> owner_brokers;
     pool::TlsOptions tls;
     std::string owner_id, compatibility, codec_compatibility;
     bool ephemeral_owner = false;
@@ -460,6 +479,7 @@ public:
         WorkerTaskOptions const& = {});
     WorkerStats stats() const;
     bool local_available() const;
+    bool local_available(uint8_t k, uint8_t strength) const;
     unsigned max_window_chunks() const;
     uint64_t max_task_bytes() const;
     std::shared_ptr<WorkerPublication> publication_route(uint8_t k, uint8_t strength,

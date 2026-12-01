@@ -20,19 +20,28 @@ int main() try
         require(selected.device == 2 && selected.tier == "compact", "migration lost its reviewed GPU or selected tier");
         rejects([&] { bind_replot_gpu(selected, devices, [&](auto const& physical) { return physical == devices[1].physical_identity; }); },
             "migration ran on an unselected physical GPU");
+        devices[2].auto_dispatchable = false; devices[2].requires_explicit_index = true;
+        pos2gpu::GroupOptions automatic;
+        auto const reviewed = [&](auto const& physical) { return physical == devices[2].physical_identity; };
+        rejects([&] { bind_replot_gpu(automatic, devices, reviewed); }, "automatic migration selected a GPU requiring an explicit index");
+        bind_replot_gpu(selected, devices, reviewed);
+        require(selected.device == 2, "an explicitly selected and reviewed GPU lost its binding");
         bool waiting = false;
         try { bind_replot_gpu(selected, devices, [](auto const&) { return false; }); }
         catch (ReplotResourcesUnavailable const&) { waiting = true; }
         require(waiting, "a missing reviewed GPU became spare compute on another card");
     }
     auto const host = profile_detail::host_name(); auto const cpus = profile_detail::logical_cpus();
+    // A CPU quota limits throughput. The declared phase envelopes cover every
+    // lane on which the controller, solver and retained GPU threads can run.
+    auto const affinity = profile_detail::affinity_cpus();
     require(!host.empty() && cpus, "fixture cannot identify actual execution host/affinity");
     auto const directory = fs::temp_directory_path() / ("xchplot2-replot-resources-" + std::to_string(Clock::now().time_since_epoch().count()));
     fs::create_directory(directory);
     struct Remove { fs::path path; ~Remove() { std::error_code error; fs::remove_all(path, error); } } remove{directory};
     auto const device = storage_device(directory); auto const disk = replot_storage_id(device);
     Profile profile; profile.source = "declared-test-envelopes"; profile.producer = "fixture";
-    Resource cpu; cpu.id = "cpu"; cpu.host = host; cpu.kind = ResourceKind::cpu; cpu.capacity = cpus; cpu.capacity_known = true; cpu.conditional_shared = true;
+    Resource cpu; cpu.id = "cpu"; cpu.host = host; cpu.kind = ResourceKind::cpu; cpu.capacity = affinity; cpu.capacity_known = true; cpu.conditional_shared = true;
     Resource ram; ram.id = "ram"; ram.host = host; ram.kind = ResourceKind::host_memory;
     ram.capacity = profile_detail::available_memory(); ram.capacity_known = true;
     Resource storage; storage.id = disk; storage.host = host; storage.kind = ResourceKind::storage; storage.capacity = 1;
@@ -61,8 +70,8 @@ int main() try
 #endif
     native.construction = {service("cpu"), memory(18 * mib), service(disk), service("controller")};
     native.verification = native.construction; native.supervision = {service("cpu"), memory(10 * mib), service(disk), service("controller")};
-    native.construction[0].required_units = native.supervision[0].required_units = std::min<uint64_t>(cpus, 2);
-    native.verification[0].required_units = std::min<uint64_t>(cpus, (native.verification_cpu_threads ? native.verification_cpu_threads : cpus) + 1);
+    native.construction[0].required_units = native.supervision[0].required_units = std::min<uint64_t>(affinity, 2);
+    native.verification[0].required_units = std::min<uint64_t>(affinity, (native.verification_cpu_threads ? native.verification_cpu_threads : affinity) + 1);
     NativeCohort cohort; cohort.max_members = 2;
     cohort.new_farming = {service("cpu"), memory(mib), service(disk), service("controller")};
     cohort.proof_reserve = cohort.new_farming; native.cohorts = {cohort};
@@ -86,6 +95,17 @@ int main() try
             held += demand.resident_units + demand.transient_units;
         require(held == pos2gpu::ComputeSession::memory_bytes + resolved.pool_codec_ram,
             "automatic setup re-estimated an already resolved codec partition from the remaining owner budget");
+        resolved.pool_broker = "127.0.0.1:18444"; resolved.automatic_compute = true; resolved.pool_codec_ram = 192 * mib;
+        resource_detail::Graph graph(automatic);
+        require(!replot_codec_ram(automatic, graph, resolved), "automatic migration charged a codec without a reviewed encoder");
+        ComputeWorkerEnvelope worker; worker.allowed_kinds = compute_encode; automatic.native.compute_workers.push_back(worker);
+        auto resumed = request; resumed.compute_codec_ram_bytes = replot_codec_ram(automatic, graph, resolved);
+        require(resumed.compute_codec_ram_bytes == 96 * mib && replot_execution_options(resolved, resumed).pool_codec_ram == 96 * mib,
+            "resumed migration exceeded the reviewed codec partition when live RAM grew");
+        resolved.pool_codec_ram = 32 * mib;
+        require(replot_codec_ram(automatic, graph, resolved) == 32 * mib, "reviewed codec partition raised a smaller live allocation");
+        resolved.pool_codec_auto = false; resolved.pool_codec_ram = 192 * mib;
+        require(replot_codec_ram(automatic, graph, resolved) == resolved.pool_codec_ram, "reviewed admission lost an explicit codec request");
     }
     for (bool compute : {false, true}) for (uint64_t lanes : {1, 2, 3, 4, 5, 6, 8})
     {
@@ -187,6 +207,15 @@ int main() try
             auto const text = replot_review_text(structural);
             require(text.starts_with("ordinary-group-replot-review-v3\n") && replot_review_text(parse_replot_review(text, 64 * mib)) == text,
                 "explicit structural policy lost its canonical review representation");
+            structural.gplot_publications = true;
+            for (bool batch_names : {false, true}) for (bool directory : {false, true})
+            {
+                structural.batch_publications = batch_names; structural.directory_confirmation = directory;
+                auto const current = replot_review_text(structural); auto parsed = parse_replot_review(current, 64 * mib);
+                require(current.starts_with(batch_names ? "ordinary-group-replot-review-v6\n" : "ordinary-group-replot-review-v5\n") &&
+                    parsed.gplot_publications && parsed.batch_publications == batch_names &&
+                    parsed.directory_confirmation == directory && replot_review_text(parsed) == current, "current review lost its publication naming or confirmation policy");
+            }
             auto const legacy_text = replot_review_text(review);
             ReplotRevalidation successor{legacy_text, review.inventory_json, review.resources_json, {}, std::string(64, 'a')};
             successor.verification = ReplotVerification{ReplotVerificationMode::sampled, 1, 3};
@@ -251,6 +280,70 @@ int main() try
             rejects([&] { validate_replot_journal(invalid); }, "duplicate queued output acquired construction authority");
             invalid = pending; invalid.queued.resize(replot_pending_output_limit);
             rejects([&] { validate_replot_journal(invalid); }, "queued output count escaped its durable bound");
+            {
+                auto old = advance(pending, [&](auto& state) { state.completed_lanes.resize(state.farm.directories.size()); });
+                old = advance(old, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claim_intent, true}; });
+                auto const old_text = replot_journal_text(old); old = parse_replot_journal(old_text, 64 * mib);
+                require(old_text.starts_with("ordinary-group-replot-journal-v6\n") && replot_journal_text(old) == old_text,
+                    "legacy pending claim changed its canonical parent digest");
+                auto const first = std::string(64, 'a'), second = std::string(64, 'b');
+                auto old_claim = advance(old, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; });
+                old_claim = advance(old_claim, [](auto& state) { state.bound_retirements = true; });
+                rejects([&] { (void)advance(old_claim, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::retired; }); },
+                    "legacy claimed record credited missing names without directory evidence");
+                rejects([&] { (void)advance(old_claim, [&](auto& state) { state.queued[0].retirements[0].directory_binding = first; }); },
+                    "legacy claimed revision attached a new binding after the rename");
+                (void)advance(old_claim, [&](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claim_intent, true, first}; });
+                auto bound = advance(old, [](auto& state) { state.bound_retirements = true; });
+                rejects([&] { (void)advance(bound, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; }); },
+                    "legacy queued claim advanced without its original directories");
+                bound = advance(bound, [&](auto& state) { state.queued[0].retirements[0].directory_binding = first; });
+                rejects([&] { (void)advance(bound, [&](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claimed, true, second}; }); },
+                    "queued retirement replaced its directory binding at rename");
+                bound = advance(bound, [](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; });
+                rejects([&] { (void)advance(bound, [&](auto& state) { state.retirements[0] = {ReplotRetirement::claim_intent, true}; }); },
+                    "new early-deletion intent omitted its directory binding");
+                bound = advance(bound, [&](auto& state) { state.retirements[0] = {ReplotRetirement::claim_intent, true, second}; });
+                auto const body = replot_journal_text(bound); bound = parse_replot_journal(body, 64 * mib);
+                require(body.starts_with("ordinary-group-replot-journal-v7\n") && replot_journal_text(bound) == body &&
+                    bound.retirements[0].directory_binding == second && bound.queued[0].retirements[0].directory_binding == first,
+                    "pending active and queued directory bindings did not survive restart");
+                rejects([&] { (void)advance(bound, [&](auto& state) { state.retirements[0].directory_binding = first; }); },
+                    "active intent rebound the directories before rename");
+                auto recorded = advance(bound, [](auto& state) { state.unlink_protocol = ReplotUnlink::replacement; });
+                rejects([&] { (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; }); },
+                    "queued claim credited an unlink absent from its journal");
+                rejects([&] { (void)advance(recorded, [](auto& state) { state.retirements[0].unlink = ReplotUnlink::replacement; }); },
+                    "unmoved source acquired unlink evidence");
+                recorded = advance(recorded, [](auto& state) { state.queued[0].retirements[0].unlink = ReplotUnlink::replacement; });
+                auto const witnessed = replot_journal_text(recorded);
+                recorded = parse_replot_journal(witnessed, 64 * mib);
+                require(witnessed.starts_with("ordinary-group-replot-journal-v8\n") && replot_journal_text(recorded) == witnessed &&
+                    recorded.queued[0].retirements[0].unlink == ReplotUnlink::replacement, "legacy queued replacement observation did not survive restart");
+                (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; });
+                // A v8 coordinator may have issued weak observations in both lanes.
+                recorded = advance(recorded, [](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
+                recorded = advance(recorded, [](auto& state) { state.retirements[0].unlink = ReplotUnlink::replacement; });
+                rejects([&] { (void)advance(recorded, [](auto& state) {
+                    state.unlink_protocol = ReplotUnlink::last_link;
+                    state.queued[0].retirements[0].unlink = ReplotUnlink::last_link;
+                }); }, "upgrading the journal silently converted a pending replacement into last-link evidence");
+                recorded = advance(recorded, [](auto& state) { state.unlink_protocol = ReplotUnlink::last_link; });
+                recorded = advance(recorded, [](auto& state) { state.retirements[0].unlink = ReplotUnlink::last_link; });
+                auto const attested = replot_journal_text(recorded);
+                recorded = parse_replot_journal(attested, 64 * mib);
+                require(attested.starts_with("ordinary-group-replot-journal-v9\n") && attested == replot_journal_text(recorded) &&
+                    recorded.retirements[0].unlink == ReplotUnlink::last_link && recorded.queued[0].retirements[0].unlink == ReplotUnlink::replacement,
+                    "last-link attestation changed another candidate's historical evidence");
+                rejects([&] { (void)advance(recorded, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; }); },
+                    "a historical replacement retired another pending source after protocol upgrade");
+                (void)advance(recorded, [](auto& state) { state.retirements[0] = {ReplotRetirement::retired, true}; });
+                bound = advance(bound, [](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::retired, true}; });
+                bound = advance(bound, [](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
+                bound = advance(bound, [](auto& state) { state.retirements[0] = {ReplotRetirement::retired, true}; });
+                rejects([&] { (void)advance(bound, [](auto& state) { state.bound_retirements = false; }); },
+                    "completed sources reverted their journal to unbound retirement");
+            }
             pending = advance(pending, [&](auto& state) { state.queued[0].retirements[0] = {ReplotRetirement::claim_intent, true}; });
             pending = advance(pending, [&](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::claimed; });
             pending = advance(pending, [&](auto& state) { state.queued[0].retirements[0].state = ReplotRetirement::retired; });
@@ -363,7 +456,8 @@ int main() try
                 initial.farm.directories[lane].directory = file_io::path_text(drives[lane]);
                 initial.farm.directories[lane].directory_identity = farming_directory_identity(drives[lane]);
             }
-            auto replicas = load_replot_journals(drives, initial.review_digest, 64 * mib);
+            ReplotReview scope; scope.farm = initial.farm;
+            auto replicas = load_replot_journals(scope, initial.review_digest, 64 * mib);
             publish_replot_journals(replicas, initial, 64 * mib, [] {});
             auto save = [&](auto change)
             {
@@ -383,9 +477,15 @@ int main() try
             fs::rename(drives.back(), hidden); replicas.replicas.back().available = false;
             save([](auto& state) { state.retirements[0] = {ReplotRetirement::claim_intent, true}; });
             save([](auto& state) { state.retirements[0].state = ReplotRetirement::claimed; });
-            auto missing = load_replot_journals(drives, initial.review_digest, 64 * mib);
+            auto missing = load_replot_journals(scope, initial.review_digest, 64 * mib);
             require(missing.authority && missing.digest == replicas.digest && !missing.replicas.back().available,
                 "unavailable drive concealed newer durable controller progress");
+            fs::create_directory(drives.back());
+            { std::ofstream foreign(drives.back() / "grow-replot.plan"); foreign << "another job"; }
+            auto replaced = load_replot_journals(scope, initial.review_digest, 64 * mib);
+            require(replaced.authority && replaced.digest == missing.digest && !replaced.replicas.back().available,
+                "foreign metadata at a saved mountpoint concealed the migration controller");
+            fs::rename(drives.back(), directory / "foreign-drive");
             // Return the drive after staging the next controller revision,
             // while the complete replica set still retains its older digest.
             auto next = next_replot_revision(replicas.state, replicas.digest,
@@ -395,7 +495,7 @@ int main() try
             {
                 if (!replicas.authority->pending && replicas.authority->digest == replicas.digest) return;
                 if (!staged) fs::rename(hidden, drives.back());
-                auto current = load_replot_journals(drives, initial.review_digest, 64 * mib);
+                auto current = load_replot_journals(scope, initial.review_digest, 64 * mib);
                 require(replot_authority_matches(replicas, current),
                     "returning drive rejected the controller's own in-progress publication");
                 if (replicas.authority->pending) staged = true; else published = true;
@@ -403,7 +503,7 @@ int main() try
             });
             require(staged && published && !replot_authority_matches(replicas, missing),
                 "controller publication skipped a returning-drive fence or accepted its old revision");
-            auto returning = load_replot_journals(drives, initial.review_digest, 64 * mib);
+            auto returning = load_replot_journals(scope, initial.review_digest, 64 * mib);
             publish_replot_journals(returning, returning.state, 64 * mib, [] {});
             require(returning.replicas.back().digest == returning.digest && replot_journals_unchanged(returning),
                 "returning stale drive did not reconcile from its native controller authority");
@@ -412,17 +512,17 @@ int main() try
             auto const fork_body = replot_journal_text(fork);
             auto const body = replot_journal_text(returning.state);
             stream_state::atomic_save(returning.authority->path, fork_body + stream_state::digest(fork_body) + '\n');
-            require(!replot_authority_matches(returning, load_replot_journals(drives, initial.review_digest, 64 * mib)),
+            require(!replot_authority_matches(returning, load_replot_journals(scope, initial.review_digest, 64 * mib)),
                 "returning drive accepted a controller revision outside its owned publication");
             stream_state::atomic_save(returning.authority->path, body + stream_state::digest(body) + '\n');
             stream_state::atomic_save(returning.replicas.back().path, fork_body + stream_state::digest(fork_body) + '\n');
-            rejects([&] { (void)load_replot_journals(drives, initial.review_digest, 64 * mib); },
+            rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },
                 "destination newer than controller authority was silently overwritten");
             stream_state::atomic_save(returning.replicas.back().path, body + stream_state::digest(body) + '\n');
             fs::rename(authority_root, directory / "lost-controller");
-            rejects([&] { (void)load_replot_journals(drives, initial.review_digest, 64 * mib); },
+            rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },
                 "missing controller authority fell back to destination-only progress");
-            require(load_replot_journals(drives, initial.review_digest, 64 * mib, true).authority_missing,
+            require(load_replot_journals(scope, initial.review_digest, 64 * mib, true).authority_missing,
                 "read-only status lost the missing controller authority diagnosis");
         }
 #endif
@@ -433,6 +533,10 @@ int main() try
             require(legacy.starts_with("ordinary-group-replot-journal-v1\n") &&
                 replot_journal_text(parse_replot_journal(legacy, 64 * mib)) == legacy &&
                 !parse_replot_journal(legacy, 64 * mib).full_proof_validated.has_value(), "legacy migration journal bytes changed without native evidence");
+            auto old_policy = next_replot_revision(journal, stream_state::digest(legacy), [](auto& state) { state.policy_digest = std::string(64, 'f'); });
+            auto const policy_body = replot_journal_text(old_policy);
+            require(policy_body.starts_with("ordinary-group-replot-journal-v2\n") &&
+                replot_journal_text(parse_replot_journal(policy_body, 64 * mib)) == policy_body, "legacy active policy journal changed its canonical bytes");
             auto native = journal; native.verified_stage->inode = 1;
             native.verified_stage_identity = {file_io::DurableIdentity::Scheme::windows_file_id,
                 "ntfs:12345678-1234-1234-1234-123456789abc:1", std::string(32, '1')};
@@ -634,10 +738,10 @@ int main() try
             !replot_local_resources(adaptive, maximum, 64 * mib, cpus, nullptr, 3).ram_bytes,
             "current allocation mixed an impossible full old farm with a future replacement cohort");
         auto opaque = profile; opaque.native.construction[0].required_units = opaque.native.construction[0].work_us = 0;
-        opaque.native.construction[0].reserved_units = cpus;
+        opaque.native.construction[0].reserved_units = std::min<uint64_t>(affinity, opaque.native.max_cpu_threads + 1);
         auto smaller = request; smaller.adaptive_resources = true;
         auto const native_stage = replot_stage(opaque, smaller, {}, 0, true, false, false);
-        require(native_stage.construction[0].reserved_units == std::min<uint64_t>(cpus, smaller.cpu_threads + 1),
+        require(native_stage.construction[0].reserved_units == std::min<uint64_t>(affinity, smaller.cpu_threads + 1),
             "opaque native executor did not release its unused capped CPU partition");
         require(stage.construction[0].required_units == adaptive.native.construction[0].required_units &&
             stage.construction[0].work_us == adaptive.native.construction[0].work_us,
@@ -648,7 +752,7 @@ int main() try
         require(retained_controller.construction[1].resident_units + retained_controller.construction[1].transient_units ==
             limited_ram.ram_bytes + limited_ram.controller_ram_bytes,
             "an allocation ceiling larger than the phase shape released actual controller memory");
-        bounded = opaque; bounded.native.construction[0].reserved_units = std::min<uint64_t>(cpus, 2);
+        bounded = opaque; bounded.native.construction[0].reserved_units = std::min<uint64_t>(affinity, 2);
         auto const retained_cpu = replot_stage(bounded, smaller, {}, 0, true, false, false);
         require(retained_cpu.construction[0].reserved_units == bounded.native.construction[0].reserved_units,
             "a CPU ceiling larger than its phase shape released controller concurrency");
@@ -700,6 +804,10 @@ int main() try
     rejects([&] { replot_native_request(offered, profile, state, {}, 0, 16 * mib, supervision); }, "uncovered broker offer admitted");
     auto moved = state; moved.directories[0].directory_identity += "changed";
     rejects([&] { replot_native_request(args, profile, moved, {}, 0, 16 * mib, supervision); }, "changed destination identity accepted");
+    auto independent = supervision; independent.allow_missing_roots = true; independent.source_roots.clear();
+    auto const partial = replot_native_request(args, profile, moved, {}, 0, 16 * mib, independent);
+    require(partial.output_resources == request.output_resources && partial.source_resources == request.source_resources,
+        "an unavailable native directory changed the reviewed resource reservations");
     auto gpu_profile = profile; gpu_profile.native.backend = "gpu"; gpu_profile.native.max_gpu_bytes = 100;
     gpu_profile.native.standing_gpu_bytes = 25;
     Resource gpu; gpu.id = "gpu"; gpu.host = host; gpu.kind = ResourceKind::gpu_compute; gpu.capacity = 1; gpu.capacity_known = true;
@@ -709,7 +817,7 @@ int main() try
     gpu_profile.native.gpu_compute_resource = "gpu"; gpu_profile.native.gpu_memory_resource = "vram";
     for (auto* phase : {&gpu_profile.native.construction, &gpu_profile.native.verification, &gpu_profile.native.supervision})
     {
-        phase->front().required_units = cpus;
+        phase->front().required_units = affinity;
         Demand held; held.resource = "vram"; held.resident_units = 25; held.bounded = true; phase->push_back(held);
     }
     gpu_profile.native.construction.back().transient_units = 100; gpu_profile.native.construction.push_back(service("gpu"));

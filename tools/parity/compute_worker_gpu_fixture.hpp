@@ -8,6 +8,7 @@ namespace worker_gpu_test
 {
 inline bool child = false;
 inline bool shared_load = false;
+inline uint64_t extra_host_bytes(int strength) { return strength == 3 ? 8ull << 20 : 0; }
 inline std::atomic<int> usable_mib{32}, resident_mib{0}, probes{0}, setups{0};
 inline std::string active_tier;
 inline std::atomic<bool> fast_buffers{false}, fail_trim{false};
@@ -17,6 +18,7 @@ inline std::atomic<bool> entered{false}, release{false};
 inline constexpr uint64_t failed_host_free = 1ull << 20, failed_device_free = 36ull << 20;
 inline constexpr uint64_t async_host_free = 2ull << 20, async_device_free = 4ull << 20;
 inline std::atomic<bool> lose_preflight{false};
+inline int automatic_gpu = 0;
 inline std::filesystem::path directory()
 {
     auto const* path = std::getenv("XCHPLOT2_TEST_GPU_STATE");
@@ -39,6 +41,7 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
     return {{0,"test GPU","level_zero",false,false,64ull<<20,4,true,"pci:0000:01:00.0"},
             {1,"test GPU","level_zero",false,false,64ull<<20,4,true,"pci:0000:02:00.0"}};
 }
+int default_gpu_device() { return worker_gpu_test::automatic_gpu; }
 int gpu_device_count() { return 2; }
 DeviceMemInfo query_device_memory() { return {64ull<<20,64ull<<20}; }
 std::optional<size_t> worker_gpu_headroom(int, size_t resident, bool permit_runtime_only) {
@@ -93,8 +96,9 @@ GpuProducer::~GpuProducer()
     pos2gpu::release_gpu_memory("test remaining allocation", worker_gpu_test::async_device_free, &pos2gpu::GpuCleanupCharges::device,
         [&] { report(); worker_gpu_test::mark("last-free-attempted"); });
 }
-GpuProducerPreflight GpuProducer::preflight(int k, int, GpuProducerOptions const& options)
+GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOptions const& options)
 {
+    auto const extra = worker_gpu_test::extra_host_bytes(strength);
     if (worker_gpu_test::lose_preflight.exchange(false))
     {
         pos2gpu::record_async_error("ZE_RESULT_ERROR_DEVICE_LOST");
@@ -107,16 +111,17 @@ GpuProducerPreflight GpuProducer::preflight(int k, int, GpuProducerOptions const
         int const pool = k == 18 ? 40 : k == 20 ? 56 : 96;
         int const plain = k == 18 ? 12 : k == 20 ? 44 : 72;
         if ((options.tier == "auto" || options.tier == "pool") && available >= (uint64_t(pool)<<20))
-            return {"pool", 12ull<<20, 16ull<<20, uint64_t(pool)<<20,"gpu"};
+            return {"pool", (12ull<<20) + extra, (16ull<<20) + extra, uint64_t(pool)<<20,"gpu"};
         if ((options.tier == "auto" || options.tier == "plain") && available >= (uint64_t(plain)<<20))
-            return {"plain", 20ull<<20, 24ull<<20, uint64_t(plain)<<20,"gpu"};
+            return {"plain", (20ull<<20) + extra, (24ull<<20) + extra, uint64_t(plain)<<20,"gpu"};
         throw pos2gpu::InsufficientVramError("injected device headroom below selected tier");
     }
     if (k != 18 || options.max_vram_bytes < (16ull<<20)) throw pos2gpu::InsufficientVramError("insufficient test VRAM");
-    return {"pool", 12ull<<20, 16ull<<20, 16ull<<20, pos2gpu::list_gpu_devices().at(options.device_id).physical_identity};
+    return {"pool", (12ull<<20) + extra, (16ull<<20) + extra, 16ull<<20, pos2gpu::list_gpu_devices().at(options.device_id).physical_identity};
 }
 std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int strength, GpuProducerOptions const& options)
 {
+    auto const extra = worker_gpu_test::extra_host_bytes(strength);
     ++worker_gpu_test::tier_queries;
     if (!worker_gpu_test::shared_load &&
         !(worker_gpu_test::child && std::filesystem::exists(worker_gpu_test::directory()/"child-tiers")))
@@ -127,14 +132,14 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int streng
     uint64_t const pool = uint64_t(k == 18 ? 40 : k == 20 ? 56 : 96)<<20;
     uint64_t const plain = uint64_t(k == 18 ? 12 : k == 20 ? 44 : 72)<<20;
     std::vector<GpuProducerPreflight> result;
-    if (options.tier=="auto" || options.tier=="pool") result.push_back({"pool",12ull<<20,16ull<<20,pool,"gpu"});
-    if (options.tier=="auto" || options.tier=="plain") result.push_back({"plain",20ull<<20,24ull<<20,plain,"gpu"});
+    if (options.tier=="auto" || options.tier=="pool") result.push_back({"pool",(12ull<<20) + extra,(16ull<<20) + extra,pool,"gpu"});
+    if (options.tier=="auto" || options.tier=="plain") result.push_back({"plain",(20ull<<20) + extra,(24ull<<20) + extra,plain,"gpu"});
     return result;
 }
 uint64_t GpuProducer::runtime_host_allowance_bytes() noexcept { return 1ull<<20; }
-uint64_t GpuProducer::host_generation_peak_bytes() const { return 16ull<<20; }
-uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const { return 12ull<<20; }
-uint64_t GpuProducer::host_tiled_generation_peak_bytes() const { return 12ull<<20; }
+uint64_t GpuProducer::host_generation_peak_bytes() const { return (16ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
+uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const { return (12ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
+uint64_t GpuProducer::host_tiled_generation_peak_bytes() const { return (12ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
 unsigned GpuProducer::worker_budget_class(int, int, GpuProducerPreflight const& profile, uint64_t room)
 { return worker_gpu_test::shared_load && profile.tier=="pool" && room>=profile.device_bytes+(20ull<<20); }
 bool GpuProducer::apply_device_budget(uint64_t room)
@@ -421,7 +426,36 @@ inline void recovery(bool network)
 namespace worker_gpu_test {
 inline void shared_capacity()
 {
+    WorkerConfig automatic;
+    automatic.backend = "auto";
+    automatic.capacity = {2, 1, 1ull << 30, 1ull << 20};
+    automatic_gpu = 1;
+    default_worker_resources(automatic);
+    require(automatic.device == 1 && automatic.capacity.gpu_bytes, "implicit worker used ordinal zero instead of the automatic GPU");
+    automatic.device = -1; automatic_gpu = -1;
+    default_worker_resources(automatic);
+    require(automatic.device == -1 && !automatic.capacity.gpu_bytes, "worker offered an excluded GPU");
+    automatic.backend = "gpu";
+    rejects([&] { default_worker_resources(automatic); });
+    automatic.device = 0; automatic.capacity.gpu_bytes = 1ull << 20;
+    default_worker_resources(automatic);
+    require(automatic.device == 0 && automatic.capacity.gpu_bytes, "worker lost an explicit diagnostic GPU index");
+    automatic_gpu = 0;
     shared_load = true;
+    auto replacement = automatic;
+    replacement.device = pos2gpu::gpu_device_count();
+    rejects([&] { validate_worker_config(replacement); });
+    replacement.device = 0;
+    rejects([&] { validate_worker_config(replacement); }); // explicit VRAM cannot hold any tier
+    replacement.capacity.gpu_bytes = 48ull << 20;
+    auto small_host = replacement;
+    small_host.capacity.host_bytes = worker_service_baseline_bytes(replacement);
+    rejects([&] { validate_worker_config(small_host); });
+    // Another tenant can release VRAM after handoff. Only the configured
+    // partition constrains startup; the live offer follows later samples.
+    usable_mib = 0;
+    validate_worker_config(replacement);
+    usable_mib = 32;
     pool_test::Directory directory;
     auto path = pool_test::utf8_path(directory.path);
 #ifdef _WIN32
@@ -497,7 +531,7 @@ inline void shared_capacity()
     {
         auto lease = control.acquire(session, task);
         if (expected)
-            require(lease.has_value(), "broker did not sign feasible generation shape");
+            require(lease.has_value(), "broker did not sign feasible generation task " + task.task_id);
         else
             require(!lease, "broker signed a generation shape unsupported at this tier");
         return lease;
@@ -578,8 +612,6 @@ inline void shared_capacity()
     control.cancel(session, smaller_task.task_id, smaller_task.attempt);
     generate(18);
     require(fast_buffers, "subsequent job retained a previous lease's smaller envelope");
-    auto running_task = request(1, false, true);
-    auto running = grant(running_task, true);
     std::array<uint8_t, 32> id{};
     id.front() = 42;
     auto run_signed = [&](pool::Lease const& lease, uint8_t first)
@@ -608,6 +640,26 @@ inline void shared_capacity()
             if (frame.type == pool::Message::Error) throw_worker_error(frame.payload);
         }
     };
+    auto check_strength = [&]
+    {
+        auto const base = worker.local_generation_offer(18, 2, 1);
+        auto const stronger = worker.local_generation_offer(18, 3, 1);
+        require(stronger.demand.slots && stronger.demand.host_bytes == base.demand.host_bytes + extra_host_bytes(3),
+            "local GPU offer charged the wrong strength");
+        auto task = request(1, false, true);
+        task.strength = 3;
+        auto lease = grant(task, true);
+        require(lease->task.resources == stronger.demand, "broker signed a different strength's GPU resources");
+        run_signed(*lease, 42);
+        require(eventually([&]
+        {
+            auto const page = control.status({});
+            return !page.worker_records.empty() && !page.worker_records.front().reserved.gpu_bytes;
+        }), "completed strength-specific lease kept its GPU reservation");
+    };
+    check_strength();
+    auto running_task = request(1, false, true);
+    auto running = grant(running_task, true);
     auto active = std::async(std::launch::async, [&] { run_signed(*running, 0xaa); });
     require(eventually([&] { return entered.load(); }), "signed GPU lease did not begin");
     usable_mib = 32;
@@ -655,7 +707,7 @@ inline void shared_capacity()
     control.cancel(session, wide.task_id, wide.attempt);
     auto stale_task = request(1, false, true);
     // The held singleton needs one CPU. Leave another available for the
-    // embedded CPU lease on helpers confined to two logical CPUs.
+    // embedded CPU lease on workers confined to two logical CPUs.
     stale_task.resources.cpu_threads = 1;
     auto stale = grant(stale_task, true);
     usable_mib = 32;
@@ -778,6 +830,7 @@ inline void shared_capacity()
                    (route(18).first.independent_width(UINT32_MAX) > 1) == two_cpus;
         },
         "fresh streamed child lost the originally supported independent shape");
+    check_strength();
     auto const low_child = worker.local_generation_offer(18, 2, 1);
     auto child_task = request(2, true);
     auto independent_child = grant(child_task, two_cpus);

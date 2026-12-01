@@ -90,11 +90,13 @@ jobs:
               - 'tools/**'
               - '!tools/xchplot2/*.{rc,manifest}'
               - '!tools/xchplot2/compute_service_windows.cpp'
+              - '!tools/xchplot2/windows_pool_input.hpp'
+              - '!tools/parity/group_dashboard_console_test.cpp'
               - '!tools/xchplot2/compute_service.cpp'
               - 'contrib/pos2-*.patch'
               - 'contrib/cccl-arch-list.patch'
               - 'ci/release/adaptivecpp-*.patch'
-              - 'ci/release/{adaptivecpp-third-party.txt,llvm-third-party.txt,licenses.hbs,check-cuda-ptx.py,rust-toolchain}'
+              - 'ci/release/{adaptivecpp-third-party.txt,llvm-third-party.txt,licenses.hbs,check-cuda-ptx.py,qualification-tools.py,rust-toolchain}'
               - 'scripts/test/{recovery,release,group-cli,compute-cli,group-pool-test}.py'
             linux:
               - 'ci/release/{Containerfile,README.txt}'
@@ -106,6 +108,8 @@ jobs:
               - 'scripts/build-release.ps1'
               - 'tools/xchplot2/*.{rc,manifest}'
               - 'tools/xchplot2/compute_service_windows.cpp'
+              - 'tools/xchplot2/windows_pool_input.hpp'
+              - 'tools/parity/group_dashboard_console_test.cpp'
               - 'contrib/adaptivecpp-windows-*.patch'
               - 'contrib/cccl-windows-ptx.patch'
 
@@ -137,11 +141,11 @@ jobs:
       - name: Check the extracted runtime and CPU proofs
         run: |
           docker run --rm -e DEBIAN_FRONTEND=noninteractive \
-            -v "$PWD:/src:ro" -w /src ${{ matrix.arch == 'aarch64' && 'ubuntu:26.04' || 'ubuntu:24.04' }} bash -euc '
+            --mount type=volume,dst=/scratch -v "$PWD:/src:ro" -w /src ${{ matrix.arch == 'aarch64' && 'ubuntu:26.04' || 'ubuntu:24.04' }} bash -euc '
             apt-get update
             apt-get install -y --no-install-recommends \
               python3 libstdc++6 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1
-            python3 scripts/test/release.py build/release-linux/dist/*.tar.gz \
+            python3 scripts/test/release.py build/release-linux/dist/*.tar.gz --scratch /scratch \
               --sycl-probe build/release-linux/tools/sanity/hellosycl
           '
       - uses: actions/upload-artifact@v7
@@ -151,6 +155,19 @@ jobs:
           path: |
             build/release-linux/dist/*.tar.gz
             build/release-linux/dist/*.sha256
+          if-no-files-found: error
+      - name: Retain matching qualification tools
+        id: qualification
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src xchplot2-release \
+            python3 ci/release/qualification-tools.py build/release-linux linux-qualification.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.qualification.outcome == 'success' }}
+        with:
+          name: qualification-linux-${{ matrix.arch }}
+          path: linux-qualification.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   windows-sycl:
@@ -274,14 +291,15 @@ jobs:
           $rustVersion = (Get-Content -Raw ci/release/rust-toolchain).Trim()
           rustup toolchain install $rustVersion --profile minimal
           rustup default $rustVersion
+          (Join-Path $env:GITHUB_WORKSPACE 'build/windows-cargo-tools/bin') >> $env:GITHUB_PATH
       - uses: actions/cache@v6
         id: cargo-about
         with:
-          path: ~/.cargo/bin/cargo-about.exe
+          path: build/windows-cargo-tools/bin/cargo-about.exe
           key: windows-${{ matrix.arch }}-cargo-about-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('ci/release/rust-toolchain') }}
       - name: Install release notice generator
         if: steps.cargo-about.outputs.cache-hit != 'true'
-        run: cargo install --locked --features cli cargo-about --version $env:CARGO_ABOUT_VERSION
+        run: cargo install --root build/windows-cargo-tools --locked --features cli cargo-about --version $env:CARGO_ABOUT_VERSION
       - name: Check the cached Windows tools
         if: needs.changes.outputs.toolchain_only == 'true'
         run: |
@@ -305,6 +323,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $python = (Get-Command python.exe).Source
+          $scratch = $env:RUNNER_TEMP
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           foreach ($name in 'LIB', 'LIBPATH', 'INCLUDE', 'VCINSTALLDIR', 'VCToolsInstallDir', 'VCToolsRedistDir', 'WindowsSdkDir', 'WindowsSDKVersion', 'UCRTVersion', 'UniversalCRTSdkDir') {
               [Environment]::SetEnvironmentVariable($name, $null, 'Process')
@@ -320,7 +339,7 @@ jobs:
               [Environment]::SetEnvironmentVariable($name, $null, 'Process')
           }
           try {
-              & $python scripts/test/release.py $archive `
+              & $python scripts/test/release.py $archive --scratch $scratch `
                   --sycl-probe build/release-windows/tools/sanity/hellosycl.exe
           } finally {
               if ($hip) { Rename-Item "$hip-hidden" (Split-Path $hip -Leaf) }
@@ -334,6 +353,17 @@ jobs:
           path: |
             build/release-windows/dist/*.zip
             build/release-windows/dist/*.sha256
+          if-no-files-found: error
+      - name: Retain matching qualification tools
+        id: qualification
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.full_build == 'true') }}
+        run: python ci/release/qualification-tools.py build/release-windows windows-qualification.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.qualification.outcome == 'success' }}
+        with:
+          name: qualification-windows-${{ matrix.arch }}
+          path: windows-qualification.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   draft:
@@ -350,7 +380,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: '*-sycl*'
+          pattern: '{linux,windows}-*-sycl'
           merge-multiple: true
           path: dist
       - name: Attach archives to the shared draft release
@@ -358,14 +388,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           RELEASE_TAG="${RELEASE_TAG%-cuda-only}"
-          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
-            if [[ "$draft" != true ]]; then
-              echo "Release $RELEASE_TAG is already published" >&2
-              exit 1
-            fi
-            gh release upload "$RELEASE_TAG" dist/*
-          else
-            gh release create "$RELEASE_TAG" dist/* \
-              --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+          if ! release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft); then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+            release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft)
           fi
+          if [[ $(jq -r .isDraft <<< "$release") != true ]]; then
+            echo "Release $RELEASE_TAG is already published" >&2
+            exit 1
+          fi
+          id=$(jq -r .databaseId <<< "$release")
+          assets=$(gh api --paginate "repos/{owner}/{repo}/releases/$id/assets" | jq -s 'add // []')
+          pending=()
+          starters=()
+          for path in dist/*; do
+            name=${path##*/}
+            asset=$(jq -c --arg name "$name" '.[] | select(.name == $name)' <<< "$assets")
+            if [[ -n "$asset" ]]; then
+              asset_id=$(jq -r .id <<< "$asset")
+              if jq -e '.state == "starter" and .size == 0' <<< "$asset" >/dev/null; then
+                starters+=("$asset_id")
+              elif jq -e '.state == "uploaded"' <<< "$asset" >/dev/null; then
+                digest=$(jq -r '.digest // ""' <<< "$asset")
+                if [[ -z "$digest" ]]; then
+                  remote=$(gh api -H 'Accept: application/octet-stream' "repos/{owner}/{repo}/releases/assets/$asset_id" | sha256sum)
+                  digest="sha256:${remote%% *}"
+                fi
+                local_sum=$(sha256sum < "$path")
+                if [[ "$digest" == "sha256:${local_sum%% *}" ]]; then continue; fi
+                echo "Existing draft asset $name differs from this build" >&2
+                exit 1
+              else
+                echo "Draft asset $name has an unexpected upload state" >&2
+                exit 1
+              fi
+            fi
+            pending+=("$path")
+          done
+          for asset_id in "${starters[@]}"; do
+            gh api --method DELETE "repos/{owner}/{repo}/releases/assets/$asset_id"
+          done
+          if (( ${#pending[@]} )); then gh release upload "$RELEASE_TAG" "${pending[@]}"; fi

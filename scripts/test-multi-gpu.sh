@@ -13,14 +13,25 @@
 #      parse checks run green, and a 2+ GPU rig exercises the fan-out.
 #
 # Usage:
-#   scripts/test-multi-gpu.sh [path/to/xchplot2]
+#   scripts/test-multi-gpu.sh [path/to/xchplot2] [--gpu-count N]
 #
 # If the path is omitted, falls back to `xchplot2` on PATH (so
 # `cargo install --path .` followed by this script works out of the
 # box).
 
 set -u
-XCHPLOT2="${1:-$(command -v xchplot2 || true)}"
+XCHPLOT2=""
+GPU_COUNT=""
+while (( $# )); do
+    case "$1" in
+        --gpu-count) [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "--gpu-count needs a nonnegative integer" >&2; exit 2; }
+                     GPU_COUNT=$2; shift 2 ;;
+        -*) echo "Unknown argument: $1" >&2; exit 2 ;;
+        *) [[ -z "$XCHPLOT2" ]] || { echo "Supply one executable" >&2; exit 2; }
+           XCHPLOT2=$1; shift ;;
+    esac
+done
+XCHPLOT2=${XCHPLOT2:-$(command -v xchplot2 || true)}
 if [[ -z "$XCHPLOT2" || ! -x "$XCHPLOT2" ]]; then
     echo "ERROR: xchplot2 not found. Pass path as \$1 or put it on \$PATH." >&2
     exit 1
@@ -63,23 +74,13 @@ check_reject "empty value"        --devices ""
 # --- Live multi-GPU plot (runtime-gated) ---
 echo "==> multi-device plot"
 
-# GPU_COUNT source of truth:
-#   - Explicit override lets a CI / test runner force-skip or force-run.
-#   - nvidia-smi works on both the main (SYCL+CUDA) and cuda-only branches
-#     whenever the target GPUs are NVIDIA, which covers every multi-GPU
-#     rig we realistically expect to hit. AMD-only multi-GPU can use
-#     `XCHPLOT2_TEST_GPU_COUNT=N scripts/test-multi-gpu.sh`.
-GPU_COUNT="${XCHPLOT2_TEST_GPU_COUNT:-}"
 if [[ -z "$GPU_COUNT" ]]; then
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        GPU_COUNT=$(nvidia-smi --query-gpu=count --format=csv,noheader,nounits 2>/dev/null \
-                    | head -1 | tr -d ' ' || echo 0)
-    fi
-    GPU_COUNT="${GPU_COUNT:-0}"
+    inventory=$("$XCHPLOT2" devices) || exit 1
+    GPU_COUNT=$(awk '/^  \[[0-9]+\]/ {count++} END {print count+0}' <<< "$inventory")
 fi
 
-if [[ "$GPU_COUNT" -lt 2 ]]; then
-    skip "need >=2 GPUs (got $GPU_COUNT); set XCHPLOT2_TEST_GPU_COUNT=N to override"
+if (( 10#$GPU_COUNT < 2 )); then
+    skip "need >=2 GPUs (got $GPU_COUNT); pass --gpu-count N to override"
 else
     # Use k=22 and two plots to exercise both workers.
     #

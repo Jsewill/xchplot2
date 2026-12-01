@@ -56,9 +56,10 @@ ExternalConfig external(fs::path const& path)
     ExternalConfig ext; ext.segment_bytes = 65536; ext.fan_in = 2;
     ext.scratch.push_back({scratch.string(), 16 * mib}); return ext;
 }
-ConstructionInspection inspect(std::string const& engine, fs::path const& path, Config cfg = config())
+ConstructionInspection inspect(std::string const& engine, fs::path const& path, Config cfg = config(), uint64_t observation_grant = 0)
 {
     ConstructionInspectionLimits limits{64 * mib, std::chrono::steady_clock::now() + std::chrono::seconds(30)};
+    if (observation_grant) { limits.memory_bytes = observation_grant; limits.assess_recovery = false; }
     if (engine == "grow") return Engine::inspect(path.string(), cfg, limits, identity());
     if (engine == "stage") return StagingEngine::inspect(path.string(), cfg, limits, identity());
     if (engine == "merge") return MergeEngine::inspect(path.string(), cfg, limits, identity());
@@ -319,6 +320,28 @@ void retired_compatibility(fs::path const& root, fs::path const& producer, std::
 }
 void external_rebinding(fs::path const& root, fs::path const& producer, std::vector<uint8_t> const& expected)
 {
+#ifdef __linux__
+    auto const folded = root / "casefold"; fs::create_directory(folded);
+    farm::inventory_detail::Handle directory(::open(folded.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    int flags = 0;
+    if (!::ioctl(directory.fd, FS_IOC_GETFLAGS, &flags)) {
+        flags |= FS_CASEFOLD_FL;
+        if (!::ioctl(directory.fd, FS_IOC_SETFLAGS, &flags)) {
+            for (auto const* boundary : {"external-initialized-before-checkpoint", "external-pack-initialized-after-checkpoint"}) {
+                auto const target = folded / (std::string("MeadowK-") + boundary);
+                auto const alias = folded / (std::string("meadowK-") + boundary);
+                require(child(producer, {"--produce", "external", target.string()}, boundary) == 86,
+                    "case-folded checkpoint fixture missed its recovery boundary");
+                auto const before = snapshot(folded);
+                require(inspect("external", alias).checkpoint && snapshot(folded) == before,
+                    "alternate filename spelling changed the checkpoint during inspection");
+                complete("external", alias, true);
+                require(fs::equivalent(target, alias) && contents(alias) == expected,
+                    "case-folded recovery changed the external group");
+            }
+        }
+    }
+#endif
     auto at_boundary = [](std::string const& boundary, auto operation)
     {
         auto const pid = ::fork(); require(pid >= 0, "cannot fork rebound checkpoint fixture");
@@ -482,13 +505,25 @@ try
             !inspected.checkpoint_identity.representation.empty() && snapshot(root) == before,
             "compatible cross-build inspection lost identity or changed checkpoint bytes");
         auto const checkpoint = checkpoint_path(engine, path); auto const original = contents(checkpoint);
-        for (auto const* change : {"format", "algorithm", "representation"})
-        {
-            replace(checkpoint, alter(engine, original, change)); refuses_unchanged(engine, path, root, change); replace(checkpoint, original);
-        }
         bool refused = false;
         if (std::string(engine) != "external")
         {
+            auto limited = config(); limited.memory_limit_bytes = inspected.inspection_memory_bytes;
+            require(limited.memory_limit_bytes < inspected.recovery_memory_bytes, "fixture needs separate inspection and recovery grants");
+            auto const observed = inspect(engine, path, limited, limited.memory_limit_bytes);
+            require(observed.checkpoint && observed.authority_digest == inspected.authority_digest &&
+                observed.committed_members == inspected.committed_members && snapshot(root) == before,
+                "bounded observation failed to identify the saved checkpoint without writer memory");
+            try { (void)inspect(engine, path, limited, limited.memory_limit_bytes - 1); }
+            catch (std::runtime_error const&) { refused = true; }
+            require(refused, "observation ignored its own metadata bound");
+            refused = false;
+            try { (void)inspect(engine, path, limited); } catch (std::runtime_error const&) { refused = true; }
+            require(refused, "recovery review admitted the inspection-only RAM grant");
+            refused = false;
+            try { complete(engine, path, true, false, limited); } catch (std::runtime_error const&) { refused = true; }
+            require(refused && snapshot(root) == before, "writable recovery admitted the inspection-only RAM grant or changed the checkpoint");
+            refused = false;
             auto denied = config(); denied.capacity_bytes = fs::file_size(path) - 1;
             try { (void)inspect(engine, path, denied); } catch (std::exception const&) { refused = true; }
             require(refused && contents(checkpoint) == original, "incompatible saved capacity was accepted or changed bytes");
@@ -498,6 +533,10 @@ try
             auto incompatible = external(path); incompatible.segment_bytes *= 2; auto const unchanged = snapshot(root); refused = false;
             try { ExternalEngine output(path.string(), config(), incompatible, true); } catch (std::runtime_error const&) { refused = true; }
             require(refused && snapshot(root) == unchanged, "incompatible external settings were accepted or changed saved files");
+        }
+        for (auto const* change : {"format", "algorithm", "representation"})
+        {
+            replace(checkpoint, alter(engine, original, change)); refuses_unchanged(engine, path, root, change); replace(checkpoint, original);
         }
         replace(checkpoint, alter(engine, original, "legacy")); refuses_unchanged(engine, path, root, "original exact build");
         require(child(producer, {"--recover", engine, path.string()}, resave_point) == 86, "original build did not resave legacy checkpoint");

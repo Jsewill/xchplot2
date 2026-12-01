@@ -11,9 +11,7 @@
 #      (default), or `docker` + the `docker compose` v2 plugin via
 #      `--engine docker`.
 #   2. The GPU discovery tool used by build-container.sh's autodetect
-#      (`nvidia-smi` for NVIDIA, `rocminfo` for AMD). build-container.sh
-#      *errors* on AMD if ACPP_GFX can't be resolved, so rocminfo isn't
-#      strictly optional unless you pass ACPP_GFX through the env.
+#      (`nvidia-smi` for NVIDIA, `rocminfo` for AMD).
 #   3. The GPU container runtime: `nvidia-container-toolkit` + a CDI
 #      spec at /etc/cdi/nvidia.yaml (podman) or the docker runtime hook
 #      (docker) for NVIDIA. AMD and Intel only need /dev/kfd | /dev/dri
@@ -45,8 +43,12 @@ DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --gpu)             GPU="$2";    shift 2 ;;
-        --engine)          ENGINE="$2"; shift 2 ;;
+        --gpu|--engine)
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "$1 needs a value" >&2; exit 2
+            fi
+            if [[ "$1" == --gpu ]]; then GPU=$2; else ENGINE=$2; fi
+            shift 2 ;;
         --no-nvidia-repo)  ADD_NVIDIA_REPO=0; shift ;;
         --dry-run)         DRY_RUN=1; shift ;;
         -h|--help)         sed -n '2,/^$/p' "$0" | sed 's/^# \?//'; exit 0 ;;
@@ -186,11 +188,7 @@ install_arch() {
         # CUDA_ARCH probe). nvidia-container-toolkit provides nvidia-ctk +
         # the CDI / runtime hook libraries for GPU pass-through.
         nvidia) pkgs+=(nvidia-utils nvidia-container-toolkit) ;;
-        # rocminfo: build-container.sh fails fast on AMD if ACPP_GFX can't
-        # be resolved from rocminfo (compose.yaml's ACPP_TARGETS default
-        # is a deliberately invalid placeholder so wrong-arch builds fail
-        # loudly instead of silently producing no-op kernels).
-        # No ROCm SDK on the host — that lives inside the container.
+        # rocminfo identifies the host ISA. The ROCm SDK lives in the image.
         amd)    pkgs+=(rocminfo) ;;
     esac
     sudo_or_dry pacman -S --needed --noconfirm "${pkgs[@]}"
@@ -454,7 +452,7 @@ case "$DISTRO" in
                 fi
                 case "$GPU" in
                     nvidia) echo "  nvidia-container-toolkit (from NVIDIA's repo: https://nvidia.github.io/libnvidia-container/)" ;;
-                    amd)    echo "  rocminfo (only used by build-container.sh's ACPP_GFX autodetect)" ;;
+                    amd)    echo "  rocminfo (used by build-container.sh to detect the AMD GPU target)" ;;
                 esac
                 exit 1
                 ;;

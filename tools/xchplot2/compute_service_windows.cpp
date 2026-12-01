@@ -1,8 +1,15 @@
+// The SDK's COM declarations use interface before the project headers
+// remove that macro for ordinary C++ identifiers.
+#include <shlobj.h>
+#include <taskschd.h>
+#ifdef interface
+#undef interface
+#endif
 #include "group_commands.hpp"
 #include "compute_output.hpp"
+#include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/WindowsFile.hpp"
-#include <taskschd.h>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -91,6 +98,22 @@ void check_task(IRegisteredTask* task, std::wstring const& marker)
         "refusing to modify a task not generated for this compute identity");
 }
 using ProcessHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
+std::wstring enrollment_path(fs::path const& path)
+{
+    ProcessHandle directory(pos2gpu::open_private_directory(path), ::CloseHandle);
+    std::wstring result(MAX_PATH, L'\0');
+    for (;;)
+    {
+        auto const count = ::GetFinalPathNameByHandleW(directory.get(), result.data(), DWORD(result.size()), VOLUME_NAME_DOS);
+        if (!count)
+        {
+            auto const error = ::GetLastError();
+            throw fs::filesystem_error("resolve compute service directory", path, {static_cast<int>(error), std::system_category()});
+        }
+        if (count < result.size()) { result.resize(count); return result; }
+        result.resize(count + 1);
+    }
+}
 ProcessHandle running_action(IRegisteredTask* task)
 {
     ProcessHandle process(nullptr, ::CloseHandle);
@@ -161,8 +184,9 @@ void start(IRegisteredTask* task)
 }
 } // namespace
 
-int pos2gpu::run_compute_service(int argc, char** argv) try
+int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifetime, bool restart_installed) try
 {
+    if (argc > 1 && std::string_view(argv[1]) == "run") return run_compute_worker(argc - 1, argv + 1);
     auto help = []
     {
         std::cout << "Usage: xchplot2 compute service COMMAND [OPTIONS]\n"
@@ -174,7 +198,7 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
             << pos2gpu::compute_output_help <<
             "The task starts at login and runs as this user, without elevation.\n"
             "Resource and network defaults come from compute configure.\n"
-            "For workers, run compute drain and wait for drained before stopping.\n"
+            "Use compute leave to finish accepted tasks and stop lending across logins.\n"
             "After restarting a drained worker, run compute resume to accept new tasks.\n";
     };
     if (argc < 2) { help(); return 1; }
@@ -196,13 +220,16 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
     require(command == "install" || command == "start" || command == "stop" || command == "restart" ||
         command == "status" || command == "remove" || command == "print", "unknown compute service command: " + command + "; use compute service --help");
     require(role == "worker" || role == "broker", "--role requires worker or broker");
-    auto identity = pool::load_pool(directory); require(bool(identity), "shared compute is not configured; use compute setup on a plotting host or compute setup INVITATION on a helper");
+    auto identity = pool::load_pool(directory); require(bool(identity), "shared compute is not configured; use compute create on a plotting host or compute join on a worker");
+    if (manage_worker_lifetime && role == "worker" && (command == "install" || command == "remove"))
+        return set_worker_service(directory, command == "install", output);
     auto const name = wide("xchplot2-compute-" + role + '-' + identity->node_id);
     auto const marker = wide("xchplot2 compute service " + role + ' ' + identity->node_id);
+    auto const enrollment = quoted(enrollment_path(identity->directory));
     pos2gpu::PrivateFileSecurity security;
     auto const user = std::wstring(security.sid_text);
     // The same XML is printed as UTF-8 and registered through a UTF-16 BSTR.
-    auto const definition = L"<?xml version=\"1.0\"?>\n"
+    auto definition = [&](bool legacy) { return L"<?xml version=\"1.0\"?>\n"
         L"<Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
         L"<RegistrationInfo><Description>" + xml(marker) + L"</Description></RegistrationInfo>\n"
         L"<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + xml(user) + L"</UserId></LogonTrigger></Triggers>\n"
@@ -213,9 +240,10 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
         L"<StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
         L"<RestartOnFailure><Interval>PT1M</Interval><Count>255</Count></RestartOnFailure></Settings>\n"
         L"<Actions Context=\"User\"><Exec><Command>" + xml(executable()) + L"</Command><Arguments>" +
-        xml(L"compute " + wide(role) + L" --directory " + quoted(fs::canonical(directory).native())) +
-        L"</Arguments></Exec></Actions>\n</Task>\n";
-    if (command == "print") { std::cout << utf8(definition); return 0; }
+        xml((role == "worker" ? L"compute service run --directory " : legacy ? L"compute broker --directory " :
+            L"compute broker --service --directory ") + enrollment + L" --config NUL") +
+        L"</Arguments></Exec></Actions>\n</Task>\n"; };
+    if (command == "print") { std::cout << utf8(definition(false)); return 0; }
     ComApartment apartment;
     Com<ITaskService> service;
     checked(::CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService,
@@ -224,16 +252,41 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
     Com<ITaskFolder> folder; Bstr root(L"\\"); checked(service->GetFolder(root.value, folder.out()), "open task folder");
     Com<IRegisteredTask> task; Bstr task_name(name);
     auto const found = folder->GetTask(task_name.value, task.out());
-    if (SUCCEEDED(found)) check_task(task.value, marker);
-    else require(command == "install" && (found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || found == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)),
-        "compute task is not installed or cannot be inspected; run compute service install");
+    bool legacy = false, reuse = false;
+    if (SUCCEEDED(found))
+    {
+        check_task(task.value, marker);
+        if (role == "broker" && (command == "install" || command == "start" || command == "restart"))
+        {
+            // A running pre-marker task keeps its action so that subsequent
+            // installs can authenticate the same broker without restarting it.
+            Bstr body; checked(task->get_Xml(&body.value), "read installed compute task");
+            legacy = std::wstring_view(body.value, ::SysStringLen(body.value)).find(L"<Arguments>compute broker --directory ") != std::wstring_view::npos;
+            if (legacy && !restart_installed && command != "restart")
+            {
+                TASK_STATE state{}; checked(task->get_State(&state), "inspect compute task state");
+                reuse = state == TASK_STATE_RUNNING;
+            }
+        }
+    }
+    else
+    {
+        bool const missing = found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || found == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+        if (missing && !manage_worker_lifetime && role == "worker" && (command == "remove" || command == "stop")) return 0;
+        require(command == "install" && missing, "compute task is not installed or cannot be inspected; run compute service install");
+    }
     if (command == "install")
     {
-        Com<IRegisteredTask> registered; Bstr body(definition);
-        VARIANT account{}; account.vt = VT_BSTR; Bstr account_name(user); account.bstrVal = account_name.value;
-        checked(folder->RegisterTask(task_name.value, body.value, TASK_CREATE_OR_UPDATE, account, empty,
-            TASK_LOGON_INTERACTIVE_TOKEN, empty, registered.out()), "register compute task");
-        std::cout << "Installed Task Scheduler task " << utf8(name) << '\n'; start(registered.value); return 0;
+        return start_compute_service(directory, role, command, manage_worker_lifetime, [&]
+        {
+            Com<IRegisteredTask> registered; Bstr body(definition(reuse));
+            VARIANT account{}; account.vt = VT_BSTR; Bstr account_name(user); account.bstrVal = account_name.value;
+            checked(folder->RegisterTask(task_name.value, body.value, TASK_CREATE_OR_UPDATE, account, empty,
+                TASK_LOGON_INTERACTIVE_TOKEN, empty, registered.out()), "register compute task");
+            if (!output.quiet) std::cout << "Installed Task Scheduler task " << utf8(name) << '\n';
+            if (restart_installed) stop(registered.value);
+            start(registered.value); return 0;
+        }, reuse, reuse ? &*identity : nullptr);
     }
     if (command == "status")
     {
@@ -247,10 +300,15 @@ int pos2gpu::run_compute_service(int argc, char** argv) try
         if (output.details() || result) std::cout << "; last result " << result;
         std::cout << '\n'; return 0;
     }
-    if (command == "stop" || command == "restart" || command == "remove") stop(task.value);
+    if (command == "start" || command == "restart")
+        return start_compute_service(directory, role, command, manage_worker_lifetime, [&]
+        {
+            if (command == "restart") stop(task.value);
+            start(task.value); return 0;
+        }, legacy, reuse ? &*identity : nullptr);
+    if (command == "stop" || command == "remove") stop(task.value);
     if (command == "remove")
     { checked(folder->DeleteTask(task_name.value, 0), "remove compute task"); std::cout << "Removed " << utf8(name) << '\n'; }
-    if (command == "start" || command == "restart") start(task.value);
     return 0;
 }
 catch (std::exception const& error) { std::cerr << "compute service: " << error.what() << '\n'; return 1; }

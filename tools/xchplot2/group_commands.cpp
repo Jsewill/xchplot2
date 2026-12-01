@@ -1,3 +1,4 @@
+#include "runtime_options.hpp"
 #include "group_commands.hpp"
 #include "host/Cancel.hpp"
 #include <iostream>
@@ -12,6 +13,9 @@ pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<st
     for (auto& token : tokens) argv.push_back(token.data());
     auto args = pos2gpu::parse_group_options(int(argv.size()), argv.data(), command);
     args.cancelled = pos2gpu::cancel_requested;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    if (args.compute_mode != "off") args.change_plotting_pool = pos2gpu::change_dashboard_plotting_pool;
+#endif
     return args;
 }
 
@@ -66,7 +70,7 @@ void command_help_all(std::string_view command)
     if (command != "grow") std::cout <<
         "  --paths-from FILE        literal destination paths, one per line; - reads stdin\n"
         "  --paths0-from FILE       NUL-delimited destination paths; - reads stdin\n"
-        "  --discover-drives DIR    select supported mounted storage at or below DIR; repeatable\n"
+        "  --discover-drives DIR    select writable data volumes mounted at or below DIR; repeatable\n"
         "  --mounts-under DIR       alias for --discover-drives\n"
         "  --discover-farm          merge plot directories from configured Chia-family readers\n"
         "  --farm-config PATH...    additional reader roots or config.yaml files\n"
@@ -167,8 +171,8 @@ void command_help_all(std::string_view command)
         "  --calibration-memory-bytes SIZE  reader worker memory limit, default 512M\n";
 #endif
     std::cout <<
-        "  --compute auto|off        use saved pool membership, default auto\n"
-        "  --compute-local on|off    share local capacity while plotting, default on\n"
+        "  --compute auto|off        use configured plotting pools, default auto\n"
+        "  --compute-local on|off    use this machine for local generation, default on\n"
         "  --compute-directory DIR  saved pool membership directory\n"
         "  --compute-broker HOST:PORT --compute-owner-id ID\n"
         "  --compute-ca FILE --compute-cert FILE --compute-key FILE\n"
@@ -176,13 +180,17 @@ void command_help_all(std::string_view command)
         "  --compute-output auto|packed|encoded --compute-writers auto|N\n"
         "  --compute-timeout-ms N --compute-socket-timeout-ms N --compute-frame-bytes N\n"
         "  --compute-listen HOST:PORT --compute-advertise HOST:PORT\n"
-        "  --compute-offer-ram N --compute-offer-cpus N --compute-offer-vram N\n"
-        "  --compute-offer-slots N --compute-offer-backend cpu|gpu|auto\n"
+        "  --offer-ram SIZE          optional local generation RAM cap within --max-host-ram (default automatic)\n"
+        "  --offer-vram SIZE         optional local generation GPU memory cap\n"
+        "  --offer-cpus N            optional local generation thread limit\n"
+        "  --offer-slots N           maximum concurrent local generation tasks, 0 selects the default\n"
+        "  --offer-backend auto|cpu|gpu  choose the local compute backend\n"
         "  --json                    machine-readable plan/metrics on stdout\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions, construction details and metrics\n"
-        "  --tui                     show the live dashboard and helper onboarding\n"
+        "  --tui                     show the live dashboard and worker onboarding\n"
         "  --progress / --no-progress  force aggregate progress on or off\n";
+    std::cout << pos2gpu::plot_runtime_help;
     std::cout << "Construction recovery requires compatible checkpoint format, algorithm and\n"
         "native representation. Legacy checkpoints need their original build.\n";
     if (command == "grow") std::cout <<
@@ -301,7 +309,7 @@ void command_help(std::string_view command, bool all)
 #endif
     std::cout <<
         "  --harvester local|FILE    use this harvester or a profile from another machine\n"
-        "  --discover-drives DIR    select supported mounted storage at or below DIR, at any depth\n"
+        "  --discover-drives DIR    select writable data volumes mounted at or below DIR, at any depth\n"
         "  --discover-farm          include configured farm directories; automatic with a fresh --replot scan\n"
         "  --farm-config PATH...    additional Chia-family reader roots or config.yaml files\n"
         "  --exclude-destination DIR...  protect paths from output, scratch and retirement\n"
@@ -316,7 +324,7 @@ void command_help(std::string_view command, bool all)
         "  --json                    machine-readable output\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions and construction details\n"
-        "  --tui                     show the live dashboard and helper onboarding\n"
+        "  --tui                     show the live dashboard and worker onboarding\n"
         "  --progress / --no-progress  force aggregate progress on or off\n"
         "\nk28 is the farming size; smaller sizes are for testing.\n"
         "Estimates cover this job and use assumed service costs.\n"
@@ -354,7 +362,7 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
         require(!selection.empty(), "no local devices selected");
         tokens.insert(tokens.end(), {"--devices", selection});
     }
-    if (options.has_max_host_ram) tokens.insert(tokens.end(), {"--max-ram", std::to_string(options.max_host_ram)});
+    if (options.has_max_host_ram) tokens.insert(tokens.end(), {"--max-host-ram", std::to_string(options.max_host_ram)});
     if (options.skip_existing) tokens.emplace_back("--resume");
     if (options.quiet) tokens.emplace_back("--quiet");
     if (options.verbose) tokens.emplace_back("--verbose");

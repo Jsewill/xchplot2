@@ -89,8 +89,50 @@ void scoped_cpu_fixture()
     rejected([] { process::ScopedCpuCap unsupported(1); });
 #endif
 }
+int launch_direct(std::string const& mode);
 int direct(std::string const& mode)
 {
+#ifdef _WIN32
+    if (mode == "--direct-shared-job-child")
+    {
+        auto const job = group_grow::profile_detail::windows_job_memory();
+        check(job && job->job_limit > allowance / 8 &&
+            job->job_available <= job->job_limit - allowance / 8,
+            "worker ignored memory committed by another process in its job");
+        return 0;
+    }
+    if (mode == "--direct-job-memory")
+    {
+        process::NativeHandle job(::CreateJobObjectW(nullptr, nullptr));
+        auto const limit = budget();
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = SIZE_T(limit);
+        check(job.value && ::SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
+            ::AssignProcessToJobObject(job.value, ::GetCurrentProcess()), "cannot create shared job commitment fixture");
+        using namespace group_grow;
+        auto const before = profile_detail::memory_bound();
+        check(before.capacity <= limit && before.available > allowance / 8, "shared job capacity or headroom unavailable");
+        auto* pages = ::VirtualAlloc(nullptr, allowance / 8, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        check(pages, "cannot charge fixture pages to job");
+        auto const after = profile_detail::memory_bound();
+        check(after.available <= before.available - allowance / 8, "unfaulted job commit did not reduce available RAM");
+        check(launch_direct("--direct-shared-job-child") == 0, "shared-job child observed excess headroom");
+        farm::Profile profile; auto const host = profile_detail::host_name();
+        farm::Resource ram; ram.kind = farm::ResourceKind::host_memory; ram.host = host; ram.id = "memory";
+        profile.resources.push_back(ram); farm::LocalPressureSampler sampler(host);
+        auto const sample = sampler.sample(profile);
+        check(sampler.host_capacity() <= limit && sample.resources.size() == 1 &&
+            sample.resources[0].available_known && sample.resources[0].available_units <= limit - allowance / 8,
+            "farm pressure ignored shared job commitment");
+        auto const cap = process::install_memory_cap(limit * 2);
+        auto const nested = profile_detail::memory_bound();
+        check(cap.enforced_bytes <= limit && nested.capacity <= limit && nested.available <= limit - allowance / 8,
+            "a nested calibration worker lost the enclosing job's memory limit");
+        check(::VirtualFree(pages, 0, MEM_RELEASE), "cannot release fixture commitment");
+        return 0;
+    }
+#endif
     if (mode == "--direct-priority-unavailable")
     {
 #if defined(__linux__) && defined(SYS_ioprio_get) && defined(SYS_ioprio_set)
@@ -233,6 +275,30 @@ int direct(std::string const& mode)
 #endif
     }
     auto bytes = budget();
+#ifdef __linux__
+    if (mode == "--direct-data-cap")
+    {
+        using namespace group_grow::profile_detail;
+        auto const used = linux_status_bytes("/proc/self/status", "VmData:");
+        struct rlimit limit{};
+        check(used && !::getrlimit(RLIMIT_DATA, &limit), "cannot inspect inherited data limit");
+        limit.rlim_cur = std::min(limit.rlim_cur, rlim_t(*used + allowance / 4 + 1));
+        size_t const reserved = allowance / 16;
+        check(limit.rlim_cur > *used + reserved && !::setrlimit(RLIMIT_DATA, &limit), "cannot install fixture data limit");
+        long const page = ::sysconf(_SC_PAGESIZE);
+        check(page > 0, "cannot inspect fixture page size");
+        auto const usable_limit = limit.rlim_cur - limit.rlim_cur % rlim_t(page);
+        auto const before = memory_bound();
+        check(before.observed && before.capacity <= usable_limit && before.available <= usable_limit - *used,
+            "planner ignored existing data mappings under the soft data limit");
+        void* mapping = ::mmap(nullptr, reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(mapping != MAP_FAILED, "cannot reserve writable data pages");
+        auto const after = memory_bound();
+        check(after.available <= usable_limit - *used - reserved, "untouched writable pages escaped the data limit");
+        check(!::munmap(mapping, reserved), "cannot release data mapping");
+        return 0;
+    }
+#endif
 #ifndef _WIN32
     if (mode == "--direct-cap")
     {
@@ -249,6 +315,19 @@ int direct(std::string const& mode)
         struct rlimit actual{}; check(!::getrlimit(RLIMIT_AS, &actual), "cannot read back fixture limit");
         check(cap.enforced_bytes == uint64_t(soft) && actual.rlim_cur == soft && actual.rlim_max == soft,
             "calibration raised an inherited soft or hard address-space limit");
+#ifdef __linux__
+        auto const bound = group_grow::profile_detail::memory_bound();
+        check(bound.capacity && bound.capacity <= uint64_t(soft) && bound.available <= uint64_t(soft) - cap.baseline_bytes,
+            "planner ignored mapped pages or the soft address-space limit");
+        size_t const reserved = size_t(std::min<uint64_t>(allowance / 16, (uint64_t(soft) - cap.baseline_bytes) / 2));
+        check(reserved, "fixture has no address space to reserve");
+        auto reservation = ::mmap(nullptr, reserved, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        check(reservation != MAP_FAILED, "cannot reserve uncommitted address space");
+        auto const after = group_grow::profile_detail::memory_bound();
+        check(after.available <= uint64_t(soft) - cap.baseline_bytes - reserved,
+            "planner treated uncommitted mappings as available address space");
+        check(!::munmap(reservation, reserved), "cannot release address-space reservation");
+#endif
         errno = 0; auto mapping = ::mmap(nullptr, size_t(cap.enforced_bytes), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         check(mapping == MAP_FAILED && errno == ENOMEM, "allocation escaped the hard calibration address-space cap");
         return 0;
@@ -260,6 +339,9 @@ int direct(std::string const& mode)
     if (mode == "--direct-cap")
     {
 #ifdef _WIN32
+        auto const bound = group_grow::profile_detail::memory_bound();
+        check(bound.capacity && bound.capacity <= cap.enforced_bytes && bound.available <= cap.enforced_bytes - cap.baseline_bytes,
+            "planner ignored the enforced process commitment limit");
         auto memory = ::VirtualAlloc(nullptr, SIZE_T(cap.enforced_bytes), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         check(!memory, "allocation escaped the calibration commitment cap");
 #endif
@@ -345,10 +427,10 @@ void monitor_fixture(process::Limits const& limits)
         check(held.generation && (!generation || held.generation == generation), "one worker changed observation generation");
         generation = held.generation; ++observations;
 #ifdef _WIN32
-        DWORD_PTR allowed = 0, system = 0;
-        check(::GetProcessAffinityMask(::GetCurrentProcess(), &allowed, &system), "cannot inspect fixture affinity");
-        auto const scope = resource_detail::proof_affinity(held, allowed);
-        check(scope && std::popcount(DWORD_PTR(std::stoull(*scope))) == 1, "proof ran before its suspended-process CPU cap");
+        auto const allowed = group_grow::profile_detail::windows_cpu_scope();
+        auto const actual = group_grow::profile_detail::windows_cpu_scope(held.handle);
+        check(allowed && actual && actual->processors() == 1 && resource_detail::proof_affinity(held, *allowed),
+            "proof ran before its suspended-process CPU cap");
 #else
         cpu_set_t allowed; CPU_ZERO(&allowed);
         check(!::sched_getaffinity(0, sizeof(allowed), &allowed), "cannot inspect fixture affinity");
@@ -484,7 +566,7 @@ void exit_observation_fixture(process::Limits const& limits)
 }
 int launch_direct(std::string const& mode)
 {
-    auto const self = process::executable(); auto const until = process::Clock::now() + std::chrono::seconds(5);
+    auto const self = process::worker_executable(); auto const until = process::Clock::now() + std::chrono::seconds(5);
 #ifdef _WIN32
     auto command = group_grow::profile_detail::windows_argument(self.wstring()) + L" " + std::wstring(mode.begin(), mode.end());
     PROCESS_INFORMATION child{}; STARTUPINFOW startup{}; startup.cb = sizeof(startup);
@@ -595,6 +677,12 @@ int main(int argc, char** argv) try
     bounded = limits; bounded.cancelled = [] { return true; };
     rejected([&] { (void)process::run_worker(input, 1, bounded); });
     check(launch_direct("--direct-cap") == 0, "direct hidden process memory cap failed");
+#ifdef __linux__
+    check(launch_direct("--direct-data-cap") == 0, "process data limit did not constrain plot memory");
+#endif
+#ifdef _WIN32
+    check(launch_direct("--direct-job-memory") == 0, "shared Windows job memory-cap fixture failed");
+#endif
     check(launch_direct("--direct-timeout") == 4 && launch_direct("--direct-cancel") == 4,
         "direct hidden invocation bypassed timeout/cancellation watchdog");
     check(handles() == before, "calibration process cleanup leaked handles or descriptors");

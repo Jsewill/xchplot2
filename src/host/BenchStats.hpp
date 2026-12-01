@@ -41,6 +41,8 @@
 #include <cstddef>
 #include <limits>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace pos2gpu {
@@ -69,6 +71,21 @@ struct WorkerTimeline {
     // bench's --compute-only A/B is exactly that shape.
     std::string pipeline;
 };
+
+inline bool matching_bench_pipelines(std::vector<WorkerTimeline> const& first,
+                                     std::vector<WorkerTimeline> const& second)
+{
+    if (first.empty() || first.size() != second.size()) return false;
+    auto pipelines = [](std::vector<WorkerTimeline> const& workers) {
+        std::vector<std::pair<int, std::string_view>> result;
+        for (auto const& worker : workers)
+            result.emplace_back(worker.device_id, worker.pipeline);
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    return std::none_of(first.begin(), first.end(), [](auto const& w) { return w.pipeline.empty(); }) &&
+           pipelines(first) == pipelines(second);
+}
 
 // Which question the rates answer. The two differ only in where a worker's
 // measurement window closes, but that difference decides which plots exist.

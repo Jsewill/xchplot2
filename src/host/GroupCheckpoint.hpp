@@ -76,18 +76,9 @@ void atomic_save(fs::path const& path, std::string const& text, bool replace = t
             written += size_t(n);
         }
         require(file_io::flush(handle.fd) == 0, "cannot sync checkpoint");
-#ifdef _WIN32
-        require(!file_io::rename_file(file_io::native_path(temporary), path, replace && fs::exists(file_io::native_path(path))), "cannot publish checkpoint");
-#else
-        if (replace && fs::exists(file_io::native_path(path))) fs::rename(temporary, path);
-        else
-        {
-            // Initial checkpoint creation also checks the no-overwrite
-            // publication mechanism before any raw input becomes reclaimable.
-            fs::create_hard_link(temporary, path);
-            fs::remove(temporary);
-        }
-#endif
+        // Check exclusive publication before any raw input becomes reclaimable.
+        if (file_io::publish_temporary_file(file_io::native_path(temporary), path, replace && fs::exists(path)))
+            throw fs::filesystem_error("publish checkpoint", path, {errno, std::generic_category()});
         sync_path(path.parent_path(), true);
     }
     catch (...)

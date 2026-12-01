@@ -40,9 +40,14 @@ void bind_replot_gpu(pos2gpu::GroupOptions& options, std::vector<pos2gpu::GpuDev
             !options.device_set || options.device == device.id : candidate(device.id) != options.replot_gpu_devices.end());
     };
     auto selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) { return device.auto_dispatchable && allowed(device); });
-    if (selected == devices.end()) selected = std::find_if(devices.begin(), devices.end(), allowed);
+    if (selected == devices.end()) selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) {
+        return allowed(device) && (!device.requires_explicit_index || options.device_set || !options.replot_gpu_devices.empty());
+    });
     if (selected == devices.end())
     {
+        resource_detail::require(std::none_of(devices.begin(), devices.end(), [&](auto const& device)
+            { return allowed(device) && device.requires_explicit_index; }),
+            "reviewed GPU requires an explicit device index for plotting");
         resource_detail::require(std::none_of(devices.begin(), devices.end(), [&](auto const& device)
             { return !device.physical_identity.empty() && matches(device.physical_identity); }),
             "the reviewed physical GPU is outside the selected devices");
@@ -115,12 +120,28 @@ inline void configure_adaptive_resources(Profile& profile, pos2gpu::GroupOptions
     profile.gate.max_cpu_busy_permille = 850;
     validate(profile);
 }
+inline uint64_t replot_codec_ram(Profile const& profile, resource_detail::Graph const& graph, pos2gpu::GroupOptions const& args)
+{
+    if (!args.pool_codec_auto || args.pool_broker.empty() || !args.pool_codec_ram) return args.pool_codec_ram;
+    auto const& native = profile.native;
+    if (std::none_of(native.compute_workers.begin(), native.compute_workers.end(),
+        [](auto const& worker) { return worker.allowed_kinds & compute_encode; })) return 0;
+    uint64_t service_ram = 0;
+    for (auto const& demand : native.compute_services)
+    {
+        auto const& resource = graph.resources[graph.find(demand.resource)];
+        if (resource.host == native.host && resource.kind == ResourceKind::host_memory)
+            service_ram = resource_detail::add(service_ram, resource_detail::add(demand.resident_units, demand.transient_units));
+    }
+    auto const session = args.automatic_compute ? pos2gpu::ComputeSession::memory_bytes : 0;
+    return std::min(args.pool_codec_ram, service_ram - std::min(service_ram, session));
+}
 inline ReplotMemoryObservation replot_memory_observation()
 {
     auto owned = []() -> std::optional<uint64_t>
     {
 #ifdef __linux__
-        return resource_detail::kib_field("/proc/self/status", "RssAnon:");
+        return profile_detail::linux_status_bytes("/proc/self/status", "RssAnon:");
 #elif defined(_WIN32)
         return resource_detail::private_working_set();
 #else
@@ -314,14 +335,15 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     result.compute_offer_backend = args.pool_offer_backend;
     result.compute_worker_reservation = args.compute_worker_reservation;
     require(!result.host.empty(), "cannot establish migration execution host");
-    auto const cpus = profile_detail::logical_cpus(); require(cpus, "cannot establish inherited migration CPU affinity");
-    result.cpu_affinity_lanes = cpus;
+    result.cpu_affinity_lanes = profile_detail::affinity_cpus();
+    auto const cpus = profile_detail::cgroup_cpu_limit(unsigned(result.cpu_affinity_lanes));
+    require(cpus, "cannot establish the available migration CPU capacity");
     result.k = state.config.k; result.strength = state.config.strength;
     result.reader = state.config.reader == FarmingReader::stateless ? "stateless" : "cached";
     result.backend = args.backend; result.engine = args.construction;
     result.ram_bytes = args.max_ram;
     result.cpu_threads = args.workers ? args.workers : std::min<uint64_t>(native.max_cpu_threads, cpus);
-    require(result.cpu_threads && result.cpu_threads <= cpus, "migration construction workers exceed inherited CPU affinity");
+    require(result.cpu_threads && result.cpu_threads <= cpus, "migration construction workers exceed available CPU capacity");
     result.batch_members = std::min(args.batch, native.max_batch_members);
     result.gpu_bytes = gpu_bytes; result.gpu_identity = std::move(gpu_identity);
     result.standing_gpu_bytes = args.backend == "gpu" && !result.compute_enabled ? native.standing_gpu_bytes : 0;
@@ -331,7 +353,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     result.construction_us = native.max_construction_us; result.verification_us = native.max_verification_us;
     // New policies install a conservative worker affinity before solver fanout.
     // Legacy absence retains its reviewed inherited-affinity interpretation.
-    result.verification_cpu_threads = native.verification_cpu_threads ? native.verification_cpu_threads : legacy_verification ? cpus : 1;
+    result.verification_cpu_threads = native.verification_cpu_threads ? native.verification_cpu_threads : legacy_verification ? result.cpu_affinity_lanes : 1;
 #if !defined(__linux__) && !defined(_WIN32)
     require(!native.verification_cpu_threads, "explicit migration verifier CPU affinity is unsupported on this platform");
 #endif
@@ -339,7 +361,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     require(result.verification_ram_bytes && result.verification_ram_bytes <= native.max_ram_bytes,
             "migration proof worker exceeds the reviewed memory cap");
     require(supervision.controller_ram_bytes && supervision.adapter_ram_bytes && supervision.adapter_cpu_threads &&
-            supervision.adapter_cpu_threads <= cpus && supervision.adapter_timeout_us,
+            supervision.adapter_cpu_threads <= result.cpu_affinity_lanes && supervision.adapter_timeout_us,
             "migration requires the actual bounded controller/RPC memory, CPU and deadline ledger");
     result.controller_ram_bytes = supervision.controller_ram_bytes; result.adapter_ram_bytes = supervision.adapter_ram_bytes;
     result.adapter_cpu_threads = supervision.adapter_cpu_threads; result.adapter_timeout_us = supervision.adapter_timeout_us;
@@ -350,12 +372,13 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
         auto const path = file_io::native_path(directory.directory);
         require(path.is_absolute() && !directory.directory_identity.empty(), "migration destination has no absolute native identity");
         std::error_code error;
-        if (!supervision.allow_missing_roots || std::filesystem::is_directory(path, error))
+        bool const matches = std::filesystem::is_directory(path, error) && farming_directory_identity(path) == directory.directory_identity;
+        require(matches || supervision.allow_missing_roots, "migration destination native identity changed");
+        if (matches)
         {
-            require(farming_directory_identity(path) == directory.directory_identity, "migration destination native identity changed");
+            outputs.push_back(path);
             if (args.destination_temp != "off") add_destination_temporary(scratch, args.destination_temp, path, storage_device(path));
         }
-        outputs.push_back(path);
         // Both supported fixed-forecast layouts put their largest membership
         // in the first file; later files can only have equal/fewer members.
         if (directory.layout.files) result.group_members = std::max<uint64_t>(result.group_members, directory.layout.file_members(0));
@@ -408,10 +431,11 @@ inline pos2gpu::GroupOptions replot_execution_options(pos2gpu::GroupOptions cons
 #endif
     result.pool_offer_ram = request.compute_offer_ram_bytes; result.pool_offer_cpus = request.compute_offer_cpu_threads;
     result.pool_offer_vram = request.compute_offer_gpu_bytes;
+    result.pool_codec_ram = request.compute_codec_ram_bytes;
     result.compute_worker_reservation = request.compute_worker_reservation;
     if (!request.compute_offer_backend.empty()) result.pool_offer_backend = request.compute_offer_backend;
     result.batch = request.batch_members; result.backend = request.backend; result.backend_set = true;
-    result.construction = request.engine;
+    result.construction = request.engine; result.migration_stage = true;
     result.protected_resources = true; result.protected_gpu_bytes = request.gpu_bytes;
     // The engine charges both I/O windows inside ram_bytes and only overlaps
     // final output with physically independent scratch. Keep that ordinary
@@ -605,9 +629,9 @@ inline FarmingAssessment replot_native_farming_assessment(FarmingState const& st
 }
 inline void write_replot_request_json(std::ostream& out, NativeRequest const& request)
 {
-    out << "{\"host\":"; pos2gpu::write_json_string(out, request.host);
-    out << ",\"backend\":"; pos2gpu::write_json_string(out, request.backend);
-    out << ",\"engine\":"; pos2gpu::write_json_string(out, request.engine);
+    out << "{\"host\":"; pos2gpu::write_json_text(out, request.host);
+    out << ",\"backend\":"; pos2gpu::write_json_text(out, request.backend);
+    out << ",\"engine\":"; pos2gpu::write_json_text(out, request.engine);
     out << ",\"ram_bytes\":" << request.ram_bytes << ",\"cpu_threads\":" << request.cpu_threads
         << ",\"cpu_affinity_lanes\":" << request.cpu_affinity_lanes
         << ",\"gpu_bytes\":" << request.gpu_bytes << ",\"standing_gpu_bytes\":" << request.standing_gpu_bytes
@@ -618,7 +642,7 @@ inline void write_replot_request_json(std::ostream& out, NativeRequest const& re
         << ",\"controller_ram_bytes\":" << request.controller_ram_bytes << ",\"adapter_ram_bytes\":" << request.adapter_ram_bytes
         << ",\"adapter_cpu_threads\":" << request.adapter_cpu_threads << ",\"adapter_timeout_us\":" << request.adapter_timeout_us
         << ",\"gpu_binding_verified\":" << (request.gpu_binding_verified ? "true" : "false") << ",\"gpu_identity\":";
-    pos2gpu::write_json_string(out, request.gpu_identity);
+    pos2gpu::write_json_text(out, request.gpu_identity);
     if (request.generation_peak_bytes) out << ",\"generation_peak_bytes\":" << request.generation_peak_bytes;
     if (request.compute_enabled)
         out << ",\"compute_enabled\":true,\"compute_session_ram_bytes\":" << request.compute_session_ram_bytes
@@ -631,7 +655,7 @@ inline void write_replot_request_json(std::ostream& out, NativeRequest const& re
     for (auto const& [name, values] : {std::pair{"output_resources", &request.output_resources}, {"scratch_resources", &request.scratch_resources}, {"source_resources", &request.source_resources}})
     {
         out << ",\"" << name << "\":["; bool comma = false;
-        for (auto const& id : *values) { if (comma) out << ','; comma = true; pos2gpu::write_json_string(out, id); }
+        for (auto const& id : *values) { if (comma) out << ','; comma = true; pos2gpu::write_json_text(out, id); }
         out << ']';
     }
     out << '}';

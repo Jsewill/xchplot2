@@ -31,7 +31,9 @@
 // per-bucket prefix scans. For now, correct and parallel beats fast and
 // wrong.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "gpu/Sort.cuh"
+#include "gpu/SyclAllocation.hpp"
 #include "gpu/PipelineKernels.cuh"  // launch_init_u32_identity, launch_gather_u64
 
 #include <sycl/sycl.hpp>
@@ -89,7 +91,7 @@ uint64_t tile_count_for(uint64_t count)
 // inter-work-group spin (decoupled_lookback_scan.hpp:244 in 25.10.0); it drops
 // elements / DEVICE_LOSTs on an Arc B580 once there are more scan work-groups
 // than the device keeps co-resident (see project-arc-b580-page-fault).
-// XCHPLOT2_ACPP_SCAN=1 still selects it so the upstream defect stays
+// --scan acpp in sycl_sort_bench still selects it so the upstream defect stays
 // reproducible from a released build.
 //
 // The default is a single-work-group streaming scan: ONE submit, one
@@ -98,7 +100,7 @@ uint64_t tile_count_for(uint64_t count)
 // robust on every backend, the B580 included -- one submit + q.wait() is the
 // synchronisation shape that device tolerates.
 //
-// XCHPLOT2_SCAN_PARALLEL=1 selects a textbook three-kernel parallel scan
+// --scan parallel selects a textbook three-kernel parallel scan
 // (A: per-block local scan + publish block totals; B: scan the block totals in
 // one work-group; C: fold each block's prefix back over its slice). It is
 // collective-free, 4090-parity-correct incl. ragged tails, and ~2.5x faster on
@@ -110,7 +112,7 @@ uint64_t tile_count_for(uint64_t count)
 // from it -- the scan is not the bottleneck there; the single-WG "serial" scan
 // plots at the same wall time. So it is opt-in only, for a backend where it has
 // actually been validated (NVIDIA uses CUB, not this file, so that is nowhere
-// in production yet). XCHPLOT2_SCAN_SERIAL=1 is a single-work-item scan -- no
+// in production yet). --scan serial is a single-work-item scan -- no
 // barriers, no cross-lane reads, trivially correct on any backend -- the
 // control that isolates a scan fault from a downstream one (histogram/scatter).
 constexpr int SCAN_WG               = 256;
@@ -123,16 +125,6 @@ inline uint64_t scan_block_count(uint64_t n)
 {
     return (n + SCAN_TILE - 1) / SCAN_TILE;
 }
-
-// Escape hatches, all env-gated and off by default. See the header note above.
-bool env_flag(char const* name)
-{
-    char const* e = std::getenv(name);
-    return e && e[0] == '1';
-}
-bool use_acpp_scan()     { static bool const v = env_flag("XCHPLOT2_ACPP_SCAN");     return v; }
-bool use_serial_scan()   { static bool const v = env_flag("XCHPLOT2_SCAN_SERIAL");   return v; }
-bool use_parallel_scan() { static bool const v = env_flag("XCHPLOT2_SCAN_PARALLEL"); return v; }
 
 // Exclusive scan of `n` u32 in ONE work-group, streaming in SCAN_WG chunks with
 // a running carry; each chunk is a local-memory Hillis-Steele inclusive scan
@@ -182,7 +174,7 @@ void exclusive_scan_u32(sycl::queue& q,
     if (n == 0) return;
 
     // Control path: a single work-item, provably correct on any backend.
-    if (use_serial_scan()) {
+    if (pos2gpu::plot_runtime_options().sort_scan == pos2gpu::PlotRuntimeOptions::Scan::Serial) {
         q.submit([&](sycl::handler& h) {
             h.parallel_for(sycl::nd_range<1>(1, 1), [=](sycl::nd_item<1>) {
                 uint32_t running = 0;
@@ -200,9 +192,9 @@ void exclusive_scan_u32(sycl::queue& q,
     uint64_t const num_blocks = scan_block_count(n);
 
     // Default, and forced when the array fits one block: the single-work-group
-    // scan. The parallel path below is opt-in (XCHPLOT2_SCAN_PARALLEL=1) because
+    // scan. The parallel path below is opt-in (--scan parallel) because
     // it corrupts/hangs on the B580 -- see the header note.
-    if (num_blocks <= 1 || !use_parallel_scan()) {
+    if (num_blocks <= 1 || pos2gpu::plot_runtime_options().sort_scan != pos2gpu::PlotRuntimeOptions::Scan::Parallel) {
         submit_single_wg_scan(q, in, out, n, {}).wait();
         return;
     }
@@ -330,17 +322,20 @@ void radix_pass_pairs_u32(
     // Phase 2: parallel exclusive scan over the entire tile_hist.
     {
         size_t const scan_size = static_cast<size_t>(RADIX) * static_cast<size_t>(num_tiles);
-        if (use_acpp_scan()) {
+        if (pos2gpu::plot_runtime_options().sort_scan == pos2gpu::PlotRuntimeOptions::Scan::AdaptiveCpp) {
             acpp::algorithms::util::allocation_group scratch_alloc(
                 &scan_alloc_cache(), q.get_device());
             // Argument order differs from the internal entry point this
             // forwards to: the public exclusive_scan takes init BEFORE the op.
-            acpp::algorithms::exclusive_scan(
+            std::shared_lock allocation(sycl_backend::allocation_mutex());
+            auto scan = acpp::algorithms::exclusive_scan(
                 q, scratch_alloc,
                 tile_hist, tile_hist + scan_size,
                 tile_offsets,
                 uint32_t{0},
-                sycl::plus<uint32_t>{}).wait();
+                sycl::plus<uint32_t>{});
+            allocation.unlock();
+            scan.wait();
         } else {
             exclusive_scan_u32(q, tile_hist, tile_offsets, scan_size, block_sums);
         }
@@ -456,17 +451,20 @@ void radix_pass_keys_u64(
 
     {
         size_t const scan_size = static_cast<size_t>(RADIX) * static_cast<size_t>(num_tiles);
-        if (use_acpp_scan()) {
+        if (pos2gpu::plot_runtime_options().sort_scan == pos2gpu::PlotRuntimeOptions::Scan::AdaptiveCpp) {
             acpp::algorithms::util::allocation_group scratch_alloc(
                 &scan_alloc_cache(), q.get_device());
             // Argument order differs from the internal entry point this
             // forwards to: the public exclusive_scan takes init BEFORE the op.
-            acpp::algorithms::exclusive_scan(
+            std::shared_lock allocation(sycl_backend::allocation_mutex());
+            auto scan = acpp::algorithms::exclusive_scan(
                 q, scratch_alloc,
                 tile_hist, tile_hist + scan_size,
                 tile_offsets,
                 uint32_t{0},
-                sycl::plus<uint32_t>{}).wait();
+                sycl::plus<uint32_t>{});
+            allocation.unlock();
+            scan.wait();
         } else {
             exclusive_scan_u32(q, tile_hist, tile_offsets, scan_size, block_sums);
         }
@@ -762,8 +760,8 @@ void launch_segmented_sort_pairs_u32_u32_sycl(
         // option: malloc/free per segment. SYCL's malloc_device on
         // the fallback path runs on non-NVIDIA queues which often
         // route through OCL — malloc per call is fine perf-wise.)
-        uint32_t* scratch_keys = sycl::malloc_device<uint32_t>(n, q);
-        uint32_t* scratch_vals = sycl::malloc_device<uint32_t>(n, q);
+        uint32_t* scratch_keys = sycl_backend::malloc_device<uint32_t>(n, q);
+        uint32_t* scratch_vals = sycl_backend::malloc_device<uint32_t>(n, q);
         // Both are inputs to the sort below; wait each (out-of-order queue).
         auto e_sk = q.memcpy(scratch_keys, keys_in + start, n * sizeof(uint32_t));
         auto e_sv = q.memcpy(scratch_vals, vals_in + start, n * sizeof(uint32_t));

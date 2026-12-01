@@ -6,14 +6,21 @@
 // works regardless of which runtime is doing the allocations (SYCL +
 // CUDA host code share the same primary CUDA context).
 
+#include "host/PlotParameters.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/GpuCleanup.hpp"
+#include "host/HostMemory.hpp"
 
 #ifndef _WIN32
 #include <dlfcn.h>   // runtime lookup of hipMemGetInfo on AMD — see device_memory_probe
 #else
 #include <windows.h>  // GlobalMemoryStatusEx — see host_memory_probe
 #endif
+#if __has_include(<level_zero/zes_api.h>)
+#include <level_zero/zes_api.h>
+#endif
+#include "gpu/SyclDeviceList.hpp"
 #include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"
 #include "host/PoolSizing.hpp"
@@ -41,89 +48,40 @@
 
 namespace pos2gpu {
 
-namespace {
-
-
-// Allocate `bytes` of device memory on `q` and check for null. The cap-and-
-// throw helpers in GpuPipeline.cu are streaming-pipeline specific; the pool
-// just allocates worst-case sizes once at construction so a one-line wrap
-// suffices.
-// Format a byte count as "<N> bytes (<N.NN> MB)" for diagnostics. The
-// raw byte count surfaces sub-MiB requests that would otherwise round
-// to "0 MB"; the MB form keeps human readability for the > 1 MiB case.
-inline std::string fmt_alloc_bytes(size_t bytes)
+// Include exact bytes so a small request remains visible alongside MiB.
+std::string fmt_alloc_bytes(size_t bytes)
 {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%zu bytes (%.2f MB)",
+    std::snprintf(buf, sizeof(buf), "%zu bytes (%.2f MiB)",
                   bytes, double(bytes) / (1024.0 * 1024.0));
     return std::string(buf);
 }
 
-// AdaptiveCpp's CUDA allocator throws sycl::exception on cudaMalloc
-// failure (e.g. "cuda_allocator: cudaMalloc() failed (error code =
-// CUDA:2)" for cudaErrorMemoryAllocation). Older / non-CUDA backends
-// may instead return nullptr. Cover both paths with one diagnostic
-// shape so callers see "sycl::malloc_device(d_pair_a, 4690 MB) failed:
-// <underlying>" regardless of which branch fired. This also catches
-// the throw synchronously so the async error handler doesn't log the
-// same CUDA error a second time after caller cleanup.
-inline void* sycl_alloc_device_or_throw(size_t bytes, sycl::queue& q,
-                                        char const* what)
-{
-    // Throws InsufficientVramError, NOT a plain runtime_error, so a pool that
-    // does not fit FALLS BACK to the streaming pipeline instead of killing the
-    // run. It used to be fatal, which quietly made the whole graceful-
-    // degradation design conditional on the free-VRAM estimate being right.
-    //
-    // It cannot be right in general. On Level Zero there was no free-memory
-    // query at all until the Sysman probe below, so the picker sized against
-    // the device TOTAL; and even a perfect reading is stale the moment another
-    // process allocates. The estimate steers the choice; the allocation is the
-    // only thing that actually knows. Being wrong has to be survivable rather
-    // than prevented, or every backend without a memory counter is one
-    // compositor away from a fatal run.
-    //
-    // Caveat: only the pool's EAGER buffers get this treatment for free. A
-    // failure in ensure_pair_a() / ensure_pinned() happens mid-plot, past the
-    // point where switching pipelines is possible, and stays an error — just a
-    // better-typed one.
-    auto fail = [&](std::string detail) -> InsufficientVramError {
-        InsufficientVramError e(
-            std::string("sycl::malloc_device(") + what + ", " +
-            fmt_alloc_bytes(bytes) + ") " + std::move(detail) +
-            ". Likely transient OOM — check for other GPU consumers, or set "
-            "POS2GPU_MAX_VRAM_MB lower if VRAM is shared with a "
-            "display/compositor.");
-        e.required_bytes  = bytes;
-        e.from_allocation = true;
-        return e;
-    };
-    // Fault injection. A real "gate said yes, allocation said no" needs another
-    // process to take VRAM in the window between the two, which cannot be
-    // staged reliably — so without this the fallback above is code nobody ever
-    // runs until a user's compositor triggers it for real. POS2GPU_FAIL_ALLOC_AFTER=N
-    // fails the (N+1)th pool allocation of the process. Test-only.
-    {
-        static int const fail_after = [] {
-            char const* v = std::getenv("POS2GPU_FAIL_ALLOC_AFTER");
-            return (v && v[0]) ? std::atoi(v) : -1;
-        }();
-        if (fail_after >= 0) {
-            static std::atomic<int> seen{0};
-            if (seen.fetch_add(1, std::memory_order_relaxed) == fail_after)
-                throw fail("returned null (out of device memory) "
-                           "[POS2GPU_FAIL_ALLOC_AFTER]");
-        }
-    }
+namespace {
 
-    void* p = nullptr;
-    try {
-        p = sycl::malloc_device(bytes, q);
-    } catch (sycl::exception const& e) {
-        throw fail(std::string("failed: ") + e.what());
-    }
-    if (!p) throw fail("returned null (out of device memory)");
-    return p;
+DeviceMemInfo observed_device_memory()
+{
+    // Initialize the SYCL context before sampling its allocatable headroom.
+    (void)sycl_backend::queue();
+    DeviceMemInfo memory;
+    if (!device_memory_probe(sycl_backend::current_device_id(), memory.free_bytes, memory.total_bytes))
+        throw InsufficientVramError("Cannot query free device memory; refusing an unverified VRAM budget");
+    memory.free_bytes = std::min(memory.free_bytes, memory.total_bytes);
+    return memory;
+}
+
+InsufficientVramError pool_allocation_error(size_t bytes, char const* what,
+                                             std::string const& detail)
+{
+    InsufficientVramError error(
+        std::string("sycl::malloc_device(") + what + ", " + fmt_alloc_bytes(bytes) + ") " + detail +
+        (is_cpu_device(sycl_backend::current_device_id())
+            ? ". The SYCL CPU worker allocates its device buffers in host RAM. Check available host memory."
+            : ". Likely transient OOM — check for other GPU consumers, or set "
+              "--max-vram lower if VRAM is shared with a display/compositor."));
+    error.required_bytes = bytes;
+    error.from_allocation = true;
+    return error;
 }
 
 inline void* sycl_alloc_host_or_throw(size_t bytes, sycl::queue& q,
@@ -232,8 +190,8 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
 GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_device_bytes)
     : k(k_), strength(strength_), testnet(testnet_)
 {
+    validate_plot_parameters(k, strength);
     if (testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (k < 18 || k > 28 || (k & 1)) throw std::invalid_argument("k must be even in [18, 28]");
     sycl::queue& q = sycl_backend::queue();
     auto const sizes = sizing(k, testnet);
 
@@ -250,13 +208,13 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     // GPU driver/context state, sort scratch, AES T-tables, and other small
     // runtime allocations.
     //
-    // Uses query_device_memory(), which on the NVIDIA path asks the driver via
+    // Uses observed_device_memory(), which on the NVIDIA path asks the driver via
     // cudaMemGetInfo. This gate used to approximate free_b == total_b ("SYCL
     // has no portable free-memory query"), which meant it compared the pool's
     // size against the card's *total* VRAM and ignored the CUDA context, the
     // display server, and every other process on the device — so it waved cards
     // into the pool path that could not hold it. It also meant
-    // POS2GPU_MAX_VRAM_MB, the knob for rehearsing a smaller card, had no
+    // --max-vram, the knob for rehearsing a smaller card, had no
     // effect here at all.
     {
         size_t const required_device =
@@ -265,7 +223,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         // disagree (256 here, 128 there) for no reason anyone recorded.
         //
         // The margin is NOT an allowance for the CUDA context: free_bytes comes
-        // from cudaMemGetInfo, and query_device_memory() builds the SYCL queue
+        // from cudaMemGetInfo, and observed_device_memory() builds the SYCL queue
         // before calling it, so the ~390 MiB context is already deducted. Nor is
         // it an allowance for unmodelled allocations — required_device is the
         // whole footprint, and the driver agrees to within 8 MiB. It is headroom
@@ -273,29 +231,28 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         // waved us through. See vram_safety_margin() for how sizing it against
         // the wrong quantity got it set to 512 and cost every card 384 MiB.
         size_t const margin = vram_safety_margin();
-        DeviceMemInfo const mem = query_device_memory();
-        size_t const total_b = mem.total_bytes;
-        size_t const free_b = max_device_bytes ? std::min<uint64_t>(mem.free_bytes, max_device_bytes) : mem.free_bytes;
+        auto const mem = observed_device_memory();
+        auto const cap = plot_runtime_options().max_vram;
+        size_t const total_b = cap ? std::min<uint64_t>(mem.total_bytes, cap) : mem.total_bytes;
+        size_t free_b = std::min(mem.free_bytes, total_b);
+        if (max_device_bytes) free_b = std::min<uint64_t>(free_b, max_device_bytes);
         if (!vram_fits(free_b, required_device, margin)) {
-            auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
-            InsufficientVramError e(
-                "GpuBufferPool: insufficient device VRAM for k=" +
-                std::to_string(k) + " strength=" + std::to_string(strength) +
-                "; need ~" + std::to_string(to_gib(required_device + margin)).substr(0, 5) +
-                " GiB (pool " + std::to_string(to_gib(required_device)).substr(0, 5) +
-                " GiB + " + std::to_string(to_gib(margin)).substr(0, 4) +
-                " GiB runtime), only " +
-                std::to_string(to_gib(free_b)).substr(0, 5) +
-                " GiB free of " + std::to_string(to_gib(total_b)).substr(0, 5) +
-                " GiB total. Falling back to the streaming pipeline.");
-            e.required_bytes = required_device + margin;
+            auto const needed = vram_peak_with_margin(required_device, margin);
+            std::string message = "SYCL pool for k=" + std::to_string(k) + " strength=" +
+                std::to_string(strength) + " needs " + fmt_alloc_bytes(needed) + " including the VRAM margin. ";
+            if (free_b < mem.free_bytes)
+                message += "The plotting limit is " + fmt_alloc_bytes(free_b) + ". ";
+            message += is_cpu_device(sycl_backend::current_device_id()) ? "Host memory reports " : "The runtime reports ";
+            message += fmt_alloc_bytes(mem.free_bytes) + " available of " + fmt_alloc_bytes(mem.total_bytes);
+            InsufficientVramError e(message);
+            e.required_bytes = needed;
             e.free_bytes     = free_b;
             e.total_bytes    = total_b;
             throw e;
         }
     }
 
-    if (getenv("POS2GPU_POOL_DEBUG")) {
+    if (pos2gpu::plot_runtime_options().gpu_trace) {
         DeviceMemInfo const dbg_mem = query_device_memory();
         std::fprintf(stderr,
             "[pool] k=%d strength=%d cap=%llu total_xs=%llu "
@@ -309,21 +266,23 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
             xs_temp_bytes/1e9, sort_scratch_bytes/1e9, pinned_bytes/1e9);
     }
 
-    // Wrap allocations so a mid-sequence failure (e.g. d_pair_b OOM after
-    // d_storage + d_pair_a have already succeeded) frees the pre-allocated
-    // buffers instead of leaking ~10 GB of device VRAM and ~7 GB of host
-    // pinned memory per failed pool ctor across a batch retry loop.
+    // Streaming can recover a refusal during construction. Attribute the
+    // driver's queued malloc error before any sibling dispatches it.
+    auto allocate = [&](size_t bytes, char const* what) {
+        auto* ptr = sycl_backend::try_device_allocation(q, [&] { return sycl::malloc_device(bytes, q); });
+        if (!ptr) throw pool_allocation_error(bytes, what, "failed (out of device memory)");
+        return ptr;
+    };
     try {
-        d_storage      = sycl_alloc_device_or_throw(storage_bytes,      q, "d_storage");
+        d_storage      = allocate(storage_bytes,      "d_storage");
         // d_pair_a is allocated lazily in ensure_pair_a(), called by
         // run_gpu_pipeline's pool path right after submitting Xs gen
         // — the malloc_device then overlaps with Xs GPU execution.
         // Saves ~400-500 ms on first-plot wall vs eager alloc; batch
         // plots 2+ are unaffected (fast-path pointer lookup).
-        d_pair_b       = sycl_alloc_device_or_throw(pair_b_bytes,       q, "d_pair_b");
-        d_sort_scratch = sycl_alloc_device_or_throw(sort_scratch_bytes, q, "d_sort_scratch");
-        d_counter      = static_cast<uint64_t*>(
-            sycl_alloc_device_or_throw(sizeof(uint64_t),                q, "d_counter"));
+        d_pair_b       = allocate(pair_b_bytes,       "d_pair_b");
+        d_sort_scratch = allocate(sort_scratch_bytes, "d_sort_scratch");
+        d_counter      = static_cast<uint64_t*>(allocate(sizeof(uint64_t), "d_counter"));
         // h_pinned_t3[] is allocated lazily in ensure_pinned(); see
         // the header comment for why. Single-plot runs only ever
         // touch slot 0 so the other two 2.2 GB malloc_host calls
@@ -340,7 +299,21 @@ void* GpuBufferPool::ensure_pair_a()
     std::lock_guard<std::mutex> lk(pair_a_mu_);
     if (d_pair_a) return d_pair_a;
     sycl::queue& q = sycl_backend::queue();
-    d_pair_a = sycl_alloc_device_or_throw(pair_a_bytes, q, "d_pair_a");
+    // Generation is already in flight. A failure here fences its output.
+    std::string detail;
+    try {
+        d_pair_a = sycl_backend::malloc_device(pair_a_bytes, q);
+    } catch (sycl::exception const& e) {
+        if (is_gpu_device_loss(e.what()) ||
+            (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) && !is_gpu_allocation_error(e.what()))) throw;
+        detail = e.what();
+    }
+    if (!d_pair_a) {
+        sycl_backend::finish_queue(q);
+        check_gpu_output();
+        throw pool_allocation_error(pair_a_bytes, "d_pair_a",
+                                    detail.empty() ? "returned null (out of device memory)" : "failed: " + detail);
+    }
     return d_pair_a;
 }
 
@@ -380,7 +353,7 @@ void GpuBufferPool::release_pinned(int idx)
     std::lock_guard<std::mutex> lk(pinned_mu_[idx]);
     if (!h_pinned_t3[idx]) return;
     sycl::queue& q = sycl_backend::queue();
-    q.wait_and_throw();
+    sycl_backend::finish_queue(q);
     auto* owned = std::exchange(h_pinned_t3[idx], nullptr);
     checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { sycl::free(owned, q); });
 }
@@ -452,13 +425,9 @@ auto runtime_symbol(void* handle, char const* name)
 // ordering constraint. A loader too old to export it leaves the probe
 // unavailable, so admission fails closed.
 //
-// The ABI below is declared locally, NOT included, so the build never depends
-// on level_zero headers being installed — same reason hip_query_device_memory
-// dlopens libamdhip64 instead of linking it. The layout was checked against
-// /usr/include/level_zero/zes_api.h; it is validated again at runtime by the
-// caller, which rejects a reading that does not agree with global_mem_size. A
-// struct-layout mistake therefore degrades to "no probe" rather than to a
-// garbage free-VRAM figure that would send a tier past what the card has.
+// Memory-module calls use the Sysman ABI below. Matching the selected
+// adapter also requires the SDK's core and Sysman PCI declarations. Builds
+// without them leave this probe unavailable instead of guessing an ordinal.
 namespace {
 
 using ZeResult          = int;                      // ZE_RESULT_SUCCESS == 0
@@ -478,17 +447,14 @@ struct ZesMemState {
 };
 constexpr std::uint32_t kZesStructureTypeMemState = 0x1e;
 
-// POS2GPU_VRAM_PROBE_DEBUG=1 traces exactly where the probe gives up. There are
+// --gpu-trace on traces exactly where the probe gives up. There are
 // six places it can decline (no loader, no zesInit symbol, zesInit failure, no
 // sysman drivers/devices, no memory modules, validation reject) and they are
 // indistinguishable from the outside — the only outward sign is a missing
 // "vram: peak" line. Diagnosing that by guesswork costs a round trip per guess.
 inline bool zes_debug()
 {
-    static bool const on = [] {
-        char const* v = std::getenv("POS2GPU_VRAM_PROBE_DEBUG");
-        return v && v[0] && v[0] != '0';
-    }();
+    bool const on = pos2gpu::plot_runtime_options().gpu_trace;
     return on;
 }
 
@@ -516,7 +482,10 @@ ZesApi const& zes_api()
     static ZesApi const api = [] {
         ZesApi a;
 #ifdef _WIN32
-        a.handle = ::GetModuleHandleW(L"ze_loader.dll");
+        // Driver, adapter and module handles below are process-lifetime caches.
+        HMODULE loader{};
+        ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"ze_loader.dll", &loader);
+        a.handle = loader;
 #else
         // Try the already-loaded image first: the SYCL runtime has L0 open
         // before we get here, so this succeeds even where the bare soname is
@@ -590,6 +559,36 @@ std::vector<ZesDeviceHandle> const& zes_devices()
     return devs;
 }
 
+// Sysman enumerates independently of AdaptiveCpp and its visibility mask.
+int sysman_rank_for_pci(std::string const& pci)
+{
+#if __has_include(<level_zero/zes_api.h>)
+    if (pci.empty()) return -1;
+    static const auto by_pci = [] {
+        std::map<std::string, int> ranks;
+        auto const& api = zes_api();
+        if (!api.ready) return ranks;
+        auto const query = reinterpret_cast<decltype(&zesDevicePciGetProperties)>(
+            runtime_symbol(api.handle, "zesDevicePciGetProperties"));
+        if (!query) return ranks;
+        auto const& devs = zes_devices();
+        for (size_t i = 0; i < devs.size(); ++i) {
+            zes_pci_properties_t p{};
+            p.stype = ZES_STRUCTURE_TYPE_PCI_PROPERTIES;
+            if (query(reinterpret_cast<zes_device_handle_t>(devs[i]), &p) != ZE_RESULT_SUCCESS) continue;
+            auto address = gpu_pci_identity({p.address.domain, p.address.bus, p.address.device, p.address.function});
+            auto [it, inserted] = ranks.emplace(address, int(i));
+            if (!inserted) it->second = -1;
+        }
+        return ranks;
+    }();
+    if (auto it = by_pci.find(pci); it != by_pci.end()) return it->second;
+#else
+    (void)pci;
+#endif
+    return -1;
+}
+
 // Memory-module handles for one sysman device. Cached per rank, same reason.
 std::vector<ZesMemHandle> const& zes_memory_modules(int rank)
 {
@@ -621,7 +620,7 @@ std::vector<ZesMemHandle> const& zes_memory_modules(int rank)
 }
 
 // Sums every memory module on the device — a multi-tile part reports one per
-// tile. Returns false unless at least one module answered.
+// tile. A partial reading cannot establish the device's free capacity.
 bool ze_query_device_memory(int rank, size_t& free_bytes, size_t& total_bytes,
                             bool host_unified_memory)
 {
@@ -640,7 +639,6 @@ bool ze_query_device_memory(int rank, size_t& free_bytes, size_t& total_bytes,
                        && !logged_modules.exchange(true, std::memory_order_relaxed);
 
     std::uint64_t f = 0, t = 0;
-    bool any = false;
     for (auto h : mods) {
         ZesMemState st{};
         st.stype = kZesStructureTypeMemState;
@@ -652,12 +650,11 @@ bool ze_query_device_memory(int rank, size_t& free_bytes, size_t& total_bytes,
                 (unsigned long long)(st.free >> 20),
                 (unsigned long long)(st.size >> 20));
         }
-        if (rc != 0) continue;
+        if (rc != 0 || !st.size || st.free > st.size ||
+            st.size > std::numeric_limits<uint64_t>::max() - t) return false;
         f += st.free;
         t += st.size;
-        any = true;
     }
-    if (!any) return false;
     free_bytes  = size_t(f);
     total_bytes = size_t(t);
     return true;
@@ -691,10 +688,6 @@ bool hip_query_device_memory(int device_ordinal,
                              size_t& free_bytes,
                              size_t& total_bytes)
 {
-    using MemGetInfoFn = int (*)(size_t*, size_t*);
-    using SetDeviceFn  = int (*)(int);
-    using GetDeviceFn  = int (*)(int*);
-
 #ifdef _WIN32
     void* const handle = retained_hip_runtime();
 #else
@@ -713,29 +706,12 @@ bool hip_query_device_memory(int device_ordinal,
 #endif
     if (!handle) return false;
 
-    static auto const mem_get_info =
-        reinterpret_cast<MemGetInfoFn>(runtime_symbol(handle, "hipMemGetInfo"));
-    static auto const set_device =
-        reinterpret_cast<SetDeviceFn>(runtime_symbol(handle, "hipSetDevice"));
-    static auto const get_device =
-        reinterpret_cast<GetDeviceFn>(runtime_symbol(handle, "hipGetDevice"));
-    if (!mem_get_info) return false;
-
-    int  prev     = 0;
-    bool switched = false;
-    if (device_ordinal >= 0 && get_device && set_device
-        && get_device(&prev) == 0 && prev != device_ordinal) {
-        if (set_device(device_ordinal) != 0) return false;
-        switched = true;
-    }
-    size_t f = 0, t = 0;
-    int const rc = mem_get_info(&f, &t);       // hipSuccess == 0
-    if (switched) set_device(prev);
-    if (rc != 0 || t == 0) return false;
-
-    free_bytes  = f;
-    total_bytes = t;
-    return true;
+    using HipMemoryProbe = RuntimeMemoryProbe<int>;
+    static HipMemoryProbe const probe{
+        reinterpret_cast<decltype(HipMemoryProbe::get_device)>(runtime_symbol(handle, "hipGetDevice")),
+        reinterpret_cast<decltype(HipMemoryProbe::set_device)>(runtime_symbol(handle, "hipSetDevice")),
+        reinterpret_cast<decltype(HipMemoryProbe::mem_get_info)>(runtime_symbol(handle, "hipMemGetInfo"))};
+    return probe.read(device_ordinal, free_bytes, total_bytes);
 }
 
 } // namespace
@@ -744,65 +720,13 @@ bool hip_query_device_memory(int device_ordinal,
 // sized against host memory — asking a GPU runtime how much memory the CPU has
 // is a category error.
 //
-// MemAvailable, not MemFree: it is the kernel's own estimate of what a fresh
-// allocation can obtain without swapping, and it counts reclaimable page cache.
-// MemFree on a box that has been plotting reads near zero (the cache is holding
-// the plots just written), which would pin every CPU worker to the smallest
-// tier for no reason. This box: MemFree 13 GiB, MemAvailable 77 GiB.
 namespace {
-
-// Testing knob: XCHPLOT2_HOST_FREE_MB makes the host look SMALLER than it is,
-// so the host-RAM gate and the disk-offload rescue can be exercised on a box
-// that has plenty. It CLAMPS — it can only ever lower the figure, never raise
-// it — so no setting of it can talk the plotter past a real shortage and into
-// the OOM killer. Because every consumer sees the reduced number, including
-// host_pinned_reserve_check() at each allocation, a run under this knob is a
-// faithful simulation and not just a way to steer the tier picker: the spill
-// really does have to fit under the pretend ceiling or the run fails the same
-// way it would on the small host.
-void apply_host_free_override(size_t& free_bytes)
-{
-    static size_t const cap = [] () -> size_t {
-        if (char const* v = std::getenv("XCHPLOT2_HOST_FREE_MB"); v && v[0]) {
-            size_t const mb = size_t(std::strtoull(v, nullptr, 10));
-            if (mb > 0) return mb << 20;
-        }
-        return 0;   // 0 == no override
-    }();
-    if (cap && cap < free_bytes) free_bytes = cap;
-}
-
 bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
 {
-#if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (!::GlobalMemoryStatusEx(&st)) return false;
-    free_bytes  = static_cast<size_t>(st.ullAvailPhys);
-    total_bytes = static_cast<size_t>(st.ullTotalPhys);
-    apply_host_free_override(free_bytes);
-    return true;
-#else
-    std::FILE* fp = std::fopen("/proc/meminfo", "re");
-    if (!fp) return false;
-    unsigned long long avail_kb = 0;
-    unsigned long long total_kb = 0;
-    char line[256];
-    while (std::fgets(line, sizeof(line), fp)) {
-        unsigned long long v = 0;
-        if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1)     avail_kb = v;
-        else if (std::sscanf(line, "MemTotal: %llu kB", &v) == 1)    total_kb = v;
-    }
-    std::fclose(fp);
-    if (total_kb == 0) return false;
-    // MemAvailable landed in Linux 3.14. Older kernels report only MemFree,
-    // which understates badly — fall back to MemTotal and let the pool's own
-    // allocation failures be the backstop, rather than silently choosing Tiny.
-    free_bytes  = static_cast<size_t>(avail_kb ? avail_kb : total_kb) << 10;
-    total_bytes = static_cast<size_t>(total_kb) << 10;
-    apply_host_free_override(free_bytes);
-    return true;
-#endif
+    auto const memory = group_grow::profile_detail::memory_bound();
+    free_bytes = memory.available;
+    total_bytes = memory.capacity;
+    return memory.observed;
 }
 
 }  // namespace
@@ -830,14 +754,15 @@ bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
 // vendor in it. SYCL index 1 here is the Arc, and HIP device 1 does not exist.
 namespace {
 
-enum class ProbeRuntime { None, Cuda, Hip, LevelZero };
+enum class ProbeRuntime { None, Cuda, Hip, LevelZero, OpenCl };
 
 struct ProbeTarget {
     ProbeRuntime  runtime = ProbeRuntime::None;
     int           ordinal = 0;   // index within that runtime, not the SYCL index
     std::uint64_t global_mem = 0;  // the device's own global_mem_size, for
                                    // sanity-checking whatever the runtime says
-    bool          host_unified_memory = false;
+    std::optional<bool> host_unified_memory;
+    std::optional<sycl::device> opencl;
 };
 
 ProbeTarget probe_target_for(int device_ordinal)
@@ -862,12 +787,8 @@ ProbeTarget probe_target_for(int device_ordinal)
             idx   = static_cast<std::size_t>(device_ordinal);
             found = idx < devs.size();
         } else {
-            // kDefaultGpuId — whatever the default selector picks. Match it
-            // back to an index so the per-runtime ordinal below is right.
-            sycl::device const d{sycl::gpu_selector_v};
-            for (std::size_t i = 0; i < devs.size(); ++i) {
-                if (devs[i] == d) { idx = i; found = true; break; }
-            }
+            int const chosen = sycl_backend::default_dispatch_index();
+            if (chosen >= 0) { idx = size_t(chosen); found = idx < devs.size(); }
         }
         if (found) {
             auto const backend = devs[idx].get_backend();
@@ -875,6 +796,7 @@ ProbeTarget probe_target_for(int device_ordinal)
                 (backend == sycl::backend::cuda)       ? ProbeRuntime::Cuda
               : (backend == sycl::backend::hip)        ? ProbeRuntime::Hip
               : (backend == sycl::backend::level_zero) ? ProbeRuntime::LevelZero
+              : (backend == sycl::backend::ocl)        ? ProbeRuntime::OpenCl
                                                        : ProbeRuntime::None;
             t.global_mem =
                 devs[idx].get_info<sycl::info::device::global_mem_size>();
@@ -882,9 +804,10 @@ ProbeTarget probe_target_for(int device_ordinal)
                 t.host_unified_memory = devs[idx].get_info<sycl::info::device::host_unified_memory>();
             if (rt != ProbeRuntime::None) {
                 int rank = 0;
-                if (rt == ProbeRuntime::LevelZero) {
-                    for (std::size_t i = 0; i < idx; ++i)
-                        if (devs[i].get_backend() == backend) ++rank;
+                if (rt == ProbeRuntime::OpenCl) {
+                    t.opencl = devs[idx];
+                } else if (rt == ProbeRuntime::LevelZero) {
+                    rank = sysman_rank_for_pci(gpu_physical_identity(int(idx)));
                 } else {
                     // CUDA and HIP interop expose the native ordinal even when
                     // AdaptiveCpp visibility filters omit other devices.
@@ -893,6 +816,8 @@ ProbeTarget probe_target_for(int device_ordinal)
 #ifdef _WIN32
                     if (rt == ProbeRuntime::Hip && !retained_hip_runtime()) return {};
 #endif
+                    t.host_unified_memory = native_gpu_unified_memory(
+                        sycl_backend::backend_name(backend), gpu_physical_identity(int(idx)));
                 }
                 t.runtime = rt;
                 t.ordinal = rank;
@@ -910,28 +835,47 @@ ProbeTarget probe_target_for(int device_ordinal)
 
 } // namespace
 
+static bool sysman_memory_reading(int rank, size_t cap, bool unified, bool physical_space,
+                                  size_t& free_bytes, size_t& total_bytes)
+{
+    if (physical_space && unified) return false;
+    std::optional<std::uint64_t> shared_host_total;
+    if (unified) {
+        // Sysman describes the physical adapter. Its counters can legitimately
+        // exceed a process's cgroup limit on an integrated GPU.
+        shared_host_total = group_grow::profile_detail::memory_bound(false).capacity;
+    }
+    if (rank < 0) return false;
+    size_t free = 0, total = 0;
+    VramReading reading;
+    if (!ze_query_device_memory(rank, free, total, unified) ||
+        !validate_sysman_reading(free, total, cap, reading, shared_host_total)) return false;
+    free_bytes  = size_t(physical_space ? reading.free_physical : reading.free);
+    total_bytes = size_t(physical_space ? reading.total_physical : reading.total);
+    return true;
+}
+
+bool intel_pci_memory(std::string const& pci, size_t cap, bool unified, bool physical,
+                      size_t& free, size_t& total)
+{
+    return sysman_memory_reading(sysman_rank_for_pci(pci), cap, unified, physical, free, total);
+}
+
 bool device_memory_probe(int device_ordinal,
                          size_t& free_bytes,
                          size_t& total_bytes,
                          bool    physical_space)
 {
-    // The CPU device is the host. Ask the host.
-    //
-    // This branch did not exist, and the CUDA probe below folds every negative
-    // ordinal onto GPU 0 (`device_ordinal < 0 ? 0 : device_ordinal`). That is
-    // correct for kDefaultGpuId (-1), which really does mean "GPU 0" — but it
-    // also swallowed kCpuDeviceId (-2), so the CPU device sized its streaming
-    // tier against the GPU's free VRAM and logged "vram: peak N of 17690 free"
-    // on a host with 125 GB of RAM. Nothing shipped on top of it yet; the
-    // --cpu-workers RAM gate is about to, so it has to be right first.
-    if (is_cpu_device(device_ordinal)) {
-        return host_memory_probe(free_bytes, total_bytes);
-    }
+    // The CPU's host headroom admits work. Its fluctuations include all host
+    // processes and the file cache, so they cannot measure a device peak.
+    if (is_cpu_device(device_ordinal))
+        return !physical_space && host_memory_probe(free_bytes, total_bytes);
 
     // Ask only the runtime that actually owns this device. Asking both and
     // taking the first answer is what let the AMD probe speak for an Intel
     // card; see probe_target_for().
     ProbeTarget const target = probe_target_for(device_ordinal);
+    if (physical_space && !target.opencl && target.host_unified_memory.value_or(true)) return false;
 
 #ifdef XCHPLOT2_HAVE_CUB
     if (target.runtime == ProbeRuntime::Cuda) {
@@ -949,69 +893,27 @@ bool device_memory_probe(int device_ordinal,
         return true;
     }
 
-    if (target.runtime == ProbeRuntime::LevelZero) {
-        // Integrated Sysman readings include host allocations and cache
-        // reclamation. They cannot establish a dedicated GPU memory peak.
-        if (physical_space && target.host_unified_memory) return false;
-        std::optional<std::uint64_t> shared_host_total;
-        if (target.host_unified_memory) {
-            size_t host_free = 0, host_total = 0;
-            if (!host_memory_probe(host_free, host_total)) return false;
-            shared_host_total = host_total;
-        }
-        size_t f = 0, t = 0;
-        bool const got = ze_query_device_memory(target.ordinal, f, t, target.host_unified_memory);
-        static std::atomic<bool> logged_l0{false};
-        if (zes_debug() && !logged_l0.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr,
-                "[vram-probe] level_zero rank=%d -> %s free=%.0f MiB "
-                "sysman_total=%.0f MiB global_mem_size=%.0f MiB\n",
-                target.ordinal, got ? "ok" : "DECLINED",
-                f / 1048576.0, t / 1048576.0,
-                target.global_mem / 1048576.0);
-        }
-        if (got) {
-            // Validation lives in VramProbe.hpp, header-only and device-free,
-            // so vram_probe_test can reach every branch on any machine — this
-            // code path exists only on Intel hardware and consumes a
-            // hand-declared ABI, which is the worst combination for getting it
-            // right by inspection. It already went wrong once: the first
-            // version bounded free by global_mem_size and rejected every
-            // reading on the B580, where sysman correctly reports free against
-            // PHYSICAL memory (12216 MiB) rather than allocatable (11605).
-            VramReading reading;
-            if (validate_sysman_reading(f, t, target.global_mem, reading, shared_host_total)) {
-                free_bytes  = size_t(physical_space ? reading.free_physical
-                                                    : reading.free);
-                total_bytes = size_t(physical_space ? reading.total_physical
-                                                    : reading.total);
-                return true;
-            }
-            ZDBG("REJECTED: free=%llu MiB / sysman_total=%llu MiB are not "
-                 "consistent with the device's %llu MiB allocation cap "
-                 "and its memory domain — refusing to act on it",
-                 (unsigned long long)(f >> 20),
-                 (unsigned long long)(t >> 20),
-                 (unsigned long long)(target.global_mem >> 20));
-        }
-    }
-    (void)target;
-    (void)device_ordinal;
-    (void)free_bytes;
-    (void)total_bytes;
-    // No runtime owns this device (Level Zero / OpenCL), or the owning one
-    // declined. Budget admission must fail rather than assume the total is free.
+    if (target.opencl)
+        return sycl_backend::opencl_memory_probe(*target.opencl, free_bytes, total_bytes, physical_space);
+    if (target.runtime == ProbeRuntime::LevelZero)
+        return sysman_memory_reading(target.ordinal, target.global_mem, *target.host_unified_memory,
+                                     physical_space, free_bytes, total_bytes);
     return false;
 }
 
 std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident, [[maybe_unused]] bool permit_runtime_only)
 {
     size_t free = 0, total = 0;
-    if (!device_memory_probe(device_ordinal, free, total)) return {};
-    free = std::min(free, total);
-    free += std::min(resident, total - free);
-#ifdef _WIN32
     auto const target = probe_target_for(device_ordinal);
+    if (target.opencl) {
+        if (sycl_backend::opencl_plotting_error(*target.opencl)) return {};
+        if (!sycl_backend::opencl_memory_probe(*target.opencl, free, total, false, resident)) return {};
+    } else {
+        if (!device_memory_probe(device_ordinal, free, total)) return {};
+        free = std::min(free, total);
+        free += std::min(resident, total - free);
+    }
+#ifdef _WIN32
     if (target.runtime == ProbeRuntime::Hip) {
 #ifdef XCHPLOT2_WINDOWS_HIP_BUDGET
         auto const reading = windows_hip_worker_budget(retained_hip_runtime(), target.ordinal, free, total, resident);
@@ -1022,48 +924,21 @@ std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident, [
 #endif
     }
 #endif
-    if (char const* v = std::getenv("POS2GPU_MAX_VRAM_MB"); v && v[0])
-        free = std::min(free, vram_mib_bytes(v, "POS2GPU_MAX_VRAM_MB"));
+    if (pos2gpu::plot_runtime_options().max_vram)
+        free = std::min(free, size_t(pos2gpu::plot_runtime_options().max_vram));
     return free;
 }
 
 size_t vram_safety_margin()
 {
-    static size_t const margin = [] () -> size_t {
-        if (char const* v = std::getenv("POS2GPU_VRAM_MARGIN_MB"); v && v[0]) {
-            return vram_mib_bytes(v, "POS2GPU_VRAM_MARGIN_MB");
-        }
-        return 128ULL << 20;
-    }();
-    return margin;
+    return pos2gpu::plot_runtime_options().vram_margin;
 }
 
 DeviceMemInfo query_device_memory()
 {
-    sycl::queue& q = sycl_backend::queue();
-    DeviceMemInfo info;
-    info.total_bytes =
-        q.get_device().get_info<sycl::info::device::global_mem_size>();
-    // Real free-memory query on the NVIDIA path. Without it free_bytes is just
-    // the device total, so the tier picker sizes against memory the CUDA
-    // context (~390 MB), the display server, and every other process on the
-    // card have already taken — and hands out a tier that cannot fit. This is
-    // what the file-header note refers to: the pool used to call cudaMemGetInfo
-    // directly, and the call was dropped, not replaced, when GpuBufferPool.cu
-    // became GpuBufferPool.cpp and the CUDA runtime became unavailable in a
-    // SYCL-only TU.
-    {
-        size_t f = 0;
-        size_t t = 0;
-        int const ord = sycl_backend::current_device_id();
-        if (!device_memory_probe(ord, f, t))
-            throw std::runtime_error("Cannot query free device memory; refusing an unverified VRAM budget");
-        info.free_bytes = std::min(f, t);
-        info.total_bytes = t;
-    }
-
-    if (char const* v = std::getenv("POS2GPU_MAX_VRAM_MB"); v && v[0]) {
-        size_t const cap = vram_mib_bytes(v, "POS2GPU_MAX_VRAM_MB");
+    DeviceMemInfo info = observed_device_memory();
+    if (pos2gpu::plot_runtime_options().max_vram) {
+        size_t const cap = size_t(pos2gpu::plot_runtime_options().max_vram);
         info.free_bytes  = std::min(info.free_bytes,  cap);
         info.total_bytes = std::min(info.total_bytes, cap);
     }
@@ -1123,34 +998,41 @@ inline size_t streaming_sort_scratch_adjustment(int k)
 
 } // namespace
 
-size_t streaming_peak_bytes(int k)
+size_t streaming_tier_peak_bytes(int k, StreamingTier tier, int strength)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Compact)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_base_peak_bytes(k, tier, strength) + streaming_sort_scratch_adjustment(k);
 }
 
-size_t streaming_plain_peak_bytes(int k)
+size_t streaming_peak_bytes(int k, int strength)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Plain)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Compact, strength);
 }
 
-size_t streaming_minimal_peak_bytes(int k)
+StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Minimal)
-         + streaming_sort_scratch_adjustment(k);
+    for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal})
+        if (vram_fits(free, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin())) return tier;
+    return StreamingTier::Tiny;
 }
 
-size_t streaming_tiny_peak_bytes(int k)
+size_t streaming_plain_peak_bytes(int k, int strength)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Tiny)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Plain, strength);
 }
 
-size_t streaming_pinned_peak_bytes(int k)
+size_t streaming_minimal_peak_bytes(int k, int strength)
 {
-    return streaming_base_peak_bytes(k, StreamingTier::Pinned)
-         + streaming_sort_scratch_adjustment(k);
+    return streaming_tier_peak_bytes(k, StreamingTier::Minimal, strength);
+}
+
+size_t streaming_tiny_peak_bytes(int k, int strength)
+{
+    return streaming_tier_peak_bytes(k, StreamingTier::Tiny, strength);
+}
+
+size_t streaming_pinned_peak_bytes(int k, int strength)
+{
+    return streaming_tier_peak_bytes(k, StreamingTier::Pinned, strength);
 }
 
 namespace {
@@ -1197,43 +1079,46 @@ size_t streaming_host_bytes(int k, unsigned bytes_per_entry)
 
 size_t streaming_plain_host_bytes(int k)   { return streaming_host_bytes(k, 24); }
 size_t streaming_compact_host_bytes(int k) { return streaming_host_bytes(k, 52); }
-size_t streaming_minimal_host_bytes(int k) { return streaming_host_bytes(k, 68); }
-size_t streaming_tiny_host_bytes(int k)    { return streaming_host_bytes(k, 80); }
+size_t streaming_minimal_host_bytes(int k, int strength)
+{
+    // Minimal copies the coarse T3 offsets to the host for section transfers.
+    int const section_bits = k < 28 ? 2 : k - 26;
+    return streaming_host_bytes(k, 68) + ((size_t{1} << strength) - 4) * (size_t{1} << section_bits) * sizeof(uint64_t);
+}
+size_t streaming_tiny_host_bytes(int k, int strength)
+{
+    return streaming_host_bytes(k, 80) + streaming_match_index_growth(k, strength);
+}
 
 size_t host_memory_reserve()
 {
-    static size_t const reserve = [] () -> size_t {
-        if (char const* v = std::getenv("XCHPLOT2_HOST_RESERVE_MB"); v && v[0]) {
-            size_t const mb = size_t(std::strtoull(v, nullptr, 10));
-            if (mb > 0) return mb << 20;
-        }
-        // Enough for the OS, a shell, and the writer's own heap growth after
-        // the last pinned buffer lands. Not enough to protect a desktop
-        // session — raise it if the plotting host is also driving one.
-        return size_t(512) << 20;
-    }();
-    return reserve;
+    return std::max<size_t>(size_t(512) << 20, pos2gpu::plot_runtime_options().reserve_ram);
 }
 
 void host_pinned_reserve_check(size_t bytes, char const* what)
+{
+    host_allocation_reserve_check(bytes, what, "pinned");
+}
+
+void host_allocation_reserve_check(size_t bytes, char const* what, char const* kind)
 {
     size_t free_b = 0, total_b = 0;
     if (!host_memory_probe(free_b, total_b)) return;   // no probe → inert
 
     size_t const reserve = host_memory_reserve();
-    if (bytes + reserve <= free_b) return;
+    if (reserve <= free_b && bytes <= free_b - reserve) return;
 
     auto const gib = [](size_t b) { return b / double(1ULL << 30); };
     char msg[768];
     std::snprintf(msg, sizeof(msg),
-        "pinned host allocation of %.2f GiB for %s would leave this machine "
+        "%s host allocation of %.2f GiB for %s would leave this machine "
         "under its %.2f GiB reserve — %.2f GiB available of %.2f GiB total. "
         "This is HOST memory, not VRAM: --tier bounds the device peak only, "
         "and a LOWER tier costs MORE host RAM, not less, so it will not help. "
         "The requirement is fixed for PoS2's k=28. Close what else is holding "
         "RAM, or plot on a host with more. "
-        "(XCHPLOT2_HOST_RESERVE_MB overrides the reserve.)",
-        gib(bytes), what, gib(reserve), gib(free_b), gib(total_b));
+        "(--reserve-ram overrides the reserve.)",
+        kind, gib(bytes), what, gib(reserve), gib(free_b), gib(total_b));
     throw std::runtime_error(msg);
 }
 

@@ -14,6 +14,20 @@ int main()
     std::array tiers{StreamingTier::Plain, StreamingTier::Compact,
                      StreamingTier::Minimal, StreamingTier::Tiny, StreamingTier::Pinned};
     for (int k = 18; k <= 28; k += 2) {
+        auto const baseline = streaming_base_peak_bytes(k, StreamingTier::Tiny);
+        uint64_t previous = baseline;
+        for (int strength = 2; supported_plot_strength(k, strength); ++strength) {
+            int const bucket_bits = 2 + strength;
+            auto const buckets = uint64_t{1} << bucket_bits;
+            int const bits = streaming_match_index_bits(bucket_bits, k - bucket_bits);
+            auto const index = match_index_bytes(buckets, bits);
+            assert(bits <= k - bucket_bits && bits <= 8);
+            assert(index <= std::max(match_index_budget, match_index_bytes(buckets, 0)));
+            auto const peak = streaming_base_peak_bytes(k, StreamingTier::Tiny, strength);
+            assert(peak == baseline + index - match_index_bytes(16, 8));
+            assert(peak >= previous); // Mixed-strength pipeline slots admit the highest strength.
+            previous = peak;
+        }
         for (auto tier : tiers) {
             auto const peak = streaming_base_peak_bytes(k, tier);
             assert(vram_fits(peak + buffer, peak, buffer));
@@ -29,6 +43,9 @@ int main()
     assert(streaming_base_peak_bytes(22, StreamingTier::Pinned) >= 42 * MiB);
     assert(streaming_base_peak_bytes(26, StreamingTier::Plain) >= 1848 * MiB);
     assert(streaming_base_peak_bytes(28, StreamingTier::Tiny) == 1100 * MiB);
+    assert(streaming_match_index_bits(11, 7) == 7); // k18/s9 has only seven target bits.
+    assert(streaming_match_index_bits(18, 8) == 1); // k26/s16 fits the bounded index.
+    assert(streaming_match_index_bits(19, 9) == 0); // k28/s17 retains both tables' sentinels.
     // Target card capacities after a representative 390 MiB context. The
     // picker must include the buffer exactly once and stop at Tiny.
     for (auto [gib, expected] : std::array{
@@ -44,15 +61,10 @@ int main()
     }
     assert(!vram_fits(GiB - 390 * MiB, streaming_base_peak_bytes(28, StreamingTier::Tiny), buffer));
     assert(vram_fits(12 * GiB - 390 * MiB, 10468 * MiB, buffer));
+    assert(vram_peak_with_margin(GiB, buffer) == GiB + buffer);
+    assert(vram_peak_with_margin(GiB, UINT64_MAX) == UINT64_MAX);
     assert(!vram_fits(std::numeric_limits<std::uint64_t>::max(),
                       std::numeric_limits<std::uint64_t>::max(), 1));
-    assert(vram_mib_bytes("128", "buffer") == buffer);
-    for (auto value : {"", "0", "-1", "+1", " 1", "128junk", "18446744073709551615"}) {
-        bool threw = false;
-        try { vram_mib_bytes(value, "buffer"); }
-        catch (std::invalid_argument const&) { threw = true; }
-        assert(threw);
-    }
     for (int k : {-1, 0, 17, 19, 30, 32, 33}) {
         bool threw = false;
         try { streaming_base_peak_bytes(k, StreamingTier::Tiny); }

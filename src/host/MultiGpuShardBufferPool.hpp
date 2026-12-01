@@ -24,18 +24,64 @@
 
 #pragma once
 
+#include "gpu/SyclAllocation.hpp"
 #include "host/GpuBufferPool.hpp"   // host_pinned_reserve_check
+#include "host/GpuCleanup.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include <sycl/sycl.hpp>
 
 namespace pos2gpu {
+
+// Transfers can be submitted on a queue other than the allocation's owner.
+// Drain every participating queue before any in-flight storage leaves scope.
+template<class Shards>
+class DrainShardQueuesOnError {
+    Shards const& shards_;
+    int exceptions_ = std::uncaught_exceptions();
+public:
+    explicit DrainShardQueuesOnError(Shards const& shards) : shards_(shards) {}
+    ~DrainShardQueuesOnError() {
+        if (std::uncaught_exceptions() > exceptions_) {
+            for (auto const& shard : shards_) try { shard.queue->wait(); } catch (...) {}
+        }
+    }
+};
+
+struct ShardUsmDeleter {
+    sycl::queue* queue = nullptr;
+    std::size_t bytes = 0;
+    bool host = false;
+
+    void operator()(void* ptr) const noexcept {
+        if (queue) release_gpu_memory("shard USM", bytes, host ? &GpuCleanupCharges::host : &GpuCleanupCharges::device,
+                                     [&] { sycl::free(ptr, *queue); });
+    }
+};
+
+template<class T>
+using ShardUsm = std::unique_ptr<T, ShardUsmDeleter>;
+
+template<class T>
+ShardUsm<T> allocate_shard_usm(std::uint64_t count, sycl::queue& queue, char const* label, bool host = false)
+{
+    using Element = std::conditional_t<std::is_void_v<T>, std::byte, T>;
+    if (!count) return {};
+    if (count > SIZE_MAX / sizeof(Element)) throw std::bad_array_new_length();
+    auto const bytes = static_cast<std::size_t>(count) * sizeof(Element);
+    if (host) host_pinned_reserve_check(bytes, label);
+    auto* ptr = host ? sycl::malloc_host(bytes, queue) : sycl_backend::malloc_device(bytes, queue);
+    if (!ptr) throw std::runtime_error(std::string("cannot allocate ") + std::to_string(bytes) + " bytes for " + label);
+    return ShardUsm<T>(static_cast<T*>(ptr), {&queue, bytes, host});
+}
 
 class ShardBufferPool {
 public:
@@ -45,7 +91,6 @@ public:
     ShardBufferPool& operator=(ShardBufferPool const&) = delete;
     ShardBufferPool(ShardBufferPool&&) = default;
     ShardBufferPool& operator=(ShardBufferPool&&) = default;
-    ~ShardBufferPool() { clear(); }
 
     void attach(sycl::queue* q) noexcept { q_ = q; }
 
@@ -56,6 +101,7 @@ public:
     template <class T>
     T* ensure(std::string_view name, std::uint64_t n)
     {
+        if (n > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
         return static_cast<T*>(
             ensure_bytes(name, static_cast<std::size_t>(n) * sizeof(T)));
     }
@@ -64,16 +110,7 @@ public:
     // returns void*).
     void* ensure_bytes(std::string_view name, std::size_t bytes)
     {
-        Slot& slot = slots_[std::string(name)];
-        if (slot.bytes < bytes) {
-            if (slot.ptr) sycl::free(slot.ptr, *q_);
-            slot = {};
-            slot.ptr = sycl::malloc_device(bytes, *q_);
-            if (!slot.ptr) throw std::runtime_error(
-                "sycl::malloc_device(" + std::string(name) + ") failed");
-            slot.bytes = bytes;
-        }
-        return slot.ptr;
+        return ensure_slot(slots_, name, bytes, false);
     }
 
     // Pinned-host equivalent. The replicate-full step in each match
@@ -85,23 +122,14 @@ public:
     template <class T>
     T* ensure_host(std::string_view name, std::uint64_t n)
     {
+        if (n > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
         return static_cast<T*>(
             ensure_host_bytes(name, static_cast<std::size_t>(n) * sizeof(T)));
     }
 
     void* ensure_host_bytes(std::string_view name, std::size_t bytes)
     {
-        Slot& slot = host_slots_[std::string(name)];
-        if (slot.bytes < bytes) {
-            if (slot.ptr) sycl::free(slot.ptr, *q_);
-            slot = {};
-            host_pinned_reserve_check(bytes, std::string(name).c_str());
-            slot.ptr = sycl::malloc_host(bytes, *q_);
-            if (!slot.ptr) throw std::runtime_error(
-                "sycl::malloc_host(" + std::string(name) + ") failed");
-            slot.bytes = bytes;
-        }
-        return slot.ptr;
+        return ensure_slot(host_slots_, name, bytes, true);
     }
 
     // Drop a single device slot, freeing its allocation. Called by
@@ -115,33 +143,22 @@ public:
     // by ~6 GB at k=28.
     void clear_slot(std::string_view name) noexcept
     {
-        auto it = slots_.find(std::string(name));
+        auto it = slots_.find(name);
         if (it == slots_.end()) return;
-        if (it->second.ptr && q_) sycl::free(it->second.ptr, *q_);
         slots_.erase(it);
     }
 
     void clear_host_slot(std::string_view name) noexcept
     {
-        auto it = host_slots_.find(std::string(name));
+        auto it = host_slots_.find(name);
         if (it == host_slots_.end()) return;
-        if (it->second.ptr && q_) sycl::free(it->second.ptr, *q_);
         host_slots_.erase(it);
     }
 
-    // Free every cached slot. Called from the destructor; useful
-    // explicitly when the caller wants to reclaim VRAM between
-    // batches without destroying the pool object.
+    // Release cached slots when abandoning a failed row.
     void clear() noexcept
     {
-        if (!q_) return;
-        for (auto& [name, slot] : slots_) {
-            if (slot.ptr) sycl::free(slot.ptr, *q_);
-        }
         slots_.clear();
-        for (auto& [name, slot] : host_slots_) {
-            if (slot.ptr) sycl::free(slot.ptr, *q_);
-        }
         host_slots_.clear();
     }
 
@@ -150,20 +167,30 @@ public:
     std::size_t total_bytes() const noexcept
     {
         std::size_t total = 0;
-        for (auto const& [name, slot] : slots_)      total += slot.bytes;
-        for (auto const& [name, slot] : host_slots_) total += slot.bytes;
+        for (auto const& [name, slot] : slots_)      if (slot) total += slot.get_deleter().bytes;
+        for (auto const& [name, slot] : host_slots_) if (slot) total += slot.get_deleter().bytes;
         return total;
     }
 
 private:
-    struct Slot {
-        void*       ptr   = nullptr;
-        std::size_t bytes = 0;
-    };
+    using Slots = std::map<std::string, ShardUsm<void>, std::less<>>;
+    void* ensure_slot(Slots& slots, std::string_view name, std::size_t bytes, bool host)
+    {
+        if (!bytes) return nullptr;
+        auto it = slots.find(name);
+        if (it == slots.end()) it = slots.try_emplace(std::string(name)).first;
+        auto& buffer = it->second;
+        if (!buffer || buffer.get_deleter().bytes < bytes) {
+            if (auto* old = buffer.release())
+                checked_gpu_free(buffer.get_deleter().bytes, host ? &GpuCleanupCharges::host : &GpuCleanupCharges::device,
+                                 [&] { sycl::free(old, *q_); });
+            buffer = allocate_shard_usm<void>(bytes, *q_, it->first.c_str(), host);
+        }
+        return buffer.get();
+    }
 
-    sycl::queue*                q_ = nullptr;
-    std::map<std::string, Slot> slots_;
-    std::map<std::string, Slot> host_slots_;
+    sycl::queue* q_ = nullptr;
+    Slots slots_, host_slots_;
 };
 
 } // namespace pos2gpu

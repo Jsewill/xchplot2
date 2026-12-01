@@ -1,0 +1,98 @@
+#pragma once
+
+#include "gpu/AsyncErrorLog.hpp"
+#include "gpu/CudaHalfShim.hpp"
+#include <sycl/sycl.hpp>
+#include <cstddef>
+#include <mutex>
+#include <shared_mutex>
+
+namespace pos2gpu::sycl_backend {
+
+// AdaptiveCpp reports native malloc failures through a process-wide list.
+// Regular allocations can run together. An optional allocation must be able
+// to identify its own refusal before another queue delivers it to workers.
+inline std::shared_mutex& allocation_mutex()
+{
+    static std::shared_mutex mutex;
+    return mutex;
+}
+
+inline void* malloc_device(std::size_t bytes, sycl::queue& q)
+{
+    std::shared_lock lock(allocation_mutex());
+    return sycl::malloc_device(bytes, q);
+}
+
+template<class T>
+T* malloc_device(std::size_t count, sycl::queue& q)
+{
+    return static_cast<T*>(sycl_backend::malloc_device(count * sizeof(T), q));
+}
+
+// AdaptiveCpp removes errors from its process-wide list before invoking the
+// queue handler. Another worker must not see an empty list before its log is
+// updated. Waiting for a transfer or a queue never needs this lock.
+inline std::mutex& async_dispatch_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline void deliver_async_errors(sycl::queue& q)
+{
+    std::lock_guard lock(async_dispatch_mutex());
+    q.throw_asynchronous();
+}
+
+inline thread_local bool delivering_allocation_refusal = false;
+
+inline bool allocation_resource_error(std::string_view message)
+{
+    // CL_MEM_OBJECT_ALLOCATION_FAILURE, CL_OUT_OF_RESOURCES and
+    // CL_OUT_OF_HOST_MEMORY can all refuse a device memory allocation.
+    return is_gpu_allocation_error(message) || message.find("CL:-4)") != message.npos ||
+        message.find("CL:-5)") != message.npos || message.find("CL:-6)") != message.npos;
+}
+
+inline bool is_device_allocation_refusal(sycl::exception const& error, std::string_view backend)
+{
+    std::string_view const message(error.what());
+    auto const source = queue_error_backend(message);
+    // The runtime also classifies failed frees and other native allocator
+    // errors as memory_allocation. Only the failed device malloc is optional.
+    // The registered result identifies the originating runtime function.
+    auto const origin = message.substr(0, message.find("(): "));
+    return error.code() == sycl::make_error_code(sycl::errc::memory_allocation) &&
+        (source.empty() || source == backend) && !is_gpu_device_loss(message) &&
+        allocation_resource_error(message) &&
+        (origin.ends_with(" @ raw_allocate") || origin.ends_with(" @ allocate_device"));
+}
+
+template<class Allocate>
+auto try_device_allocation(sycl::queue& q, Allocate allocate) -> decltype(allocate())
+{
+    std::unique_lock allocations(allocation_mutex());
+    std::lock_guard dispatch(async_dispatch_mutex());
+    q.throw_asynchronous();
+    check_gpu_output();
+    try {
+        if (auto result = allocate()) return result;
+    } catch (sycl::exception const& e) {
+        // A native allocator can give a device loss or an invalid argument
+        // the SYCL memory_allocation code as well. Keep the native cause.
+        if (is_gpu_device_loss(e.what()) ||
+            (!allocation_resource_error(e.what()) &&
+             (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) ||
+              !queue_error_backend(e.what()).empty()))) throw;
+    }
+    struct Delivery {
+        Delivery() { delivering_allocation_refusal = true; }
+        ~Delivery() { delivering_allocation_refusal = false; }
+    } delivery;
+    q.throw_asynchronous();
+    check_gpu_output();
+    return {};
+}
+
+} // namespace pos2gpu::sycl_backend

@@ -8,13 +8,13 @@
 //
 // Reaching these branches for real needs a GPU, a k=28-sized host AND a
 // specific free-RAM reading, which is why the policy shipped untested: on the
-// 63 GiB dev box every path below is unreachable. XCHPLOT2_HOST_FREE_MB can
-// fake the shortage for an end-to-end run, but that is one sample of one
+// 63 GiB dev box every path below is unreachable. The fixtures supply free memory directly.
 // branch per run. This covers all of them, in milliseconds, on any machine.
 //
 // Pure arithmetic over integers — no SYCL, no CUDA, no device, no filesystem.
 
 #include "host/HostRamPolicy.hpp"
+#include "host/CpuPlotMemory.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -131,14 +131,6 @@ void test_fits_without_spilling()
     check_eq(r.pinned_slots, kSlots, "fits: drain slots untouched");
     check_eq(r.resident, kTinyNeed, "fits: peak unchanged");
     check(r.meets_budget, "fits: budget met");
-
-    auto in = tiny_at(kTinyNeed + kGiB);
-    in.force_t1_meta = true;
-    auto const forced = pos2gpu::plan_host_ram_spill(in);
-    check(forced.tables.h_t1_meta, "fits: legacy T1 meta override needs disk");
-    check_eq(forced.spilled_bytes, kTable8, "fits: only the forced table needs space");
-    in.tier_tiny = false;
-    check(!pos2gpu::plan_host_ram_spill(in).tables.any(), "fits: other tiers ignore the T1 meta override");
 }
 
 // ---- largest-first, and stop as soon as the budget is met ------------------
@@ -263,7 +255,7 @@ void test_floor_is_budget_independent()
 
 void test_forced_slots()
 {
-    // XCHPLOT2_DRAIN_SLOTS pins the count. The policy must not walk it —
+    // --drain-slots pins the count. The policy must not walk it —
     // neither down (the user's number is explicit) nor, by arithmetic
     // accident, into a credit for slots that were never given up.
     pos2gpu::HostRamSpillInputs in = tiny_at(0);
@@ -272,6 +264,18 @@ void test_forced_slots()
     auto const r = pos2gpu::plan_host_ram_spill(in);
     check_eq(r.pinned_slots, 2, "forced: count left alone at min");
     check_eq(r.drain_freed, kTable8, "forced: credited the one slot below baseline");
+    check_eq(r.floor_bytes, r.resident, "forced: minimum includes the requested ring");
+
+    in.budget = kTinyNeed - kTable8;
+    auto const fits = pos2gpu::plan_host_ram_spill(in);
+    check(fits.meets_budget, "forced: configured ring fits the budget");
+    check_eq(fits.resident, in.budget, "forced: one slot accounts for the whole reduction");
+    check_eq(fits.spilled_bytes, 0, "forced: fitting the budget does not route a table");
+    check_eq(fits.traffic_read + fits.traffic_written, 0, "forced: no spill I/O");
+
+    --in.budget;
+    auto const spills = pos2gpu::plan_host_ram_spill(in);
+    check_eq(spills.spilled_bytes, kTable8, "forced: route only one extra table below the configured peak");
 
     // Forced at the baseline: no credit at all.
     pos2gpu::HostRamSpillInputs in3 = tiny_at(0);
@@ -425,10 +429,69 @@ void test_traffic_estimate()
     check(m.reclaimable > 0, "traffic: h_frags lands in the mmap class");
 }
 
+void test_ram_only_and_temp_space()
+{
+    auto in = tiny_at(kTinyNeed);
+    auto ram = [&] { return pos2gpu::plan_host_ram_spill(in, /*allow_disk=*/false); };
+    check_eq(ram().pinned_slots, kSlots, "RAM-only: keep all slots at the exact baseline");
+    in.budget = kTinyNeed - 1;
+    auto plan = ram();
+    check(plan.meets_budget && !plan.spilled_bytes, "RAM-only: two slots fit without temporary storage");
+    check_eq(plan.pinned_slots, 2, "RAM-only: retain the largest fitting ring");
+    check_eq(plan.resident, kTinyNeed - kTable8, "RAM-only: exact two-slot peak");
+    in.budget = kTinyNeed - kTable8 - 1;
+    check_eq(ram().pinned_slots, 1, "RAM-only: reduce to one slot across the next boundary");
+    in.budget = kTinyNeed - 2*kTable8;
+    check(ram().meets_budget, "RAM-only: one slot fits its exact floor");
+    --in.budget;
+    check(!ram().meets_budget, "RAM-only: refuse below the one-slot floor");
+    check_eq(ram().floor_bytes, kTinyNeed - 2*kTable8, "RAM-only: report the true minimum");
+    in.forced_slots = true;
+    in.pinned_slots = 2;
+    check(!ram().meets_budget, "RAM-only: refuse an explicit two-slot ring rather than shrinking it");
+    check_eq(ram().floor_bytes, kTinyNeed - kTable8, "RAM-only: forced depth defines the floor");
+
+    in.forced_slots = false;
+    in.pinned_slots = kSlots;
+    in.budget = 0;
+    auto const disk = pos2gpu::plan_host_ram_spill(in);
+    auto const memory = ram();
+    check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, 0), memory.resident, "missing scratch: reserve the RAM-only floor");
+    check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, disk.spilled_bytes), disk.resident, "sufficient scratch: preserve the full spill floor");
+    auto const space = disk.spilled_bytes - 1;
+    auto const floor = pos2gpu::minimum_host_ram_for_temp_space(in, space);
+    in.budget = floor;
+    auto partial = pos2gpu::plan_host_ram_spill(in);
+    check(ram().meets_budget || (partial.meets_budget && partial.spilled_bytes <= space), "limited scratch: admitted floor fits");
+    --in.budget;
+    partial = pos2gpu::plan_host_ram_spill(in);
+    check(!ram().meets_budget && (!partial.meets_budget || partial.spilled_bytes > space), "limited scratch: a smaller grant cannot fit");
+
+    in = minimal_at(0);
+    in.forced_slots = true;
+    check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, UINT64_MAX, false), kMinNeed - kTable8,
+             "no writable mapping: Compact/Minimal can still stream its first table");
+    std::vector<pos2gpu::SpillSpaceRequest> const peers{{3, false}, {4, true}, {2, true}};
+    check(pos2gpu::share_spill_space(peers, 0) == std::vector<uint64_t>{0, 0, 0},
+          "full shared volume: no worker receives scratch");
+    check(pos2gpu::share_spill_space(peers, 7) == std::vector<uint64_t>{1, 4, 2},
+          "shared scratch: required extents precede optional overlap and never reuse space");
+    check(pos2gpu::share_spill_space(peers, 12) == std::vector<uint64_t>{4, 5, 3},
+          "shared scratch: keep room for every preferred plan when it fits");
+}
+
 } // namespace
 
 int main()
 {
+    test_ram_only_and_temp_space();
+    // At the one-worker ceiling, outside allocations shrink the physical
+    // headroom first. Severe pressure may exhaust it, and can later relent.
+    using pos2gpu::cpu::live_worker_budget;
+    check_eq(live_worker_budget(800, 100, 1200, 900), 100, "CPU process cap survives external allocations with headroom");
+    check_eq(live_worker_budget(800, 100, 1200, 450), 50, "CPU worker sees physical pressure below the cap");
+    check_eq(live_worker_budget(800, 100, 1200, 390), 0, "CPU physical budget saturates at zero");
+    check_eq(live_worker_budget(800, 1000, 1200, 1300), 900, "CPU worker can use returned physical capacity");
     test_tier_gating();
     test_fits_without_spilling();
     test_largest_first_and_minimal_work();

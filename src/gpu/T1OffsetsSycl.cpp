@@ -1,18 +1,5 @@
-// T1OffsetsSycl.cpp — SYCL/AdaptiveCpp implementation of
-// launch_compute_bucket_offsets, selected when XCHPLOT2_BACKEND=sycl.
-//
-// Same algorithm and output layout as T1OffsetsCuda.cu. The SYCL queue
-// uses AdaptiveCpp's CUDA backend (gpu_selector picks the RTX 4090 in
-// our test bench), which uses libcuda directly and shares the primary
-// CUDA context with the rest of the pipeline — so raw CUDA device
-// pointers from cudaMalloc are valid USM device pointers in the SYCL
-// kernel without any copy or remap.
-//
-// Synchronisation: the function syncs `stream` before launching SYCL
-// (so prior CUDA writes to d_sorted are visible) and waits for the
-// SYCL queue after (so subsequent CUDA reads of d_offsets see the
-// SYCL writes). Two extra host syncs vs. the pure-CUDA path; not
-// perf-relevant for slice 2.
+// One SYCL work-item per bucket finds the first qualifying row by binary
+// search. The offset kernels wait for their results before returning.
 
 #include "gpu/MatchKernelCommon.cuh"
 #include "gpu/SyclBackend.hpp"
@@ -119,7 +106,8 @@ void launch_t1_match_all_buckets(
     uint32_t* d_out_mi,
     uint64_t* d_out_count,
     uint64_t out_capacity,
-    uint64_t l_count_max,
+    uint32_t left_group,
+    uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
     sycl::queue& q)
@@ -131,8 +119,6 @@ void launch_t1_match_all_buckets(
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
     constexpr size_t threads = 256;
-    uint64_t blocks_x_u64    = (l_count_max + threads - 1) / threads;
-    size_t   const blocks_x  = static_cast<size_t>(blocks_x_u64);
 
     auto* d_out_count_ull =
         reinterpret_cast<unsigned long long*>(d_out_count);
@@ -144,7 +130,7 @@ void launch_t1_match_all_buckets(
         h.parallel_for(
             sycl::nd_range<2>{
                 sycl::range<2>{ static_cast<size_t>(num_buckets_in_range),
-                                blocks_x * threads },
+                                size_t{groups} * threads },
                 sycl::range<2>{ 1, threads }
             },
             [=, keys_copy = keys](sycl::nd_item<2> it) {
@@ -168,7 +154,7 @@ void launch_t1_match_all_buckets(
                 uint32_t r_bucket = section_r * num_match_keys + match_key_r;
 
                 uint64_t l = l_start
-                           + it.get_group(1) * uint64_t(threads)
+                           + (left_group + it.get_group(1)) * uint64_t(threads)
                            + local_id;
                 if (l >= l_end) return;
 

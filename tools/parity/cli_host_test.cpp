@@ -1,7 +1,11 @@
+#include "host/PlotRuntimeOptions.hpp"
 // Exercise the real CLI/config/manifest code; plotting entry points are inert.
 #undef NDEBUG
 #include "gpu/SyclDeviceList.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/Cancel.hpp"
+#include "host/GroupFile.hpp"
+#include "host/WindowsFile.hpp"
 #include "host/GroupPlotter.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "pos2_keygen.h"
@@ -9,6 +13,7 @@
 #include "../xchplot2/group_commands.hpp"
 #endif
 #include <cassert>
+#include <csignal>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -19,9 +24,53 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
+#endif
+#ifdef CLI_TEST_WRAP_DIRECTORY_SYNC
+#include <sys/stat.h>
+enum class DirectoryFailure { none, sync, close, unsupported_sync };
+static DirectoryFailure directory_failure = DirectoryFailure::none;
+static int exclusive_rename_error = 0;
+static std::string unsupported_link_target;
+extern "C" int __real_link(char const*, char const*);
+extern "C" int __wrap_link(char const* from, char const* to)
+{
+    if (unsupported_link_target == to) { errno = EOPNOTSUPP; return -1; }
+    return __real_link(from, to);
+}
+extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
+extern "C" int __wrap_renameat2(int from, char const* old_name, int to, char const* new_name, unsigned flags)
+{
+    if (exclusive_rename_error && flags == RENAME_NOREPLACE) { errno = exclusive_rename_error; return -1; }
+    return __real_renameat2(from, old_name, to, new_name, flags);
+}
+static struct stat manifest_directory{};
+static thread_local int synced_directory = -1;
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_fsync(int fd)
+{
+    struct stat info{};
+    if (directory_failure != DirectoryFailure::none && !::fstat(fd, &info) &&
+        info.st_dev == manifest_directory.st_dev && info.st_ino == manifest_directory.st_ino) {
+        if (directory_failure == DirectoryFailure::sync) { errno = EIO; return -1; }
+        if (directory_failure == DirectoryFailure::unsupported_sync) { errno = EOPNOTSUPP; return -1; }
+        synced_directory = fd;
+    }
+    return __real_fsync(fd);
+}
+extern "C" int __real_close(int);
+extern "C" int __wrap_close(int fd)
+{
+    int const result = __real_close(fd);
+    if (fd == synced_directory && fd >= 0) { synced_directory = -1; errno = EIO; return -1; }
+    return result;
+}
 #endif
 
 extern "C" int xchplot2_main(int, char**);
@@ -35,6 +84,7 @@ int batch_calls = 0;
 pos2gpu::GroupOptions last_group_options;
 int group_calls = 0;
 std::vector<std::filesystem::path> checked_group_directories;
+std::vector<std::filesystem::path> checked_group_paths;
 std::vector<std::string> last_compute;
 #endif
 std::vector<pos2gpu::BatchEntry> last_entries;
@@ -42,6 +92,7 @@ std::size_t write_limit = std::numeric_limits<std::size_t>::max();
 bool fail_remaining = false;
 bool throw_remaining = false;
 int keygen_calls = 0;
+int interrupt_keygen_call = 0;
 int cli(std::vector<std::string> args)
 {
     args.insert(args.begin(), "xchplot2");
@@ -96,43 +147,55 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
     return result;
 }
 #ifdef XCHPLOT2_GROUP_COMMANDS
-void prepare_group_compute(GroupOptions&) {}
-bool saved_compute_available(std::filesystem::path const&) { return false; }
+void prepare_group_compute(GroupOptions&, bool) {}
+void change_dashboard_plotting_pool(std::filesystem::path const&, std::string const&, bool,
+    std::stop_token, std::function<void(std::string)> const&) {}
+bool saved_compute_available(std::filesystem::path const&, std::string*) { return false; }
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed, std::string_view owner)
 { auto result = seed; for (size_t i = 0; i < owner.size(); ++i) result[i % result.size()] ^= uint8_t(owner[i]); return result; }
 int run_group(GroupOptions const& options)
 { ++group_calls; last_group_options = options; return 0; }
 void check_group_output_directory(std::filesystem::path const& directory)
 { checked_group_directories.push_back(directory); }
+void check_group_output_path(std::filesystem::path const& path)
+{ checked_group_paths.push_back(path); }
 BatchResult run_group_batch(std::vector<BatchEntry> const& entries, BatchOptions const& opts, GroupOptions group)
 { ++group_calls; last_group_options = group; return run_batch(entries, opts); }
 int run_compute_broker(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_worker(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
-int run_compute_setup(int argc, char** argv)
+int run_compute_pool_command(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_membership(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
+int run_compute_discover(int argc, char** argv)
+{ last_compute.assign(argv, argv + argc); return 0; }
+int run_compute_approval(int argc, char** argv)
+{ last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_status(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
-int run_compute_service(int argc, char** argv)
+int run_compute_service(int argc, char** argv, bool, bool)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_firewall(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 #endif
-VerifyResult verify_plot_file(std::string const&, size_t trials, bool full)
+VerifyResult verify_plot_file(std::string const& path, size_t trials, bool full)
 {
     verified_trials = trials; verified_full = full;
+    if (path == "no-chains.gplot") return {trials, 0, 0, 0};
+    if (path == "invalid-proof.gplot") throw std::runtime_error("Quality chain has no valid full proof");
     return {trials, 1, 1, full ? size_t{1} : size_t{0}};
 }
 }
 extern "C" {
 int pos2_keygen_decode_address(char const*, uint8_t*) { return POS2_BAD_ADDRESS; }
+bool pos2_keygen_matches_memo(uint8_t const* memo, size_t size, uint8_t, uint8_t const* id)
+{ return (size == 112 || size == 128) && std::equal(memo + size - 32, memo + size, id); }
 int pos2_keygen_derive_group(uint8_t const* seed, size_t, uint8_t const* farmer, uint8_t const* pool,
     int kind, uint8_t, uint8_t* id, uint8_t* memo, size_t* size)
 {
-    ++keygen_calls;
+    if (++keygen_calls == interrupt_keygen_call) std::raise(SIGINT);
     std::copy_n(seed, 32, id);
     std::size_t const pool_size = kind == POS2_POOL_PK ? 48 : 32;
     std::copy_n(pool, pool_size, memo);
@@ -151,8 +214,9 @@ int pos2_keygen_derive_subseed(uint8_t const* seed, uint64_t index, uint8_t* out
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
-    if (std::string(argv[0]) == "parity-test") {
-        put(std::getenv("XCHPLOT2_TEST_MARKER"), "executed");
+    auto const executable = std::filesystem::absolute(argv[0]);
+    if (executable.filename() == "quote'_test.exe") {
+        put(executable.parent_path().parent_path() / "executed", "executed");
         return 17;
     }
 #else
@@ -179,18 +243,106 @@ int main(int argc, char** argv)
         return std::pair{code, output.str()};
     };
     put(manifest, line("18 2 0 0 gplot-v2"));
+    assert(cli({"batch", manifest.string(), "--config", (dir / "absent.toml").string()}) == 1);
+    assert(cli({"batch", manifest.string(), "--config", dir.string()}) == 1);
+    assert(cli({"batch", manifest.string(), "--config", ""}) == 1);
+    {
+        auto const settings = dir / "settings";
+        auto const automatic = settings / "xchplot2" / "config.toml";
+        std::filesystem::create_directories(automatic.parent_path());
+#ifdef _WIN32
+        auto const variable = "APPDATA";
+        auto set_base = [&](char const* base) { _putenv_s(variable, base ? base : ""); };
+#else
+        auto const variable = "XDG_CONFIG_HOME";
+        auto set_base = [&](char const* base) { if (base) ::setenv(variable, base, 1); else ::unsetenv(variable); };
+#endif
+        auto const* original = std::getenv(variable);
+        auto const saved = original ? std::optional<std::string>(original) : std::nullopt;
+        set_base(settings.string().c_str());
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 100);
+        put(automatic, "[verify]\ntrials = 2\n");
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 2);
+        put(automatic, "trials=3\nfull=true\n");
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 3 && verified_full);
+        put(automatic, "trials=3\nfull=true\n[defaults]\ntrials=4\n[verify]\nfull=false\n");
+        assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 4 && !verified_full);
+        assert(cli({"verify", "test.gplot", "--trials", "5", "--full"}) == 0 && verified_trials == 5 && verified_full);
+        put(automatic, "[verify\n");
+        assert(cli({"verify", "test.gplot"}) == 1);
+        put(automatic, "[verify]\nfull = perhaps\n");
+        assert(cli({"verify", "test.gplot"}) == 1);
+        for (auto const* malformed : {"[verify]]\ntrials = 7\n", "[verify]\ntrials =\n",
+                                      "[verify]\ntrials = 2\ntrials = 7\n", "[verify]\ntrials = [2, 7]\n"}) {
+            put(automatic, malformed);
+            assert(cli({"verify", "test.gplot"}) == 1);
+        }
+        // Syntax errors in another valid section still identify the offending line.
+        for (auto const* malformed : {"out\"=plots", "out[0]=plots", "out name=plots", "out=broken\"tail",
+                                      "out='plots'", "out=[missing", "out=extra]", "out={open",
+                                      "out==plots", "out=two tokens"}) {
+            put(automatic, std::string("[plot]\n") + malformed + '\n');
+            std::string errors;
+            assert(capture({"verify", "test.gplot"}, &errors).first == 1);
+            assert(errors.find(automatic.string() + ":2:") != errors.npos);
+        }
+        put(automatic, "[verify]\ntrials = 2\n");
+#ifndef _WIN32
+        std::filesystem::permissions(automatic, std::filesystem::perms::none);
+        if (!std::ifstream{automatic}) assert(cli({"verify", "test.gplot"}) == 1);
+        std::filesystem::remove(automatic);
+        std::filesystem::create_symlink(dir / "missing-target", automatic);
+        assert(cli({"verify", "test.gplot"}) == 1);
+#endif
+        set_base(saved ? saved->c_str() : nullptr);
+    }
+    put(config, "");
+    assert(cli({"batch", dir.string(), "--config", config.string()}) == 2);
+    auto empty_manifest = dir / "empty.tsv";
+    put(empty_manifest, "# unfinished job\n");
+    assert(cli({"batch", empty_manifest.string(), "--resume", "--config", config.string()}) == 2);
     put(config, "");
     assert(cli({"--help", "--config", config.string()}) == 0);
     assert(cli({"-h", "--config", config.string()}) == 0);
     put(config, "this is not valid configuration\n");
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    for (auto const* command : {"plan", "fill", "status", "compute"})
+        assert(capture({command, "--help", "--config", config.string()}).first == 0);
+    assert(capture({"compute", "join", "--help", "--config", config.string()}).first == 0);
+    assert(cli({"compute", "join", "--name", "--help", "--config", config.string()}) != 0);
+#endif
     auto const [version_code, version] = capture({"--version", "--config", config.string()});
     assert(version_code == 0 && version.starts_with("xchplot2 ") && version.find(" (") != std::string::npos);
     assert(capture({"-V", "--config", config.string()}).second == version);
+    for (auto flag : {"-V", "--version"}) {
+        assert(capture({"--config", config.string(), flag}) == std::make_pair(0, version));
+        assert(capture({"--config", (dir / "absent.toml").string(), flag}) == std::make_pair(0, version));
+    }
     assert(batch_calls == 0 && keygen_calls == 0);
+    for (auto setting : {"[plot]\ngroupp-members=1", "[verify]\nfull=possibly", "[test]\nout-name=../other", "[bench]\nwarmup=three",
+                         "[verify]\ntrials=0", "[fill]\nconstruction=unknown", "[compute.join]\nbackground=maybe",
+                         "[compute.join]\ntls-timeout-ms=7200000", "[compute.join]\nmax-task-bytes=4095",
+                         "[plot]\ncompute-inflight=+2", "[compute.join]\nname=\"Office\tPC\"",
+                         "[compute.join]\ninterface=\"invalid\tinterface\"", "[compute.broker]\nowner-share=\"bad owner:1\"",
+                         "[compute.firewall]\nfrom=2001:db8::/129", "[compute.firewall]\nfrom=host.example",
+                         "[compute.firewall]\nzone=bad/zone", "[compute.firewall]\ninterface=LAN*",
+                         "[verify]\nconstruction=staged", "[plan]\npolicy-only=true", "[fill]\npolicy-only=false",
+                         "[plan]\nphase-timing=sometimes", "[defaults]\nunrecognized=true"}) {
+        put(config, setting);
+        std::string errors;
+        assert(capture({"devices", "--config", config.string()}, &errors).first == 1);
+        assert(errors.find(config.string()) != errors.npos);
+    }
+    put(config, "[verify]\ntrials=3\n[bench]\nmax-vram=256M\nmax-host-ram=MIN\n[plan]\npaths-from=absent.list\ncompute-broker=auto\n"
+                "[compute.join]\nbroker=[::1]:18444\ninterface=auto\nname=\"Office PC\"\nmax-frame-bytes=4K\nmax-task-bytes=4K\n"
+                "[compute.plotting.add-pool]\nbroker=auto\n[compute.broker]\nowner-share=node:worker-1:2\n"
+                "[compute.firewall]\nfrom=2001:db8::/32\nfirewall=windows\ninterface=\"Office LAN\"\n");
+    assert(cli({"verify", "test.gplot", "--config", config.string()}) == 0 && verified_trials == 3);
+    assert(!pos2gpu::plot_runtime_options().max_vram);
     put(config, "");
     assert(cli({"--config", config.string()}) != 0);
     assert(cli({"--unknown", "--config", config.string()}) != 0);
-    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check"}) {
+    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check", "completions"}) {
         int const calls_before_help = batch_calls;
         auto const [code, help] = capture({command, "--help", "--config", config.string()});
         assert(code == 0 && help.starts_with("Usage:") && help.find(command) != std::string::npos);
@@ -201,7 +353,7 @@ int main(int argc, char** argv)
     assert(cli({"plot", "--farmer-pk", "--help", "--config", config.string()}) != 0);
     assert(cli({"verify", "unused.gplot", "--trials", "--help", "--config", config.string()}) != 0);
     put(config, "[defaults]\nverbose=true\nquiet=false\n");
-    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check"})
+    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check", "completions"})
         assert(capture({command, "--config", config.string(), "--help"}).first == 0);
     assert(capture({"--config", config.string(), "batch", "--help"}).first == 0);
     assert(capture({"compute", "--config", config.string(), "--help"}).first == 0);
@@ -212,25 +364,55 @@ int main(int argc, char** argv)
     assert(capture({"verify", "--config", config.string(), "--no-verbose", "-q", "--", "--help"}, &detail).first == 0);
     assert(detail.find("random challenges") == std::string::npos && detail.find("[verify] OK") != std::string::npos);
     assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string()}) == 0 && last_test_options.verbose);
+    assert(last_test_options.memo == std::vector<uint8_t>(112, 0));
+    assert(cli({"test", "18", std::string(64, 'a'), "-m", "", "--config", config.string()}) == 0);
+    assert(last_test_options.memo.empty());
     assert(cli({"test", "18", std::string(64, 'a'), "2", "0", "0", "1", "--no-verbose", "--config", config.string()}) == 0);
     assert(!last_test_options.verbose);
     assert(cli({"test", "18", std::string(64, 'a'), "-q", "--config", config.string()}) != 0);
+    put(config, "[test]\nraw = true\ngpu-all = true\nprofile = true\n");
+    assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string()}) == 0);
+    assert(last_test_options.raw && last_test_options.profile && last_test_options.gpu);
+    assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string(), "--no-gpu-all"}) != 0);
+    assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string(),
+                "--no-raw", "--no-profile", "--no-gpu-all"}) == 0);
+    assert(!last_test_options.raw && !last_test_options.profile && !last_test_options.gpu);
+    assert(cli({"test", "18", std::string(64, 'a'), "--gpu-t1", "--config", config.string()}) != 0);
     put(config, "[verify]\ntrials=1\nfull=true\n");
     assert(cli({"verify", "unused.gplot", "--config", config.string()}) == 0);
     assert(verified_trials == 1 && verified_full);
     assert(cli({"verify", "unused.gplot", "--config", config.string(), "--trials", "2", "--no-full"}) == 0);
     assert(verified_trials == 2 && !verified_full);
+    for (auto const* mode : {"--full", "--no-full"}) {
+        assert(capture({"verify", "no-chains.gplot", "--config", config.string(), mode, "--quiet"}, &detail).first == 4);
+        assert(detail.find("INCONCLUSIVE") != detail.npos && detail.find("Increase --trials") != detail.npos);
+    }
+    assert(capture({"verify", "invalid-proof.gplot", "--config", config.string(), "--full"}, &detail).first == 2);
+    assert(detail.find("no valid full proof") != detail.npos && detail.find("INCONCLUSIVE") == detail.npos);
     // Strict conversion rejects prefixes/overflow without changing numeric
     // signs, leading whitespace, config precedence, or verification aliases.
     for (auto const* value : {"2junk", "", "9999999999999999999999999"}) {
         assert(cli({"verify", "unused.gplot", "--config", config.string(), "-n", value}) == 1);
         for (auto const* option : {"--k", "--num", "--strength", "--warmup"})
             assert(cli({"bench", "--config", config.string(), option, value}) == 1);
-        for (auto const* option : {"--k", "--num", "--strength", "--plot-index", "--collection", "--meta-group", "--pipeline-depth"})
+        for (auto const* option : {"--k", "--num", "--strength", "--plot-index", "--collection", "-g", "--pipeline-depth"})
             assert(cli({"plot", "--config", config.string(), option, value}) == 1);
         assert(cli({"batch", manifest.string(), "--config", config.string(), "--pipeline-depth", value}) == 1);
         assert(cli({"test", value, std::string(64, 'a'), "--config", config.string()}) == 1);
     }
+    static_assert(pos2gpu::gpu_requires_explicit_index(true, 0x8086, true));
+    static_assert(!pos2gpu::gpu_requires_explicit_index(true, 0x8086, false));
+    static_assert(!pos2gpu::gpu_requires_explicit_index(false, 0x8086, true));
+    auto const keys_before_invalid = keygen_calls;
+    for (auto const& [k, strength] : {std::pair{"18", "1"}, {"18", "16"}, {"28", "18"}}) {
+        assert(cli({"bench", "--config", config.string(), "--devices", "cpu", "--k", k, "--strength", strength}) == 1);
+        assert(cli({"plot", "--config", config.string(), "--k", k, "--strength", strength}) == 1);
+        assert(cli({"test", k, std::string(64, 'a'), strength, "--config", config.string()}) == 1);
+        pos2gpu::BatchEntry invalid; invalid.k = std::stoi(k); invalid.strength = std::stoi(strength);
+        try { pos2gpu::validate_batch_entry(invalid); assert(false); }
+        catch (std::invalid_argument const& error) { assert(std::string_view(error.what()).find("strength") != std::string_view::npos); }
+    }
+    assert(keygen_calls == keys_before_invalid);
     assert(cli({"verify", "unused.gplot", "--config", config.string(), "-n", " +002"}) == 0);
     assert(verified_trials == 2);
     put(config, "");
@@ -257,25 +439,28 @@ int main(int argc, char** argv)
             assert(script.find("'--trials[Random challenges]:count:'") != std::string::npos);
             assert(script.find("'-n[Random challenges]:count:'") != std::string::npos);
         }
-        for (auto const* option : {"trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "init", "invite", "join", "configure", "status", "host-bytes", "gpu-bytes", "max-frame-bytes", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
+        for (auto const* option : {"trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "create", "invite", "join", "leave", "plotting", "add-pool", "remove-pool", "background", "configure", "status", "offer-ram", "offer-vram", "max-frame-bytes", "phase-timing", "vram-margin", "max-vram", "lend-when", "windows", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
             assert(script.find(option) != std::string::npos);
     }
     put(config, "[batch]\ndevices=\"0\"\nquiet=0\nprogress=false\ncpu=false\nauto-spill=false\n");
     assert(cli({"batch", manifest.string(), "--config", config.string(), "--temp-dir", dir.string()}) == 0);
-    assert(std::string(std::getenv("XCHPLOT2_TEMP_DIR")) == dir.string());
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--offer-ram", "0G",
+                "--offer-cpus", "0", "--offer-backend", "auto", "--compute-local", "on",
+                "--temp-dir", dir.string(), "--phase-timing", "on", "--max-vram", "1.5G"}) == 0);
+    assert(pos2gpu::plot_runtime_options().phase_timing && pos2gpu::plot_runtime_options().max_vram == (1536ULL << 20));
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--drain-slots", "4"}) != 0);
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--vram-margin", "-1"}) != 0);
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--gpu-trace", "sometimes"}) != 0);
+    assert(cli({"batch", manifest.string(), "--config", config.string(), "--temp-dir", dir.string()}) == 0);
+    assert(pos2gpu::plot_runtime_options().temp_directory == dir.string());
     assert(last_options.device_ids == std::vector<int>{0} && !last_options.quiet);
     assert(last_options.cpu_workers == 0 && !last_options.auto_host_ram_spill);
     assert(cli({"batch", manifest.string(), "--config", config.string(), "-d", "2", "-M", "256M",
                 "-t", dir.string(), "--no-resume", "-r"}) == 0);
     assert(last_options.device_ids == std::vector<int>{2} && last_options.skip_existing);
     assert(last_options.has_max_host_ram && last_options.max_host_ram == 256ull * 1024 * 1024);
-    assert(std::string(std::getenv("XCHPLOT2_TEMP_DIR")) == dir.string());
+    assert(pos2gpu::plot_runtime_options().temp_directory == dir.string());
     put(config, "[bench]\nwarmup=0\nnum=1\nkeep=false\nverbose=false\n");
-#ifdef _WIN32
-    _putenv_s("POS2GPU_ASSERT_VRAM", "");
-#else
-    unsetenv("POS2GPU_ASSERT_VRAM");
-#endif
     int const before = batch_calls;
     assert(cli({"bench", "--config", config.string(), "--out", dir.string(),
                 "-d", "cpu", "-M", "256M", "-t", dir.string()}) == 0);
@@ -307,17 +492,13 @@ int main(int argc, char** argv)
     auto const invalid_utf8 = dir / std::string("byte-\xff");
     std::filesystem::create_directory(invalid_utf8);
     auto const [bytes_code, bytes_report] = capture({"bench", "--config", config.string(), "--out", invalid_utf8.string(), "--json"});
-    assert(bytes_code == 0 && bytes_report.find("byte-\\u00ff") != std::string::npos);
+    assert(bytes_code == 0 && bytes_report.find(R"("output_directory":{"bytes_hex":")") != std::string::npos &&
+        bytes_report.find("627974652dff\"}") != std::string::npos);
 #endif
 
-    assert(std::string(std::getenv("POS2GPU_ASSERT_VRAM")) == "1");
-#ifdef _WIN32
-    _putenv_s("POS2GPU_ASSERT_VRAM", "0");
-#else
-    setenv("POS2GPU_ASSERT_VRAM", "0", 1);
-#endif
-    assert(cli({"bench", "--config", config.string(), "--out", dir.string()}) == 0);
-    assert(std::string(std::getenv("POS2GPU_ASSERT_VRAM")) == "0");
+    assert(last_options.check_vram_by_default && !pos2gpu::plot_runtime_options().check_vram.has_value());
+    assert(cli({"bench", "--check-vram", "off", "--config", config.string(), "--out", dir.string()}) == 0);
+    assert(pos2gpu::plot_runtime_options().check_vram == false);
     for (auto const& fields : {"-1 2 0 0 gplot-v2", "19 2 0 0 gplot-v2", "30 2 0 0 gplot-v2",
                                "18 999 0 0 gplot-v2", "18 2 -1 0 raw-v2", "18 2 1 0 gplot-v2",
                                "18 2 65536 0 raw-v2", "18 2 0 256 gplot-v2", "18 2 0 0 nonsense",
@@ -330,7 +511,7 @@ int main(int argc, char** argv)
     }
     put(manifest, line("18 2 65535 255 raw-v2"));
     auto const raw_member = pos2gpu::parse_manifest(manifest.string()).front();
-    assert(raw_member.raw && raw_member.plot_index == 65535 && raw_member.meta_group == 255);
+    assert(raw_member.raw && raw_member.plot_index == 65535 && raw_member.collection == 255);
     for (auto command : {"plot", "bench", "test"})
         assert(cli({command, "--testnet", "--config", config.string()}) == 1);
     for (auto name : {"../escape.gplot", "/absolute.gplot", "sub/file.gplot", "..\\escape.gplot"}) {
@@ -345,8 +526,7 @@ int main(int argc, char** argv)
     auto const marker = dir / "executed";
 #ifdef _WIN32
     auto const failing = tests / "quote'_test.exe";
-    std::filesystem::copy_file(argv[0], failing);
-    _putenv_s("XCHPLOT2_TEST_MARKER", marker.string().c_str());
+    std::filesystem::copy_file(executable, failing);
 #else
     auto const failing = tests / "quote'\"_test";
     put(failing, "#!/bin/sh\nprintf executed > '" + marker.string() + "'\nexit 17\n");
@@ -359,13 +539,242 @@ int main(int argc, char** argv)
     // A saved job round-trips empty memos and quoted paths, is private, and
     // cannot be replaced by another job (including concurrent publishers).
     pos2gpu::BatchEntry entry;
-    entry.k = 18; entry.out_dir = (dir / "space and \"quote\"").string();
+    entry.k = 18;
+#ifdef _WIN32
+    // The manifest quotes whitespace and escapes the native path separators.
+    entry.out_dir = (dir / "space and 'quote'").string();
+#else
+    entry.out_dir = (dir / "space and \"quote\"").string();
+#endif
     entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, 0, 0);
     entry.out_name = "plot with spaces.gplot";
     auto const saved = dir / "saved.tsv";
+    {
+        auto const directory = dir / "short names";
+        std::filesystem::create_directory(directory);
+        auto a = entry, b = entry;
+        a.out_name = "OrchardHarvest.gplot"; b.out_name = "ORCHAR~1.GPL";
+        a.out_dir = group_grow::file_io::path_text(directory);
+        a.grouped = true;
+        pos2gpu::check_unique_batch_outputs({a});
+        a.grouped = false;
+        auto const witness = directory / a.out_name;
+        put(witness, "witness");
+        std::error_code ec;
+        bool const generates = std::filesystem::equivalent(witness, directory / b.out_name, ec);
+        std::filesystem::remove(witness);
+        auto rejects = [](std::vector<pos2gpu::BatchEntry> rows) {
+            try { pos2gpu::check_unique_batch_outputs(rows); }
+            catch (std::invalid_argument const&) { return true; }
+            return false;
+        };
+        auto compact = a, alias = a, unrelated = a;
+        compact.out_name = "ab+c.txt"; alias.out_name = "AB_C.TXT"; unrelated.out_name = "other.txt";
+        put(directory / compact.out_name, "witness");
+        bool const unnumbered = std::filesystem::equivalent(directory / compact.out_name, directory / alias.out_name, ec);
+        std::filesystem::remove(directory / compact.out_name);
+        assert(rejects({compact, unrelated, alias}) == unnumbered && rejects({alias, unrelated, compact}) == unnumbered);
+        assert(!rejects({compact, unrelated}));
+        for (auto const& parent : {directory, directory / "prospective"}) {
+            a.out_dir = b.out_dir = group_grow::file_io::path_text(parent);
+            b.out_name = "ORCHAR~1.GPL";
+            assert(rejects({a, b}) == generates && rejects({b, a}) == generates);
+            b.out_name = "ORCHAR~1.PAR";
+            assert(rejects({a, b}) == generates);
+            b.out_name = "ORCHAR~2.GPL";
+            assert(!rejects({a, b}));
+            auto c = a; c.out_name = "OrchardMeadow.gplot";
+            assert(rejects({c, b, a}) == generates);
+            for (auto name : {"ORCHAR~Z.GPL", "ORCHAR~0.GPL", "ORC~9999.GPL", "PINE~1.GPL"}) {
+                b.out_name = name;
+                assert(!rejects({a, b}));
+            }
+            a.grouped = b.grouped = true; b.out_name = "ORCHAR~1.RET";
+            assert(rejects({b, a}) == generates);
+            a.grouped = b.grouped = false; b.out_name = "ORCHAR~2.GPL";
+            b.out_dir = group_grow::file_io::path_text(parent / "other");
+            assert(!rejects({a, b}));
+            b.out_dir = group_grow::file_io::path_text(parent / "ORCHAR~1.GPL"); b.out_name = "member";
+            assert(rejects({b, a}) == generates);
+        }
+        assert(std::filesystem::is_empty(directory));
+        a.out_dir = b.out_dir = group_grow::file_io::path_text(directory);
+        put(directory / "ORCHAR~1.GPL", "occupied");
+        b.out_name = "ORCHAR~2.GPL";
+        assert(rejects({a, b}) == generates);
+        assert(std::filesystem::file_size(directory / "ORCHAR~1.GPL") == 8);
+        // Short-first publication can legitimately have created two primary
+        // entries. A completed manifest must still resolve both read-only.
+        put(witness, "other");
+        b.out_name = "ORCHAR~1.GPL";
+        assert(!rejects({b, a}));
+        b.out_name = "ORCHAR~2.GPL";
+        assert(rejects({a, b}) == generates);
+    }
+#ifdef _WIN32
+    {
+        auto const directory = dir / "case-sensitive batch";
+        std::filesystem::create_directory(directory);
+        auto handle = ::CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        assert(handle != INVALID_HANDLE_VALUE);
+        FILE_CASE_SENSITIVE_INFO sensitive{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+        bool const enabled = ::SetFileInformationByHandle(handle, FILE_INFO_BY_HANDLE_CLASS(23), &sensitive, sizeof(sensitive));
+        ::CloseHandle(handle);
+        if (enabled) {
+            auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
+            a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
+            pos2gpu::check_unique_batch_outputs({a, b});
+            put(directory / a.out_name, "first");
+            assert(!std::filesystem::exists(directory / b.out_name));
+        }
+    }
+#endif
+#ifdef __linux__
+    {
+        auto const directory = dir / "batch-names";
+        std::filesystem::create_directory(directory);
+        int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        assert(fd >= 0);
+        int flags = 0;
+        bool const supports_flags = !::ioctl(fd, FS_IOC_GETFLAGS, &flags);
+        if (supports_flags && !(flags & FS_CASEFOLD_FL)) {
+            auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
+            a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
+            pos2gpu::check_unique_batch_outputs({a, b});
+        }
+        flags |= FS_CASEFOLD_FL;
+        bool const folded = supports_flags && !::ioctl(fd, FS_IOC_SETFLAGS, &flags);
+        assert(!::close(fd));
+        if (folded) {
+            auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
+            auto rejects = [&] {
+                try { pos2gpu::check_unique_batch_outputs({a, b}); }
+                catch (std::invalid_argument const&) { return true; }
+                return false;
+            };
+            a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
+            assert(rejects());
+            a.out_name = "Café-K"; b.out_name = "Café-K.PARTIAL";
+            assert(rejects());
+            a.grouped = b.grouped = true; b.out_name = "café-k.EXTERNAL.RETIRED-plot";
+            assert(rejects());
+            b.out_dir = (directory / "café-k").string(); b.out_name = "child";
+            assert(rejects());
+            b.out_dir = directory.string(); b.out_name = "Cafè-K";
+            pos2gpu::check_unique_batch_outputs({a, b});
+            assert(std::filesystem::is_empty(directory));
+
+            auto const child = directory / "Birch";
+            std::filesystem::create_directory(child);
+            int const child_fd = ::open(child.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            assert(child_fd >= 0 && !::ioctl(child_fd, FS_IOC_GETFLAGS, &flags));
+            flags &= ~FS_CASEFOLD_FL;
+            if (!::ioctl(child_fd, FS_IOC_SETFLAGS, &flags)) {
+                a.out_dir = child.string(); b.out_dir = (directory / "birch").string();
+                a.out_name = b.out_name = "Same.gplot";
+                assert(rejects());
+                b.out_name = "same.gplot";
+                pos2gpu::check_unique_batch_outputs({a, b});
+            }
+            assert(!::close(child_fd) && std::filesystem::is_empty(child));
+
+            auto const restricted = directory / "search-only";
+            std::filesystem::create_directory(restricted);
+            assert(!::chmod(restricted.c_str(), 0333));
+            a.out_dir = (restricted / "Oak").string(); b.out_dir = (restricted / "OAK").string();
+            a.out_name = b.out_name = "Same.gplot";
+            assert(rejects());
+            pos2gpu::check_unique_batch_outputs({a});
+            b.out_dir = (restricted / "oak" / ".XCHPLOT2-WORK" / "SAME.GPLOT").string();
+            b.out_name = "EXTERNAL";
+            assert(rejects());
+            b.out_dir = (restricted / "oak" / (".XCHPLOT2-WORK-" + std::to_string(::geteuid())) / "SAME.GPLOT").string();
+            assert(rejects());
+            assert(!::chmod(restricted.c_str(), 0700) && std::filesystem::is_empty(restricted));
+        }
+    }
+#endif
+    // Neither spelling has an existing first path component. Resolve both
+    // against the same working directory before comparing the manifest rows.
+    for (bool grouped : {false, true}) {
+        auto first = entry;
+        first.grouped = grouped;
+        first.out_dir = dir.filename().string() + "-uncreated";
+        assert(!std::filesystem::exists(first.out_dir));
+        first.out_name = "sample.gplot";
+        auto second = first;
+        second.out_dir = "./" + first.out_dir;
+        auto refuses_alias = [&] {
+            try { pos2gpu::write_manifest(saved.string(), {first, second}); }
+            catch (std::invalid_argument const& e) { return std::string_view(e.what()).starts_with("duplicate batch output"); }
+            return false;
+        };
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        second.out_name = first.out_name + ".partial";
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        std::swap(first, second);
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        std::swap(first, second);
+        second.out_name = first.out_name;
+#ifdef _WIN32
+        second.out_dir = first.out_dir;
+        second.out_name = "SAMPLE.GPLOT";
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        auto const long_dir = dir / std::wstring(195, L'w');
+        std::filesystem::create_directory(pos2gpu::private_storage_path(long_dir, true));
+        first.out_dir = group_grow::file_io::path_text(long_dir);
+        second.out_dir = group_grow::file_io::path_text(std::filesystem::path(L"\\\\?\\" + long_dir.native()));
+        first.out_name = group_grow::file_io::path_text(std::filesystem::path(L"Groupe-É"));
+        second.out_name = group_grow::file_io::path_text(std::filesystem::path(L"groupe-é.PARTIAL"));
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        assert(std::filesystem::remove(pos2gpu::private_storage_path(long_dir)));
+#else
+        auto const physical = dir / "physical", link = dir / "link";
+        if (!std::filesystem::exists(link)) {
+            std::filesystem::create_directories(physical / "child");
+            std::filesystem::create_directory_symlink(physical / "child", link);
+        }
+        first.out_dir = (link / ".." / "new").string();
+        second.out_dir = (physical / "new").string();
+        assert(refuses_alias() && !std::filesystem::exists(saved));
+        second.out_dir = (dir / "new").string();
+        pos2gpu::check_unique_batch_outputs({first, second});
+        first.out_dir = (dir / "missing-parent" / ".." / "new").string();
+        bool invalid_parent = false;
+        try { pos2gpu::write_manifest(saved.string(), {first}); }
+        catch (std::filesystem::filesystem_error const&) { invalid_parent = true; }
+        assert(invalid_parent && !std::filesystem::exists(saved));
+#endif
+    }
     pos2gpu::write_manifest(saved.string(), {entry});
     assert(pos2gpu::parse_manifest(saved.string()) == std::vector{entry});
 #ifdef _WIN32
+    std::filesystem::path const unc(L"\\\\server\\share\\plots"), native_unc(L"\\\\?\\UNC\\server\\share\\plots");
+    assert(group_grow::file_io::is_absolute_path(unc) && group_grow::file_io::is_absolute_path(native_unc) &&
+        group_grow::file_io::is_absolute_path(std::filesystem::path(L"\\\\?\\" + dir.native())) &&
+        !group_grow::file_io::is_absolute_path(L"C:relative") && !group_grow::file_io::is_absolute_path(L"\\local") &&
+        group_grow::file_io::normalized_absolute(unc).native() == unc.native() &&
+        group_grow::file_io::normalized_absolute(native_unc).native() == native_unc.native() &&
+        pos2gpu::windows_dos_path(native_unc).native() == unc.native());
+    auto const drive = dir.root_name().native();
+    if (drive.size() == 2 && drive[1] == L':') {
+        auto const relative = std::filesystem::path(drive.substr(0, 1) + L"$") / dir.relative_path();
+        auto const shared = std::filesystem::path(L"\\\\localhost") / relative;
+        std::error_code error;
+        if (std::filesystem::is_directory(shared, error)) {
+            auto a = entry, b = entry;
+            a.out_dir = group_grow::file_io::path_text(shared / L"future");
+            b.out_dir = group_grow::file_io::path_text(std::filesystem::path(L"\\\\?\\UNC\\localhost") / relative / L"future");
+            b.out_name = "another.gplot";
+            pos2gpu::check_unique_batch_outputs({a, b});
+            b.out_name = a.out_name;
+            bool duplicate = false;
+            try { pos2gpu::check_unique_batch_outputs({a, b}); }
+            catch (std::invalid_argument const&) { duplicate = true; }
+            assert(duplicate);
+        }
+    }
     PSID owner = nullptr;
     PACL acl = nullptr;
     PSECURITY_DESCRIPTOR security = nullptr;
@@ -384,6 +793,14 @@ int main(int argc, char** argv)
     assert((std::filesystem::status(saved).permissions() &
             (std::filesystem::perms::group_all | std::filesystem::perms::others_all))
            == std::filesystem::perms::none);
+#endif
+#ifndef _WIN32
+    std::filesystem::permissions(saved, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
+    bool public_manifest_refused = false;
+    try { pos2gpu::write_manifest(saved.string(), {entry}); }
+    catch (pos2gpu::PrivateStorageUnavailable const&) { public_manifest_refused = true; }
+    assert(public_manifest_refused && pos2gpu::parse_manifest(saved.string()) == std::vector{entry});
+    std::filesystem::permissions(saved, std::filesystem::perms::group_read, std::filesystem::perm_options::remove);
 #endif
     std::thread same([&] { pos2gpu::write_manifest(saved.string(), {entry}); });
     pos2gpu::write_manifest(saved.string(), {entry});
@@ -418,6 +835,41 @@ int main(int argc, char** argv)
     first.join();
     assert(first_won != second_won);
     assert(pos2gpu::parse_manifest(race.string()) == std::vector{first_won ? entry : different});
+    {
+        auto scoped = entry;
+        scoped.grouped = true;
+        auto const owner_job = (dir / "owner.tsv").string();
+        auto save_owner = [&](std::string const& owner) {
+            try { pos2gpu::write_manifest(owner_job, {scoped}, owner); return true; }
+            catch (std::exception const&) { return false; }
+        };
+        bool left = false;
+        std::thread competing([&] { left = save_owner("left"); });
+        bool const right = save_owner("right");
+        competing.join();
+        std::optional<std::string> winner;
+        assert(left != right && pos2gpu::parse_manifest(owner_job, nullptr, &winner) == std::vector{scoped});
+        assert(winner == (left ? "left" : "right") && save_owner(*winner) && !save_owner("") && !save_owner(left ? "right" : "left"));
+        auto const long_job = dir / std::string(250, 'm');
+        pos2gpu::write_manifest(group_grow::file_io::path_text(long_job), {scoped}, winner);
+        assert(pos2gpu::parse_manifest(group_grow::file_io::path_text(long_job), nullptr, &winner) == std::vector{scoped});
+        assert(std::filesystem::remove(pos2gpu::private_storage_path(long_job)));
+        auto const legacy = (dir / "legacy-local.tsv").string();
+        pos2gpu::write_manifest(legacy, {scoped});
+        pos2gpu::write_manifest(legacy, {scoped}, std::string{});
+        assert(pos2gpu::parse_manifest(legacy, nullptr, &winner) == std::vector{scoped} && !winner);
+    }
+    for (bool grouped : {false, true}) {
+        auto output = entry;
+        output.grouped = grouped;
+        output.out_dir = dir.string();
+        output.out_name = "custom group";
+        auto const job = dir / (output.out_name + ".partial");
+        bool conflict = false;
+        try { pos2gpu::write_manifest(job.string(), {output}); }
+        catch (std::invalid_argument const&) { conflict = true; }
+        assert(conflict && !std::filesystem::exists(job));
+    }
     different.out_dir += '\n';
     refused = false;
     try { pos2gpu::write_manifest((dir / "bad.tsv").string(), {different}); }
@@ -428,6 +880,72 @@ int main(int argc, char** argv)
     std::vector<std::string> args = {"plot", "--config", config.string(), "-k", "18", "-n", "3",
         "-f", std::string(96, 'a'), "--pool-ph", std::string(64, 'b'), "-o", plots.string(),
         "-d", "cpu", "-M", "256M", "-t", dir.string(), "--quiet", "--no-progress", "--continue-on-error"};
+#ifdef CLI_TEST_WRAP_DIRECTORY_SYNC
+    assert(!::stat(dir.c_str(), &manifest_directory));
+    {
+        // A complete temporary file can use no-clobber linking on a volume
+        // without exclusive rename. Preserve a competing file and real errors.
+        namespace io = group_grow::file_io;
+        auto const source = dir / "temporary-source", target = dir / "published-target";
+        put(source, "complete");
+        exclusive_rename_error = EOPNOTSUPP;
+        assert(!io::publish_temporary_file(source, target) && !std::filesystem::exists(source));
+        put(source, "different");
+        assert(io::publish_temporary_file(source, target) && errno == EEXIST &&
+               std::filesystem::file_size(target) == 8 && std::filesystem::file_size(source) == 9);
+        unsupported_link_target = (dir / "unsupported-publication.tsv").string();
+        bool actionable = false;
+        try { pos2gpu::write_manifest(unsupported_link_target, {entry}); }
+        catch (std::filesystem::filesystem_error const& error) {
+            actionable = error.code() == std::errc::operation_not_supported &&
+                std::string(error.what()).find("--manifest location") != std::string::npos;
+        }
+        assert(actionable && !std::filesystem::exists(unsupported_link_target));
+        unsupported_link_target.clear();
+        exclusive_rename_error = EIO;
+        assert(io::publish_temporary_file(source, dir / "unpublished-target") && errno == EIO &&
+               !std::filesystem::exists(dir / "unpublished-target"));
+        exclusive_rename_error = 0;
+        directory_failure = DirectoryFailure::unsupported_sync;
+        io::sync_directory(dir, "portable publication");
+        directory_failure = DirectoryFailure::none;
+    }
+    for (auto failure : {DirectoryFailure::sync, DirectoryFailure::close}) {
+        std::string const operation = failure == DirectoryFailure::sync ? "sync" : "close";
+        auto const unpublished = dir / ("directory-" + operation);
+        auto const saved_job = dir / ("durable-" + operation + ".tsv");
+        auto command = args;
+        command.insert(command.end(), {"-o", unpublished.string(), "--manifest", saved_job.string()});
+        directory_failure = failure;
+        for (bool resume : {false, true}) {
+            if (resume) command.emplace_back("--resume");
+            std::string error;
+            auto const [status, paths] = capture(command, &error);
+            assert(status == 2 && paths.empty() && error.find(operation + " job manifest directory") != error.npos);
+            assert(std::filesystem::is_empty(unpublished) && std::filesystem::is_regular_file(saved_job));
+        }
+        auto const alias_dir = dir / ("alias-" + operation);
+        std::filesystem::create_directory(alias_dir);
+        auto const alias = alias_dir / "linked.tsv";
+        std::filesystem::create_symlink(saved_job, alias);
+        auto through_link = command;
+        std::replace(through_link.begin(), through_link.end(), saved_job.string(), alias.string());
+        assert(capture(through_link).first == 2 && std::filesystem::is_empty(unpublished));
+        directory_failure = DirectoryFailure::none;
+        assert(capture(command).first == 0 && !std::filesystem::is_empty(unpublished));
+    }
+#endif
+    auto const interrupted_directory = dir / "interrupted preparation";
+    auto interrupted = args;
+    interrupted.insert(interrupted.end(), {"-o", interrupted_directory.string()});
+    for (int stop_after : {1, 3}) {
+        interrupt_keygen_call = keygen_calls + stop_after;
+        int const before = batch_calls;
+        auto const [code, output] = capture(interrupted);
+        assert(code == 4 && output.empty() && batch_calls == before && keygen_calls == interrupt_keygen_call);
+        assert(std::filesystem::is_empty(interrupted_directory));
+        pos2gpu::reset_cancel_for_tests();
+    }
     write_limit = 1; fail_remaining = true;
     auto [failed_code, failed_output] = capture(args);
     assert(failed_code == 3 && std::count(failed_output.begin(), failed_output.end(), '\n') == 1);
@@ -485,31 +1003,41 @@ int main(int argc, char** argv)
     seeded.insert(seeded.end(), {"--seed", std::string(64, 'c'), "--manifest", (dir / "seeded.tsv").string()});
 #ifdef XCHPLOT2_GROUP_COMMANDS
     checked_group_directories.clear();
+    checked_group_paths.clear();
 #endif
     assert(capture(seeded).first == 0);
 #ifdef XCHPLOT2_GROUP_COMMANDS
-    assert((checked_group_directories == std::vector{plots, dir}));
+    assert((checked_group_directories == std::vector{plots}));
+    assert((checked_group_paths == std::vector{dir / "seeded.tsv"}));
 #endif
     auto const seeded_entries = last_entries;
     seeded.push_back("--resume");
+    interrupt_keygen_call = keygen_calls + 1;
+    assert(capture(seeded).first == 4 && keygen_calls == interrupt_keygen_call);
+    pos2gpu::reset_cancel_for_tests();
+    assert(pos2gpu::parse_manifest((dir / "seeded.tsv").string()) == seeded_entries);
     assert(capture(seeded).first == 0 && last_entries == seeded_entries);
+    assert(std::filesystem::remove(dir / "seeded.tsv"));
+    assert(capture(seeded).first == 0 && pos2gpu::parse_manifest((dir / "seeded.tsv").string()) == seeded_entries);
     // A fixed seed shares group keys across collections, but their files and
     // default job manifests must remain distinct.
-    auto seeded_meta = args;
-    seeded_meta.insert(seeded_meta.end(), {"--seed", std::string(64, 'd')});
-    assert(capture(seeded_meta).first == 0);
-    auto const meta_zero = last_entries;
-    seeded_meta.insert(seeded_meta.end(), {"--meta-group", "1"});
-    assert(capture(seeded_meta).first == 0);
+    auto seeded_collection = args;
+    seeded_collection.insert(seeded_collection.end(), {"--seed", std::string(64, 'd')});
+    assert(capture(seeded_collection).first == 0);
+    auto const collection_zero = last_entries;
+    seeded_collection.insert(seeded_collection.end(), {"-g", "1"});
+    assert(capture(seeded_collection).first == 0);
     for (std::size_t i = 0; i < last_entries.size(); ++i) {
-        assert(last_entries[i].group_id == meta_zero[i].group_id);
-        assert(last_entries[i].plot_id != meta_zero[i].plot_id);
-        assert(last_entries[i].out_name != meta_zero[i].out_name);
+        assert(last_entries[i].group_id == collection_zero[i].group_id);
+        assert(last_entries[i].plot_id != collection_zero[i].plot_id);
+        assert(last_entries[i].out_name != collection_zero[i].out_name);
     }
     auto const collection_entries = last_entries;
-    seeded_meta[seeded_meta.size() - 2] = "--collection";
-    seeded_meta.push_back("--resume");
-    assert(capture(seeded_meta).first == 0 && last_entries == collection_entries);
+    seeded_collection[seeded_collection.size() - 2] = "--collection";
+    seeded_collection.push_back("--resume");
+    assert(capture(seeded_collection).first == 0 && last_entries == collection_entries);
+    seeded_collection[seeded_collection.size() - 3] = "--meta-group";
+    assert(capture(seeded_collection).first == 1);
     // Grouped jobs retain membership in durable manifests, including one-member
     // jobs, so an old batch runner cannot silently treat them as ordinary jobs.
     auto grouped_entry = entry; grouped_entry.grouped = true; grouped_entry.group_members = 7;
@@ -553,11 +1081,21 @@ int main(int argc, char** argv)
     assert(grow_help_code == 0 && grow_help.find("always enabled") != std::string::npos);
     assert(grow_help.find("--paths-from") == std::string::npos && grow_help.find("--manifest") == std::string::npos);
     assert(grow_help.find("--farming-") == std::string::npos && grow_help.find("--extend") == std::string::npos);
-    put(config, "[fill]\nplan-only=true\njson=true\nmax-host-ram=\"512M\"\n");
+    for (auto const* section : {"fiil", "compute.jion", "compute.plotting.add-pools"}) {
+        put(config, std::string("[") + section + "]\nplan-only=true\n");
+        int const before = group_calls;
+        std::string errors;
+        assert(capture({"fill", dir.string(), "--config", config.string()}, &errors).first == 1);
+        assert(group_calls == before && errors.find(config.string()) != errors.npos &&
+               errors.find("unknown configuration section [" + std::string(section) + "]") != errors.npos);
+    }
+    put(config, "plan-only=true\n[fill]\njson=true\nmax-host-ram=\"512M\"\n");
     assert(cli({"fill", dir.string(), "--config", config.string(), "--devices", "cpu"}) == 0);
     assert(last_group_options.plan_only && last_group_options.json && last_group_options.backend == "cpu");
     assert(last_group_options.max_ram == 512ull * 1024 * 1024);
     assert(last_group_options.destination_temp == "on" && !last_group_options.destination_temp_set);
+    put(config, "[plan]\npool-local=off\n");
+    assert(cli({"plan", dir.string(), "--config", config.string()}) == 0 && !last_group_options.automatic_local_compute);
     put(config, "[fill]\nplan-only=true\nmax-host-ram=\"512M\"\ndestination-temp=\"off\"\n");
     assert(cli({"fill", dir.string(), "--config", config.string()}) == 0);
     assert(last_group_options.destination_temp == "off" && last_group_options.destination_temp_set);
@@ -740,9 +1278,15 @@ int main(int argc, char** argv)
     assert(last_group_options.group_auto && last_group_options.group_members_set && !last_group_options.group_members);
     assert(cli({"plan", "--config", config.string(), other.string()}) == 0 && !last_group_options.group_members_set);
     assert(cli({"plan", "--config", config.string(), other.string(), "-k", "18", "-s", "3", "--collection", "7"}) == 0);
-    assert(last_group_options.k_set && last_group_options.strength_set && last_group_options.meta_set);
+    assert(last_group_options.k_set && last_group_options.strength_set && last_group_options.collection_set);
     assert(cli({"plan", "--config", config.string(), other.string()}) == 0);
-    assert(!last_group_options.k_set && !last_group_options.strength_set && !last_group_options.meta_set);
+    assert(!last_group_options.k_set && !last_group_options.strength_set && !last_group_options.collection_set);
+    auto const collection_config = dir / "collection.conf";
+    put(collection_config, "[plan]\ncollection=255\n[fill]\ncollection=7\n");
+    assert(cli({"plan", "--config", collection_config.string(), other.string()}) == 0 && last_group_options.collection == 255);
+    assert(cli({"fill", "--config", collection_config.string(), other.string()}) == 0 && last_group_options.collection == 7);
+    assert(cli({"plan", "--config", collection_config.string(), other.string(), "-g", "0"}) == 0 && last_group_options.collection == 0);
+    assert(cli({"fill", "--config", config.string(), other.string(), "--meta-group", "7"}) != 0);
     auto const [status_help_code, status_help] = capture({"status", "--config", config.string(), "--help"});
     assert(status_help_code == 0 && status_help.find("--watch") != std::string::npos && status_help.find("--inspect") != std::string::npos);
     assert(status_help.find("--construction") == std::string::npos);
@@ -771,6 +1315,10 @@ int main(int argc, char** argv)
     auto const linked_status = dir / "linked-status.plan";
     std::filesystem::create_symlink(status_plan, linked_status);
     assert(cli({"status", "--config", config.string(), linked_status.string()}) != 0);
+    auto const ancestor = dir / "status-link";
+    std::filesystem::create_directory_symlink(dir / "physical" / "child", ancestor);
+    put(dir / "physical" / "status.plan", "ordinary-group-farming-preview-v5\n");
+    assert(cli({"status", "--config", config.string(), (ancestor / ".." / "status.plan").string()}) != 0);
     std::filesystem::remove(linked_status);
 #endif
     assert(cli({"status", "--config", config.string(), other.string(), third.string()}) != 0);
@@ -837,9 +1385,11 @@ int main(int argc, char** argv)
     put(config, "[plan]\nalternative=\"memory\"\nupgrade-job=false\n");
     assert(cli({"plan", "--config", config.string(), other.string(), "--alternative", "capacity"}) == 0);
     assert(last_group_options.farming_alternative == "capacity" && !last_group_options.upgrade_job);
-    put(config, "[resume]\npolicy-only=true\n");
-    assert(cli({"resume", "--config", config.string(), other.string()}) == 0 && last_group_options.policy_only);
-    assert(cli({"resume", "--config", config.string(), other.string(), "--no-policy-only"}) == 0 && !last_group_options.policy_only);
+    put(config, "[pause]\npolicy-only=true\n[drain]\npolicy-only=true\n[resume]\npolicy-only=true\n[retire]\npolicy-only=true\n");
+    for (auto const* action : {"pause", "drain", "resume", "retire"}) {
+        assert(cli({action, "--config", config.string(), other.string()}) == 0 && last_group_options.policy_only);
+        assert(cli({action, "--config", config.string(), other.string(), "--no-policy-only"}) == 0 && !last_group_options.policy_only);
+    }
     put(config, "[fill]\nplan-only=true\njson=true\nmax-host-ram=\"512M\"\n");
     assert(cli({"fill", "--config", config.string(), "-D", other.string()}) != 0);
     assert(cli({"fill", dir.string(), "--config", config.string(), "--no-plan-only", "--no-json"}) == 0);
@@ -858,8 +1408,18 @@ int main(int argc, char** argv)
     put(argfile, "--group-members 3\n--max-host-ram 768M\n");
     assert(cli({"plan", dir.string(), "--config", config.string(), "@" + argfile.string()}) == 0);
     assert(last_group_options.plan_only && last_group_options.group_members == 3 && last_group_options.max_ram == 768ull * 1024 * 1024);
+    auto const before_argfile_error = group_calls;
+    for (auto const& unreadable : {dir / "missing.args", dir}) {
+        assert(cli({"fill", dir.string(), "--config", config.string(), "--no-plan-only",
+                    "@" + argfile.string(), "@" + unreadable.string()}) == 1);
+    }
+    assert(group_calls == before_argfile_error);
+    put(argfile, "");
+    assert(cli({"plan", dir.string(), "--config", config.string(), "@" + argfile.string()}) == 0);
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "all"}) == 0);
-    assert(last_group_options.devices == "all" && last_group_options.backend == "cpu");
+    assert(last_group_options.devices == "all" && last_group_options.backend == "cpu" &&
+        last_group_options.compute_requested_backend == "auto");
+    assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "gpu", "--compute", "off"}) != 0);
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "cpu,cpu"}) == 0);
     assert(last_group_options.backend == "cpu");
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "all", "--backend", "gpu", "--device", "2"}) == 0);
@@ -870,9 +1430,41 @@ int main(int argc, char** argv)
     for (auto const* option : {"-d", "-M", "-j", "-t", "--paths-from", "--paths0-from", "--manifest", "--relocate", "--discover-drives", "--leave-free", "--destination"})
         assert(cli({"plan", dir.string(), "--config", config.string(), option}) != 0);
     assert(group_calls == before_missing_value);
-    put(config, "[compute.worker]\nhost-bytes=\"1000000000\"\n");
-    assert(cli({"compute", "worker", "--config", config.string(), "--host-bytes", "2000000000"}) == 0);
-    assert((last_compute == std::vector<std::string>{"worker", "--host-bytes", "1000000000", "--host-bytes", "2000000000"}));
+    put(config, "[compute.join]\noffer-ram=\"1000000000\"\n");
+    assert(cli({"compute", "join", "--config", config.string(), "--offer-ram", "2000000000"}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--offer-ram", "1000000000", "--offer-ram", "2000000000"}));
+    put(config, "[compute.join]\nbackground=true\n");
+    assert(cli({"compute", "join", "--config", config.string(), "--no-background"}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--background", "--no-background"}));
+    put(config, "pool=0000aaaa\n[defaults]\npool=1111aaaa\n[compute]\npool=aaaabbbb\n"
+                "[compute.plotting]\npool=2222cccc\n[compute.plotting.remove-pool]\npool=bbbbcccc\n");
+    assert(cli({"compute", "plotting", "remove-pool", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "remove-pool", "--pool", "bbbbcccc"}));
+    put(argfile, "--pool dddd0000");
+    assert(cli({"compute", "plotting", "remove-pool", "@" + argfile.string(), "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "remove-pool", "--pool", "dddd0000"}));
+    put(config, "broker=[::1]:18444\n");
+    assert(cli({"compute", "join", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--broker", "[::1]:18444"}));
+    assert(cli({"compute", "join", "--tui", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--tui"}));
+    put(config, "[compute.plotting.add-pool]\nno-tui=false\n");
+    assert(cli({"compute", "plotting", "add-pool", "--broker", "127.0.0.1:18444", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "add-pool", "--broker", "127.0.0.1:18444"}));
+    put(config, "[compute]\npool=aaaabbbb\n");
+    for (auto command : {"configure", "status"}) {
+        assert(cli({"compute", command, "--broker", "127.0.0.1:18444", "--config", config.string()}) == 0);
+        assert((last_compute == std::vector<std::string>{command, "--pool", "aaaabbbb", "--broker", "127.0.0.1:18444"}));
+    }
+    put(config, "[compute.plotting.add-pool]\njoin-policy=\"approve\"\n");
+    assert(cli({"compute", "plotting", "add-pool", "abcd", "--config", config.string(), "--join-policy", "open"}) == 0);
+    assert((last_compute == std::vector<std::string>{"plotting", "add-pool", "abcd", "--join-policy", "approve", "--join-policy", "open"}));
+    put(config, "[compute.join]\ndirectory=C:\\pools\\node[1]\ninvitation=\"My pool #1\"\n");
+    assert(cli({"compute", "join", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--directory", "C:\\pools\\node[1]", "--invitation", "My pool #1"}));
+    put(config, "[defaults]\nquiet=true\n[compute.worker]\nrole=\"broker\"\n[fiil]\nplan-only=true\n");
+    assert(cli({"compute", "worker", "--directory", dir.string(), "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"worker", "--directory", dir.string()}));
     put(config, "");
     for (auto const* command : {"members", "revoke", "renew-request", "renew-sign", "renew-import",
                                "policy-export", "policy-import", "status", "pause", "drain", "resume", "service"}) {

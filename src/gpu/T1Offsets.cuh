@@ -1,16 +1,5 @@
-// T1Offsets.cuh — backend-dispatched wrapper for compute_bucket_offsets.
-//
-// One-thread-per-bucket binary search that emits offsets[num_buckets+1]
-// for T1's sorted XsCandidateGpu stream. Two implementations live in
-// sibling TUs and are selected at configure time:
-//
-//   XCHPLOT2_BACKEND=cuda  →  T1OffsetsCuda.cu  (default; existing __global__)
-//   XCHPLOT2_BACKEND=sycl  →  T1OffsetsSycl.cpp (AdaptiveCpp parallel_for)
-//
-// The CUDA stream parameter is honoured by both: the CUDA path launches
-// directly on it; the SYCL path syncs the stream before its own launch
-// and waits for the SYCL queue to complete before returning, so the
-// caller can chain subsequent CUDA work on `stream` unchanged.
+// Bucket offsets and matching for T1's sorted XsCandidateGpu stream.
+// T1OffsetsSycl.cpp runs the kernels on the caller's SYCL queue.
 
 #pragma once
 
@@ -19,11 +8,6 @@
 
 #include <cstdint>
 
-// Forward-declare cudaStream_t instead of including <cuda_runtime.h>, so the
-// SYCL backend implementation (compiled by acpp/clang in non-CUDA mode) can
-// include this header without dragging in nvcc-only intrinsics from the
-// transitive AesGpu.cuh chain. CUDA-side TUs include <cuda_runtime.h>
-// themselves; the typedef redeclaration to the same type is permitted.
 #include "gpu/CudaHalfShim.hpp"
 #include <sycl/sycl.hpp>
 
@@ -59,9 +43,8 @@ void launch_compute_fine_bucket_offsets(
 //
 // Grid arrangement (CUDA): grid.y = bucket_end - bucket_begin,
 // grid.x slices L; the SYCL path uses an analogous 2D nd_range.
-// l_count_max is the per-section L upper bound used to size grid.x
-// without a host fence on the actual L count — excess threads
-// early-exit on `l >= l_end`.
+// left_group offsets grid.x within the L section. Over-launched threads
+// early-exit on `l >= l_end` without a host fence on the actual L count.
 //
 // Across multiple calls sharing the same d_out_meta / d_out_mi /
 // d_out_count, results append via the atomic counter — same pattern
@@ -87,7 +70,8 @@ void launch_t1_match_all_buckets(
     uint32_t* d_out_mi,
     uint64_t* d_out_count,
     uint64_t out_capacity,
-    uint64_t l_count_max,
+    uint32_t left_group,
+    uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
     sycl::queue& q);

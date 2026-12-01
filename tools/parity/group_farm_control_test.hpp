@@ -45,6 +45,8 @@ inline void idle_control_wakeup(fs::path const& parent)
     args.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
     Keys keys(args); auto job = farming_arguments(args); auto planned = farming_run(args, &keys, job);
     check(planned->feasible(), "idle control fixture lacks a feasible saved policy");
+    auto const first_path = planned->path(0, 0, planned->identity(keys, 0, 0));
+    auto const second_path = planned->path(0, 1, planned->identity(keys, 0, 1));
     save(planned->state); planned.reset(); fs::rename(right, offline); fs::create_directory(right);
     args.plan_only = false; args.destinations.clear();
     auto const child = ::fork(); check(child >= 0, "cannot fork idle control coordinator");
@@ -78,7 +80,7 @@ inline void idle_control_wakeup(fs::path const& parent)
             observe_farming_owner(metadata, state, 0, args.max_ram).status == "stopped";
     };
     wait_for(stopped, "automatic coordinator did not enter its missing-peer idle wait");
-    auto const first = stream_state::stamp(group_path(left, 0)), second = stream_state::stamp(group_path(left, 1));
+    auto const first = stream_state::stamp(first_path), second = stream_state::stamp(second_path);
     auto const original = bytes(metadata.path / "grow-farm.plan");
     for (auto const* action : {"pause", "resume"})
     {
@@ -141,7 +143,7 @@ inline void idle_control_wakeup(fs::path const& parent)
     auto const retired = load_farming_state(metadata.path / "grow-farm.plan", args.max_ram);
     check(farming_member_count(retired) == 1 && !farming_member(retired.directories[1]) && fs::is_empty(right) &&
         bytes(farming_metadata_path(offline, "grow-farm.plan", false)) == offline_plan &&
-        stream_state::stamp(group_path(left, 0)) == first && stream_state::stamp(group_path(left, 1)) == second,
+        stream_state::stamp(first_path) == first && stream_state::stamp(second_path) == second,
         "idle recovery rewrote completed payloads, missing metadata or a replacement mountpoint");
 }
 inline void run(fs::path const& parent)

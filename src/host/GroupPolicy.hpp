@@ -333,7 +333,7 @@ struct ConstructionHistory : ConstructionSamples
 struct ConstructionContext
 {
     std::vector<std::string> drives;
-    uint8_t k = 0, strength = 0, meta_group = 0;
+    uint8_t k = 0, strength = 0, collection = 0;
     size_t memo_bytes = 0;
     uint64_t max_ram = 0, window = 0, checkpoint = 0, codec = 0;
     unsigned workers = 0;
@@ -342,7 +342,7 @@ struct ConstructionContext
     bool operator==(ConstructionContext const&) const = default;
     auto execution_key() const
     {
-        return std::tie(drives, scratch_drives, k, strength, meta_group, memo_bytes, max_ram, window,
+        return std::tie(drives, scratch_drives, k, strength, collection, memo_bytes, max_ram, window,
             checkpoint, codec, compact, io_overlap, release_cache);
     }
 };

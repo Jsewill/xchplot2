@@ -1,6 +1,8 @@
 build/
 build-*/
 *.plot2
+*.gplot
+__pycache__/
 # Saved jobs contain private plot keys, including interrupted temporary files.
 xchplot2-job-*.tsv*
 

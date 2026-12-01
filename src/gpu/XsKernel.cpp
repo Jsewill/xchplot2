@@ -9,6 +9,7 @@
 // d_temp_storage == nullptr the function only writes the required
 // *temp_bytes and returns without launching anything.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "gpu/AesHashGpu.cuh"
 #include "gpu/Sort.cuh"
 #include "gpu/XsKernel.cuh"
@@ -137,12 +138,9 @@ void launch_construct_xs_profiled(
     // Sub-phase wall-time breakdown — useful when GpuPipeline's outer
     // "Xs gen+sort" phase dominates total wall (notably on the SYCL/HIP
     // backend, where the Xs phase has been observed at ~40% on RDNA2 vs
-    // ~6% on NVIDIA). Gated on POS2GPU_PHASE_TIMING=1 so the q.wait()s
+    // ~6% on NVIDIA). Gated on --phase-timing on so the q.wait()s
     // don't perturb production runs.
-    bool const xs_timing = [] {
-        char const* v = std::getenv("POS2GPU_PHASE_TIMING");
-        return v && v[0] == '1';
-    }();
+    bool const xs_timing = pos2gpu::plot_runtime_options().phase_timing;
     using xs_clock = std::chrono::steady_clock;
     auto xs_now = [&] { return xs_clock::now(); };
     auto xs_elapsed_ms = [&](xs_clock::time_point t0) {

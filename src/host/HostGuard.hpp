@@ -10,7 +10,7 @@
 // match staging its tile as two USM copies and waiting only the second on
 // an out-of-order queue; losing the R half made a whole pass match exactly
 // zero pairs, and the compounding 15/16 -> (15/16)^2 -> (15/16)^4 through
-// T1/T2/T3 is precisely the 78%. POS2GPU_T1_DROP_R reproduced it
+// T1/T2/T3 is precisely the 78%. Dropping the right bucket in a test reproduced it
 // byte-for-byte, which is proof rather than inference. Fixed, with an
 // always-on zero-yield guard behind it.
 //
@@ -36,8 +36,7 @@
 // stopped firing is indistinguishable from a healthy tree.
 //
 // USAGE
-//   XCHPLOT2_HOST_GUARD=1    enable, 1 MiB redzone either side
-//   XCHPLOT2_HOST_GUARD=<N>  enable, N MiB either side
+//   --host-guard on enables a 1 MiB guard on each side.
 // Disabled (the default) every entry point below compiles to a branch on
 // one bool and the allocation is byte-for-byte what it was before.
 //
@@ -48,6 +47,7 @@
 
 #pragma once
 
+#include "host/PlotRuntimeOptions.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -138,12 +138,7 @@ private:
 
     HostGuard()
     {
-        char const* v = std::getenv("XCHPLOT2_HOST_GUARD");
-        if (!v || !v[0] || v[0] == '0') return;
-        unsigned long mib = std::strtoul(v, nullptr, 10);
-        if (mib == 0) mib = 1;              // "XCHPLOT2_HOST_GUARD=1" / "=on"
-        if (mib > 64) mib = 64;
-        pad_ = size_t(mib) << 20;           // page-multiple: keeps USM alignment
+        if (pos2gpu::plot_runtime_options().host_guard) pad_ = size_t(1) << 20;
     }
 
     // Distinct 64-bit word per (allocation, side, offset). A neighbouring

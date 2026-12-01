@@ -1,9 +1,12 @@
 // Same-file construction of ordinary upstream v2 groups. The temporary redo
 // workspace is part of the destination file and is removed before publication.
 #pragma once
+#include "host/PlotParameters.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupCodec.hpp"
 #include "host/GroupCheckpointPolicy.hpp"
 #include "host/GroupFile.hpp"
+#include "host/FileReservation.hpp"
 #include "host/GroupPublication.hpp"
 #include "host/GroupConstructionIdentity.hpp"
 #include "pos2_keygen.h"
@@ -18,11 +21,13 @@
 #include <iostream>
 #include <optional>
 #include <syncstream>
+#include <system_error>
 #ifdef __linux__
 #include <sys/ioctl.h>
 #include <linux/falloc.h>
 #include <linux/fiemap.h>
 #include <linux/fs.h>
+#include <linux/magic.h>
 #include <sys/vfs.h>
 #endif
 
@@ -139,6 +144,9 @@ struct ConstructionInspectionLimits
     uint64_t memory_bytes = 0;
     std::chrono::steady_clock::time_point deadline{};
     std::function<bool()> cancelled;
+    // Recovery reviews also validate the proposed writer's resources. Status
+    // and inventory only need the memory actually used to inspect saved data.
+    bool assess_recovery = true;
     void check(uint64_t retained_bytes = 0) const
     {
         require(retained_bytes <= memory_bytes, "construction inspection exceeds its memory grant");
@@ -224,8 +232,7 @@ public:
     };
     static bool enabled()
     {
-        static bool const value = [] { auto p = std::getenv("POS2GPU_PHASE_TIMING"); return p && p[0] == '1'; }();
-        return value;
+        return pos2gpu::plot_runtime_options().phase_timing;
     }
     static uint64_t now() { return enabled() ? WorkProgress::now() : 0; }
     explicit ConstructionTiming(Stats const* stats = nullptr) : begin_(now()), stats_(stats)
@@ -360,6 +367,7 @@ public:
     template <typename Receive>
     std::optional<AppendResult> append_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
     Result resume(Members members, MemberBatchHash const* hash = nullptr);
+    int& publication_handle() { return fd_; }
     void confirm_identity();
     Stats const& stats() const { return stats_; }
     // Set between operations. Backward rewriting reports the first durably
@@ -590,6 +598,63 @@ inline uint64_t grow_add(uint64_t a, uint64_t b)
     require(b <= uint64_t(INT64_MAX) && a <= uint64_t(INT64_MAX) - b, "group file offset overflow");
     return a + b;
 }
+#ifdef __linux__
+inline bool extent_map_unavailable(int error)
+{ return error == EINVAL || error == EOPNOTSUPP || error == ENOTTY || error == ENOSYS; }
+
+inline uint32_t growth_filesystem(int fd)
+{
+    struct statfs fs{};
+    if (::fstatfs(fd, &fs)) throw std::system_error(errno, std::generic_category(), "cannot inspect construction filesystem");
+    return uint32_t(fs.f_type);
+}
+inline bool filesystem_can_share_extents(uint32_t type)
+{ return type != MSDOS_SUPER_MAGIC && type != file_io::exfat_magic; }
+
+inline bool growth_needs_cow_headroom(int fd)
+{
+    auto const type = growth_filesystem(fd);
+    if (type == BTRFS_SUPER_MAGIC) return true;
+    if (!filesystem_can_share_extents(type)) return false;
+    // Reopened journals also need overwrite headroom on shares that conceal
+    // the backing filesystem. A zero-count query asks for the extent count.
+    struct fiemap query{};
+    query.fm_length = 1; query.fm_flags = FIEMAP_FLAG_SYNC;
+    if (!::ioctl(fd, FS_IOC_FIEMAP, &query)) return false;
+    int const error = errno;
+    if (!extent_map_unavailable(error)) throw std::system_error(error, std::generic_category(), "cannot inspect construction extent sharing");
+    return true;
+}
+
+// Keep rejecting extents positively identified as shared. When the mapping
+// API is unavailable, return the complete prefix that might need a CoW copy.
+inline uint64_t possible_shared_prefix(int fd, uint64_t bytes, char const* shared, char const* unavailable)
+{
+    alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
+    for (uint64_t position = 0; position < bytes;)
+    {
+        data.fill(0);
+        auto* map = reinterpret_cast<struct fiemap*>(data.data());
+        map->fm_start = position; map->fm_length = bytes - position;
+        map->fm_flags = FIEMAP_FLAG_SYNC; map->fm_extent_count = 64;
+        if (::ioctl(fd, FS_IOC_FIEMAP, map))
+        {
+            int const error = errno;
+            if (!extent_map_unavailable(error)) throw std::system_error(error, std::generic_category(), unavailable);
+            return filesystem_can_share_extents(growth_filesystem(fd)) ? bytes : 0;
+        }
+        if (!map->fm_mapped_extents) break;
+        auto const* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
+        for (uint32_t i = 0; i < map->fm_mapped_extents; ++i)
+            require(!(extents[i].fe_flags & FIEMAP_EXTENT_SHARED), shared);
+        auto const& last = extents[map->fm_mapped_extents - 1];
+        uint64_t const next = grow_add(last.fe_logical, last.fe_length);
+        require(next > position, "invalid construction extent map"); position = next;
+        if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
+    }
+    return 0;
+}
+#endif
 inline std::array<uint8_t, 32> construction_digest(ConstructionInspection const& inspected,
     std::array<uint8_t, 32> const& checkpoint, std::string_view protocol)
 {
@@ -710,9 +775,7 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
         record_alignment_ = std::max({uint64_t(record_bytes), uint64_t(info.st_blksize),
             uint64_t(allocation.f_bsize), uint64_t(allocation.f_frsize), uint64_t(page_size)});
 #ifdef __linux__
-        struct statfs filesystem{};
-        require(::fstatfs(fd_, &filesystem) == 0, "cannot inspect target filesystem");
-        cow_filesystem_ = unsigned(filesystem.f_type) == 0x9123683eu;
+        cow_filesystem_ = growth_needs_cow_headroom(fd_);
 #endif
         discover(allow_resume, initial);
     }
@@ -751,7 +814,8 @@ inline Engine::Engine(std::string path, Config config, ReadOnly, ConstructionIns
     limits.check(65536);
     require(config_.window_bytes && config_.window_bytes <= SIZE_MAX && config_.codec_bytes && config_.checkpoint_bytes &&
         config_.workers && config_.capacity_bytes <= uint64_t(INT64_MAX), "invalid growth budget");
-    require(config_.codec_bytes >= ChunkCodec::estimate_base(), "codec budget cannot hold one worker");
+    if (limits.assess_recovery)
+        require(config_.codec_bytes >= ChunkCodec::estimate_base(), "codec budget cannot hold one worker");
     fd_ = publication::open(path_.c_str(), file_io::read_only | file_io::close_on_exec | file_io::no_follow);
     require(fd_ >= 0, "cannot inspect growth target: " + path_);
     try
@@ -764,8 +828,9 @@ inline Engine::Engine(std::string path, Config config, ReadOnly, ConstructionIns
         record_alignment_ = std::max({uint64_t(record_bytes), uint64_t(info.st_blksize),
             uint64_t(allocation.f_bsize), uint64_t(allocation.f_frsize), uint64_t(page)});
         discover(true, initial, &authority);
-        require(!record_ || record_->largest_chunk <= config_.window_bytes,
-            "saved growth chunks exceed the current window grant; restore a compatible window before recovery");
+        if (limits.assess_recovery)
+            require(!record_ || record_->largest_chunk <= config_.window_bytes,
+                "saved growth chunks exceed the current window grant; restore a compatible window before recovery");
         require(before.bytes <= config_.capacity_bytes && identity_.bytes <= config_.capacity_bytes,
             "saved growth workspace exceeds capacity");
         require(construction_stamp(fd_, path_) == before, "growth target changed during inspection");
@@ -783,9 +848,10 @@ inline ConstructionInspection Engine::inspect(std::string const& path, Config co
         engine.record_->format == 1, checkpoint_compatibility());
     result.can_append = !engine.identity_.pending;
     result.inspection_memory_bytes = inspection_memory_bytes(result.identity.header.k);
-    result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config,
-        uint16_t(result.identity.target_members - result.identity.old_members), 0,
-        uint16_t(result.identity.target_members - result.identity.old_members));
+    if (limits.assess_recovery)
+        result.recovery_memory_bytes = memory_bytes(result.identity.header.k, config,
+            uint16_t(result.identity.target_members - result.identity.old_members), 0,
+            uint16_t(result.identity.target_members - result.identity.old_members));
     result.authority_digest = construction_digest(result, authority, "ordinary");
     require(construction_stamp(engine.fd_, path) == result.target, "growth target changed during inspection"); return result;
 }
@@ -1047,11 +1113,11 @@ inline void Engine::discover(bool allow_resume, std::optional<Identity> const& i
     static_assert(sizeof(Record) + sizeof(ConstructionCompatibility) <= record_bytes - 32);
     auto valid_header = [&](Header const& header)
     {
-        require(header.magic == PlotGroupFile::MAGIC && header.k >= 18 && header.k <= 28 &&
-            !(header.k & 1) && header.strength >= 2 && header.strength <= 63,
+        require(header.magic == PlotGroupFile::MAGIC && pos2gpu::supported_plot_parameters(header.k, header.strength),
             "invalid ordinary upstream group identity");
         if (inspection_limits_) inspection_limits_->check(inspection_memory_bytes(header.k));
-        require(memory_bytes(header.k, config_, 0) <= config_.memory_limit_bytes,
+        if (!inspection_limits_ || inspection_limits_->assess_recovery)
+            require(memory_bytes(header.k, config_, 0) <= config_.memory_limit_bytes,
                 "group index/windows/codec exceed the memory budget");
     };
     if (bytes >= grow_add(record_alignment_, record_bytes))
@@ -1097,7 +1163,8 @@ inline void Engine::discover(bool allow_resume, std::optional<Identity> const& i
         // Discovery has no incoming payload yet. Charge every pending task
         // descriptor and recovery buffer; exact storage admission follows in
         // prepare_members before allocating boundaries or replaying mutations.
-        require(memory_bytes(saved.target.k, config_, pending_members, 0, pending_members) <=
+        if (!inspection_limits_ || inspection_limits_->assess_recovery)
+            require(memory_bytes(saved.target.k, config_, pending_members, 0, pending_members) <=
                 config_.memory_limit_bytes, "saved batch metadata exceeds memory budget");
         require(saved.original.version == PlotGroupFile::FORMAT_VERSION &&
             saved.target.version == PlotGroupFile::FORMAT_VERSION &&
@@ -1623,38 +1690,18 @@ inline uint64_t Engine::preallocate(uint64_t end, uint64_t minimum)
     uint64_t const original = file_bytes();
     require(minimum >= original && end >= minimum && end <= config_.capacity_bytes, "construction exceeds capacity");
 #ifdef __linux__
-    // Shared old extents can need an entire extra copy during overwrite. Refuse
-    // them before touching file bytes; callers can explicitly unshare first.
-    if (original)
+    uint64_t const shared = possible_shared_prefix(fd_, original,
+        "shared/reflinked target extents require explicit unsharing before growth", "cannot inspect existing file sharing before growth");
+    if (shared)
     {
-        alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> storage{};
-        uint64_t position = 0;
-        while (position < original)
-        {
-            storage.fill(0);
-            auto* map = reinterpret_cast<struct fiemap*>(storage.data());
-            map->fm_start = position;
-            map->fm_length = original - position;
-            map->fm_flags = FIEMAP_FLAG_SYNC;
-            map->fm_extent_count = 64;
-            int const status = ::ioctl(fd_, FS_IOC_FIEMAP, map);
-            if (status != 0)
-            {
-                require(!cow_filesystem_ && (errno == EOPNOTSUPP || errno == ENOTTY || errno == ENOSYS),
-                        "cannot inspect existing file sharing before growth");
-                break;
-            }
-            if (!map->fm_mapped_extents) break;
-            auto const* extents = reinterpret_cast<struct fiemap_extent*>(storage.data() + sizeof(struct fiemap));
-            for (uint32_t i = 0; i < map->fm_mapped_extents; ++i)
-                require(!(extents[i].fe_flags & FIEMAP_EXTENT_SHARED),
-                        "shared/reflinked target extents require explicit unsharing before growth");
-            auto const& last = extents[map->fm_mapped_extents - 1];
-            uint64_t const next = grow_add(last.fe_logical, last.fe_length);
-            require(next > position, "invalid filesystem extent map");
-            position = next;
-            if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
-        }
+        cow_filesystem_ = true; end = minimum;
+        file_io::Space space{};
+        require(!file_io::space_fd(fd_, &space) && space.f_frsize, "cannot inspect copy-on-write working space");
+        uint64_t const window = std::min(config_.window_bytes, end);
+        uint64_t const needed = grow_add(grow_add(end - original, shared),
+            grow_add(grow_add(window, window), grow_add(record_alignment_, record_alignment_)));
+        require(needed / space.f_frsize + (needed % space.f_frsize != 0) <= space.f_bavail,
+            "filesystem cannot report extent sharing. Free space for a copy of the existing group and its recovery workspace");
     }
 #endif
 #if defined(__linux__) || defined(_WIN32)
@@ -1663,6 +1710,30 @@ inline uint64_t Engine::preallocate(uint64_t end, uint64_t minimum)
         int status;
         do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(end)); }
         while (status && errno == EINTR);
+        if (status && pos2gpu::unsupported_reservation(errno))
+        {
+            // Fresh targets have a durable bootstrap. Existing groups can
+            // recover an unfinished extension from their untouched ordinary index.
+            end = minimum;
+            try
+            {
+                require(pos2gpu::reserve_private_file(fd_, end, [&](uint64_t offset, auto data, size_t bytes) {
+                    config_.check_running();
+                    write_at(offset, {data, bytes});
+                }), "cannot confirm physical workspace for incremental growth. Select a destination that supports reserving disk blocks");
+            }
+            catch (...)
+            {
+                if (file_bytes() > original)
+                {
+                    require(!file_io::resize_file(fd_, file_io::Offset(original)),
+                        "could not trim the incomplete allocation. Retain the group and resume it on this filesystem");
+                    sync();
+                }
+                throw;
+            }
+            status = 0;
+        }
         if (status && errno == ENOSPC && minimum < end)
         {
             // An opportunistic larger journal must not reject an exact fit.
@@ -1671,13 +1742,21 @@ inline uint64_t Engine::preallocate(uint64_t end, uint64_t minimum)
             do { status = file_io::allocate_file(fd_, file_io::punch_hole | file_io::keep_size,
                                       file_io::Offset(original), file_io::Offset(end - original)); }
             while (status && errno == EINTR);
-            require(status == 0, "cannot release optional redo allocation; original bytes are intact");
+            if (status && pos2gpu::unsupported_reservation(errno))
+            {
+                // A true shrink releases speculative extents past EOF on
+                // filesystems without hole punching. Only the recoverable
+                // tail changes, even if the process stops between these calls.
+                status = file_io::resize_file(fd_, file_io::Offset(original + 1));
+                if (!status) status = file_io::resize_file(fd_, file_io::Offset(original));
+            }
+            require(status == 0, "cannot release the optional redo allocation. Free disk space or retry with a smaller --checkpoint-bytes value");
             end = minimum;
             do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(end)); }
             while (status && errno == EINTR);
         }
         require(status == 0, "physical allocation preflight failed without changing original bytes: " +
-            std::string(std::strerror(errno)) + "; a filesystem supporting fallocate is required");
+            std::string(std::strerror(errno)));
         sync();
     }
 #else
@@ -1800,13 +1879,7 @@ inline void Engine::initialize_prepared(Plan& plan)
         write_at(0, {reinterpret_cast<uint8_t const*>(&marker), sizeof(marker)});
         write_at(sizeof(Header), identity_.memo);
         sync();
-        auto parent = file_io::native_path(path_).parent_path();
-        if (parent.empty()) parent = ".";
-        int const directory = file_io::open_file(parent.c_str(), file_io::read_only | file_io::close_on_exec | file_io::directory);
-        require(directory >= 0, "cannot open construction parent directory");
-        int const result = file_io::flush(directory);
-        file_io::close_file(directory);
-        require(result == 0, "cannot sync construction parent directory");
+        file_io::sync_directory(file_io::native_path(publication::path(path_)).parent_path(), "construction parent directory", 0);
         grow_failpoint("bootstrap");
     }
     plan.peak_file_bytes = preallocate(plan.peak_file_bytes,

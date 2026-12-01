@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu/SyclAllocation.hpp"
 #include "host/GpuCleanup.hpp"
 
 #include <sycl/sycl.hpp>
@@ -155,20 +156,30 @@ inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q,
     free_twophase_scratch(s, q);
     s.cap = cand_cap; // Also sizes partial allocations if the driver fails during cleanup.
     try {
-        s.d_cand_l     = sycl::malloc_device<uint32_t>(cand_cap, q);
-        s.d_cand_r     = sycl::malloc_device<uint32_t>(cand_cap, q);
-        s.d_cand_count = sycl::malloc_device<uint64_t>(1, q);
-        s.d_overflow   = sycl::malloc_device<uint32_t>(1, q);
-    } catch (sycl::exception const&) {
-        // Handled by the null check below — AdaptiveCpp returns nullptr on an
-        // OOM, but throws for other allocation errors.
+        if (try_device_allocation(q, [&] {
+            s.d_cand_l = sycl::malloc_device<uint32_t>(cand_cap, q);
+            if (!s.d_cand_l) return false;
+            s.d_cand_r = sycl::malloc_device<uint32_t>(cand_cap, q);
+            if (!s.d_cand_r) return false;
+            s.d_cand_count = sycl::malloc_device<uint64_t>(1, q);
+            if (!s.d_cand_count) return false;
+            s.d_overflow = sycl::malloc_device<uint32_t>(1, q);
+            return s.d_overflow != nullptr;
+        })) {
+            s.bytes = want;
+            return &s;
+        }
+    } catch (...) {
+        try { free_twophase_scratch(s, q, true); }
+        catch (std::exception const& e) { record_async_error(e.what()); }
+        throw;
     }
-    if (!s.d_cand_l || !s.d_cand_r || !s.d_cand_count || !s.d_overflow) {
-        free_twophase_scratch(s, q, true);
-        return nullptr;
-    }
-    s.bytes = want;
-    return &s;
+    free_twophase_scratch(s, q, true);
+    // A failed native free can also report asynchronously. The fused path
+    // can proceed only if the partial allocations were released cleanly.
+    deliver_async_errors(q);
+    check_gpu_output();
+    return nullptr;
 }
 
 // Bytes the two-phase scratch currently holds on this queue. The bench VRAM

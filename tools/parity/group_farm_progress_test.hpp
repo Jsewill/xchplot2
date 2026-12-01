@@ -9,6 +9,15 @@ using namespace group_grow;
 using grow_controller_test::DirectoryLock;
 using grow_controller_test::mib;
 namespace fs = std::filesystem;
+#ifdef GROW_TEST_WRAP_PWRITE
+struct ProgressSpace
+{
+    fs::path path;
+    uint64_t before = 0, staged = 0;
+    unsigned observations = 0;
+};
+inline thread_local ProgressSpace progress_space;
+#endif
 inline void check(bool value, char const* message) { require(value, message); }
 template<class Function> inline void rejects(Function action, char const* message)
 {
@@ -29,7 +38,7 @@ inline FarmingState fixture(fs::path const& root)
         directory.directory_identity = farming_directory_identity(path); directory.capacity_bytes = 32 * mib;
         directory.storage.capacity_bytes = directory.capacity_bytes; directory.storage.known_device = true;
         directory.resource = directory.identity_resource = state.directories.size(); directory.identity_resources = 2;
-        directory.layout.schedule = directory.resource; directory.layout.meta_slots = 256;
+        directory.layout.schedule = directory.resource; directory.layout.collection_slots = 256;
         directory.layout.files = 3; directory.layout.group_members = 2; directory.layout.total_members = 6;
         directory.layout.fixed_members = true; directory.extents = {2, 2, 2};
         state.directories.push_back(std::move(directory));
@@ -189,13 +198,33 @@ inline void run(fs::path const& parent)
     headroom_state.directories[0].directory = file_io::path_text(headroom_path);
     headroom_state.directories[0].directory_identity = farming_directory_identity(headroom_path);
     DirectoryLock headroom_lock(headroom_path); FarmingMetadataDirectory headroom_metadata(headroom_path, false); headroom_metadata.create();
-    file_io::Space free{}; check(!file_io::space_path(headroom_path, &free), "cannot inspect progress headroom fixture");
-    headroom_state.headroom = uint64_t(free.f_bavail) * uint64_t(free.f_frsize);
+    // Free blocks can increase between sampling a live volume and staging
+    // the journal. Control the writer's two observations on this path only.
+#ifdef GROW_TEST_WRAP_PWRITE
+    file_io::Space free{};
+    check(!file_io::space_path(headroom_metadata.path, &free) && free.f_frsize, "cannot inspect progress headroom fixture");
+    headroom_state.headroom = free.f_frsize;
+    progress_space = {headroom_metadata.path, 1, 1};
+#else
+    headroom_state.headroom = UINT64_MAX;
+#endif
     auto no_space = capture_farming_progress(headroom_state, 0);
-    rejects([&] { save_farming_progress(headroom_metadata, no_space, memory); },
-        "local journal publication consumed declared filesystem headroom");
-    check(!load_farming_progress(headroom_metadata, memory) && !farming_progress_allocation(headroom_metadata),
-        "headroom rejection left a published or staged local journal");
+    auto refuse = [&](char const* diagnostic) {
+        std::string error;
+        try { save_farming_progress(headroom_metadata, no_space, memory); }
+        catch (std::runtime_error const& failure) { error = failure.what(); }
+        check(error.find(diagnostic) != error.npos, "local journal publication ignored its filesystem headroom boundary");
+        check(!load_farming_progress(headroom_metadata, memory) && !farming_progress_allocation(headroom_metadata),
+            "headroom rejection left a published or staged local journal");
+    };
+    refuse("bytes of declared headroom");
+#ifdef GROW_TEST_WRAP_PWRITE
+    check(progress_space.observations == 1, "headroom rejection staged a local journal");
+    progress_space = {headroom_metadata.path, 65536, 0};
+    refuse("staged farming progress consumed declared filesystem headroom");
+    check(progress_space.observations == 2, "staged local progress missed a free space observation");
+    progress_space = {};
+#endif
     headroom_state.headroom = 0;
     auto with_space = capture_farming_progress(headroom_state, 0);
     auto admitted = save_farming_progress(headroom_metadata, with_space, memory);

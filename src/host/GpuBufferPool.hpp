@@ -47,13 +47,17 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace pos2gpu {
+
+std::string fmt_alloc_bytes(size_t bytes);
 
 // Typed exception for the "pool sizing exceeds available device VRAM"
 // case. Callers that want to fall back to the streaming pipeline when
@@ -190,7 +194,7 @@ private:
 // Free + allocatable device memory at call time. An unavailable or invalid
 // driver reading fails admission. Integrated Intel readings use measured
 // host free memory, bounded by physical host RAM and the runtime's allocation
-// cap. POS2GPU_MAX_VRAM_MB caps both fields when set.
+// cap. --max-vram caps both fields when set.
 struct DeviceMemInfo {
     size_t free_bytes  = 0;
     size_t total_bytes = 0;
@@ -204,23 +208,27 @@ DeviceMemInfo query_device_memory();
 // wasteful and self-defeating when the thing being measured is VRAM. This is
 // the probe the VRAM watchdog polls with.
 //
-// Returns false when no driver-level query is available (non-CUDA build or
-// host), leaving the caller to skip the measurement rather than report a
-// fabricated one.
+// CPU admission reads available host RAM. A physical-space sample is
+// available only for a GPU with a verified dedicated-memory counter.
 //
 // `physical_space` selects which number the Level Zero path reports. Default
 // (false) is the ALLOCATABLE space — free clamped to what the runtime will
 // actually hand out — which is what an admission decision needs. Pass true for
 // DELTAS: sysman measures against physical memory, the clamp saturates at the
 // top, and a difference taken from an idle baseline therefore under-reports.
-// The VRAM watchdog passes true to avoid that clamping distortion. Integrated
-// Intel GPUs return false for this mode: whole-host memory pressure cannot
-// establish a dedicated GPU allocation peak. No effect on CUDA/HIP, where
-// the driver already reports in one space.
+// The VRAM watchdog passes true to avoid that clamping distortion.
 bool device_memory_probe(int device_ordinal,
                          size_t& free_bytes,
                          size_t& total_bytes,
                          bool    physical_space = false);
+
+// Match OpenCL adapters to a native counter using their driver-supplied identity.
+bool intel_pci_memory(std::string const& pci, size_t cap, bool unified, bool physical,
+                      size_t& free, size_t& total);
+#ifdef XCHPLOT2_DXCORE_MEMORY
+bool windows_opencl_memory(std::array<uint8_t, 8> const& luid, unsigned mask, size_t cap,
+                           bool unified, bool physical, size_t resident, size_t& free, size_t& total);
+#endif
 
 // Current allocatable worker headroom, including its own confirmed resident
 // device buffers when they can be reused or released. A valid zero means full.
@@ -242,7 +250,7 @@ std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident = 
 // What the margin actually buys is tolerance for *other tenants* on the card —
 // a compositor, a browser, a second plotter — taking VRAM after the pick. 128
 // MiB leaves ~100 MiB for that. That is right for a headless plotting rig and
-// thin for a GPU also driving a desktop: raise it with POS2GPU_VRAM_MARGIN_MB
+// thin for a GPU also driving a desktop: raise it with --vram-margin
 // if you share the card. (Idle drift on a desktop RTX 4090 measured 31 MiB over
 // 40 s, for calibration.)
 //
@@ -259,7 +267,7 @@ size_t vram_safety_margin();
 // Upper bound on streaming-pipeline peak device VRAM at given k.
 //
 // IMPORTANT for anyone re-anchoring these: the streaming-stats trace
-// (POS2GPU_STREAMING_STATS=1) only sees allocations that go through s_malloc.
+// (--gpu-trace on) only sees allocations that go through s_malloc.
 // It is NOT the true device peak. Raw sycl::malloc_device allocations — the
 // T2/T3 two-phase candidate scratch was one, to the tune of 3128 MiB — are
 // invisible to it, and calibrating an anchor against a blind instrument is
@@ -288,11 +296,14 @@ size_t vram_safety_margin();
 //   on top of minimal: tighter match staging, aggressive park-to-host of the
 //   full Xs and intermediate streams, smaller per-tile sort scratch. Serves
 //   ~2 GiB cards and up, and is the FLOOR of the auto-pick ladder.
-// Dominant terms scale with 2^k, so other k extrapolate linearly.
-size_t streaming_peak_bytes(int k);
-size_t streaming_plain_peak_bytes(int k);
-size_t streaming_minimal_peak_bytes(int k);
-size_t streaming_tiny_peak_bytes(int k);
+// Tier floors scale with match capacity and include the strength-specific offset tables.
+enum class StreamingTier;
+size_t streaming_tier_peak_bytes(int k, StreamingTier tier, int strength = 2);
+StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free);
+size_t streaming_peak_bytes(int k, int strength = 2);
+size_t streaming_plain_peak_bytes(int k, int strength = 2);
+size_t streaming_minimal_peak_bytes(int k, int strength = 2);
+size_t streaming_tiny_peak_bytes(int k, int strength = 2);
 // streaming_pinned_peak_bytes: pinned tier — replaces the in-VRAM T1 sort
 // gather with a streaming-partition + per-bucket-sort flow that keeps d_t1_meta
 // host-resident.
@@ -309,7 +320,7 @@ size_t streaming_tiny_peak_bytes(int k);
 // The bench watchdog cannot catch this class of error (it only fires when the
 // true peak EXCEEDS the declaration); over-declaring just quietly costs the user
 // card capability. Re-derive from the watchdog's true peak, never from a ratio.
-size_t streaming_pinned_peak_bytes(int k);
+size_t streaming_pinned_peak_bytes(int k, int strength = 2);
 
 // ---------------------------------------------------------------------------
 // Host memory. The tier ladder above bounds VRAM; these bound the other side.
@@ -365,11 +376,11 @@ size_t streaming_pinned_peak_bytes(int k);
 // keeps the machine alive.
 size_t streaming_plain_host_bytes(int k);
 size_t streaming_compact_host_bytes(int k);
-size_t streaming_minimal_host_bytes(int k);
-size_t streaming_tiny_host_bytes(int k);
+size_t streaming_minimal_host_bytes(int k, int strength = 2);
+size_t streaming_tiny_host_bytes(int k, int strength = 2);
 
 // Host RAM held back from pinned allocation, so the OS and other tenants keep
-// a working set. Override with XCHPLOT2_HOST_RESERVE_MB.
+// a working set. Override with --reserve-ram.
 size_t host_memory_reserve();
 
 // Throws if committing `bytes` of pinned host memory would push the host below
@@ -385,5 +396,6 @@ size_t host_memory_reserve();
 // each call re-reads what is actually left, so buffers nobody remembered to
 // count are accounted for by construction.
 void host_pinned_reserve_check(size_t bytes, char const* what);
+void host_allocation_reserve_check(size_t bytes, char const* what, char const* kind);
 
 } // namespace pos2gpu

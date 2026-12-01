@@ -1,9 +1,48 @@
 #include "host/GroupExternal.hpp"
+#include "host/GroupStaging.hpp"
 #include <iostream>
 #include <sys/wait.h>
 using namespace group_grow;
 namespace fs = std::filesystem;
 #ifdef GROW_TEST_WRAP_PWRITE
+std::atomic<bool> reject_native_reservation{false};
+std::atomic<bool> reject_posix_reservation{false};
+std::atomic<int> extent_error{0};
+std::atomic<bool> low_copy_space{false}, queried_existing_extents{false};
+extern "C" int __real_ioctl(int, unsigned long, void*);
+extern "C" int __wrap_ioctl(int fd, unsigned long request, void* value)
+{
+    if (request == FS_IOC_FIEMAP && extent_error) {
+        if (static_cast<struct fiemap*>(value)->fm_extent_count) queried_existing_extents = true;
+        errno = extent_error; return -1;
+    }
+    return __real_ioctl(fd, request, value);
+}
+extern "C" int __real_fstatfs(int, struct statfs*);
+extern "C" int __wrap_fstatfs(int fd, struct statfs* filesystem)
+{
+    int const result = __real_fstatfs(fd, filesystem);
+    if (!result && extent_error) filesystem->f_type = V9FS_MAGIC;
+    return result;
+}
+extern "C" int __real_fstatvfs(int, struct statvfs*);
+extern "C" int __wrap_fstatvfs(int fd, struct statvfs* space)
+{
+    int const result = __real_fstatvfs(fd, space);
+    if (!result && low_copy_space && queried_existing_extents) space->f_bavail = 1;
+    return result;
+}
+extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t bytes);
+extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t bytes)
+{
+    return reject_posix_reservation ? EOPNOTSUPP : __real_posix_fallocate(fd, offset, bytes);
+}
+extern "C" int __real_fallocate(int fd, int mode, off_t offset, off_t bytes);
+extern "C" int __wrap_fallocate(int fd, int mode, off_t offset, off_t bytes)
+{
+    if (reject_native_reservation) { errno = EOPNOTSUPP; return -1; }
+    return __real_fallocate(fd, mode, offset, bytes);
+}
 std::atomic<bool> fail_next_write{false};
 std::atomic<bool> fail_next_codec{false};
 std::atomic<bool> interrupt_next_write{false};
@@ -22,14 +61,45 @@ struct PreparedWriteBarrier
     std::mutex mutex; std::condition_variable ready;
     bool armed = false, blocked = false, released = false, timed_out = false;
 } prepared_write_barrier;
-struct SummaryWriteObserver
+struct SummaryGateObserver
 {
     std::mutex mutex;
-    std::condition_variable ready;
-    std::string namespace_name;
-    uint64_t bytes = 0;
-    bool armed = false;
-} summary_write_observer;
+    std::shared_ptr<std::recursive_mutex> gate;
+    std::string scratch_run, directory;
+    uint64_t scratch_bytes = 0;
+    bool scratch_locked = false, manifest_unlocked = false, manifest_written = false, directory_synced = false;
+
+    // A zero count denotes fsync. Check from a different thread because the
+    // production writer may already own its recursive target gate.
+    void observe(int fd, size_t count = 0, off_t offset = 0)
+    {
+        std::lock_guard lock(mutex);
+        if (!gate) return;
+        std::array<char, PATH_MAX> path{};
+        auto const descriptor = "/proc/self/fd/" + std::to_string(fd);
+        auto const n = ::readlink(descriptor.c_str(), path.data(), path.size());
+        if (n <= 0) return;
+        std::string_view const name(path.data(), size_t(n));
+        bool const scratch = (!count || offset >= 64) && name.find(scratch_run) != name.npos;
+        bool const manifest = count && name.starts_with(directory + "/checkpoint.partial.");
+        bool const installed = !count && name == directory;
+        if (!scratch && !manifest && !installed) return;
+        bool const available = std::async(std::launch::async, [&] {
+            return std::unique_lock(*gate, std::try_to_lock).owns_lock();
+        }).get();
+        if (scratch)
+        {
+            scratch_bytes += count;
+            scratch_locked |= !available;
+        }
+        else
+        {
+            manifest_unlocked |= available;
+            if (manifest) manifest_written = true;
+            if (installed && manifest_written) directory_synced = true;
+        }
+    }
+} summary_gate_observer;
 struct SummaryReadObserver
 {
     std::mutex mutex;
@@ -170,6 +240,7 @@ extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd)
 {
     hold_shared_storage(fd, true);
+    summary_gate_observer.observe(fd);
     if (slow_next_sync.exchange(false)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     {
         std::lock_guard lock(segment_sync_failure.mutex); auto& state = segment_sync_failure;
@@ -220,18 +291,7 @@ extern "C" ssize_t __wrap_pwrite(int fd, void const* bytes, size_t count, off_t 
             if (name.find(state.path) != std::string_view::npos) state.payload = true;
         }
     }
-    {
-        std::lock_guard lock(summary_write_observer.mutex); auto& state = summary_write_observer;
-        if (state.armed && offset >= 64)
-        {
-            std::array<char, PATH_MAX> path{};
-            auto const descriptor = "/proc/self/fd/" + std::to_string(fd);
-            auto const n = ::readlink(descriptor.c_str(), path.data(), path.size());
-            std::string_view const name(path.data(), n > 0 ? size_t(n) : 0);
-            if (name.find(state.namespace_name + "/run-1-") != std::string_view::npos)
-            { state.bytes += count; state.ready.notify_all(); }
-        }
-    }
+    summary_gate_observer.observe(fd, count, offset);
     {
         std::unique_lock lock(target_pipeline_barrier.mutex); auto& state = target_pipeline_barrier;
         if (state.armed && !offset) state.enabled = true;
@@ -283,19 +343,22 @@ extern "C" ssize_t __wrap_pwrite(int fd, void const* bytes, size_t count, off_t 
 }
 #endif
 
+struct CaptureIoTrace
+{
+    std::ostringstream output;
+    std::streambuf* previous;
+    bool previous_timing;
+    explicit CaptureIoTrace(bool enabled) : previous(std::cerr.rdbuf(output.rdbuf())),
+        previous_timing(std::exchange(pos2gpu::plot_runtime_options().phase_timing, enabled)) {}
+    ~CaptureIoTrace() { std::cerr.rdbuf(previous); pos2gpu::plot_runtime_options().phase_timing = previous_timing; }
+};
+
 void io_trace(bool enabled)
 {
-    require(!::setenv("POS2GPU_PHASE_TIMING", enabled ? "1" : "0", 1), "cannot select I/O trace test mode");
     std::string pattern = (fs::temp_directory_path() / "grow io trace-XXXXXX").string();
     external_detail::Descriptor file(::mkstemp(pattern.data()));
     struct Cleanup { std::string path; ~Cleanup() { ::unlink(path.c_str()); } } cleanup{pattern};
-    std::ostringstream output;
-    struct Capture
-    {
-        std::streambuf* previous;
-        explicit Capture(std::streambuf* buffer) : previous(std::cerr.rdbuf(buffer)) {}
-        ~Capture() { std::cerr.rdbuf(previous); }
-    } capture(output.rdbuf());
+    CaptureIoTrace trace(enabled);
     std::string const owner = "trace owner";
     std::array<uint8_t, 4> bytes{1, 2, 3, 4}, read{};
     Stats stats; size_t expected_writes = 0;
@@ -338,7 +401,7 @@ void io_trace(bool enabled)
         + 1
 #endif
         ) && stats.read_bytes == bytes.size(), "tracing changed successful byte counters");
-    auto const text = output.str();
+    auto const text = trace.output.str();
     if (!enabled) { require(text.empty(), "disabled I/O tracing emitted diagnostics"); return; }
     size_t writes = 0, reads = 0, syncs = 0, locks = 0, errors = 0, interrupts = 0;
     std::istringstream lines(text); std::string line;
@@ -834,26 +897,34 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
                 "bulk sync recovery changed ordinary bytes or retained owned scratch");
         }
     }
-    // Scratch metadata must finish while another target owner holds its gate;
-    // only publication of the small manifest waits for that resource.
     auto const gated_path = root / "bulk-gated";
     ext.target_gate = std::make_shared<std::recursive_mutex>();
     ExternalEngine engine(gated_path.string(), config(), ext, false, initial_identity()); engine.confirm_identity();
+    auto& observed = summary_gate_observer;
     {
-        std::lock_guard lock(summary_write_observer.mutex); auto& state = summary_write_observer;
-        state.namespace_name = ".xchplot2-external-" + ownership_token(gated_path); state.bytes = 0; state.armed = true;
+        std::lock_guard lock(observed.mutex);
+        observed.scratch_run = "/.xchplot2-external-" + ownership_token(gated_path) + "/run-1-";
+        observed.directory = fs::canonical(gated_path.string() + ".external").string();
+        observed.scratch_bytes = 0;
+        observed.scratch_locked = observed.manifest_unlocked = observed.manifest_written = observed.directory_synced = false;
+        observed.gate = ext.target_gate;
     }
-    std::unique_lock gate(*ext.target_gate);
-    auto operation = std::async(std::launch::async, [&] { return engine.append(input.subspan(0, 1)).accepted; });
-    bool observed;
     {
-        std::unique_lock lock(summary_write_observer.mutex); auto& state = summary_write_observer;
-        observed = state.ready.wait_for(lock, std::chrono::seconds(5), [&] { return state.bytes == table_bytes; });
+        CaptureIoTrace trace(true);
+        require(engine.append(input.subspan(0, 1)).accepted, "gated bulk summary fixture rejected");
+        auto const events = trace.output.str();
+        auto const finished = events.rfind("op=fsync role=checkpoint_summary ");
+        auto const acquired = events.find("op=target_lock role=target_gate ");
+        require(finished != events.npos && acquired != events.npos && finished < acquired,
+            "target manifest gate acquired before bulk scratch summary was durable");
     }
-    bool const waiting = operation.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready;
-    gate.unlock(); bool const accepted = operation.get();
-    { std::lock_guard lock(summary_write_observer.mutex); summary_write_observer.armed = false; }
-    require(observed && waiting && accepted, "bulk summary scratch I/O waited for the target manifest gate");
+    {
+        std::lock_guard lock(observed.mutex); observed.gate.reset();
+        require(observed.scratch_bytes == table_bytes && !observed.scratch_locked,
+            "bulk summary scratch writes or sync held the target manifest gate");
+        require(observed.manifest_written && observed.directory_synced &&
+            !observed.manifest_unlocked, "target manifest write or publication sync escaped the gate");
+    }
     engine.finish(); require(engine.release_completed(), "gated bulk summary retained scratch files");
 #endif
 }
@@ -1703,6 +1774,15 @@ void retirement(fs::path const& root, Members input, ExternalConfig const& ext, 
             fs::remove_all(holder);
         }
 #ifdef GROW_TEST_WRAP_PWRITE
+        {
+            std::lock_guard lock(segment_sync_failure.mutex); auto& failure = segment_sync_failure;
+            failure.path = ext.scratch.front().directory + "/"; failure.remaining = 0;
+            failure.after_payload = false; failure.armed = true;
+        }
+        try { (void)engine.release_completed(); throw std::runtime_error("unsynced scratch was retired"); }
+        catch (fs::filesystem_error const& error) { require(error.code().value() == EIO, "external retirement changed the writeback error"); }
+        require(!segment_sync_failure.armed && ExternalEngine::pending(path.string()) && !fs::exists(holder) &&
+            contents(checkpoint) == saved && contents(path) == reference, "failed scratch writeback retired the durable checkpoint");
         reject_atomic_retirement = true; bool rejected = false; std::string reason;
         try { (void)engine.release_completed(); } catch (std::exception const& error) { rejected = true; reason = error.what(); }
         require(rejected && reason.find(std::strerror(ENOSYS)) != reason.npos && !reject_atomic_retirement &&
@@ -2205,7 +2285,7 @@ void contribution_inputs(fs::path const& root, std::vector<std::vector<uint64_t>
         {
             size_t last = first;
             while (last < raw[member].size() && raw[member][last] < (chunk + 1) * range) ++last;
-            FragmentRegion const region(std::span(raw[member]).subspan(first, last - first));
+            FragmentRegion const region{std::span(raw[member]).subspan(first, last - first)};
             auto bytes = codec.encode(chunk, {}, 0, {&region, 1});
             encoded[member].emplace_back(bytes.begin(), bytes.end()); first = last;
         }
@@ -2890,12 +2970,18 @@ try
         io_trace(std::string(argv[1]) == "--io-trace-enabled"); std::cout << "external I/O tracing tests passed\n"; return 0;
     }
     bool const independent_io_only = argc == 3 && std::string(argv[1]) == "--independent-io-only";
-    require(argc == 1 || independent_io_only || (argc == 2 && (std::string(argv[1]) == "--terminal-input-only" || std::string(argv[1]) == "--native-identity-only" || std::string(argv[1]) == "--farm-io-only" || std::string(argv[1]) == "--retirement-only" || std::string(argv[1]) == "--windows-only" || std::string(argv[1]) == "--planning-only" || std::string(argv[1]) == "--checkpoints-only" || std::string(argv[1]) == "--bulk-checkpoints-only" || std::string(argv[1]) == "--prepared-input-only" || std::string(argv[1]) == "--contribution-input-only")),
-        "usage: grow-external-test [--terminal-input-only|--native-identity-only|--farm-io-only|--retirement-only|--windows-only|--planning-only|--checkpoints-only|--bulk-checkpoints-only|--prepared-input-only|--contribution-input-only|--independent-io-only SCRATCH_PARENT]");
+    bool const reservation_only = argc == 2 && std::string(argv[1]) == "--reservation-only";
+    require(argc == 1 || independent_io_only || reservation_only || (argc == 2 && (std::string(argv[1]) == "--terminal-input-only" || std::string(argv[1]) == "--native-identity-only" || std::string(argv[1]) == "--farm-io-only" || std::string(argv[1]) == "--retirement-only" || std::string(argv[1]) == "--windows-only" || std::string(argv[1]) == "--planning-only" || std::string(argv[1]) == "--checkpoints-only" || std::string(argv[1]) == "--bulk-checkpoints-only" || std::string(argv[1]) == "--prepared-input-only" || std::string(argv[1]) == "--contribution-input-only")),
+        "usage: grow-external-test [--reservation-only|--terminal-input-only|--native-identity-only|--farm-io-only|--retirement-only|--windows-only|--planning-only|--checkpoints-only|--bulk-checkpoints-only|--prepared-input-only|--contribution-input-only|--independent-io-only SCRATCH_PARENT]");
+#ifndef GROW_TEST_WRAP_PWRITE
+    require(!reservation_only, "reservation fault injection requires syscall wrapper support");
+#endif
+    // Production resolves the scratch roots used in manifest bounds and native fd paths.
+    auto const executable_parent = fs::canonical(fs::absolute(argv[0]).parent_path());
     if (independent_io_only)
     {
 #ifdef GROW_TEST_WRAP_PWRITE
-        auto const output_parent = fs::absolute(argv[0]).parent_path(), scratch_parent = fs::canonical(argv[2]);
+        auto const& output_parent = executable_parent; auto const scratch_parent = fs::canonical(argv[2]);
         require(fs::is_directory(scratch_parent), "independent I/O scratch parent must be a directory");
         require_disk_scratch(output_parent); require_disk_scratch(scratch_parent);
         auto const target = storage_device(output_parent), source = storage_device(scratch_parent);
@@ -2918,12 +3004,81 @@ try
     bool const windows_only = argc == 2 && std::string(argv[1]) == "--windows-only";
     bool const planning_only = argc == 2 && std::string(argv[1]) == "--planning-only";
     bool const checkpoints_only = argc == 2 && std::string(argv[1]) == "--checkpoints-only";
-    auto const scratch_parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(scratch_parent);
+    auto const& scratch_parent = executable_parent; require_disk_scratch(scratch_parent);
     std::string pattern = (scratch_parent / "external-test-XXXXXX").string(); require(::mkdtemp(pattern.data()), "cannot create test directory");
     fs::path const root(pattern); fs::create_directory(root / "scratch-a"); fs::create_directory(root / "scratch-b");
-    auto raw = members(retirement_only || windows_only ? 2 : 8); Members input(raw);
+    auto raw = members(retirement_only || windows_only || reservation_only ? 2 : 8); Members input(raw);
     { Engine engine((root / "reference").string(), config(), false, initial_identity()); engine.confirm_identity(); require(engine.append(input).accepted, "reference append rejected"); }
     auto const reference = contents(root / "reference"); auto ext = external(root);
+#ifdef GROW_TEST_WRAP_PWRITE
+    if (argc == 1 || reservation_only)
+    {
+        reject_native_reservation = true;
+        {
+            Engine engine((root / "portable-reserve").string(), config(), false, initial_identity());
+            engine.confirm_identity();
+            require(engine.append(input.subspan(0, 1)).accepted, "incremental reservation fallback rejected a fresh group");
+            auto const previous = contents(root / "portable-reserve");
+            extent_error = EINVAL; low_copy_space = true; queried_existing_extents = false;
+            bool refused = false;
+            try { (void)engine.append(input.subspan(1)); }
+            catch (std::exception const& error) { refused = std::string_view(error.what()).find("space for a copy") != std::string_view::npos; }
+            require(refused && contents(root / "portable-reserve") == previous,
+                "unknown extent sharing with insufficient copy space changed the committed group");
+            low_copy_space = false; extent_error = EIO; refused = false;
+            try { (void)engine.append(input.subspan(1)); }
+            catch (std::system_error const& error)
+            { refused = error.code() == std::errc::io_error && std::string_view(error.what()).find("cannot inspect existing file sharing") != std::string_view::npos; }
+            require(refused && contents(root / "portable-reserve") == previous, "hard extent-map error changed the committed group");
+            extent_error = ENOTTY;
+            require(engine.append(input.subspan(1)).accepted, "admitted unknown-sharing group could not grow");
+            extent_error = 0;
+        }
+        require(contents(root / "portable-reserve") == reference, "reservation fallback changed committed group bytes");
+        extent_error = EINVAL; low_copy_space = true; queried_existing_extents = true;
+        auto check_rejection = [&](auto& engine, fs::path const& path) {
+            engine.confirm_identity();
+            auto const result = engine.append(input.subspan(0, 1));
+            require(!result.accepted && result.reason.find("copy-on-write workspace exceeds available space") != std::string::npos &&
+                !fs::file_size(path), "storage shortage did not return a recoverable construction admission result");
+        };
+        {
+            auto const path = root / "limited-staging";
+            StagingEngine engine(path.string(), config(), false, initial_identity()); check_rejection(engine, path);
+        }
+        {
+            auto const path = root / "limited-merge";
+            MergeEngine engine(path.string(), config(), false, initial_identity()); check_rejection(engine, path);
+        }
+        extent_error = 0; low_copy_space = false;
+        auto const segment = root / "portable-segment";
+        external_detail::Descriptor file(file_io::open_file(segment, file_io::create | file_io::exclusive | file_io::read_write));
+        extent_error = EINVAL;
+        require(growth_needs_cow_headroom(file.fd), "reopened construction missed an unreported backing filesystem");
+        extent_error = EIO;
+        bool failed = false;
+        try { (void)growth_needs_cow_headroom(file.fd); }
+        catch (std::system_error const& error) { failed = error.code() == std::errc::io_error; }
+        require(failed, "reopened construction lost a hard extent-map error");
+        extent_error = 0;
+        std::array<uint8_t, 4> const header{17, 38, 74, 159};
+        external_detail::write(file.fd, 0, header);
+        external_detail::reserve_file(file.fd, 8192);
+        auto const data = contents(segment);
+        require(data.size() == 8192 && std::equal(header.begin(), header.end(), data.begin()),
+            "external reservation fallback lost the segment header or extent");
+        reject_posix_reservation = true;
+        auto cancelled = config(); cancelled.cancelled = [] { return true; };
+        bool interrupted = false;
+        try { external_detail::reserve_file(file.fd, 16384, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
+        catch (ConstructionInterrupted const&) { interrupted = true; }
+        require(interrupted && contents(segment) == data, "cancelled reservation changed its segment or lost its interruption");
+        reject_posix_reservation = false;
+        reject_native_reservation = false;
+    }
+    if (reservation_only)
+    { fs::remove_all(root); std::cout << "filesystem reservation fallback tests passed\n"; return 0; }
+#endif
     if (argc == 1 || (argc == 2 && std::string(argv[1]) == "--terminal-input-only")) terminal_inputs(root, raw, ext, reference);
     if (argc == 2 && std::string(argv[1]) == "--terminal-input-only")
     { fs::remove_all(root); std::cout << "external resident final batch tests passed\n"; return 0; }
@@ -3039,7 +3194,7 @@ try
         boundary.header.memo_length = uint8_t(boundary.memo.size());
         { Engine engine((root / "boundary-reference").string(), config(), false, boundary); engine.confirm_identity(); require(engine.append(input).accepted, "boundary reference rejected"); }
         { ExternalEngine engine((root / "boundary").string(), config(), ext, false, boundary); engine.confirm_identity(); require(engine.append(input).accepted, "boundary external rejected"); engine.finish(); }
-        require(contents(root / "boundary") == contents(root / "boundary-reference"), "external group/meta identity or memo changed ordinary bytes");
+        require(contents(root / "boundary") == contents(root / "boundary-reference"), "external group/collection identity or memo changed ordinary bytes");
     }
     require(ram_backed_filesystem(0x01021994u) && ram_backed_filesystem(0x858458f6u) &&
         ram_backed_filesystem(0x958458f6u) && !ram_backed_filesystem(0xef53), "scratch filesystem classification changed");

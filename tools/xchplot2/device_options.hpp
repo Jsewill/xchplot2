@@ -1,12 +1,32 @@
 #pragma once
 #include "host/BatchPlotter.hpp"
+#include "host/GroupGpu.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
+#include <stdexcept>
+#include <string_view>
 
 namespace pos2gpu {
+inline std::vector<PipelineStageTier> parse_pipeline_tiers(std::string_view spec)
+{
+    std::vector<PipelineStageTier> tiers;
+    for (;;) {
+        auto split = spec.find(':');
+        auto tier = spec.substr(0, split);
+        if (tier == "tiny" || tier == "Tiny") tiers.push_back(PipelineStageTier::Tiny);
+        else if (tier == "minimal" || tier == "Minimal" || tier == "min") tiers.push_back(PipelineStageTier::Minimal);
+        else throw std::invalid_argument("--pipeline-stage-tiers tiers must be 'tiny' or 'minimal'");
+        if (split == spec.npos) break;
+        spec.remove_prefix(split + 1);
+    }
+    if (tiers.size() != 2 && tiers.size() != 3)
+        throw std::invalid_argument("--pipeline-stage-tiers expects 'STAGE1:STAGE2' or 'STAGE1:STAGE2:STAGE3'");
+    return tiers;
+}
+
 // Returns false on malformed input (caller prints usage + exits 1).
 inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
 {
@@ -28,10 +48,6 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
     // which uses tiny. `gpu:tiny,2:plain` = all GPUs tiny except GPU 2
     // which uses plain. `cpu:<tier>` is rejected — CPU worker has no
     // streaming tier.
-    auto is_valid_tier = [](std::string const& t) {
-        return t == "plain" || t == "compact" || t == "minimal" ||
-               t == "tiny"  || t == "pinned"  || t == "auto";
-    };
     auto bad = [&](char const* why) {
         std::cerr << "Error: --devices: " << why
                   << " (token list: \"" << s << "\")\n";
@@ -65,7 +81,7 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
             selector    = tok.substr(0, colon);
             tier_suffix = tok.substr(colon + 1);
             if (tier_suffix.empty())  return bad("empty tier after `:`");
-            if (!is_valid_tier(tier_suffix)) {
+            if (tier_suffix == "pool" || !group_grow::valid_gpu_tier(tier_suffix)) {
                 return bad("invalid tier (expect plain|compact|minimal|tiny|pinned|auto)");
             }
         }

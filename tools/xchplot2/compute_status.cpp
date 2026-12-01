@@ -1,12 +1,17 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
+#include "compute_pairing.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/ComputeSession.hpp"
 #include "host/ComputeWorker.hpp"
+#include "host/Json.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iostream>
+#include <map>
 #include <set>
+#include <tuple>
 #include <thread>
 
 namespace
@@ -23,18 +28,9 @@ unsigned number(std::string_view value, std::string const& option)
         option + " requires a positive integer");
     return result;
 }
-std::string address(pool::Endpoint const& endpoint)
-{ return (endpoint.host.find(':') == endpoint.host.npos ? endpoint.host : '[' + endpoint.host + ']') + ':' + std::to_string(endpoint.port); }
 void string(std::string_view value)
 {
-    std::cout << '"';
-    for (unsigned char c : value)
-    {
-        if (c == '"' || c == '\\') std::cout << '\\' << c;
-        else if (c < 32) std::cout << "\\u00" << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
-        else std::cout << c;
-    }
-    std::cout << '"';
+    pos2gpu::write_json_text(std::cout, value);
 }
 void resources(pool::Resources const& value)
 {
@@ -51,6 +47,7 @@ char const* kind(pool::Kind value)
 struct BrokerSnapshot
 {
     pool::Endpoint endpoint;
+    std::string epoch;
     pool::BrokerStatusPage summary;
     std::vector<pool::BrokerWorkerStatus> workers;
     std::vector<pool::BrokerOwnerStatus> owners;
@@ -61,13 +58,15 @@ BrokerSnapshot snapshot(pool::Endpoint const& endpoint, pool::TlsOptions const& 
     unsigned limit, Clock::time_point deadline)
 {
     pool::BrokerClient base(endpoint, tls, 1); auto client = base.with_deadline(deadline);
-    BrokerSnapshot result; result.endpoint = endpoint;
+    std::string broker_identity;
+    BrokerSnapshot result; result.endpoint = endpoint; result.epoch = client.epoch(&broker_identity);
     for (auto section : {pool::StatusSection::Workers, pool::StatusSection::Owners, pool::StatusSection::Jobs})
     {
         uint64_t cursor = 0; unsigned remaining = limit;
         do
         {
             auto page = client.status({section, cursor, std::min(remaining, pool::max_status_page_size)});
+            require(page.identity == broker_identity, "broker identity changed during status");
             result.summary.identity = page.identity; result.summary.host = page.host;
             result.summary.workers = page.workers; result.summary.owners = page.owners; result.summary.jobs = page.jobs;
             result.summary.queued = page.queued; result.summary.granted = page.granted;
@@ -94,9 +93,10 @@ void hardware_json(pool::WorkerHardware const& value)
         << ",\"total_gpu_bytes\":" << value.total_gpu_bytes << ",\"standing_host_bytes\":" << value.standing_host_bytes
         << ",\"observed_at_unix_ms\":" << value.observed_at_unix_ms << '}';
 }
-void broker_json(BrokerSnapshot const& value)
+void broker_json(BrokerSnapshot const& value, std::string const& pool_id)
 {
-    std::cout << "{\"endpoint\":"; string(address(value.endpoint));
+    std::cout << "{\"endpoint\":"; string(pool::endpoint_text(value.endpoint));
+    std::cout << ",\"pool_id\":"; string(pool_id);
     std::cout << ",\"identity\":"; string(value.summary.identity);
     std::cout << ",\"host\":"; string(value.summary.host);
     std::cout << ",\"authenticated\":true,\"summary\":{\"workers\":" << value.summary.workers
@@ -112,7 +112,7 @@ void broker_json(BrokerSnapshot const& value)
         std::cout << ",\"generation_compatibility\":"; string(worker.compatibility);
         std::cout << ",\"codec_compatibility\":"; string(worker.codec_compatibility);
         std::cout << ",\"producer_build\":"; string(worker.producer_build);
-        std::cout << ",\"endpoint\":"; string(address(worker.endpoint));
+        std::cout << ",\"endpoint\":"; string(pool::endpoint_text(worker.endpoint));
         std::cout << ",\"admission\":"; string(pool::admission_name(worker.admission));
         if (!worker.gpu_recovery.empty()) { std::cout << ",\"gpu_recovery\":"; string(worker.gpu_recovery); }
         std::cout << ",\"capacity\":"; resources(worker.capacity);
@@ -143,9 +143,10 @@ void broker_json(BrokerSnapshot const& value)
     }
     std::cout << "],\"truncated\":" << (value.truncated ? "true" : "false") << '}';
 }
-void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const& value)
+void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const& value, std::string const& pool_id)
 {
-    std::cout << "{\"endpoint\":"; string(address(endpoint));
+    std::cout << "{\"endpoint\":"; string(pool::endpoint_text(endpoint));
+    std::cout << ",\"pool_id\":"; string(pool_id);
     std::cout << ",\"authenticated\":true,\"identity\":"; string(value.identity);
     std::cout << ",\"node_id\":"; string(value.node_id);
     std::cout << ",\"instance\":"; string(value.instance);
@@ -154,7 +155,10 @@ void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
     std::cout << ",\"producer_build\":"; string(value.producer_build);
     std::cout << ",\"durable_control\":" << (value.durable_control ? "true" : "false");
     std::cout << ",\"admission\":"; string(pool::admission_name(value.admission));
+    if (value.admission != pool::WorkerAdmission::Accepting)
+    { std::cout << ",\"hold_reason\":"; string(group_grow::worker_hold_name(value.hold)); }
     if (!value.gpu_recovery.empty()) { std::cout << ",\"gpu_recovery\":"; string(value.gpu_recovery); }
+    if (value.registration_conflict) std::cout << ",\"registration_conflict\":true";
     std::cout << ",\"capacity\":"; resources(value.capacity);
     std::cout << ",\"active\":"; resources(value.active);
     std::cout << ",\"hardware\":"; hardware_json(value.hardware);
@@ -167,15 +171,15 @@ void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
 }
 void broker_text(BrokerSnapshot const& value, bool verbose)
 {
-    std::cout << "Broker " << address(value.endpoint) << ": " << value.summary.workers << " workers, "
+    std::cout << "Broker " << pool::endpoint_text(value.endpoint) << ": " << value.summary.workers << " workers, "
         << value.summary.owners << " plotting job owners; " << value.summary.queued << " queued, " << value.summary.granted
         << " assigned, " << value.summary.running << " running\n";
     if (value.truncated) std::cerr << "Listing truncated; increase --limit to inspect more rows.\n";
     for (auto const& worker : value.workers) if (!worker.gpu_recovery.empty())
-        std::cout << "  " << address(worker.endpoint) << " GPU recovering: " << worker.gpu_recovery << '\n';
+        std::cout << "  " << pool::endpoint_text(worker.endpoint) << " GPU recovering: " << worker.gpu_recovery << '\n';
     if (!verbose) return;
     for (auto const& worker : value.workers)
-        std::cout << "  Worker " << worker.identity.substr(0, 12) << ' ' << address(worker.endpoint) << ' '
+        std::cout << "  Worker " << worker.identity.substr(0, 12) << ' ' << pool::endpoint_text(worker.endpoint) << ' '
             << pool::admission_name(worker.admission) << ": reserved " << worker.reserved.slots << '/' << worker.capacity.slots
             << " slots, " << worker.reserved.cpu_threads << '/' << worker.capacity.cpu_threads << " CPUs, "
             << worker.reserved.host_bytes << '/' << worker.capacity.host_bytes << " host bytes, "
@@ -191,7 +195,7 @@ void broker_text(BrokerSnapshot const& value, bool verbose)
 }
 void worker_text(pool::Endpoint const& endpoint, group_grow::WorkerStatus const& value, bool verbose)
 {
-    std::cout << "Worker " << address(endpoint) << ' ' << pool::admission_name(value.admission)
+    std::cout << "Worker " << pool::endpoint_text(endpoint) << ' ' << pool::admission_name(value.admission)
         << ": " << value.accepted_tasks << " accepted tasks, " << value.waiting_cpu << " waiting for CPU; active "
         << value.active.slots << '/' << value.capacity.slots << " slots, " << value.active.cpu_threads << '/' << value.capacity.cpu_threads
         << " CPUs";
@@ -201,19 +205,135 @@ void worker_text(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
             << "  Brokers: " << value.healthy_brokers << " healthy, " << value.known_brokers << '/' << value.broker_limit
             << " registered, " << value.deferred_brokers << " deferred; " << value.broker_transport_bytes << " reserved transport bytes";
     std::cout << '\n';
+    if (value.admission != pool::WorkerAdmission::Accepting)
+        std::cout << "  New work held: " << group_grow::worker_hold_name(value.hold) << '\n';
     if (!value.gpu_recovery.empty()) std::cout << "  GPU recovering: " << value.gpu_recovery << '\n';
+    if (value.registration_conflict) std::cout << "  " << pos2gpu::compute_registration_conflict_help << '\n';
     std::cout << "  Worker control setting " << (value.durable_control ? "survives service restarts." : "lasts only for this process (explicit TLS credentials without enrollment).") << '\n';
     if (verbose) std::cout << "  Generation: " << value.compatibility << "; codec: " << value.codec_compatibility
         << "; producer: " << value.producer_build << '\n';
-    if (value.broker_saturated) std::cout << "  Broker limit reached; raise compute worker --max-brokers to register with more brokers.\n";
+    if (value.broker_saturated) std::cout << "  Broker limit reached; raise compute join --max-brokers to register with more brokers.\n";
 }
 } // namespace
+
+int pos2gpu::run_compute_discover(int argc, char** argv) try
+{
+    pool::DiscoveryOptions options;
+    auto directory = pool::pool_directory();
+    ComputeOutputOptions output;
+    unsigned timeout = 2000;
+    bool json = false, tui = false, interfaces_set = false;
+    for (int i = 1; i < argc; ++i)
+    {
+        std::string option = argv[i];
+        if (option == "--help" || option == "-h" || option == "--help-all")
+        {
+            std::cout << "Usage: xchplot2 compute discover [OPTIONS]\n"
+                "List saved enrollments and broker announcements on the LAN.\n"
+                "  --interface NAME   browse this interface; repeat to select several\n"
+                "  --directory DIR    use this enrollment's interface defaults\n"
+                "  --timeout-ms N     discovery window, 100..60000 ms; default 2000\n"
+                "  --tui              browse pools and print the selected full pool ID\n"
+                "  --json             machine-readable pool list\n" << compute_output_help;
+            return 0;
+        }
+        if (option == "--json" || option == "--no-json") { json = option == "--json"; continue; }
+        if (option == "--tui" || option == "--no-tui") { tui = option == "--tui"; continue; }
+        if (output.parse(option)) continue;
+        require(i + 1 < argc, "missing value for " + option); std::string value = argv[++i];
+        if (option == "--interface")
+        {
+            interfaces_set = true;
+            if (value == "auto") options.interfaces.clear(); else options.interfaces.push_back(value);
+        }
+        else if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
+        else if (option == "--timeout-ms") timeout = number(value, option);
+        else throw std::invalid_argument("unknown compute discover option: " + option);
+    }
+    output.validate();
+    auto saved = saved_compute_pools(directory);
+    pool::ComputeDefaults defaults = saved.empty() ? pool::ComputeDefaults{} : saved.front().defaults;
+    if (!interfaces_set) options.interfaces = defaults.interfaces;
+    require(timeout >= 100 && timeout <= 60000, "--timeout-ms requires 100..60000");
+    require(!tui || !json, "--tui selects one pool ID; use --json to list pools for a script");
+    pool::ComputeDiscovery browser(std::move(options));
+    if (tui)
+    {
+        auto choice = pick_compute_pool(&browser, saved, defaults.join_policy, {}, true);
+        std::cout << choice.id << '\n'; return 0;
+    }
+    auto status = browser.status();
+    if (status == "LAN discovery active") std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+    auto pools = browser.pools();
+    auto rows = pool::pool_choices(pools, saved, defaults.join_policy);
+    if (json) { std::cout << "{\"discovery\":"; string(status); std::cout << ",\"pools\":["; }
+    else if (!output.quiet && (output.details() || rows.empty())) std::cout << status << '\n';
+    bool comma = false;
+    for (auto const& row : rows)
+    {
+        auto const& id = row.id;
+        if (json)
+        {
+            if (comma) std::cout << ',';
+            comma = true; std::cout << "{\"pool_id\":"; string(id);
+            if (!row.endpoint.empty()) { std::cout << ",\"endpoint\":"; string(row.endpoint); }
+            std::cout << ",\"enrolled\":" << (row.enrolled ? "true" : "false") << ",\"selectable\":" << (row.selectable() ? "true" : "false")
+                      << ",\"worker_default\":" << (row.worker_default ? "true" : "false")
+                      << ",\"plotting_source\":" << (row.plotting_source ? "true" : "false")
+                      << ",\"advertised\":" << (pools.contains(id) ? "true" : "false") << ",\"brokers\":[";
+        }
+        else if (!output.quiet)
+        {
+            std::cout << "Pool " << (output.details() ? id : id.substr(0, 12)) << "  " << row.policy;
+            if (!pools.contains(id)) std::cout << "  no advertisement" << (row.endpoint.empty() ? "" : "  " + row.endpoint);
+            std::cout << '\n';
+        }
+        bool first = true;
+        if (auto found = pools.find(id); found != pools.end()) for (auto const& [service, routes] : found->second.brokers)
+        {
+            auto const& [name, instance] = service;
+            auto const& endpoints = routes.endpoints;
+            if (json)
+            {
+                if (!first) std::cout << ',';
+                std::cout << "{\"name\":"; string(name); std::cout << ",\"instance\":"; string(instance);
+                std::cout << ",\"pairing\":" << (routes.pairing ? "true" : "false");
+                if (routes.policy) { std::cout << ",\"broker_policy\":"; string(pool::pairing_policy_name(*routes.policy)); }
+                std::cout << ",\"join_policy\":"; string(pool::pairing_policy_name(routes.pairing ?
+                    std::max(defaults.join_policy, routes.policy.value_or(pool::PairingPolicy::Code)) : pool::PairingPolicy::Invite));
+                std::cout << ",\"endpoints\":[";
+            }
+            else if (!output.quiet) std::cout << "  " << name;
+            for (auto it = endpoints.begin(); it != endpoints.end(); ++it)
+            {
+                if (json) { if (it != endpoints.begin()) std::cout << ','; string(pool::endpoint_text(*it)); }
+                else if (!output.quiet) std::cout << "  " << pool::endpoint_text(*it);
+            }
+            if (json) std::cout << "]}";
+            else if (!output.quiet)
+            {
+                if (routes.policy) std::cout << "  enrollment: " << pool::pairing_policy_name(*routes.policy) << '\n';
+                else std::cout << (routes.pairing ? "  pairing available\n" : "  invitation required\n");
+            }
+            first = false;
+        }
+        if (json) std::cout << "]}";
+    }
+    if (json) std::cout << "]}\n";
+    else if (!output.quiet && rows.empty())
+        std::cout << "No pools advertised. Check the broker's discovery setting and network interface, or use a direct broker address.\n";
+    else if (!output.quiet) std::cout << "Lend this machine with xchplot2 compute join --pool ID.\n"
+        "Use a pool's workers for plotting with xchplot2 compute plotting add-pool ID.\n";
+    return 0;
+}
+catch (std::exception const& error) { std::cerr << "compute discover: " << error.what() << '\n'; return 1; }
 
 int pos2gpu::run_compute_status(int argc, char** argv) try
 {
     std::string const command = argv[0]; bool const control = command != "status";
     require(command == "status" || command == "pause" || command == "drain" || command == "resume", "unknown compute control");
     auto directory = pool::pool_directory(); bool json = false;
+    std::string selector;
     ComputeOutputOptions output;
     unsigned timeout = 5000, limit = 128;
     std::vector<pool::Endpoint> brokers, workers;
@@ -228,6 +348,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
             else if (command == "resume") std::cout << "Allow this machine's running worker to accept new tasks after a pause or drain.\n";
             else std::cout << "Show saved setup and authenticated live worker, plotting job owner and task status.\n";
             std::cout << "  --directory DIR     saved pool membership\n"
+                   "  --pool ID           use a specific saved pool by ID or unique prefix\n"
                    "  --broker HOST:PORT  query a broker; repeat for additional brokers\n"
                    "  --worker HOST:PORT  query or control a worker directly\n"
                    "  --timeout-ms N      network query time in milliseconds, 100..60000; default 5000\n"
@@ -244,6 +365,8 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         if (output.parse(option)) continue;
         require(i + 1 < argc, "missing value for " + option); std::string value = argv[++i];
         if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
+        else if (option == "--pool")
+        { validate_compute_pool_selector(value); selector = value; }
         else if (option == "--broker") brokers.push_back(pool::parse_endpoint(value));
         else if (option == "--worker") workers.push_back(pool::parse_endpoint(value));
         else if (option == "--timeout-ms") timeout = number(value, option);
@@ -257,22 +380,30 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     auto identity = pool::load_pool(directory);
     if (!identity)
     {
-        require(!control && brokers.empty() && workers.empty(), "shared compute is not configured; use compute setup on a plotting host or compute setup INVITATION on a helper");
-        std::cout << (json ? "{\"configured\":false}\n" : "Shared compute is not configured. Run xchplot2 compute setup on a plotting host or xchplot2 compute setup INVITATION on a helper.\n"); return 0;
+        require(!control && brokers.empty() && workers.empty() && selector.empty(), "shared compute is not configured; use compute create, compute join or compute plotting add-pool");
+        std::cout << (json ? "{\"configured\":false}\n" : "Shared compute is not configured. Use compute create, compute join or compute plotting add-pool.\n"); return 0;
     }
     bool const explicit_workers = !workers.empty();
     bool const explicit_endpoints = explicit_workers || !brokers.empty();
-    if (!explicit_endpoints && !identity->defaults.broker.empty()) brokers.push_back(pool::parse_endpoint(identity->defaults.broker));
+    auto const local = identity->defaults;
+    auto const worker_pool_id = identity->defaults.worker_pool.empty() ? identity->pool_id : identity->defaults.worker_pool;
+    if (!selector.empty() || control || explicit_workers) identity = selected_worker_pool(*identity, selector);
+    auto const& limits = control || explicit_workers ? local : identity->defaults;
+    bool const query_primary = control || !selector.empty() || identity->defaults.plotting_source || identity->pool_id == worker_pool_id;
+    if (!explicit_endpoints && query_primary && !identity->defaults.broker.empty()) brokers.push_back(pool::parse_endpoint(identity->defaults.broker));
     auto const deadline = Clock::now() + std::chrono::milliseconds(timeout);
+    auto const discovery_until = Clock::now() + std::chrono::milliseconds(std::min(2000u, timeout / 2));
+    std::optional<AdditionalPlottingPools> additional;
+    if (!control && !explicit_endpoints && selector.empty()) additional.emplace(directory, AdditionalPlottingPools::Use::ComputeStatus);
     std::string discovery_status = explicit_endpoints ? "explicit endpoints selected" : "discovery disabled";
-    if (!explicit_endpoints && identity->defaults.discovery)
+    if (!explicit_endpoints && query_primary && limits.discovery)
     {
         pool::DiscoveryOptions options; options.pool_id = identity->pool_id; options.node_id = identity->node_id;
-        options.name = identity->name; options.server_name = identity->server_name; options.interfaces = identity->defaults.interfaces;
+        options.name = identity->name; options.server_name = identity->server_name; options.interfaces = limits.interfaces;
         pool::ComputeDiscovery discovery(std::move(options));
         // Match live job inspection: leave time for the initial one-second
         // query retry when another browser consumed the throttled first reply.
-        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::seconds(2)));
+        std::this_thread::sleep_until(discovery_until);
         for (auto const& service : discovery.services())
         {
             auto& destination = service.role == "broker" ? brokers : workers;
@@ -280,56 +411,127 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         discovery_status = discovery.status();
     }
+    else if (additional && additional->browsing()) std::this_thread::sleep_until(discovery_until);
     auto unique = [&](std::vector<pool::Endpoint>& values)
     {
         std::set<std::string> seen;
         std::erase_if(values, [&](auto& endpoint)
-        { endpoint.server_name = identity->server_name; return !seen.insert(address(endpoint)).second; });
+        { endpoint.server_name = identity->server_name; return !seen.insert(pool::endpoint_text(endpoint)).second; });
     };
     unique(brokers); unique(workers);
     struct Error { std::string endpoint, role, message; };
     std::vector<Error> errors;
     auto tls = identity->tls; tls.max_frame_bytes = 65536; tls.timeout_ms = std::min(timeout, 1000u);
+    struct WorkerRoute { pool::Endpoint endpoint; pool::TlsOptions tls; std::string pool_id, identity, instance; };
+    std::vector<WorkerRoute> worker_routes;
+    std::vector<pool::OwnerBrokerRoute> broker_routes;
+    for (auto& endpoint : brokers) broker_routes.push_back({std::move(endpoint), tls, {}, identity->pool_id});
+    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, identity->pool_id, {}, {}});
+    if (additional)
+    {
+        for (auto route : additional->brokers())
+        {
+            route.tls.max_frame_bytes = tls.max_frame_bytes; route.tls.timeout_ms = tls.timeout_ms;
+            broker_routes.push_back(std::move(route));
+        }
+        for (auto const& issue : additional->issues()) errors.push_back({issue.pool_id, "enrollment", issue.reason});
+    }
+    if (!explicit_endpoints && !local.worker_arguments.empty())
+    {
+        auto add_worker_brokers = [&](pool::PoolIdentity const& member)
+        {
+            if (member.pool_id != worker_pool_id || member.certificate_expired || member.authority_expired) return;
+            auto credentials = member.tls;
+            credentials.max_frame_bytes = tls.max_frame_bytes; credentials.timeout_ms = tls.timeout_ms;
+            for (size_t i = 0; i + 1 < local.worker_arguments.size(); i += 2)
+                if (local.worker_arguments[i] == "--broker")
+                {
+                    auto endpoint = pool::parse_endpoint(local.worker_arguments[i + 1]); endpoint.server_name = member.server_name;
+                    broker_routes.push_back({std::move(endpoint), credentials, {}, member.pool_id});
+                }
+        };
+        add_worker_brokers(*identity);
+        if (additional) for (auto const& member : additional->members()) add_worker_brokers(member);
+    }
+    std::set<std::pair<std::string, std::string>> addresses;
+    std::erase_if(broker_routes, [&](auto const& route)
+    { return !addresses.emplace(route.pool_id, pool::endpoint_text(route.endpoint)).second; });
+    bool const worker_selected = local.worker_lifetime != pool::WorkerLifetime::Stopped;
+    bool worker_idle = local.idle_only;
+    if (!local.idle_only)
+        for (size_t i = 0; i + 1 < local.worker_arguments.size(); i += 2)
+            if (local.worker_arguments[i] == "--lend-when") worker_idle = local.worker_arguments[i + 1] == "idle";
     if (json)
     {
         std::cout << "{\"configured\":true,\"node_id\":"; string(identity->node_id);
         std::cout << ",\"name\":"; string(identity->name);
         std::cout << ",\"pool_id\":"; string(identity->pool_id);
+        std::cout << ",\"worker_pool_id\":"; string(worker_pool_id);
+        std::cout << ",\"worker_lifetime\":"; string(pool::worker_lifetime_name(local.worker_lifetime));
+        std::cout << ",\"worker_lend_when\":";
+        if (worker_selected) string(worker_idle ? "idle" : "available");
+        else std::cout << "null";
+        std::cout << ",\"plotting_source\":" << (identity->defaults.plotting_source ? "true" : "false");
         std::cout << ",\"policy_generation\":" << identity->policy_generation
             << ",\"certificate_expired\":" << (identity->certificate_expired ? "true" : "false")
             << ",\"authority_expired\":" << (identity->authority_expired ? "true" : "false") << ",\"certificate_expires\":";
         string(identity->certificate_expires); std::cout << ",\"authority_expires\":"; string(identity->authority_expires);
         std::cout << ",\"can_invite\":" << (identity->can_invite ? "true" : "false") << ",\"defaults\":{\"broker\":";
         string(identity->defaults.broker.empty() ? "auto" : identity->defaults.broker);
-        std::cout << ",\"backend\":"; string(identity->defaults.backend);
-        std::cout << ",\"cpus\":" << identity->defaults.cpus << ",\"host_bytes\":" << identity->defaults.host_bytes
-            << ",\"gpu_bytes\":" << identity->defaults.gpu_bytes << ",\"max_brokers\":" << identity->defaults.max_brokers
-            << ",\"broker_port\":" << identity->defaults.broker_port << ",\"worker_port\":" << identity->defaults.worker_port
-            << ",\"discovery\":" << (identity->defaults.discovery ? "true" : "false") << ",\"interfaces\":[";
+        std::cout << ",\"lend_when\":"; string(local.idle_only ? "idle" : "available");
+        std::cout << ",\"broker_policy\":"; string(pool::pairing_policy_name(identity->defaults.broker_policy));
+        std::cout << ",\"join_policy\":"; string(pool::pairing_policy_name(identity->defaults.join_policy));
+        std::cout << ",\"backend\":"; string(local.backend);
+        std::cout << ",\"cpus\":" << local.cpus << ",\"host_bytes\":" << local.host_bytes
+            << ",\"gpu_bytes\":" << local.gpu_bytes << ",\"slots\":" << local.slots << ",\"max_brokers\":" << local.max_brokers
+            << ",\"broker_port\":" << identity->defaults.broker_port << ",\"worker_port\":" << limits.worker_port
+            << ",\"discovery\":" << (limits.discovery ? "true" : "false") << ",\"interfaces\":[";
         bool comma = false;
-        for (auto const& interface : identity->defaults.interfaces)
+        for (auto const& interface : limits.interfaces)
         { if (comma) std::cout << ','; comma = true; string(interface); }
-        std::cout << "]},\"brokers\":[";
+        std::cout << "]},\"additional_pools\":[";
+        comma = false;
+        if (additional) for (auto const& member : additional->members())
+        {
+            if (comma) std::cout << ','; comma = true;
+            std::cout << "{\"pool_id\":"; string(member.pool_id); std::cout << ",\"broker\":";
+            string(member.defaults.broker.empty() ? "auto" : member.defaults.broker);
+            std::cout << ",\"worker_default\":" << (member.pool_id == worker_pool_id ? "true" : "false")
+                << ",\"plotting_source\":" << (member.defaults.plotting_source ? "true" : "false") << '}';
+        }
+        std::cout << "],\"brokers\":[";
     }
     else if (!output.quiet)
     {
+        auto const automatic_broker = identity->defaults.plotting_source ? "automatic for each plotting job" : "automatic discovery";
         std::cout << "Machine: " << identity->name
-            << "\nBroker: " << (identity->defaults.broker.empty() ? "automatic for each plotting job" : identity->defaults.broker) << '\n';
+            << "\nPool: " << (output.details() ? identity->pool_id : identity->pool_id.substr(0, 12))
+            << (identity->defaults.plotting_source ? "  plotting source" : "  saved enrollment")
+            << "\nBroker: " << (identity->defaults.broker.empty() ? automatic_broker : identity->defaults.broker)
+            << "\nWorker pool: " << worker_pool_id << " (" << pool::worker_lifetime_name(local.worker_lifetime) << ")\n";
+        if (additional) for (auto const& member : additional->members())
+            std::cout << (member.defaults.plotting_source ? "Plotting source " : "Saved enrollment ")
+                << (output.details() ? member.pool_id : member.pool_id.substr(0, 12))
+                << "  " << (member.defaults.broker.empty() ? "LAN discovery" : member.defaults.broker) << '\n';
         if (output.details())
         {
-            std::cout << "Node: " << identity->node_id << "\nPool: " << identity->pool_id.substr(0, 12)
+            std::cout << "Node: " << identity->node_id
                 << "\nMembership policy: " << identity->policy_generation
+                << "\nEnrollment policies: broker " << pool::pairing_policy_name(identity->defaults.broker_policy)
+                << ", joining " << pool::pairing_policy_name(identity->defaults.join_policy)
                 << "\nCertificate expires: " << identity->certificate_expires << (identity->certificate_expired ? " (renewal required)" : "")
                 << "\nPool authority expires: " << identity->authority_expires << (identity->authority_expired ? " (re-enrollment required)" : "") << '\n';
             auto automatic = [](uint64_t value) { return value ? std::to_string(value) : std::string("automatic"); };
-            std::cout << "LAN discovery: " << (identity->defaults.discovery ? "on" : "off")
-                << "\nOffered defaults: " << identity->defaults.backend << ", CPUs " << automatic(identity->defaults.cpus)
-                << ", host bytes " << automatic(identity->defaults.host_bytes) << ", GPU bytes " << automatic(identity->defaults.gpu_bytes)
-                << ", broker limit " << identity->defaults.max_brokers
+            std::cout << "LAN discovery: " << (limits.discovery ? "on" : "off");
+            if (worker_selected) std::cout << "\nSelected worker lending policy: " << (worker_idle ? "idle" : "available");
+            std::cout << "\nOffered defaults: " << local.backend << ", lend when " << (local.idle_only ? "idle" : "available")
+                << ", CPU threads " << automatic(local.cpus)
+                << ", RAM (bytes) " << automatic(local.host_bytes) << ", VRAM (bytes) " << automatic(local.gpu_bytes)
+                << ", task slots " << automatic(local.slots) << ", broker limit " << local.max_brokers
                 << "\nListener ports: broker " << identity->defaults.broker_port << ", worker "
-                << automatic(identity->defaults.worker_port) << "\nInterfaces:";
-            if (identity->defaults.interfaces.empty()) std::cout << " active LAN interfaces";
-            else for (auto const& interface : identity->defaults.interfaces) std::cout << ' ' << interface;
+                << automatic(worker_selected ? local.worker_listener().port : local.worker_port) << "\nInterfaces:";
+            if (limits.interfaces.empty()) std::cout << " active LAN interfaces";
+            else for (auto const& interface : limits.interfaces) std::cout << ' ' << interface;
             std::cout << '\n';
         }
     }
@@ -338,42 +540,72 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     else if (!json && identity->certificate_expired)
         std::cerr << "This machine's certificate needs renewal before it can connect.\n";
     bool comma = false; unsigned authenticated = 0, changed = 0;
-    for (auto const& endpoint : brokers)
+    std::set<std::pair<std::string, std::string>> live_brokers;
+    for (size_t i = 0; i < broker_routes.size(); ++i)
     {
-        if (Clock::now() >= deadline) { errors.push_back({address(endpoint), "broker", "status time budget exhausted"}); continue; }
+        auto const& route = broker_routes[i];
+        auto const& endpoint = route.endpoint;
+        if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "broker", "status time budget exhausted"}); continue; }
         try
         {
-            auto value = snapshot(endpoint, tls, limit, deadline); ++authenticated;
+            auto value = snapshot(endpoint, route.tls, limit, pool::route_deadline(deadline, broker_routes.size() - i + worker_routes.size()));
+            if (!value.epoch.empty() && !live_brokers.emplace(value.summary.identity, value.epoch).second) continue;
+            ++authenticated;
             if (!explicit_workers)
-                for (auto const& worker : value.workers) if (workers.size() < 256) workers.push_back(worker.endpoint);
-            if (json) { if (comma) std::cout << ','; comma = true; broker_json(value); }
-            else broker_text(value, output.details());
+                for (auto const& worker : value.workers) if (worker_routes.size() < 256)
+                {
+                    auto worker_endpoint = worker.endpoint; worker_endpoint.server_name = endpoint.server_name;
+                    worker_routes.push_back({std::move(worker_endpoint), route.tls, route.pool_id, worker.identity, worker.instance});
+                }
+            if (json) { if (comma) std::cout << ','; comma = true; broker_json(value, route.pool_id); }
+            else
+            {
+                if (additional && !additional->members().empty()) std::cout << "Pool " << route.pool_id.substr(0, 12) << "  ";
+                broker_text(value, output.details());
+            }
         }
-        catch (std::exception const& error) { errors.push_back({address(endpoint), "broker", error.what()}); }
+        catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "broker", error.what()}); }
     }
-    unique(workers); comma = false;
+    std::set<std::tuple<std::string, std::string, std::string>> seen_workers;
+    std::set<std::pair<std::string, std::string>> live_workers; comma = false;
     if (json) std::cout << "],\"workers\":[";
-    for (auto const& endpoint : workers)
+    for (size_t i = 0; i < worker_routes.size(); ++i)
     {
-        if (Clock::now() >= deadline) { errors.push_back({address(endpoint), "worker", "status time budget exhausted"}); continue; }
+        auto const& route = worker_routes[i];
+        auto const& endpoint = route.endpoint;
+        if (live_workers.contains({route.identity, route.instance}) ||
+            !seen_workers.emplace(route.pool_id, pool::endpoint_text(endpoint), route.identity).second) continue;
+        if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "worker", "status time budget exhausted"}); continue; }
         try
         {
-            auto bounded = tls;
-            bounded.deadline = deadline;
-            auto value = group_grow::WorkerService::remote_status(endpoint, bounded);
+            auto bounded = route.tls;
+            bounded.deadline = pool::route_deadline(deadline, worker_routes.size() - i);
+            auto value = group_grow::WorkerService::remote_status(endpoint, bounded, route.identity);
+            auto const worker = std::pair{value.identity, value.instance};
+            if (live_workers.contains(worker)) continue;
             if (control)
             {
                 if (value.node_id != identity->node_id)
                 { if (explicit_workers) throw std::invalid_argument("this worker belongs to another machine"); continue; }
                 auto action = command == "pause" ? group_grow::WorkerControl::Pause : command == "drain" ?
                     group_grow::WorkerControl::Drain : group_grow::WorkerControl::Resume;
-                value = group_grow::WorkerService::remote_control(endpoint, bounded, action); ++changed;
+                value = group_grow::WorkerService::remote_control(endpoint, bounded, action, value.identity); ++changed;
+                if (value.admission != pool::WorkerAdmission::Accepting)
+                {
+                    if (action != group_grow::WorkerControl::Resume) value.hold = group_grow::WorkerHold::Operator;
+                    else try
+                    {
+                        auto observed = group_grow::WorkerService::remote_status(endpoint, bounded, value.identity);
+                        if (observed.instance == value.instance) value = std::move(observed);
+                    }
+                    catch (std::exception const&) {} // The control was already acknowledged.
+                }
             }
-            ++authenticated;
-            if (json) { if (comma) std::cout << ','; comma = true; worker_json(endpoint, value); }
+            live_workers.insert(worker); ++authenticated;
+            if (json) { if (comma) std::cout << ','; comma = true; worker_json(endpoint, value, route.pool_id); }
             else worker_text(endpoint, value, output.details());
         }
-        catch (std::exception const& error) { errors.push_back({address(endpoint), "worker", error.what()}); }
+        catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "worker", error.what()}); }
     }
     if (control && !changed) errors.push_back({"", "worker", "no reachable worker for this machine; supply --worker HOST:PORT when discovery is unavailable"});
     if (json)

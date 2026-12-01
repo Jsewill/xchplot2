@@ -1,5 +1,6 @@
-// Exercise the foreground dashboard against a private Windows console.
+// Exercise foreground keyboard input against a private Windows console.
 #include "host/GroupDashboard.hpp"
+#include "../xchplot2/windows_pool_input.hpp"
 #include <fcntl.h>
 #include <stdexcept>
 #include <utility>
@@ -55,6 +56,55 @@ void keys(HANDLE input, std::wstring_view characters)
     }
 }
 
+HANDLE native(FILE* file) { return reinterpret_cast<HANDLE>(::_get_osfhandle(::_fileno(file))); }
+void bind_console_streams()
+{
+    check(std::freopen("CONIN$", "r+", stdin) && std::freopen("CONOUT$", "r+", stderr), "cannot open the private console streams");
+    check(::SetStdHandle(STD_INPUT_HANDLE, native(stdin)) && ::SetStdHandle(STD_ERROR_HANDLE, native(stderr)),
+        "could not bind the console streams");
+}
+
+void numbered_pool_input()
+{
+    ::FreeConsole();
+    check(::AllocConsole(), "cannot allocate a private console for the pool picker");
+    bind_console_streams();
+    auto const input = native(stdin);
+    DWORD mode = 0;
+    check(::GetConsoleMode(input, &mode) && ::SetConsoleMode(input, mode | ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT),
+        "cannot enable cooked console input");
+    check(::SetConsoleCtrlHandler(nullptr, FALSE), "cannot enable Ctrl-C in the private console");
+    pos2gpu::install_cancel_signal_handlers();
+    keys(input, L"12");
+    key(input, VK_BACK, L'\b', 1, 0);
+    keys(input, L"7\r");
+    check(pos2gpu::pool_number_input() == "17", "the numbered pool picker lost native line editing");
+
+    keys(input, L"2");
+    bool sent = false, needed_enter = false;
+    std::jthread interrupt([&](std::stop_token stop)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        DWORD processes[2]{};
+        sent = ::GetConsoleProcessList(processes, 2) == 1 && processes[0] == ::GetCurrentProcessId() &&
+            ::GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+        for (int i = 0; i < 100 && !stop.stop_requested(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (!stop.stop_requested())
+        {
+            needed_enter = true;
+            key(input, VK_RETURN, L'\r', 1, 0);
+        }
+    });
+    std::string error;
+    try { (void)pos2gpu::pool_number_input(); }
+    catch (std::runtime_error const& e) { error = e.what(); }
+    interrupt.request_stop();
+    interrupt.join();
+    check(sent && pos2gpu::cancel_requested(), "the private console did not deliver Ctrl-C to the picker");
+    check(!needed_enter && error == "pool selection cancelled", "Ctrl-C did not cancel the pool picker without Enter");
+}
+
 void foreground(bool private_console)
 {
     // CTest may inherit a terminal belonging to its shell. Give this process
@@ -65,10 +115,8 @@ void foreground(bool private_console)
         ::FreeConsole();
         check(::AllocConsole(), "could not allocate a private Windows test console");
     }
-    check(std::freopen("CONIN$", "r+", stdin) && std::freopen("CONOUT$", "r+", stderr), "cannot open the private console streams");
-    auto native = [](FILE* file) { return reinterpret_cast<HANDLE>(::_get_osfhandle(::_fileno(file))); };
+    bind_console_streams();
     auto input = native(stdin), output = native(stderr);
-    check(::SetStdHandle(STD_INPUT_HANDLE, input) && ::SetStdHandle(STD_ERROR_HANDLE, output), "could not bind the console streams");
     DWORD initial_input = 0, initial_output = 0;
     check(::GetConsoleMode(input, &initial_input) && ::GetConsoleMode(output, &initial_output), "could not inspect initial console modes");
     initial_output &= ~DWORD(ENABLE_VIRTUAL_TERMINAL_PROCESSING);
@@ -96,7 +144,7 @@ void foreground(bool private_console)
     group_grow::DashboardFrame frame;
     frame.title = "Private console";
     frame.sharing = group_grow::DashboardFrame::Sharing::enrolled;
-    frame.add(group_grow::DashboardFrame::workers, "Online helper");
+    frame.add(group_grow::DashboardFrame::workers, "Online worker");
     frame.add(group_grow::DashboardFrame::workers, "Local CPU");
     frame.add(group_grow::DashboardFrame::workers, "Local GPU");
     ConsoleOutput console;
@@ -122,8 +170,8 @@ void foreground(bool private_console)
             check(console.take().find(expected) != std::string::npos, expected);
         };
         press(L"?", "Dashboard help");
-        press(L"a", "xchplot2 compute setup helper.invite");
-        press(L"3", "Online helper");
+        press(L"a", "xchplot2 compute join");
+        press(L"3", "Online worker");
         key(input, VK_DOWN, 0, 2, ENHANCED_KEY);
         press(L"", "> Local GPU");
         press(L"/absent\r", "No matching rows");
@@ -155,6 +203,7 @@ int main(int argc, char** argv)
         bool const private_console = argc == 2 && std::string_view(argv[1]) == "--private-console";
         check(argc == 1 || private_console, "supply --private-console only inside an isolated test terminal");
         foreground(private_console);
+        numbered_pool_input();
         if (report) std::fputs("Windows foreground console passed\n", report);
     }
     catch (std::exception const& error)

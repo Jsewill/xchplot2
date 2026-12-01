@@ -12,7 +12,8 @@ namespace group_grow
 {
 struct FarmingUpdate
 {
-    unsigned version = 3;
+    static constexpr unsigned current_version = 4;
+    unsigned version = current_version;
     std::string id, job_id, source_policy;
     uint64_t source_revision = 0, generation = 0;
     FarmingConfig config;
@@ -34,6 +35,10 @@ inline std::string farming_policy_digest(FarmingState state)
     for (auto& d : state.directories) { d.extents.clear(); d.sealed_files = 0; d.fill_stop.clear(); }
     return stream_state::digest(farming_state_text(state));
 }
+// V3 request IDs bind the original, lexicographically ordered field names.
+inline constexpr std::pair<std::string_view, std::string_view> farming_update_v3_fields[] = {
+    {"meta-group", "collection"}, {"meta-slots", "collection-slots"}, {"fixed-meta", "fixed-collection"}
+};
 inline std::string farming_update_text(FarmingUpdate const& update)
 {
     std::ostringstream out;
@@ -56,7 +61,18 @@ inline std::string farming_update_text(FarmingUpdate const& update)
     if (update.version >= 3)
     {
         out << update.source_revision << ' ' << update.generation << ' ' << update.expected.size() << '\n';
-        for (auto const& [field, value] : update.expected) out << std::quoted(field) << ' ' << std::quoted(value) << '\n';
+        if (update.version == 3)
+        {
+            std::map<std::string_view, std::string_view> saved;
+            for (auto const& [field, value] : update.expected)
+            {
+                std::string_view name = field;
+                for (auto [old, current] : farming_update_v3_fields) if (field == current) name = old;
+                saved.emplace(name, value);
+            }
+            for (auto [field, value] : saved) out << std::quoted(field) << ' ' << std::quoted(value) << '\n';
+        }
+        else for (auto const& [field, value] : update.expected) out << std::quoted(field) << ' ' << std::quoted(value) << '\n';
         out << update.supersedes.size() << '\n';
         for (auto const& id : update.supersedes) out << std::quoted(id) << '\n';
     }
@@ -79,8 +95,8 @@ template<class Visitor> inline void farming_update_fields_visit(FarmingUpdate& t
     GROW_UPDATE_FIELD("farming-max-eligible-groups", config.max_eligible_families_per_resource);
     GROW_UPDATE_FIELD("farming-cpu-work-weight", config.cpu_work_weight); GROW_UPDATE_FIELD("farming-io-work-weight", config.io_work_weight);
     GROW_UPDATE_FIELD("farming-deadline-ms", config.deadline_seconds); GROW_UPDATE_FIELD("farming-challenge-period", config.challenge_seconds);
-    GROW_UPDATE_FIELD("group-members", config.group_members_override); GROW_UPDATE_FIELD("meta-slots", config.meta_slots_override);
-    GROW_UPDATE_FIELD("meta-group", config.meta_group_override); GROW_UPDATE_FIELD("fixed-meta", config.fixed_meta);
+    GROW_UPDATE_FIELD("group-members", config.group_members_override); GROW_UPDATE_FIELD("collection-slots", config.collection_slots_override);
+    GROW_UPDATE_FIELD("collection", config.collection_override); GROW_UPDATE_FIELD("fixed-collection", config.fixed_collection);
     GROW_UPDATE_FIELD("farming-chain-us-per-member", config.chain_seconds_per_member); GROW_UPDATE_FIELD("farming-index-ns-per-entry", config.index_seconds_per_entry);
     GROW_UPDATE_FIELD("farming-index-entry-bytes", config.compressed_index_bytes_per_entry);
     GROW_UPDATE_FIELD("farming-lookup-member-bytes", config.lookup_memory_per_member);
@@ -225,10 +241,10 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
 {
     std::istringstream in(body); std::string magic; std::getline(in, magic);
     require(magic == "ordinary-group-farming-update-v1" || magic == "ordinary-group-farming-update-v2" ||
-        magic == "ordinary-group-farming-update-v3",
+        magic == "ordinary-group-farming-update-v3" || magic == "ordinary-group-farming-update-v4",
         "unsupported farming update request");
     FarmingUpdate result;
-    result.version = magic == "ordinary-group-farming-update-v1" ? 1 : magic == "ordinary-group-farming-update-v2" ? 2 : 3;
+    result.version = unsigned(magic.back() - '0');
     in >> std::quoted(result.id) >> std::quoted(result.job_id) >> std::quoted(result.source_policy);
     require(in && farming_update_digest(result.id) && farming_update_digest(result.job_id) && farming_update_digest(result.source_policy),
         "invalid farming update identity");
@@ -278,6 +294,12 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
         for (size_t i = 0; i < fields; ++i)
         {
             std::string field, value; in >> std::quoted(field) >> std::quoted(value);
+            if (result.version == 3)
+                for (auto [old, current] : farming_update_v3_fields)
+                {
+                    require(field != current, "invalid farming update field precondition");
+                    if (field == old) { field = current; break; }
+                }
             require(in && field.size() <= 512 && value.size() <= (farming_profile_metadata_bytes + std::string_view("1\n").size()) * 16 && desired.contains(field),
                 "invalid farming update field precondition");
             (void)farming_update_expected_values(value);
@@ -413,7 +435,7 @@ class FarmingUpdateMailbox
 {
     struct Replica
     {
-        std::unique_ptr<FarmingMetadataDirectory> metadata;
+        std::shared_ptr<FarmingMetadataDirectory> metadata;
         int lock = -1;
         ~Replica() { if (lock >= 0) file_io::close_file(lock); }
     };
@@ -490,7 +512,7 @@ class FarmingUpdateMailbox
     }
     uint64_t alignment(Replica const& replica) const
     {
-        file_io::Space space{}; require(!file_io::space_path(replica.metadata->root, &space) && space.f_frsize,
+        file_io::Space space{}; require(!file_io::space_path(replica.metadata->record_volume(), &space) && space.f_frsize,
             "cannot inspect farming update allocation units");
         return space.f_frsize;
     }
@@ -505,10 +527,10 @@ class FarmingUpdateMailbox
             auto const allowance = state_.update_reserved_bytes;
             auto const needed = farming_update_aligned(bytes, alignment(replica));
             require(updates <= allowance && needed <= allowance - updates, "migration control metadata exceeds its reserved allowance");
-            file_io::Space space{}; require(!file_io::space_path(replica.metadata->root, &space) && space.f_frsize &&
+            file_io::Space space{}; require(!file_io::space_path(replica.metadata->record_volume(), &space) && space.f_frsize &&
                 space.f_bavail <= UINT64_MAX / space.f_frsize, "cannot inspect migration control free space");
             auto const free = space.f_bavail * space.f_frsize;
-            auto const headroom = replica.metadata->root == migration_authority_ ? 0 : state_.headroom;
+            auto const headroom = replica.metadata->root == migration_authority_ || replica.metadata->separate_record_volume() ? 0 : state_.headroom;
             require(headroom <= free && needed <= free - headroom, "migration controls would consume declared headroom");
             return;
         }
@@ -562,11 +584,11 @@ class FarmingUpdateMailbox
         }
         auto const needed = farming_update_aligned(bytes, alignment(replica));
         if (needed > available) throw FarmingUpdateSpaceError(needed, available);
-        file_io::Space space{}; require(!file_io::space_path(replica.metadata->root, &space), "cannot inspect farming update free space");
+        file_io::Space space{}; require(!file_io::space_path(replica.metadata->record_volume(), &space), "cannot inspect farming update free space");
         require(space.f_bavail <= UINT64_MAX / space.f_frsize, "farming update free-space overflow");
         auto const free = space.f_bavail * space.f_frsize;
-        require(free >= state_.headroom && needed <= free - state_.headroom,
-            "farming update would consume the required free-space allowance");
+        auto const headroom = replica.metadata->separate_record_volume() ? 0 : state_.headroom;
+        require(free >= headroom && needed <= free - headroom, "farming update would consume the required free-space allowance");
     }
     void publish(std::string const& name, std::string const& body)
     {
@@ -646,13 +668,14 @@ class FarmingUpdateMailbox
             require(farming_update_allocation(replica->metadata->path) <= state_.update_reserved_bytes,
                 "staged farming controls exceed their reserved update metadata allowance");
             file_io::Space staged_space{};
-            require(!file_io::space_path(replica->metadata->root, &staged_space) && staged_space.f_frsize &&
+            auto const headroom = replica->metadata->separate_record_volume() || replica->metadata->root == migration_authority_ ? 0 : state_.headroom;
+            require(!file_io::space_path(replica->metadata->record_volume(), &staged_space) && staged_space.f_frsize &&
                 staged_space.f_bavail <= UINT64_MAX / staged_space.f_frsize &&
-                staged_space.f_bavail * staged_space.f_frsize >= (replica->metadata->root == migration_authority_ ? 0 : state_.headroom),
+                staged_space.f_bavail * staged_space.f_frsize >= headroom,
                 "staged farming controls consumed declared filesystem headroom");
             grow_failpoint("farm-control-before-publication");
             unchanged(); replica->metadata->check();
-            require(!file_io::rename_file(staged, path, expected[i].has_value()), "cannot publish farming control snapshot");
+            rename_farming_record(staged, path, expected[i].has_value());
             stream_state::sync_path(replica->metadata->path, true); replica->metadata->check();
             grow_failpoint("farm-control-published");
         }
@@ -661,12 +684,15 @@ class FarmingUpdateMailbox
 public:
     FarmingUpdateMailbox(FarmingState const& state, std::optional<bool> legacy, bool acquire, uint64_t memory = UINT64_MAX,
         std::span<std::filesystem::path const> runtime_paths = {}, std::span<FarmingControlNativeBinding const> control_bindings = {},
-        bool migration = false, std::filesystem::path migration_authority = {}) :
+        bool migration = false, std::filesystem::path migration_authority = {},
+        std::map<std::filesystem::path, std::shared_ptr<FarmingMetadataDirectory>> const& reviewed = {}) :
         state_(state), memory_(memory), migration_(migration), migration_authority_(std::move(migration_authority)), control_bindings_(control_bindings.begin(), control_bindings.end())
     {
         if (!control_bindings_.empty()) (void)farming_control_source_shape(state_, control_bindings_);
         std::map<std::string, std::filesystem::path> ordered;
         require(runtime_paths.empty() || runtime_paths.size() >= state.directories.size(), "farming update runtime bindings are incomplete");
+        require(reviewed.empty() || (!acquire && !migration),
+            "reviewed farming metadata is restricted to read-only ordinary controls");
         bool const has_members = std::any_of(state.directories.begin(), state.directories.end(), farming_member);
         terminal_ = !has_members;
         if (terminal_) return;
@@ -680,9 +706,14 @@ public:
         }
         for (auto const& [identity, root] : ordered)
         {
-            auto metadata = std::make_unique<FarmingMetadataDirectory>(root, legacy);
+            if (!std::filesystem::is_directory(root)) continue;
+            auto const at = reviewed.find(root);
+            auto metadata = at == reviewed.end() ? nullptr : at->second;
+            require(!metadata || metadata->root == root, "reviewed farming controls changed destination");
+            if ((metadata ? metadata->directory_identity() : farming_directory_identity(root)) != identity) continue;
+            if (!metadata) metadata = std::make_shared<FarmingMetadataDirectory>(root, legacy);
             if (!metadata->root_pin || !metadata->recorded) continue;
-            if (farming_directory_identity(root) != identity) continue;
+            require(metadata->directory_identity() == identity, "farming update destination changed during discovery");
             if (!migration_)
             {
                 auto source = metadata->path / "grow-farm.plan";
@@ -845,7 +876,7 @@ public:
                     {
                         require(requests.size() < farming_update_history, "farming update history needs complete-member compaction");
                         bytes = grow_add(bytes, saved.body.size());
-                        require(bytes < memory_ / 32, "farming update union exceeds --max-ram");
+                        require(bytes < memory_ / 32, "farming update union exceeds --max-host-ram");
                         auto const id = file.update.id;
                         requests.emplace(id, FarmingUpdateRecord{std::move(file), {}, saved.body, saved.digest});
                     }
@@ -859,7 +890,7 @@ public:
                     {
                         require(receipts.size() <= farming_update_history, "too many farming update receipts");
                         bytes = grow_add(bytes, saved.body.size());
-                        require(bytes < memory_ / 32, "farming update union exceeds --max-ram");
+                        require(bytes < memory_ / 32, "farming update union exceeds --max-host-ram");
                     }
                     else
                     {
@@ -1147,14 +1178,14 @@ public:
                 std::find(update.supersedes.begin(), update.supersedes.end(), record.file.update.id) != update.supersedes.end()) --remaining;
         require(remaining < farming_update_slots, "too many unresolved farming updates; resolve or cancel a waiting request before submitting another");
         require(generation < UINT64_MAX, "farming update generation exhausted");
-        update.version = 3; update.job_id = state_.job_id; update.generation = generation + 1;
+        update.version = FarmingUpdate::current_version; update.job_id = state_.job_id; update.generation = generation + 1;
         update.id = farming_update_id(update);
         auto const body = farming_update_text(update);
         check_farming_state_size(body.size(), memory_);
         (void)parse_farming_update(body);
         uint64_t union_bytes = grow_add(body.size(), farming_update_receipt_bytes);
         for (auto const& record : saved) union_bytes = grow_add(union_bytes, grow_add(record.body.size(), farming_update_receipt_bytes));
-        require(union_bytes < memory_ / 32, "farming update union exceeds --max-ram");
+        require(union_bytes < memory_ / 32, "farming update union exceeds --max-host-ram");
         for (auto const& replica : replicas_)
         {
             auto const required = grow_add(farming_update_aligned(body.size() + 65, alignment(*replica)),

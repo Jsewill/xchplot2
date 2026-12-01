@@ -17,6 +17,7 @@
 // SYCL header tree from non-acpp compilers). The SYCL-typed entry
 // points live in SortSyclCub.cpp (compiled by acpp) and call into
 // the cub_sort_* declarations below.
+#include "gpu/CudaErrorText.hpp"
 #include "gpu/SortCubInternal.cuh"
 
 #include <cub/cub.cuh>
@@ -33,7 +34,7 @@ inline void cuda_check_or_throw(cudaError_t err, char const* what)
 {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string("CUB ") + what + ": " +
-                                 cudaGetErrorString(err));
+                                 cuda_error_text(err));
     }
 }
 

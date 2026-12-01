@@ -16,9 +16,12 @@
 
 #pragma once
 
+#include "gpu/AsyncErrorLog.hpp"
+
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -28,6 +31,7 @@
 namespace pos2gpu {
 
 struct GpuBufferPool;
+enum class StreamingTier;
 class  HostPinnedPool;
 
 struct GpuPipelineConfig {
@@ -39,6 +43,8 @@ struct GpuPipelineConfig {
     // Optional application host-compute cap for streaming fragment merges.
     // Zero retains the existing parallel merge policy.
     unsigned host_threads = 0;
+    // Group construction shares these permits with active destination writers.
+    std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
 
     // Device bytes the T2/T3 two-phase match may spend on its candidate
     // scratch. The match is a VRAM-for-speed trade that the peak models do
@@ -78,7 +84,26 @@ struct GpuPipelineResult {
     uint64_t t3_count = 0;
 };
 
-// Optional bounded handoff for consumers that retain a compact representation.
+// A match count or bucket offset is used to size buffers and index them.
+// Finish its transfer and dispatch pending backend errors before using it.
+template<class Finish>
+void finish_match_readback(char const* what, Finish finish)
+{
+    finish();
+    if (auto const n = async_error_count()) {
+        auto message = std::string(what) + " readback failed after " + std::to_string(n) +
+            " asynchronous backend error(s). First error: " + first_async_error();
+        auto const loss = async_device_loss();
+        if (!loss.empty()) {
+            message += "\nDevice loss: " + loss;
+            if (lost_gpu_backend(loss) == "level_zero")
+                message += "\nOn Linux, check the xe or i915 kernel log for an engine reset.";
+        }
+        throw std::runtime_error(message);
+    }
+}
+
+// Bounded handoff for CPU consumers of sorted GPU fragments.
 // The caller owns a pinned transfer allocation and consumes each tile
 // synchronously before its window is reused. Device drains split the allocation
 // into alternating windows so the next transfer can overlap CPU consumption.
@@ -89,6 +114,7 @@ struct GpuPipelineResult {
 // host-sort tiers still need their full-size merge buffer internally. Streaming
 // sink calls must not stop at an intermediate table boundary.
 struct GpuFragmentSink {
+    static constexpr size_t window_bytes = size_t(64) << 20;
     std::span<uint64_t> pinned_window;
     void* context = nullptr;
     void (*consume)(void* context, std::span<uint64_t const> tile,
@@ -118,6 +144,7 @@ struct GpuFragmentSink {
             auto const size = remaining < pinned_window.size() ? remaining : pinned_window.size();
             auto const tile = pinned_window.first(size);
             transfer(tile, offset);
+            check_gpu_output();
             consume(context, tile, count);
             offset += size;
         }
@@ -162,6 +189,7 @@ struct GpuFragmentSink {
             for (;;)
             {
                 pending->wait_and_throw();
+                check_gpu_output();
                 pending.reset();
                 offset += current.size();
                 auto next = offset < count ? tile_at(slot ^ 1, offset) : std::span<uint64_t>{};
@@ -210,10 +238,6 @@ struct GpuDeviceFragmentOutput {
 // One-shot path: allocates a transient pool, runs the pipeline, then copies
 // the pinned T3 fragments into t3_fragments_storage so the result is
 // self-contained after the pool is destroyed.
-//
-// If XCHPLOT2_STREAMING=1 is set in the environment, this routes through
-// run_gpu_pipeline_streaming() instead — useful for exercising the low-VRAM
-// path from unchanged call sites.
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg);
 
 // Batch path: runs the pipeline writing D2H into pool.h_pinned_t3[pinned_index]
@@ -271,6 +295,7 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
 // demand for that buffer (one-shot `test` mode). A fully-populated
 // StreamingPinnedScratch saves all 6 sycl::malloc_host calls per plot.
 struct StreamingPinnedScratch {
+    void set_tier(StreamingTier tier);
     uint64_t* h_meta         = nullptr;
     uint32_t* h_keys_merged  = nullptr;
     uint32_t* h_t2_xbits     = nullptr;
@@ -452,7 +477,7 @@ struct StreamingPinnedScratch {
     // to a TempFile-backed disk home (streamed through the shared
     // SpillEngine's 64 MiB of pinned staging) instead of a full pinned
     // allocation. Chosen largest-first by BatchPlotter's budget policy
-    // from --max-host-ram / XCHPLOT2_MAX_HOST_RAM. Default (all false) =
+    // from --max-host-ram. Default (all false) =
     // no spill, byte-identical to the historical all-pinned path.
     // Two redirect classes:
     //   - DMA tables (SpillBuffer, device<->disk via the shared 64 MiB
@@ -523,7 +548,20 @@ void      streaming_free_pinned_uint64(uint64_t* ptr);
 uint32_t* streaming_alloc_pinned_uint32(size_t count);
 void      streaming_free_pinned_uint32(uint32_t* ptr);
 
-// Verify the XCHPLOT2_HOST_GUARD redzones on every live pinned-host
+// Ordinary writers keep one pageable fragment vector per admitted drain slot.
+// A single GPU producer shares this pinned transfer window across all slots.
+class GpuWriterWindow {
+public:
+    static size_t bytes_for(int k, StreamingTier tier);
+    explicit GpuWriterWindow(size_t bytes);
+    GpuPipelineResult generate(GpuPipelineConfig const&, GpuBufferPool*,
+                               StreamingPinnedScratch const&, std::vector<uint64_t>& slot);
+private:
+    size_t entries_;
+    std::unique_ptr<uint64_t, decltype(&streaming_free_pinned_uint64)> pinned_;
+};
+
+// Verify the --host-guard redzones on every live pinned-host
 // allocation, reporting any damage to stderr with the buffer name and the
 // overrun distance. No-op unless the guard is enabled. The pipeline calls
 // this at each phase boundary; consumers that hold pinned buffers across

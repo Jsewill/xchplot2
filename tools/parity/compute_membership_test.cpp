@@ -11,6 +11,59 @@
 #include <sys/stat.h>
 #endif
 
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+static std::filesystem::path competing_export, uncertain_export, unsupported_rename;
+static std::filesystem::path public_pool_parent;
+static std::filesystem::path refused_pool, failed_staging_directory;
+static bool fail_directory_sync = false;
+extern "C" char* __real_mkdtemp(char*);
+extern "C" char* __wrap_mkdtemp(char* name)
+{
+    auto result = __real_mkdtemp(name);
+    if (result && !public_pool_parent.empty() && std::filesystem::path(result).parent_path() == public_pool_parent) {
+        public_pool_parent.clear();
+        if (::chmod(result, 0777)) std::terminate();
+    }
+    return result;
+}
+extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
+extern "C" int __real_fsync(int);
+extern "C" int __wrap_renameat2(int source, char const* from, int destination, char const* to, unsigned flags)
+{
+    if (!refused_pool.empty() && refused_pool == to) {
+        failed_staging_directory = from; refused_pool.clear(); errno = ENOSPC; return -1;
+    }
+    if (competing_export == to)
+    {
+        std::ofstream(to) << "competing writer";
+        competing_export.clear();
+    }
+    if (unsupported_rename == to)
+    {
+        unsupported_rename.clear(); errno = EOPNOTSUPP; return -1;
+    }
+    int const result = __real_renameat2(source, from, destination, to, flags);
+    if (!result && uncertain_export == to)
+    {
+        fail_directory_sync = true;
+        uncertain_export.clear();
+    }
+    return result;
+}
+extern "C" int __wrap_fsync(int fd)
+{
+    struct stat info{};
+    struct stat staged{};
+    if (!failed_staging_directory.empty() && !::fstat(fd, &info) && !::lstat(failed_staging_directory.c_str(), &staged) &&
+        info.st_dev == staged.st_dev && info.st_ino == staged.st_ino) { errno = EIO; return -1; }
+    if (fail_directory_sync && !::fstat(fd, &info) && S_ISDIR(info.st_mode))
+    {
+        fail_directory_sync = false; errno = EIO; return -1;
+    }
+    return __real_fsync(fd);
+}
+#endif
+
 using namespace group_grow::pool;
 using pool_test::require;
 namespace
@@ -85,7 +138,52 @@ void lifecycle()
 {
     pool_test::Directory directory; auto root = directory.path / std::filesystem::path(u8"membership-\u03bb-\u5b58"); std::filesystem::create_directory(root);
     auto authority = create_pool(root / "authority", "authority");
-    invite_pool(authority, root / "first.invite", "first"); auto first = join_pool(root / "first.invite", root / "first");
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    auto const exposed = root / "public-volume";
+    std::filesystem::create_directory(exposed);
+    public_pool_parent = exposed;
+    rejects([&] { create_pool(exposed / "pool", "public-volume"); });
+    require(public_pool_parent.empty() && std::filesystem::is_empty(exposed),
+        "private pool credentials were left on a volume that ignored the private directory mode");
+    auto const refused = root / "refused-pool"; refused_pool = refused;
+    try { create_pool(refused, "refused"); throw std::runtime_error("failed pool publication succeeded"); }
+    catch (std::filesystem::filesystem_error const& error) {
+        require(error.code() == std::errc::no_space_on_device, "failed pool cleanup changed the publication error");
+    }
+    require(!failed_staging_directory.empty() && std::filesystem::is_directory(failed_staging_directory) &&
+        std::filesystem::is_empty(failed_staging_directory), "failed writeback recycled the staged credential directory");
+    failed_staging_directory.clear();
+#endif
+    auto const initial = read(authority.tls.cert_file);
+    rejects([&] { invite_pool(authority, root / "missing" / "first.invite", "first"); });
+    require(read(authority.tls.cert_file) == initial && !std::filesystem::exists(authority.directory / "invitation.pending"),
+        "failed invitation export consumed a membership or blocked further issuance");
+    auto const invitation = root / "first.invite";
+    rejects([&] { invite_pool(authority, authority.directory / "invitation.pending", "first"); });
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    unsupported_rename = invitation;
+#endif
+    invite_pool(authority, invitation, "first");
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    require(unsupported_rename.empty(), "invitation did not exercise hard-link publication");
+#endif
+    auto const response = read(invitation), issued = read(authority.tls.cert_file);
+    invite_pool(authority, invitation, "first");
+    rejects([&] { invite_pool(authority, invitation, "other"); });
+    require(read(invitation) == response && read(authority.tls.cert_file) == issued, "completed invitation retry replaced enrollment");
+    auto const pending = authority.directory / "invitation.pending";
+    // Exit before export, after export but before policy commit, and after commit.
+    for (unsigned stage = 0; stage < 3; ++stage)
+    {
+        write(pending, response);
+        if (stage != 2) write(authority.tls.cert_file, initial);
+        if (!stage) std::filesystem::remove(invitation);
+        rejects([&] { invite_pool(authority, root / "other.invite", "other"); });
+        invite_pool(authority, invitation, "first");
+        require(read(invitation) == response && read(authority.tls.cert_file) == issued && !std::filesystem::exists(pending),
+            "interrupted invitation did not recover the original response and membership");
+    }
+    auto first = join_pool(invitation, root / "first");
     invite_pool(authority, root / "second.invite", "second"); auto second = join_pool(root / "second.invite", root / "second");
     auto defaults = first.defaults; defaults.cpus = 2; defaults.broker = "127.0.0.1:12345"; configure_pool(first, defaults);
     auto before = certificate_identity(first.tls.cert_file);
@@ -100,24 +198,57 @@ void lifecycle()
     write(root / "occupied", "unchanged"); auto old_policy = pool_policy(authority.tls.membership_directory);
     rejects([&] { sign_pool_renewal(authority, root / "first.request", root / "occupied"); });
     require(pool_policy(authority.tls.membership_directory) == old_policy && read(root / "occupied") == "unchanged", "failed renewal changed policy or destination");
+    auto const signing = authority.directory / "renewal.pending";
+    for (auto const& destination : {root / "missing" / "first.renewal", signing, authority.directory / "invitation.pending"})
+    {
+        rejects([&] { sign_pool_renewal(authority, root / "first.request", destination); });
+        require(pool_policy(authority.tls.membership_directory) == old_policy && !std::filesystem::exists(signing),
+            "failed renewal export superseded credentials or blocked further issuance");
+        check_pool_peer(authority.tls.membership_directory, first.node_id, before);
+    }
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    auto const occupied = root / "competing.renewal";
+    competing_export = unsupported_rename = occupied;
+    rejects([&] { sign_pool_renewal(authority, root / "first.request", occupied); });
+    require(read(occupied) == "competing writer" && !std::filesystem::exists(signing) &&
+        pool_policy(authority.tls.membership_directory) == old_policy, "a racing export changed membership or blocked issuance");
+#endif
+    invite_pool(authority, root / "after-failure.invite", "after failure");
     auto before_signing = read(authority.tls.cert_file);
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    uncertain_export = root / "first.renewal";
+    rejects([&] { sign_pool_renewal(authority, root / "first.request", root / "first.renewal"); });
+    auto const uncertain_response = read(root / "first.renewal");
+    require(!uncertain_response.empty() && std::filesystem::exists(signing) && read(authority.tls.cert_file) == before_signing,
+        "an uncertain publication lost the response or superseded the working certificate");
+#endif
     sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
     auto signed_replacement = read(root / "first.renewal");
+#ifdef GROW_TEST_WRAP_POOL_EXPORT
+    require(signed_replacement == uncertain_response, "retry changed an already visible replacement");
+#endif
     auto committed_policy = pool_policy(authority.tls.membership_directory);
     sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
     require(read(root / "first.renewal") == signed_replacement && pool_policy(authority.tls.membership_directory) == committed_policy,
         "completed renewal replay reissued credentials or changed signed policy");
-    // Restore the pre-commit bundle beside a durable signing journal, as if
-    // the authority exited after preparing the response and before commit.
     Writer journal; auto original_request = read(root / "first.request");
     journal.bytes({reinterpret_cast<uint8_t const*>(original_request.data()), original_request.size()});
     journal.bytes({reinterpret_cast<uint8_t const*>(signed_replacement.data()), signed_replacement.size()});
-    write(authority.directory / "renewal.pending", {reinterpret_cast<char const*>(journal.data().data()), journal.data().size()});
-    write(authority.tls.cert_file, before_signing); std::filesystem::remove(root / "first.renewal");
-    rejects([&] { invite_pool(authority, root / "blocked.invite", "blocked"); });
-    sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
-    require(read(root / "first.renewal") == signed_replacement && !std::filesystem::exists(authority.directory / "renewal.pending"),
-        "interrupted renewal signing did not recover its original response");
+    auto const after_signing = read(authority.tls.cert_file);
+    // Include an old signer that committed its policy before exporting.
+    for (bool committed : {false, true}) for (bool exported : {false, true})
+    {
+        write(signing, {reinterpret_cast<char const*>(journal.data().data()), journal.data().size()});
+        write(authority.tls.cert_file, committed ? after_signing : before_signing);
+        if (!exported) std::filesystem::remove(root / "first.renewal");
+        rejects([&] { invite_pool(authority, root / "blocked.invite", "blocked"); });
+        rejects([&] { sign_pool_renewal(authority, root / "first.request", root / "occupied"); });
+        require(read(authority.tls.cert_file) == (committed ? after_signing : before_signing),
+            "failed retry changed the committed policy");
+        sign_pool_renewal(authority, root / "first.request", root / "first.renewal");
+        require(read(root / "first.renewal") == signed_replacement && !std::filesystem::exists(signing) &&
+            read(authority.tls.cert_file) == after_signing, "interrupted renewal did not recover its original response and policy");
+    }
     rejects([&] { check_pool_peer(authority.tls.membership_directory, first.node_id, before); });
     rejects([&] { import_pool_renewal(second, root / "first.renewal"); });
     invite_pool(authority, root / "unrelated.invite", "unrelated");
@@ -265,6 +396,41 @@ void mixed_tls()
         rejects([&] { (void)connect_members(server, client, saved_server, !saved_server); });
     }
 }
+void pairing_transport()
+{
+    pool_test::Directory directory;
+    auto issuer = create_pool(directory.path / "issuer", "creator");
+    auto tls = issuer.tls; tls.timeout_ms = 1000; tls.listen_interfaces = {"lo"}; tls.pairing_listener = true;
+    Listener listener({"127.0.0.1", 0, issuer.server_name}, tls);
+    auto endpoint = listener.endpoint(); endpoint.server_name = issuer.server_name;
+    auto accept = [&] { return std::async(std::launch::async, [&] { return listener.accept(1000); }); };
+    auto until = [] { return std::chrono::steady_clock::now() + std::chrono::seconds(2); };
+    {
+        auto accepted = accept();
+        auto client = Channel::connect_pairing(endpoint, issuer.pool_id, until()); auto server = accepted.get();
+        require(client.pairing() && server.pairing() && client.pairing_pool() == issuer.pool_id &&
+            client.pairing_authority() == public_pool_authority(issuer), "pairing did not authenticate the selected pool");
+        rejects([&] { client.send(Message::Control, {}); });
+        rejects([&] { server.send(Message::Reply, {}); });
+        client.send(Message::Pairing, {}); require(server.receive().type == Message::Pairing, "pairing frame did not arrive");
+    }
+    {
+        auto accepted = accept();
+        rejects([&] { (void)Channel::connect_pairing(endpoint, random_token(), until()); });
+        (void)accepted.get();
+    }
+    {
+        auto accepted = accept(); auto client = Channel::connect(endpoint, issuer.tls); auto server = accepted.get();
+        require(!server.pairing() && server.peer_node_id() == issuer.node_id, "pairing listener lost mutual TLS on a normal session");
+        rejects([&] { client.send(Message::Pairing, {}); });
+        client.send(Message::Control, {}); require(server.receive().type == Message::Control, "authenticated control frame did not arrive");
+    }
+    tls.pairing_listener = false;
+    Listener closed({"127.0.0.1", 0}, tls);
+    auto accepted = std::async(std::launch::async, [&] { try { (void)closed.accept(1000); } catch (std::exception const&) {} });
+    rejects([&] { (void)Channel::connect_pairing(closed.endpoint(), issuer.pool_id, until()); });
+    accepted.get();
+}
 void read_only_membership()
 {
     pool_test::Directory directory; auto root = directory.path;
@@ -293,7 +459,7 @@ int main(int argc, char** argv)
     try
     {
         lifecycle();
-        if (argc > 1 && std::string_view(argv[1]) == "--network") { live_revocation(); mixed_tls(); read_only_membership(); }
+        if (argc > 1 && std::string_view(argv[1]) == "--network") { live_revocation(); mixed_tls(); read_only_membership(); pairing_transport(); }
         std::cout << "signed pool policy, revocation, credential rotation and legacy recovery passed\n"; return 0;
     }
     catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }

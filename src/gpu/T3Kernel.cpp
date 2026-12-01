@@ -16,6 +16,7 @@
 #include "gpu/T3Kernel.cuh"
 #include "gpu/T3Offsets.cuh"
 #include "host/PoolSizing.hpp"
+#include "host/PlotParameters.hpp"
 
 #include <climits>
 #include <cstdint>
@@ -28,12 +29,14 @@ namespace pos2gpu {
 
 T3MatchParams make_t3_params(int k, int strength)
 {
+    validate_plot_parameters(k, strength);
     T3MatchParams p{};
     p.k                     = k;
     p.strength              = strength;
     p.num_section_bits      = (k < 28) ? 2 : (k - 26);
     p.num_match_key_bits    = strength;
     p.num_match_target_bits = k - p.num_section_bits - p.num_match_key_bits;
+    p.fine_bits = streaming_match_index_bits(p.num_section_bits + p.num_match_key_bits, p.num_match_target_bits);
     return p;
 }
 
@@ -51,9 +54,6 @@ struct T3Derived {
     uint32_t num_sections;
     uint32_t num_match_keys;
     uint32_t num_buckets;
-    uint64_t fine_entries;
-    size_t   bucket_bytes;
-    size_t   fine_bytes;
     size_t   temp_needed;
     uint32_t target_mask;
     int      num_test_bits;
@@ -69,11 +69,7 @@ T3Derived derive_t3(T3MatchParams const& params)
     d.num_sections    = 1u << params.num_section_bits;
     d.num_match_keys  = 1u << params.num_match_key_bits;
     d.num_buckets     = d.num_sections * d.num_match_keys;
-    uint64_t const fine_count = 1ull << params.fine_bits;
-    d.fine_entries    = uint64_t(d.num_buckets) * fine_count + 1;
-    d.bucket_bytes    = sizeof(uint64_t) * (d.num_buckets + 1);
-    d.fine_bytes      = sizeof(uint64_t) * d.fine_entries;
-    d.temp_needed     = d.bucket_bytes + d.fine_bytes;
+    d.temp_needed     = match_index_bytes(d.num_buckets, params.fine_bits);
     d.target_mask     = (params.num_match_target_bits >= 32)
                           ? 0xFFFFFFFFu
                           : ((1u << params.num_match_target_bits) - 1u);
@@ -96,8 +92,7 @@ void launch_t3_match_prepare(
     sycl::queue& q)
 {
     if (!plot_id_bytes || !temp_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
 
     T3Derived const d = derive_t3(params);
 
@@ -140,8 +135,7 @@ void launch_t3_match_range(
 {
     (void)t2_count;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_sorted_meta || !d_sorted_xbits || !d_sorted_mi
         || !d_out_pairings || !d_out_count) throw std::invalid_argument("invalid argument to launch wrapper");
@@ -196,8 +190,7 @@ void launch_t3_match_section_pair_range(
 {
     (void)t2_count;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_meta_l_slice || !d_meta_r_slice
         || !d_sorted_xbits || !d_sorted_mi
@@ -254,8 +247,7 @@ void launch_t3_match_section_pair_split_range(
     sycl::queue& q)
 {
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.k < 18 || params.k > 28) throw std::invalid_argument("invalid argument to launch wrapper");
-    if (params.strength < 2)            throw std::invalid_argument("invalid argument to launch wrapper");
+    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_meta_l_slice || !d_xbits_l_slice
         || !d_meta_r_slice || !d_xbits_r_slice || !d_mi_r_slice

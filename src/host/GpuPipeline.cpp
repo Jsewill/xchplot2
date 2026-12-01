@@ -9,12 +9,14 @@
 //                                 real implementation; the one-shot form
 //                                 just wraps it in a temporary pool.
 
+#include "host/PlotParameters.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/VramBudget.hpp"
 #include "host/HostPinnedPool.hpp"
 #include "host/PoolSizing.hpp"
-#include "host/TempFile.hpp"   // P1 host-RAM disk-offload (XCHPLOT2_SPILL_T1META)
+#include "host/TempFile.hpp"   // P1 host-RAM disk-offload
 #include "host/SpillCoverage.hpp"  // spill read guard — see header
 #include "host/SpillEngine.hpp"   // SpillEngine / SpillBuffer — see header
 #include "host/GpuCleanup.hpp"
@@ -70,9 +72,9 @@ namespace {
 //
 // Wraps cudaMalloc / cudaFree so we can: (a) account for live/peak VRAM
 // used by the streaming pipeline, (b) honour a soft device-memory cap
-// set via POS2GPU_MAX_VRAM_MB (throws before the underlying cudaMalloc
+// set via --max-vram (throws before the underlying cudaMalloc
 // when an alloc would push live past the cap), and (c) emit a per-alloc
-// trace under POS2GPU_STREAMING_STATS=1 for manual audits.
+// trace under --gpu-trace on for manual audits.
 //
 // Pinned host allocations are NOT counted — the cap is specifically for
 // device VRAM, and the pinned D2H staging buffer is host-resident.
@@ -81,7 +83,25 @@ struct StreamingStats {
     size_t cap  = 0;   // 0 = no cap
     size_t live = 0;
     size_t peak = 0;
-    std::unordered_map<void*, size_t> sizes;
+    std::map<void*, size_t> sizes;
+    // On discrete Level Zero the driver can retain freed USM allocations
+    // across phases. Tiny, Pinned and Minimal share one device workspace so
+    // that the retained bytes cannot accumulate above the admitted peak.
+    unsigned char* workspace = nullptr;
+    size_t workspace_bytes = 0;
+
+    void* workspace_region(size_t bytes) const
+    {
+        // All live spans belong to this allocation. First-fit coalesces gaps
+        // implicitly as each phase releases its columns.
+        size_t offset = 0;
+        for (auto const& [ptr, length] : sizes) {
+            size_t const next = static_cast<unsigned char*>(ptr) - workspace;
+            if (offset <= next && bytes <= next - offset) break;
+            offset = (next + length + 255) & ~size_t(255);
+        }
+        return offset <= workspace_bytes && bytes <= workspace_bytes - offset ? workspace + offset : nullptr;
+    }
     // Per-plot OWNED pinned-host allocations (h_xs, h_t1_meta when not
     // caller-provided, sort staging, ...). Tracked separately from the
     // device map: they don't count toward the VRAM cap, but they must
@@ -99,37 +119,18 @@ struct StreamingStats {
     // succeeded), this dtor releases the still-live device and pinned-
     // host buffers instead of leaking them across batch iterations.
     ~StreamingStats() {
-        for (auto const& [ptr, bytes] : sizes)
-            release_gpu_memory("streaming device allocation", bytes, &GpuCleanupCharges::device,
-                [owned = ptr] { sycl::free(owned, sycl_backend::queue()); });
+        if (workspace)
+            release_gpu_memory("streaming device workspace", workspace_bytes, &GpuCleanupCharges::device,
+                [&] { sycl::free(workspace, sycl_backend::queue()); });
+        else
+            for (auto const& [ptr, bytes] : sizes)
+                release_gpu_memory("streaming device allocation", bytes, &GpuCleanupCharges::device,
+                    [owned = ptr] { sycl::free(owned, sycl_backend::queue()); });
         for (auto const& [ptr, bytes] : host_ptrs)
             release_gpu_memory("streaming pinned allocation", bytes, &GpuCleanupCharges::host,
                 [owned = ptr] { sycl::free(pos2gpu::host_guard_disarm(owned, "~StreamingStats"), sycl_backend::queue()); });
     }
 };
-
-inline void s_init_from_env(StreamingStats& s)
-{
-    if (char const* v = std::getenv("POS2GPU_MAX_VRAM_MB"); v && v[0]) {
-        s.cap = vram_mib_bytes(v, "POS2GPU_MAX_VRAM_MB");
-    }
-    if (char const* v = std::getenv("POS2GPU_STREAMING_STATS"); v && v[0] == '1') {
-        s.verbose = true;
-    }
-}
-
-// Format a byte count as both raw bytes and decimal MB. The previous
-// `bytes >> 20` form (integer right-shift = truncating divide by 1 MiB)
-// rounded any sub-MiB request down to "0 MB", which masked both the
-// real allocation size and any genuine zero-byte sizing bug at the
-// call site. Use this helper in every error path so a future
-// `requested=0` is unambiguous (raw bytes settles it).
-inline std::string s_fmt_bytes(size_t bytes) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf),
-                  "%zu bytes (%.2f MB)", bytes, bytes / 1048576.0);
-    return std::string(buf);
-}
 
 template <typename T>
 inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reason)
@@ -155,16 +156,19 @@ inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reaso
         throw std::runtime_error(
             std::string("streaming VRAM cap: phase=") + s.phase +
             " alloc=" + reason +
-            " live=" + s_fmt_bytes(s.live) +
-            " + new=" + s_fmt_bytes(bytes) +
-            " would exceed cap=" + s_fmt_bytes(s.cap));
+            " live=" + fmt_alloc_bytes(s.live) +
+            " + new=" + fmt_alloc_bytes(bytes) +
+            " would exceed cap=" + fmt_alloc_bytes(s.cap));
     }
-    void* p = sycl::malloc_device(bytes, sycl_backend::queue());
+    void* p = s.workspace ? s.workspace_region(bytes) : sycl_backend::malloc_device(bytes, sycl_backend::queue());
+    if (s.workspace && !p)
+        throw InsufficientVramError(std::string("streaming workspace exhausted at ") + s.phase + " allocating " +
+                                    reason + " (" + fmt_alloc_bytes(bytes) + " in " + fmt_alloc_bytes(s.workspace_bytes) + ")");
     if (!p) {
         throw std::runtime_error(
             std::string("sycl::malloc_device(") + reason + "): null — phase=" +
-            s.phase + " requested=" + s_fmt_bytes(bytes) +
-            " live=" + s_fmt_bytes(s.live) +
+            s.phase + " requested=" + fmt_alloc_bytes(bytes) +
+            " live=" + fmt_alloc_bytes(s.live) +
             ". Card likely too small for this k via the streaming "
             "pipeline; try a smaller k or a card with more VRAM.");
     }
@@ -188,7 +192,7 @@ inline void* s_malloc_host_raw(StreamingStats& s, size_t bytes,
                                char const* what, sycl::queue& q)
 {
     host_pinned_reserve_check(bytes, what);
-    // XCHPLOT2_HOST_GUARD: over-allocate and paint redzones either side, so
+    // --host-guard: over-allocate and paint redzones either side, so
     // a kernel writing past this buffer is caught here instead of silently
     // damaging whichever allocation follows it. Off by default and then
     // pad is 0, i.e. byte-for-byte the original request. See HostGuard.hpp.
@@ -237,6 +241,18 @@ inline void s_free(StreamingStats& s, T*& ptr)
                 s.live / 1048576.0, s.peak / 1048576.0);
         }
     }
+    if (s.workspace) {
+        // The next allocation may reuse this exact span. A completed queue
+        // also surfaces lost-device errors before the address is recycled.
+        auto& q = sycl_backend::queue();
+        sycl_backend::finish_queue(q);
+        check_gpu_output(s.phase);
+        if (s.sizes.empty()) {
+            auto* workspace = std::exchange(s.workspace, nullptr);
+            checked_gpu_free(s.workspace_bytes, &GpuCleanupCharges::device, [&] { sycl::free(workspace, q); });
+        }
+        return;
+    }
     checked_gpu_free(owned ? owned.mapped() : 0, &GpuCleanupCharges::device,
         [&] { sycl::free(raw, sycl_backend::queue()); });
 }
@@ -263,16 +279,23 @@ struct SyclSpillHostOps final : SpillHostOps {
     void* alloc_staging(std::size_t bytes, char const* what) override {
         return s_malloc_host_raw(*stats, bytes, what, *q);
     }
-    void free_staging(void* p) override {
-        s_free_host(*stats, p, *q);
+    void free_staging(void* p, bool partial) noexcept override {
+        auto const owned = stats->host_ptrs.extract(p);
+        release_gpu_memory("spill staging window", owned ? owned.mapped() : 0, &GpuCleanupCharges::host,
+            [&] { sycl::free(pos2gpu::host_guard_disarm(p, "spill staging window"), *q); }, partial);
     }
     // .wait() is load-bearing, not defensive: the queue is out-of-order, and
     // the caller hands this window straight to an I/O thread.
     void copy_blocking(void* dst, void const* src, std::size_t bytes) override {
         // B580 (AdaptiveCpp 25.10, NEO 26.22) corrupts spill staging when
         // another D2H copy is in flight. Serialize at the shared boundary.
-        if (q->get_device().get_backend() == sycl::backend::level_zero) q->wait();
-        q->memcpy(dst, src, bytes).wait();
+        if (q->get_device().get_backend() == sycl::backend::level_zero) {
+            sycl_backend::finish_queue(*q);
+            check_gpu_output(stats->phase);
+        }
+        auto event = q->memcpy(dst, src, bytes);
+        sycl_backend::finish_copy(*q, event);
+        check_gpu_output(stats->phase);
     }
 };
 
@@ -294,6 +317,16 @@ inline bool spill_announce(bool quiet, std::atomic<bool>& announced)
     return !quiet && !announced.exchange(true, std::memory_order_relaxed);
 }
 
+uint64_t read_match_count(sycl::queue& q, uint64_t const* device_count, char const* what)
+{
+    uint64_t count = 0;
+    finish_match_readback(what, [&] {
+        auto copy = q.memcpy(&count, device_count, sizeof(count));
+        sycl_backend::finish_copy(q, copy);
+    });
+    return count;
+}
+
 // Sanity-check t1_count after T1 match. Healthy plots produce ~2^k
 // entries; anything below total_xs/64 (= 2^(k-6)) — let alone literal
 // zero — points at kernel correctness on the device, not a VRAM
@@ -309,27 +342,8 @@ inline void validate_t1_count(uint64_t t1_count, int k, sycl::queue& q)
 {
     uint64_t const min_plausible = (1ULL << k) >> 6;
     if (t1_count >= min_plausible) return;
-    // The counter copy has completed. An event wait alone does not dispatch
-    // its asynchronous errors to the queue handler.
-    q.throw_asynchronous();
-
-    // Did the kernels run at all? A device that faulted mid-run reaches this
-    // check with the same t1_count == 0 as a device that miscompiled the
-    // matcher, and the advice for the two is opposite: one is a driver/device
-    // problem the parity tests cannot reproduce, the other is exactly what
-    // they exist to catch. The async error count decides it.
-    if (unsigned const n = async_error_count(); n > 0) {
-        auto const loss = async_device_loss();
-        auto message = "T1 match produced " + std::to_string(t1_count) + " entries after " +
-            std::to_string(n) + " asynchronous backend error(s). First error: " + first_async_error();
-        if (!loss.empty())
-        {
-            message += "\nDevice loss: " + loss;
-            if (lost_gpu_backend(loss) == "level_zero")
-                message += "\nOn Linux, check the xe or i915 kernel log for an engine reset.";
-        }
-        throw std::runtime_error(message);
-    }
+    // The sliced path can finish more transfers after its final counter.
+    finish_match_readback("T1 match count", [&] { sycl_backend::deliver_async_errors(q); });
 
     throw std::runtime_error(
         "T1 match produced " + std::to_string(t1_count) + " entries "
@@ -357,6 +371,8 @@ namespace {
 void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
                          bool source_on_host, GpuFragmentSink const& sink)
 {
+    sycl_backend::finish_queue(q);
+    check_gpu_output("fragment writer transfer");
     if (source_on_host)
     {
         sink.drain(count, [&](std::span<uint64_t> tile, uint64_t offset)
@@ -369,11 +385,15 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
     // wait only on each transfer's event while CPU consumption uses the other
     // half of the same pinned allocation. At most one D2H copy is in flight,
     // preserving the Level Zero shared-copy boundary used by spill staging.
-    q.wait_and_throw();
     sink.drain_overlapped(count, [&](std::span<uint64_t> tile, uint64_t offset)
     {
-        return q.memcpy(tile.data(), source + offset, tile.size_bytes());
-    }, [&] { q.wait_and_throw(); });
+        struct Copy {
+            sycl::queue& queue;
+            sycl::event event;
+            void wait_and_throw() { sycl_backend::finish_copy(queue, event); check_gpu_output("fragment writer transfer"); }
+        };
+        return Copy{q, q.memcpy(tile.data(), source + offset, tile.size_bytes())};
+    }, [&] { sycl_backend::finish_queue(q); });
 }
 
 GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
@@ -388,14 +408,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // Grant the T2/T3 two-phase match its VRAM budget for this queue before
     // any match runs. Nothing else bounds that allocation, and it is not
     // covered by the pool sizing — see SyclBackend.hpp.
+    ActiveGpuOutput active(sycl_backend::backend_name(q.get_device().get_backend()));
     sycl_backend::set_twophase_budget(q, cfg.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (cfg.k < 18 || cfg.k > 28 || (cfg.k & 1) != 0) {
-        throw std::runtime_error("k must be even in [18, 28]");
-    }
-    if (cfg.strength < 2) {
-        throw std::runtime_error("strength must be >= 2");
-    }
+    validate_plot_parameters(cfg.k, cfg.strength);
     if (pool.k != cfg.k || pool.strength != cfg.strength
         || pool.testnet != cfg.testnet)
     {
@@ -472,13 +488,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         d_match_temp = pool.d_sort_scratch; match_bytes = pool.sort_scratch_bytes;
         // Some sort backends need little scratch. The Xs sort destination and
         // the later permutation indices are idle during their respective matches.
-        if ((2 * buckets + 2) * sizeof(uint64_t) > match_bytes)
+        if (match_index_bytes(buckets, 0) > match_bytes)
         { d_match_temp = spare; match_bytes = spare_bytes; }
-        uint64_t const words = std::min<uint64_t>(match_bytes, 8u << 20) / sizeof(uint64_t);
         int const desired = std::min(params.num_match_target_bits - 1, std::max(8, params.num_match_target_bits - 8));
-        int bits = 0;
-        while (bits < desired && buckets + 2 + (buckets << (bits + 1)) <= words) ++bits;
-        return bits;
+        return match_index_bits(buckets, desired, std::min<uint64_t>(match_bytes, match_index_budget));
     };
 
     // Sort key/val arrays alias d_storage. Safe because Xs is fully consumed
@@ -496,18 +509,15 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     // ---- per-phase wall-time profiling ----
     // Enabled when either cfg.profile is set (xchplot2 -P / --profile) or
-    // POS2GPU_PHASE_TIMING=1 is in the env. Each phase's wall is measured
+    // --phase-timing on was requested. Each phase's wall is measured
     // around q.wait()s so launches actually drain to the device before the
     // next start sample — adds a sync point but gives an honest breakdown.
     // When disabled, begin/end/report are early-out and add ~zero cost.
-    bool const phase_timing = cfg.profile || [] {
-        char const* v = std::getenv("POS2GPU_PHASE_TIMING");
-        return v && v[0] == '1';
-    }();
+    bool const phase_timing = cfg.profile || pos2gpu::plot_runtime_options().phase_timing;
     using phase_clock = std::chrono::steady_clock;
     std::vector<std::pair<char const*, phase_clock::time_point>> phase_starts;
     std::vector<std::pair<char const*, double>>                  phase_records;
-    // XCHPLOT2_HOST_GUARD: track the current phase label whether or not
+    // --host-guard: track the current phase label whether or not
     // phase timing is on, so a redzone report names the phase that broke
     // the buffer and not just the buffer. See HostGuard.hpp.
     char const* guard_phase = "(pipeline start)";
@@ -559,7 +569,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                                        d_xs_split_keys_a);
     // Overlap d_pair_a's lazy malloc_device (~400-500 ms for 4.36 GB at
     // k=28) with Xs gen's GPU execution. In production
-    // (POS2GPU_PHASE_TIMING unset), launch_construct_xs_profiled returns
+    // (timing disabled), launch_construct_xs_profiled returns
     // immediately with the kernel in-flight on the queue; this CPU-side
     // alloc then runs in parallel and its wall is hidden behind Xs's
     // ~750 ms GPU work. In phase_timing mode xs-timing's internal
@@ -600,8 +610,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     // No explicit sync: the next cudaMemcpy (non-async, default stream)
     // implicitly drains prior stream work before the host reads t1_count.
-    uint64_t t1_count = 0;
-    q.memcpy(&t1_count, d_count, sizeof(uint64_t)).wait();
+    uint64_t const t1_count = read_match_count(q, d_count, "T1 match count");
     if (t1_count > cap) throw std::runtime_error("T1 overflow");
     validate_t1_count(t1_count, cfg.k, q);
 
@@ -636,8 +645,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                           d_match_temp, &match_bytes, q);
     end_phase(p_t2);
 
-    uint64_t t2_count = 0;
-    q.memcpy(&t2_count, d_count, sizeof(uint64_t)).wait();
+    uint64_t const t2_count = read_match_count(q, d_count, "T2 match count");
     if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
     int p_t2_sort = begin_phase("T2 sort");
@@ -671,8 +679,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                           d_match_temp, &match_bytes, q);
     end_phase(p_t3);
 
-    uint64_t t3_count = 0;
-    q.memcpy(&t3_count, d_count, sizeof(uint64_t)).wait();
+    uint64_t const t3_count = read_match_count(q, d_count, "T3 match count");
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
     // Sort T3 by proof_fragment (low 2k bits). T3PairingGpu is just a
@@ -706,15 +713,14 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     result.t2_count = t2_count;
     result.t3_count = t3_count;
 
-    if (device_output) {
-        // The caller may submit copies on a distinct queue in this context.
-        // Establish source readiness before returning the device destination.
-        q.wait_and_throw();
-    } else if (sink) {
+    if (sink) {
         drain_fragment_sink(q, d_frags_out, t3_count, false, *sink);
     } else {
-        if (t3_count) q.memcpy(h_pinned_t3, d_frags_out, sizeof(uint64_t) * t3_count);
-        q.wait_and_throw();
+        if (!device_output && t3_count) q.memcpy(h_pinned_t3, d_frags_out, sizeof(uint64_t) * t3_count);
+        // The async handler records errors instead of throwing. A failed
+        // copy can leave a perfectly plausible previous plot in a reused slot.
+        sycl_backend::finish_queue(q);
+        check_gpu_output("final fragment transfer to the writer");
     }
     end_phase(p_d2h);
 
@@ -767,17 +773,63 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
     return run_gpu_pipeline_impl(cfg, pool, 0, nullptr, &output);
 }
 
+size_t GpuWriterWindow::bytes_for(int k, StreamingTier tier)
+{
+#if defined(__linux__) || defined(_WIN32)
+#ifdef _WIN32
+    // These tiers keep additional large HIP host allocations live. On Navi 22
+    // two registered k28 writer slots can exhaust the driver's pinning budget.
+    if (tier == StreamingTier::Plain || tier == StreamingTier::Compact) return 0;
+#else
+    (void)tier;
+#endif
+    // k28 is the only supported shape with a full fragment table above 2 GiB.
+    // AdaptiveCpp exposes HIP's gcnArchName as the SYCL device version.
+    if (k == 28) {
+        auto const device = sycl_backend::queue().get_device();
+#ifdef __linux__
+        // A single k28 drain into a multi-GiB pinned slot can reset the
+        // discrete Level Zero engine. Use the bounded registered window and
+        // let the CPU own the complete output slot.
+        if (device.get_backend() == sycl::backend::level_zero &&
+            !device.get_info<sycl::info::device::host_unified_memory>()) return GpuFragmentSink::window_bytes;
+#endif
+        if (device.get_backend() == sycl::backend::hip) {
+            auto const arch = device.get_info<sycl::info::device::version>();
+            if (arch == "gfx1031" || arch.starts_with("gfx1031:"))
+                return GpuFragmentSink::window_bytes;
+        }
+    }
+#else
+    (void)k;
+    (void)tier;
+#endif
+    return 0;
+}
+
+GpuWriterWindow::GpuWriterWindow(size_t bytes)
+    : entries_(bytes / sizeof(uint64_t)),
+      pinned_(streaming_alloc_pinned_uint64(entries_), &streaming_free_pinned_uint64)
+{
+    if (!pinned_) throw std::runtime_error("could not allocate the GPU writer transfer window");
+}
+
+namespace {
+GpuPipelineResult generate_pageable_once(GpuPipelineConfig const& cfg, GpuBufferPool* pool,
+                                          StreamingPinnedScratch const& scratch, size_t bytes)
+{
+    GpuWriterWindow window(bytes);
+    std::vector<uint64_t> output;
+    auto result = window.generate(cfg, pool, scratch, output);
+    result.external_fragments_ptr = nullptr;
+    result.external_fragments_count = 0;
+    result.t3_fragments_storage = std::move(output);
+    return result;
+}
+}
+
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
 {
-    // Explicit override for callers that want the streaming path without
-    // having to rebuild anything. Handy for testing and for users who know
-    // their hardware won't fit the pool.
-    if (char const* env = std::getenv("XCHPLOT2_STREAMING");
-        env && env[0] == '1')
-    {
-        return run_gpu_pipeline_streaming(cfg);
-    }
-
     // Default: build a transient pool and run through it. Pays the full
     // per-call allocator overhead (~2.4 s for k=28) — batch callers should
     // construct a pool once and reuse it via the 3-arg overload.
@@ -788,6 +840,8 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
     // flags. Other CUDA errors propagate.
     try {
         GpuBufferPool pool(cfg.k, cfg.strength, cfg.testnet);
+        if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, StreamingTier::Plain))
+            return generate_pageable_once(cfg, &pool, {}, bytes);
         GpuPipelineResult r = run_gpu_pipeline(cfg, pool, /*pinned_index=*/0);
         // Pool (and its pinned buffer) is about to be destroyed, so
         // materialise a self-contained copy before returning.
@@ -801,12 +855,7 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
         r.external_fragments_count = 0;
         return r;
     } catch (InsufficientVramError const& e) {
-        std::fprintf(stderr,
-            "[xchplot2] pool needs %.2f GiB, only %.2f GiB free of "
-            "%.2f GiB — falling back to streaming pipeline\n",
-            e.required_bytes / double(1ULL << 30),
-            e.free_bytes     / double(1ULL << 30),
-            e.total_bytes    / double(1ULL << 30));
+        std::fprintf(stderr, "[xchplot2] %s — falling back to streaming pipeline\n", e.what());
         return run_gpu_pipeline_streaming(cfg);
     }
 }
@@ -828,46 +877,59 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
 // =====================================================================
 namespace { // anon: shared impl, not part of the public API.
 
+// Tiny keeps the sorted keys on the host. One ascending scan builds the fine
+// offsets. Sampling the start of each bucket produces the coarse offsets
+// retained by the caller for its section transfers.
+static std::vector<uint64_t> prepare_host_match_offsets(uint32_t const* keys, uint64_t count,
+    uint32_t buckets, int target_bits, int fine_bits, void* device_storage, uint64_t* counter, sycl::queue& q)
+{
+    uint32_t const fine_count = buckets << fine_bits;
+    std::vector<uint64_t> fine(fine_count + 1);
+    int const shift = target_bits - fine_bits;
+    uint64_t row = 0;
+    for (uint32_t bin = 0; bin < fine_count; ++bin) {
+        while (row < count && (keys[row] >> shift) < bin) ++row;
+        fine[bin] = row;
+    }
+    fine.back() = count;
+    std::vector<uint64_t> coarse(buckets + 1);
+    for (uint32_t bucket = 0; bucket <= buckets; ++bucket) coarse[bucket] = fine[uint64_t(bucket) << fine_bits];
+    auto* device = static_cast<uint64_t*>(device_storage);
+    q.memcpy(device, coarse.data(), coarse.size() * sizeof(uint64_t)).wait();
+    q.memcpy(device + coarse.size(), fine.data(), fine.size() * sizeof(uint64_t)).wait();
+    q.memset(counter, 0, sizeof(uint64_t)).wait();
+    return coarse;
+}
+
 GpuPipelineResult run_gpu_pipeline_streaming_impl(
     GpuPipelineConfig const& cfg,
     uint64_t* pinned_dst,                       // nullable
     size_t    pinned_capacity,                  // count, not bytes; ignored if pinned_dst null
     StreamingPinnedScratch const& scratch,      // any field nullptr → per-plot malloc_host fallback
-    GpuFragmentSink const* sink = nullptr);
+    GpuFragmentSink const* sink = nullptr,
+    std::vector<uint64_t>* pageable_output = nullptr);
 
 } // namespace
 
+void StreamingPinnedScratch::set_tier(StreamingTier tier)
+{
+    plain_mode = tier == StreamingTier::Plain;
+    pinned_mode = tier == StreamingTier::Pinned;
+    tiny_mode = tier == StreamingTier::Tiny || pinned_mode;
+    bool const tiled = tier == StreamingTier::Minimal || tiny_mode;
+    t2_tile_count = tiled ? 8 : 2;
+    gather_tile_count = tiled ? 4 : 1;
+}
+
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
 {
-
-    sycl::queue& q = sycl_backend::queue();
     StreamingPinnedScratch scratch{};
-    // Honor XCHPLOT2_STREAMING_TIER in the no-arg path so test mode and
-    // standalone callers can exercise non-default tiers without going
-    // through BatchPlotter. Mirrors BatchPlotter's tier selection.
-    if (char const* tier_env = std::getenv("XCHPLOT2_STREAMING_TIER")) {
-        std::string t = tier_env;
-        if (t == "plain") {
-            scratch.plain_mode = true;
-        } else if (t == "compact") {
-            // compact = default (no flags set). Explicitly leave both off.
-        } else if (t == "minimal") {
-            scratch.t2_tile_count     = 8;
-            scratch.gather_tile_count = 4;
-        } else if (t == "tiny") {
-            scratch.t2_tile_count     = 8;
-            scratch.gather_tile_count = 4;
-            scratch.tiny_mode         = true;
-        } else if (t == "pinned") {
-            // Mirrors BatchPlotter: pinned = tiny's parks + the
-            // streaming-partition T1 flow.
-            scratch.t2_tile_count     = 8;
-            scratch.gather_tile_count = 4;
-            scratch.tiny_mode         = true;
-            scratch.pinned_mode       = true;
-        }
-        // Unrecognized values fall through to default (compact).
-    }
+    auto const mem = query_device_memory();
+    auto const tier = automatic_streaming_tier(cfg.k, cfg.strength, mem.free_bytes);
+    scratch.set_tier(tier);
+    scratch.twophase_budget_bytes = cfg.twophase_budget_bytes;
+    if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, tier))
+        return generate_pageable_once(cfg, nullptr, scratch, bytes);
     return run_gpu_pipeline_streaming_impl(cfg, /*pinned_dst=*/nullptr,
                                                 /*pinned_capacity=*/0,
                                                 scratch);
@@ -907,6 +969,31 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
     return run_gpu_pipeline_streaming_impl(cfg, nullptr, 0, scratch, &sink);
 }
 
+GpuPipelineResult GpuWriterWindow::generate(GpuPipelineConfig const& cfg, GpuBufferPool* pool,
+                                            StreamingPinnedScratch const& scratch, std::vector<uint64_t>& slot)
+{
+    size_t const capacity = match_phase_capacity(cfg.k, cfg.k < 28 ? 2 : cfg.k - 26);
+    slot.clear();
+    if (slot.capacity() < capacity) {
+        host_allocation_reserve_check(capacity * sizeof(uint64_t), "GPU writer slot", "pageable");
+        slot.reserve(capacity);
+    }
+    GpuFragmentSink sink{{pinned_.get(), entries_}, &slot,
+        [](void* opaque, std::span<uint64_t const> tile, uint64_t) {
+            auto& output = *static_cast<std::vector<uint64_t>*>(opaque);
+            if (tile.size() > output.capacity() - output.size())
+                throw std::runtime_error("GPU fragments exceed the admitted writer slot");
+            output.insert(output.end(), tile.begin(), tile.end());
+        }};
+    auto result = pool ? run_gpu_pipeline(cfg, *pool, sink) :
+        run_gpu_pipeline_streaming_impl(cfg, nullptr, 0, scratch, &sink, &slot);
+    if (slot.size() != result.t3_count)
+        throw std::runtime_error("incomplete GPU writer output");
+    result.external_fragments_ptr = slot.data();
+    result.external_fragments_count = slot.size();
+    return result;
+}
+
 namespace {
 
 GpuPipelineResult run_gpu_pipeline_streaming_impl(
@@ -914,7 +1001,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     uint64_t* pinned_dst,
     size_t    pinned_capacity,
     StreamingPinnedScratch const& scratch,
-    GpuFragmentSink const* sink)
+    GpuFragmentSink const* sink,
+    std::vector<uint64_t>* pageable_output)
 {
 
     sycl::queue& q = sycl_backend::queue();
@@ -922,14 +1010,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // any match runs. The streaming tiers are, by definition, the ones with
     // no VRAM to spare, and the scratch is not part of any tier's peak
     // model — see SyclBackend.hpp.
+    ActiveGpuOutput active(sycl_backend::backend_name(q.get_device().get_backend()));
     sycl_backend::set_twophase_budget(q, scratch.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (cfg.k < 18 || cfg.k > 28 || (cfg.k & 1) != 0) {
-        throw std::runtime_error("k must be even in [18, 28]");
-    }
-    if (cfg.strength < 2) {
-        throw std::runtime_error("strength must be >= 2");
-    }
+    validate_plot_parameters(cfg.k, cfg.strength);
 
     int const num_section_bits = (cfg.k < 28) ? 2 : (cfg.k - 26);
     uint64_t const total_xs = 1ULL << cfg.k;
@@ -943,44 +1027,69 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     };
 
     StreamingStats stats;
-    s_init_from_env(stats);
+    stats.cap = pos2gpu::plot_runtime_options().max_vram;
+    stats.verbose = pos2gpu::plot_runtime_options().gpu_trace;
 
     // Apply the same admission and allocation limit to standalone and split
     // callers as batch plotting. Existing optional scratch is already resident.
-    size_t base = scratch.plain_mode ? streaming_plain_peak_bytes(cfg.k)
-                : scratch.pinned_mode ? streaming_pinned_peak_bytes(cfg.k)
-                : scratch.tiny_mode ? streaming_tiny_peak_bytes(cfg.k)
-                : scratch.gather_tile_count > 1 ? streaming_minimal_peak_bytes(cfg.k)
-                : streaming_peak_bytes(cfg.k);
-    if (scratch.t3_sort_full_cap) base = std::max(base, streaming_peak_bytes(cfg.k));
+    size_t base = scratch.plain_mode ? streaming_plain_peak_bytes(cfg.k, cfg.strength)
+                : scratch.pinned_mode ? streaming_pinned_peak_bytes(cfg.k, cfg.strength)
+                : scratch.tiny_mode ? streaming_tiny_peak_bytes(cfg.k, cfg.strength)
+                : scratch.gather_tile_count > 1 ? streaming_minimal_peak_bytes(cfg.k, cfg.strength)
+                : streaming_peak_bytes(cfg.k, cfg.strength);
+    if (scratch.t3_sort_full_cap) base = std::max(base, streaming_peak_bytes(cfg.k, cfg.strength));
     auto const mem = query_device_memory();
     auto const held = sycl_backend::twophase_bytes_held(q);
     size_t const available = mem.free_bytes + std::min<size_t>(
         held, mem.total_bytes - std::min(mem.free_bytes, mem.total_bytes));
     size_t const buffer = vram_safety_margin();
     if (!vram_fits(available, base, buffer)) {
-        throw InsufficientVramError("streaming tier peak plus VRAM buffer exceeds free device memory");
+        throw InsufficientVramError("streaming tier needs " + fmt_alloc_bytes(vram_peak_with_margin(base, buffer)) +
+            " including the VRAM margin. The plotting budget is " + fmt_alloc_bytes(available));
     }
     sycl_backend::set_twophase_budget(q, std::min<uint64_t>(
         scratch.twophase_budget_bytes, vram_scratch_budget(available, base, buffer)));
     size_t const limit = base + buffer;
     stats.cap = stats.cap ? std::min(stats.cap, limit) : limit;
 
+    auto const device = q.get_device();
+    if ((scratch.tiny_mode || scratch.gather_tile_count > 1) && !scratch.t3_sort_full_cap &&
+        device.get_backend() == sycl::backend::level_zero &&
+        !device.get_info<sycl::info::device::host_unified_memory>() &&
+        base <= device.get_info<sycl::info::device::max_mem_alloc_size>()) {
+        stats.workspace_bytes = base;
+        stats.workspace = sycl_backend::try_device_allocation(q, [&] { return sycl::malloc_device<unsigned char>(base, q); });
+        if (!stats.workspace) {
+            InsufficientVramError error("could not allocate streaming device workspace of " + fmt_alloc_bytes(base));
+            error.required_bytes = base;
+            error.free_bytes = available;
+            throw error;
+        }
+    }
+
+    // The affected HIP SDMA engine can fault on host tables during the
+    // intermediate phases as well as on the final output. Both ends of
+    // these table transfers are USM allocations accessible to the GPU.
+    auto copy_table = [&]<typename T>(T* to, T const* from, size_t count) {
+#ifdef __linux__
+        if (pageable_output && device.get_backend() == sycl::backend::hip && count)
+            return q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { to[i[0]] = from[i[0]]; });
+#endif
+        return q.memcpy(to, from, count * sizeof(T));
+    };
+
     // ---- per-phase wall-time profiling ----
     // Identical shape to the pool path (run_gpu_pipeline above); the
-    // [phase-timing] output format matches so POS2GPU_PHASE_TIMING=1 now
+    // [phase-timing] output format matches so --phase-timing on now
     // produces the same breakdown whether the pipeline runs pool or
     // falls back to streaming. On 12 GiB cards at k=28 (where pool
     // overflows and we always streams) this is the only way to see
     // which phase is eating the wall.
-    bool const phase_timing = cfg.profile || [] {
-        char const* v = std::getenv("POS2GPU_PHASE_TIMING");
-        return v && v[0] == '1';
-    }();
+    bool const phase_timing = cfg.profile || pos2gpu::plot_runtime_options().phase_timing;
     using phase_clock = std::chrono::steady_clock;
     std::vector<std::pair<char const*, phase_clock::time_point>> phase_starts;
     std::vector<std::pair<char const*, double>>                  phase_records;
-    // XCHPLOT2_HOST_GUARD: track the current phase label whether or not
+    // --host-guard: track the current phase label whether or not
     // phase timing is on, so a redzone report names the phase that broke
     // the buffer and not just the buffer. See HostGuard.hpp.
     char const* guard_phase = "(pipeline start)";
@@ -1176,8 +1285,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (!scratch.tiny_mode) {
             s_malloc(stats, d_t2_xbits_sorted, cap * sizeof(uint32_t),
                      "d_t2_xbits_sorted(start_at_t3)");
-            q.memcpy(d_t2_xbits_sorted, h_t2_xbits,
-                     t2_count * sizeof(uint32_t)).wait();
+            copy_table(d_t2_xbits_sorted, h_t2_xbits, t2_count).wait();
         }
         goto t3_match_entry;
     }
@@ -1221,12 +1329,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (!scratch.tiny_mode) {
             s_malloc(stats, d_t1_meta_sorted, cap * sizeof(uint64_t),
                      "d_t1_meta_sorted(start_at_t2)");
-            q.memcpy(d_t1_meta_sorted, scratch.h_meta,
-                     t1_count * sizeof(uint64_t)).wait();
+            copy_table(d_t1_meta_sorted, scratch.h_meta, t1_count).wait();
             s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t),
                      "d_t1_keys_merged(start_at_t2)");
-            q.memcpy(d_t1_keys_merged, scratch.h_keys_merged,
-                     t1_count * sizeof(uint32_t)).wait();
+            copy_table(d_t1_keys_merged, scratch.h_keys_merged, t1_count).wait();
         }
     }
 
@@ -1280,7 +1386,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_xs_keys_a,      total_xs * sizeof(uint32_t),      "d_xs_keys_a");
         s_malloc(stats, d_xs_vals_a,      total_xs * sizeof(uint32_t),      "d_xs_vals_a");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             // Sentinel-fill keys_a / vals_a head/mid/tail with 0xCD.
             uint64_t const off_mid  = total_xs / 2;
             uint64_t const off_tail = (total_xs >= 16ULL) ? total_xs - 16ULL : 0ULL;
@@ -1339,7 +1445,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         launch_xs_gen(xs_keys, d_xs_keys_a, d_xs_vals_a, total_xs,
                       cfg.k, xs_xor_const, q);
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sn = (total_xs < 16ULL) ? total_xs : 16ULL;
             uint64_t const off_mid  = total_xs / 2;
             uint64_t const off_tail = (total_xs >= 16ULL) ? total_xs - 16ULL : 0ULL;
@@ -1381,7 +1487,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         s_malloc(stats, d_xs, total_xs * sizeof(XsCandidateGpu), "d_xs");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sn = (total_xs < 16ULL) ? total_xs : 16ULL;
             uint64_t const off_mid  = total_xs / 2;
             uint64_t const off_tail = (total_xs >= 16ULL) ? total_xs - 16ULL : 0ULL;
@@ -1468,10 +1574,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 d_xs_keys_a_tile, d_xs_keys_b_tile,
                 d_xs_vals_a_tile, d_xs_vals_b_tile,
                 tile_n, /*begin_bit=*/0, /*end_bit=*/cfg.k, q);
-            q.memcpy(h_xs_keys + out_offset, d_xs_keys_b_tile,
-                     tile_n * sizeof(uint32_t)).wait();
-            q.memcpy(h_xs_vals + out_offset, d_xs_vals_b_tile,
-                     tile_n * sizeof(uint32_t)).wait();
+            copy_table(h_xs_keys + out_offset, d_xs_keys_b_tile, tile_n).wait();
+            copy_table(h_xs_vals + out_offset, d_xs_vals_b_tile, tile_n).wait();
         };
         for (int t = 0; t < kXsTiles; ++t) {
             run_tile(xs_tile_offsets[t], xs_tile_offsets[t + 1],
@@ -1547,7 +1651,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             h_xs_pinned = h_xs;
         } else {
             s_malloc(stats, d_xs, total_xs * sizeof(XsCandidateGpu), "d_xs");
-            q.memcpy(d_xs, h_xs, total_xs * sizeof(XsCandidateGpu)).wait();
+            copy_table(d_xs, h_xs, total_xs).wait();
             if (h_xs_owned) s_free_host(stats, h_xs, q);
         }
     }
@@ -1601,7 +1705,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t1_mi,          cap * sizeof(uint32_t), "d_t1_mi");
         s_malloc(stats, d_t1_match_temp,  t1_temp_bytes,          "d_t1_match_temp");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sample_n = (total_xs < 16ULL) ? total_xs : 16ULL;
             XsCandidateGpu sample[16] = {};
             q.memcpy(sample, d_xs, sample_n * sizeof(XsCandidateGpu)).wait();
@@ -1623,9 +1727,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                               d_t1_match_temp, &t1_temp_bytes, q);
         end_phase(p_t1);
 
-        q.memcpy(&t1_count, d_counter, sizeof(uint64_t)).wait();
+        t1_count = read_match_count(q, d_counter, "T1 match count");
         if (t1_count > cap) throw std::runtime_error("T1 overflow");
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             std::fprintf(stderr,
                 "[t1-debug] plain post-launch t1_count=%llu\n",
                 (unsigned long long)t1_count);
@@ -1669,16 +1773,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Host pinned full-cap accumulators for meta + mi.
         //
         // Host-RAM disk-offload: when the budget policy selected h_t1_meta
-        // for spill (scratch.spill.h_t1_meta, or the legacy
-        // XCHPLOT2_SPILL_T1META=1 flag) and we own the buffer in tiny
+        // for spill (scratch.spill.h_t1_meta) and we own the buffer in tiny
         // mode, redirect h_t1_meta (~2 GiB at k=28) to a TempFile on
         // disk, streamed through the shared 64 MiB SpillEngine instead of a
         // full pinned alloc. h_t1_meta stays null; the SpillBuffer services
         // every access. Default takes the exact original pinned path below.
         if (h_meta_owned && scratch.tiny_mode) {
-            bool const want_spill = scratch.spill.h_t1_meta ||
-                [] { char const* sv = std::getenv("XCHPLOT2_SPILL_T1META");
-                     return sv && sv[0] == '1'; }();
+            bool const want_spill = scratch.spill.h_t1_meta;
             if (want_spill) {
                 t1_meta_spill = std::make_unique<SpillBuffer>(
                     ensure_spill_engine(), sizeof(uint64_t), cap);
@@ -1719,12 +1820,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t1_meta_stage, t1_stage_cap * sizeof(uint64_t), "d_t1_meta_stage");
         s_malloc(stats, d_t1_mi_stage,   t1_stage_cap * sizeof(uint32_t), "d_t1_mi_stage");
 
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             uint64_t const sample_n = (total_xs < 16ULL) ? total_xs : 16ULL;
             XsCandidateGpu sample[16] = {};
-            q.memcpy(sample, d_xs, sample_n * sizeof(XsCandidateGpu)).wait();
+            if (scratch.tiny_mode) std::copy_n(h_xs_pinned, sample_n, sample);
+            else q.memcpy(sample, d_xs, sample_n * sizeof(XsCandidateGpu)).wait();
             std::fprintf(stderr,
-                "[t1-debug] sliced pre-launch k=%d total_xs=%llu cap=%llu  d_xs[0..%llu]:\n",
+                "[t1-debug] sliced pre-launch k=%d total_xs=%llu cap=%llu  xs[0..%llu]:\n",
                 cfg.k, (unsigned long long)total_xs,
                 (unsigned long long)cap, (unsigned long long)sample_n);
             for (uint64_t i = 0; i < sample_n; ++i) {
@@ -1815,52 +1917,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         int p_t1 = begin_phase("T1 match");
         uint64_t host_offset = 0;
-        // POS2GPU_T1_PASS_TRACE=1: one line per tiny sub-section pass with
+        // --gpu-trace on: one line per tiny sub-section pass with
         // both the INPUT slice (l_n / r_buck_n, computed on the host by
         // binary search over h_xs_pinned) and the OUTPUT pair count. A
         // corrupt tiny+spill plot loses exactly 1/16 of T1, i.e. one pass
         // of the sixteen; diffing this trace against a good run says which
         // pass, and — decisively — whether that pass was FED wrong (bad
         // slice bounds) or fed right and MATCHED wrong.
-        bool const t1_pass_trace = [] {
-            char const* v = std::getenv("POS2GPU_T1_PASS_TRACE");
-            return v && v[0] == '1';
-        }();
-        // POS2GPU_T1_DROP_R=<section_l>,<mk>: fault injection — skip the R
-        // half of that pass's tile H2D, which is exactly what an unwaited
-        // copy leaves behind.
-        //
-        // Its ONGOING job is to test the zero-yield guard below. That guard
-        // is always on and, in a healthy run, never fires — which is
-        // indistinguishable from a guard that has quietly stopped working
-        // (the same argument HostGuard.hpp makes about its canaries). No
-        // parity test can cover it, because the fault it catches is a race.
-        // `POS2GPU_T1_DROP_R=0,0` on a --tier tiny run must abort with the
-        // "matched ZERO pairs" error; if it ever completes instead, the
-        // guard is broken and the tier's worst failure mode is unpoliced.
-        //
-        // It ALSO reproduces the historical fault byte-for-byte, which is
-        // how that bug was proven rather than inferred (the race was ~1-in-8,
-        // so observing it said nothing about the cause). Doing that now needs
-        // the guard patched out by hand, deliberately: the switch that used to
-        // do it from the environment is gone. A plotter should not carry a
-        // knob whose only output is a farmable-looking, silently wrong plot —
-        // every other debug knob here either adds a check or forces a
-        // failure, and none can make bad output look good.
-        int drop_r_sec = -1, drop_r_mk = -1;
-        if (char const* v = std::getenv("POS2GPU_T1_DROP_R"); v && v[0]) {
-            std::sscanf(v, "%d,%d", &drop_r_sec, &drop_r_mk);
-        }
-        // Say so loudly and unconditionally — a plotter must never damage
-        // output on the strength of a stray environment variable without
-        // leaving a trace in the log that explains the failure.
-        if (drop_r_sec >= 0) {
-            std::fprintf(stderr,
-                "[t1-inject] *** POS2GPU_T1_DROP_R=%d,%d IS SET: deliberately "
-                "skipping that pass's R tile copy. The zero-yield guard will "
-                "abort this plot — that abort IS the expected result. ***\n",
-                drop_r_sec, drop_r_mk);
-        }
+        bool const t1_pass_trace = pos2gpu::plot_runtime_options().gpu_trace;
         for (uint32_t section_l = 0; section_l < t1_num_sections; ++section_l) {
             if (scratch.tiny_mode) {
                 // N = num_match_keys sub-passes per section_l. Each
@@ -1905,28 +1969,24 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     // (15/16)^2 of T2 and (15/16)^4 of T3, for a plot that is
                     // ~78% the right size and completely wrong. Waiting both
                     // events keeps the copies concurrent and costs nothing.
-                    bool const drop_r = (int(section_l) == drop_r_sec &&
-                                         int(mk)        == drop_r_mk);
                     sycl::event e_l, e_r;
                     if (section_l < section_r) {
-                        e_l = q.memcpy(d_xs_tile,
+                        e_l = copy_table(d_xs_tile,
                                        h_xs_pinned + l_off,
-                                       l_n * sizeof(XsCandidateGpu));
-                        if (!drop_r)
-                            e_r = q.memcpy(d_xs_tile + l_n,
+                                       l_n);
+                        e_r = copy_table(d_xs_tile + l_n,
                                            h_xs_pinned + r_buck_abs_off,
-                                           r_buck_n * sizeof(XsCandidateGpu));
+                                           r_buck_n);
                     } else {
-                        if (!drop_r)
-                            e_r = q.memcpy(d_xs_tile,
+                        e_r = copy_table(d_xs_tile,
                                            h_xs_pinned + r_buck_abs_off,
-                                           r_buck_n * sizeof(XsCandidateGpu));
-                        e_l = q.memcpy(d_xs_tile + r_buck_n,
+                                           r_buck_n);
+                        e_l = copy_table(d_xs_tile + r_buck_n,
                                        h_xs_pinned + l_off,
-                                       l_n * sizeof(XsCandidateGpu));
+                                       l_n);
                     }
                     e_l.wait();
-                    if (!drop_r) e_r.wait();
+                    e_r.wait();
 
                     launch_t1_match_prepare(
                         cfg.plot_id.data(), t1p, d_xs_tile, total_for_pass,
@@ -1937,8 +1997,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                         d_t1_meta_stage, d_t1_mi_stage, d_counter, t1_stage_cap,
                         d_t1_match_temp, bucket_begin, bucket_end, q);
 
-                    uint64_t pass_count = 0;
-                    q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                    uint64_t const pass_count = read_match_count(q, d_counter, "T1 match count");
                     if (pass_count > t1_stage_cap) {
                         throw std::runtime_error(
                             "T1 match (sub-section) section_l=" +
@@ -1979,9 +2038,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     // bucket — the failure that silently drops 1/16 of T1 and
                     // produces a ~78%-sized plot that still passes every
                     // structural check. Refuse to write that plot.
-                    //
-                    // Unconditional: nothing in the environment can turn this
-                    // off. POS2GPU_T1_DROP_R above exists to make it fire.
                     if (pass_count == 0 && l_n > 0 && r_buck_n > 0) {
                         throw std::runtime_error(
                             "T1 match (tiny sub-section) section_l=" +
@@ -1999,11 +2055,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                         t1_meta_spill->write_from_device(
                             d_t1_meta_stage, host_offset, pass_count);
                     } else {
-                        q.memcpy(h_t1_meta + host_offset, d_t1_meta_stage,
-                                 pass_count * sizeof(uint64_t)).wait();
+                        copy_table(h_t1_meta + host_offset, d_t1_meta_stage, pass_count).wait();
                     }
-                    q.memcpy(h_t1_mi   + host_offset, d_t1_mi_stage,
-                             pass_count * sizeof(uint32_t)).wait();
+                    copy_table(h_t1_mi   + host_offset, d_t1_mi_stage, pass_count).wait();
                     host_offset += pass_count;
                     q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                 }
@@ -2017,8 +2071,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     d_t1_meta_stage, d_t1_mi_stage, d_counter, t1_stage_cap,
                     d_t1_match_temp, bucket_begin, bucket_end, q);
 
-                uint64_t pass_count = 0;
-                q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                uint64_t const pass_count = read_match_count(q, d_counter, "T1 match count");
                 if (pass_count > t1_stage_cap) {
                     throw std::runtime_error(
                         "T1 match (sliced) section_l=" + std::to_string(section_l) +
@@ -2032,10 +2085,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 if (host_offset + pass_count > cap) {
                     throw std::runtime_error("T1 overflow (sliced accumulation)");
                 }
-                q.memcpy(h_t1_meta + host_offset, d_t1_meta_stage,
-                         pass_count * sizeof(uint64_t)).wait();
-                q.memcpy(h_t1_mi   + host_offset, d_t1_mi_stage,
-                         pass_count * sizeof(uint32_t)).wait();
+                copy_table(h_t1_meta + host_offset, d_t1_meta_stage, pass_count).wait();
+                copy_table(h_t1_mi   + host_offset, d_t1_mi_stage, pass_count).wait();
                 host_offset += pass_count;
                 q.memset(d_counter, 0, sizeof(uint64_t)).wait();
             }
@@ -2052,7 +2103,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         t1_count = host_offset;
         if (t1_count > cap) throw std::runtime_error("T1 overflow");
-        if (char const* v = std::getenv("POS2GPU_T1_DEBUG"); v && v[0] == '1') {
+        if (pos2gpu::plot_runtime_options().gpu_trace) {
             std::fprintf(stderr,
                 "[t1-debug] sliced post-launch t1_count=%llu (sum across %u sections)\n",
                 (unsigned long long)t1_count, t1_num_sections);
@@ -2073,7 +2124,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Re-hydrate d_t1_mi full-cap on device for T1 sort (CUB
         // sort key input). h_t1_meta stays on host across T1 sort.
         s_malloc(stats, d_t1_mi, cap * sizeof(uint32_t), "d_t1_mi");
-        q.memcpy(d_t1_mi, h_t1_mi, t1_count * sizeof(uint32_t)).wait();
+        copy_table(d_t1_mi, h_t1_mi, t1_count).wait();
         if (h_t1_mi_owned) s_free_host(stats, h_t1_mi, q);
         h_t1_mi = nullptr;
         // d_t1_meta stays nullptr — h_t1_meta has the data; the
@@ -2106,7 +2157,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             ? s_malloc_host<uint64_t>(stats, cap * sizeof(uint64_t), "h_t1_meta", q)
             : scratch.h_meta;
         if (!h_t1_meta) throw std::runtime_error("sycl::malloc_host(h_t1_meta) failed");
-        q.memcpy(h_t1_meta, d_t1_meta, t1_count * sizeof(uint64_t)).wait();
+        copy_table(h_t1_meta, d_t1_meta, t1_count).wait();
         s_free(stats, d_t1_meta);
         d_t1_meta = nullptr;
     }
@@ -2311,10 +2362,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             // Both copies feed launch_sort_pairs_u32_u64 below; on an
             // out-of-order queue waiting only the second lets the sort
             // race the first. See StreamingPartitionSycl.cpp:374.
-            auto e_bk = q.memcpy(d_bk_in, h_t1_keys_merged + bstart,
-                                 bsz * sizeof(uint32_t));
-            auto e_bv = q.memcpy(d_bv_in, h_part_vals + bstart,
-                                 bsz * sizeof(uint64_t));
+            auto e_bk = copy_table(d_bk_in, h_t1_keys_merged + bstart, bsz);
+            auto e_bv = copy_table(d_bv_in, h_part_vals + bstart, bsz);
             e_bk.wait();
             e_bv.wait();
 
@@ -2336,13 +2385,11 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             // iteration's sort overwrites d_bk_out — a write-after-read
             // hazard on a buffer whose contents are consumed after the
             // loop. Wait for it explicitly.
-            auto e_keys_back = q.memcpy(h_t1_keys_merged + bstart, d_bk_out,
-                                        bsz * sizeof(uint32_t));
+            auto e_keys_back = copy_table(h_t1_keys_merged + bstart, d_bk_out, bsz);
             if (t1_meta_spill) {
                 t1_meta_spill->write_from_device(d_bv_out, bstart, bsz);
             } else {
-                q.memcpy(h_t1_meta + bstart, d_bv_out,
-                         bsz * sizeof(uint64_t)).wait();
+                copy_table(h_t1_meta + bstart, d_bv_out, bsz).wait();
             }
             e_keys_back.wait();
         }
@@ -2440,10 +2487,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 d_t1_mi + tile_off, d_keys_out_tile,
                 d_vals_in_tile,    d_vals_out_tile,
                 tile_n, /*begin_bit=*/0, /*end_bit=*/cfg.k, q);
-            q.memcpy(h_keys + tile_off, d_keys_out_tile,
-                     tile_n * sizeof(uint32_t)).wait();
-            q.memcpy(h_vals + tile_off, d_vals_out_tile,
-                     tile_n * sizeof(uint32_t)).wait();
+            copy_table(h_keys + tile_off, d_keys_out_tile, tile_n).wait();
+            copy_table(h_vals + tile_off, d_vals_out_tile, tile_n).wait();
         };
         run_tile(0,            t1_tile_n0);
         run_tile(t1_tile_n0,   t1_tile_n1);
@@ -2459,8 +2504,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // but T1 only has one gather stream (meta) so it's 2 passes here.
     // d_t1_keys_merged is now declared at function top (Phase 2.2 split prep).
     uint32_t* d_t1_merged_vals  = nullptr;
-    s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
+    // The permutation survives the key park and the following metadata gather.
     s_malloc(stats, d_t1_merged_vals, cap * sizeof(uint32_t), "d_t1_merged_vals");
+    s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
 
     if (!t1_match_sliced) {
         launch_merge_pairs_stable_2way_u32_u32(
@@ -2514,7 +2560,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         } else {
             h_t1_keys_merged = scratch.h_keys_merged;
         }
-        q.memcpy(h_t1_keys_merged, d_t1_keys_merged, t1_count * sizeof(uint32_t)).wait();
+        copy_table(h_t1_keys_merged, d_t1_keys_merged, t1_count).wait();
         s_free(stats, d_t1_keys_merged);
         d_t1_keys_merged = nullptr;
     }
@@ -2531,7 +2577,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     if (!scratch.plain_mode) {
         s_malloc(stats, d_t1_meta, cap * sizeof(uint64_t), "d_t1_meta");
-        q.memcpy(d_t1_meta, h_t1_meta, t1_count * sizeof(uint64_t)).wait();
+        copy_table(d_t1_meta, h_t1_meta, t1_count).wait();
         // With gather_tile_count > 1 we reuse h_t1_meta to stage the
         // sorted output (overwriting the unsorted data we just
         // rehydrated from); defer the free until after the H2D rebuild.
@@ -2577,14 +2623,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             launch_gather_u64(
                 d_t1_meta, d_t1_merged_vals + tile_off,
                 d_tile, tile_n, q);
-            q.memcpy(h_t1_meta + tile_off, d_tile,
-                     tile_n * sizeof(uint64_t)).wait();
+            copy_table(h_t1_meta + tile_off, d_tile, tile_n).wait();
         }
         s_free(stats, d_tile);
         s_free(stats, d_t1_meta);
         if (d_t1_merged_vals) s_free(stats, d_t1_merged_vals);
         s_malloc(stats, d_t1_meta_sorted, cap * sizeof(uint64_t), "d_t1_meta_sorted");
-        q.memcpy(d_t1_meta_sorted, h_t1_meta, t1_count * sizeof(uint64_t)).wait();
+        copy_table(d_t1_meta_sorted, h_t1_meta, t1_count).wait();
         end_phase(p_t1_sort);
         // stop_after_t1_sort (Phase 2.2): keep h_t1_meta alive so the
         // caller can read sorted T1 metadata. h_meta_owned is already
@@ -2620,7 +2665,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // caller's return state, host pinned must survive.
     if (!scratch.plain_mode && !scratch.tiny_mode && !scratch.stop_after_t1_sort) {
         s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
-        q.memcpy(d_t1_keys_merged, h_t1_keys_merged, t1_count * sizeof(uint32_t)).wait();
+        copy_table(d_t1_keys_merged, h_t1_keys_merged, t1_count).wait();
         if (h_keys_owned && !scratch.pool) s_free_host(stats, h_t1_keys_merged, q);
         h_t1_keys_merged = nullptr;
     }
@@ -2648,6 +2693,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 "stop_after_t1_sort: T1 boundary buffers not populated "
                 "(internal pipeline error)");
         }
+        sycl_backend::finish_queue(q);
+        check_gpu_output(stats.phase);
         GpuPipelineResult result;
         result.t1_count = t1_count;
         result.t2_count = 0;
@@ -2708,7 +2755,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                         d_t2_match_temp, &t2_temp_bytes, q);
         end_phase(p_t2);
 
-        q.memcpy(&t2_count, d_counter, sizeof(uint64_t)).wait();
+        t2_count = read_match_count(q, d_counter, "T2 match count");
         if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
         s_free(stats, d_t2_match_temp);
@@ -2738,7 +2785,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Tiny default produced.
         uint64_t const t2_bucket_pair_cap =
             ((cap + uint64_t(t2_num_buckets) - 1) / uint64_t(t2_num_buckets)) * 5ULL / 4ULL;
-        uint64_t const t2_stage_cap =
+        uint64_t t2_stage_cap =
             scratch.tiny_mode ? t2_bucket_pair_cap : t2_tile_cap;
 
         size_t t2_temp_bytes = 0;
@@ -2750,9 +2797,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t* d_t2_mi_stage    = nullptr;
         uint32_t* d_t2_xbits_stage = nullptr;
         void*     d_t2_match_temp  = nullptr;
-        s_malloc(stats, d_t2_meta_stage,  t2_stage_cap * sizeof(uint64_t), "d_t2_meta_stage");
-        s_malloc(stats, d_t2_mi_stage,    t2_stage_cap * sizeof(uint32_t), "d_t2_mi_stage");
-        s_malloc(stats, d_t2_xbits_stage, t2_stage_cap * sizeof(uint32_t), "d_t2_xbits_stage");
+        auto allocate_t2_stage = [&] {
+            s_malloc(stats, d_t2_meta_stage,  t2_stage_cap * sizeof(uint64_t), "d_t2_meta_stage");
+            s_malloc(stats, d_t2_mi_stage,    t2_stage_cap * sizeof(uint32_t), "d_t2_mi_stage");
+            s_malloc(stats, d_t2_xbits_stage, t2_stage_cap * sizeof(uint32_t), "d_t2_xbits_stage");
+        };
+        allocate_t2_stage();
         s_malloc(stats, d_t2_match_temp,  t2_temp_bytes,                  "d_t2_match_temp");
 
         // Full-cap pinned host that will hold the concatenated T2 output.
@@ -2850,80 +2900,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 : scratch.h_t2_xbits;
         }
 
-        // Compute bucket + fine-bucket offsets once; both passes share
-        // them. Also zeroes d_counter.
-        //
-        // Phase 1.6d — Tiny path computes offsets on host via binary
-        // search on h_t1_keys_merged (sorted by mi), then H2Ds the
-        // small offsets arrays (~33 KB total at k=26) directly to
-        // d_t2_match_temp. Eliminates the 264 MB d_t1_keys_merged_prep
-        // device spike that previously set the T2 match floor.
-        uint32_t const num_buckets_t2_early =
-            (1u << t2p.num_section_bits) * (1u << t2p.num_match_key_bits);
-        if (scratch.tiny_mode) {
-            // d_t2_match_temp layout (matches launch_t2_match_prepare):
-            //   [0 .. num_buckets]      = bucket offsets (u64)
-            //   [num_buckets+1 .. + fine_count + 1] = fine offsets (u64)
-            // fine_count = num_buckets * 2^kT2FineBits with kT2FineBits=8.
-            constexpr int kT2FineBitsLocal = 8;
-            uint32_t const num_buckets_t2 = num_buckets_t2_early;
-            uint32_t const fine_count =
-                num_buckets_t2 * (1u << kT2FineBitsLocal);
-            int const bucket_shift = t2p.num_match_target_bits;
-            int const fine_shift   = t2p.num_match_target_bits - kT2FineBitsLocal;
-
-            std::vector<uint64_t> h_bucket_off(num_buckets_t2 + 1);
-            std::vector<uint64_t> h_fine_off  (fine_count + 1);
-
-            // One linear sweep instead of num_buckets × 256 cache-
-            // hostile binary searches over pinned memory: keys are
-            // sorted by mi, so key >> fine_shift (the global fine
-            // index = (bucket << fineBits) | fine) is non-decreasing.
-            // Bucket offsets are the fine table sampled at each
-            // bucket's first fine slot. Same shape as the T3 prepare.
-            (void)bucket_shift;
-            {
-                uint64_t idx = 0;
-                for (uint64_t fi = 0; fi < fine_count; ++fi) {
-                    while (idx < t1_count &&
-                           uint64_t(h_t1_keys_merged[idx] >> fine_shift) < fi) {
-                        ++idx;
-                    }
-                    h_fine_off[fi] = idx;
-                }
-                h_fine_off[fine_count] = t1_count;
-            }
-            for (uint32_t b = 0; b <= num_buckets_t2; ++b) {
-                h_bucket_off[b] = (b == num_buckets_t2)
-                    ? t1_count
-                    : h_fine_off[uint64_t(b) << kT2FineBitsLocal];
-            }
-
-            q.memcpy(d_t2_match_temp, h_bucket_off.data(),
-                     (num_buckets_t2 + 1) * sizeof(uint64_t)).wait();
-            q.memcpy(static_cast<uint64_t*>(d_t2_match_temp) + (num_buckets_t2 + 1),
-                     h_fine_off.data(),
-                     (fine_count + 1) * sizeof(uint64_t)).wait();
-            q.memset(d_counter, 0, sizeof(uint64_t)).wait();
-        } else {
-            launch_t2_match_prepare(cfg.plot_id.data(), t2p,
-                                    d_t1_keys_merged,
-                                    t1_count,
-                                    d_counter, d_t2_match_temp, &t2_temp_bytes, q);
-        }
-
-        // Tiny mode: D2H the bucket-offsets table so we can compute each
-        // section's row range host-side. Only the bucket-offsets prefix
-        // is needed (fine-offsets stay on device for the kernel's binary
-        // search).
-        uint32_t const num_sections_t2   = 1u << t2p.num_section_bits;
+        uint32_t const num_sections_t2 = 1u << t2p.num_section_bits;
         uint32_t const num_match_keys_t2 = 1u << t2p.num_match_key_bits;
-        uint32_t const num_buckets_t2    = num_sections_t2 * num_match_keys_t2;
+        uint32_t const num_buckets_t2 = num_sections_t2 * num_match_keys_t2;
         std::vector<uint64_t> h_t2_bucket_offsets;
         if (scratch.tiny_mode) {
-            h_t2_bucket_offsets.resize(num_buckets_t2 + 1);
-            q.memcpy(h_t2_bucket_offsets.data(), d_t2_match_temp,
-                     (num_buckets_t2 + 1) * sizeof(uint64_t)).wait();
+            h_t2_bucket_offsets = prepare_host_match_offsets(h_t1_keys_merged, t1_count, num_buckets_t2,
+                t2p.num_match_target_bits, t2p.fine_bits, d_t2_match_temp, d_counter, q);
+        } else {
+            launch_t2_match_prepare(cfg.plot_id.data(), t2p, d_t1_keys_merged, t1_count,
+                                    d_counter, d_t2_match_temp, &t2_temp_bytes, q);
         }
 
         auto compute_section_r_t2 = [&](uint32_t section_l) -> uint32_t {
@@ -2998,8 +2984,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     t1_meta_spill->read_to_device(
                         d_t2_meta_l_slice, cur_section_l_row_start, section_l_count);
                 } else {
-                    q.memcpy(d_t2_meta_l_slice, h_t1_meta + cur_section_l_row_start,
-                             section_l_count * sizeof(uint64_t)).wait();
+                    copy_table(d_t2_meta_l_slice, h_t1_meta + cur_section_l_row_start,
+                               section_l_count).wait();
                 }
             }
             cur_section_l = static_cast<int32_t>(section_l);
@@ -3020,11 +3006,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             if (t1_meta_spill) {
                 t1_meta_spill->read_to_device(d_t2_meta_r_slice, r_start, r_count);
             } else {
-                q.memcpy(d_t2_meta_r_slice, h_t1_meta + r_start,
-                         r_count * sizeof(uint64_t)).wait();
+                copy_table(d_t2_meta_r_slice, h_t1_meta + r_start, r_count).wait();
             }
-            q.memcpy(d_t2_mi_r_slice, h_t1_keys_merged + r_start,
-                     r_count * sizeof(uint32_t)).wait();
+            copy_table(d_t2_mi_r_slice, h_t1_keys_merged + r_start, r_count).wait();
             return r_start;
         };
 
@@ -3039,8 +3023,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                   d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
                                   d_counter, t2_stage_cap, d_t2_match_temp,
                                   bucket_begin, bucket_end, q);
-            uint64_t pass_count = 0;
-            q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+            uint64_t const pass_count = read_match_count(q, d_counter, "T2 match count");
             if (pass_count > t2_stage_cap) {
                 throw std::runtime_error(
                     "T2 match pass overflow: bucket range [" +
@@ -3055,12 +3038,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             if (host_offset + pass_count > cap) {
                 throw std::runtime_error("T2 overflow (staged accumulation)");
             }
-            q.memcpy(h_t2_meta  + host_offset, d_t2_meta_stage,  pass_count * sizeof(uint64_t));
-            q.memcpy(h_t2_mi    + host_offset, d_t2_mi_stage,    pass_count * sizeof(uint32_t));
+            copy_table(h_t2_meta  + host_offset, d_t2_meta_stage,  pass_count);
+            copy_table(h_t2_mi    + host_offset, d_t2_mi_stage,    pass_count);
             if (t2_xbits_spill)  // compact/minimal spill (h_t2_meta stays pinned/aliased here)
                 t2_xbits_spill->write_from_device(d_t2_xbits_stage, host_offset, pass_count);
             else
-                q.memcpy(h_t2_xbits + host_offset, d_t2_xbits_stage, pass_count * sizeof(uint32_t));
+                copy_table(h_t2_xbits + host_offset, d_t2_xbits_stage, pass_count);
             q.wait();
             q.memset(d_counter, 0, sizeof(uint64_t)).wait();
             return pass_count;
@@ -3079,32 +3062,32 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 uint32_t const section_r = compute_section_r_t2(section_l);
                 uint32_t const mk        = bucket_id % num_match_keys_t2;
                 uint32_t const r_bucket_id = section_r * num_match_keys_t2 + mk;
+                if (h_t2_bucket_offsets[r_bucket_id] == h_t2_bucket_offsets[r_bucket_id + 1]) continue;
 
                 ensure_t2_l_slice(section_l);
                 uint64_t const r_row_start = load_t2_r_bucket(r_bucket_id);
 
-                if (d_t2_meta_l_slice &&
-                    (d_t2_meta_r_slice || h_t2_bucket_offsets[r_bucket_id + 1] ==
-                                          h_t2_bucket_offsets[r_bucket_id]))
-                {
-                    launch_t2_match_section_pair_split_range(
-                        cfg.plot_id.data(), t2p,
-                        d_t2_meta_l_slice, cur_section_l_row_start,
-                        d_t2_meta_r_slice, d_t2_mi_r_slice, r_row_start,
-                        d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
-                        d_counter, t2_stage_cap, d_t2_match_temp,
-                        bucket_id, bucket_id + 1, q);
-
+                if (d_t2_meta_l_slice) {
                     uint64_t pass_count = 0;
-                    q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
-                    if (pass_count > t2_stage_cap) {
-                        throw std::runtime_error(
-                            "tiny T2 match bucket " + std::to_string(bucket_id) +
-                            " produced " + std::to_string(pass_count) +
-                            " pairs, staging holds " + std::to_string(t2_stage_cap));
-                    }
-                    if (t2_count + pass_count > cap) {
-                        throw std::runtime_error("T2 overflow (staged accumulation)");
+                    for (;;) {
+                        launch_t2_match_section_pair_split_range(
+                            cfg.plot_id.data(), t2p,
+                            d_t2_meta_l_slice, cur_section_l_row_start,
+                            d_t2_meta_r_slice, d_t2_mi_r_slice, r_row_start,
+                            d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
+                            d_counter, t2_stage_cap, d_t2_match_temp,
+                            bucket_id, bucket_id + 1, q);
+                        pass_count = read_match_count(q, d_counter, "T2 match count");
+                        if (pass_count > cap - t2_count) throw std::runtime_error("T2 overflow (staged accumulation)");
+                        if (pass_count <= t2_stage_cap) break;
+                        // At high strength a bucket may average only a few rows.
+                        // Replay a skewed bucket before appending any of its output.
+                        s_free(stats, d_t2_meta_stage);
+                        s_free(stats, d_t2_mi_stage);
+                        s_free(stats, d_t2_xbits_stage);
+                        t2_stage_cap = std::min(cap - t2_count, std::max(2 * t2_stage_cap, pass_count));
+                        allocate_t2_stage();
+                        q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                     }
                     // Append this pass's triple. meta/xbits may be on disk
                     // (A2) — write_from_device waits its own D2H into the
@@ -3116,12 +3099,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     if (t2_meta_spill)
                         t2_meta_spill->write_from_device(d_t2_meta_stage, t2_count, pass_count);
                     else
-                        q.memcpy(h_t2_meta + t2_count, d_t2_meta_stage, pass_count * sizeof(uint64_t));
-                    q.memcpy(h_t2_mi + t2_count, d_t2_mi_stage, pass_count * sizeof(uint32_t));
+                        copy_table(h_t2_meta + t2_count, d_t2_meta_stage, pass_count);
+                    copy_table(h_t2_mi + t2_count, d_t2_mi_stage, pass_count);
                     if (t2_xbits_spill)
                         t2_xbits_spill->write_from_device(d_t2_xbits_stage, t2_count, pass_count);
                     else
-                        q.memcpy(h_t2_xbits + t2_count, d_t2_xbits_stage, pass_count * sizeof(uint32_t));
+                        copy_table(h_t2_xbits + t2_count, d_t2_xbits_stage, pass_count);
                     q.wait();
                     q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                     t2_count += pass_count;
@@ -3169,7 +3152,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // and d_t2_xbits are NOT hydrated yet — they stay on pinned
         // host until their gather calls at the end of T2 sort.
         s_malloc(stats, d_t2_mi, cap * sizeof(uint32_t), "d_t2_mi");
-        q.memcpy(d_t2_mi, h_t2_mi, t2_count * sizeof(uint32_t));
+        copy_table(d_t2_mi, h_t2_mi, t2_count);
         q.wait();
         if (h_t2_mi_owned) s_free_host(stats, h_t2_mi, q);
     }
@@ -3387,12 +3370,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             // not yet sorted within bucket.
             // All three feed kernels below (d_bk_in -> sort, d_bmeta and
             // d_bxbits -> the gathers). Out-of-order queue: wait each.
-            auto e_bk    = q.memcpy(d_bk_in,  h_t2_keys_merged + bstart,
-                                    bsz * sizeof(uint32_t));
-            auto e_bmeta = q.memcpy(d_bmeta,  h_part_meta + bstart,
-                                    bsz * sizeof(uint64_t));
-            auto e_bxb   = q.memcpy(d_bxbits, h_part_xbits + bstart,
-                                    bsz * sizeof(uint32_t));
+            auto e_bk    = copy_table(d_bk_in,  h_t2_keys_merged + bstart, bsz);
+            auto e_bmeta = copy_table(d_bmeta,  h_part_meta + bstart, bsz);
+            auto e_bxb   = copy_table(d_bxbits, h_part_xbits + bstart, bsz);
             e_bk.wait();
             e_bmeta.wait();
             e_bxb.wait();
@@ -3426,19 +3406,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             // is an overwrite, not an extend — and write_from_device waits
             // its D2H into the staging window, which is what keeps the next
             // bucket's gather from racing d_bmeta_out / d_bxbits_out.
-            auto e_kb = q.memcpy(h_t2_keys_merged + bstart, d_bk_out,
-                                 bsz * sizeof(uint32_t));
+            auto e_kb = copy_table(h_t2_keys_merged + bstart, d_bk_out, bsz);
             sycl::event e_mb, e_xb;
             if (t2_meta_spill)
                 t2_meta_spill->write_from_device(d_bmeta_out, bstart, bsz);
             else
-                e_mb = q.memcpy(h_t2_meta + bstart, d_bmeta_out,
-                                bsz * sizeof(uint64_t));
+                e_mb = copy_table(h_t2_meta + bstart, d_bmeta_out, bsz);
             if (t2_xbits_spill)
                 t2_xbits_spill->write_from_device(d_bxbits_out, bstart, bsz);
             else
-                e_xb = q.memcpy(h_t2_xbits + bstart, d_bxbits_out,
-                                bsz * sizeof(uint32_t));
+                e_xb = copy_table(h_t2_xbits + bstart, d_bxbits_out, bsz);
             e_kb.wait();
             if (!t2_meta_spill)  e_mb.wait();
             if (!t2_xbits_spill) e_xb.wait();
@@ -3522,10 +3499,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 d_t2_mi + tile_off, d_keys_out_tile,
                 d_vals_in_tile,    d_vals_out_tile,
                 tile_n, 0, cfg.k, q);
-            q.memcpy(h_keys + tile_off, d_keys_out_tile,
-                     tile_n * sizeof(uint32_t)).wait();
-            q.memcpy(h_vals + tile_off, d_vals_out_tile,
-                     tile_n * sizeof(uint32_t)).wait();
+            copy_table(h_keys + tile_off, d_keys_out_tile, tile_n).wait();
+            copy_table(h_vals + tile_off, d_vals_out_tile, tile_n).wait();
         }
 
         s_free(stats, d_sort_scratch);
@@ -3545,10 +3520,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     uint32_t* d_AB_vals = nullptr;
     uint32_t* d_CD_keys = nullptr;
     uint32_t* d_CD_vals = nullptr;
-    uint32_t* h_AB_keys = nullptr;
-    uint32_t* h_AB_vals = nullptr;
-    uint32_t* h_CD_keys = nullptr;
-    uint32_t* h_CD_vals = nullptr;
 
     if (!t1_match_sliced) {
         s_malloc(stats, d_AB_keys, ab_count * sizeof(uint32_t), "d_t2_AB_keys");
@@ -3572,8 +3543,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_keys_out);
         s_free(stats, d_vals_out);
     } else {
-        // AB merge: read USM-host slices, write device d_AB. Then D2H
-        // to USM-host and free device.
+        // Each merge finishes reading its two host tiles before returning.
+        // Park its output in those consumed ranges and keep the other pair intact.
         s_malloc(stats, d_AB_keys, ab_count * sizeof(uint32_t), "d_t2_AB_keys");
         s_malloc(stats, d_AB_vals, ab_count * sizeof(uint32_t), "d_t2_AB_vals");
         if (ab_count > 0) {
@@ -3581,21 +3552,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 h_keys + t2_tile_off[0], h_vals + t2_tile_off[0], t2_tile_n[0],
                 h_keys + t2_tile_off[1], h_vals + t2_tile_off[1], t2_tile_n[1],
                 d_AB_keys, d_AB_vals, ab_count, q);
-        }
-        h_AB_keys = s_malloc_host<uint32_t>(stats, ab_count * sizeof(uint32_t), "h_AB_keys", q);
-        h_AB_vals = s_malloc_host<uint32_t>(stats, ab_count * sizeof(uint32_t), "h_AB_vals", q);
-        if (ab_count > 0) {
-            // Wait both — the s_free below releases these copies' SOURCE
-            // buffers, so an un-waited copy is a use-after-free.
-            auto e_abk = q.memcpy(h_AB_keys, d_AB_keys, ab_count * sizeof(uint32_t));
-            auto e_abv = q.memcpy(h_AB_vals, d_AB_vals, ab_count * sizeof(uint32_t));
+            auto e_abk = copy_table(h_keys, d_AB_keys, ab_count);
+            auto e_abv = copy_table(h_vals, d_AB_vals, ab_count);
             e_abk.wait();
             e_abv.wait();
         }
         s_free(stats, d_AB_vals);
         s_free(stats, d_AB_keys);
 
-        // CD merge: same shape.
         s_malloc(stats, d_CD_keys, cd_count * sizeof(uint32_t), "d_t2_CD_keys");
         s_malloc(stats, d_CD_vals, cd_count * sizeof(uint32_t), "d_t2_CD_vals");
         if (cd_count > 0) {
@@ -3603,32 +3567,20 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 h_keys + t2_tile_off[2], h_vals + t2_tile_off[2], t2_tile_n[2],
                 h_keys + t2_tile_off[3], h_vals + t2_tile_off[3], t2_tile_n[3],
                 d_CD_keys, d_CD_vals, cd_count, q);
-        }
-        h_CD_keys = s_malloc_host<uint32_t>(stats, cd_count * sizeof(uint32_t), "h_CD_keys", q);
-        h_CD_vals = s_malloc_host<uint32_t>(stats, cd_count * sizeof(uint32_t), "h_CD_vals", q);
-        if (cd_count > 0) {
-            // Wait both — s_free below frees the sources (see AB above).
-            auto e_cdk = q.memcpy(h_CD_keys, d_CD_keys, cd_count * sizeof(uint32_t));
-            auto e_cdv = q.memcpy(h_CD_vals, d_CD_vals, cd_count * sizeof(uint32_t));
+            auto e_cdk = copy_table(h_keys + ab_count, d_CD_keys, cd_count);
+            auto e_cdv = copy_table(h_vals + ab_count, d_CD_vals, cd_count);
             e_cdk.wait();
             e_cdv.wait();
         }
         s_free(stats, d_CD_vals);
         s_free(stats, d_CD_keys);
-
-        // h_keys + h_vals consumed by AB/CD merges — free.
-        if (!scratch.pool) {
-            s_free_host(stats, h_keys, q);
-            s_free_host(stats, h_vals, q);
-        }
-        h_keys = nullptr;
-        h_vals = nullptr;
     }
 
     // d_t2_keys_merged: merged sorted MI for T3 (declared at function top).
     uint32_t* d_merged_vals    = nullptr;   // merged sorted src indices.
-    s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
+    // The permutation survives the key park and the following metadata gather.
     s_malloc(stats, d_merged_vals,    cap * sizeof(uint32_t), "d_merged_vals");
+    s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
 
     if (!t1_match_sliced) {
         launch_merge_pairs_stable_2way_u32_u32(
@@ -3640,15 +3592,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_CD_keys);
         s_free(stats, d_CD_vals);
     } else {
-        // Final merge from USM-host inputs into device outputs.
         launch_merge_pairs_stable_2way_u32_u32(
-            h_AB_keys, h_AB_vals, ab_count,
-            h_CD_keys, h_CD_vals, cd_count,
+            h_keys, h_vals, ab_count,
+            h_keys + ab_count, h_vals + ab_count, cd_count,
             d_t2_keys_merged, d_merged_vals, t2_count, q);
-        s_free_host(stats, h_AB_keys, q); h_AB_keys = nullptr;
-        s_free_host(stats, h_AB_vals, q); h_AB_vals = nullptr;
-        s_free_host(stats, h_CD_keys, q); h_CD_keys = nullptr;
-        s_free_host(stats, h_CD_vals, q); h_CD_vals = nullptr;
+        if (!scratch.pool) {
+            s_free_host(stats, h_keys, q);
+            s_free_host(stats, h_vals, q);
+        }
+        h_keys = nullptr;
+        h_vals = nullptr;
     }
 
     // Stage 4c (compact only): d_t2_keys_merged is not consumed by the
@@ -3671,7 +3624,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             h_t2_keys_merged = scratch.h_keys_merged;
         }
         if (!h_t2_keys_merged) throw std::runtime_error("sycl::malloc_host(h_t2_keys_merged) failed");
-        q.memcpy(h_t2_keys_merged, d_t2_keys_merged, t2_count * sizeof(uint32_t)).wait();
+        copy_table(h_t2_keys_merged, d_t2_keys_merged, t2_count).wait();
         s_free(stats, d_t2_keys_merged);
         d_t2_keys_merged = nullptr;
     }
@@ -3690,7 +3643,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Single-shot path (compact / plain).
         if (!scratch.plain_mode) {
             s_malloc(stats, d_t2_meta, cap * sizeof(uint64_t), "d_t2_meta");
-            q.memcpy(d_t2_meta, h_t2_meta, t2_count * sizeof(uint64_t));
+            copy_table(d_t2_meta, h_t2_meta, t2_count);
             q.wait();
             if (h_meta_owned) s_free_host(stats, h_t2_meta, q);
             h_t2_meta = nullptr;
@@ -3707,7 +3660,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 t2_xbits_spill->read_to_device(d_t2_xbits, 0, t2_count);
                 t2_xbits_spill.reset();
             } else {
-                q.memcpy(d_t2_xbits, h_t2_xbits, t2_count * sizeof(uint32_t));
+                copy_table(d_t2_xbits, h_t2_xbits, t2_count);
                 q.wait();
                 if (h_xbits_owned) s_free_host(stats, h_t2_xbits, q);
             }
@@ -3752,8 +3705,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                           "h_t2_merged_vals", q);
             if (!h_t2_merged_vals)
                 throw std::runtime_error("sycl::malloc_host(h_t2_merged_vals) failed");
-            q.memcpy(h_t2_merged_vals, d_merged_vals,
-                     t2_count * sizeof(uint32_t)).wait();
+            copy_table(h_t2_merged_vals, d_merged_vals, t2_count).wait();
             s_free(stats, d_merged_vals);
             d_merged_vals = nullptr;
             s_malloc(stats, d_t2_idx_tile, tile_max * sizeof(uint32_t), "d_t2_merged_vals_tile");
@@ -3761,7 +3713,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         // --- Meta gather (tiled output → h_t2_meta) ---
         s_malloc(stats, d_t2_meta, cap * sizeof(uint64_t), "d_t2_meta");
-        q.memcpy(d_t2_meta, h_t2_meta, t2_count * sizeof(uint64_t)).wait();
+        copy_table(d_t2_meta, h_t2_meta, t2_count).wait();
         {
             uint64_t* d_meta_tile = nullptr;
             s_malloc(stats, d_meta_tile, tile_max * sizeof(uint64_t), "d_t2_meta_sorted_tile");
@@ -3771,8 +3723,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 uint64_t const tile_n = std::min(tile_max, t2_count - tile_off);
                 uint32_t const* idx_src = nullptr;
                 if (scratch.tiny_mode) {
-                    q.memcpy(d_t2_idx_tile, h_t2_merged_vals + tile_off,
-                             tile_n * sizeof(uint32_t)).wait();
+                    copy_table(d_t2_idx_tile, h_t2_merged_vals + tile_off, tile_n).wait();
                     idx_src = d_t2_idx_tile;
                 } else {
                     idx_src = d_merged_vals + tile_off;
@@ -3780,8 +3731,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 launch_gather_u64(
                     d_t2_meta, idx_src,
                     d_meta_tile, tile_n, q);
-                q.memcpy(h_t2_meta + tile_off, d_meta_tile,
-                         tile_n * sizeof(uint64_t)).wait();
+                copy_table(h_t2_meta + tile_off, d_meta_tile, tile_n).wait();
             }
             s_free(stats, d_meta_tile);
         }
@@ -3792,7 +3742,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (t2_xbits_spill)  // minimal/tiny spill: whole unsorted xbits disk -> device
             t2_xbits_spill->read_to_device(d_t2_xbits, 0, t2_count);
         else
-            q.memcpy(d_t2_xbits, h_t2_xbits, t2_count * sizeof(uint32_t)).wait();
+            copy_table(d_t2_xbits, h_t2_xbits, t2_count).wait();
         {
             uint32_t* d_xbits_tile = nullptr;
             s_malloc(stats, d_xbits_tile, tile_max * sizeof(uint32_t), "d_t2_xbits_sorted_tile");
@@ -3802,8 +3752,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 uint64_t const tile_n = std::min(tile_max, t2_count - tile_off);
                 uint32_t const* idx_src = nullptr;
                 if (scratch.tiny_mode) {
-                    q.memcpy(d_t2_idx_tile, h_t2_merged_vals + tile_off,
-                             tile_n * sizeof(uint32_t)).wait();
+                    copy_table(d_t2_idx_tile, h_t2_merged_vals + tile_off, tile_n).wait();
                     idx_src = d_t2_idx_tile;
                 } else {
                     idx_src = d_merged_vals + tile_off;
@@ -3814,8 +3763,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 if (t2_xbits_spill)
                     t2_xbits_spill->write_from_device(d_xbits_tile, tile_off, tile_n);
                 else
-                    q.memcpy(h_t2_xbits + tile_off, d_xbits_tile,
-                             tile_n * sizeof(uint32_t)).wait();
+                    copy_table(h_t2_xbits + tile_off, d_xbits_tile, tile_n).wait();
             }
             s_free(stats, d_xbits_tile);
         }
@@ -3850,7 +3798,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 t2_xbits_spill->read_to_device(d_t2_xbits_sorted, 0, t2_count);
                 t2_xbits_spill.reset();
             } else {
-                q.memcpy(d_t2_xbits_sorted, h_t2_xbits, t2_count * sizeof(uint32_t)).wait();
+                copy_table(d_t2_xbits_sorted, h_t2_xbits, t2_count).wait();
                 if (h_xbits_owned) s_free_host(stats, h_t2_xbits, q);
             }
             h_t2_xbits = nullptr;
@@ -3924,7 +3872,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // slot visible to the second-half thread on dev_second. Without
         // this, any straggling async copy could race the receiver's
         // first H2D / read on the same buffer.
-        q.wait();
+        sycl_backend::finish_queue(q);
+        check_gpu_output(stats.phase);
 
         report_phases();
         if (stats.verbose) {
@@ -3972,7 +3921,7 @@ t3_match_entry:
     // and r-stream input, both indexed within section_r's row range).
     if (!scratch.plain_mode && !scratch.tiny_mode) {
         s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
-        q.memcpy(d_t2_keys_merged, h_t2_keys_merged, t2_count * sizeof(uint32_t)).wait();
+        copy_table(d_t2_keys_merged, h_t2_keys_merged, t2_count).wait();
         if (h_keys_owned && !scratch.pool) s_free_host(stats, h_t2_keys_merged, q);
         h_t2_keys_merged = nullptr;
     }
@@ -4002,7 +3951,7 @@ t3_match_entry:
                         d_t3_match_temp, &t3_temp_bytes, q);
         end_phase(p_t3);
 
-        q.memcpy(&t3_count, d_counter, sizeof(uint64_t)).wait();
+        t3_count = read_match_count(q, d_counter, "T3 match count");
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
         s_free(stats, d_t3_match_temp);
@@ -4090,75 +4039,19 @@ t3_match_entry:
         }
         if (!h_t3 && !t3_spill) throw std::runtime_error("sycl::malloc_host(h_t3) failed");
 
-        // Compute bucket + fine-bucket offsets in d_t3_match_temp; also
-        // zero d_counter. Same call shape as compact path.
-        //
-        // Tiny mode: d_t2_keys_merged is parked. The prepare kernel
-        // needs the sorted mi stream on device for its histogram
-        // counts. Briefly rehydrate, run prepare, then free again. The
-        // 1040 MB spike is bounded to this prepare phase; the subsequent
-        // per-section loop reads only sliced mi.
-        // Phase 1.6d (T3) — Tiny path computes T3 prepare offsets on
-        // host via binary search on h_t2_keys_merged (sorted by mi).
-        // Eliminates the cap-sized d_t2_keys_merged_prep device spike
-        // (264 MB at k=26 / 1 GB at k=28) that previously bounded
-        // T3 match phase from above.
+        std::vector<uint64_t> h_t3_offsets;
         if (scratch.tiny_mode) {
-            constexpr int kT3FineBitsLocal = 8;
-            uint32_t const num_buckets_t3_p =
-                (1u << t3p.num_section_bits) * (1u << t3p.num_match_key_bits);
-            uint32_t const fine_count =
-                num_buckets_t3_p * (1u << kT3FineBitsLocal);
-            int const bucket_shift = t3p.num_match_target_bits;
-            int const fine_shift   = t3p.num_match_target_bits - kT3FineBitsLocal;
-
-            std::vector<uint64_t> h_bucket_off(num_buckets_t3_p + 1);
-            std::vector<uint64_t> h_fine_off  (fine_count + 1);
-
-            // One linear sweep instead of num_buckets × 256 cache-
-            // hostile binary searches over pinned memory: keys are
-            // sorted by mi, so key >> fine_shift (the global fine
-            // index = (bucket << fineBits) | fine) is non-decreasing
-            // and every lower bound falls out of one advancing cursor.
-            // Bucket offsets are then just the fine table sampled at
-            // each bucket's first fine slot.
-            (void)bucket_shift;
-            {
-                uint64_t idx = 0;
-                for (uint64_t fi = 0; fi < fine_count; ++fi) {
-                    while (idx < t2_count &&
-                           uint64_t(h_t2_keys_merged[idx] >> fine_shift) < fi) {
-                        ++idx;
-                    }
-                    h_fine_off[fi] = idx;
-                }
-                h_fine_off[fine_count] = t2_count;
-            }
-            for (uint32_t b = 0; b <= num_buckets_t3_p; ++b) {
-                h_bucket_off[b] = (b == num_buckets_t3_p)
-                    ? t2_count
-                    : h_fine_off[uint64_t(b) << kT3FineBitsLocal];
-            }
-
-            q.memcpy(d_t3_match_temp, h_bucket_off.data(),
-                     (num_buckets_t3_p + 1) * sizeof(uint64_t)).wait();
-            q.memcpy(static_cast<uint64_t*>(d_t3_match_temp) + (num_buckets_t3_p + 1),
-                     h_fine_off.data(),
-                     (fine_count + 1) * sizeof(uint64_t)).wait();
-            q.memset(d_counter, 0, sizeof(uint64_t)).wait();
+            h_t3_offsets = prepare_host_match_offsets(h_t2_keys_merged, t2_count, num_buckets_t3,
+                t3p.num_match_target_bits, t3p.fine_bits, d_t3_match_temp, d_counter, q);
         } else {
-            launch_t3_match_prepare(cfg.plot_id.data(), t3p,
-                                    d_t2_keys_merged,
-                                    t2_count,
+            launch_t3_match_prepare(cfg.plot_id.data(), t3p, d_t2_keys_merged, t2_count,
                                     d_counter, d_t3_match_temp, &t3_temp_bytes, q);
+            h_t3_offsets.resize(num_buckets_t3 + 1);
+            finish_match_readback("T3 bucket offsets", [&] {
+                auto copy = q.memcpy(h_t3_offsets.data(), d_t3_match_temp, h_t3_offsets.size() * sizeof(uint64_t));
+                sycl_backend::finish_copy(q, copy);
+            });
         }
-
-        // D2H the bucket-offsets table (small: 17 × u64 at k=28
-        // strength=2) so we can compute each section's global row range
-        // host-side.
-        std::vector<uint64_t> h_t3_offsets(num_buckets_t3 + 1);
-        q.memcpy(h_t3_offsets.data(), d_t3_match_temp,
-                 (num_buckets_t3 + 1) * sizeof(uint64_t)).wait();
 
         auto compute_section_r = [&](uint32_t section_l) -> uint32_t {
             // Mirror the kernel's section_l → section_r permutation.
@@ -4213,14 +4106,12 @@ t3_match_entry:
                         t2_meta_spill->read_to_device(d_meta_l_slice,
                                                       cur_l_row_start, l_count);
                     else
-                        q.memcpy(d_meta_l_slice, h_t2_meta + cur_l_row_start,
-                                 l_count * sizeof(uint64_t)).wait();
+                        copy_table(d_meta_l_slice, h_t2_meta + cur_l_row_start, l_count).wait();
                     if (t2_xbits_spill)
                         t2_xbits_spill->read_to_device(d_xbits_l_slice,
                                                        cur_l_row_start, l_count);
                     else
-                        q.memcpy(d_xbits_l_slice, h_t2_xbits + cur_l_row_start,
-                                 l_count * sizeof(uint32_t)).wait();
+                        copy_table(d_xbits_l_slice, h_t2_xbits + cur_l_row_start, l_count).wait();
                 }
                 cur_section_l = static_cast<int32_t>(section_l);
             };
@@ -4272,16 +4163,13 @@ t3_match_entry:
                         t2_meta_spill->read_to_device(d_meta_r_slice,
                                                       r_row_start, r_count);
                     else
-                        q.memcpy(d_meta_r_slice, h_t2_meta + r_row_start,
-                                 r_count * sizeof(uint64_t)).wait();
+                        copy_table(d_meta_r_slice, h_t2_meta + r_row_start, r_count).wait();
                     if (t2_xbits_spill)
                         t2_xbits_spill->read_to_device(d_xbits_r_slice,
                                                        r_row_start, r_count);
                     else
-                        q.memcpy(d_xbits_r_slice, h_t2_xbits + r_row_start,
-                                 r_count * sizeof(uint32_t)).wait();
-                    q.memcpy(d_mi_r_slice, h_t2_keys_merged + r_row_start,
-                             r_count * sizeof(uint32_t)).wait();
+                        copy_table(d_xbits_r_slice, h_t2_xbits + r_row_start, r_count).wait();
+                    copy_table(d_mi_r_slice, h_t2_keys_merged + r_row_start, r_count).wait();
 
                     launch_t3_match_section_pair_split_range(
                         cfg.plot_id.data(), t3p,
@@ -4290,8 +4178,7 @@ t3_match_entry:
                         d_t3_stage, d_counter, t3_section_cap,
                         d_t3_match_temp, bucket_id, bucket_id + 1, q);
 
-                    uint64_t pass_count = 0;
-                    q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                    uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
                     if (pass_count > t3_section_cap) {
                         throw std::runtime_error(
                             "T3 match (sub-section) bucket_id=" +
@@ -4305,8 +4192,7 @@ t3_match_entry:
                     if (t3_spill)
                         t3_spill->write_from_device(d_t3_stage, host_offset, pass_count);
                     else
-                        q.memcpy(h_t3 + host_offset, d_t3_stage,
-                                 pass_count * sizeof(T3PairingGpu)).wait();
+                        copy_table(h_t3 + host_offset, d_t3_stage, pass_count).wait();
                     host_offset += pass_count;
                     q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                 }
@@ -4335,11 +4221,9 @@ t3_match_entry:
                     s_malloc(stats, d_meta_r_slice, section_r_count * sizeof(uint64_t), "d_t3_meta_r_slice");
                 }
 
-                q.memcpy(d_meta_l_slice, h_t2_meta + section_l_row_start,
-                         section_l_count * sizeof(uint64_t)).wait();
+                copy_table(d_meta_l_slice, h_t2_meta + section_l_row_start, section_l_count).wait();
                 if (section_r_count > 0) {
-                    q.memcpy(d_meta_r_slice, h_t2_meta + section_r_row_start,
-                             section_r_count * sizeof(uint64_t)).wait();
+                    copy_table(d_meta_r_slice, h_t2_meta + section_r_row_start, section_r_count).wait();
                 }
 
                 uint32_t const bucket_begin = section_l * num_match_keys;
@@ -4353,8 +4237,7 @@ t3_match_entry:
                     d_t3_stage, d_counter, t3_section_cap,
                     d_t3_match_temp, bucket_begin, bucket_end, q);
 
-                uint64_t pass_count = 0;
-                q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+                uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
                 if (pass_count > t3_section_cap) {
                     throw std::runtime_error(
                         "T3 match (sliced) section_l=" + std::to_string(section_l) +
@@ -4368,8 +4251,7 @@ t3_match_entry:
                 if (t3_spill)
                     t3_spill->write_from_device(d_t3_stage, host_offset, pass_count);
                 else
-                    q.memcpy(h_t3 + host_offset, d_t3_stage,
-                             pass_count * sizeof(T3PairingGpu)).wait();
+                    copy_table(h_t3 + host_offset, d_t3_stage, pass_count).wait();
                 host_offset += pass_count;
                 q.memset(d_counter, 0, sizeof(uint64_t)).wait();
 
@@ -4429,7 +4311,7 @@ t3_match_entry:
                 t3_spill->read_to_device(d_t3, 0, t3_count);
                 t3_spill.reset();
             } else {
-                q.memcpy(d_t3, h_t3, t3_count * sizeof(T3PairingGpu)).wait();
+                copy_table(d_t3, h_t3, t3_count).wait();
                 if (h_t3_owned && !scratch.pool) s_free_host(stats, h_t3, q);
             }
         }
@@ -4492,8 +4374,7 @@ t3_match_entry:
                                   d_t2_keys_merged, t2_count,
                                   d_t3_stage, d_counter, t3_half_cap,
                                   d_t3_match_temp, bucket_begin, bucket_end, q);
-            uint64_t pass_count = 0;
-            q.memcpy(&pass_count, d_counter, sizeof(uint64_t)).wait();
+            uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
             if (pass_count > t3_half_cap) {
                 throw std::runtime_error(
                     "T3 match pass overflow: bucket range [" +
@@ -4508,8 +4389,7 @@ t3_match_entry:
             if (t3_spill)
                 t3_spill->write_from_device(d_t3_stage, host_offset, pass_count);
             else
-                q.memcpy(h_t3 + host_offset, d_t3_stage,
-                         pass_count * sizeof(T3PairingGpu)).wait();
+                copy_table(h_t3 + host_offset, d_t3_stage, pass_count).wait();
             // Reset counter so the next pass writes at stage index 0.
             q.memset(d_counter, 0, sizeof(uint64_t)).wait();
             return pass_count;
@@ -4537,7 +4417,7 @@ t3_match_entry:
             t3_spill->read_to_device(d_t3, 0, t3_count);
             t3_spill.reset();
         } else {
-            q.memcpy(d_t3, h_t3, t3_count * sizeof(T3PairingGpu)).wait();
+            copy_table(d_t3, h_t3, t3_count).wait();
             if (h_t3_owned) s_free_host(stats, h_t3, q);
         }
     }
@@ -4660,7 +4540,12 @@ t3_match_entry:
         // NOT the device-staging SpillBuffer). Held here so the mapping
         // outlives the merge + final D2H below.
         std::unique_ptr<pos2gpu::TempFile> frags_spill_file;
-        if (scratch.tiny_mode && pinned_dst && pinned_capacity >= cap) {
+        if (scratch.tiny_mode && pageable_output) {
+            // This ring slot already has room for the complete merge. Append
+            // each sorted run through the same bounded window, then merge them
+            // in place without creating a second full-size host allocation.
+            d_frags_out_on_host = true;
+        } else if (scratch.tiny_mode && pinned_dst && pinned_capacity >= cap) {
             h_frags = pinned_dst;
             d_frags_out_on_host = true;
         } else if (scratch.tiny_mode) {
@@ -4708,8 +4593,7 @@ t3_match_entry:
                     // double-buffered through the shared staging windows.
                     t3_spill->read_to_device(d_frags_in_tile, tile_off, tile_n);
                 else
-                    q.memcpy(d_frags_in_tile, h_t3_src + tile_off,
-                             tile_n * sizeof(uint64_t)).wait();
+                    copy_table(d_frags_in_tile, h_t3_src + tile_off, tile_n).wait();
                 sort_in = d_frags_in_tile;
             } else {
                 sort_in = d_frags_in + tile_off;
@@ -4718,16 +4602,22 @@ t3_match_entry:
                 d_sort_scratch_tile, t3_tile_sort_bytes,
                 const_cast<uint64_t*>(sort_in), d_frags_out_tile,
                 tile_n, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, q);
-            if (frags_spill_file)
+            if (scratch.tiny_mode && pageable_output)
+                drain_fragment_sink(q, d_frags_out_tile, tile_n, false, *sink);
+            else if (frags_spill_file)
                 ensure_spill_engine().copy_to_mapped(
                     h_frags + tile_off, d_frags_out_tile,
                     tile_n * sizeof(uint64_t));
             else
-                q.memcpy(h_frags + tile_off, d_frags_out_tile,
-                         tile_n * sizeof(uint64_t)).wait();
+                copy_table(h_frags + tile_off, d_frags_out_tile, tile_n).wait();
         }
         end_phase(p_t3_sort);
 
+        if (scratch.tiny_mode && pageable_output) {
+            if (pageable_output->size() != t3_count)
+                throw std::runtime_error("incomplete GPU fragment runs before host merge");
+            h_frags = pageable_output->data();
+        }
         s_free(stats, d_frags_out_tile);
         if (scratch.tiny_mode) s_free(stats, d_frags_in_tile);
         s_free(stats, d_sort_scratch_tile);
@@ -4750,6 +4640,8 @@ t3_match_entry:
         // the critical path while the GPU sits idle; overlapping them
         // halves the depth-1 wall.
         int p_t3_merge = begin_phase("T3 merge");
+        auto host_grant = cfg.reserve_host_threads ?
+            cfg.reserve_host_threads(kT3SortTiles == 4 && cfg.host_threads != 1 ? 2 : 1) : nullptr;
         if (cfg.host_threads == 1) {
             for (int t = 1; t < kT3SortTiles; ++t) {
                 std::inplace_merge(h_frags + t3_offsets[0],
@@ -4790,6 +4682,7 @@ t3_match_entry:
                                    h_frags + t3_offsets[t + 1]);
             }
         }
+        host_grant.reset();
         end_phase(p_t3_merge);
 
         if (d_frags_out_on_host) {
@@ -4814,7 +4707,7 @@ t3_match_entry:
                     ensure_spill_engine().copy_from_mapped(
                         d_frags_out, h_frags, t3_count * sizeof(uint64_t));
                 else
-                    q.memcpy(d_frags_out, h_frags, t3_count * sizeof(uint64_t)).wait();
+                    copy_table(d_frags_out, h_frags, t3_count).wait();
             }
             if (frags_spill_file) frags_spill_file.reset();  // munmap + drop temp file
             else s_free_host(stats, h_frags, q);
@@ -4836,7 +4729,8 @@ t3_match_entry:
 
     int p_d2h = begin_phase("D2H copy T3 fragments (pinned)");
     if (sink) {
-        drain_fragment_sink(q, d_frags_out, t3_count, d_frags_out_on_host, *sink);
+        if (!(pageable_output && d_frags_out_on_host))
+            drain_fragment_sink(q, d_frags_out, t3_count, d_frags_out_on_host, *sink);
     } else if (t3_count > 0) {
         if (d_frags_out_on_host) {
             // Tiny: sorted output already lives in pinned_dst (or in
@@ -4869,7 +4763,6 @@ t3_match_entry:
                     " < t3_count " + std::to_string(t3_count));
             }
             q.memcpy(pinned_dst, d_frags_out, sizeof(uint64_t) * t3_count);
-            q.wait();
             result.external_fragments_ptr   = pinned_dst;
             result.external_fragments_count = t3_count;
         } else {
@@ -4882,6 +4775,10 @@ t3_match_entry:
                         sizeof(uint64_t) * t3_count);
             s_free_host(stats, h_pinned, q);
         }
+    }
+    if (!sink) {
+        sycl_backend::finish_queue(q);
+        check_gpu_output("final fragment transfer to the writer");
     }
     end_phase(p_d2h);
 

@@ -23,6 +23,10 @@ struct ComputeOutputOptions
             throw std::invalid_argument("-q/--quiet and -v/--verbose are mutually exclusive");
     }
 };
+inline constexpr char compute_registration_conflict_help[] =
+    "A broker still has another worker instance registered with this node certificate. "
+    "Use xchplot2 compute leave on the previous worker if it is running. After an abrupt stop, "
+    "this worker retries until the previous registration expires.";
 inline constexpr char compute_output_help[] =
     "  -v, --verbose       show detailed status and settings\n"
     "  -q, --quiet         suppress informational output\n";

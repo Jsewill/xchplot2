@@ -25,6 +25,49 @@ std::vector<uint8_t> legacy(bool compressed)
 }
 void write(fs::path const& file, std::vector<uint8_t> const& bytes)
 { std::ofstream out(file, std::ios::binary); out.write(reinterpret_cast<char const*>(bytes.data()), bytes.size()); require(bool(out), "fixture write failed"); }
+void migration_inventory(fs::path const& area)
+{
+    std::string const job(64, 'd');
+    auto const modern = area / "current", old = area / "legacy";
+    fs::create_directories(modern); fs::create_directory(old);
+    fs::path stage, legacy_work;
+    {
+        FarmingReplotDirectory workspace(modern, job, true);
+        stage = workspace.path / "stage-0.building"; write(stage, legacy(false));
+        write(workspace.metadata.path / "grow-farm.owner", {1});
+        std::ofstream(old / "grow-replot.plan") << "ordinary-group-replot-journal-v8\n";
+        FarmingReplotDirectory previous(old, job, true, true); legacy_work = previous.path;
+        write(previous.path / "local", {1});
+    }
+    auto const legacy_stage = old / (".xchplot2-stage-" + job + "-0.building");
+    write(legacy_stage, legacy(false));
+    fs::create_directory(legacy_stage.string() + ".external");
+    write(fs::path(legacy_stage.string() + ".external") / "checkpoint", {1});
+    fs::create_directory(modern / ".xchplot2-archive");
+    write(modern / ".xchplot2-archive" / "user.plot", legacy(false));
+    write(old / "grow-farm.owner", legacy(false)); // A user's file at a legacy control name.
+    write(legacy_stage.string() + ".backup", legacy(false));
+    write(old / (".xchplot2-stage-" + std::string(64, 'e') + "-0.building"), legacy(false));
+    std::array<fs::path, 2> roots{modern, old};
+    auto catalog = scan_farm_inventory(roots);
+    require(catalog.plots.size() == 4 && std::all_of(catalog.plots.begin(), catalog.plots.end(),
+        [](auto const& plot) { return plot.header_validated; }), "inventory hid user data or counted private migration artifacts");
+    require_public_inventory(catalog, {});
+    for (auto const& path : {stage.parent_path(), legacy_work, fs::path(legacy_stage.string() + ".external")})
+    {
+        std::array<fs::path, 1> private_root{path};
+        rejects([&] { (void)scan_farm_inventory(private_root); }, "explicit inventory entered a private migration workspace");
+    }
+    for (auto const& path : {stage, legacy_stage})
+    {
+        auto const root = path == stage ? 0 : 1;
+        auto entry = observe_inventory_file(catalog.roots[root], path.lexically_relative(roots[root]).generic_string());
+        entry.root = root; catalog.plots.push_back(std::move(entry));
+        rejects([&] { require_public_inventory(catalog, {}); }, "an older catalog retained a private stage as a farm workload");
+        catalog.plots.pop_back();
+    }
+    fs::remove_all(area);
+}
 void durable_native_identity(fs::path const& directory)
 {
     using file_io::DurableIdentity;
@@ -86,8 +129,8 @@ void inventory(fs::path const& directory)
     {
         auto header = h; header.meta_group = meta; auto bytes = group; std::memcpy(bytes.data(), &header, sizeof(header));
         InventoryPlot plot; plot.identity.stamp.bytes = bytes.size(); inventory_detail::header(plot, bytes);
-        require(plot.header_validated && plot.algorithm == PlotAlgorithm::pos2 && plot.meta_group == meta && plot.members == h.group_size,
-            "valid ordinary-group meta byte was rejected or changed by inventory");
+        require(plot.header_validated && plot.algorithm == PlotAlgorithm::pos2 && plot.collection == meta && plot.members == h.group_size,
+            "valid ordinary-group collection byte was rejected or changed by inventory");
     }
     std::array<fs::path, 1> roots{directory}; auto observed = scan_farm_inventory(roots);
     require(observed.complete && observed.plots.size() == 4, "bounded inventory omitted files");
@@ -98,6 +141,8 @@ void inventory(fs::path const& directory)
         bb.container == PlotContainer::chiapos_v2 && bb.compression_family == "bladebit" && bb.compression_level == 5 &&
         native.algorithm == PlotAlgorithm::pos2 && native.members == 4 && find("unknown.drplot").status == "protected", "format observations were conflated");
     auto text = farm_inventory_text(observed); auto restored = parse_farm_inventory(text);
+    require(observed.version == 3 && text.find("\"collection\":") != text.npos && text.find("\"meta_group\":") == text.npos,
+        "new inventory did not publish the collection field");
     require(farm_inventory_text(restored) == text && text.find(std::string(64, '9')) == std::string::npos &&
         text.find("9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a") == std::string::npos, "inventory lost determinism or exposed local memo secret");
     {
@@ -105,13 +150,18 @@ void inventory(fs::path const& directory)
         for (auto& root : legacy_catalog.roots) root.durable = {};
         for (auto& plot : legacy_catalog.plots) plot.identity.durable = {};
         auto const legacy_text = farm_inventory_text(legacy_catalog);
-        require(legacy_text.find("durable_identity") == legacy_text.npos && farm_inventory_text(parse_farm_inventory(legacy_text)) == legacy_text,
+        require(legacy_text.find("durable_identity") == legacy_text.npos && legacy_text.find("\"meta_group\":") != legacy_text.npos &&
+            farm_inventory_text(parse_farm_inventory(legacy_text)) == legacy_text,
             "strict legacy inventory bytes changed without native evidence");
         auto const legacy_source = legacy_catalog.plots[size_t(&find("og.plot") - observed.plots.data())];
         (void)recheck_inventory_source(legacy_catalog.roots[0], legacy_source);
         if (file_io::has_durable_identity(observed.roots[0].durable) && file_io::has_durable_identity(og.identity.durable))
         {
-            require(observed.version == 2 && restored.roots[0].durable == observed.roots[0].durable &&
+            auto v2 = observed; v2.version = 2;
+            auto const v2_text = farm_inventory_text(v2);
+            require(v2_text.find("\"meta_group\":") != v2_text.npos && farm_inventory_text(parse_farm_inventory(v2_text)) == v2_text,
+                "reviewed version 2 inventory changed during recovery");
+            require(restored.roots[0].durable == observed.roots[0].durable &&
                 restored.plots[size_t(&find("og.plot") - observed.plots.data())].identity.durable == og.identity.durable,
                 "prospective inventory evidence lost its explicit schema or roundtrip");
             auto historical_root = observed.roots[0]; historical_root.device ^= UINT64_C(0x80000000);
@@ -153,6 +203,27 @@ void inventory(fs::path const& directory)
     require(physical.names.contains("cpu:reader-host") && physical.names.contains("memory:target-host") &&
         scaffold.native.output_resources.empty() && !scaffold.native.source_resources.empty() && !scaffold.native.bounded,
         "preparation lost established topology or invented a bounded output selection");
+    {
+        auto distinct = setup;
+        auto empty = setup.roots.front(); empty.storage.filesystem = "empty-destination";
+        empty.storage.drives = {"empty-drive"}; distinct.roots.push_back(empty);
+        auto metadata = InventoryPlot{}; metadata.root = distinct.roots.size() - 1;
+        metadata.status = "non-plot"; metadata.reason = "reviewed inventory input"; distinct.plots.push_back(metadata);
+        auto prepare = [&] {
+            uint64_t const opaque = replot_nonplot(distinct.plots.back()) ? 1 : 2;
+            distinct.resource_template = make_inventory_resource_template(distinct, {{"known-header", 3}, {"protected-unknown", opaque}}, bindings);
+            return prepare_farm_inventory_resources(distinct, bindings);
+        };
+        auto preparation = prepare();
+        require(distinct.resource_template->native.source_resources == scaffold.native.source_resources &&
+            std::none_of(preparation.missing.begin(), preparation.missing.end(), [](auto const& need)
+            { return need.path == "farm_resources.native.source_resources"; }), "an empty destination acquired source supervision");
+        distinct.plots.back().status = "protected"; distinct.plots.back().workload_id = "protected-unknown";
+        prepare();
+        auto const& sources = distinct.resource_template->native.source_resources;
+        require(std::find(sources.begin(), sources.end(), "storage:empty-destination") != sources.end(),
+            "source supervision lost a destination containing opaque user data");
+    }
     for (auto const& workload : scaffold.workloads)
     {
         require(!workload.bounded && workload.cost == CostKind::unknown, "preparation invented foreign service bounds");
@@ -188,6 +259,30 @@ void inventory(fs::path const& directory)
     rejects([&] { (void)scan_farm_inventory(split_roots, tiny); }, "total entry bound restarted at each root");
     fs::remove_all(empty_tree); fs::remove_all(directory / "other-empty-tree");
     tiny = {}; tiny.cancelled = [] { return true; }; rejects([&] { (void)scan_farm_inventory(roots, tiny); }, "cancellation was ignored");
+#ifdef __linux__
+    {
+        auto const secret = "/.xchplot2-retire-" + std::string(64, 'd');
+        auto row = [&](std::string const& point) { return "2 1 8:1 " + secret + " " + point + " rw - ext4 dev rw\n"; };
+        std::string const ordinary = "1 0 8:1 / / rw - overlay dev lowerdir=" + std::string(4 * farming_mount_record_bytes, 'x') + '\n';
+        inventory_detail::PrivateWorkPaths index; auto const base = index.memory_bytes();
+        std::istringstream first(ordinary + row("/hidden-claim") + row("/hidden-claim"));
+        index.read_mounts(first, {}, UINT64_MAX);
+        require(index.source("/hidden-claim/source") && index.mounted("/hidden-claim") && !index.source("/hidden-claim-sibling/source"),
+            "private mount lookup crossed a path boundary or lost a mount after long filesystem options");
+        auto const charged = index.memory_bytes();
+        require(charged > base, "private mount alias used no retained inventory memory");
+        std::istringstream extra(row("/another-claim"));
+        rejects([&] { index.read_mounts(extra, {}, 4 * farming_mount_record_bytes + charged); },
+            "another private mount exceeded the remaining inventory memory grant");
+        unsigned checks = 0; InventoryLimits stop; stop.cancelled = [&] { return ++checks == 3; };
+        std::istringstream long_row(ordinary + row("/missed"));
+        rejects([&] { index.read_mounts(long_row, stop, UINT64_MAX); }, "private mount scan ignored cancellation inside a long record");
+        require(!index.mounted("/missed"), "mount inspection continued past cancellation");
+        stop.timeout_ms = 1; stop.cancelled = [] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); return false; };
+        std::istringstream expired(row("/expired"));
+        rejects([&] { index.read_mounts(expired, stop, UINT64_MAX); }, "private mount scan ignored its operation deadline");
+    }
+#endif
     rejects([&] { (void)inventory_detail::catalog_deadline({}, 100001); }, "catalog allowance ignored the entry bound");
     auto malicious = observed; malicious.plots[0].relative_path = "../outside";
     rejects([&] { (void)farm_inventory_text(malicious); }, "parent path escaped inventory root");
@@ -195,10 +290,16 @@ void inventory(fs::path const& directory)
     rejects([&] { (void)farm_inventory_text(malicious); }, "root-relative path escaped inventory root");
     malicious = observed; malicious.plots[1].alias_of = 0;
     rejects([&] { (void)farm_inventory_text(malicious); }, "forged alias hid another native file");
-    std::array<fs::path, 2> overlap{directory, directory / "nested"}; auto overlapped = scan_farm_inventory(overlap);
-    require(std::count_if(overlapped.plots.begin(), overlapped.plots.end(), [](auto const& p) { return p.status == "protected" && p.reason == "duplicate native file identity"; }) == 2,
-        "overlapping roots counted the same native file as reclaimable twice");
-    (void)farm_inventory_text(overlapped);
+    std::array<fs::path, 2> overlap{directory, directory / "nested"};
+    for (size_t child : {1, 0})
+    {
+        auto nested = scan_farm_inventory(overlap);
+        require(nested.plots.size() == observed.plots.size() && std::count_if(nested.plots.begin(), nested.plots.end(),
+            [&](auto const& p) { return p.root == child && p.relative_path == "bb.plot" && !p.alias_of &&
+                p.status == bb.status && matches_inventory_identity(bb.identity, p.identity); }) == 1,
+            "nested explicit root did not own its original plot exactly once");
+        (void)farm_inventory_text(nested); std::reverse(overlap.begin(), overlap.end());
+    }
     write(directory / "og.plot", {0}); rejects([&] { (void)recheck_inventory_source(observed.roots[0], og); }, "changed source accepted");
 #ifndef _WIN32
     fs::create_directory_symlink(directory, directory / "loop"); fs::create_symlink(directory / "group.gplot", directory / "linked.plot");
@@ -212,7 +313,7 @@ void inventory(fs::path const& directory)
     require(recovered.matches_claim(".claim/one"), "crash after claim could not reopen the exact source");
     write(directory / ".claim" / "one", {1}); require(!pin.matches_claim(".claim/one"), "claimed source mutation was ignored");
     fs::create_hard_link(directory / "nested" / "bb.plot", directory / "alias.plot");
-    links = scan_farm_inventory(roots);
+    links = scan_farm_inventory(overlap);
     require(std::count_if(links.plots.begin(), links.plots.end(), [](auto const& p) { return p.identity.links > 1 && p.status == "protected"; }) == 2,
         "hardlinks were independently reclaimable");
 #endif
@@ -224,7 +325,8 @@ int fake_adapter(int argc, char** argv)
     if (mode == "flood") { for (unsigned i = 0; i < 65536; ++i) std::cout << "private-memo-must-never-be-logged\n"; return 1; }
     if (mode == "failed") { std::cout << "private-memo-must-never-be-logged"; return 1; }
     if (argc == 4 && std::string_view(argv[3]) == "version") { std::cout << "fixture-native-1\n"; return 0; }
-    std::string endpoint = argv[argc - 1];
+    if (argc < 6) return 2;
+    std::string endpoint = argv[5];
     auto const root = fs::path(argv[2]); std::string const service = argv[4];
     auto flag = [&](char const* name) { return fs::exists(root / name); };
     if (endpoint == "get_version")
@@ -278,20 +380,28 @@ int fake_adapter(int argc, char** argv)
         auto const start = raw.find('['), end = raw.rfind(']'); require(start != raw.npos && end != raw.npos, "bad fake farmer registry");
         std::cout << "{\"success\":true,\"harvesters\":[{\"connection\":{\"node_id\":\"" << std::string(64, flag("farmer-mismatch") ? '6' : '3')
             << "\",\"host\":\"" << (flag("remote-peers") ? "10.0.0.1" : "127.0.0.1") << "\",\"port\":61934},\"syncing\":" << (flag("farmer-syncing") ? "{}" : "null")
-            << ",\"last_sync_time\":" << (flag("farmer-zero-sync") ? "0" : flag("farmer-future-sync") ? "99999999999" : flag("sync-churn") ? "2.25" : "1.25") << ",\"plots\":";
+            << ",\"last_sync_time\":" << (flag("farmer-first-sync") ? "null" : flag("farmer-zero-sync") ? "0" : flag("farmer-future-sync") ? "99999999999" : flag("sync-churn") ? "2.25" : "1.25") << ",\"plots\":";
         if (endpoint == "get_harvesters_summary") std::cout << count; else std::cout << raw.substr(start, end - start + 1);
         std::cout << '}';
         if (flag("other-harvester"))
         {
             std::cout << ",{\"connection\":{\"node_id\":\"" << std::string(64, '9') << "\",\"host\":\"10.0.0.9\",\"port\":61939},\"syncing\":" << (flag("other-harvester-syncing") ? "{}" : "null") << ",\"last_sync_time\":"
-                << (flag("other-harvester-growth") ? "2.25" : "1.25") << ",\"plots\":";
+                << (flag("other-harvester-first-sync") ? "null" : flag("other-harvester-growth") ? "2.25" : "1.25") << ",\"plots\":";
             if (endpoint == "get_harvesters_summary") std::cout << (flag("other-harvester-empty") ? 0 : flag("other-harvester-growth") ? 2 : 1);
             else std::cout << (flag("other-harvester-empty") ? "[]" : "[{\"size\":130,\"group_size\":4}]");
             std::cout << '}';
         }
         std::cout << "]}";
     }
-    else if (endpoint == "get_constants") std::cout << "{\"success\":true,\"constants\":{\"GENESIS_CHALLENGE\":\"" << std::string(64, 'a') << "\",\"HARD_FORK2_HEIGHT\":100,\"MIN_PLOT_STRENGTH\":2,\"MAX_PLOT_STRENGTH\":17,\"PLOT_SIZE_V2\":28}}";
+    else if (endpoint == "get_constants")
+    {
+        std::cout << "{\"success\":true,\"constants\":{\"GENESIS_CHALLENGE\":\"" << std::string(64, 'a')
+            << "\",\"HARD_FORK2_HEIGHT\":100,\"MIN_PLOT_STRENGTH\":2,\"MAX_PLOT_STRENGTH\":17,\"PLOT_SIZE_V2\":28";
+        if (!flag("missing-filter-schedule"))
+            std::cout << ",\"NUMBER_ZERO_BITS_PLOT_FILTER_V2\":9,\"PLOT_FILTER_V2_RELATIVE_HEIGHT\":[90,80,70,60,50,40,30,20,"
+                << (flag("zero-offset") ? 0 : 10) << ']';
+        std::cout << "}}";
+    }
     else if (endpoint == "get_plots")
     {
         if (auto const* delay = std::getenv("XCHPLOT2_INVENTORY_TEST_RPC_DELAY_MS"))
@@ -303,11 +413,25 @@ int fake_adapter(int argc, char** argv)
         if (flag("retirement-version-change")) { std::ofstream changed(root / "version"); changed << "fixture-native-2"; }
         if (flag("retirement-config-change")) { std::ofstream changed(root / "config/config.yaml", std::ios::app); changed << "# changed during registry query\n"; }
     }
-    else if (endpoint == "get_blockchain_state")
+    else if (endpoint == "get_blockchain_state" || endpoint == "get_block_record_by_height")
     {
-        bool const inactive = fs::exists(fs::path(argv[2]) / "inactive");
-        std::cout << "{\"success\":true,\"blockchain_state\":{\"sync\":{\"synced\":" << (flag("unsynced") ? "false" : "true") << ",\"sync_mode\":false},\"peak\":{\"prev_transaction_block_height\":"
-            << (inactive ? 99 : 101) << ",\"timestamp\":" << std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) << "}}}";
+        uint32_t transaction = flag("inactive") ? 99 : 101;
+        if (std::ifstream input{root / "last-transaction-height"}) input >> transaction;
+        auto const timestamp = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        if (endpoint == "get_block_record_by_height")
+        {
+            if (argc != 7 || argv[6] != "{\"height\":" + std::to_string(transaction) + '}') return 2;
+            std::cout << "{\"success\":true,\"block_record\":{\"height\":" << transaction
+                << ",\"timestamp\":" << (flag("stale-transaction") ? 0 : timestamp) << "}}";
+        }
+        else
+        {
+            bool const nontransaction = flag("nontransaction-peak");
+            std::cout << "{\"success\":true,\"blockchain_state\":{\"sync\":{\"synced\":" << (flag("unsynced") ? "false" : "true")
+                << ",\"sync_mode\":false},\"peak\":{\"height\":" << (nontransaction ? transaction + 2 : transaction)
+                << ",\"prev_transaction_block_height\":" << (nontransaction ? transaction : transaction - 1)
+                << ",\"timestamp\":" << (nontransaction ? "null" : std::to_string(timestamp)) << "}}}";
+        }
     }
     else return 2;
     return 0;
@@ -319,10 +443,10 @@ void target_prefix_snapshot(HarvesterAdapterOptions const& options, NetworkProje
     TargetServiceExpectation service{prototype.farmer_public_key, prototype.pool_public_key, prototype.pool_contract_puzzle_hash};
     auto expectation = [&](unsigned index)
     {
-        auto value = prototype; value.path = prototype.path.parent_path() / ("prefix-" + std::to_string(index) + ".plot2");
+        auto value = prototype; value.path = prototype.path.parent_path() / ("prefix-" + std::to_string(index) + ".gplot");
         value.identity = observe_inventory_file(root, file_io::path_text(value.path.filename()), options.limits).identity; return value;
     };
-    for (unsigned i = 0; i < files; ++i) write(prototype.path.parent_path() / ("prefix-" + std::to_string(i) + ".plot2"), bytes);
+    for (unsigned i = 0; i < files; ++i) write(prototype.path.parent_path() / ("prefix-" + std::to_string(i) + ".gplot"), bytes);
     auto registry = [&](bool wrong = false, bool duplicate = false, bool wrong_meta = false, char const* field = "collection")
     {
         std::ofstream out(options.root / "plots.json"); out << "{\"success\":true,\"plots\":[";
@@ -331,7 +455,7 @@ void target_prefix_snapshot(HarvesterAdapterOptions const& options, NetworkProje
             auto expected = expectation(i % files); if (i) out << ','; out << "{\"filename\":"; profile_detail::quote(out, file_io::path_text(expected.path));
             out << ",\"size\":130,\"plot_id\":\"" << expected.group_id << "\",\"file_size\":" << expected.identity.stamp.bytes << ",\"time_modified\":" << expected.identity.stamp.mtime
                 << ",\"pool_contract_puzzle_hash\":\"" << expected.pool_contract_puzzle_hash << "\",\"plot_public_key\":\"" << (wrong && i == files - 1 ? std::string(96, '7') : loaded_key)
-                << "\",\"" << field << "\":" << unsigned(expected.meta_group + uint8_t(wrong_meta && i == files - 1)) << ",\"group_size\":" << expected.members << '}';
+                << "\",\"" << field << "\":" << unsigned(expected.collection + uint8_t(wrong_meta && i == files - 1)) << ",\"group_size\":" << expected.members << '}';
         }
         out << "]}";
     };
@@ -576,7 +700,40 @@ void adapters(fs::path const& directory)
     require(projection.available && projection.network == "simulator0" && projection.genesis_challenge == std::string(64, 'a') && projection.plot_size == 28,
         "actual typed RPC projection was not observed");
     require(observe_target_network(options, projection, 28, 2).ready, "active target-only network gate incorrectly required a replacement publication");
-    ReplacementExpectation expected; expected.path = directory / "published.plot2"; expected.network = "simulator0"; expected.genesis_challenge = std::string(64, 'a');
+    require(observe_target_network(options, projection, 28, 8).ready, "initial maximum k28 strength was rejected");
+    auto initial = observe_target_network(options, projection, 28, 10);
+    require(!initial.ready && initial.reason.find("active maximum 8 at last transaction height 101") != std::string::npos,
+        "target-only retirement admitted a future k28 strength");
+    auto const height_path = root / "last-transaction-height";
+    { std::ofstream out(root / "zero-offset"); out << '1'; }
+    { std::ofstream out(height_path); out << 100; }
+    require(observe_target_network(options, projection, 28, 8).ready && !observe_target_network(options, projection, 28, 9).ready,
+        "the hard-fork height must admit the initial k28 strengths before applying filter reductions");
+    { std::ofstream out(height_path); out << 101; }
+    require(observe_target_network(options, projection, 28, 9).ready, "a zero-offset reduction did not take effect after activation");
+    fs::remove(root / "zero-offset");
+    { std::ofstream out(height_path); out << 119; }
+    require(observe_target_network(options, projection, 28, 9).ready && !observe_target_network(options, projection, 28, 10).ready,
+        "first filter reduction admitted the wrong k28 strengths");
+    { std::ofstream out(height_path); out << 120; }
+    require(observe_target_network(options, projection, 28, 10).ready, "strength 10 was rejected on its first eligible height");
+    { std::ofstream out(root / "nontransaction-peak"); out << '1'; }
+    require(observe_target_network(options, projection, 28, 10).ready, "recent transaction at the threshold was lost behind a nontransaction peak");
+    { std::ofstream out(root / "stale-transaction"); out << '1'; }
+    auto stale = observe_target_network(options, projection, 28, 10);
+    require(!stale.ready && stale.reason.find("timestamp") != std::string::npos, "stale transaction behind a nontransaction peak authorized retirement");
+    fs::remove(root / "stale-transaction");
+    { std::ofstream out(height_path); out << 119; }
+    auto before = observe_target_network(options, projection, 28, 10);
+    require(!before.ready && before.reason.find("active maximum 9 at last transaction height 119") != std::string::npos,
+        "nontransaction peak 121 activated strength 10 before a qualifying transaction block");
+    fs::remove(root / "nontransaction-peak");
+    fs::remove(height_path);
+    { std::ofstream out(root / "missing-filter-schedule"); out << '1'; }
+    auto unknown = observe_target_network(options, projection, 28, 2);
+    require(!unknown.ready && unknown.reason.find("filter schedule") != std::string::npos, "missing consensus schedule authorized retirement");
+    fs::remove(root / "missing-filter-schedule");
+    ReplacementExpectation expected; expected.path = directory / "published.gplot"; expected.network = "simulator0"; expected.genesis_challenge = std::string(64, 'a');
     expected.reader_version = projection.reader_version; expected.reader_identity = projection.reader_identity;
     expected.network_version = projection.version;
     expected.farmer_version = projection.farmer_version; expected.solver_version = projection.solver_version;
@@ -589,13 +746,16 @@ void adapters(fs::path const& directory)
     std::fill(bytes.begin() + sizeof(header) + 32, bytes.begin() + sizeof(header) + 80, uint8_t(0x66));
     std::fill(bytes.begin() + sizeof(header) + 80, bytes.begin() + sizeof(header) + 112, uint8_t(0x99)); write(expected.path, bytes);
     std::array<fs::path, 1> roots{directory}; auto observed = scan_farm_inventory(roots);
-    auto found = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.plot2"; });
+    auto found = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.gplot"; });
     require(found != observed.plots.end(), "replacement fixture not inventoried"); expected.identity = found->identity;
-    auto loaded = [&](std::string const& key)
+    auto loaded = [&](std::string const& key, std::optional<std::string> geometry = {}, bool modern = false)
     {
         std::ofstream out(root / "plots.json"); out << "{\"success\":true,\"plots\":[{\"filename\":"; profile_detail::quote(out, file_io::path_text(expected.path));
-        out << ",\"size\":130,\"plot_id\":\"" << expected.group_id << "\",\"file_size\":" << expected.identity.stamp.bytes << ",\"time_modified\":" << expected.identity.stamp.mtime
-            << ",\"pool_contract_puzzle_hash\":\"" << expected.pool_contract_puzzle_hash << "\",\"plot_public_key\":\"" << key << "\",\"group_size\":" << expected.members << "}]}";
+        if (modern) out << ",\"size\":null,\"plot_id\":null,\"compression_level\":null,\"strength\":2,\"group_plot_id\":\"" << expected.group_id << '"';
+        else out << ",\"size\":130,\"plot_id\":\"" << expected.group_id << '"';
+        out << ",\"file_size\":" << expected.identity.stamp.bytes << ",\"time_modified\":" << expected.identity.stamp.mtime
+            << ",\"pool_contract_puzzle_hash\":\"" << expected.pool_contract_puzzle_hash << "\",\"plot_public_key\":\"" << key << '"'
+            << geometry.value_or(",\"group_size\":" + std::to_string(expected.members)) << "}]}";
     };
     TargetServiceExpectation service{expected.farmer_public_key, expected.pool_public_key, expected.pool_contract_puzzle_hash};
     require(observe_target_prerequisites(options, projection, 28, 2, service).ready,
@@ -631,7 +791,10 @@ void adapters(fs::path const& directory)
         "pool-uninitialized", "pool-version-invalid", "pool-mismatch", "farmer-version", "solver-version", "farmer-zero-port", "harvester-port-mismatch"})
     {
         { std::ofstream flag(root / failure); flag << '1'; }
-        require(!observe_target_prerequisites(options, projection, 28, 2, service).ready, "missing genuine target service prerequisite was accepted");
+        auto result = observe_target_prerequisites(options, projection, 28, 2, service);
+        require(!result.ready, "missing genuine target service prerequisite was accepted");
+        if (std::string_view(failure) == "farmer-zero-sync" || std::string_view(failure) == "farmer-future-sync")
+            require(!result.retryable, "invalid receiver timestamp was treated as a pending first synchronization");
         rejects([&] { observe_farming_health(options, projection, 28, 2, service); },
             "automatic health check accepted an unavailable or changed farming service");
         fs::remove(root / failure);
@@ -650,6 +813,10 @@ void adapters(fs::path const& directory)
     auto other_receivers = observe_target_prerequisites(options, projection, 28, 2, service);
     require(other_receivers.ready && other_receivers.other_harvesters.size() == 1 && other_receivers.other_harvesters[0].files == 1 && other_receivers.other_harvesters[0].members == 4,
         "other receiver population was hidden or conflated with the selected exact file scope");
+    { std::ofstream pending(root / "other-harvester-first-sync"); pending << '1'; }
+    auto invalid_peer = observe_target_prerequisites(options, projection, 28, 2, service);
+    require(!invalid_peer.ready && !invalid_peer.retryable, "a populated peer without a completed synchronization was accepted as a startup transient");
+    fs::remove(root / "other-harvester-first-sync");
     {
         TargetReadinessSnapshot snapshot(options, projection, expected.k, expected.strength, service);
         { std::ofstream growth(root / "other-harvester-growth"); growth << '1'; }
@@ -657,6 +824,10 @@ void adapters(fs::path const& directory)
         fs::remove(root / "other-harvester-growth");
     }
     { std::ofstream empty(root / "other-harvester-empty"); empty << '1'; }
+    { std::ofstream pending(root / "other-harvester-first-sync"); pending << '1'; }
+    auto pending_peer = observe_target_prerequisites(options, projection, 28, 2, service);
+    require(!pending_peer.ready && pending_peer.retryable, "empty receiver before its first synchronization must wait");
+    fs::remove(root / "other-harvester-first-sync");
     { std::ofstream syncing(root / "other-harvester-syncing"); syncing << '1'; }
     require(!observe_target_prerequisites(options, projection, 28, 2, service).ready,
         "empty partial sync was mistaken for a known empty other-harvester workload");
@@ -664,6 +835,11 @@ void adapters(fs::path const& directory)
     {
         TargetReadinessSnapshot snapshot(options, projection, expected.k, expected.strength, service);
         snapshot.finish();
+        { std::ofstream pending(root / "other-harvester-first-sync"); pending << '1'; }
+        bool waiting = false;
+        try { snapshot.finish(); } catch (FarmServiceUnavailable const&) { waiting = true; }
+        require(waiting, "an empty peer awaiting first synchronization did not invalidate final readiness");
+        fs::remove(root / "other-harvester-first-sync");
         { std::ofstream syncing(root / "other-harvester-syncing"); syncing << '1'; }
         rejects([&] { snapshot.finish(); }, "empty other receiver began synchronization without invalidating readiness");
         fs::remove(root / "other-harvester-syncing");
@@ -701,11 +877,53 @@ void adapters(fs::path const& directory)
     require(reader_configuration.size() == 1 && reader_configuration[0].value == "2" && reader_configuration[0].basis == "observed" &&
         reader_configuration[0].scope.find("Not an OS CPU cap") != std::string::npos,
         "configured reader threads became a bounded physical CPU grant");
-    auto enriched = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.plot2"; });
+    auto enriched = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.gplot"; });
     require(enriched != observed.plots.end() && enriched->reader == "chia" && enriched->reader_version == "fixture-native-1", "installed reader inventory provenance was lost");
+    {
+        RegistryScopeIndex scope(observed, options.limits);
+        auto stale = [&](auto operation)
+        {
+            try { operation(); }
+            catch (std::runtime_error const& error)
+            {
+                std::string_view reason(error.what());
+                require(reason.find("published.gplot") != reason.npos && reason.find("plot_manager_v2.dat") != reason.npos,
+                    "stale existing group lacked the file and Chia cache recovery action");
+                return;
+            }
+            throw std::runtime_error("stale existing group was accepted");
+        };
+        for (bool modern : {false, true})
+            for (auto const* geometry : {",\"meta_group\":0,\"group_size\":1", ",\"meta_group\":7,\"group_size\":4", ",\"meta_group\":0,\"collection\":7,\"group_size\":4"})
+            {
+                loaded(loaded_key, geometry, modern); auto capture = observed;
+                stale([&] { observe_harvester_inventory(capture, options, false); });
+                stale([&] { observe_registry_scope(options, observed); });
+                stale([&] { observe_registry_scope(options, observed, {}, &scope); });
+                adapter_detail::Session session(options); auto response = session.rpc(AdapterOperation::harvester_plots);
+                stale([&] { adapter_detail::require_matching_catalog_metadata(inventory_detail::required_field(response, "plots").items.front(), *enriched); });
+            }
+        loaded(loaded_key, ""); auto compatible = observed;
+        observe_harvester_inventory(compatible, options);
+        require(!compatible.plots[size_t(enriched - observed.plots.begin())].native_identified,
+            "packed reader without group geometry gained an exact readiness claim");
+        loaded(loaded_key);
+    }
     require(!observe_replacement_readiness(options, expected).ready, "public metadata substituted for private first-publication evidence");
     ReplacementPublication publication{expected.path, expected.identity, std::string(64, 'b'), 0};
     require(observe_replacement_readiness(options, expected, publication).ready, "actual native API fields could not attest a sealed first publication");
+    auto future = expected; future.strength = 10;
+    auto held = observe_replacement_readiness(options, future, publication);
+    require(!held.ready && held.reason.find("active maximum 8") != std::string::npos, "replacement retirement skipped the active strength limit");
+    {
+        { std::ofstream out(height_path); out << 120; }
+        TargetReadinessSnapshot snapshot(options, projection, future.k, future.strength, service);
+        snapshot.finish();
+        { std::ofstream out(height_path); out << 119; }
+        { std::ofstream out(root / "nontransaction-peak"); out << '1'; }
+        rejects([&] { snapshot.finish(); }, "a transaction rollback below the strength threshold survived the final readiness check");
+        fs::remove(root / "nontransaction-peak"); fs::remove(height_path);
+    }
     for (char const* failure : {"connection-churn", "sync-churn", "farmer-syncing", "solver-stopped", "pool-external", "farmer-version", "solver-version", "harvester-version", "full-node-version", "inactive", "unsynced"})
     {
         TargetReadinessSnapshot snapshot(options, projection, expected.k, expected.strength, service);
@@ -720,7 +938,7 @@ void adapters(fs::path const& directory)
         auto hidden = expected.path; hidden += ".hidden"; fs::rename(expected.path, hidden);
         rejects([&] { snapshot.finish(); }, "local replacement deletion escaped unchanged cached RPC metadata");
         fs::rename(hidden, expected.path);
-        expected.identity = observe_inventory_file(observed.roots[0], "published.plot2").identity; publication.identity = expected.identity; loaded(loaded_key);
+        expected.identity = observe_inventory_file(observed.roots[0], "published.gplot").identity; publication.identity = expected.identity; loaded(loaded_key);
     }
     {
         auto short_options = options; short_options.limits.timeout_ms = 1000;
@@ -739,19 +957,30 @@ void adapters(fs::path const& directory)
         { std::ofstream flag(root / "farmer-override"); flag << '1'; }
     };
     farmer_override(true, true);
+    { std::ofstream flag(root / "farmer-first-sync"); flag << '1'; }
+    auto first_sync = observe_replacement_readiness(options, expected, publication);
+    require(!first_sync.ready && first_sync.retryable, "a new selected receiver permanently failed replacement readiness");
+    fs::remove(root / "farmer-first-sync");
     auto pending = observe_replacement_readiness(options, expected, publication);
     require(!pending.ready && pending.retryable, "missing farmer synchronization was accepted or classified as a permanent failure");
     farmer_override(false, false);
     require(!observe_replacement_readiness(options, expected, publication).ready, "farmer without multi-member metadata attested an entire group");
     fs::remove(root / "farmer-override");
     auto const multiple = expected; auto single_bytes = bytes; auto single_header = header; single_header.group_size = 1;
-    std::memcpy(single_bytes.data(), &single_header, sizeof(single_header)); expected.path = directory / "single-member.plot2"; expected.members = 1;
-    write(expected.path, single_bytes); expected.identity = observe_inventory_file(observed.roots[0], "single-member.plot2").identity;
+    std::memcpy(single_bytes.data(), &single_header, sizeof(single_header)); expected.path = directory / "single-member.gplot"; expected.members = 1;
+    write(expected.path, single_bytes); expected.identity = observe_inventory_file(observed.roots[0], "single-member.gplot").identity;
     loaded(loaded_key); farmer_override(false, false);
     require(observe_replacement_readiness(options, expected, ReplacementPublication{expected.path, expected.identity, std::string(64, 'b'), 0}).ready,
         "single-member farmer compatibility incorrectly required new group metadata");
     fs::remove(root / "farmer-override"); expected = multiple; loaded(loaded_key);
     target_prefix_snapshot(options, projection, observed.roots[0], expected, bytes, loaded_key); loaded(loaded_key);
+    {
+        auto legacy = expected; legacy.path.replace_extension(".plot2"); write(legacy.path, bytes);
+        legacy.identity = observe_inventory_file(observed.roots[0], file_io::path_text(legacy.path.filename())).identity;
+        auto missing = observe_replacement_readiness(options, legacy, ReplacementPublication{legacy.path, legacy.identity, std::string(64, 'b'), 0});
+        require(!missing.ready && !missing.retryable && missing.reason.find("receipt-bound legacy .plot2") != std::string::npos,
+            "unregistered historical publication waited indefinitely");
+    }
     loaded(std::string(96, '7')); auto mismatch = observe_replacement_readiness(options, expected, publication);
     require(!mismatch.ready && !mismatch.retryable, "wrong loaded public key route was accepted or classified as a temporary outage"); loaded(loaded_key);
     { std::ofstream inactive(root / "inactive"); inactive << '1'; }
@@ -929,6 +1158,21 @@ void retirement_configuration(fs::path const& directory)
         "configuration discovery rejected paths before normalization and deduplication");
     rejects([&] { (void)adapter_detail::RetirementConfigReader(discovered, 1024 * 1024).read(); },
         "relaxed discovery changed strict retirement configuration authority");
+    // Default PyYAML safe_dump spellings, including wrapped long paths.
+    std::string const dumped = "harvester:\n  plot_directories:\n"
+        "  - \"root/caf\\xE9\"\n  - \"root/\\U0001F600\"\n  - root/O'Brien # native path\n"
+        "  - root/archive[2026]\n  - \"root/farm\\\n    \\ caf\\xE9\"\n"
+        "  - root/farm\n    archive[2026]\n  - 'root/farm\n    O''Brien #plots'\n"
+        "  - \"root/farm\\ \n    plots\"\n";
+    std::vector<std::string> names{"root/caf\xc3\xa9", "root/\xf0\x9f\x98\x80", "root/O'Brien",
+        "root/archive[2026]", "root/farm caf\xc3\xa9", "root/farm archive[2026]", "root/farm O'Brien #plots", "root/farm  plots"};
+    std::sort(names.begin(), names.end());
+    require(adapter_detail::RetirementConfigReader(dumped, 1024 * 1024).read(false).directories == names,
+        "Chia directory discovery changed a PyYAML scalar or its line folding");
+    for (auto bad : {R"("root/\xC")", R"("root/\U00110000")", R"("root/\U0000D800")", R"("root/\uD83D\uDE80")", R"("root/\0other")",
+        "[root/a, root/b]", "{a: b}", "!tag root/path", "root/farm\n\n    unexpected"})
+        rejects([&] { (void)adapter_detail::RetirementConfigReader("harvester:\n  plot_directories:\n  - " +
+            std::string(bad) + "\n", 1024 * 1024).read(false); }, "invalid YAML plot path authorized directory discovery");
     auto root = directory / "removal-config", old = directory / "removal-old", target = directory / "removal-target";
     fs::create_directories(root / "config"); fs::create_directory(old); fs::create_directory(target); write(old / "one.plot", legacy(false));
     HarvesterAdapterOptions options; options.root = root; options.executable = calibration_process::executable(); options.host = "fixture-host";
@@ -1013,11 +1257,27 @@ void retirement_configuration(fs::path const& directory)
     require(native_case.permits(stream_state::digest(file_io::path_text(options.root)), file_io::path_text(old)), "native target ancestry lost Linux case sensitivity");
 #endif
     auto fingerprint = [&](std::string const& text) { return adapter_detail::retirement_config(text, options.limits.memory_bytes / 4).identity; };
+    auto const peers = original + "farmer_peers:\n- host: 2001:db8::1\n  port: 8447\n"
+        "exempt_peer_networks: [192.168.1.0/24, \"fe80::/10\", 2606:4700:4700::64/128, 2606:4700:4700:0:0:0:0:64]\n";
+    auto const equivalent_peers = original + "farmer_peers:\n- host: '2001:db8::1'\n  port: 8447\n"
+        "exempt_peer_networks:\n- 192.168.1.0/24\n- fe80::/10\n- '2606:4700:4700::64/128'\n- '2606:4700:4700:0:0:0:0:64'\n";
+    auto changed_peer = peers; changed_peer.replace(changed_peer.find("2001:db8::1"), 11, "2001:db8::2");
+    require(!fingerprint(peers).empty() && fingerprint(peers) == fingerprint(equivalent_peers) &&
+        fingerprint(peers) != fingerprint(changed_peer) && !adapter_detail::RetirementConfigReader(peers, 1024 * 1024).read(false).directories.empty(),
+        "Chia peer addresses or network lists changed the meaning of discovery or retirement authority");
     auto reordered = std::string("copy:\n  ratio: 1.50\n  enabled: True\n  label: \"true\"\nharvester:\n  farmer_peers:\n  - host: localhost\n    port: 8447\n  num_threads: 1\n  plot_directories:\n  - ") + [&] { std::ostringstream out; profile_detail::quote(out, file_io::path_text(target)); return out.str(); }() +
         "\nother:\n  enabled: true\n  label: true\n  ratio: 1.5\nself_hostname: localhost\n";
     auto string_label = reordered; at = string_label.find("label: true"); string_label.replace(at, 11, "label: 'true'");
     require(fingerprint(original) == fingerprint(string_label) && fingerprint(original) != fingerprint(reordered), "canonical YAML changed a scalar type or failed alias/map ordering");
-    for (auto suffix : {"bad: true\nbad: false\n", "bad: {x: 1}\n", "bad: &cycle\n  self: *cycle\n", "bad: !!str hello\n", "true: 1\n1: 2\n", "bad: 0123\n", "bad: -\n", "bad: :\n", "bad: -.inf\n"})
+    auto const punctuation = fingerprint(original + "label: O'Brien [plots] # comment\n");
+    require(!punctuation.empty() && punctuation == fingerprint(original + "label: 'O''Brien [plots]'\n") &&
+        punctuation != fingerprint(original + "label: O'Brien [other]\n"),
+        "plain YAML punctuation concealed a non-directory configuration change");
+    auto const unicode = fingerprint(original + "label: \"caf\\xE9 \\U0001F331\"\n");
+    require(!unicode.empty() && unicode == fingerprint(original + "label: \"caf\xc3\xa9 \xf0\x9f\x8c\xb1\"\n") &&
+        unicode != fingerprint(original + "label: \"caf\\xE9 \\U0001F332\"\n"),
+        "YAML escape normalization concealed a different Unicode scalar");
+    for (auto suffix : {"bad: true\nbad: false\n", "bad: {x: 1}\n", "bad: &cycle\n  self: *cycle\n", "bad: !!str hello\n", "true: 1\n1: 2\n", "bad: 0123\n", "bad: -\n", "bad: :\n", "bad: -.inf\n", "bad: [1:20, 'safe']\n", "bad: [address: port]\n"})
         require(fingerprint(original + suffix).empty(), "ambiguous, duplicate, cyclic or unsupported YAML gained retirement authority");
     auto set = original + "keys: !!set\n  public: null\n  second: null\n";
     auto reordered_set = original + "keys: !!set\n  second:\n  'public': ~\n";
@@ -1222,7 +1482,8 @@ void farming_log(fs::path const& directory)
     {
         auto const epoch = system_clock::to_time_t(when); auto time = *std::localtime(&epoch); std::ostringstream out;
         out << std::put_time(&time, "%Y-%m-%dT%H:%M:%S") << ".000 2.5.5 harvester chia.harvester.harvester: INFO     "
-            << "3 plots were eligible for farming challenge Found 0 proofs. Time: " << elapsed << " s. Total 500 plots\n";
+            << "challenge_hash: 0123456789 ...3 plots were eligible for farming challengeFound 0 V1 proofs and 0 V2 qualities. Time: "
+            << elapsed << " s. Total 500 plots\n";
         return out.str();
     };
     auto write = [&](std::string const& text, bool append = true)
@@ -1372,6 +1633,6 @@ int main(int argc, char** argv)
 {
     if (argc > 1 && std::string_view(argv[1]) == "--root-path") return fake_adapter(argc, argv);
     auto root = fs::temp_directory_path() / ("xchplot2-inventory-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); inventory(root); large_catalog(root); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
+    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); migration_inventory(root / "migration"); inventory(root); large_catalog(root); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
     catch (std::exception const& error) { fs::remove_all(root); std::cerr << error.what() << '\n'; return 1; }
 }

@@ -67,11 +67,9 @@ public:
     MultiGpuPlotPipeline(BatchEntry const& entry,
                          BatchOptions const& opts,
                          std::vector<MultiGpuShardContext> shards);
-    ~MultiGpuPlotPipeline();
+    ~MultiGpuPlotPipeline() = default;
 
-    // Runs the full plot pipeline through every phase. Phase 2.2
-    // implements the Xs phase (gen + sort + pack); subsequent phases
-    // throw a clear "Phase 2.3 not yet implemented" until they land.
+    // Runs the full plot pipeline through the fragment phase.
     void run();
 
     // Run the pipeline up to and including the named phase. Each phase
@@ -92,7 +90,7 @@ public:
     // object; freed by the destructor.
     std::span<std::uint64_t const> fragments() const noexcept
     {
-        return {h_fragments_, fragments_count_};
+        return {h_fragments_.get(), fragments_count_};
     }
     std::uint64_t fragments_count() const noexcept { return fragments_count_; }
 
@@ -101,7 +99,7 @@ public:
     // shard-id order reproduces the single-GPU sorted XsCandidateGpu
     // array byte-for-byte.
     XsCandidateGpu* xs_phase_d_xs(std::size_t shard) const
-    { return xs_phase_d_xs_[shard]; }
+    { return xs_phase_d_xs_[shard].get(); }
     std::uint64_t xs_phase_count(std::size_t shard) const
     { return xs_phase_count_[shard]; }
 
@@ -111,9 +109,9 @@ public:
     // the single-GPU T1-sort output (same SoA layout as GpuPipeline:
     // d_keys_out / d_t1_meta_sorted).
     std::uint32_t* t1_phase_d_mi(std::size_t shard) const
-    { return t1_phase_d_mi_[shard]; }
+    { return t1_phase_d_mi_[shard].get(); }
     std::uint64_t* t1_phase_d_meta(std::size_t shard) const
-    { return t1_phase_d_meta_[shard]; }
+    { return t1_phase_d_meta_[shard].get(); }
     std::uint64_t  t1_phase_count(std::size_t shard) const
     { return t1_phase_count_[shard]; }
 
@@ -123,11 +121,11 @@ public:
     // streams mirror GpuPipeline.cpp's d_t2_meta_sorted /
     // d_t2_xbits_sorted / d_keys_out (the T2-sort match_info).
     std::uint32_t* t2_phase_d_mi(std::size_t shard) const
-    { return t2_phase_d_mi_[shard]; }
+    { return t2_phase_d_mi_[shard].get(); }
     std::uint64_t* t2_phase_d_meta(std::size_t shard) const
-    { return t2_phase_d_meta_[shard]; }
+    { return t2_phase_d_meta_[shard].get(); }
     std::uint32_t* t2_phase_d_xbits(std::size_t shard) const
-    { return t2_phase_d_xbits_[shard]; }
+    { return t2_phase_d_xbits_[shard].get(); }
     std::uint64_t  t2_phase_count(std::size_t shard) const
     { return t2_phase_count_[shard]; }
 
@@ -136,7 +134,7 @@ public:
     // Concatenating in shard-id order reproduces the single-GPU T3-sort
     // output (GpuPipeline.cpp's d_frags_out).
     std::uint64_t* t3_phase_d_frags(std::size_t shard) const
-    { return t3_phase_d_frags_[shard]; }
+    { return t3_phase_d_frags_[shard].get(); }
     std::uint64_t  t3_phase_count(std::size_t shard) const
     { return t3_phase_count_[shard]; }
 
@@ -149,25 +147,25 @@ private:
     BatchOptions                        opts_;
     std::vector<MultiGpuShardContext>   shards_;
 
-    std::vector<XsCandidateGpu*>  xs_phase_d_xs_;
+    std::vector<ShardUsm<XsCandidateGpu>>  xs_phase_d_xs_;
     std::vector<std::uint64_t>    xs_phase_count_;
 
-    std::vector<std::uint32_t*>   t1_phase_d_mi_;
-    std::vector<std::uint64_t*>   t1_phase_d_meta_;
+    std::vector<ShardUsm<std::uint32_t>>   t1_phase_d_mi_;
+    std::vector<ShardUsm<std::uint64_t>>   t1_phase_d_meta_;
     std::vector<std::uint64_t>    t1_phase_count_;
 
-    std::vector<std::uint32_t*>   t2_phase_d_mi_;
-    std::vector<std::uint64_t*>   t2_phase_d_meta_;
-    std::vector<std::uint32_t*>   t2_phase_d_xbits_;
+    std::vector<ShardUsm<std::uint32_t>>   t2_phase_d_mi_;
+    std::vector<ShardUsm<std::uint64_t>>   t2_phase_d_meta_;
+    std::vector<ShardUsm<std::uint32_t>>   t2_phase_d_xbits_;
     std::vector<std::uint64_t>    t2_phase_count_;
 
-    std::vector<std::uint64_t*>   t3_phase_d_frags_;
+    std::vector<ShardUsm<std::uint64_t>>   t3_phase_d_frags_;
     std::vector<std::uint64_t>    t3_phase_count_;
 
     // Pinned-host concatenated fragment buffer produced by
     // run_fragment_phase. The pinning queue is shards_[0].queue (any
     // queue works; pinned host memory is process-wide).
-    std::uint64_t* h_fragments_     = nullptr;
+    ShardUsm<std::uint64_t> h_fragments_;
     std::uint64_t  fragments_count_ = 0;
 
     DistributedSortTransport transport() const noexcept
@@ -182,13 +180,10 @@ private:
     void run_t2_phase();
     void run_t3_phase();
     void run_fragment_phase();
-
-    // Free all per-phase device allocations. Called from dtor on the
-    // happy path and the unwind path so partial pipelines don't leak.
-    void free_phase_outputs();
+    void clear_outputs() noexcept;
 
     // Sub-phase profiling. Populated by sub_begin/sub_end when
-    // run_through() sees POS2GPU_PHASE_TIMING_VERBOSE=1; otherwise
+    // run_through() sees --phase-timing on and --gpu-trace on; otherwise
     // nullptr and the helpers degenerate to no-ops. Each entry is a
     // (sub-phase label, milliseconds) pair grouped within the parent
     // phase. Cleared between phase reports so the vector stays small.

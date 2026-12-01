@@ -3,10 +3,10 @@
 // and launch_sort_keys_u64 (u64 keys, the T3 shape, bits [0,2k)) at a
 // caller-chosen count, so the scan variants can be compared on any backend:
 //
-//   ./sycl_sort_bench [count] [iters]                     # single-WG scan (default)
-//   XCHPLOT2_SCAN_PARALLEL=1  ./sycl_sort_bench <count>   # parallel scan (B580-unsafe)
-//   XCHPLOT2_SCAN_SERIAL=1    ./sycl_sort_bench <count>   # serial control
-//   XCHPLOT2_ACPP_SCAN=1      ./sycl_sort_bench <count>   # AdaptiveCpp lookback
+//   ./sycl_sort_bench [count] [iters]            # single-WG scan (default)
+//   ./sycl_sort_bench <count> 3 --scan parallel  # parallel scan (B580-unsafe)
+//   ./sycl_sort_bench <count> 3 --scan serial    # serial control
+//   ./sycl_sort_bench <count> 3 --scan acpp      # AdaptiveCpp lookback
 //
 // The parity tests top out at 2^20 (scan_n=16384); a real k=28 plot sorts at
 // count~2^28 (scan_n~4.2M), where the tile-offset scan's parallelism actually
@@ -14,6 +14,7 @@
 // Correctness is sycl_sort_parity's job — this only asserts is_sorted as a
 // guard against a broken A/B build.
 
+#include "host/PlotRuntimeOptions.hpp"
 #include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"
 
@@ -124,21 +125,19 @@ double time_keys(uint64_t count, int iters, int end_bit, bool& sorted_ok)
     return best;
 }
 
-char const* scan_variant()
-{
-    auto on = [](char const* n) { char const* e = std::getenv(n); return e && e[0] == '1'; };
-    if (on("XCHPLOT2_SCAN_SERIAL"))   return "serial";
-    if (on("XCHPLOT2_SCAN_PARALLEL")) return "parallel";
-    if (on("XCHPLOT2_ACPP_SCAN"))     return "acpp-lookback";
-    return "single-wg";
-}
-
 } // namespace
 
 int main(int argc, char** argv)
 {
     uint64_t const count = (argc > 1) ? std::strtoull(argv[1], nullptr, 0) : (1ull << 26);
     int const      iters = (argc > 2) ? std::atoi(argv[2]) : 3;
+    using Scan = pos2gpu::PlotRuntimeOptions::Scan;
+    std::string_view mode = argc == 5 && std::string_view(argv[3]) == "--scan" ? argv[4] : "auto";
+    if (argc > 3 && (argc != 5 || std::string_view(argv[3]) != "--scan")) return 2;
+    if (mode == "serial") pos2gpu::plot_runtime_options().sort_scan = Scan::Serial;
+    else if (mode == "parallel") pos2gpu::plot_runtime_options().sort_scan = Scan::Parallel;
+    else if (mode == "acpp") pos2gpu::plot_runtime_options().sort_scan = Scan::AdaptiveCpp;
+    else if (mode != "auto") return 2;
     int const      kbits = bits_for(count);
     int const      u64_end = std::min(2 * kbits, 64);
 
@@ -146,7 +145,7 @@ int main(int argc, char** argv)
     std::printf("device: %s\n",
                 q.get_device().get_info<sycl::info::device::name>().c_str());
     std::printf("count=%llu (k~%d)  iters=%d  scan=%s\n",
-                (unsigned long long)count, kbits, iters, scan_variant());
+                (unsigned long long)count, kbits, iters, mode.data());
 
     bool ps_ok = false, ks_ok = false;
     double const p = time_pairs(count, iters, kbits,   ps_ok);

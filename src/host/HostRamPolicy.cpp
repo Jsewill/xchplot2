@@ -74,7 +74,14 @@ constexpr Passes kT3Passes         {1, 1};
 
 }  // namespace
 
-HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
+uint64_t host_bytes_with_drain_slots(uint64_t baseline_bytes, uint64_t cap_entries,
+                                   int baseline_slots, int pinned_slots)
+{
+    auto const credit = slots_freed(baseline_slots, pinned_slots) * cap_entries * sizeof(uint64_t);
+    return baseline_bytes - std::min<uint64_t>(baseline_bytes, credit);
+}
+
+HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_disk)
 {
     HostRamSpillPlan out;
 
@@ -82,7 +89,8 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     uint64_t const table4 = uint64_t(4) * in.cap_entries;  // a 4-B/entry table
     uint64_t const B      = in.budget;                     // 0 == "min"
 
-    uint64_t est            = in.host_required;
+    uint64_t est = host_bytes_with_drain_slots(in.host_required, in.cap_entries,
+                                              in.baseline_slots, in.pinned_slots);
     uint64_t routable_total = 0;
 
     // Route LARGEST-FIRST (every 8-B table before the 4-B one) and stop as
@@ -95,9 +103,9 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     // guess dressed as a measurement.
     auto consider = [&](uint64_t table, bool available, bool& bit,
                         Passes passes, bool mmap_class = false) {
-        if (!available) return;
+        if (!allow_disk || !available) return;
         routable_total += table;
-        if (bit || B == 0 || est > B) {
+        if (B == 0 || est > B) {
             bit = true;
             est -= std::min(table, est);
             out.spilled_bytes += table;
@@ -114,7 +122,6 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
 
     // Which tables are routable per tier, and why the rest are not, is
     // documented at the call site in BatchPlotter::run().
-    out.tables.h_t1_meta = in.tier_tiny && in.force_t1_meta;
     consider(table8, in.tier_tiny,                        out.tables.h_t1_meta,
              kT1MetaPasses);
     consider(table8, in.tier_streams,                     out.tables.h_t3,
@@ -126,39 +133,69 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     consider(table4, in.tier_streams,                     out.tables.h_t2_xbits,
              xbits_passes);
 
-    // Drain slots are the LAST resort, deliberately. Spilling a table costs
-    // disk I/O per plot; giving up a drain slot costs producer/consumer
-    // overlap, which is the more expensive of the two once a batch is deeper
-    // than one plot. Measured at k=28 compact, n=3: the full spill set is
-    // 1.29x baseline wall, a 1-slot drain is 2.91x. At n=1 the slots buy
-    // nothing (there is no next plot to overlap with) and cutting them is
-    // free — but the policy cannot see the batch depth here, so it just takes
-    // the cheaper lever first and stops as soon as the budget is met. "min"
-    // (B == 0) still drives to one slot.
+    // Routing cold tables first preserves overlap between producing and writing
+    // successive rows. A RAM-only plan skips those routes and reduces the ring.
+    // At k=28 Compact, n=3 measured 1.29x baseline with full spill and 2.91x with one slot.
     out.pinned_slots = in.pinned_slots;
     if (!in.forced_slots) {
         while ((B == 0 || est > B) && out.pinned_slots > 1) {
             --out.pinned_slots;
             est -= std::min<uint64_t>(table8, est);
         }
-    } else {
-        est -= std::min<uint64_t>(
-            slots_freed(in.baseline_slots, out.pinned_slots) * table8, est);
     }
     out.drain_freed =
         slots_freed(in.baseline_slots, out.pinned_slots) * table8;
 
-    // The reachable floor spills every routable table AND keeps a single
-    // drain slot — that is the most this policy can do. Independent of the
-    // budget, so it is meaningful even when the budget is unreachable.
+    // The floor spills every routable table and honors a forced drain count.
+    int const minimum_slots = in.forced_slots ? in.pinned_slots : 1;
     uint64_t const reachable =
-        routable_total + slots_freed(in.baseline_slots, 1) * table8;
+        routable_total + slots_freed(in.baseline_slots, minimum_slots) * table8;
     out.floor_bytes =
         in.host_required - std::min(reachable, in.host_required);
 
     out.resident     = est;
     out.meets_budget = !(B != 0 && est > B);
     return out;
+}
+
+uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map)
+{
+    in.budget = 0;
+    auto const memory = plan_host_ram_spill(in, /*allow_disk=*/false);
+    if (!temp_space) return memory.resident;
+    auto const full = plan_host_ram_spill(in);
+    auto fits = [&](HostRamSpillPlan const& plan) {
+        return plan.meets_budget && plan.spilled_bytes <= temp_space && (can_map || !plan.reclaimable);
+    };
+    if (fits(full)) return full.resident;
+
+    // A larger grant routes the same table prefix or a shorter one. A directory
+    // too small for every table can still support a grant below the RAM-only floor.
+    auto low = full.resident, high = memory.resident;
+    while (low < high) {
+        in.budget = low + (high - low) / 2;
+        auto const plan = plan_host_ram_spill(in);
+        if (fits(plan)) high = in.budget;
+        else low = in.budget + 1;
+    }
+    return low;
+}
+
+std::vector<uint64_t> share_spill_space(std::vector<SpillSpaceRequest> const& requests, uint64_t available)
+{
+    std::vector<uint64_t> limits(requests.size());
+    if (limits.empty()) return limits;
+    for (bool required : {true, false}) {
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (requests[i].required != required) continue;
+            limits[i] = std::min(requests[i].bytes, available);
+            available -= limits[i];
+        }
+    }
+    // Spare capacity remains available to workers whose live host grant changes.
+    auto const extra = available / limits.size();
+    for (auto& limit : limits) limit += extra;
+    return limits;
 }
 
 } // namespace pos2gpu

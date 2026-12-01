@@ -2,14 +2,20 @@
 """Installed compute membership, live control and user-service integration."""
 
 import argparse
+from contextlib import ExitStack
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -20,8 +26,113 @@ pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
 
 
+def check_lending_admission(worker, idle_only=False):
+    state = (worker["admission"], worker.get("hold_reason"))
+    active, capacity = worker["active"]["cpus"], worker["capacity"]["cpus"]
+    assert worker["authenticated"] and 0 <= active <= capacity, worker
+    if state == ("paused", "waiting-for-idle"):
+        assert idle_only, worker
+    elif state == ("accepting", None):
+        assert capacity > 0, worker
+    else:
+        # Under pressure the worker retains only its already committed CPUs.
+        assert state == ("paused", "resource-availability") and capacity == active, worker
+
+
+def check_without_account_directory(binary, root):
+    work = root / "no account compute directory"
+    work.mkdir()
+    farm = work / "farm"
+    farm.mkdir()
+    env = dict(os.environ)
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA", "LOCALAPPDATA"):
+        env.pop(key, None)
+
+    def run(*args, code=0, environment=env):
+        result = subprocess.run([str(binary), *map(str, args), "--config", os.devnull],
+                                cwd=work, env=environment, capture_output=True, text=True, encoding="utf-8", timeout=90)
+        assert result.returncode == code, (args[0], result.returncode, result.stderr)
+        return result
+
+    options = [farm, "-k", 18, "--group-members", 1, "--collection", 0, "--max-total-members", 1,
+               "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0, "--destination-temp", "off",
+               "--backend", "cpu", "--max-host-ram", "512M", "--workers", 1, "--window-bytes", "64K",
+               "--checkpoint-bytes", "64K"]
+    for args in ((), ("--compute", "off"), ("--compute-directory", work / "missing")):
+        assert json.loads(run("plan", *options, *args, "--json").stdout)["feasible"]
+    assert json.loads(run("compute", "status", "--json").stdout) == {"configured": False}
+    for action in (("create", "--no-start"), ("join", "--discovery", "off")):
+        assert "--directory" in run("compute", *action, code=1).stderr
+    assert set(work.iterdir()) == {farm}
+    assert "--compute-local off requires a selected plotting pool" in run(
+        "plan", *options, "--compute-local", "off", code=2).stderr
+    run("fill", *options, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--quiet")
+    group, = farm.glob("*.gplot")
+    proof = run("verify", group, "--full", "--trials", 100)
+    matched = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+    assert matched and int(matched[1]) > 0 and set(work.iterdir()) == {farm}
+
+    enrollment = work / "account-enrollment"
+    run("compute", "create", "--directory", enrollment, "--no-start", "--discovery", "off")
+    run("compute", "members", "--directory", enrollment)
+    (enrollment / "profile").write_bytes(b"invalid enrollment")
+    rejected = run("plan", *options, "--compute-directory", enrollment, "--json", code=2)
+    assert "invalid saved pool profile" in rejected.stderr and not rejected.stdout
+    relative = dict(env, XDG_CONFIG_HOME=".config", LOCALAPPDATA=".config", HOME=".")
+    config = work / ".config"
+    trap = config / "xchplot2" / "compute"
+    trap.parent.mkdir(parents=True)
+    enrollment.rename(trap)
+    configured = dict(env, XDG_CONFIG_HOME=str(config))
+    fallback = dict(env, XDG_CONFIG_HOME=".config", LOCALAPPDATA=str(config), HOME=str(work))
+    for active in (configured, fallback):
+        assert "invalid saved pool profile" in run("plan", *options, code=2, environment=active).stderr
+    assert json.loads(run("plan", *options, "--compute", "off", "--json", environment=configured).stdout)["feasible"]
+    assert json.loads(run("plan", *options, "--json", environment=relative).stdout)["feasible"]
+    print("PASS standalone planning and fill without an account configuration directory", flush=True)
+
+
+def check_unselected_seed_scopes(binary, root):
+    def produce(command, name, enrollment, *options):
+        directory = root / (command + "-" + name)
+        directory.mkdir(exist_ok=True)
+        target = ["-o", directory] if command == "plot" else [
+            directory, "--max-total-members", 1, "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
+        pool.run([binary, command, *target, "--group-members", 1, "-k", 18, "--collection", 0,
+                  "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--backend", "cpu",
+                  "--compute-directory", enrollment, "--workers", 1, "--max-host-ram", "512M",
+                  "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--quiet", "--config", os.devnull, *options])
+        output, = directory.glob("*.gplot")
+        return output
+
+    nodes = []
+    for name in ("seed-owner-a", "seed-owner-b"):
+        enrollment = root / name
+        cmd = [binary, "compute"]
+        args = ["--directory", enrollment, "--config", os.devnull]
+        pool.run([*cmd, "create", "--no-start", "--discovery", "off", *args])
+        member = json.loads(pool.run([*cmd, "status", "--json", *args]).stdout)
+        pool.run([*cmd, "plotting", "remove-pool", member["pool_id"], *args])
+        nodes.append((enrollment, member["node_id"]))
+    (first, owner), (second, _) = nodes
+    for command in ("fill", "plot"):
+        scoped = produce(command, "first", first)
+        assert produce(command, "second", second).name != scoped.name
+        assert produce(command, "override", second, "--compute-owner-id", owner).name == scoped.name
+        legacy = produce(command, "legacy", first, "--compute", "off")
+        assert legacy.name != scoped.name
+        stamp = legacy.stat().st_mtime_ns
+        assert produce(command, "legacy", first, "--resume") == legacy and legacy.stat().st_mtime_ns == stamp
+        if command == "plot":
+            manifest, = legacy.parent.glob("*.tsv")
+            assert produce(command, "legacy", first, "--resume", "--manifest", manifest) == legacy
+        assert produce(command, "first", first, "--resume") == scoped
+    print("PASS fixed-seed storage owners and saved grouped plot/fill recovery after withdrawing all pools", flush=True)
+
+
 def check(binary, root, service_manager=False):
     services = []
+    manager_server = None
     worker_address = None
     sequence = 0
     directories = {name: root / name for name in ("authority", "worker", "owner")}
@@ -50,11 +161,159 @@ def check(binary, root, service_manager=False):
             time.sleep(0.1)
         raise AssertionError("compute state did not converge")
 
-    def start(name, *args, port):
-        process = pool.Process(command(name, *args), root / f"{name}-{len(services)}.log")
+    def launch(name, *args, env=None, config=os.devnull):
+        process = pool.Process(command(name, *args, config=config), root / f"{name}-{len(services)}.log", extra_env=env)
         services.append(process)
+        return process
+
+    def start(name, *args, port, config=os.devnull):
+        process = launch(name, *args, config=config)
         pool.wait_listener(process, port)
         return process
+
+    def pairing(process, creator, address, machine, purpose):
+        def registered():
+            assert process.process.poll() is None, process.log.read_text()
+            listing = json.loads(run(creator, "approve", "--broker", address, "--json").stdout)
+            return next((item for item in listing["pending"] if item["name"] == machine and item["purpose"] == purpose), None)
+        item = until(registered)
+        display = until(lambda: re.search(r"Pairing code: ([0-9A-Z-]+)", process.log.read_text()))
+        assert item["request"] in process.log.read_text() and "code" not in item and display[1] not in json.dumps(item)
+        return display[1]
+
+    if sys.platform == "linux":
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+
+        def open_terminal():
+            master, terminal = pty.openpty()
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+            return master, terminal
+
+        def foreground():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        def screen(master, *markers):
+            received = bytearray()
+            deadline = time.monotonic() + 20
+            while not all(marker in received for marker in markers):
+                left = deadline - time.monotonic()
+                assert left > 0 and select.select([master], [], [], left)[0], (markers, bytes(received[-1500:]))
+                received.extend(os.read(master, 8192))
+
+    def first_service_starts(environment=None):
+        directories["setup-broker"] = root / "setup-broker"
+        directories["offline-worker"] = root / "offline-worker"
+        try:
+            with ExitStack() as sockets:
+                occupied = sockets.enter_context(socket.socket())
+                occupied.bind(("127.0.0.1", 0))
+                port = occupied.getsockname()[1]
+                occupied.listen()
+                if socket.has_ipv6:
+                    ipv6 = sockets.enter_context(socket.socket(socket.AF_INET6))
+                    ipv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    ipv6.bind(("::1", port))
+                    ipv6.listen()
+                failed = run("setup-broker", "create", "--broker-port", port, "--discovery", "off", "--interface", "lo",
+                             env=environment, code=1)
+                assert f"[::]:{port}" in failed.stderr and "choose an available port" in failed.stderr, failed
+                assert "compute create --directory" in failed.stderr and str(directories["setup-broker"]) in failed.stderr
+                assert "On a worker" not in failed.stdout
+                if socket.has_ipv6:
+                    ipv6.close()
+                    run("setup-broker", "create", env=environment)
+                    running = status("setup-broker")
+                    assert running["defaults"]["broker"] == f"[::1]:{port}" and running["brokers"][0]["authenticated"], running
+                    run("setup-broker", "create", env=environment)
+                    assert status("setup-broker")["defaults"]["broker"] == f"[::1]:{port}"
+                    staged = pool.port()
+                    run("setup-broker", "configure", "--broker-port", staged)
+                    assert status("setup-broker", "--broker", f"[::1]:{port}")["defaults"]["broker"] == f"[::1]:{staged}"
+                    run("setup-broker", "create", "--no-start", "--broker-port", port)
+                    run("setup-broker", "service", "stop", "--role", "broker", env=environment)
+            run("setup-broker", "create", env=environment)
+            plotter = status("setup-broker")
+            assert plotter["defaults"]["broker"] == f"127.0.0.1:{port}" and plotter["defaults"]["broker_port"] == port
+            assert plotter["brokers"][0]["authenticated"]
+            run("setup-broker", "create", env=environment)
+            run("setup-broker", "service", "start", "--role", "broker", env=environment)
+            if socket.has_ipv6:
+                run("setup-broker", "service", "stop", "--role", "broker", env=environment)
+                with socket.socket() as occupied:
+                    occupied.bind(("127.0.0.1", 0))
+                    port = occupied.getsockname()[1]
+                    occupied.listen()
+                    run("setup-broker", "configure", "--broker-port", port)
+                    run("setup-broker", "service", "start", "--role", "broker", env=environment)
+                    running = status("setup-broker")
+                    assert running["defaults"]["broker"] == f"[::1]:{port}" and running["brokers"][0]["authenticated"], running
+            new_port = pool.port()
+            for stage in (("create", "--no-start"), ("configure",)):
+                run("setup-broker", *stage, "--broker-port", new_port)
+                run("setup-broker", "create", env=environment)
+                running = status("setup-broker")
+                assert running["defaults"]["broker"] == f"127.0.0.1:{new_port}" and running["brokers"][0]["authenticated"], running
+                new_port = pool.port()
+            if environment:
+                unavailable = dict(environment, PATH=str(root / "missing-manager"))
+                failed = run("setup-broker", "create", "--broker-port", new_port, env=unavailable, code=1)
+                assert "compute create --directory" in failed.stderr and "On a worker" not in failed.stdout
+                run("setup-broker", "create", env=environment)
+                running = status("setup-broker")
+                assert running["defaults"]["broker"] == f"127.0.0.1:{new_port}" and running["brokers"][0]["authenticated"], running
+            run("setup-broker", "create", "--no-start", "--discovery", "on")
+            run("setup-broker", "create", env=environment)
+            def advertised():
+                rows = json.loads(run("setup-broker", "discover", "--interface", "lo", "--timeout-ms", 1500, "--json").stdout)["pools"]
+                return any(p["pool_id"] == plotter["pool_id"] and p["advertised"] for p in rows)
+            until(advertised)
+
+            run("setup-broker", "service", "stop", "--role", "broker", env=environment)
+            invitation = root / "offline.invite"
+            run("setup-broker", "invite", invitation, "--name", "offline-worker")
+            with socket.socket() as occupied:
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen()
+                endpoint = f"127.0.0.1:{occupied.getsockname()[1]}"
+                failed = run("offline-worker", "join", "--background", invitation, "--listen", endpoint, "--discovery", "off",
+                             "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", "--quiet", env=environment, code=1)
+                assert endpoint in failed.stderr and "choose an available port" in failed.stderr and not failed.stdout, failed
+                assert "compute join --background --directory" in failed.stderr and str(directories["offline-worker"]) in failed.stderr
+                for action in ("start", "restart"):
+                    failed = run("offline-worker", "service", action, "--quiet", env=environment, code=1)
+                    assert endpoint in failed.stderr and f"compute service {action} --role worker" in failed.stderr
+            run("offline-worker", "join", "--background", env=environment)
+            own = status("offline-worker", "--worker", endpoint)
+            assert own["worker_lifetime"] == "background" and own["workers"][0]["node_id"] == own["node_id"] and not own["brokers"]
+            run("offline-worker", "configure", "--worker-port", 0, "--interface", "lo")
+            run("offline-worker", "service", "restart", env=environment)
+            own = status("offline-worker", "--worker", endpoint)
+            assert own["defaults"]["worker_port"] == 0 and own["workers"][0]["endpoint"] == endpoint
+            invalid = run("offline-worker", "join", "--background", "--listen", "127.0.0.1:0", env=environment, code=1)
+            assert "nonzero port" in invalid.stderr
+            port = endpoint.rsplit(":", 1)[1]
+            def firewall(*args, code=0):
+                return run("offline-worker", "firewall", *args, "--quiet", code=code).stdout
+            worker = ("--role", "worker", "--from", "127.0.0.1")
+            assert firewall("--firewall", "ufw", *worker).strip() == f"sudo ufw allow in on lo proto tcp from 127.0.0.1 to 127.0.0.1 port {port}"
+            assert not firewall("--firewall", "ufw", "--role", "worker", "--from", "::1", code=1)
+            rules = firewall("--firewall", "firewalld", "--zone", "test", *worker)
+            assert rules.count(f'destination address="127.0.0.1" port port="{port}" protocol="tcp"') == 2
+            rules = firewall("--firewall", "windows", "--role", "both", "--from", "127.0.0.1", "--interface", "Plot LAN")
+            assert rules.count("New-NetFirewallRule") == 2 and rules.count("-InterfaceAlias 'Plot LAN'") == 2
+            assert f"-LocalPort {port} -RemoteAddress '127.0.0.1' -LocalAddress '127.0.0.1'" in rules
+            assert f"-LocalPort {own['defaults']['broker_port']} -RemoteAddress '127.0.0.1' -InterfaceAlias" in rules
+        finally:
+            # Each generated service is owned by a disposable node ID.
+            for name, role in (("offline-worker", "worker"), ("setup-broker", "broker")):
+                if directories[name].exists():
+                    run(name, "service", "remove", "--role", role, env=environment)
+        print("PASS first broker and worker bind failures, retry, running service reuse and offline worker startup", flush=True)
 
     def managed_service():
         # The service name contains this disposable node's random stable ID.
@@ -68,6 +327,9 @@ def check(binary, root, service_manager=False):
                              if w["node_id"] == node and w["instance"] != previous), None)
 
             instance = until(worker_instance)
+            for mode in ((), ("--background",)):
+                run("authority", "join", *mode, "--listen", broker_address, code=1)
+                assert worker_instance() == instance and status("authority")["worker_lifetime"] == "background"
             run("authority", "service", "start")
             assert until(worker_instance) == instance
             for _ in range(3):
@@ -86,23 +348,57 @@ def check(binary, root, service_manager=False):
         print("PASS native user service worker startup, control and removal", flush=True)
 
     try:
-        for name in ("setup", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import",
-                     "status", "pause", "drain", "resume", "service", "firewall"):
+        directories["service-settings"] = root / "broker service settings"
+        home = root / "service config"
+        environment = dict(os.environ, XDG_CONFIG_HOME=str(home), APPDATA=str(home))
+        config_dir = home / "xchplot2"
+        config_dir.mkdir(parents=True)
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            (config_dir / "config.toml").write_text(
+                f'[compute.broker]\nlisten = "127.0.0.1:{occupied.getsockname()[1]}"\n', encoding="utf-8")
+            port = pool.port()
+            run("service-settings", "create", "--no-start", "--broker-port", port, "--discovery", "off", "--interface", "lo", env=environment)
+            definition = run("service-settings", "service", "print", "--role", "broker", env=environment).stdout
+            if os.name == "nt":
+                action = ET.fromstring(definition).find(".//{*}Exec")
+                args = subprocess.list2cmdline([action.findtext("{*}Command")]) + " " + action.findtext("{*}Arguments")
+            else:
+                action = next(line.removeprefix("ExecStart=") for line in definition.splitlines() if line.startswith("ExecStart="))
+                args = [arg.replace("%%", "%").replace("$$", "$") for arg in shlex.split(action)]
+            with subprocess.Popen(args, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as service:
+                def ready():
+                    assert service.poll() is None, service.stdout.read().decode(errors="replace")
+                    with socket.socket() as probe:
+                        return probe.connect_ex(("127.0.0.1", port)) == 0
+                try:
+                    until(ready)
+                    assert status("service-settings", "--broker", f"127.0.0.1:{port}")["brokers"][0]["authenticated"]
+                finally:
+                    service.terminate()
+                    service.wait(timeout=10)
+        for name in ("create", "join", "leave", "plotting", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import",
+                     "discover", "approve", "deny", "status", "pause", "drain", "resume", "service", "firewall"):
             assert "Usage:" in run("authority", name, "--help").stdout
-        for name, advanced in (("worker", "--max-task-bytes"), ("broker", "--max-tasks")):
+        for name, advanced in (("join", "--max-task-bytes"), ("broker", "--max-tasks")):
             common = run("authority", name, "--help").stdout
             detailed = run("authority", name, "--help-all").stdout
             assert "--verbose" in common and advanced not in common and advanced in detailed
         assert not status("authority")["configured"]
-        initialized = run("authority", "init", "--name", "authority", "--quiet")
+        check_without_account_directory(binary, root)
+        check_unselected_seed_scopes(binary, root)
+        initialized = run("authority", "create", "--no-start", "--name", "authority", "--quiet")
         assert "Created pool" in initialized.stdout and "Plot, fill" not in initialized.stdout
-        original_node = status("authority")["node_id"]
-        assert "Shared compute is configured" in run("authority", "setup", "--broker", "auto", "--quiet").stdout
+        created = status("authority")
+        assert created["worker_lifetime"] == "stopped" and created["plotting_source"], created
+        original_node = created["node_id"]
+        assert "Pool " in run("authority", "create", "--no-start", "--quiet").stdout
         assert status("authority")["node_id"] == original_node
-        run("authority", "setup", "--backend", "invalid", code=1)
+        run("authority", "create", "--no-start", "--offer-backend", "invalid", code=1)
         assert status("authority")["node_id"] == original_node
         directories["setup-plotter"] = root / "setup-plotter"
-        run("setup-plotter", "setup", "--name", "new-plotter", "--cpus", 1, "--host-bytes", "512M", "--backend", "cpu", "--broker", "auto")
+        run("setup-plotter", "create", "--no-start", "--name", "new-plotter", "--offer-cpus", 1, "--offer-ram", "512M", "--offer-backend", "cpu", "--worker-port", 18445)
         assert status("setup-plotter")["configured"]
         assert status("setup-plotter")["defaults"]["worker_port"] == 18445
         before = (directories["setup-plotter"] / "profile").read_bytes()
@@ -115,31 +411,53 @@ def check(binary, root, service_manager=False):
                        "--from", "2001:db8::/64", "--role", "worker", "--discovery", "on").stdout
         assert "sudo ufw allow in on eth0 proto tcp from 2001:db8::/64 to any port 18445" in rendered
         assert "sudo ufw allow in on eth0 proto udp from 2001:db8::/64 to any port 5353" in rendered
+        windows = run("setup-plotter", "firewall", "--firewall", "windows", "--interface", "Jen's ‘LAN’",
+                      "--from", "10.1.10.20", "--role", "worker", "--discovery", "on").stdout
+        assert windows.count("New-NetFirewallRule") == 2 and "-LocalPort 18445" in windows and "-LocalPort 5353" in windows
+        assert windows.count("-RemoteAddress '10.1.10.20' -InterfaceAlias 'Jen''s ‘‘LAN’’'") == 2
+        assert not run("setup-plotter", "firewall", "--firewall", "windows", "--from", "10.1.10.20",
+                       "--interface", "Ether*", code=1).stdout
         for invalid in ("10.0.0.1/33", "2001:db8::/129", "peer.example", "10.0.0.1;echo bad", "fe80::1%eth0"):
             assert not run("setup-plotter", "firewall", "--firewall", "ufw", "--from", invalid, code=1).stdout
         assert not run("setup-plotter", "firewall", "--firewall", "firewalld", "--from", "10.0.0.1", code=1).stdout
         for setting, value in (("--broker-port", 0), ("--worker-port", 65536), ("--worker-port", 18444)):
             run("setup-plotter", "configure", setting, value, code=1)
         assert (directories["setup-plotter"] / "profile").read_bytes() == before
+        files = set(directories["setup-plotter"].iterdir())
+        run("setup-plotter", "join", "--tls-timeout-ms", 3600001, code=1)
+        assert set(directories["setup-plotter"].iterdir()) == files
+        assert (directories["setup-plotter"] / "profile").read_bytes() == before
         print("PASS source-scoped literal firewall commands, IPv6, input rejection and read-only rendering", flush=True)
         for name in ("worker", "owner"):
             invitation = root / (name + ".invite")
             run("authority", "invite", invitation, "--name", name)
             if name == "owner":
-                run(name, "join", invitation)
+                run(name, "plotting", "add-pool", "--invitation", invitation)
             else:
                 port = pool.port()
-                new = start(name, "worker", "--join", invitation, "--backend", "cpu", "--cpus", 1,
-                            "--host-bytes", "512M", "--listen", f"127.0.0.1:{port}", "--discovery", "off",
-                            "--broker", f"127.0.0.1:{pool.port()}", port=port)
-                new.stop()
-        refused = run("worker", "worker", "--join", root / "owner.invite", code=1)
+                rejected = run(name, "join", invitation, "--discovery", "off", "--broker", f"127.0.0.1:{pool.port()}", code=1)
+                enrolled = status(name)
+                assert "Enrollment is saved" in rejected.stderr and enrolled["pool_id"] == created["pool_id"]
+                assert enrolled["worker_lifetime"] == "stopped" and enrolled["defaults"]["broker"] == "auto", enrolled
+                new = start(name, "join", invitation, "--offer-backend", "cpu", "--offer-cpus", 1,
+                            "--offer-ram", "512M", "--listen", f"127.0.0.1:{port}", "--discovery", "off", port=port)
+                # An interrupted foreground selection retains its explicit bind address.
+                configured_port = pool.port()
+                new.process.kill()
+                assert new.process.wait(timeout=10) != 0
+                changed = run(name, "configure", "--worker-port", configured_port)
+                assert f"127.0.0.1:{port} takes precedence" in changed.stdout and "compute leave" in changed.stdout, changed.stdout
+                assert status(name)["defaults"]["worker_port"] == configured_port
+                restored = start(name, "join", port=port)
+                run(name, "leave")
+                restored.finish()
+        refused = run("worker", "join", root / "owner.invite", code=1)
         assert "differs from this machine's saved compute enrollment" in refused.stderr
         broker_port, worker_port = pool.port(), pool.port()
         broker_address, worker_address = f"127.0.0.1:{broker_port}", f"127.0.0.1:{worker_port}"
         for name in ("authority", "worker", "owner"):
             run(name, "configure", "--discovery", "off", "--broker", broker_address,
-                "--backend", "cpu", "--cpus", 2, "--host-bytes", "1G", "--max-brokers", 32,
+                "--offer-backend", "cpu", "--offer-cpus", 2, "--offer-ram", "1G", "--max-brokers", 32,
                 "--broker-port", broker_port, "--interface", "lo")
         run("worker", "configure", "--worker-port", worker_port)
         assert not run("authority", "firewall", "--firewall", "ufw", "--role", "worker", "--from", "127.0.0.1", code=1).stdout
@@ -161,12 +479,162 @@ def check(binary, root, service_manager=False):
         assert run("authority", "members", "-q").stdout == roster
         assert "Policy generation:" in run("authority", "members", config=config).stdout
         print("PASS concise/verbose/quiet output, configuration overrides and invariant JSON status", flush=True)
-        worker_args = ("worker", "--slots", 1, "--generation-threads", 1,
+        worker_args = ("join", "--offer-slots", 1, "--generation-threads", 1,
                        "--max-frame-bytes", "64K", "--max-task-bytes", "16M", "--quiet", "--no-quiet")
-        worker = start("worker", *worker_args, "--join", root / "worker.invite", port=worker_port)
+        worker = start("worker", *worker_args, root / "worker.invite", port=worker_port)
         until(lambda: "Waiting for an authenticated broker connection." in worker.log.read_text(encoding="utf-8"))
-        broker = start("authority", "broker", "--worker-ms", 3000,
+        broker = start("authority", "broker", "--worker-ms", 3000, "--pairing", "on",
                        "--lease-ms", 3000, "--verbose", "--no-verbose", port=broker_port)
+        with socket.socket() as stalled:
+            stalled.bind(("127.0.0.1", 0))
+            stalled.listen()
+            slow = f"localhost:{stalled.getsockname()[1]}"
+            routes = json.loads(run("authority", "status", "--broker", slow, "--broker", broker_address,
+                                    "--timeout-ms", 500, "--json").stdout)
+            assert [entry["endpoint"] for entry in routes["brokers"]] == [broker_address] and routes["errors"], routes
+        aliases = status("authority", "--broker", broker_address, "--broker", f"localhost:{broker_port}")
+        assert len(aliases["brokers"]) == 1, aliases
+        if socket.has_ipv6:
+            shared_port = pool.port()
+            ipv4, ipv6 = f"127.0.0.1:{shared_port}", f"[::1]:{shared_port}"
+            first = start("authority", "broker", "--listen", ipv4, "--discovery", "off", port=shared_port)
+            second = launch("authority", "broker", "--listen", ipv6, "--discovery", "off")
+            try:
+                def ipv6_ready():
+                    assert second.process.poll() is None, second.log.read_text()
+                    with socket.socket(socket.AF_INET6) as probe:
+                        return probe.connect_ex(("::1", shared_port)) == 0
+                until(ipv6_ready)
+                distinct = status("authority", "--broker", ipv4, "--broker", ipv6)
+                assert {entry["endpoint"] for entry in distinct["brokers"]} == {ipv4, ipv6}, distinct
+                directories["routed-worker"] = root / "routed-worker"
+                run("routed-worker", "create", "--no-start", "--discovery", "off", "--join-policy", "invite")
+                invitation = root / "routed.invite"
+                run("authority", "invite", invitation, "--name", "routed worker")
+                run("routed-worker", "plotting", "add-pool", "--invitation", invitation, "--join-policy", "invite")
+                run("routed-worker", "plotting", "add-pool", "--broker", ipv4, "--discovery", "off")
+                port = pool.port()
+                routed = start("routed-worker", "join", "--broker", ipv6, "--listen", f"0.0.0.0:{port}",
+                               "--discovery", "off", "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", port=port)
+                try:
+                    record = until(lambda: next(iter(status("authority", "--broker", ipv6)["workers"]), None))
+                    assert record["endpoint"] == f"127.0.0.1:{port}", record
+                    assert status("routed-worker", "--worker", record["endpoint"])["workers"][0]["instance"] == record["instance"]
+                finally:
+                    routed.stop()
+            finally:
+                second.stop()
+                first.stop()
+        policies = ("open", "approve", "code", "invite")
+        saved = status("authority")["defaults"]
+        assert saved["broker_policy"] == saved["join_policy"] == "open"
+        profile = directories["authority"] / "profile"
+        before = profile.read_bytes()
+        for option in ("--timeout-ms", "--idle-ms"):
+            run("authority", "broker", "--listen", f"127.0.0.1:{pool.port()}", "--broker-policy", "invite",
+                option, 3600001, code=1)
+            assert profile.read_bytes() == before
+        directories["bad-offer"] = root / "bad-offer"
+        run("bad-offer", "join", "--broker", broker_address, "--offer-backend", "invalid", code=1)
+        assert not directories["bad-offer"].exists()
+        run("bad-offer", "join", "--background", root / "worker.invite", "--offer-cpus", 1, "--generation-threads", 2, code=1)
+        assert not directories["bad-offer"].exists()
+        run("bad-offer", "join", root / "worker.invite", "--tls-timeout-ms", 3600001, "--discovery", "off", code=1)
+        assert not directories["bad-offer"].exists()
+        directories["open-worker"] = root / "open-worker"
+        open_worker_port = pool.port()
+        open_worker = start("open-worker", "join", "--broker", broker_address, "--listen", f"127.0.0.1:{open_worker_port}",
+                            "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", "--discovery", "off", port=open_worker_port)
+        enrollment = status("open-worker")
+        node = enrollment["node_id"]
+        assert enrollment["worker_lifetime"] == "foreground" and not enrollment["plotting_source"], enrollment
+        assert enrollment["defaults"]["worker_port"] == 0
+        def registered_instance():
+            return next((w["instance"] for w in status("authority")["workers"] if w["node_id"] == node), None)
+        instance = until(registered_instance)
+        profile = directories["open-worker"] / "profile"
+        before = profile.read_bytes()
+        for args in (("--tls-timeout-ms", 3600001), ("--max-frame-bytes", "65M", "--max-task-bytes", "128M"),
+                     ("--offer-backend", "gpu", "--device", 2147483647, "--offer-vram", "2G"),
+                     ("--tier", "unknown"), ("--listen", broker_address), ("--background", "--listen", broker_address)):
+            run("open-worker", "join", *args, code=1)
+            assert profile.read_bytes() == before and open_worker.process.poll() is None
+            assert registered_instance() == instance
+        assert "Pairing code:" not in open_worker.log.read_text()
+        run("open-worker", "leave")
+        open_worker.finish()
+        run("open-worker", "leave")
+        stopped = status("open-worker")
+        assert stopped["node_id"] == node and stopped["worker_lifetime"] == "stopped" and not stopped["plotting_source"]
+        assert stopped["worker_lend_when"] is None, stopped
+        assert stopped["defaults"]["cpus"] == stopped["defaults"]["host_bytes"] == 0, stopped
+        run("open-worker", "configure", "--offer-cpus", 4, "--offer-ram", "1G", "--max-brokers", 2)
+        lend_config = root / "lend.toml"
+        lend_config.write_text('[compute.join]\nlend-when = "idle"\n', encoding="utf-8")
+        for offer, default, args, effective, brokers in ((1, "idle", ("--lend-when", "available", "--max-brokers", 8), "idle", 8),
+                                                         (3, "available", ("--max-brokers", 1), "idle", 1),
+                                                         (3, "available", ("--lend-when", "available"), "available", 2)):
+            address = f"127.0.0.1:{open_worker_port}"
+            run("open-worker", "configure", "--lend-when", default)
+            session = start("open-worker", "join", "--listen", address, "--offer-cpus", offer,
+                            "--offer-backend", "cpu", *args, port=open_worker_port, config=lend_config)
+            observed = status("open-worker", "--worker", address)
+            assert observed["defaults"]["cpus"] == 4 and observed["defaults"]["lend_when"] == default, observed
+            assert observed["defaults"]["max_brokers"] == 2 and observed["workers"][0]["broker_limit"] == brokers, observed
+            assert observed["worker_lend_when"] == effective, observed
+            lending = observed["workers"][0]
+            assert lending["hardware"]["partition"]["cpus"] == offer and 0 <= lending["capacity"]["cpus"] <= offer, lending
+            check_lending_admission(lending, idle_only=effective == "idle")
+            assert "Selected worker lending policy: " + effective in run("open-worker", "status", "--worker", address, "-v").stdout
+            run("open-worker", "leave")
+            session.finish()
+        profile = (directories["open-worker"] / "profile").read_bytes()
+        credentials = directories["open-worker"] / "credentials.pem"
+        direct = start("open-worker", "join", "--ca", directories["open-worker"] / "ca.pem", "--cert", credentials,
+                       "--key", credentials, "--broker", broker_address, "--listen", address, port=open_worker_port)
+        try:
+            direct_offer = status("open-worker", "--worker", address)["workers"][0]
+            assert not direct_offer["durable_control"] and all(direct_offer["hardware"]["partition"][key] > 0 for key in ("cpus", "host_bytes")), direct_offer
+            assert (directories["open-worker"] / "profile").read_bytes() == profile
+        finally:
+            direct.stop()
+        occupied = run("open-worker", "join", "--offer-backend", "cpu", "--listen", broker_address, code=1)
+        assert broker_address in occupied.stderr and "choose an available port" in occupied.stderr, occupied
+        for broker_mode in policies:
+            if broker_mode != "open":
+                run("authority", "configure", "--broker-policy", broker_mode)
+            for join_mode in policies:
+                name = f"{broker_mode}-{join_mode}"
+                directories[name] = root / name
+                mode = max((broker_mode, join_mode), key=policies.index)
+                args = ["plotting", "add-pool", "--name", name, "--broker", broker_address]
+                if join_mode != "open":
+                    args.extend(["--join-policy", join_mode])
+                if mode == "invite":
+                    assert "invitation" in run(name, *args, code=1).stderr and not directories[name].exists()
+                    continue
+                joining = launch(name, *args)
+                if mode != "open":
+                    def pending():
+                        items = json.loads(run("authority", "approve", "--broker", broker_address, "--json").stdout)["pending"]
+                        return next((item for item in items if item["name"] == name), None)
+                    request = until(pending)
+                    assert request["policy"] == mode and not directories[name].exists()
+                    credential = request["request"]
+                    if mode == "code":
+                        run("authority", "approve", credential, "--broker", broker_address, code=1)
+                        credential = until(lambda: re.search(r"Pairing code: ([0-9A-Z-]+)", joining.log.read_text()))[1]
+                    run("authority", "approve", credential, "--broker", broker_address)
+                output = joining.finish(timeout=15)
+                assert ("Pairing code:" in output) == (mode == "code")
+                assert status(name)["defaults"]["join_policy"] == join_mode
+        private_invite = root / "private-only.invite"
+        run("authority", "invite", private_invite, "--name", "private-only")
+        directories["private-only"] = root / "private-only"
+        run("private-only", "plotting", "add-pool", "--invitation", private_invite, "--join-policy", "invite")
+        assert status("private-only")["defaults"]["join_policy"] == "invite"
+        run("authority", "configure", "--broker-policy", "open")
+        print("PASS open defaults and all broker/join policy combinations on a running broker", flush=True)
         until(lambda: "accepting plotting work." in worker.log.read_text(encoding="utf-8"))
         live = until(lambda: (value if (value := status("owner", "--worker", worker_address))["workers"] else None))
         worker_node = live["workers"][0]["node_id"]
@@ -195,7 +663,7 @@ def check(binary, root, service_manager=False):
 
         queued = until(queued_jobs)
         jobs = queued["brokers"][0]["jobs"]
-        assert any(job["state"] == "queued" and job["waiting"] == "worker_paused" for job in jobs), jobs
+        assert any(job["state"] == "queued" and job["waiting"] == "worker_paused" and job["kind"] == "generate-cpu" for job in jobs), jobs
         encoded = json.dumps(queued)
         assert pool.SEED not in encoded and "lease_token" not in encoded and "owner_nonce" not in encoded
         run("worker", "resume", "--worker", worker_address)
@@ -210,21 +678,779 @@ def check(binary, root, service_manager=False):
         run("worker", "resume", "--worker", worker_address)
         print("PASS authenticated live jobs/resources, own-worker controls, queued resume and full proofs", flush=True)
 
+        for name in ("second", "relay", "fresh", "fill-owner", "visitor"):
+            directories[name] = root / name
+        run("second", "create", "--no-start", "--name", "second")
+        second_port, second_worker = pool.port(), pool.port()
+        second_address = f"127.0.0.1:{second_port}"
+        run("second", "configure", "--broker", second_address, "--interface", "lo", "--discovery", "on")
+        relay_invite = root / "relay.invite"
+        run("second", "invite", relay_invite, "--name", "relay")
+        run("relay", "plotting", "add-pool", "--invitation", relay_invite, "--interface", "lo")
+        second_broker = start("relay", "broker", "--listen", second_address, port=second_port)
+        run("relay", "plotting", "add-pool", "--broker", second_address)
+        second_pool = status("second", "--broker", second_address)["pool_id"]
+        def advertised():
+            result = run("visitor", "discover", "--interface", "lo", "--timeout-ms", 1500, "--json")
+            return next((p for p in json.loads(result.stdout)["pools"] if p["pool_id"] == second_pool), None)
+        assert any(b["pairing"] and b["broker_policy"] == "open" for b in until(advertised)["brokers"]) and not directories["visitor"].exists()
+        issuer_port = pool.port()
+        signer = start("second", "broker", "--listen", f"127.0.0.1:{issuer_port}", port=issuer_port)
+        directories["relayed-open"] = root / "relayed-open"
+        run("relayed-open", "plotting", "add-pool", "--broker", second_address)
+        assert status("relayed-open")["pool_id"] == second_pool
+        directories["discovered-open"] = root / "discovered-open"
+        port = pool.port()
+        discovered = start("discovered-open", "join", "--interface", "lo", "--offer-backend", "cpu", "--offer-ram", "512M",
+                           "--offer-cpus", 1, "--listen", f"127.0.0.1:{port}", port=port)
+        assert status("discovered-open")["pool_id"] == second_pool and "Pairing code:" not in discovered.log.read_text()
+        discovered.stop()
+        run("second", "configure", "--broker-policy", "code")
+        directories["relayed-code"] = root / "relayed-code"
+        guarded = launch("relayed-code", "plotting", "add-pool", "--name", "guarded", "--broker", second_address)
+        code = pairing(guarded, "second", second_address, "guarded", "plotter")
+        run("second", "approve", code, "--broker", second_address)
+        guarded.finish(timeout=15)
+        run("second", "configure", "--broker-policy", "invite")
+        directories["relayed-invite"] = root / "relayed-invite"
+        assert "invitation" in run("relayed-invite", "plotting", "add-pool", "--broker", second_address, code=1).stderr
+        assert not directories["relayed-invite"].exists()
+        run("second", "configure", "--broker-policy", "open")
+        signer.stop()
+        run("relay", "configure", "--broker-policy", "code")
+        extra_port = pool.port()
+        announcement = start("authority", "broker", "--discovery", "on", "--interface", "lo",
+                             "--listen", f"localhost:{extra_port}", port=extra_port)
+        choices = run("visitor", "plotting", "add-pool", "--interface", "lo", code=1)
+        assert "--pool ID" in choices.stderr and second_pool[:12] in choices.stderr and not directories["visitor"].exists(), choices
+        first_pool = status("authority", "--broker", broker_address)["pool_id"]
+        def listed():
+            result = run("visitor", "discover", "--interface", "lo", "--json", "--timeout-ms", 1500)
+            rows = {p["pool_id"]: p for p in json.loads(result.stdout)["pools"]}
+            return rows if first_pool in rows and second_pool in rows else None
+        rows = until(listed)
+        assert all(rows[i]["advertised"] and rows[i]["selectable"] and not rows[i]["enrolled"] for i in (first_pool, second_pool))
+        assert "interactive terminal" in run("visitor", "join", "--tui", "--interface", "lo", code=1).stderr
+        assert not directories["visitor"].exists()
+        if sys.platform == "linux":
+            for action in ("discover", "cancel", "worker", "departure"):
+                directories["picker"] = root / ("picker-" + action)
+                port = pool.port()
+                args = {"discover": ["discover"], "departure": ["discover"], "cancel": ["join", "--background"],
+                        "worker": ["join", "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", "--listen", f"127.0.0.1:{port}"]}[action]
+                master, terminal = open_terminal()
+                picker = subprocess.Popen(command("picker", *args, "--tui", "--interface", "lo"), stdin=terminal,
+                                          stderr=terminal, stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
+                try:
+                    screen(master, first_pool[:12].encode(), second_pool[:12].encode())
+                    if action == "cancel":
+                        os.write(master, b"\x1b")
+                        assert picker.wait(timeout=5) == 1 and not directories["picker"].exists()
+                        continue
+                    target = second_pool if action == "discover" else first_pool
+                    os.write(master, b"\x1b[A" if target == min(first_pool, second_pool) else b"\x1b[B")
+                    screen(master, target.encode())
+                    if action == "departure":
+                        announcement.stop()
+                        screen(master, b"The selected pool disappeared")
+                        os.write(master, b"\r")
+                        screen(master, b"The selected pool disappeared")
+                        os.write(master, b"\x1b[B")
+                        target = second_pool
+                        screen(master, target.encode())
+                    os.write(master, b"\r")
+                    if action in ("discover", "departure"):
+                        assert picker.communicate(timeout=5) == (target.encode() + b"\n", None)
+                        assert picker.returncode == 0 and not directories["picker"].exists()
+                    else:
+                        def selected_worker():
+                            assert picker.poll() is None, picker.returncode
+                            if not (directories["picker"] / "profile").exists():
+                                return None
+                            # Enrollment publishes the profile before the foreground listener starts.
+                            try:
+                                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                                    pass
+                            except ConnectionRefusedError:
+                                return None
+                            snapshot = status("picker", "--worker", f"127.0.0.1:{port}")
+                            return snapshot if snapshot["workers"] and snapshot["workers"][0]["healthy_brokers"] else None
+                        assert until(selected_worker)["pool_id"] == target
+                finally:
+                    if picker.poll() is None:
+                        picker.terminate()
+                        picker.wait(timeout=10)
+                    picker.stdout.close()
+                    os.close(master)
+                    os.close(terminal)
+        denied = launch("visitor", "plotting", "add-pool", "--name", "visitor", "--interface", "lo", "--pool", second_pool[:12])
+        code = pairing(denied, "second", second_address, "visitor", "plotter")
+        denied.stop()
+        announcement.stop()
+        denied = launch("visitor", "plotting", "add-pool", "--name", "visitor", "--broker", second_address)
+        assert pairing(denied, "second", second_address, "visitor", "plotter") == code
+        run("relay", "approve", code, "--broker", second_address, code=1)
+        item, = json.loads(run("second", "approve", "--broker", second_address, "--json").stdout)["pending"]
+        run("second", "approve", item["request"], "--broker", second_address, code=1)
+        run("second", "deny", item["request"], "--broker", second_address)
+        assert "declined" in denied.finish(code=1) and not directories["visitor"].exists()
+        worker_options = ("join", "--offer-backend", "cpu", "--offer-ram", "512M", "--offer-cpus", 1,
+                          "--listen", f"127.0.0.1:{second_worker}", "--name", "fresh", "--interface", "lo")
+        second_process = launch("fresh", *worker_options)
+        code = pairing(second_process, "second", second_address, "fresh", "worker")
+        assert not directories["fresh"].exists()
+        run("second", "approve", code.lower().replace("-", ""))
+        pool.wait_listener(second_process, second_worker)
+        worker_endpoint = f"127.0.0.1:{second_worker}"
+        fresh_identity = status("fresh", "--worker", worker_endpoint)["workers"][0]["identity"]
+
+        def secondary_offer(admission=None):
+            broker, = status("second", "--broker", second_address)["brokers"]
+            return next((w for w in broker["workers"] if w["identity"] == fresh_identity and
+                         (admission is None or w["admission"] == admission)), None)
+
+        def leave_secondary(process):
+            run("fresh", "leave")
+            process.finish()
+            until(lambda: secondary_offer() is None)
+
+        leave_secondary(second_process)
+        second_process = start("fresh", *worker_options, port=second_worker)
+        assert "Pairing code:" not in second_process.log.read_text()
+        until(secondary_offer)
+        fitted = status("fresh", "--worker", worker_endpoint)["workers"][0]
+        assert 0 < fitted["broker_limit"] < 128, fitted
+        first_invite = root / "first-fill.invite"
+        run("authority", "invite", first_invite, "--name", "fill-owner")
+        rejected = run("fill-owner", "plotting", "add-pool", "--invitation", first_invite, "--broker", second_address,
+                       "--discovery", "off", code=1)
+        enrolled = status("fill-owner")
+        assert "cannot authenticate broker" in rejected.stderr and "Using pool" not in rejected.stdout
+        assert enrolled["pool_id"] == first_pool and not enrolled["plotting_source"] and enrolled["defaults"]["broker"] == "auto", enrolled
+        run("fill-owner", "plotting", "add-pool", "--invitation", first_invite, "--broker", broker_address)
+        run("fill-owner", "configure", "--discovery", "off")
+        primary = status("fill-owner")
+        run("worker", "pause", "--worker", worker_address)
+        destination = root / "two-pool-fill"
+        destination.mkdir()
+        def fill_command(destination, owner, members=2, remote_only=True, selection=("--devices", "cpu")):
+            return [binary, "fill", destination, "-k", "18", "--group-members", str(members), "--max-groups", "1",
+                    "--max-total-members", str(members), "--capacity-bytes", "32M", "--leave-free", "0",
+                    "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, *selection,
+                    "--compute-directory", directories[owner], *(["--compute-local", "off", "-M", "512M"] if remote_only else []),
+                    "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--json", "--config", os.devnull]
+        invalid = root / "invalid-owner-transport"
+        invalid.mkdir()
+        for preview in (["--plan-only"], []):
+            for option, value, reason in (("--compute-socket-timeout-ms", 3600001, "timeout"),
+                                          ("--compute-frame-bytes", (16 << 20) + 1, "frame")):
+                refused = pool.run([*fill_command(invalid, "fill-owner"), *preview, option, value], code=2)
+                assert reason in refused.stderr and not list(invalid.iterdir()), refused
+        # Observe the actual generation request from a storage owner with no usable local GPU.
+        for label, selection, kind in (("all", ("--devices", "all"), "generate"), ("gpu", ("--devices", "gpu"), "generate-gpu"),
+                                       ("cpu-node", ("--devices", "cpu0"), "generate-cpu"), ("default", (), "generate")):
+            name = "selector-" + label
+            folder = root / name
+            folder.mkdir()
+            owner = pool.Process([*fill_command(folder, "fill-owner", 1, remote_only=False, selection=selection),
+                                  "--compute-broker", broker_address, "--compute-owner-id", name, "--offer-ram", "16M",
+                                  "--construction", "staged", "--compute-output", "packed", "--compute-frame-bytes", "4K",
+                                  "--compute-timeout-ms", 10000, "-M", "512M", "-j", 1],
+                                 root / (name + ".log"), extra_env={"ACPP_VISIBILITY_MASK": "omp", "CUDA_VISIBLE_DEVICES": ""})
+            services.append(owner)
+            def generation_request():
+                assert owner.process.poll() is None, owner.log.read_text()
+                return next((job for broker in status("owner", "--broker", broker_address)["brokers"]
+                             for job in broker["jobs"] if job["owner_id"] == name and job["state"] == "queued"), None)
+            request = until(generation_request)
+            assert request["kind"] == kind, request
+            if label == "gpu":
+                report = json.loads(pool.run([binary, "status", folder, "--live", "--json", "--config", os.devnull]).stdout)["compute"]
+                assert report["scope"] == "active-job" and report["generation_backend"] == "gpu", report
+                assert report["brokers_observed"] == 1 and not report["compatible_accepting_generation_workers"], report
+            owner.stop()
+        fill = pool.Process([*fill_command(destination, "fill-owner"), "--quiet"], root / "two-pool-fill.log")
+        services.append(fill)
+        until(queued_jobs)
+        joining = launch("fill-owner", "plotting", "add-pool", "--name", "fill-owner", "--broker", second_address)
+        code = pairing(joining, "second", second_address, "fill-owner", "plotter")
+        run("second", "approve", code, "--broker", second_address)
+        joining.finish()
+        run("fill-owner", "plotting", "add-pool", "--broker", second_address)
+        combined = status("fill-owner")
+        assert combined["node_id"] == primary["node_id"] and [p["pool_id"] for p in combined["additional_pools"]] == [second_pool]
+        assert {b["pool_id"] for b in combined["brokers"]} == {primary["pool_id"], second_pool}, combined
+        assert {w["pool_id"] for w in combined["workers"]} == {primary["pool_id"], second_pool}, combined
+        reports = [json.loads(line) for line in fill.finish(timeout=180).splitlines() if line.startswith("{")]
+        report, = [r for r in reports if "pool_packed_members" in r]
+        assert report["pool_packed_members"] + report["pool_contribution_members"] >= 2, report
+        assert report["pool_local_fallbacks"] == report["pool_local_direct_tasks"] == 0, report
+        assert status("worker", "--worker", worker_address)["workers"][0]["admission"] == "paused"
+        path, = destination.glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        assert combined["plotting_source"] and combined["additional_pools"][0]["plotting_source"]
+        pool_config = root / "pool-default.toml"
+        pool_config.write_text(f'[compute.plotting.remove-pool]\npool="{second_pool}"\n')
+        run("fill-owner", "plotting", "remove-pool", "--pool", first_pool, config=pool_config)
+        detached = status("fill-owner")
+        assert not detached["plotting_source"] and detached["additional_pools"][0]["plotting_source"], detached
+        assert detached["node_id"] == combined["node_id"] and detached["worker_pool_id"] == combined["worker_pool_id"]
+
+        # Start with a paused secondary as the only selected source, then
+        # reselect the owner's primary solely through its changed discovery settings.
+        directories["discovery-owner"] = root / "discovery-owner"
+        for authority, arguments in (("second", ()), ("authority", ("--broker", broker_address))):
+            invitation = root / (authority + "-discovery-owner.invite")
+            run(authority, "invite", invitation, "--name", "discovery-owner")
+            run("discovery-owner", "plotting", "add-pool", "--invitation", invitation, "--discovery", "off", *arguments)
+        run("discovery-owner", "plotting", "remove-pool", second_pool)
+        discovery_target = root / "reselected-primary-fill"
+        discovery_target.mkdir()
+        discovery_fill = pool.Process([*fill_command(discovery_target, "discovery-owner", 1),
+                                       "--compute-owner-id", "reselect-primary", "--compute-timeout-ms", "20000"],
+                                      root / "reselected-primary-fill.log")
+        services.append(discovery_fill)
+        until(lambda: any(job["state"] == "queued" and job["owner_id"] == "reselect-primary"
+                          for b in status("owner", "--broker", broker_address)["brokers"] for job in b["jobs"]))
+        run("discovery-owner", "plotting", "add-pool", second_pool, "--discovery", "on", "--interface", "lo")
+        reports = [json.loads(line) for line in discovery_fill.finish(timeout=180).splitlines() if line.startswith("{")]
+        report, = [r for r in reports if "pool_packed_members" in r]
+        assert report["pool_packed_members"] + report["pool_contribution_members"] == 1 and not report["pool_local_fallbacks"], report
+        path, = discovery_target.glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        print("PASS running fill discovers a reselected primary and verifies its remote output", flush=True)
+
+        run("fill-owner", "plotting", "add-pool", first_pool[:12])
+        assert status("fill-owner")["plotting_source"]
+        run("worker", "resume", "--worker", worker_address)
+        target = root / "both-pools-active"
+        target.mkdir()
+        both = pool.Process([*fill_command(target, "fill-owner", 8, selection=("--devices", "all")), "--construction", "staged",
+                             "--compute-output", "packed", "--compute-inflight", 2, "--workers", 2, "--phase-timing", "on"],
+                            root / "both-pools-active.log")
+        services.append(both)
+        deliveries = both.finish()
+        workers_used = set(re.findall(r"\[grow-pool-task\] worker=(\S+)\s", deliveries))
+        expected_workers = {live["workers"][0]["identity"], fitted["identity"]}
+        assert live["workers"][0]["capacity"]["slots"] == fitted["capacity"]["slots"] == 1
+        assert workers_used == expected_workers, (workers_used, expected_workers, deliveries)
+        report, = [r for line in deliveries.splitlines() if line.startswith("{") and "pool_packed_members" in (r := json.loads(line))]
+        assert report["pool_packed_members"] == 8 and report["pool_peak_active_generation"] >= 2, report
+        path, = target.glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        print("PASS overlapping generation from two independently authenticated pools in one fill", flush=True)
+        run("worker", "pause", "--worker", worker_address)
+        target = root / "local-owner"
+        target.mkdir()
+        direct = pool.run(fill_command(target, "authority", remote_only=False))
+        report, = [r for line in direct.stdout.splitlines() if line.startswith("{") and "pool_packed_members" in (r := json.loads(line))]
+        assert report["pool_local_direct_tasks"] > 0 and not report["pool_wire_output_bytes"], report
+        registry = status("authority")["workers"]
+        assert all(w["node_id"] != original_node for w in registry), registry
+        path, = target.glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        print("PASS automatic in-process generation on the broker host, zero worker payload traffic and full proofs", flush=True)
+        directories["unenrolled"] = root / "unenrolled"
+        local_plots = []
+        for name, cap in (("automatic", "0"), ("limited", "256M")):
+            target = root / ("unenrolled-" + name)
+            target.mkdir()
+            args = fill_command(target, "unenrolled", remote_only=False, selection=("--backend", "cpu"))
+            result = pool.run([*args, "--max-host-ram", "512M", "--offer-ram", cap])
+            if name == "limited":
+                report, = [r for line in result.stdout.splitlines() if line.startswith("{") and "pool_offered_ram_bytes" in (r := json.loads(line))]
+                assert 0 < report["pool_offered_ram_bytes"] <= 256 << 20 and report["pool_local_direct_tasks"] > 0, report
+            plot, = target.glob("*.gplot")
+            local_plots.append(pool.digest(plot))
+        assert local_plots[0] == local_plots[1] and not directories["unenrolled"].exists()
+        directories["capped-fallback"] = root / "capped-fallback"
+        run("capped-fallback", "create", "--no-start", "--discovery", "off", "--offer-cpus", "1", "--offer-ram", "16M")
+        capped_port = pool.port()
+        capped_address = f"127.0.0.1:{capped_port}"
+        run("capped-fallback", "configure", "--broker", capped_address)
+        capped_id = json.loads(run("capped-fallback", "discover", "--json").stdout)["pools"][0]["pool_id"]
+        # Reusing a saved direct route also works when the broker is offline.
+        run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", capped_address)
+        run("capped-fallback", "plotting", "add-pool", "--broker", capped_address)
+        for budget, selector in (("512M", ("--devices", "cpu0")), ("160M", ("--backend", "cpu"))):
+            target = root / ("bounded-private-" + budget)
+            target.mkdir()
+            args = fill_command(target, "capped-fallback", 1, remote_only=False, selection=selector)
+            rejected = pool.run([*args, "--workers", "4", "-M", budget, "--construction", "staged",
+                                 "--compute-timeout-ms", 1000, "--compute-socket-timeout-ms", 250,
+                                 "--compute-frame-bytes", "4K", "--compute-inflight", 1, "--verbose", "--no-json"], code=2)
+            if budget == "512M":
+                grants = re.findall(r"Local producers:.*?, (\d+) shared buffer bytes, (\d+) shared CPU threads", rejected.stderr)
+                assert "continuing with local compute" in rejected.stderr and set(grants) == {(str(16 << 20), "1")}, rejected.stderr
+            else:
+                assert "local generation cannot fit a member within --offer-ram and --max-host-ram" in rejected.stderr, rejected.stderr
+            assert not list(target.glob("*.gplot"))
+        run("capped-fallback", "plotting", "remove-pool", capped_id)
+        unselected = root / "no-source-ceiling"
+        unselected.mkdir()
+        rejected = pool.run([*fill_command(unselected, "capped-fallback", 1, remote_only=False, selection=("--backend", "cpu")),
+                             "--workers", 4, "-M", "512M", "--compute-frame-bytes", "4K"], code=2)
+        assert "local generation cannot fit a member within --offer-ram" in rejected.stderr, rejected.stderr
+        run("capped-fallback", "plotting", "add-pool", capped_id)
+        run("capped-fallback", "configure", "--offer-ram", "256M", "--max-brokers", 1)
+        allowed = root / "bounded-private"
+        allowed.mkdir()
+        args = fill_command(allowed, "capped-fallback", 1, remote_only=False, selection=("--devices", "cpu0"))
+        completed = pool.run([*args, "--workers", "4", "-M", "512M", "--compute-frame-bytes", "4K",
+                              "--compute-socket-timeout-ms", 250, "--compute-timeout-ms", 3000, "--construction", "staged"])
+        report, = [r for line in completed.stdout.splitlines() if line.startswith("{") and "pool_offered_ram_bytes" in (r := json.loads(line))]
+        assert report["pool_offered_ram_bytes"] == 256 << 20 and report["pool_local_direct_tasks"], report
+        plot, = allowed.glob("*.gplot")
+        proof = pool.run([binary, "verify", plot, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        capped_broker = start("capped-fallback", "broker", "--listen", capped_address, "--discovery", "off",
+                              "--pairing", "off", port=capped_port)
+        second_invite = root / "fallback-worker.invite"
+        run("second", "invite", second_invite, "--name", "capped-fallback")
+        before = (directories["capped-fallback"] / "profile").read_bytes()
+        rejected = run("capped-fallback", "join", second_invite, "--broker", capped_address, code=1)
+        assert "cannot authenticate broker" in rejected.stderr and (directories["capped-fallback"] / "profile").read_bytes() == before
+        unselected = status("capped-fallback", "--pool", second_pool)
+        assert not unselected["plotting_source"] and unselected["defaults"]["broker"] == "auto", unselected
+        run("capped-fallback", "plotting", "add-pool", "--invitation", second_invite, "--broker", second_address)
+        run("capped-fallback", "plotting", "remove-pool", second_pool)
+        profile = directories["capped-fallback"] / "profile"
+        before = profile.read_bytes()
+        for operation in (("plotting", "add-pool"), ("join",)):
+            for selector in (capped_id, capped_id[:12]):
+                rejected = run("capped-fallback", *operation, "--pool", selector, "--broker", second_address, code=1)
+                assert "cannot authenticate broker" in rejected.stderr and profile.read_bytes() == before, rejected.stderr
+        second_profile = directories["capped-fallback"] / ("pool-" + second_pool) / "profile"
+        second_before = second_profile.read_bytes()
+        for selection in (("plotting", "add-pool", "--invitation", second_invite), ("join", second_invite, "--pool", second_pool)):
+            rejected = run("capped-fallback", *selection, "--broker", capped_address, code=1)
+            assert "cannot authenticate broker" in rejected.stderr and profile.read_bytes() == before, rejected.stderr
+            assert second_profile.read_bytes() == second_before
+        rejected = run("capped-fallback", "join", "--pool", capped_id, "--broker", capped_address,
+                       "--broker", second_address, "--max-brokers", 2, code=1)
+        assert "cannot authenticate broker" in rejected.stderr and profile.read_bytes() == before, rejected.stderr
+        alternate = f"localhost:{capped_port}"
+        run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", alternate)
+        assert status("capped-fallback", "--pool", capped_id)["defaults"]["broker"] == alternate
+        run("capped-fallback", "plotting", "add-pool", "--pool", capped_id, "--broker", capped_address)
+        lender_port = pool.port()
+        lender_address = f"127.0.0.1:{lender_port}"
+        run("capped-fallback", "configure", "--pool", second_pool, "--broker", capped_address)
+        for operation in (("plotting", "add-pool"), ("join",)):
+            ambiguous = run("capped-fallback", *operation, "--broker", capped_address, code=1)
+            assert "--pool ID" in ambiguous.stderr, ambiguous
+        offline = f"127.0.0.1:{pool.port()}"
+        run("capped-fallback", "configure", "--pool", second_pool, "--broker", offline, "--max-brokers", 3)
+        run("capped-fallback", "plotting", "add-pool", "--broker", offline)
+        run("capped-fallback", "plotting", "remove-pool", second_pool)
+        lender = start("capped-fallback", "join", "--broker", offline, "--broker", second_address, "--broker", second_address,
+                       "--listen", lender_address, "--advertise", lender_address, "--offer-cpus", 1,
+                       "--offer-backend", "cpu", "--offer-ram", "256M", "--discovery", "off", port=lender_port)
+        selected = until(lambda: next((worker for worker in status("capped-fallback", "--pool", second_pool)["workers"]
+                                       if worker["endpoint"] == lender_address), None))
+        assert selected["pool_id"] == second_pool, selected
+        assert any(worker["instance"] == selected["instance"] for worker in status("capped-fallback")["workers"])
+        assert all(worker["instance"] != selected["instance"] for worker in status("capped-fallback", "--pool", capped_id)["workers"])
+        for action, state in (("pause", "paused"), ("drain", "drained"), ("resume", "accepting")):
+            change = json.loads(run("capped-fallback", action, "--json", "--timeout-ms", 2000).stdout)
+            assert change["changed"] == 1 and change["workers"][0]["instance"] == selected["instance"], change
+            if action == "resume":
+                check_lending_admission(change["workers"][0])
+            else:
+                assert (change["workers"][0]["admission"], change["workers"][0]["hold_reason"]) == (state, "operator-control"), change
+        pinned = json.loads(run("capped-fallback", "pause", "--broker", offline, "--json", "--timeout-ms", 100, code=1).stdout)
+        assert not pinned["changed"] and not pinned["workers"], pinned
+        run("capped-fallback", "leave")
+        lender.finish()
+        assert any(entry["endpoint"] == second_address for entry in status("capped-fallback", "--pool", second_pool)["brokers"])
+        run("capped-fallback", "configure", "--pool", second_pool, "--broker", second_address, "--max-brokers", 1)
+
+        def lend_to_second():
+            lender = start("capped-fallback", "join", "--pool", second_pool, "--broker", f"localhost:{second_port}",
+                           "--listen", lender_address, "--advertise", lender_address, "--offer-cpus", 1,
+                           "--offer-backend", "cpu", "--offer-ram", "256M", "--max-frame-bytes", "4K",
+                           "--max-task-bytes", "16M", "--discovery", "off", port=lender_port)
+            until(lambda: status("capped-fallback", "--worker", lender_address)["workers"][0]["healthy_brokers"])
+            return lender
+
+        def start_fill(folder, owner, members, remote_only, selection, *extra):
+            folder = root / folder
+            folder.mkdir()
+            process = pool.Process([*fill_command(folder, owner, members, remote_only, selection),
+                                    "--construction", "staged", "--compute-output", "packed", "--compute-frame-bytes", "4K",
+                                    "--batch-members", 1, "-j", 1, "--phase-timing", "on", *extra], folder.with_suffix(".log"))
+            services.append(process)
+            return process
+
+        # A worker from this machine serves real work for the other pool throughout
+        # the first pool's timeout and the owner's transition to private generation.
+        run("fresh", "pause", "--worker", f"127.0.0.1:{second_worker}")
+        lender = lend_to_second()
+        direct = start_fill("fallback-while-lending", "capped-fallback", 1, False, ("--devices", "cpu0"),
+                            "-M", "512M", "--compute-timeout-ms", 2000, "--verbose")
+        until(lambda: "Waiting for this machine's current compute reservation" in direct.log.read_text())
+        assert "continuing with local compute" in direct.log.read_text()
+        borrowed = start_fill("other-pool-borrower", "second", 1, True, ("--devices", "cpu"), "--compute-broker", second_address)
+        borrowed_output = borrowed.finish()
+        assert "local_direct=0" in borrowed_output and not list((root / "fallback-while-lending").glob("*.gplot"))
+        assert direct.process.poll() is None and "Local producers:" not in direct.log.read_text()
+        run("capped-fallback", "leave")
+        lender.finish()
+        output = direct.finish()
+        assert "local_device=cpu0" in output, output
+        run("fresh", "resume", "--worker", f"127.0.0.1:{second_worker}")
+        run("capped-fallback", "plotting", "remove-pool", capped_id)
+        run("capped-fallback", "configure", "--offer-cpus", 1, "--offer-ram", "1G")
+        native = start_fill("no-source-handoff", "capped-fallback", 8, False, ("--backend", "cpu"), "-k", 20,
+                            "-M", "194M", "-j", 4, "--capacity-bytes", "128M", "--verbose")
+        until(lambda: "phase=append " in native.log.read_text())
+        lender = lend_to_second()
+        until(lambda: "Waiting for this machine's current compute reservation" in native.log.read_text())
+        assert native.process.poll() is None
+        run("capped-fallback", "leave")
+        lender.finish()
+        assert "Local producers:" not in native.finish()
+        path, = (root / "no-source-handoff").glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        run("capped-fallback", "plotting", "add-pool", capped_id)
+        run("capped-fallback", "configure", "--offer-cpus", 1, "--offer-ram", "256M")
+
+        # The fill's selected listener cannot run its own large member. It lends
+        # to another owner, drains, and advertises again after the standalone leaves.
+        embedded_port = pool.port()
+        embedded_address = f"127.0.0.1:{embedded_port}"
+        embedded = start_fill("embedded-handoff", "capped-fallback", 1, False, ("--backend", "cpu"), "-k", 22,
+                              "--capacity-bytes", "128M", "-M", "1G", "-j", 2, "--compute-broker", capped_address,
+                              "--compute-listen", embedded_address, "--compute-advertise", embedded_address,
+                              "--offer-ram", "256M", "--offer-cpus", 1, "--offer-backend", "cpu", "--verbose")
+        def embedded_worker(previous=None):
+            assert embedded.process.poll() is None, embedded.log.read_text()
+            return next((w["instance"] for w in status("capped-fallback", "--broker", capped_address)["workers"]
+                         if w["instance"] != previous), None)
+        instance = until(embedded_worker)
+        for active in (False, True):
+            if active:
+                borrowed = start_fill("embedded-borrower", "capped-fallback", 1, True, ("--devices", "cpu"),
+                                      "-k", 20, "--compute-broker", capped_address)
+                until(lambda: status("capped-fallback", "--pool", capped_id, "--worker", embedded_address)["workers"][0]["accepted_tasks"])
+            lender = lend_to_second()
+            assert not embedded_worker()
+            if active:
+                assert "instance=" + instance in borrowed.finish()
+            run("capped-fallback", "leave")
+            lender.finish()
+            instance = until(lambda: embedded_worker(instance))
+        embedded.stop()
+        capped_broker.stop()
+        print("PASS bounded local fallback, inter-pool lending, embedded drain and local worker recovery", flush=True)
+        blocked = root / "disabled-compute"
+        blocked.mkdir()
+        rejected = pool.run([*fill_command(blocked, "unenrolled", remote_only=False, selection=("--backend", "cpu")),
+                             "--compute", "off", "--compute-local", "off"], code=2)
+        assert "no member producer" in rejected.stderr and not list(blocked.iterdir())
+        for selector in (("--devices", "cpu0"), ("--devices", "gpu0"), ("--device", "0")):
+            rejected = pool.run([*fill_command(blocked, "fill-owner", selection=selector), "--plan-only"], code=2)
+            assert "conflicts with selected local devices" in rejected.stderr
+        run("fill-owner", "configure", "--offer-backend", "cpu")
+        pooled = fill_command(blocked, "fill-owner", remote_only=False, selection=("--backend", "gpu"))
+        pool.run([*pooled, "--offer-backend", "auto", "--plan-only", "-M", "512M"])
+        rejected = pool.run([*pooled, "--offer-backend", "gpu", "--plan-only", "-M", "512M"], code=2)
+        assert "conflicts with the configured worker backend" in rejected.stderr and not list(blocked.iterdir())
+        run("fill-owner", "configure", "--offer-backend", combined["defaults"]["backend"])
+        preview = root / "no-sources"
+        preview.mkdir()
+        def dry(profile, command="fill"):
+            args = fill_command(preview, profile, remote_only=False, selection=("--backend", "cpu"))
+            args[1] = command
+            return pool.run([*args, "--plan-only", "--max-host-ram", "160M"])
+        dry("unenrolled")
+        dry("open-worker")
+        for command_name in ("fill", "plan"):
+            limited_preview = json.loads(dry("fill-owner", command_name).stdout)
+            assert limited_preview["feasible"] and not limited_preview["completion_forecast"]["pool_capacity_unconfirmed"]
+        assert not list(preview.iterdir())
+        saved = root / "low-memory.plan"
+        plan = fill_command(preview, "fill-owner", remote_only=False, selection=("--backend", "cpu"))
+        plan[1] = "plan"
+        limited = ["--backend", "cpu", "--workers", "1", "-M", "160M"]
+        pool.run([*plan, *limited, "--save-plan", saved])
+        pool.run([binary, "fill", "--from-plan", saved, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED,
+                  "--compute-directory", directories["fill-owner"], "--window-bytes", "64K", "--checkpoint-bytes", "64K",
+                  "--config", os.devnull, *limited])
+        native = root / "low-memory-direct"
+        native.mkdir()
+        pool.run([*fill_command(native, "fill-owner", remote_only=False, selection=("--backend", "cpu")), *limited])
+        path, = preview.glob("*.gplot")
+        expected, = native.glob("*.gplot")
+        assert pool.digest(path) == pool.digest(expected)
+        target = root / "first-pool-during-fill"
+        target.mkdir()
+        run("fill-owner", "plotting", "remove-pool", first_pool)
+        run("fill-owner", "plotting", "remove-pool", second_pool)
+        if sys.platform == "linux":
+            master, terminal = open_terminal()
+            picker = subprocess.Popen(command("fill-owner", "plotting", "add-pool", "--discovery", "off"),
+                                      stdin=terminal, stderr=terminal, stdout=subprocess.PIPE, preexec_fn=foreground)
+            try:
+                screen(master, b"Pool number")
+                os.write(master, b"\x03")
+                assert picker.wait(timeout=5) == 1
+                saved = status("fill-owner")
+                assert not saved["plotting_source"] and not saved["additional_pools"][0]["plotting_source"], saved
+                assert {broker["pool_id"] for broker in saved["brokers"]} == {saved["worker_pool_id"]}, saved
+            finally:
+                if picker.poll() is None:
+                    picker.kill()
+                    picker.wait()
+                picker.stdout.close()
+                os.close(master)
+                os.close(terminal)
+        continuing = root / "unusable-first-pool"
+        continuing.mkdir()
+        local_fill = pool.Process([*fill_command(continuing, "fill-owner", 8, remote_only=False, selection=("--backend", "cpu")),
+                                   "-k", "20", "--workers", "1", "--max-host-ram", "200M", "--capacity-bytes", "128M",
+                                   "--construction", "staged", "--batch-members", "1", "--phase-timing", "on",
+                                   "--compute-inflight", "0", "--verbose", "--no-json"], root / "unusable-first-pool.log")
+        services.append(local_fill)
+        until(lambda: "phase=append " in local_fill.log.read_text())
+        run("fill-owner", "plotting", "add-pool", first_pool)
+        output = local_fill.finish(timeout=180)
+        assert "invalid network compute concurrency" in output and "recovering the saved job at a construction boundary" not in output
+        path, = continuing.glob("*.gplot")
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        run("fill-owner", "plotting", "remove-pool", first_pool)
+        # The secondary broker first has an accepting worker whose RAM cannot hold k20.
+        leave_secondary(second_process)
+        second_process = start("fresh", *worker_options, "--offer-ram", "64M", "--discovery", "off", "--broker", second_address, port=second_worker)
+        undersized = until(lambda: secondary_offer("accepting"))
+        assert 0 < undersized["capacity"]["host_bytes"] <= 64 << 20, undersized
+        # Only the named secondary broker can supply this job's first remote member.
+        run("fill-owner", "configure", "--pool", second_pool, "--broker", f"localhost:{second_port}")
+        # Leave small groups available until a real replacement contribution is published.
+        first = pool.Process([*fill_command(target, "fill-owner", remote_only=False, selection=("--backend", "cpu")),
+                              "-k", "20", "--workers", "1", "--max-host-ram", "1G", "--max-groups", 24,
+                              "--max-total-members", 48, "--capacity-bytes", "512M",
+                              "--construction", "staged", "--batch-members", "1", "--phase-timing", "on", "--no-json"],
+                             root / "first-pool.log")
+        services.append(first)
+        until(lambda: "phase=append " in first.log.read_text())
+        run("fill-owner", "configure", "--offer-ram", "32M")
+        run("fill-owner", "plotting", "add-pool", second_pool)
+        completed = first.log.read_text().count("phase=append ")
+        until(lambda: first.log.read_text().count("phase=append ") >= completed + 2)
+        assert "recovering the saved job at a construction boundary" not in first.log.read_text()
+        leave_secondary(second_process)
+        second_process = start("fresh", *worker_options, "--discovery", "off", "--broker", second_address, port=second_worker)
+        replacement = until(lambda: secondary_offer("accepting"))
+        assert replacement["instance"] != undersized["instance"], replacement
+        assert replacement["capacity"]["host_bytes"] > 64 << 20, replacement
+        delivery = f"[grow-pool-task] worker={fitted['identity']} instance={replacement['instance']} "
+        member_ids = re.compile(re.escape(delivery) + r"[^\n]* member_ids=([0-9a-f]{64})\b")
+
+        def published_remote_group():
+            log = first.log.read_text()
+            # The public rollover filename includes the first member's plot ID.
+            for member in member_ids.findall(log):
+                path = next(target.glob(f"*-p{member}.gplot"), None)
+                if path:
+                    return path
+            assert first.process.poll() is None, log[-6000:]
+
+        path = until(published_remote_group, timeout=60)
+        pool.run([binary, "drain", target, "--config", os.devnull, "--quiet"])
+        first.finish(timeout=180)
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        run("fill-owner", "configure", "--pool", second_pool, "--broker", second_address)
+        run("fill-owner", "plotting", "remove-pool", second_pool)
+        run("fill-owner", "configure", "--offer-ram", combined["defaults"]["host_bytes"])
+        returning = root / "first-pool-lost"
+        returning.mkdir()
+        switched = pool.Process([*fill_command(returning, "fill-owner", 16, remote_only=False, selection=("--backend", "cpu")),
+                                 "-k", "20", "--workers", "1", "-M", "1G", "--capacity-bytes", "128M", "--construction", "staged",
+                                 "--batch-members", "1", "--compute-inflight", "1", "--compute-timeout-ms", "3000",
+                                 "--phase-timing", "on", "--no-json"], root / "first-pool-lost.log")
+        services.append(switched)
+        until(lambda: "phase=append " in switched.log.read_text())
+        run("fill-owner", "configure", "--offer-ram", "32M")
+        run("fill-owner", "plotting", "add-pool", second_pool)
+        until(lambda: "using newly selected compute pools" in switched.log.read_text())
+        run("fresh", "pause", "--worker", f"127.0.0.1:{second_worker}")
+        output = switched.finish(code=2)
+        assert "continuing with local compute" in output and "local generation cannot fit a member within --offer-ram" in output, output[-4000:]
+        run("fresh", "resume", "--worker", f"127.0.0.1:{second_worker}")
+        run("fill-owner", "configure", "--offer-ram", combined["defaults"]["host_bytes"])
+        # This owner can continue natively after a pool task expires. Its selected pool stays enrolled.
+        run("fill-owner", "plotting", "remove-pool", second_pool)
+        recovered = root / "returning-worker"
+        recovered.mkdir()
+        resumed = pool.Process([*fill_command(recovered, "fill-owner", remote_only=False, selection=("--backend", "cpu")),
+                                "-k", 20, "--workers", 1, "-M", "244M", "--max-groups", 24, "--max-total-members", 48,
+                                "--capacity-bytes", "512M", "--construction", "staged", "--batch-members", 1,
+                                "--compute-output", "packed", "--compute-timeout-ms", 3000, "--phase-timing", "on", "--no-json"],
+                               root / "returning-worker.log")
+        services.append(resumed)
+        until(lambda: "phase=append " in resumed.log.read_text())
+        run("fill-owner", "plotting", "add-pool", second_pool)
+        delivery = "[grow-pool-task] worker=" + fitted["identity"] + " "
+        until(lambda: delivery in resumed.log.read_text())
+        run("fresh", "pause", "--worker", worker_endpoint)
+        def after_fallback(marker):
+            log = resumed.log.read_text()
+            if marker in log.partition("continuing with local compute")[2]:
+                return True
+            assert resumed.process.poll() is None, log
+        until(lambda: after_fallback("phase=append "), timeout=45)
+        run("fresh", "resume", "--worker", worker_endpoint)
+        until(lambda: after_fallback(delivery), timeout=45)
+        resumed.stop()
+        print("PASS live pool attachment, worker return after local fallback, zero-source budget and full proofs", flush=True)
+        # The selected pool is already present at startup. Its receiver cannot fit,
+        # but native construction can, with this enrolled owner's original seed scope.
+        limited = ["-k", "20", "--workers", "1", "--max-host-ram", "194M", "--capacity-bytes", "128M",
+                   "--construction", "staged", "--batch-members", "1"]
+        cold, native, strict = (root / name for name in ("cold-selected", "cold-native", "cold-remote-only"))
+        for folder in (cold, native, strict):
+            folder.mkdir()
+        reference = fill_command(native, "unenrolled", 8, remote_only=False, selection=("--backend", "cpu"))
+        reference[reference.index("-S") + 1] = hashlib.sha256(
+            b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(pool.SEED) + combined["node_id"].encode()).hexdigest()
+        pool.run([*reference, *limited, "--compute", "off"])
+        pool.run([*fill_command(cold, "fill-owner", 8, remote_only=False, selection=("--backend", "cpu")), *limited])
+        path, = cold.glob("*.gplot")
+        expected, = native.glob("*.gplot")
+        assert pool.digest(path) == pool.digest(expected)
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        rejected = pool.run([*fill_command(strict, "fill-owner", 8), *limited], code=2)
+        assert "--max-host-ram" in rejected.stderr and not list(strict.glob("*.gplot"))
+        print("PASS low-RAM enrolled fill, native seed parity, full proofs and remote-only refusal", flush=True)
+        # A larger member fits the same worker while exceeding the owner's native allowance.
+        limited = ["-k", "22", "--workers", "1", "--max-host-ram", "256M", "--capacity-bytes", "128M",
+                   "--construction", "incremental", "--batch-members", "1"]
+        cold, native, strict = (root / name for name in ("cold-large", "cold-large-native", "cold-large-remote"))
+        for folder in (cold, native, strict):
+            folder.mkdir()
+        rejected = pool.run([*fill_command(native, "unenrolled", 1, remote_only=False, selection=("--backend", "cpu")),
+                             *limited, "--compute", "off"], code=2)
+        assert "--max-host-ram" in rejected.stderr and not list(native.glob("*.gplot"))
+        pool.run([*fill_command(strict, "fill-owner", 1), *limited])
+        delivered = pool.run([*fill_command(cold, "fill-owner", 1, remote_only=False, selection=("--backend", "cpu")), *limited])
+        path, = cold.glob("*.gplot")
+        expected, = strict.glob("*.gplot")
+        report, = [r for line in delivered.stdout.splitlines() if line.startswith("{") and "pool_wire_output_bytes" in (r := json.loads(line))]
+        assert report["pool_wire_output_bytes"] and pool.digest(path) == pool.digest(expected)
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+        print("PASS low-RAM enrolled fill with remote generation, byte parity and full proofs", flush=True)
+        second_process.stop()
+        print("PASS LAN pool choice, relayed approval, decline and retry, reconnect and adding a second pool to a queued fill with full proofs", flush=True)
+
+        if sys.platform == "linux":
+            run("authority", "configure", "--discovery", "on")
+            destination = root / "dashboard-fill"
+            destination.mkdir()
+            master, terminal = open_terminal()
+            with (root / "dashboard-fill.jsonl").open("w+") as output:
+                dashboard = subprocess.Popen([*fill_command(destination, "authority"), "--tui"], stdin=terminal, stderr=terminal,
+                                            stdout=output, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
+                try:
+                    until(queued_jobs)
+                    directories["tui-worker"] = root / "tui-worker"
+                    port = pool.port()
+                    os.write(master, b"a")
+                    screen(master, b"Broker enrollment: open")
+                    os.write(master, b"b")
+                    screen(master, b"Choose a compute pool", second_pool[:12].encode())
+                    # The enrolled worker default is preselected regardless of beacon order.
+                    def choose_primary():
+                        os.write(master, b"\r")
+                        screen(master, b"xchplot2 compute join --pool", first_pool.encode(), b"Enter Back")
+                    choose_primary()
+                    os.write(master, b"s")
+                    screen(master, b"Stopped using pool")
+                    assert not status("authority")["plotting_source"]
+                    os.write(master, b"b")
+                    screen(master, b"Choose a compute pool", first_pool[:12].encode())
+                    choose_primary()
+                    os.write(master, b"s")
+                    screen(master, b"Now using pool")
+                    assert status("authority")["plotting_source"]
+                    os.write(master, b"p")
+                    screen(master, b"Choose the minimum")
+                    os.write(master, b"a")
+                    screen(master, b"Broker enrollment: approve")
+                    directories["tui-plotter"] = root / "tui-plotter"
+                    joining = launch("tui-plotter", "plotting", "add-pool", "--name", "dashboard-plotter", "--broker", broker_address)
+                    screen(master, b"dashboard-plotter")
+                    os.write(master, b"\r")
+                    screen(master, b"Approve this machine?")
+                    os.write(master, b"y")
+                    joining.finish(timeout=15)
+                    os.write(master, b"p")
+                    screen(master, b"Choose the minimum")
+                    os.write(master, b"c")
+                    screen(master, b"Broker enrollment: code")
+                    assert status("authority")["defaults"]["broker_policy"] == "code"
+                    os.write(master, b"a")
+                    dashboard_worker = launch("tui-worker", "join", "--broker", broker_address, "--name", "dashboard-worker",
+                                    "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", "--listen", f"127.0.0.1:{port}", "--discovery", "off")
+                    code = pairing(dashboard_worker, "authority", broker_address, "dashboard-worker", "worker")
+                    screen(master, b"pending compute pairing")
+                    os.write(master, b"a")
+                    screen(master, b"dashboard-worker")
+                    os.write(master, b"\r")
+                    screen(master, b"Enter the pairing code")
+                    os.write(master, code.encode() + b"\r")
+                    pool.wait_listener(dashboard_worker, port)
+                    os.write(master, b"q")
+                    screen(master, b"\x1b[?1049l")
+                    assert dashboard.wait(timeout=180) == 0
+                    output.seek(0)
+                    report, = [r for line in output if line.startswith("{") and "pool_packed_members" in (r := json.loads(line))]
+                    assert report["pool_packed_members"] + report["pool_contribution_members"] >= 2, report
+                    assert report["pool_local_fallbacks"] == report["pool_local_direct_tasks"] == 0, report
+                    path, = destination.glob("*.gplot")
+                    proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+                    assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+                    dashboard_worker.stop()
+                finally:
+                    if dashboard.poll() is None:
+                        dashboard.kill()
+                        dashboard.wait(timeout=15)
+                    os.close(master)
+                    os.close(terminal)
+            run("authority", "configure", "--discovery", "off")
+            print("PASS live dashboard approval, worker delivery and independently verified fill", flush=True)
+        second_broker.stop()
+        run("worker", "resume", "--worker", worker_address)
+
         # Replace one enrolled leaf without changing its stable storage namespace.
         before = live["workers"][0]["identity"]
         request, replacement = root / "renew.request", root / "renew.response"
         run("worker", "renew-request", request)
+        before_failed_export = (directories["authority"] / "credentials.pem").read_bytes()
+        run("authority", "renew-sign", request, root / "missing-export-dir" / "renew.response", code=1)
+        assert (directories["authority"] / "credentials.pem").read_bytes() == before_failed_export
+        assert status("worker", "--worker", worker_address)["workers"][0]["identity"] == before
+        run("authority", "invite", root / "after-export-failure.invite", "--name", "new member")
         run("authority", "renew-sign", request, replacement)
         run("worker", "renew-import", replacement)
         worker.stop()
-        worker = start("worker", *worker_args, "--join", root / "worker.invite", port=worker_port)
+        worker = start("worker", *worker_args, root / "worker.invite", port=worker_port)
         renewed = until(lambda: (value if (value := status("worker", "--worker", worker_address))["workers"] else None))
         assert renewed["workers"][0]["node_id"] == worker_node
         assert renewed["workers"][0]["identity"] != before
-        # A second service for the renewed stable identity cannot offer capacity.
-        result = subprocess.run(command("worker", "worker", "--listen", f"127.0.0.1:{pool.port()}"),
-                                capture_output=True, text=True, encoding="utf-8", timeout=15)
-        assert result.returncode != 0 and "already offers" in result.stderr, result
+        # Repeating the same foreground selection keeps the original worker instance.
+        result = run("worker", *worker_args, root / "worker.invite")
+        assert "Already lending" in result.stdout and worker.process.poll() is None, result
+        assert status("worker", "--worker", worker_address)["workers"][0]["instance"] == renewed["workers"][0]["instance"]
         run("authority", "revoke", worker_node)
         policy = root / "policy"
         run("authority", "policy-export", policy)
@@ -243,13 +1469,37 @@ def check(binary, root, service_manager=False):
             ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
             assert task.findtext("t:Actions/t:Exec/t:Command", namespaces=ns) == str(binary)
             arguments = task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns)
-            assert "compute worker --directory" in arguments and str(directories["authority"]) in arguments
+            ordinary = str(directories["authority"])
+            verbatim = "\\\\?\\UNC\\" + ordinary[2:] if ordinary.startswith("\\\\") else "\\\\?\\" + ordinary
+            assert arguments in {f'compute service run --directory "{path}" --config NUL'
+                                 for path in (ordinary, verbatim)}, arguments
             assert task.findtext("t:Principals/t:Principal/t:LogonType", namespaces=ns) == "InteractiveToken"
             assert task.findtext("t:Principals/t:Principal/t:RunLevel", namespaces=ns) == "LeastPrivilege"
             assert task.findtext("t:Settings/t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
             assert 1 <= int(task.findtext("t:Settings/t:RestartOnFailure/t:Count", namespaces=ns)) <= 255
+            directories["verbatim-authority"] = Path(verbatim)
+            original = run("authority", "service", "print", "--role", "broker").stdout
+            extended = run("verbatim-authority", "service", "print", "--role", "broker").stdout
+            assert ET.fromstring(extended).findtext(".//{*}Arguments") == ET.fromstring(original).findtext(".//{*}Arguments")
+            # Let TemporaryDirectory remove the deep tree even with Win32 long paths disabled.
+            parent = str(root)
+            if not parent.startswith("\\\\?\\"):
+                parent = "\\\\?\\UNC\\" + parent[2:] if parent.startswith("\\\\") else "\\\\?\\" + parent
+            with tempfile.TemporaryDirectory(dir=parent) as temporary:
+                ordinary = "\\\\" + temporary[8:] if temporary.startswith("\\\\?\\UNC\\") else temporary[4:]
+                segment = "service é & 東京 " * 9 + "pool"
+                suffix = Path(segment) / segment
+                enrollment = Path(ordinary) / suffix
+                assert len(str(enrollment).encode("utf-16-le")) // 2 > 260
+                directories["long-service"] = enrollment
+                run("long-service", "create", "--no-start", "--discovery", "off")
+                task = ET.fromstring(run("long-service", "service", "print").stdout.encode("utf-8"))
+                arguments = task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns)
+                assert arguments in {f'compute service run --directory "{path}" --config NUL'
+                                     for path in (enrollment, Path(temporary) / suffix)}, arguments
             print("PASS Windows task XML, Unicode executable/membership arguments and user context", flush=True)
             if service_manager:
+                first_service_starts()
                 managed_service()
                 broker.stop()
                 try:
@@ -262,20 +1512,53 @@ def check(binary, root, service_manager=False):
                 print("PASS native broker service restart and authenticated reconnect", flush=True)
             return
 
-        # Exercise real publication/removal and exact manager argv without changing
-        # the invoking user's systemd state. A generated unit is also printable.
+        # Start the exact generated ExecStart, coalesce repeated starts, and
+        # keep all units and processes owned by this test.
         environment = dict(os.environ)
         environment["XDG_CONFIG_HOME"] = str(root / "user config with % and $ characters")
         fake = root / "manager-bin"
         fake.mkdir()
         calls = root / "manager.jsonl"
         manager = fake / "systemctl"
-        manager.write_text("#!" + sys.executable + "\nimport json, sys\nfrom pathlib import Path\n"
-                           f"with Path({str(calls)!r}).open('a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        managed = {}
+
+        class ManagerRequest(socketserver.StreamRequestHandler):
+            def handle(self):
+                arguments, mode = json.loads(self.rfile.readline())
+                with calls.open("a") as output:
+                    output.write(json.dumps(arguments) + "\n")
+                action, *units = [arg for arg in arguments if not arg.startswith("--")]
+                result = 0
+                if units:
+                    unit, = units
+                    child = managed.get(unit)
+                    if action in ("stop", "disable", "restart") and child:
+                        child.stop()
+                    if action == "is-active" and (not child or child.process.poll() is not None):
+                        result = 3
+                    if action in ("start", "restart") or (action == "enable" and "--now" in arguments):
+                        if mode == "fail":
+                            result = 1
+                        elif mode != "delay" and (not child or child.process.poll() is not None):
+                            path = Path(environment["XDG_CONFIG_HOME"]) / "systemd/user" / unit
+                            start = next(line.removeprefix("ExecStart=") for line in path.read_text().splitlines()
+                                         if line.startswith("ExecStart="))
+                            args = [arg.replace("%%", "%").replace("$$", "$") for arg in shlex.split(start)]
+                            process = pool.Process(args, root / f"{unit}-{len(services)}.log", extra_env=environment)
+                            services.append(process)
+                            managed[unit] = process
+                self.wfile.write(str(result).encode())
+
+        manager_server = socketserver.TCPServer(("127.0.0.1", 0), ManagerRequest)
+        threading.Thread(target=manager_server.serve_forever, daemon=True).start()
+        manager.write_text("#!" + sys.executable + "\nimport json, os, socket, sys\n"
+                           f"with socket.create_connection({manager_server.server_address!r}) as client:\n"
+                           "    client.sendall((json.dumps([sys.argv[1:], os.getenv('SERVICE_START')]) + '\\n').encode())\n"
+                           "    sys.exit(int(client.recv(64)))\n")
         manager.chmod(0o700)
         environment["PATH"] = str(fake) + os.pathsep + environment["PATH"]
         printed = run("authority", "service", "print", env=environment).stdout
-        assert "Type=exec" in printed and "Restart=on-failure" in printed and " compute worker " in printed
+        assert "Type=exec" in printed and "Restart=on-failure" in printed and " compute service run " in printed
         assert run("authority", "service", "print", "-q", env=environment).stdout == printed
         assert run("authority", "service", "print", env=environment, config=config).stdout == printed
         assert not calls.exists()
@@ -301,45 +1584,180 @@ def check(binary, root, service_manager=False):
         run("authority", "service", "install", env=environment, code=1)
         assert units[0].read_text() == "[Service]\nExecStart=/bin/true\n"
         print("PASS generated user service, exact manager actions and unrelated-unit preservation", flush=True)
-        run("setup-plotter", "setup", "--cpus", 2, env=environment)
+        lender = start("open-worker", "join", "--listen", f"127.0.0.1:{open_worker_port}", "--offer-backend", "cpu",
+                       "--offer-cpus", 1, "--offer-ram", "512M", port=open_worker_port)
+        try:
+            previous = until(registered_instance)
+            profile = directories["open-worker"] / "profile"
+            saved = profile.read_bytes()
+            run("open-worker", "join", "--background", env=dict(environment, SERVICE_START="fail"), code=1)
+            assert profile.read_bytes() == saved
+            assert until(lambda: (instance := registered_instance()) and instance != previous)
+            assert lender.process.poll() is None
+            port = pool.port()
+            endpoint = f"127.0.0.1:{port}"
+            for occupied in (True, False):
+                previous = registered_instance()
+                offset = len(calls.read_text().splitlines())
+                join = launch("open-worker", "join", "--background", "--listen", endpoint,
+                              env=dict(environment, SERVICE_START="delay"))
+                until(lambda: any("enable" in json.loads(line) for line in calls.read_text().splitlines()[offset:]))
+                if occupied:
+                    # The manager accepted the command. Another process takes
+                    # the port before it starts the service's executable.
+                    with socket.socket() as competitor:
+                        competitor.bind(("127.0.0.1", port))
+                        competitor.listen()
+                        child = launch("open-worker", "service", "run")
+                        assert "cannot bind" in child.finish(code=1)
+                        detail = join.finish(code=1)
+                        assert "failed during startup" in detail and endpoint in detail and "choose an available port" in detail
+                    assert profile.read_bytes() == saved and lender.process.poll() is None
+                    assert until(lambda: (instance := registered_instance()) and instance != previous)
+                else:
+                    child = launch("open-worker", "service", "run")
+                    join.finish()
+                    lender.finish()
+                    assert status("open-worker", "--worker", endpoint)["worker_lifetime"] == "background"
+                    run("open-worker", "leave", env=environment)
+                    child.finish()
+        finally:
+            lender.stop()
+        run("setup-plotter", "configure", "--offer-cpus", 2, env=environment)
         assert status("setup-plotter")["defaults"]["broker"] == "auto"
         assert not list(units[0].parent.glob("*-broker-*.service"))
-        directories["setup-broker"] = root / "setup-broker"
-        run("setup-broker", "setup", "--broker-port", 23456, "--worker-port", 23457, env=environment)
-        plotter = status("setup-broker")
-        assert plotter["defaults"]["broker"] == "127.0.0.1:23456"
-        assert plotter["defaults"]["broker_port"] == 23456 and plotter["defaults"]["worker_port"] == 23457
-        broker_units = [path for path in units[0].parent.glob("*.service") if "-broker-" in path.name]
-        assert len(broker_units) == 1 and " compute broker " in broker_units[0].read_text()
-        run("setup-broker", "configure", "--broker-port", 23458)
-        assert status("setup-broker")["defaults"]["broker"] == "127.0.0.1:23458"
-        run("setup-broker", "service", "remove", "--role", "broker", env=environment)
-        assert not broker_units[0].exists()
+        first_service_starts(environment)
+        directories["legacy-broker"] = root / "legacy-broker"
+        port = pool.port()
+        run("legacy-broker", "create", "--no-start", "--broker-port", port, "--discovery", "off", "--interface", "lo")
+        node = status("legacy-broker")["node_id"]
+        unit = units[0].parent / f"xchplot2-compute-broker-{node}.service"
+        printed = run("legacy-broker", "service", "print", "--role", "broker", env=environment).stdout
+        unit.write_text(printed.replace("compute broker --service", "compute broker"))
+        run("legacy-broker", "service", "start", "--role", "broker", env=environment)
+        assert status("legacy-broker", "--broker", f"127.0.0.1:{port}")["brokers"][0]["authenticated"]
+        run("legacy-broker", "service", "restart", "--role", "broker", env=environment)
+        run("legacy-broker", "service", "stop", "--role", "broker", env=environment)
+        # Start the original definition at login, outside a CLI startup request.
+        subprocess.run([manager, "--user", "--no-pager", "start", unit.name], check=True, env=environment)
+        previous = managed[unit.name]
+        pool.wait_listener(previous, port)
+        run("legacy-broker", "create", env=environment)
+        run("legacy-broker", "service", "start", "--role", "broker", env=environment)
+        assert managed[unit.name] is previous and previous.process.poll() is None
+        run("legacy-broker", "service", "stop", "--role", "broker", env=environment)
+        # The manager accepts the new definition. A foreground broker takes
+        # the port before the first marked service process starts.
+        offset = len(calls.read_text().splitlines())
+        create = launch("legacy-broker", "create", env=dict(environment, SERVICE_START="delay"))
+        until(lambda: any("enable" in json.loads(line) for line in calls.read_text().splitlines()[offset:]))
+        foreground_broker = start("legacy-broker", "broker", port=port)
+        try:
+            assert create.process.poll() is None, create.log.read_text()
+            subprocess.run([manager, "--user", "--no-pager", "start", unit.name], check=True, env=environment)
+            failed = create.finish(code=1)
+            assert f"[::]:{port}" in failed and "compute create --directory" in failed and "On a worker" not in failed
+        finally:
+            foreground_broker.stop()
+            run("legacy-broker", "service", "remove", "--role", "broker", env=environment)
+        print("PASS installed legacy broker startup, login reuse and foreground broker isolation", flush=True)
         directories["setup-worker"] = root / "setup-worker"
         invitation = root / "setup-worker.invite"
         run("authority", "invite", invitation, "--name", "setup-worker")
-        run("setup-worker", "setup", invitation, "--backend", "cpu", "--cpus", 1, "--host-bytes", "512M",
-            "--discovery", "off", env=environment)
-        helper = status("setup-worker")
+        run("setup-worker", "join", "--background", invitation, "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M",
+            "--max-brokers", 5, "--discovery", "off", env=environment)
+        initial_worker = status("setup-worker")
+        assert initial_worker["defaults"]["worker_port"] == 18445
+        assert initial_worker["defaults"]["max_brokers"] == created["defaults"]["max_brokers"]
         previous_calls = len(calls.read_text().splitlines())
-        run("setup-worker", "setup", invitation, "--cpus", 1, env=environment)
+        offer_config = root / "offer.toml"
+        offer_config.write_text("[compute.join]\noffer-cpus=4\n", encoding="utf-8")
+        run("setup-worker", "join", "--background", invitation, "--offer-cpus", 1, env=environment, config=offer_config)
         repeated = [json.loads(line) for line in calls.read_text().splitlines()[previous_calls:]]
-        assert not any("restart" in action for action in repeated)
+        assert not any("stop" in action or "restart" in action for action in repeated)
         previous_calls = len(calls.read_text().splitlines())
-        rejected = run("setup-worker", "setup", root / "worker.invite", env=environment, code=1)
+        profile = (directories["setup-worker"] / "profile").read_bytes()
+        for option, value in (("--generation-threads", 2), ("--max-frame-bytes", 1), ("--max-task-bytes", 256),
+                              ("--max-batch-members", 0), ("--tls-timeout-ms", 0), ("--tls-timeout-ms", 3600001),
+                              ("--offer-ram", "1M"), ("--max-brokers", 0)):
+            run("setup-worker", "join", "--background", option, value, env=environment, code=1)
+            assert (directories["setup-worker"] / "profile").read_bytes() == profile
+            assert len(calls.read_text().splitlines()) == previous_calls
+        rejected = run("setup-worker", "join", "--background", root / "worker.invite", env=environment, code=1)
         assert "differs from this machine" in rejected.stderr and len(calls.read_text().splitlines()) == previous_calls
-        assert status("setup-worker")["node_id"] == helper["node_id"]
-        run("setup-worker", "setup", "--cpus", 2, "--worker-port", 0, env=environment)
-        assert status("setup-worker")["node_id"] == helper["node_id"]
+        assert status("setup-worker")["node_id"] == initial_worker["node_id"]
+        run("setup-worker", "join", "--background", "--offer-cpus", 2, "--worker-port", 0, env=environment)
+        assert status("setup-worker")["node_id"] == initial_worker["node_id"]
         assert status("setup-worker")["defaults"]["worker_port"] == 0
-        helper_units = [path for path in units[0].parent.glob("*.service") if path != units[0]]
-        assert len(helper_units) == 1
+        worker_units = [path for path in units[0].parent.glob("*.service") if path != units[0]]
+        assert len(worker_units) == 1
         setup_calls = [json.loads(line) for line in calls.read_text().splitlines()]
-        assert ["--user", "--no-pager", "enable", "--now", helper_units[0].name] in setup_calls
-        assert ["--user", "--no-pager", "restart", helper_units[0].name] in setup_calls
+        assert ["--user", "--no-pager", "enable", "--now", worker_units[0].name] in setup_calls
+        assert ["--user", "--no-pager", "stop", worker_units[0].name] in setup_calls
+        second_invitation = root / "setup-second.invite"
+        run("second", "invite", second_invitation, "--name", "setup-worker")
+        run("setup-worker", "plotting", "add-pool", "--invitation", second_invitation)
+        run("setup-worker", "configure", "--pool", second_pool, "--broker", second_address)
+        offline = json.loads(run("setup-worker", "discover", "--json").stdout)["pools"]
+        assert {p["pool_id"] for p in offline} == {first_pool, second_pool}
+        assert all(p["enrolled"] and p["selectable"] and not p["advertised"] for p in offline)
+        assert [p["pool_id"] for p in offline if p["worker_default"]] == [first_pool]
+        assert [p["pool_id"] for p in offline if p["plotting_source"]] == [second_pool]
+        calls_before = len(calls.read_text().splitlines())
+        run("setup-worker", "join", "--background", "--pool", second_pool, "--offer-cpus", 1, env=environment)
+        switched = status("setup-worker")
+        assert switched["worker_pool_id"] == second_pool and switched["node_id"] == initial_worker["node_id"]
+        assert switched["defaults"]["cpus"] == switched["defaults"]["host_bytes"] == 0
+        original_route = switched["defaults"]["broker"]
+        run("setup-worker", "configure", "--broker", "auto", "--offer-slots", 2, "--offer-cpus", 1, "--offer-ram", "512M")
+        assert status("setup-worker", "--pool", first_pool)["defaults"]["broker"] == original_route
+        assert status("setup-worker", "--pool", second_pool)["defaults"]["broker"] == "auto"
+        run("setup-worker", "configure", "--pool", second_pool[:12], "--broker", second_address)
+        run("setup-worker", "join", "--background", "--pool", second_pool, env=environment)
+        changes = [json.loads(line) for line in calls.read_text().splitlines()[calls_before:]]
+        assert changes.count(["--user", "--no-pager", "stop", worker_units[0].name]) == 1
+        assert set(units[0].parent.glob("*.service")) == {units[0], worker_units[0]}
+        test_port = pool.port()
+        address = f"127.0.0.1:{test_port}"
+        selected = launch("setup-worker", "join", "--listen", address, "--offer-ram", "2G", "--offer-cpus", 3,
+                          "--offer-slots", 0, env=environment)
+        try:
+            # A replacement reserves its port before the previous worker has
+            # finished. The new executor announces readiness after the handoff.
+            until(lambda: f"Worker listening on port {test_port}:" in selected.log.read_text(encoding="utf-8"))
+            own = status("setup-worker", "--worker", address)
+            worker = own["workers"][0]
+            assert own["pool_id"] == worker["pool_id"] == second_pool and worker["broker_limit"] == 5, own
+            # The enrolled limits cap the CLI offer. CPU and RAM available for
+            # new tasks can fall further while other software uses the machine.
+            partition = worker["hardware"]["partition"]
+            assert (partition["cpus"], partition["slots"], partition["host_bytes"]) == (1, 2, 512 << 20), worker
+            assert all(0 <= worker["capacity"][resource] <= partition[resource] for resource in ("cpus", "slots", "host_bytes")), worker
+            paused = json.loads(run("setup-worker", "pause", "--worker", address, "--json").stdout)["workers"][0]
+            assert (paused["admission"], paused["hold_reason"]) == ("paused", "operator-control"), paused
+            resumed = json.loads(run("setup-worker", "resume", "--worker", address, "--pool", second_pool[:12], "--json").stdout)["workers"][0]
+            assert "not lending to that pool" in run("setup-worker", "leave", "--pool", first_pool).stdout
+            for observation in (resumed, status("setup-worker", "--worker", address)["workers"][0]):
+                assert observation["pool_id"] == second_pool
+                check_lending_admission(observation)
+        finally:
+            selected.stop()
+        run("setup-worker", "join", "--background", "--pool", first_pool[:12], env=environment)
+        assert status("setup-worker")["worker_pool_id"] == first_pool
         run("setup-worker", "service", "remove", env=environment)
-        assert not helper_units[0].exists()
-        print("PASS combined helper enrollment, configuration, service startup and idempotent setup", flush=True)
+        assert not worker_units[0].exists()
+        directories["background"] = root / "background"
+        setup = launch("background", "join", "--background", "--join-policy", "code", "--name", "background", "--broker", broker_address,
+                       "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", env=environment)
+        code = pairing(setup, "authority", broker_address, "background", "worker")
+        run("authority", "approve", code, "--broker", broker_address)
+        setup.finish()
+        saved = status("background")
+        assert saved["defaults"]["cpus"] == saved["defaults"]["host_bytes"] == 0 and saved["worker_lifetime"] == "background"
+        unit, = [path for path in units[0].parent.glob("*.service") if path != units[0]]
+        assert ["--user", "--no-pager", "enable", "--now", unit.name] in [json.loads(line) for line in calls.read_text().splitlines()]
+        run("background", "service", "remove", env=environment)
+        print("PASS combined worker enrollment, configuration, service startup and idempotent setup", flush=True)
         if service_manager:
             managed_service()
     except Exception:
@@ -360,6 +1778,9 @@ def check(binary, root, service_manager=False):
                 print(f"Cannot inspect {name} compute state after failure:", error, file=sys.stderr, flush=True)
         raise
     finally:
+        if manager_server:
+            manager_server.shutdown()
+            manager_server.server_close()
         for service in reversed(services):
             service.stop()
 

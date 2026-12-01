@@ -75,7 +75,7 @@ jobs:
           args=(-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON)
           case "$GPU_BACKEND" in
             cuda) args+=(-DXCHPLOT2_BUILD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native) ;;
-            hip|level_zero) args+=(-DXCHPLOT2_BUILD_CUDA=OFF -DACPP_TARGETS=generic) ;;
+            hip|level_zero|opencl) args+=(-DXCHPLOT2_BUILD_CUDA=OFF -DACPP_TARGETS=generic) ;;
             *) echo "Unsupported GPU backend: $GPU_BACKEND" >&2; exit 1 ;;
           esac
           cmake -S . -B "$BUILD_DIR" "${args[@]}" 2>&1 | tee "$LOG_DIR/configure.log"

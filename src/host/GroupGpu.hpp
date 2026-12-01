@@ -75,14 +75,20 @@ private:
 };
 } // namespace detail
 
+inline bool valid_gpu_tier(std::string_view tier)
+{
+    return tier == "auto" || tier == "pool" || tier == "plain" || tier == "compact" ||
+        tier == "minimal" || tier == "tiny" || tier == "pinned";
+}
 struct GpuProducerOptions
 {
-    int device_id = 0;
+    int device_id = -1; // Automatic GPU unless an ordinal was selected.
     // Explicit resource offer. Zero preserves ordinary free-VRAM admission.
     uint64_t max_vram_bytes = 0;
     // Application host compute allowance. Runtime/driver threads are outside
     // this cap; zero preserves the ordinary producer's host merge policy.
     unsigned host_threads = 0;
+    std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
     std::string tier = "auto";
     bool profile = false;
     // Internal opt-in from the growth command's generation-overlap policy.

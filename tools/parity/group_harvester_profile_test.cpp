@@ -35,18 +35,98 @@ void memory_bound_tests()
     struct Remove { fs::path path; ~Remove() { std::error_code error; fs::remove_all(path, error); } } remove{root};
     write(root / "memory.max", "1024"); write(root / "memory.current", "256");
     write(root / "child" / "memory.max", "768"); write(root / "child" / "memory.current", "512");
-    profile_detail::HostMemoryBound bound{4096, 4096};
-    profile_detail::tighten_memory_bound(bound, root / "child" / "leaf", root);
+    auto const mounts = "20 10 0:28 /slice " + root.string() + " rw - cgroup2 cgroup rw\n";
+    auto const legacy = "21 10 0:29 /slice " + root.string() + " rw - cgroup cgroup rw,memory,cpu,cpuacct\n";
+    auto visit = [&](std::string controller, bool unified, auto observer) {
+        std::istringstream memberships(unified ? "0::/slice/child/leaf" : "5:cpu,cpuacct,memory:/slice/child/leaf");
+        std::istringstream filesystems(unified ? mounts : legacy);
+        profile_detail::visit_cgroup_ancestors(controller, memberships, filesystems, observer);
+    };
+    auto memory = [&](bool unified = true, uint64_t host_available = 4096) {
+        profile_detail::HostMemoryBound result{4096, host_available};
+        visit("memory", unified, [&](auto const& path, bool current) { profile_detail::tighten_memory_bound(result, path, current); });
+        return result;
+    };
+    auto bound = memory();
     check(bound.capacity == 768 && bound.available == 768 - 512, "ancestor cgroup limits did not bound effective free memory");
+    write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 64\nfile_writeback 32\nshmem 500\nunevictable 125\n");
+    check(memory().available == 544 && memory(true, 300).available == 300, "clean cache credit escaped the cgroup or host bounds");
+    write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 1024\nfile_writeback 32\n");
+    check(memory().available == 256, "dirty cache increased the memory offer");
+    write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 0\n");
+    check(memory().available == 256, "incomplete cache counters increased the memory offer");
     write(root / "child" / "memory.max", "max");
-    bound = {4096, 4096}; profile_detail::tighten_memory_bound(bound, root / "child" / "leaf", root);
+    bound = memory();
     check(bound.capacity == 1024 && bound.available == 1024 - 256, "unlimited child hid an inherited cgroup limit");
+    write(root / "memory.stat", "inactive_file 1024\nfile_dirty 0\nfile_writeback 0\n");
+    check(memory().available == 1024, "cache credit exceeded charged memory");
     fs::remove(root / "memory.current");
-    bound = {4096, 4096}; profile_detail::tighten_memory_bound(bound, root / "child", root);
+    bound = memory();
     check(bound.capacity == 1024 && !bound.available, "unobservable cgroup usage granted host headroom");
     write(root / "memory.limit_in_bytes", "512"); write(root / "memory.usage_in_bytes", "128");
-    bound = {4096, 4096}; profile_detail::tighten_memory_bound(bound, root / "child", root, false);
+    bound = memory(false);
     check(bound.capacity == 512 && bound.available == 512 - 128, "legacy memory-controller limit was ignored");
+    write(root / "memory.stat", "inactive_file 25\ndirty 10\nwriteback 5\ntotal_inactive_file 96\ntotal_dirty 32\ntotal_writeback 8\n");
+    check(memory(false).available == 440, "hierarchical v1 charges used local cache statistics");
+    write(root / "memory.use_hierarchy", "0");
+    check(memory(false).available == 394, "local v1 charges used hierarchical cache statistics");
+
+    auto cpus = [&](unsigned inherited, bool unified = true) {
+        visit("cpu", unified, [&](auto const& path, bool current) { inherited = profile_detail::cgroup_cpu_lanes(path, current, inherited); });
+        return inherited;
+    };
+    write(root / "cpu.max", "250000 100000"); write(root / "child/cpu.max", "max 100000");
+    check(cpus(24) == 2 && cpus(1) == 1, "CPU bandwidth must bound the inherited affinity");
+    write(root / "child/cpu.max", "5000 10000");
+    check(cpus(24) == 1 && cpus(0) == 0, "a fractional CPU must grant one lane within the inherited affinity");
+    write(root / "cpu.cfs_quota_us", "300000"); write(root / "cpu.cfs_period_us", "100000");
+    write(root / "child/cpu.cfs_quota_us", "-1"); write(root / "child/cpu.cfs_period_us", "100000");
+    check(cpus(8, false) == 3, "an unlimited v1 child hid its parent CPU quota");
+    write(root / "cpu.cfs_period_us", "0");
+    check(cpus(8, false) == 8, "an invalid quota period changed CPU capacity");
+    profile_detail::CgroupCpuWindow cpu;
+    auto const start = std::chrono::steady_clock::now();
+    auto observe = [&](int ms, unsigned quota, uint64_t used, std::optional<uint64_t> own, unsigned active) {
+        cpu.observe(start + std::chrono::milliseconds(ms), {quota, 100000}, {used, {}}, own, own, active);
+    };
+    observe(0, 100000, 0, {}, 0);
+    observe(100, 100000, 100000000, {}, 0);
+    check(!cpu.lanes && cpu.busy_permille == 1000, "another process consuming the quota left an available CPU");
+    observe(200, 100000, 101000000, {}, 0);
+    check(cpu.lanes == 1 && cpu.busy_permille == 10, "service overhead hid an idle CPU");
+    observe(300, 200000, 102000000, 0, 1);
+    check(!cpu.lanes, "new quota reused usage from a different limit");
+    observe(400, 200000, 302000000, 100000000, 1);
+    check(cpu.lanes == 1 && cpu.busy_permille == 500, "active worker CPU credit concealed competing work");
+    observe(500, 50000, 302000000, {}, 0);
+    observe(600, 50000, 302000000, {}, 0);
+    check(cpu.lanes == 1, "idle fractional quota lost its one throttled lane");
+    observe(700, 50000, 352000000, {}, 0);
+    check(!cpu.lanes, "saturated fractional quota granted another lane");
+    write(root / "cpu.stat", "usage_usec 1000\nnr_periods 10\nnr_throttled 2\n");
+    check(profile_detail::cgroup_cpu_counters(root, true).usage_ns == 1000000, "v2 CPU usage units changed");
+    write(root / "cpuacct.usage", "12345");
+    write(root / "cpu.stat", "nr_periods 10\nnr_throttled 2\nthrottled_time 15\n");
+    auto const counters = profile_detail::cgroup_cpu_counters(root, false);
+    check(counters.usage_ns == 12345 && counters.throttled_periods == 2, "v1 CPU accounting counters were lost");
+    profile_detail::CgroupCpuWindow separate_accounting;
+    auto sample_throttling = [&](int ms, uint64_t throttled) {
+        separate_accounting.observe(start + std::chrono::milliseconds(ms), {200000, 100000},
+            {{}, throttled}, {}, {}, 0);
+    };
+    sample_throttling(0, 2);
+    sample_throttling(100, 2);
+    check(separate_accounting.lanes == 1 && separate_accounting.busy_permille == 1000,
+        "an unthrottled v1 group without usage accounting may probe one lane but cannot establish idle");
+    sample_throttling(200, 3);
+    check(!separate_accounting.lanes, "a throttled v1 group without usage accounting offered CPU");
+    // A subtree bind may retain its host root while membership names a path
+    // in the cgroup namespace. Only the mount containing this thread applies.
+    write(root / "child/cgroup.threads", std::to_string(::syscall(SYS_gettid)));
+    std::istringstream members("0::/child"), mounted(mounts + "22 10 0:28 /other " + (root / "elsewhere").string() + " rw - cgroup2 cgroup rw\n");
+    std::vector<fs::path> visited;
+    profile_detail::visit_cgroup_ancestors("cpu", members, mounted, [&](auto const& path, bool) { visited.push_back(path); });
+    check(visited == std::vector<fs::path>{root / "child", root}, "namespace-relative membership matched the wrong subtree");
     check(profile_detail::cgroup_mount_path("/memory\\040limit\\134name") == "/memory limit\\name", "escaped cgroup mount path changed identity");
 #endif
 }
@@ -82,7 +162,7 @@ void json_tests()
     partial.config.reader = FarmingReader::cached; partial.config.index_cache_bytes = 4096;
     partial.config.cpu_work_weight = 0.125L; partial.config.io_work_weight = 2.5L;
     partial.config.filter_bits = 7; partial.config.future_filter_bits = 6;
-    partial.config.group_members_override = 100; partial.config.fixed_meta = true; partial.config.meta_group_override = 9;
+    partial.config.group_members_override = 100; partial.config.fixed_collection = true; partial.config.collection_override = 9;
     partial.config.k = 18; partial.config.strength = 3;
     partial.captured_at = "2026-11-03T19:00:00Z"; partial.chia_version = "development";
     partial.host_name = "final-harvester";
@@ -90,7 +170,7 @@ void json_tests()
     std::ostringstream out; write_farming_profile_json(out, partial);
     auto copied = profile("{\"farming_plan\":true,\"farming_profile\":" + out.str() + ",\"destinations\":[]}");
     auto expected = partial.config; expected.k = FarmingConfig{}.k; expected.strength = FarmingConfig{}.strength;
-    expected.group_members_override = 0; expected.fixed_meta = false; expected.meta_group_override = 0;
+    expected.group_members_override = 0; expected.fixed_collection = false; expected.collection_override = 0;
     check(copied.config == expected && copied.assumptions == partial.assumptions && copied.captured_at == partial.captured_at && copied.host_name == partial.host_name,
         "portable profile lost harvester inputs or imported plot assignments");
     check(out.str().find("\"k\"") == out.str().npos && out.str().find("group_members") == out.str().npos,
@@ -99,11 +179,11 @@ void json_tests()
     native.assumptions.push_back("truncated-\xe2\x82 surrogate-\xed\xa0\x80");
     std::ostringstream escaped; write_farming_profile_json(escaped, native);
     auto imported = profile(escaped.str());
-    check(imported.host_name == "native-byte-\xc3\xbf" &&
-        imported.assumptions[0] == partial.assumptions[0] &&
-        imported.assumptions.back() == "truncated-\xc3\xa2\xc2\x82 surrogate-\xc3\xad\xc2\xa0\xc2\x80" &&
-        escaped.str().find("native-byte-\\u00ff") != std::string::npos,
-        "native text bytes did not produce a valid, importable JSON profile");
+    check(imported.host_name == native.host_name && imported.assumptions == native.assumptions &&
+        escaped.str().find(R"("host_name":{"bytes_hex":"6e61746976652d627974652dff"})") != std::string::npos,
+        "native text bytes did not round-trip through a portable profile");
+    check(profile_detail::JsonReader(R"({"bytes_hex":"ff"})").read().kind == profile_detail::Json::object,
+        "external RPC JSON was interpreted as xchplot2 native text");
     for (auto const& bad : std::vector<std::string>{
         "", "{", prefix, prefix + ",}", prefix + ",\"lookup_workers\":1,\"lookup_workers\":2}",
         prefix + ",\"lookup_workers\":01}", prefix + ",\"lookup_workers\":-1}",
@@ -112,6 +192,9 @@ void json_tests()
         prefix + ",\"reader\":\"future-reader\"}", prefix + ",\"memory_bytes\":0}",
         prefix + ",\"deadline_seconds\":1e9999}", prefix + ",\"deadline_seconds\":-2}",
         prefix + ",\"source\":\"\\ud800\"}", prefix + ",\"source\":\"\\udc00\"}",
+        prefix + R"(,"source":"caf\xE9"})", prefix + R"(,"source":"\U0001F331"})",
+        prefix + R"(,"source":{"bytes_hex":"f"}})", prefix + R"(,"source":{"bytes_hex":"fg"}})",
+        prefix + R"(,"source":{"bytes_hex":"c3bf"}})", prefix + R"(,"source":{"bytes_hex":1}})",
         prefix + ",\"source\":\"\xc0\xaf\"}", prefix + ",\"source\":\"\xed\xa0\x80\"}",
         prefix + ",\"unknown\":{\"duplicate\":1,\"duplicate\":2}}", prefix + ",\"inventory_available\":true}", prefix + "} trailing",
         "{\"schema_version\":2,\"model\":\"group-farming-3\"}",
@@ -134,6 +217,20 @@ void compute_settings_tests()
 {
     using namespace pos2gpu;
     GroupOptions original;
+#ifndef _WIN32
+    auto const root = fs::temp_directory_path() / ("xchplot2-compute-path-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root / "physical" / "child");
+    struct Remove { fs::path path; ~Remove() { std::error_code error; fs::remove_all(path, error); } } remove{root};
+    fs::create_directory_symlink(root / "physical" / "child", root / "alias");
+    fs::create_directory_symlink(root / "physical" / "child", root / "physical" / "config");
+    for (auto key : {"--compute-directory", "--compute-ca", "--compute-cert", "--compute-key"})
+    {
+        GroupOptions nested;
+        set_group_compute_setting(nested, key, (root / "alias" / ".." / "config").string());
+        check(nested.compute_settings.at(key) == (root / "physical" / "config").string(),
+            "saved compute path changed its physical parent or followed the final name");
+    }
+#endif
     auto const directory = fs::absolute(utf8_path("compute \xc3\xa9 ' pool")).u8string();
     std::string const path(reinterpret_cast<char const*>(directory.data()), directory.size());
     for (auto const& [key, value] : std::vector<std::pair<std::string, std::string>>{
@@ -152,6 +249,11 @@ void compute_settings_tests()
         resumed.pool_timeout_ms == 120000 && resumed.pool_socket_timeout_ms == 2000,
         "local profile continuation lost compute selection");
     check(!apply_group_compute_settings(resumed, document), "unchanged local settings were reapplied");
+    GroupOptions older;
+    apply_group_compute_settings(older, profile_detail::JsonReader(
+        R"({"compute_settings":{"schema":1,"options":{"--compute-offer-ram":"1048576"}}})").read());
+    check(older.pool_offer_ram == 1048576 && older.compute_settings.contains("--offer-ram"),
+        "an existing profile lost its local RAM ceiling");
     GroupOptions override;
     set_group_compute_setting(override, "--compute-local", "on"); set_group_compute_setting(override, "--compute-codec-ram", "auto");
     apply_group_compute_settings(override, document);
@@ -255,6 +357,19 @@ void process_tests(fs::path const& executable)
     check(detected.inventory_available && detected.inventory_v1_files == 1 && detected.inventory_v2_files == 2 &&
         detected.inventory_v2_members == 32 && detected.inventory_failed_files == 1 && detected.inventory_no_key_files == 1,
         "actual subprocess RPC inventory was not counted");
+    std::string const id(64, 'a');
+    auto const current = "{\"success\":true,\"plots\":[{\"size\":32,\"plot_id\":\"" + id +
+        "\",\"compression_level\":0,\"group_plot_id\":null,\"strength\":null,\"group_size\":null,\"meta_group\":null},"
+        "{\"size\":null,\"plot_id\":null,\"compression_level\":null,\"group_plot_id\":\"0x" + id +
+        "\",\"strength\":2,\"group_size\":25,\"meta_group\":3}],\"failed_to_open_filenames\":[\"private/path\"],\"not_found_filenames\":[\"no-key\"]}";
+    write(root / "rpc.json", current); detected = detect_farming_profile(options);
+    check(detected.inventory_available && detected.inventory_v1_files == 1 && detected.inventory_v2_files == 1 &&
+        detected.inventory_v2_members == 25 && detected.inventory_failed_files == 1 && detected.inventory_no_key_files == 1,
+        "current Chia snapshot lost a loaded file or counted its V2 members as separate files");
+    auto conflict = current; conflict.replace(conflict.find("\"size\":null"), 11, "\"size\":130");
+    write(root / "rpc.json", conflict);
+    check(!detect_farming_profile(options).inventory_available, "conflicting explicit Chia registry fields supplied a partial count");
+    write(root / "rpc.json", current);
     check(detected.config.lookup_workers == 30 && detected.config.reader == FarmingReader::stateless &&
         detected.config.memory_bytes == FarmingConfig{}.memory_bytes && !detected.captured_at.empty() &&
         detected.chia_version == "fixture-development" && !detected.host_name.empty(), "detection confused observed and assumed inputs");

@@ -2,9 +2,7 @@
 // (entry points) and SortDistributedPeer.cpp (peer-path scatter kernels).
 //
 // Phase 2.4b's GPU-scatter peer transport needs:
-//   1. A device-side bucket-of mapping that mirrors the host bucket_of_*
-//      formula bit-for-bit so a key routed to dest d on host produces the
-//      same d on device.
+//   1. A common mapping from an active key range to its destination.
 //   2. Two-pass count + scatter kernels per (key type, val tuple) variant.
 //   3. A host-side prefix-scan helper.
 //
@@ -19,6 +17,25 @@
 #include <sycl/sycl.hpp>
 
 namespace pos2gpu::detail {
+
+// floor(active_key * shard_count / 2^bits). For a wide key, split the
+// product at the lower end of its top 32 active bits. The carry lets both
+// transports use the exact proportional boundary without a 128-bit type.
+inline std::size_t sort_bucket(std::uint64_t key, std::uint32_t shard_count,
+                               int begin_bit, int end_bit)
+{
+    int const bits = end_bit - begin_bit;
+    if (!bits) return 0;
+    if (bits <= 32) {
+        auto const value = (key >> begin_bit) & ((std::uint64_t{1} << bits) - 1);
+        return (value * shard_count) >> bits;
+    }
+    int const low_bits = bits - 32;
+    std::uint64_t const high = static_cast<std::uint32_t>(key >> (end_bit - 32));
+    auto const low = (key >> begin_bit) & ((std::uint64_t{1} << low_bits) - 1);
+    auto const carry = (low * shard_count) >> low_bits;
+    return (high * shard_count + carry) >> 32;
+}
 
 // ---------------------------------------------------------------------
 // Host-side prefix-scan over per-destination counts. counts[N] →

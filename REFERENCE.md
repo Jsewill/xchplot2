@@ -7,7 +7,7 @@
 [Devices](#devices-and-cpu-workers) ·
 [Benchmarking](#benchmarking) · [Memory](#memory-requirements) ·
 [Disk-offload](#host-ram-and-disk-offload) · [Other commands](#lower-level-subcommands) ·
-[Environment variables](#environment-variables)
+[Plotting controls](#plotting-controls)
 
 ## Plotting and recovery
 
@@ -24,7 +24,7 @@ xchplot2 plot -k 28 -n 10 \
 | `-n`, `--num N` | Number of independent output files; default 1 |
 | `--group-members N` | Members per file, 1..65535; default 1 |
 | `--compute auto\|off` | Use saved compute pool membership when present; default `auto` |
-| `-s`, `--strength S` | Proof strength; default 2 |
+| `-s`, `--strength S` | Proof strength from 2 through `min(17, k - 3)` (default 2) |
 | `-f`, `--farmer-pk HEX` | Farmer public key, 96 hex characters |
 | `-p`, `--pool-pk HEX` | Pool public key, 96 hex characters |
 | `--pool-ph HEX` | Pool puzzle hash, 64 hex characters |
@@ -36,7 +36,7 @@ xchplot2 plot -k 28 -n 10 \
 | `-j`, `--workers N` | Shared plotting CPU budget for grouped construction |
 | `-r`, `--resume` | Recover the saved job and skip validated completed files |
 | `-i`, `--plot-index N` | Member index; must be 0 for single-member groups |
-| `-g`, `--collection N` | Collection number (default 0). Also accepts `--meta-group`. |
+| `-g`, `--collection N` | Collection number (default 0). |
 | `-S`, `--seed HEX` | Optional 64 hex characters for reproducible identities |
 | `-v`, `--verbose` | Print additional worker and plotting details |
 
@@ -51,18 +51,36 @@ On a host that is short of RAM for the tier its GPU lands on, add
 (`--max-host-ram` to bound it explicitly, `--no-auto-spill` to turn it
 off) — see [Host RAM and disk-offload](#host-ram-and-disk-offload).
 
-Before plotting starts, `plot` saves the prepared identities and keys in an
-`xchplot2-job-*.tsv` manifest in the output directory. Use `--manifest FILE`
-to choose its location. Each new job keeps its own manifest; another job
-cannot overwrite it. Manifests contain private plot keys and are created
-with owner-only permissions on Linux and protected owner-only ACLs on Windows.
+Before plotting starts, `plot` saves the prepared identities and private keys
+in an owner-only `xchplot2-job-*.tsv` manifest. It normally lives in the
+output directory. If that filesystem cannot protect the manifest, xchplot2
+prints its path under `$XDG_STATE_HOME/xchplot2/plot-jobs` on Linux
+(default `~/.local/state/xchplot2/plot-jobs`) or
+`%LOCALAPPDATA%\xchplot2\plot-jobs` on Windows. Each job keeps its own
+manifest. Use `--manifest FILE` to choose a location that supports private
+files.
+If plotting is interrupted while preparing identities, rerun the original
+command. Once the complete manifest has been saved, use `--resume`.
 
 Repeat the same `plot` command with `-r`/`--resume` (or `--skip-existing`) to
-recover its saved job, including when no `--seed` was supplied. If several
-saved jobs match, select one with `--manifest FILE`. The original keys,
-plot parameters, count, and output directory must match; devices and memory
-settings can change. A fixed `--seed` still reconstructs the same identities.
+recover its saved job, including when no `--seed` was supplied. In a shared
+output directory, automatic resume checks the current user's saved manifests
+in that directory and in account storage.
+If several saved jobs match, select one with `--manifest FILE`. The original keys,
+plot parameters, count, and output directory must match. The saved job selects
+its plotting engine even if the machine's compute enrollment has changed.
+Devices and memory settings can change. Resuming an unseeded job requires
+its original manifest, whether selected automatically or with `--manifest`.
+A fixed `--seed` can reconstruct missing manifests when used with the
+original storage owner and plotting options. New grouped manifests identify
+whether their seed was local or owner-scoped. An older grouped manifest in a
+shared directory can leave its owner ambiguous. In that case, select the
+original manifest path with `--manifest FILE`.
 An ordinary run without `--resume` starts a new job.
+
+Paths that pass through a directory link or junction followed by `..` use
+the operating system's path rules. If an older build saved a job in a
+different directory, use the destination recorded in its manifest to resume it.
 
 Alternatively, resume directly from the saved manifest without repeating
 the key or plot arguments:
@@ -71,8 +89,15 @@ the key or plot arguments:
 xchplot2 batch /path/to/job.tsv --resume
 ```
 
-Resume skips files only after checking their header identity, memo, chunk
-index, and file bounds. `--continue-on-error` logs per-plot failures and
+Resume skips files after checking their header identity, memo, chunk index,
+file bounds and publication. If syncing a destination directory fails after
+a plot appears, fix the storage error and repeat the job with `--resume`.
+On Windows, local NTFS uses write-through renames. On ReFS or a network
+volume, resume needs write access to an ordinary plot to confirm a replacement
+was flushed.
+If a previous build reported a GPU error while writing
+a file, use `xchplot2 verify FILE --full` to check a sample of its proofs.
+`--continue-on-error` logs per-plot failures and
 continues; both options work in `plot` and `batch` modes. Manifest paths may
 be double-quoted to include spaces, quotes, or backslashes; line breaks in
 paths are unsupported.
@@ -108,7 +133,7 @@ Press `1` through `5` or Tab to switch between Overview, Resources, Workers,
 Decisions and Farm. Use the arrow keys to select a row and Enter to see its
 details. Press `/` to filter the current view by name or detail, then Enter
 to apply the filter. An empty filter shows all rows. Press `a` for the
-commands to add a helper during a fill and `?` for keyboard help. In a
+commands to add a worker during a fill and `?` for keyboard help. In a
 foreground fill, `q` returns to ordinary progress and Ctrl-C requests a
 cooperative stop. In an attached view either key closes the observer.
 Output paths and JSON still go to stdout. Redirected stderr and terminals
@@ -184,14 +209,52 @@ a later plot fails. Exit status is 0 for completion, 1 for argument errors,
 2 for an exception, 3 for per-plot failures, or 4 for unfinished work.
 `-q` and `-v` are mutually exclusive.
 
-The single-member batch engine writes to an exclusively created
-`<name>.gplot.partial.XXXXXX` file, flushes its original file descriptor, and
-atomically renames it on completion. Concurrent writers use separate temporary
-files; the last completed rename wins. Resume checks the header identity,
-memo, chunk index, and file bounds before skipping a plot.
-Grouped construction keeps its resumable output at `<name>.gplot.partial`
-until the whole group is complete, then renames it without replacing an
-occupied final path. `grow` also removes the final name while extending a file.
+The single-member batch engine writes to an exclusively created temporary file
+in the output directory, flushes its original file descriptor, and atomically
+renames it on completion. Concurrent writers use separate temporary
+files. A writer can report a conflict if another process is publishing or
+growing the same path. Resume checks the header identity, memo, chunk index,
+and file bounds. For a saved `plot` job it also derives each group ID from
+the private memo. If a memo has changed, restore the original job manifest
+before resuming. A damaged payload or index can be regenerated when the
+single-member header and memo still identify the requested plot. If the
+destination contains another file or its identity cannot be read, xchplot2
+reports the conflict and preserves the file. Move it aside or choose a new
+output name before retrying.
+If `grow` has extended a completed group, `plot --resume` and `batch --resume`
+preserve its members and can still reconstruct missing files in the same job.
+Grouped construction normally appends `.partial` to the requested filename.
+When a working name exceeds the filesystem's component limit, xchplot2
+keeps it under `.xchplot2-work-<owner>/<requested filename>/` on the same
+destination. `<owner>` is the account's numeric user ID on Linux or security
+identifier on Windows. In a shared destination, other accounts can look up
+reserved filenames. Working plot data uses the destination's permissions on
+FAT and exFAT. Job records that require private access stay in the account's
+private state directory when the destination cannot protect them.
+Linux directories with case folding enabled also use this layout so alternate
+spellings find the same checkpoint during construction. Older jobs resume in
+`.xchplot2-work/`.
+If that directory belongs to another account and a new plot could use the
+same checkpoint, have its owner check the saved job before continuing.
+An older sibling checkpoint whose name exceeds the limit under an alternate
+spelling can require the original name from the manifest. When the group is
+complete, xchplot2 publishes the requested name without copying the data or
+replacing an occupied file. On Linux filesystems without exclusive rename,
+group publication uses a hard link and a user extended attribute to recover
+the move after interruption. Use an owner-controlled or sticky output
+directory on such mounts. Linux NFS clients need server-managed file locks
+(`local_lock=none`). On Windows and on Linux NFS exports, keep the empty
+`.xchplot2.directory.lock` in the plotting directory and allow every plotting
+account to open it. A Windows writer on the storage machine coordinates with
+writers using the same directory over SMB. If a reader keeps a previous
+name open during growth, close that reader and resume the original command.
+If the mount lacks the required locking or publication features, run the
+writer on the storage server or choose another destination.
+`grow` also removes the final name while extending a file.
+Resume interrupted growth with `grow` on the original final path. Use the
+saved `fill` job to change its reserved outputs. Independent plot filenames
+can share an ordinary fill destination. A migration reserves its destination
+for the saved job.
 A first `Ctrl-C` asks active work to stop safely; a second aborts immediately.
 GPU batch workers finish their current plot. A CPU worker can stop during
 member generation and regenerate that member on resume. Grouped construction
@@ -221,22 +284,52 @@ for a temporary member consumed by the group assembler. `group_id_hex` is
 rows with a tenth field, the member count. This explicit format prevents older
 binaries from silently treating a grouped job as single-member output. Grouped
 rows start at index zero; `batch` selects grouped construction for that format.
-Grouped, ordinary single-member and raw jobs require separate manifests.
+Use a separate manifest for grouped rows when also plotting ordinary
+single-member or raw rows. A manifest can use different supported k-sizes
+and strengths.
+The Chia PoS 2.0 network uses k=28.
 Legacy manifests with a testnet boolean and per-plot ID are rejected.
 Memo and path fields accept double quotes, with backslash escapes
 for quotes and backslashes. `out_name` must be a filename, not a path;
 relative `out_dir` paths resolve from the working directory. Blank lines
 and `#` comments are ignored. Invalid rows are rejected before plotting.
+Choose distinct paths for the manifest, plot files, and their working files.
+Alternate spellings of one filename, including a DOS 8.3 alias on a volume
+that assigns short names, conflict before any row starts plotting. When a
+short name could be assigned to another row, choose a different filename.
+Comparing ambiguous new names can briefly create a directory in their
+destination or its nearest existing parent.
+Each output reserves its `.partial` checkpoint. Grouped outputs also reserve
+their `.external` checkpoint directory and `.external.retired-*` siblings.
+Leave `.xchplot2-work` and `.xchplot2-work-<owner>` for xchplot2 when
+choosing plot and manifest paths. Linux also uses temporary index directories
+named `.xchplot2-index-` followed by six ASCII letters or digits.
 Prefer the automatically saved manifest for recovery; see
 [Security](SECURITY.md) before sharing manifests containing private keys.
+
+An earlier GPU batch implementation could write fragments using a previous
+row's k-size or strength while recording the requested values in the header.
+If you used a mixed grouped GPU manifest with that version, run
+`xchplot2 verify FILE --full` on every completed output and check for a
+positive full-proof count. Affected files can pass the ordinary quality
+check. Resume can also accept their headers or publish an already assembled
+checkpoint. To recover a failed, interrupted, or uncertain row, copy it
+into a manifest and change only its output directory to a fresh, empty
+directory outside the harvester's plot directories. Run `xchplot2 batch`
+on the new manifest and verify the result with `--full` before replacing
+the old file.
 
 ## Grouped plotting and drive filling
 
 These commands are included in normal Linux Cargo, CMake and container builds,
-and in experimental native Windows CMake builds. Windows grouped construction
-requires local NTFS volumes with ordinary, uncompressed, unencrypted files;
-ReFS, network volumes and sparse files are rejected. Native Windows support
-remains experimental; see the [platform limitations](INSTALL.md#windows).
+and in experimental native Windows CMake builds. Group construction needs
+ordinary, uncompressed, unencrypted files, consistent file identifiers,
+shared locking, and durable publication. FAT32 limits each output file to
+4 GiB minus one byte. On ReFS, each 64-bit word of the native file identifier
+must fit 32 bits for grouped checkpoints. For a larger identifier, choose
+another directory or volume for construction. Windows network shares must
+support native file identity, byte-range locks and write-through renames.
+See the [Windows installation guide](INSTALL.md#windows).
 Windows retains compact retirement records beside completed external jobs
 for recovery. Keep them with the output until recovery is no longer needed.
 Unknown disk topology is scheduled conservatively. Windows NVMe destinations
@@ -249,19 +342,24 @@ selectors as batch plotting: `cpu`, `cpu0`, `gpu`, `gpu0`, `all`, and comma
 combinations such as `gpu0:tiny,cpu0`. Repeated selectors are deduplicated.
 Multiple selected devices and explicit CPU NUMA selectors share one local
 `--workers` and `--max-host-ram` budget. With shared compute enabled,
-enrolled helpers can join or leave during the fill. A queued packed or
-encoded member can use a free selected device while helpers are busy. The
+enrolled workers can join or leave during the fill. A queued packed or
+encoded member can use a free selected device while workers are busy. The
 local devices serve this job privately. Use `--compute off` to run them
 without contacting the pool.
 
 By default, the selected devices share three quarters of the RAM remaining
 after any automatic broker/session reservation. Lower saved offer limits
 and explicit CPU, RAM, VRAM and slot caps also apply. Receiving, construction
-and optional remote encoding use the remaining budget. Local devices share
-their partition across active jobs, retained buffers and GPU recovery. If a
-background worker already holds this machine's enrollment, use its offered
-resources or stop that worker before selecting private devices for the job.
-Repeat the device selection when resuming.
+and optional remote encoding use the remaining budget. Local generation
+accounts for active tasks, retained buffers and GPU recovery. An enrolled
+automatic fill keeps the machine's offer limits and worker reservation when
+it falls back to local generation or has no selected plotting pool. If you
+run `compute join` on that machine, the fill finishes its active local tasks
+and releases the devices to the worker. An embedded worker started with
+`--compute-listen` also finishes accepted tasks before handing off. When
+the standalone worker serves a selected pool, it can take work from the fill.
+After `compute leave`, the fill can resume its local offer.
+Repeat an explicit device selection when resuming a saved job.
 
 Single local CPU/GPU selection and `--backend auto` retain automatic shared
 compute when enrolled; automatic local GPU selection can fall back to CPU.
@@ -287,7 +385,7 @@ The normal private job manifest and `plot --resume` / `batch --resume`
 interfaces retain the prepared identities. New unseeded jobs get fresh keys.
 
 For a directory layout, pass the destination directories as trailing arguments.
-Shell globs, brace expansion and quoted Bash arrays work normally:
+Bash can expand globs, braces and arrays before running xchplot2.
 
 ```bash
 xchplot2 plan -- /disk-{a,b}/plots
@@ -297,6 +395,10 @@ destinations=(/disk-a/plots "/disk-b/plot files")
 xchplot2 plan -- "${destinations[@]}"
 ```
 
+The Windows executable accepts literal paths, including extended-length paths
+beginning with `\\?\`. To select directories by wildcard in PowerShell, expand
+the pattern with `Get-ChildItem -Directory` and pass the resulting `FullName` values.
+
 Without `--save-plan`, both forms perform the same read-only preview. They need
 existing destination directories but no keys, create no files or locks, and
 start no compute services.
@@ -305,6 +407,16 @@ storage allowance and intended harvester. `-v` adds model assumptions and
 resource details; `--json` emits the machine-readable report. An infeasible
 layout reports its reason and exits unsuccessfully. `--help` shows the common workflow;
 `--help-all` includes recovery, tuning and shared-compute options.
+
+For CPU-only local construction with `--compute off`, a preview checks
+whether available host memory can hold one producer and one destination
+workspace. An explicit `--max-host-ram` can lower this budget.
+An insufficient budget returns an unsuccessful status
+even when the farming layout fits. A fresh `fill` checks that budget before
+saving its job plan. JSON reports the layout in
+`farming_feasible` and the RAM check in `construction_ram`. A value of
+`minimum-fits` leaves live headroom, scratch, and final admission to `fill`.
+GPU and remote execution, and recovery of started groups, report `unassessed`.
 
 The construction forecast estimates time through the last durable publication.
 It shows the expected remaining members, sealed commitments and any upper
@@ -361,9 +473,14 @@ algorithm and representation checks. Legacy plans and checkpoints retain their
 original-build requirement.
 
 With no directories, `plan` lists candidate mounted data volumes with available
-space and detected media type. It excludes system mounts, RAM filesystems,
-read-only volumes and unsupported filesystems. These are suggestions; select
-the intended directories explicitly before filling them.
+space and detected media type. Discovery skips system, RAM-backed and
+read-only mounts. On Linux it recognizes block-backed mounts regardless
+of format. Use `--discover-drives DIR` to include other writable mounts
+that report capacity, including network shares beneath a directory. You can supply a writable
+destination directly even when it does not appear in automatic discovery.
+The planner sizes each group to its destination’s file-size limit, including
+when you supply a higher `--group-members` limit. On FAT32 an individual file
+can hold up to 4 GiB minus one byte. Other destinations keep their own limits.
 Ordinary `plan` and `fill` accept up to 1,024 destination directories in one
 job. Positional paths and nonempty entries from all path lists share that
 limit. Drive and configuration discovery also limit the combined selection
@@ -382,6 +499,11 @@ including names beginning with `-` or `@`:
 xchplot2 plan --paths-from destinations.txt
 printf '%s\0' /disk-*/plots | xchplot2 plan --paths0-from -
 ```
+
+JSON reports and saved profiles represent UTF-8 paths as strings. On POSIX,
+a path containing invalid UTF-8 is represented as `{"bytes_hex":"..."}`.
+The hex covers the entire native path. For example, the UTF-8 name `ÿ`
+is a string. A name consisting of the single byte `0xff` is `{"bytes_hex":"ff"}`.
 
 To build the layout, supply the farmer public key and one pool destination.
 The plot seed is generated automatically; `-S "$SEED"` remains available for
@@ -404,9 +526,18 @@ per filesystem; `--leave-free SIZE` leaves space free (default 64 MiB).
 `--headroom-bytes` remains an alias.
 Sizes accept bytes or suffixes such as `512M` and `14G`.
 
-New jobs keep a private, checksummed `.xchplot2/grow-farm.plan` in every member
-directory with the seed, farmer/pool identity, complete destination list, limits
-and farming profile. Each copy describes the whole job. New jobs store shared
+New jobs keep a private, checksummed `grow-farm.plan` for every member
+directory. Each copy contains the seed, farmer and pool identity, destination
+list, limits and farming profile. On a destination that supports owner-only
+files and atomic rename without replacement, its usual path is
+`.xchplot2/grow-farm.plan`. Other destinations store a small `.xchplot2` locator next to the
+plots. Its matching protected records live under the current account’s
+`xchplot2/farms` state directory. Keep both the locator and the private
+account records when backing up a farm. On Linux, the account state directory
+can be selected with `XDG_STATE_HOME` and must support private files and
+atomic rename without replacement. A destination without exclusive rename
+uses a regular-file hard link to publish its locator. Resume with the member directory or
+the saved plan path printed by `fill` using the account that owns it. New jobs store shared
 storage settings and the resolved farming configuration once within each copy; the
 capacity allowance includes recovery files and space for their replacements.
 Keep these files with the outputs; the seed derives private plot keys
@@ -425,8 +556,9 @@ retain their complete original layout, including interrupted `.next` copies.
 Keep those records where they are. Conflicting top-level and private records,
 including mixed layouts across destinations, are refused before changes.
 Read-only planning and status do not create `.xchplot2` directories.
-Save portable plans, migration reviews and successors outside this reserved
-recovery namespace. New plot and farm destinations must also stay outside `.xchplot2`.
+Save inventories, profiles, portable plans, reviews and successors outside
+`.xchplot2` and use filenames distinct from the legacy recovery records.
+New plot and farm destinations must also stay outside `.xchplot2`.
 
 `plan --metadata-only PLAN` reads a saved plan without private plot keys, and
 `plan --metadata-only --manifest FILE` reads one private job copy. This mode
@@ -451,9 +583,12 @@ xchplot2 plan --assess-jobs job-a.plan job-b.plan --json
 ```
 
 Refreshing requires all of that job's destinations and a recovered revision.
-The summary retains its initial forecast and admitted member extents, including
-expansions. Joint assessment includes those full promises even for offline
-destinations. It shares the declared CPU, lookup-worker, cache and reader-memory
+Joint assessment counts every saved file and member grant, including expansion
+that a disconnected writer can still use. Older summaries contribute their
+saved extents and forecasts according to their plan format. Current jobs retain
+the service costs of each plot cohort. Jobs saved with the older cost model
+retain their own worst-case service costs across their cohorts.
+The assessment shares the declared CPU, lookup-worker, cache and reader-memory
 budgets, keeps independent jobs' identity families independent, and combines
 known storage sharing conservatively. Duplicate jobs and destination aliases
 are rejected. Harvester service inputs, plot parameters and collection constraints
@@ -516,8 +651,8 @@ All original destinations must be available for expansion. A new revision is
 saved across the members before new plotting starts; interrupted publication
 is completed with ordinary `fill -r`.
 
-Use `--discover-drives DIR` to select writable supported local filesystems mounted
-at or below a directory, at any depth. The option is repeatable and combines
+Use `--discover-drives DIR` to select eligible writable mounts at or below
+a directory, at any depth. The option is repeatable and combines
 with explicit destinations or `--extend`. It reads the operating system's
 mount list; ordinary subdirectories are not treated as additional drives.
 Aliases of the same mounted directory are deduplicated. Shared filesystems
@@ -547,6 +682,19 @@ xchplot2 status /disk/plots
 ```
 
 Completed plots and started groups retain their identities and reservations.
+New group filenames include the first member's plot ID so Chia can discover
+distinct groups across destinations, including groups that share a family
+with different collection numbers. Resume uses each existing file's original
+name. If Chia reports duplicate filenames for older groups, preserve the
+managed files and their job. Once each group is complete, give its `.gplot`
+copy a unique name in a separate reader directory and configure the harvester to
+read one copy per group. On a filesystem that supports copy-on-write reflinks, a same-volume
+copy with `cp --reflink=always` can share the plot's existing data blocks.
+Run `xchplot2 verify FILE --full` on each copy. Confirm its `filename`,
+`group_plot_id`, collection (`meta_group`) and member count (`group_size`) in
+the harvester's `get_plots` response. Chia's `plots check -l` diagnostic groups
+files by the embedded group ID, which different collections can share.
+
 If a destination fills while testing room for another group, an empty
 `.gplot.partial` can remain. Status and resume exclude that file from the
 pending and published group counts. Withdrawing its reservation releases
@@ -641,8 +789,9 @@ xchplot2 resume /disk-a/plots
 starting another. `resume` allows paused or drained work to continue and starts
 an idle job, or reports the running fill. It uses the normal execution defaults; use
 `fill --resume` to supply backend, workspace or temporary-directory options.
-Add `--policy-only` to record intent without starting an idle job. A destination
-pause or drain remains in force until that destination is resumed.
+Add `--policy-only` to record intent without starting an idle job, even if
+a saved scratch disk is offline. A destination pause or drain remains in
+force until that destination is resumed.
 Available drives honor controls at the next safe checkpoint even while other
 destinations are missing; unavailable destinations show pending intent. Controls use
 a compact causal snapshot, so repeated actions do not fill the policy request
@@ -671,12 +820,18 @@ a separate recovery job. Upgrade before losing a drive when possible.
 acquiring construction locks. New jobs use each drive's durable progress record,
 including its observation time and last writer state. `--watch` repeats the
 report; `--inspect` also scans outputs and checks construction metadata.
+`status PLAN` checks that destination metadata belongs to the reviewed job.
+For a fresh preview created and executed by older releases, use
+`status --manifest FILE` if the preview cannot identify its running job.
 `plan --status DIR` and `fill --status DIR` remain supported. Reports include
 completed files and members, pending construction, remaining allowance,
 unavailable destinations and a next action. Available filesystem space is
-separate because directories can share it. A concurrent write can make deep
-inspection incomplete; retry after that write. Saved writer state is not a live
-health check. Current local owner checks combine the held immutable ownership
+separate because directories can share it. Deep inspection needs enough
+`--max-host-ram` for saved farm metadata, group indexes and checkpoint maps.
+It can report a stopped construction with less RAM than a fill needs to resume
+it. Each output inspection has a 30-second deadline. If a concurrent write
+interrupts inspection, retry after the write finishes. Saved writer state is
+not a live health check. Current local owner checks combine the held immutable ownership
 record, exact process generation and a bound heartbeat. Remote or ambiguous
 ownership remains unknown; a PID or recent timestamp alone does not establish
 liveness. A stopped owner and a stale record left by a killed owner are reported
@@ -694,10 +849,20 @@ xchplot2 status migration.plan --live --harvester local-migration.json --json
 (`100..60000`, default `5000`).
 Reports distinguish saved intent, current observations, unavailable checks and
 remaining unknowns, with the affected work and next action. Compute inspection
-checks enrollment expiry, compatible advertised workers and admission state;
-it does not start services, acquire leases or import membership policies. Use a
-numeric `--compute-broker ADDRESS:PORT` if discovery is unavailable; hostname
-resolution is excluded from this bounded probe. Exact task admission remains an
+checks enrollment expiry and counts compatible accepting workers registered
+with the job's selected brokers. On a running local fill, the coordinator
+supplies its current enrollment, broker selection and requested generation
+backend. A GPU-only fill counts workers offering GPU generation. JSON reports
+the observation scope as `active-job`, `status-override` or `machine-settings`.
+When the coordinator's selection is unavailable, the report identifies the
+settings used for the observation. Resuming a fill can select different compute.
+Inspection also reports workers that answered a
+direct query after LAN discovery. A worker can answer before registering
+with a dedicated or per-job broker. A worker registered at several brokers
+counts once for each task kind that a compatible route accepts. Inspection
+does not start services, acquire leases or import membership policies. Use a
+direct `--compute-broker HOST:PORT` if discovery is unavailable. The live
+query deadline includes hostname resolution. Exact task admission remains an
 execution check. `--compute off` disables shared-compute inspection.
 
 Migration service probes use an explicitly selected local `--harvester` profile,
@@ -716,7 +881,8 @@ the saved limits.
 Completion is recorded locally, and the coordinator waits for required peers to
 return. Returning drives are checked before progress is merged and work resumes.
 `fill -r --allow-missing DIR` performs available work and exits with status 4
-while peers remain unavailable. New shared reservations and policy changes
+while peers remain unavailable, even if the interruption occurred before the
+first group was published. New shared reservations and policy changes
 still require all remaining members and respect retained retirement obligations.
 Legacy jobs retain their stricter recovery limits.
 A mountpoint containing a different native directory is treated as unavailable.
@@ -737,8 +903,11 @@ directory with `robocopy OLD NEW /E /COPY:DATSO`.
 Unfinished construction still requires its original files and scratch
 directories; copying them changes their checked identities.
 For an intentional copy or move to a new directory, keep the output and saved
-job together, take the old path offline, then use `fill -r --relocate OLD NEW`. The new directory locates
-the job; another existing member or `--manifest FILE` can also serve that purpose.
+job together, take the old path offline, then use `fill -r --relocate OLD NEW`.
+Use the member path recorded in the saved plan for `OLD`. An automatically
+discovered mount can retain an earlier member path. The new directory, another
+existing member or `--manifest FILE` can locate the job. Keep the owning
+account's protected records available when moving a farm with a public locator.
 All members must be available after applying the relocation. Replacement
 outputs are audited before the new location is saved.
 
@@ -759,21 +928,45 @@ Incremental growth reads existing chunks during sizing and encoding. Separate
 requests for 73 and 74 each require a rewrite. `--batch-members` can also
 limit how many additions fit in one rewrite.
 Use `plot` to create a new named job, or `fill` to manage a directory layout.
-On Linux, in-place growth requires private data extents. Use
-`cp --reflink=never` when making a copy to grow on a filesystem that supports
-reflinks.
+On Linux, use `cp --reflink=never` when making a copy to grow. Growth refuses
+extents reported as shared. A filesystem that cannot report sharing needs
+enough free space to copy the existing file and keep its recovery workspace.
+
+If Chia's harvester loaded the file before growth, check the `group_size`
+for its filename with `chia rpc harvester get_plots`. The hardfork-testnet
+harvester caches the prover by path. A refresh can retain the old member
+count, and a restart can reload the same prover from disk.
+
+- For a completed standalone group, rename it to a previously unused
+  `.gplot` basename in the same plot directory, then run
+  `chia rpc harvester refresh_plots`.
+- For a filename tracked by a saved plot or batch job, keep the original
+  name. Stop the harvester, move `cache/plot_manager_v2.dat` aside under
+  that harvester's Chia root if present, and restart it. Allow time for the
+  harvester to reopen its plots and rebuild its cache.
+
+After the refresh and plot sync finish, confirm the new `group_size` in
+`chia rpc harvester get_plots` and `chia rpc farmer get_harvesters`.
 
 ### Construction and recovery
 
 `-M`/`--max-host-ram SIZE` bounds modeled construction, producer, transport and
 codec buffers across the job. When omitted, planning and plotting use the
-available host RAM, including process cgroup limits on Linux. This is a ceiling;
-small groups allocate only the buffers they need. Set an explicit cap to leave
-more memory for other applications. The operating system, libraries and file
-cache are outside that buffer model.
+available host RAM. On Linux, xchplot2 respects cgroup limits and the remaining
+room under both the process's virtual address space (`ulimit -v`) and data
+segment (`ulimit -d`) limits. Clean, inactive file cache that can be reclaimed
+inside those limits counts toward available RAM. Dirty pages and pages
+awaiting writeback stay charged. On
+Windows the budget includes available commit and the memory limits of the
+process and its immediate job object. xchplot2 carries those limits into
+the workers it launches. If another application starts xchplot2 inside
+nested jobs, set an explicit cap for any lower outer limit that Windows
+hides from the process. Small groups allocate only the buffers they need.
+Set an explicit cap to leave more memory for other applications. The operating
+system, libraries and file cache are outside that buffer model.
 
 `-j`/`--workers N` sets the shared plotting CPU budget for grouped construction.
-Native CPU generation and chunk compression draw from the same budget. Zero or
+Native CPU generation, GPU host merges and chunk compression draw from the same budget. Zero or
 omission uses the available logical CPU count. Separate plotting processes each
 have their own construction budget.
 
@@ -791,6 +984,12 @@ has gaps, automatic selection can use repeated comparable whole fills with
 the same worker allocation. The Decisions view shows the reason for an
 admission and the resources it holds. Use `--construction incremental`,
 `staged`, `merged` or `external` to select a specific method.
+A fresh `--construction external` job needs `--temp-dir PATH` or permission
+to use destination scratch. Both `plan` and `fill --plan-only` check that choice.
+Incremental growth and external construction can reserve space with ordinary file
+writes when a filesystem lacks native preallocation. The additional writes can
+increase plotting time. If a forced merge cannot reserve its workspace, use
+`--construction incremental`.
 `--batch-members N` bounds construction batches independently of the
 final file membership. `--member-storage compact|raw` selects retained
 fragments; compact is the default.
@@ -821,9 +1020,20 @@ or `--temp-dirs`, only those directories are offered by default.
 `--destination-temp off|on|ssd|hdd` overrides this choice; `off` excludes
 destinations, `on` permits any destination, and the media filters require known,
 uniformly matching drives. Explicit scratch directories remain available
-regardless of that policy. Saved jobs and previews retain their scratch
-restrictions. `--temp-capacity-bytes SIZE` caps scratch per filesystem.
-External construction needs permitted scratch.
+regardless of that policy. `--temp-capacity-bytes SIZE` caps scratch per
+filesystem. An ordinary saved plan or job restores its destination media
+policy, explicit scratch directory identities and cap when those options are
+omitted. Supplying `--temp-dir` or `--destination-temp` selects the scratch
+roots for that run. An omitted cap keeps the saved limit. To change the saved
+selection, use `fill --update` with the coordinator stopped, or review the
+change with `plan --save-plan`. Older jobs that recorded only a possible
+scratch obligation require an explicit selection for fresh scratch. Existing
+construction checkpoints reopen the scratch directories that hold their data,
+including directories selected for just the interrupted run. New work uses
+the saved scratch policy unless you supply a new selection.
+When you request external construction for a new job, `plan` and `fill` check
+that the scratch directories exist and that any destination used for scratch
+matches the selected media policy.
 
 With I/O overlap enabled, external construction can use several independent
 HDDs for one plot. The planner leaves drives available for other simultaneous
@@ -1052,7 +1262,7 @@ Use `harvester = "local"` on the intended harvester. Command-line
 `--harvester` overrides the saved selection. Without a selection, the planner
 uses its declared defaults and reports them as assumptions.
 
-Detection observes this process's CPU affinity and available memory, reads
+Detection observes the CPUs and RAM available to this process, reads
 the local Chia configuration, and attempts read-only authenticated harvester
 RPCs through the installed `chia` executable. It starts no Chia services.
 Use `--chia-root DIR` and `--chia-executable FILE` when needed. The default root
@@ -1072,11 +1282,13 @@ provenance on resume.
 
 The JSON report's `farming_profile` can be imported either on its own or inside
 the full report. It carries harvester inputs, hostname, observation time and
-count-only loaded-plot snapshots; it imports no destination assignments or
-plot keys. Snapshots do not establish refresh completion or the cost of
-unmanaged plots. The assessment covers this job only, even when other plots
-were detected. Reserve an allowance for outside work and qualify the intended
-reader before relying on the estimate.
+loaded-plot counts. Destination assignments and plot keys stay with the job.
+Each loaded PoS2 group contributes one file to
+`inventory_v2_files` and its reported group size to `inventory_v2_members`.
+Loaded PoS1 files appear in `inventory_v1_files`. Snapshots do not establish
+refresh completion or the cost of unmanaged plots. The assessment covers this
+job only, even when other plots were detected. Reserve an allowance for outside
+work and qualify the intended reader before relying on the estimate.
 
 To sample the pinned group reader on explicit ordinary plots, run calibration on
 the intended reader machine and save its observations with an editable profile:
@@ -1261,7 +1473,7 @@ limits. The plotter caps construction at half the local CPU/RAM ceiling, leaves
 additional farming headroom, and reduces allocations when live memory is tight.
 `--workers` and `-M` can lower those limits. The default producer is CPU; an
 explicit GPU selection retains physical-device checks and leaves VRAM headroom.
-Enrolled helpers are discovered through the existing shared-compute setup.
+Enrolled workers are discovered through the existing shared-compute setup.
 
 During execution, an independently capped health probe checks the synced full
 node, connected farmer/harvester and started solver. Unavailable or stale health
@@ -1285,7 +1497,8 @@ A fresh replot scan includes directories from the selected reader configurations
 and adds explicit destinations, path-list files and `--discover-drives` results.
 Recursive inventory and fresh replot scans accept up to 128 inventory roots.
 They traverse subdirectories on the root's filesystem. Supply mounted child
-filesystems as separate roots.
+filesystems as separate roots. Each mounted child is scanned under its own
+root regardless of the order supplied. An unlisted child mount stops the scan.
 `--discover-farm` enables configuration discovery for ordinary `plan`/`fill` or
 `plan --inventory`; `--no-discover-farm` limits a replot scan to supplied roots.
 Use `--farm-config /path/to/config.yaml /other/reader/root` to include several
@@ -1296,8 +1509,13 @@ it does not configure services or enroll other machines.
 
 Paths are normalized and deduplicated. `--exclude-destination /keep-a /keep-b`
 accepts several exclusions at once, including descendants and filesystem
-aliases. Excluded locations receive no output, scratch or source deletion.
+aliases. On Linux, this includes bind mounts of the excluded directory or a
+subdirectory and mounted filesystems below the exclusion. Excluded locations
+receive no output, scratch or source deletion.
 Their inventoried plots still count toward the active farm's resource demand.
+If automatic resume discovers an ordinary job with an excluded destination
+or a saved scratch grant on an excluded path, `plan` and `fill` stop before
+writing to that job.
 Like `--temp-dirs`, these lists end at another option or `--`; prefix names
 starting with `-` with `./`.
 
@@ -1339,6 +1557,9 @@ public headers and storage sharing. It exports no plot memos, private keys or
 seeds and starts no farming services. Without `--save-plan`, it only reports
 the inventory summary; use `--json` for the complete report. With `--save-plan`,
 the saved inventory includes resource observations and missing settings.
+When selected directories overlap, the deepest selected directory owns its
+subtree in either input order. Hard links and other aliases of the same file
+remain protected from retirement.
 Source files are unchanged in either case. Saving refuses an existing file.
 Pass `--replot-inventory inventory.plan` to reuse the saved inventory with
 `plan` or `fill --replot`; the older `--replot inventory.plan` spelling also works.
@@ -1407,6 +1628,11 @@ paths. The resource declarations must also match the saved review on resume.
 An unexpected loaded plot stops progress until the catalog and workload are
 reviewed again. During execution, only the catalog and replacements already
 published by the private journal may appear in those readers' loaded registries.
+For existing PoS2 plots, each reader-reported member count and collection must
+match the on-disk header. Older readers can omit these fields for existing
+plots. To confirm a new multi-member replacement, the farmer must report its
+exact member count. If Chia retained old metadata after a group grew, refresh
+its cached prover before repeating inventory or resuming migration.
 Explicitly classified metadata artifacts remain protected; a reader reporting
 one as a loaded plot contradicts its zero-workload classification and is refused.
 
@@ -1442,8 +1668,8 @@ parameters and selected reader/version provenance are filled when observed.
 It does not select destination or scratch paths or invent capacities and costs.
 The checklist groups missing declarations by purpose and gives their field
 paths and required inputs. Every fact identifies its source and scope as
-observed, declared or unknown. Observed CPU affinity and effective
-physical/container memory supply local hardware ceilings during migration setup.
+observed, declared or unknown. Migration setup uses the process's CPU affinity,
+CPU bandwidth limits and available memory to establish local hardware ceilings.
 Configured lookup threads and live free-memory snapshots do not establish
 another service's workload bounds.
 Saved quality-reader calibration includes the smallest and largest sampled
@@ -1571,8 +1797,8 @@ the reviewed bounds stop progress.
 Unknown costs or capacities block admission. Declared reservations must cover
 the entire workload; changing a flag to `bounded` does not measure that bound.
 Partial-proof calibration does not supply a full-proof solver reserve. GPU
-names and ordinals are not physical identities: supported CUDA/HIP selections
-report their PCI identity with `devices --verbose`. A shared GPU needs a
+names and ordinals cannot identify an adapter. `devices --verbose` reports the
+PCI identity when CUDA, HIP, Level Zero, or OpenCL exposes it. A shared GPU needs a
 complete conditional service envelope; it has no guaranteed preemption or
 isolation from another application's queues. Imported remote resource profiles
 can support forecasts but do not grant control over remote services.
@@ -1591,7 +1817,7 @@ farm's full-proof service, independently of the migration check policy.
 Each phase's CPU envelope includes its concurrent controller or monitor and
 capped worker, within the inherited CPU set.
 GPU session envelopes cover the full inherited CPU set in every phase:
-retained runtime helpers are not constrained by the host worker limit.
+retained GPU runtime threads are not constrained by the host worker limit.
 They also require an explicit `standing_gpu_bytes` resident-memory bound in
 every phase for retained contexts, runtime caches and tables. Supply a complete
 declared or measured bound; it is additional to the allocation grant, and the
@@ -1625,12 +1851,15 @@ Existing declarations are preserved. Shared physical resources are counted once.
 Unknown network costs, GPU residency and foreign farming service bounds remain
 explicit setup requirements; observed idle capacity cannot supply those bounds.
 Missing mappings or grants beyond the reviewed envelope block admission.
+On resume, automatic remote encoding uses the available RAM within the saved
+local service budget. A pool with generation-only workers can still supply
+members. An explicit `--compute-codec-ram` must fit the reviewed budget.
 Protected migration gives the owner/client/codec and the worker independent
 CPU gates. Its reviewed envelope reserves both workloads in full, so a local
 offer may exceed `--workers` when physical capacity and complete phase bounds
 permit it. Ordinary plotting retains its shared owner/worker gate.
 Local GPU worker reservations also cover the complete inherited CPU affinity
-for runtime helpers, as well as offered task CPUs and GPU allocation/residency.
+for GPU runtime threads, as well as offered task CPUs and GPU allocation/residency.
 
 `fill --replot` permits the whole-file reclamation needed for the active
 replacement's output, scratch and farming resource budget. It selects a bounded
@@ -1737,10 +1966,28 @@ reviewed replacement schedule.
 
 Every replacement must match its expected identity, memo and parameters and
 pass bounded header, payload bounds and canonical chunk index checks before
-publication as an immutable `.plot2` file. These structural checks are the
-default for new reviews. They do not walk quality chains, solve full proofs or
-validate every compressed payload. Old source plots are never proof-solved by
-this workflow.
+publication as an immutable, job-qualified `.gplot` file. New reviews default
+to these structural checks. Optional full-proof verification samples the
+replacement plots only.
+
+New migration reviews use format v6 and require a version that can read it.
+Each filename includes the job's batch number, so groups on different
+destinations have distinct names even when their local file ordinals coincide.
+Saved v5 reviews keep their original names. If Chia reports one of those
+names as a duplicate, follow the [instructions for older groups](#revising-a-running-fill)
+to register a verified copy. Before further source retirement, the original
+job requires confirmation of its recorded publication path.
+Earlier releases published replacements with a `.plot2` suffix. On resume,
+`fill` promotes a verified group to `.gplot` if the publication was interrupted
+before its first journaled publication stamp. A recorded publication or receipt
+binds the original file and name. Reconnect an older job's unavailable
+destination if it holds a verified or published group. Before further source
+retirement, both the harvester and its connected farmer must report that
+historical file. If the reader only discovers `.gplot`, preserve the original
+and the saved job. Copy the group under a `.gplot` name in a separate configured plot directory, run
+`xchplot2 verify COPY.gplot --full`, and confirm its group ID in the harvester
+and farmer. Use a fresh review and a different destination for remaining
+source plots. Preserve any private retirement claims for the original job.
 
 Set `--replot-verification sampled` during review to add bounded full-proof
 checks for selected groups. It defaults to the first group only. Use
@@ -1797,10 +2044,17 @@ Older saved reviews retain their original file policy.
 Without an early-deletion allowance, the selected checks precede retirement of
 mapped old files. With an allowance, they complete the batch after its authorized
 early retirement. The target network must remain synced, active for PoS2 and
-compatible with the replacement parameters. Matched peer observations bind the
-selected harvester, farmer, full node and solver, using explicit reciprocal TLS
-identities for remote links. Other receivers must fit their reviewed service
-reservations. Protected retirement actions recheck service connections,
+compatible with the replacement parameters. Before retiring a source, the
+controller checks the replacement's strength against the active limit at the
+full node's last transaction height. If the node cannot report its filter
+schedule, the controller preserves the source. A group can register with a
+harvester before its strength becomes eligible for challenges. Ordinary
+plotting and offline plans can use strengths that become eligible later.
+
+Matched peer observations bind the selected harvester, farmer, full node and
+solver, using explicit reciprocal TLS identities for remote links. Other
+receivers must fit their reviewed service reservations. Protected retirement
+actions recheck service connections,
 completed plot synchronization, pool route/difficulty and native file identities.
 Completed synchronization can remain valid while services are idle. Imported
 JSON cannot assert readiness. Missing capabilities or changed populations block
@@ -1829,7 +2083,7 @@ allowance. Telemetry does not stop or
 reconfigure the farmer, harvester, remote solver or their services.
 Migration chooses RAM and CPU allocations from current availability on fresh
 execution, resume and safe construction boundaries, within the reviewed
-envelope. An explicit `--max-ram`, `--workers` or offered compute limit remains a
+envelope. An explicit `--max-host-ram`, `--workers` or offered compute limit remains a
 cap. Resource pressure waits for recovery or cancellation; it has no fixed
 overall retry deadline. Retained checkpoints keep their full memory and storage
 requirements until recovery can safely proceed.
@@ -1858,6 +2112,38 @@ and `stage-N.building` files with their construction sidecars under
 `.xchplot2/replot-JOB/` in each relevant destination. Existing jobs retain their original top-level journals,
 `.xchplot2-replot-JOB/` artifacts and `.xchplot2-stage-JOB-N.building` paths.
 Source claims remain under `.xchplot2-retire-JOB/` in the source root.
+Farm inventories and migration reviews exclude these private directories.
+Capture a fresh inventory if an older catalog included private records or
+unpublished stages. Only roots containing plot or opaque workloads enter
+source supervision. Empty replacement drives and scratch paths have their
+own resource mappings.
+Before claiming a source, the journal binds its parent and the private claim
+directory to their native filesystem and object identities. When persistent
+directory handles are unavailable, `fill --replot` creates private
+`.xchplot2-retire-*` markers in the source parent, the claim directory and
+its removal workspace. Keep these markers with their original directories
+when reconnecting storage or resuming a migration. The filesystem must
+support private directories, hard links, atomic moves and directory sync.
+If it cannot prepare the markers, the source remains at its original name.
+Use `fill` without `--replot` on a destination with free space to build new
+plots while retaining the originals. To retire a claimed source, the
+migration moves it into a private workspace and atomically replaces it with
+a marker bound to that source and job. It records a separate receipt after
+the pinned source reports zero remaining hard links. Resume can finish from
+the sealed source or the confirmed last-link receipt.
+If interruption leaves only a replacement marker or an older journal's
+replacement observation, retirement credit stays pending. Preserve the
+journal and markers. If a backup hard link survived, move the original inode
+back to the claim path in the error and resume. The active source also lists
+its `claim_path` in `xchplot2 status PLAN --json`. A copy has a different
+native identity. Without the original inode or confirmed last-link evidence,
+the pending retirement requires inspection.
+If either directory moved, restore the original directory to its recorded path.
+An older pending retirement can acquire this binding while the exact reviewed
+source is still at its original name. If the source has already been claimed or
+removed without a saved binding, preserve the job and any claim for inspection.
+If an older job lost both source names before recording its removal, preserve
+the journal and locate the original claimed file before resuming.
 Ordinary construction recovery files remain beside their output file, and
 directory locks retain their existing paths.
 Resume a direct job with `xchplot2 fill DIR`, or an exported review with
@@ -1865,8 +2151,10 @@ Resume a direct job with `xchplot2 fill DIR`, or an exported review with
 in place of that filename after revalidation. Private state restores the keys.
 Accepted local reader paths, adapter kind and profile selection are also saved
 privately on the first destination when its metadata allowance has room.
-These defaults belong to the local host and user; explicit arguments override
-them, and a public review never supplies a local executable. Missing defaults
+These defaults belong to the local host and user. Both resume forms accept
+explicit `--harvester`, `--farm-adapter`, `--farm-adapter-timeout-ms`,
+`--chia-root` and `--chia-executable` overrides. A public review never
+supplies a local executable. Missing defaults
 require the original explicit local selections. Compute connection options remain
 explicit. Work that needs a missing source, destination or retained scratch root
 waits until it returns with the same native identity. Other independent batches
@@ -2046,7 +2334,7 @@ for its sample count. If the quoted lane becomes busy, the grant or path
 changes, or the disk governor reports new farming pressure before the
 request starts, the owner returns to the ordinary choice. Explicit
 `--compute-output` settings keep their selected format. With
-`POS2GPU_PHASE_TIMING=1`, `terminal_publication` shows the ordinary
+`--phase-timing on`, `terminal_publication` shows the ordinary
 choice, the measured ranges and the selected format.
 
 For independent GPU contributions, the owner sizes the next request using
@@ -2151,10 +2439,10 @@ keep their position in the group.
 If the broker grants a measured packed batch to a different worker, the
 owner can decline before sending the member IDs. It submits the first
 member and checks the price of the remaining batch at its exact size.
-With two funded receivers, a helper can deliver the first member while
+With two funded receivers, a worker can deliver the first member while
 the faster worker delivers the rest. With one receiver, the first delivery
 finishes before the remaining batch starts. Both paths preserve member
-order and the original deadline. With `POS2GPU_PHASE_TIMING=1`, the
+order and the original deadline. With `--phase-timing on`, the
 `packed_route_decline` and `packed_route_reprice` events identify the
 group, first member and batch width.
 
@@ -2170,12 +2458,12 @@ one, the owner sizes the batch for the earlier delivery. If the other
 workers would each take longer to deliver one member, the owner checks
 that the grant matches the worker and backend it used to size that batch.
 A first trial at a new batch size can still split into smaller requests.
-An idle helper can take a member when that shortens the fast worker’s
-batch and the helper can deliver during work left on other outputs. The
+An idle worker can take a member when that shortens the fast worker’s
+batch and the worker can deliver during work left on other outputs. The
 estimate includes shared network bandwidth, receive memory, output space
 and any scratch disks those outputs need. An unfinished group contributes
 only its next admissible batch. At the end of a job, a fast worker can keep
-an entire group if its batch should arrive before the helper’s first member.
+an entire group if its batch should arrive before the worker’s first member.
 When all slots are busy, the owner can size queued work for the next known
 delivery. A new worker’s first transfer can proceed while measured workers
 continue using larger batches.
@@ -2192,7 +2480,7 @@ It can keep a longer sequence when that sequence reaches the shortest time
 possible at the observed generation and write rates. Each grant rechecks
 the remaining members, workers, receiver memory and output drives. A
 change in those resources or new farming pressure releases the saved order.
-With `POS2GPU_PHASE_TIMING=1`, `terminal_grant` records the ordinary,
+With `--phase-timing on`, `terminal_grant` records the ordinary,
 proposed and issued writer and member range when the controller grants work.
 
 When a fresh fixed-size group fits one worker lease, it can arrive as
@@ -2226,37 +2514,94 @@ the most generation requests the owner had outstanding at once, including
 requests waiting for a worker. The `phases` object gives the logical bytes
 read and written in each construction phase.
 
-On the first machine, create a pool and an invitation for another machine:
+On the plotting machine, create the pool and start its broker once.
 
 ```bash
-xchplot2 compute setup --name storage-a
-xchplot2 compute invite worker-b.invite --name worker-b
+xchplot2 compute create --name storage-a
 ```
 
-Transfer the invitation privately to that machine, then run there:
+An ordinary `fill` uses this machine's CPU and GPUs directly. One fill can
+also use workers from several pools at the same time. To lend another machine
+to this pool, run `xchplot2 compute join` there. Open **Workers** on the plotting
+machine to see registrations and validated deliveries.
 
-```bash
-xchplot2 compute setup worker-b.invite
-```
+| What you want to do | Command |
+|---|---|
+| See nearby pools and saved memberships | `xchplot2 compute discover` (add `--json` for scripts) |
+| Pick a pool interactively and lend to it | `xchplot2 compute join --tui` |
+| Lend for this terminal session | `xchplot2 compute join --pool ID` |
+| Keep lending in the background and at login | `xchplot2 compute join --pool ID --background` |
+| Finish accepted work and stop lending | `xchplot2 compute leave` |
+| Use a pool's workers in plotting jobs | `xchplot2 compute plotting add-pool ID` |
+| Stop assigning new plotting work to a pool | `xchplot2 compute plotting remove-pool ID` |
 
-You can issue and accept invitations while an enrolled owner is plotting.
-Existing connections can keep using their credentials during the update.
-For a temporary helper, run `xchplot2 compute worker --join worker-b.invite`
-in its terminal.
-It uses the invited identity and saved resource limits and offers compute
-until you stop the process. Repeating the command for the same enrollment
-preserves the credentials already in use.
-`compute setup` also accepts the same invitation again. Repeating identical
-settings keeps the running helper and its active tasks in place.
+On first use, a worker with one eligible pool selects it automatically.
+When several are available, it prompts in a terminal and asks scripts to
+supply a pool ID. Use the full ID or a unique prefix of at least four
+hexadecimal characters. `compute discover --tui` prints the selected pool ID.
+`compute plotting add-pool --tui` applies that choice to plotting jobs.
+
+A worker can lend to one pool at a time. It shares its resource limits across
+that pool's brokers. Switching pools lets accepted work finish first.
+If `compute join --background` replaces a live worker and the new service
+fails to start, the command restores the previous settings and tries to
+resume the previous worker.
+`compute leave` disables automatic reconnection and retains the enrollment for
+a later join. In `compute discover`, **worker default** marks the pool a
+subsequent `compute join` selects. Use `compute status` to see the saved
+worker mode and live registrations.
+From the plotting dashboard, press `a`, then `b`. Select a pool and press
+Enter to see its worker command. Press `s` to add or remove the pool as a
+plotting source on this machine. New enrollments follow the policies of both ends.
+
+Both ends default to `open`. Any machine that can reach an enrollment-enabled
+broker can join automatically when both ends allow it. Choose the broker's
+minimum with `compute create --broker-policy MODE` or change it live with
+`compute configure --broker-policy MODE`. The plotting dashboard on the
+broker has the same setting under `a` (Add worker), then `p` (Change).
+On the joining machine use `--join-policy MODE` with `compute join` or
+`compute plotting add-pool`. The stricter setting applies.
+
+| Minimum, from least to most restrictive | What happens on the first join |
+|---|---|
+| `open` | The broker enrolls the machine automatically. |
+| `approve` | Review the named machine on the broker. Press `a` in its plotting dashboard or run `compute approve REQUEST` with the listed request ID. |
+| `code` | Enter the code displayed on the joining machine in the broker's dashboard or run `compute approve CODE`. |
+| `invite` | Transfer a private invitation and supply it when joining. |
+
+`compute approve` lists pending requests. Decline one with `compute deny REQUEST`.
+Requests expire after five minutes. Restarting with the same requirements
+resumes a pending request, including any stricter requirement it already
+negotiated. The worker saves its own key and signed membership
+and reconnects automatically. Changing enrollment policy affects new admissions.
+Use `compute revoke` to remove an existing member.
+
+Profiles from versions without explicit enrollment settings inherit `open`
+when used with this version. Set `--broker-policy code` to retain the previous
+approval workflow. A peer running the older pairing protocol still requires its code.
+Existing enrollments retain their prior plotting access. Scripts that used
+`compute join` only to add a source of workers should use
+`compute plotting add-pool` for that step.
+
+Pairing uses the broker's existing TCP port. An enrolled broker enables pairing
+by default when advertising. Use `compute broker --pairing off` to require a
+private invitation, or `compute broker --discovery off --pairing on` for direct
+pairing on a routed network. In the usual setup the machine that creates the
+pool runs its broker and signs new memberships. An additional broker running
+on another enrolled machine can relay requests. For unattended enrollment
+through a relay, keep the signing broker online with discovery or configure
+the relay's direct address on the signing machine with `compute configure
+--broker HOST:PORT`. An active shared plotting job there can also sign requests.
+For manual approval on the signing machine, use `compute approve --broker HOST:PORT`.
 
 On the plotting host, open the dashboard's Workers view or run
 `xchplot2 compute status -v`. Registration confirms contact with the
 broker. Eligibility also depends on the request's k, strength, device
-requirements and the helper's available resources. A first validated
+requirements and the worker's available resources. A first validated
 delivery confirms that the plotting host received usable work. The owner
 reconsiders unassigned work as the roster changes and measures each new
 worker instance on its own. A short remaining queue, a busy receiver or
-an occupied shared link can leave an eligible helper idle. A broker from
+an occupied shared link can leave an eligible worker idle. A broker from
 an earlier build can still supply aggregate capacity during an upgrade.
 
 A participating owner can reuse recent timings for the same worker instance,
@@ -2264,44 +2609,106 @@ physical receiving interface, resource request and output width. A fresh
 delivery on that route must confirm the cached interval. Decisions shows
 the sample count and age when the estimate uses earlier deliveries.
 
-Create a separate invitation for each additional machine. An invitation holds
-that machine's private TLS identity, not the pool's signing key. Delete
-transferred copies after joining. Enrollment is pool membership: every member
-can share with multiple plotting hosts. It is not an exclusive machine pair.
-`setup` reuses existing enrollment and broker selection, accepts the same resource
-settings as `configure`, and installs and starts a worker on a helper.
-A new plotting-host setup installs and starts a background broker.
-New setups use TCP 18444 for the broker and TCP 18445 for the worker.
-Use `--role plotter` or `--role worker` to choose the role explicitly.
-If service installation fails, use the startup command in the diagnostic with
-the saved enrollment and settings. To run the steps individually, use `init`,
-`join` and the foreground `worker` command.
+Private invitation files also support unattended enrollment. On the creator,
+run `xchplot2 compute invite worker-b.invite --name worker-b`. Transfer that
+file privately to the worker and run `xchplot2 compute join worker-b.invite`.
+Add `--background` to persist the worker. Issue a separate file for each
+machine and delete transferred copies after enrollment.
 
-After enrollment, `plot`, `fill`, and `grow` use shared compute automatically.
-New plotting-host setups share one persistent broker between jobs. To select
-an existing dedicated broker, use `setup --broker HOST:PORT`. For an embedded
-broker per job, use `setup --broker auto`. While a plotting job runs, its local
-executor offers bounded capacity. Nearby workers discover the broker and join.
-Several brokers can use one worker at once. The worker enforces one combined
-CPU, RAM, GPU and task-slot budget across their requests. One executor per
-enrolled machine identity prevents concurrent local jobs from advertising
-the same capacity twice.
+`compute create` starts one persistent broker for the plotting host. To run
+an embedded broker with each job, use `compute create --no-start` on a new
+host. A managed broker can also be started explicitly with `compute broker`.
 
-Run `compute worker` to keep offering capacity independently of a plotting
-job; it stays in the foreground until stopped. Save defaults for future jobs:
+A plotting machine can use several independent pools at once. Run these
+commands on the plotting machine.
 
 ```bash
-xchplot2 compute configure --cpus 4 --host-bytes 8G --gpu-bytes 4G
+xchplot2 compute discover
+xchplot2 compute plotting add-pool POOL_ID
 xchplot2 compute status
 ```
 
-On a helper that also farms, run `xchplot2 compute worker --harvester local`.
+A running pooled `plot`, `fill` or `grow` picks up the new source.
+A local `fill` can attach its first selected pool at a recoverable construction
+boundary. The pool session needs a host RAM budget above 160 MiB, and the
+current group's assembly workspace must also fit. An automatic fill that can
+run locally can start or continue that way when the pool cannot supply usable
+work within those limits. After a worker outage, it continues checking for
+workers that can handle the remaining groups. A fill started with an enrolled
+pool keeps its original plot identity through a fallback. With no selected
+pools the full job budget is available for local generation and construction.
+On a routed network, supply
+`compute plotting add-pool --broker HOST:PORT`.
+Both this command and `compute join --broker HOST:PORT` try saved enrollments
+at a new address before requesting membership. A moved broker can keep
+pairing disabled. The command authenticates the new address before saving it.
+An unchanged saved address can be reused while the broker is offline.
+Use `compute plotting add-pool --invitation FILE` or `compute join FILE` to
+import a private invitation offline. If you also supply a new `--broker`
+address and authentication fails, the enrollment is saved.
+Retry with `--pool ID --broker HOST:PORT` when the broker is reachable.
+To withdraw a source, use
+`compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
+original worker. The credentials and plotter identity are retained. An explicit
+`--compute-broker HOST:PORT` on a plotting job pins that job to one broker
+in the primary enrollment.
+
+The plotting machine assigns unstarted work using the workers and free
+slots each broker reports, the owner's outstanding requests and measured
+delivery times. A worker registered with two brokers in the same pool
+contributes its available slots once. A member already in progress keeps
+its lease and returns to the same plotting machine for assembly.
+Jobs using a reviewed resource profile also check each proposed worker
+against the hardware reservations recorded in that profile.
+
+By default, the plotter measures available memory and budgets for local
+generation, assembly and receiving remote work. Leave the resource flags
+unset for automatic operation. To cap the whole job, use `--max-host-ram`.
+For finer control, `fill --max-host-ram 48G --offer-ram 12G` permits up
+to 12 GiB of that 48 GiB for local member generation. Remote workers
+supply their own RAM.
+
+On a worker, `compute join --offer-ram 8G` caps that launch. A background join
+remembers its launch options across service restarts. A later join can change
+the offer within the machine-wide ceilings set by `compute configure`.
+
+Use `compute join --lend-when idle` to admit new work after five seconds
+with CPU activity at or below 10%. A worker lending a GPU also measures that
+adapter against the same threshold. A missing activity reading for an offered
+resource keeps admission paused. Accepted tasks finish.
+The default `available` policy uses current resource headroom. A machine set
+to `idle` with `compute configure` keeps that restriction on subsequent joins.
+`compute status --verbose` shows the selected launch policy with the saved
+machine ceiling applied. A worker applies those settings when it starts.
+Its live status reports whether it is currently admitting work.
+You can also set `--offer-cpus`, `--offer-vram`, `--offer-slots` and
+`--offer-backend` per launch or as machine-wide ceilings.
+
+```bash
+xchplot2 compute configure --offer-cpus 4 --offer-ram 8G --offer-vram 4G
+xchplot2 compute status
+```
+
+Replace the former worker options `--host-bytes` and `--gpu-bytes` with
+`--offer-ram` and `--offer-vram`. Plotting commands that used
+`--compute-offer-*` now use `--offer-*`.
+
+`compute configure --broker HOST:PORT` changes the saved worker pool's route.
+Use `--pool ID` with `--broker` to edit another enrollment. Resource limits
+apply machine-wide. Live job status identifies the pool for the saved worker
+intent alongside the observed worker counts.
+
+On a worker that also farms, run `xchplot2 compute join --harvester local`.
 `--chia-root DIR` selects its local Chia configuration. The worker holds new
 tasks while its recent lookup p95 reaches half the farming deadline. The
 default deadline is eight seconds and `--farming-deadline-ms N` sets another.
+If the configuration or log appears after startup, monitoring begins at the
+current end of the log. Changes to the selected root's configuration can move
+monitoring to a new local log during the same run.
 Fast zero-eligible challenges are excluded from this pressure estimate.
 Accepted tasks finish. Each broker sees that worker as paused, and the
-worker's foreground output shows the lookup pressure. When the tail recovers
+worker's foreground output shows the lookup pressure. Live status reports the
+reason when the worker can confirm it. When the tail recovers
 or observations expire, the worker returns to its configured admission state.
 
 On Windows and Linux, a compute worker that detects a lost GPU withdraws its
@@ -2316,15 +2723,20 @@ driver error during recovery. After recovery, GPU members run in isolated
 processes until the worker restarts. If only smaller plots fit when the GPU
 recovers, a fresh process periodically checks whether larger ones can run.
 
-A standalone worker adapts to its available CPU affinity and host RAM, with one
+A standalone worker adapts to its available CPUs and host RAM, with one
 task slot and automatic CPU/GPU selection. Saved or explicit limits remain
-caps. The worker rechecks available VRAM between assignments and while idle.
+caps. On Linux, the worker adjusts new offers when its cgroup CPU quota or
+RAM limit changes. CPU offers also account for other processes sharing a
+quota on the worker or its parent cgroup. For example,
+with `--offer-cpus 2`, raising a one-CPU quota to four CPUs lets an idle
+worker offer two. The worker rechecks available VRAM between assignments
+and while idle.
 When another application takes or releases GPU memory, the same worker can
 change tiers, withdraw plot sizes or offer them again. Each tier includes the
 backend's safety allowance and its own host RAM requirement. The broker uses
-observed delivery times to estimate how quickly a busy helper can finish.
+observed delivery times to estimate how quickly a busy worker can finish.
 On Windows, a HIP worker also checks its OS-assigned memory budget and the
-dedicated memory in use on its selected GPU. Set `--gpu-bytes` to a known
+dedicated memory in use on its selected GPU. Set `--offer-vram` to a known
 safe limit when Windows cannot identify the physical GPU or report these
 counters. The Workers view shows **Waiting for GPU memory** when a selected
 local GPU could resume after other applications release memory.
@@ -2342,16 +2754,15 @@ memory. This also covers buffers the operating system reports as shared.
 When the worker keeps a buffer for reuse, it reports the remaining RAM and
 the revised per-job memory requirement together. Each broker can use the
 new figures to admit its next queued job as the previous lease finishes.
-A plotting job partitions its host budget between the embedded service, local work,
-construction and optional remote encoding, honoring saved offered limits.
+A pooled job budgets for local generation, construction, coordination and optional remote encoding within its host limit.
 A worker registers with up to 128 brokers by default. Save another limit with
 `compute configure --max-brokers N`, or override it with
-`compute worker --max-brokers N` (1..4096). Each registration consumes reserved
-transport RAM; automatic local executors lower their registration limit to
-fit the offered memory. Dedicated workers enforce the saved or explicit limit;
-when lowering their host RAM, lower `--max-brokers` too if startup reports an
-insufficient transport budget. For example, a 512 MiB CPU worker can use
-`compute configure --max-brokers 16`.
+`compute join --max-brokers N` (1..4096) for the current lending session.
+A background worker reuses that override when its service restarts.
+Each registration reserves transport RAM. With discovery enabled, workers can
+register with fewer brokers than their saved ceiling to leave room for generation. An explicit
+`compute join --max-brokers N` requests that transport capacity at startup
+and reports an error if the offered RAM cannot hold it.
 Status reports deferred brokers when the limit is
 reached. Idle registrations rotate to admit waiting brokers; granted or active
 work keeps its registration until its reservation is released.
@@ -2392,10 +2803,15 @@ restarted draining worker is drained until explicitly resumed. Controls on
 unmanaged workers using explicit TLS files last only for that process. Status
 reports this distinction. Use `--worker HOST:PORT` to query or control a worker
 when discovery is unavailable. Explicit endpoints select the services to
-query; otherwise status uses saved broker settings and LAN discovery.
+query. By default, status checks selected plotting pools and the saved
+broker addresses for the worker's selected pool. Worker controls use that
+pool's routes. Both can discover additional addresses when LAN discovery is on.
+Use `compute status --pool ID` to query an inactive enrollment explicitly.
 `--limit` bounds each broker section (default 128, maximum 4096);
-`--timeout-ms` bounds network queries (default 5000). JSON includes errors and
-truncation indicators. Live pages can change while being read.
+`--timeout-ms` bounds network queries, including hostname resolution
+(default 5000). A timed-out operating system lookup can finish in the
+background. Each process allows up to four such lookups at once. JSON
+includes errors and truncation indicators. Live pages can change while being read.
 
 Discovery advertisements are untrusted hints. Status and work connections
 require mutual TLS in the enrolled pool. Builds can collaborate when their
@@ -2411,8 +2827,10 @@ drained workers to accept new tasks.
 
 ### Background workers and brokers
 
-Save resource and network defaults with `compute configure`, then install a
-service for this enrolled machine:
+Use `compute join --background` to start lending now and at future logins,
+and `compute leave` to finish accepted work and disable the worker. Use
+`compute create` to start a persistent broker. The service commands give
+direct access to their user-service definitions and controls.
 
 ```bash
 xchplot2 compute service print
@@ -2427,9 +2845,26 @@ The default role is `worker`; add `--role broker` for a dedicated broker.
 starts the service and arranges subsequent startup. `start`, `stop`, `restart`
 and `remove` act only on the service generated for this identity. Use
 `compute drain` on workers and wait for `drained` before stopping if accepted
-tasks should finish first. Restart after changing saved defaults or replacing
+tasks should finish first. This also applies to workers still running an
+older executable during an upgrade. Restart after changing saved defaults or replacing
 the executable. After restarting a drained worker, run `compute resume` to
 accept new tasks; restarting alone does not clear its saved drain setting.
+
+`compute create`, `compute join --background`, and service installation,
+start and restart wait for the broker listener or the local worker executor
+to be ready. A worker can start while its broker is offline. If the first
+start fails, the enrollment and settings are saved. For an occupied port,
+free the port and retry the command shown, or use `compute create
+--broker-port PORT` or `compute join --background --listen HOST:PORT`
+with an available port. Include the same `--directory` for a custom setup.
+`compute create` authenticates the local broker on the requested port and
+saves an address on a listening IP family. A retry applies staged listener
+and discovery settings to the running service.
+
+Background brokers use the port and interfaces saved by `compute create`
+or `compute configure`. To update an older broker service definition that
+reads the user's default TOML at startup, run `compute service install --role
+broker` followed by `compute service restart --role broker`.
 
 An Intel GPU worker can remain registered after a compute-engine reset.
 If Level Zero reports `DEVICE_LOST` and subsequent jobs on that worker
@@ -2444,6 +2879,11 @@ Use `compute service status` to check the task and `compute status` to confirm
 that the worker has rejoined the pool.
 
 ### Networks and dedicated brokers
+
+Run `xchplot2 compute discover` on a worker or plotting host to see nearby
+pools and saved memberships before enrolling. It shows each advertised
+machine name, pool ID and address. Use `--interface NAME` to select a network, `-v` for full pool IDs or
+`--json` for scripts. Seeing an announcement does not enroll the machine.
 
 LAN discovery uses mDNS/DNS-SD on active multicast interfaces. It excludes
 loopback and point-to-point VPNs unless selected explicitly. Sharing listeners
@@ -2472,15 +2912,17 @@ xchplot2 compute configure --broker 192.168.1.10:18444
 xchplot2 compute configure --broker auto
 ```
 
-`compute worker --broker HOST:PORT` can repeat direct addresses and also
+`compute join --broker HOST:PORT` can repeat direct addresses and also
 browse discovered brokers. When IPv4 and IPv6 both reach the same broker,
 the worker counts it once and keeps its working plot-data address. A newly
 discovered broker can use the remaining capacity. With `--discovery off`,
 a standalone worker needs a direct broker. Broker and worker `--listen` / `--advertise`
 options override saved listener settings. Save predictable ports with
 `compute configure --broker-port 18444 --worker-port 18445`, then restart
-the affected services. The worker port also applies to a plotting job's local
-executor. Changing a local dedicated broker port updates its matching saved
+the affected services. A newly enrolled foreground worker chooses an available
+port. A newly enrolled background worker defaults to TCP 18445 so a firewall
+rule can remain in place across logins. Ordinary local generation needs no
+worker listener. Changing a local dedicated broker port updates its matching saved
 loopback route. Update explicit routes on remote machines to use the new port.
 Older compute profiles default to TCP 18444 for the broker and an available
 port for the worker. Set `--worker-port 0` to select an available worker port.
@@ -2498,8 +2940,8 @@ plot data. For example, with `10.10.10.2` on the plotting host and
 # Plotting host
 xchplot2 compute broker --listen 10.10.10.2:18444 --discovery off
 # GPU worker
-xchplot2 compute worker --broker 10.10.10.2:18444 --listen 10.10.10.1:18445 \
-  --advertise 10.10.10.1:18445 --discovery off --backend gpu
+xchplot2 compute join --broker 10.10.10.2:18444 --listen 10.10.10.1:18445 \
+  --advertise 10.10.10.1:18445 --discovery off --offer-backend gpu
 ```
 
 Use `--compute-broker 10.10.10.2:18444` on the plotting job. An existing
@@ -2508,19 +2950,45 @@ for both broker options and keep the worker listener and advertisement on
 the dedicated link. The plotting host must be able to reach the advertised
 worker port.
 
+A worker using explicit `--ca`, `--cert` and `--key` files runs in the
+foreground. Enroll the machine with `compute join` to use `--background`.
+With explicit TLS credentials, a broker or worker accepts connections on its
+bound address. Use `--interface NAME` to restrict a wildcard listener to
+selected interfaces plus loopback. LAN discovery and pairing require saved
+enrollment.
+When `--listen` specifies a hostname, the listener binds the available
+local addresses for that name on the same port. Discovery advertises the
+bound routes on the selected interfaces.
+For a wildcard worker listener, registration uses a bound address on the
+interface leading to the broker, including when the two listeners use different
+address families. If that interface has only link-local IPv6, a plotting host
+on the same link selects its own interface and checks the worker's certificate.
+Use `--advertise HOST:PORT` for a separate plotting link. On a link-local-only
+LAN with older builds, supply an advertised address scoped for the plotting host.
+
 Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
 enabled. On each machine, `compute firewall` prints commands for its saved
-ports, inbound role (`broker`, `worker`, or `both`) and the peer addresses or
-LAN subnet you permit.
+listeners, inbound role (`broker`, `worker`, or `both`) and the peer addresses
+or LAN subnet you permit. A worker's saved `compute join --listen HOST:PORT`
+takes precedence over `--worker-port` across restarts. To switch back to the
+configured default, run `compute leave` and then `compute join`. Add
+`--background` to the join command to run the worker in the background. A specific
+bind address limits the worker TCP rules to that address and its address
+family. Regenerate the rules if a listener hostname changes address.
 
 ```bash
 # Broker host with its LAN interface in the FedoraServer zone
 xchplot2 compute firewall --firewall firewalld --zone FedoraServer --role broker --from 192.168.1.0/24
-# Helper host using UFW on enp3s0
+# Worker host using UFW on enp3s0
 xchplot2 compute firewall --firewall ufw --interface enp3s0 --role worker --from 192.168.1.0/24
 ```
 
-Review and run the printed commands locally. The firewalld commands add both
+On Windows, `compute firewall --firewall windows --role worker --from 192.168.1.0/24`
+prints source-scoped PowerShell rules. Add `--interface "Ethernet 2"` to limit
+them to a named adapter. When the saved configuration uses an interface index
+or `lo`, the command prints the corresponding Windows adapter alias. Review
+the commands and run them in an elevated shell.
+The firewalld commands add both
 runtime and permanent rules. The UFW commands use the selected or saved
 interfaces. Use `--discovery off` for direct routes without mDNS, and repeat
 `--from` for additional IPv4 or IPv6 peers. Use `firewall-cmd --get-active-zones`
@@ -2532,19 +3000,29 @@ and [UFW manual](https://manpages.ubuntu.com/manpages/jammy/man8/ufw.8.html).
 The saved setup is in `$XDG_CONFIG_HOME/xchplot2/compute`, falling back to
 `$HOME/.config/xchplot2/compute`; Windows instead defaults to
 `%LOCALAPPDATA%\xchplot2\compute` when `XDG_CONFIG_HOME` is unset.
+If neither account path is absolute, planning and plotting use local resources by default.
 `compute ... --directory DIR` or plotting's
-`--compute-directory DIR` selects another setup. Preserve it for recovery:
+`--compute-directory DIR` selects another setup. Pool credentials and
+exported invitations require a location that enforces owner-only access.
+You can keep the default setup when your plot destination is a shared volume.
+Preserve the setup for recovery:
 the stable node identity scopes fixed seeds, so the same supplied seed on two
-enrolled plotting machines creates different plot identities. Private saved
-manifests can be resumed directly with `batch` without re-deriving keys.
-Old ordinary manifests continue to use their original engine; use
-`plot --compute off --resume` when resuming one after enrollment.
+enrolled plotting machines creates different plot identities. New scoped
+plot manifests record their storage owner so `plot --resume` can check a
+supplied seed after changing compute setups. To recover an older scoped
+manifest after losing its setup, use `batch FILE --resume` or omit `--seed`
+and select the original file with `plot --resume --manifest FILE`.
 
 ### Overrides and interruption
 
 `--compute off` disables automatic sharing for a plotting command.
-`--compute-local off` uses pool workers without offering local capacity.
-Omit explicit private NUMA or multi-device selectors for remote-only work.
+`--compute-local off` delegates member generation to pool workers. The
+plotting machine still receives the results and assembles the files.
+Use `--devices cpu` or `--devices gpu` to select a backend for remote workers.
+`--devices all` allows either backend. A plotting machine with only CPUs can
+use GPU workers in any of its selected pools.
+Local device selections such as `--device 0`, `--devices gpu0`, and
+`--devices cpu0,gpu0` require local compute.
 `--compute-broker HOST:PORT` overrides the saved broker for one job.
 Advanced direct connections can still supply `--compute-owner-id`,
 `--compute-ca`, `--compute-cert` and `--compute-key`; the broker and worker
@@ -2553,16 +3031,23 @@ that explicit interface. It does not keep a signed membership registry or
 propagate policy updates; use saved enrollment for managed revocation and
 renewal. An enrolled peer still applies its own policy to direct connections.
 
-`--compute-owner-id ID` also overrides an enrolled machine's storage-owner
-namespace and keeps a stable broker owner for the broker's `--owner-share ID:WEIGHT`
-setting. Use a distinct explicit ID for each concurrent job. Without this
-override, automatic jobs get separate temporary broker owners while retaining
-the machine's stable key namespace.
+`--compute-owner-id ID` overrides an enrolled machine's storage-owner
+namespace and uses that same ID on every selected broker for
+`--owner-share ID:WEIGHT`. Use a distinct explicit ID for each concurrent
+job. Finishing the job releases its owner slot. If a named owner disconnects,
+a full broker can reuse its slot after its work and lease interval have ended.
+By default, automatic jobs get temporary broker owners. New grouped
+`plot` and `fill` jobs retain the enrolled machine's key namespace even
+when it has removed its last plotting pool. Resuming a saved job preserves
+its original plot identities.
 
 `--compute-inflight N` bounds outstanding work, `--compute-codec-ram auto|SIZE`
 controls the optional encoding partition (`0` disables it), and
 `--compute-timeout-ms N` / `--compute-socket-timeout-ms N` bound task and socket
 waits. The defaults are one hour per task and 30 seconds per socket operation.
+The socket timeout accepts 1 to 3600000 milliseconds on the owner, worker
+(`compute join --tls-timeout-ms`) and broker (`compute broker --timeout-ms`).
+The worker's `--task-timeout-ms` also bounds execution and transfer.
 If a task expires during admission, a short control deadline lets the worker
 receive the broker's acknowledgement and release the slot. The original
 deadline still bounds execution.
@@ -2573,14 +3058,19 @@ If the connection breaks during execution, the owner can retry on another
 eligible worker as soon as it reports the lost transfer. The broker keeps
 the original worker's resources reserved until it finishes or its lease
 expires. Only the current attempt can deliver the result.
-If a helper reports zero T1 matches before sending any plot data, the owner
+If a worker reports zero T1 matches before sending any plot data, the owner
 can retry the same member or batch once on another available executor. If
 that retry has no available executor, the error names the failing worker
 and instance. The original task deadline still applies.
 
-`--compute-frame-bytes SIZE` bounds each transport frame. Local offer overrides
-are `--compute-offer-cpus`, `--compute-offer-ram`, `--compute-offer-vram`,
-`--compute-offer-slots`, and `--compute-offer-backend`. `compute worker --help`
+`--compute-frame-bytes SIZE` bounds each task data frame. The owner accepts
+4096 bytes to 16 MiB. The worker's `--max-frame-bytes` accepts 4096 to
+67108864 bytes, up to its `--max-task-bytes` setting. The owner and
+worker negotiate the smaller frame size and task timeout before sending work.
+With an older peer, match the frame sizes. Older workers also require the
+owner's task timeout to fit their configured limit. Local offer overrides
+are `--offer-cpus`, `--offer-ram`, `--offer-vram`,
+`--offer-slots`, and `--offer-backend`. `compute join --help`
 lists standalone task, thread, window and transport limits.
 
 For pooled construction, `--compute-output auto|packed|encoded` selects the
@@ -2611,7 +3101,7 @@ granted worker and endpoint before sending the member IDs. New arrivals can
 still receive single-member probes.
 When several destinations have enough RAM to receive independently, the
 owner can reserve a measured batch on a fast worker while another destination
-tries a new helper. The other destinations can submit work as soon as the
+tries a new worker. The other destinations can submit work as soon as the
 broker grants the batch. If the worker leaves or the receive budget shrinks,
 the owner can send the original members individually.
 The broker reports a common batch width and the number of slots that can
@@ -2644,7 +3134,7 @@ the affected HDDs and suspends writer trials there.
 a repeatable comparison. The default is `auto`. The plotting JSON includes
 the peak active destinations, packed members streamed to scratch, fresh
 groups received from workers, and counts of independent contribution leases
-and members. Set `POS2GPU_PHASE_TIMING=1` on the worker to
+and members. Set `--phase-timing on` on the worker to
 see member generation and chunk encoding wall times. For independent
 contributions, `pinned output wait` measures how long the preceding consumer
 holds the buffer before the device-to-host copy. Packed GPU generation
@@ -2673,7 +3163,9 @@ generation tasks.
 Workers may arrive or leave while jobs run. Lost or expired work is retried
 without publishing incomplete results. Available local compute permits
 fallback during broker outages. A storage-only job waits within its task
-deadline, then reports failure while preserving recovery state. Broker
+deadline. If a broker's task table is full, the owner can use another selected
+broker with an eligible worker. A pinned request waits for its broker to
+admit it. Expired requests preserve recovery state. Broker
 restarts fence old leases; plot commits remain on their storage owners.
 Stopping a job also stops any broker and executor it owns. Other local jobs
 can take over the executor and retry unfinished work.
@@ -2710,9 +3202,10 @@ xchplot2 compute renew-sign machine.request machine.replacement
 xchplot2 compute renew-import machine.replacement
 ```
 
-Restart the renewed machine's services to use the new credentials. Repeat the
-same command and file paths if interrupted; renewal retains the pending key
-and signed response for recovery. Certificates last at most one year and
+The authority saves the replacement before it supersedes the current
+certificate. Restart the renewed machine's services to use the new credentials.
+Repeat the same command and file paths if interrupted. Renewal retains the
+pending key and signed response for recovery. Certificates last at most one year and
 cannot outlive the pool authority. An expired leaf can be renewed while the
 saved private key and authority remain valid. The authority lasts ten years;
 its expiry or loss of its signing key requires a new pool and re-enrollment.
@@ -2722,17 +3215,37 @@ is available. Keep plot manifests for recovery of existing output identities.
 ## Configuration and argument files
 
 `--config FILE` loads a configuration file. Without it, xchplot2 looks for
-`$HOME/.config/xchplot2/config.toml` (Windows: `%APPDATA%\xchplot2\config.toml`).
+`$XDG_CONFIG_HOME/xchplot2/config.toml`, falling back to
+`$HOME/.config/xchplot2/config.toml` (on Windows, `%APPDATA%\xchplot2\config.toml`).
+If that file is absent, commands use their built-in defaults. An existing
+configuration must be readable and valid. A file named with `--config`
+must also exist. Configuration errors stop the command before work starts.
 The supported syntax is a small TOML
-subset: named sections and scalar `key = value` entries, with double-quoted
-strings and `#` or `;` comments. Arrays, nested tables, and multiline strings
-are unsupported.
+subset with named sections, scalar `key = value` entries, double-quoted
+strings, and `#` or `;` comments. Specify each key once per section.
+Double-quote values that contain spaces or literal delimiters. Paths and
+addresses such as `/mnt/plots` and `[::1]:18444` work unquoted.
+Inside quotes, use `\\` for a backslash and `\"` for a double quote.
+Arrays, nested tables, and multiline strings are unsupported.
 
-Use long option names without `--`. `[defaults]` applies to every command;
-a section such as `[plot]`, `[fill]` or `[bench]` overrides those defaults.
-Compute service sections use `[compute.broker]` and `[compute.worker]`. Explicit
-command-line flags override the same options from the file. Put options
-that only apply to one command in that command's section:
+Use long option names without `--`. Keys before the first section apply
+to every command. Entries in `[defaults]` override those keys. A command
+section such as `[plot]`, `[fill]`, or `[bench]` overrides the defaults.
+Use `[compute]` for shared compute options, `[compute.join]` or
+`[compute.broker]` for a specific compute command, and
+`[compute.plotting.add-pool]` or `[compute.plotting.remove-pool]` for a
+plotting action. Explicit command-line options take precedence. xchplot2 checks
+section names, option names, and option values throughout the file before
+starting a job. It checks paths, available resources, and options that depend
+on one another when it runs the selected command.
+
+Farm inspection and control commands apply the defaults their mode accepts.
+For example, `plan --metadata-only` and `plan --assess-jobs` read the saved
+harvester profile even when `[plan]` sets `harvester` for new plans.
+
+Supply `--harvester-log DIR FILE` and `--relocate OLD NEW` on the command line
+or in an argument file. Each requires two paths, and each configuration entry
+holds one scalar value.
 
 ```toml
 [plot]
@@ -2776,7 +3289,8 @@ than interpreted as `28`. Decimal integers retain optional signs and leading
 whitespace; size arguments retain their documented units and fractional forms.
 
 Later flags override earlier values. `@~/bench.args` expands the leading
-`~/` in the argument-file path. Inside the file, `#` starts a comment;
+`~/` in the argument-file path. If the file cannot be opened or read, the
+command exits before starting work. Inside the file, `#` starts a comment;
 shell quoting, variable expansion, and nested argument files are unsupported.
 Use the configuration file or directly quoted CLI arguments for paths with
 spaces. For `plan` and `fill` destination lists, use
@@ -2791,6 +3305,10 @@ file; every file starts at member index zero.
 `--seed` and saved-job resume preserve those identities. The collection number (u8)
 selects a challenge-isolation boundary. Every member of a group shares its
 group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || collection`.
+Use `--collection N` or `-g N` to choose a number from 0 through 255.
+In planner JSON, each destination's `collection_slots` counts the collections
+available per identity family. For PoS2 plots, the `collection` field in
+inventory JSON (schema 3) gives the number read from the plot header.
 
 The official version 2 format from
 [pos2-chip PR #118](https://github.com/Chia-Network/pos2-chip/pull/118)
@@ -2817,7 +3335,8 @@ do not establish support in a released farmer or network activation.
 compute pool or grouped construction, plotting uses one GPU by default. CPU plotting is opt-in and uses xchplot2's native C++ member generator.
 A CPU worker generates and sorts the member in RAM, then hands the fragments to
 the plot writer. The RAM estimate accounts for k, strength and the number of CPU
-threads. When all match targets for a key fit in one bucket, threads share a read-only
+threads. Supported plot sizes are even k values from 18 through 28. Strength ranges
+from 2 through the smaller of 17 and k − 3. When all match targets for a key fit in one bucket, threads share a read-only
 index and can skip the temporary query table.
 The SYCL and CUDA-only builds use the same generator. When CPU and GPU workers
 share a batch, the scheduler starts with estimates for the selected k and
@@ -2829,10 +3348,10 @@ Combine selectors with commas:
 | Selector | Workers |
 |---|---|
 | `0` or `gpu0` | One GPU |
-| `gpu` | Every visible GPU |
-| `cpu` | Every CPU NUMA node |
+| `gpu` | Every GPU eligible for automatic plotting |
+| `cpu` | Every CPU NUMA node available to the process |
 | `cpu1` | One CPU NUMA node |
-| `all` or `gpu,cpu` | Every GPU and CPU NUMA node |
+| `all` or `gpu,cpu` | Every eligible GPU and available CPU NUMA node |
 
 ```bash
 xchplot2 plot ... --devices gpu
@@ -2851,16 +3370,23 @@ and their tiers. Storage, CPU compression, and PCIe bandwidth are shared.
 `--cpu-workers auto|max|N|off` sets the count **per selected NUMA node**.
 Selecting a nonzero count also opts in to CPU plotting. `auto` starts from
 four workers per node when CPU-only, or one per node beside a GPU, then
-reduces the count to fit available RAM. `max` is bounded by RAM and core count;
+reduces the count to fit available RAM and CPUs. `max` allows one worker
+per available logical CPU on each selected node, subject to RAM. An explicit
+`N` requests up to that many workers per node. Available host RAM and the
+Linux CPU quota limit their combined count.
 `0` or `off` disables CPU workers even with `--devices all`.
 
 Each CPU worker needs its own working set. Before each new plot, it checks
 available RAM again and waits for a peer to free memory if necessary. It
-retires after `XCHPLOT2_CPU_WAIT_SECS` (default 300) if memory does not return.
-`XCHPLOT2_CPU_RESERVE_MB` keeps RAM available for other work.
+retires after five minutes if memory stays unavailable.
+Use `--reserve-ram SIZE` to keep RAM available for other work.
 
 CPU workers run at nice +10 by default and are pinned to their selected NUMA
-node. The native generator sizes its thread team from the available CPUs and
+node on Linux. Device enumeration and worker placement honor the inherited
+affinity mask, including `taskset` and cpuset limits. Automatic thread budgets
+and worker offers also honor the tightest Linux cgroup CPU quota. They use
+whole CPU lanes, rounded down, with one lane for a positive quota below one CPU.
+The native generator sizes its thread team from the available CPUs and
 its input size. Each worker reserves its own table memory before generation.
 The writer uses the existing shared compression pool.
 
@@ -2874,7 +3400,7 @@ For a running plotter, inspect all thread masks with:
 grep -h Cpus_allowed_list /proc/$(pgrep -n xchplot2)/task/*/status | sort | uniq -c
 ```
 
-`XCHPLOT2_CPU_NO_PIN=1` disables pinning for comparison. Use
+Use
 [`bench`](#benchmarking) on your machine before increasing worker counts.
 
 ### Batch completion and worker rates
@@ -2882,7 +3408,7 @@ grep -h Cpus_allowed_list /proc/$(pgrep -n xchplot2)/task/*/status | sort | uniq
 With `-v`, multi-worker jobs report each worker's rate and suggested batch
 sizes that reduce idle time at the end. A tail guard stops a slower worker from starting
 a plot when faster workers are expected to finish the remaining queue sooner.
-It applies to CPUs and GPUs. `XCHPLOT2_TAIL_GUARD=0` disables the guard.
+It applies to CPUs and GPUs.
 Rate estimates and already-running plots can still leave a tail.
 
 Shared stderr lines may interleave between workers. The stdout paths identify
@@ -2903,12 +3429,11 @@ Precedence, highest first:
 
 1. A specific GPU's `<id>:<tier>` token.
 2. `gpu:<tier>` or `all:<tier>`.
-3. A non-auto global `--tier`, then `XCHPLOT2_STREAMING_TIER`.
+3. A non-auto global `--tier`.
 4. Automatic selection from free VRAM.
 
 The specific `:auto` override restores automatic selection for that GPU.
-Global `--tier auto` leaves the environment default in effect; unset
-`XCHPLOT2_STREAMING_TIER` to restore global automatic selection.
+Global `--tier auto` restores automatic selection.
 CPU tier suffixes, unknown tiers, and conflicting tiers for the same GPU ID
 are rejected. See [memory requirements](#memory-requirements) for this branch's
 tiers. `scripts/test-multi-gpu.sh` checks parsing and, when enough GPUs are
@@ -2925,22 +3450,32 @@ xchplot2 plot ... --devices 0,1 --shard-plot
 xchplot2 plot ... --devices 0,1 --shard-plot --host-bounce
 ```
 
-Sharding is experimental and GPU-only. Compare it with the independent work
-queue using [`bench`](#benchmarking) on your hardware.
+Sharding is experimental and GPU-only. Its replicated tables and distributed
+sort scratch have no per-shard peak model. Use the work queue for
+`--max-host-ram`, a nonzero `--max-vram`, an explicit `--vram-margin`, or
+`--check-vram on`. Sharding runs without a modeled VRAM reserve or peak check.
 
 `--strategy auto|work-queue|pipeline|shard` explicitly selects the strategy.
-Auto normally chooses the work queue; with multiple devices it chooses a
-pipeline if the smallest GPU's total capacity is below Tiny's base peak.
-This is a strategy heuristic; actual memory admission can still refuse it.
+Auto runs independent workers. A multi-device work queue reports and skips
+GPUs that cannot dispatch kernels or fit the selected tier and margin in
+measured free memory. With automatic tiers each GPU must fit at least Tiny.
+The remaining GPUs and selected CPU workers can continue.
 The pipeline requires two or three GPUs and assigns different stages to
 them. `--pipeline-plot` opts in directly, and
 `--pipeline-stage-tiers tiny:minimal` sets one tier per stage (two or three
-colon-separated `tiny` or `minimal` values). Pipeline plotting rejects
-`--max-host-ram`; select `--strategy work-queue` when a host-memory cap is needed.
+colon-separated `tiny` or `minimal` values). Each stage needs its full tier
+peak, backend sort scratch and VRAM margin. Use `--strategy work-queue` for
+`--max-host-ram` or `--check-vram on`.
 `--pipeline-depth N` controls the preallocated boundary-buffer count
 (default 2); increasing it uses more pinned host RAM. These strategy and
 stage controls apply to `plot` and `batch`. Remove `--prefer-peer-copy`
-from older commands. Peer transport is the default.
+from older commands. Sharded plots use peer transport by default. A
+two-GPU pipeline uses pinned host memory by default and accepts
+`--pipeline-peer-copy on` for a device-memory handoff. The receiving GPU's
+`--max-vram` limit includes every handoff buffer at the selected depth.
+The stage uses the remaining VRAM for its tier and final sort. If the usual
+device order cannot fit the selected stage tiers and handoff buffers, the
+pipeline checks other placements on the selected GPUs.
 
 ## Benchmarking
 
@@ -2957,7 +3492,7 @@ xchplot2 bench -k 18 -n 3 -o /tmp
 # Measure one GPU at k=28 after two warmup plots
 xchplot2 bench -k 28 -n 10 --warmup 2 --devices 0 -o /scratch
 
-# Also run a tmpfs pass to isolate compute from disk I/O
+# Also benchmark on a RAM filesystem when one has enough free space
 xchplot2 bench -k 28 -o /scratch --compute-only
 ```
 
@@ -2976,19 +3511,30 @@ xchplot2 bench -k 28 -o /scratch --compute-only
 | `--target-size TiB` | Estimate time to fill this capacity instead of the output directory's free space |
 | `-v`, `-q` | More worker detail, or quieter informational output |
 
+On Windows, the benchmark holds a read handle when the filesystem is outside
+NTFS and ReFS, its type is unavailable, or it reports only legacy file IDs.
+Other programs can read or rename these plots during the run and edit retained
+plots afterward.
+
 The queue contains `(warmup + num) × workers` plots. Faster workers can
 complete more of that queue; `-n` does not guarantee equal per-worker counts.
 Each worker's warmup is excluded separately. `-v` adds the steady-state
 window and detailed per-worker measurements to the report. Increase `-n` if a short run
 cannot measure a slower worker.
 
-Every pass includes FSE compression and real file writes. The second
-`--compute-only` pass uses tmpfs if there is enough room; otherwise it warns
-and reports a `compute+cache` pass in the output directory. Inspect that label
-before interpreting the difference as disk overhead.
+Every pass includes FSE compression and file writes. The second
+`--compute-only` pass checks `XDG_RUNTIME_DIR` and `/dev/shm` on Linux, or the
+Windows temporary directory. It uses a verified RAM filesystem with enough space.
+Otherwise it reports a `compute+cache` pass in the output directory.
+The disk-overhead estimate requires a disk first pass, a RAM second pass,
+and measurements from the same workers using the same pipelines.
 
-Bench removes its generated files by default. `--keep` retains disk output;
-temporary tmpfs output is always removed to release the RAM. Results and
+Bench removes its generated files by default. `--keep` lists and retains
+completed plots in the output directory. If interrupted before a pass
+finishes, bench reports the number of plots published in that pass and exits
+with status 4 after cleanup. Bench also cleans up its temporary RAM directory
+and any output that became visible before its publication could be confirmed.
+If cleanup fails, it reports the affected path and exits with status 2. Results and
 time-to-fill estimates are printed to stderr. See [BENCHMARKS.md](BENCHMARKS.md)
 for the project's recorded measurements and comparison methodology.
 
@@ -2999,13 +3545,11 @@ per-pass throughput, measurement windows, worker labels, actual recorded
 pipelines, and per-worker counts and interval spread. An empty pipeline means
 that the worker did not record one; the requested tier is not an assertion
 about the pipeline actually used. `workers_unmeasured` retains the human
-report's lower-bound warning. The second pass is labeled `tmpfs` or
-`compute+cache` as appropriate. Human output and progress remain on stderr;
-without `--json`, stdout stays unchanged. Valid UTF-8 is preserved; invalid
-filesystem bytes are represented individually as `\u00XX` escapes. Compare
-runs under similar device
-load: concurrent GPU use can change results, and this report does not diagnose
-why a rate changed.
+report's lower-bound warning. The second pass is labeled `tmpfs` on Linux,
+`ramdisk` on Windows, or `compute+cache` when it used the output directory.
+Human output and progress go to stderr. The output directory follows the
+[JSON path encoding](#grouped-plotting-and-drive-filling). Compare runs under
+similar device load because concurrent GPU use can change the measured rate.
 
 ## Memory requirements
 
@@ -3014,23 +3558,34 @@ Minimal, and Tiny. Pinned is a separate manual tier, not a smaller automatic fal
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
+OpenCL plotting requires a live free-memory counter from the selected
+adapter. Supported sources are the AMD OpenCL free-memory extension, Intel
+Sysman for a matching PCI function, and on Windows the DXCore budget and
+usage counters for a matching adapter LUID. Automatic selection skips
+unmeasured devices and ambiguous OpenCL matches. `xchplot2 devices -v` also
+reports missing OpenCL kernel requirements (SPIR-V, Intel USM or fine-grained
+system SVM, and 64-bit atomics). Shared-memory counters support admission only.
+
 On Windows with the HIP backend, direct single-GPU plotting and its memory
 watchdog use the driver's reading for the plotting process. When sharing the
-Radeon with another application, `POS2GPU_MAX_VRAM_MB` can bound a direct
+Radeon with another application, `--max-vram SIZE` can bound a direct
 plot's memory use. A compute worker with an automatic GPU limit also reads
 Windows' adapter-wide usage and process budget as it updates its offer.
 
 Integrated Intel GPUs share host memory. Admission uses the driver's free
 host-memory reading, bounded by physical host RAM and the runtime's allocation
-cap. CPU allocations and cache activity affect those counters, so they cannot
-measure dedicated GPU memory use. `POS2GPU_ASSERT_VRAM=1` is unavailable on
-these devices; use `POS2GPU_ASSERT_VRAM=0` for throughput benchmarks. CPU byte
-parity and full-proof checks still apply to plotting correctness.
+cap. CPU allocations and cache activity affect those counters.
 See the [integrated Intel limitation](#troubleshooting) before production use.
 
-The streaming base peaks below come from [VramBudget.hpp](src/host/VramBudget.hpp).
-They are allocation models, not the desktop driver deltas or host RSS in
-[BENCHMARKS.md](BENCHMARKS.md#gpu-results).
+`--check-vram on` requires a verified dedicated GPU memory counter. Shared
+or unverified GPU memory supports admission and throughput benchmarking.
+By default, work-queue benchmarks check the peak when a dedicated counter is available. The SYCL CPU test worker also
+uses host RAM for admission and skips peak sampling by default.
+
+The table gives the modeled device allocations for k28 at the default strength
+of 2. Higher strengths use more memory for the T2 and T3 match indexes. The
+tier selector accounts for the requested strength in [VramBudget.hpp](src/host/VramBudget.hpp).
+For measured driver usage and host RSS, see [BENCHMARKS.md](BENCHMARKS.md#gpu-results).
 
 | Tier | Base peak, MiB | Base + default 128 MiB buffer |
 |---|---:|---:|
@@ -3046,9 +3601,13 @@ scratch and Minimal up to 1,170 MiB. The grant uses memory left after the
 base peak, backend adjustment, and buffer; it shrinks on a tighter card.
 A roomy card's measured use is therefore not a required tier floor.
 
-The `vram:` diagnostic shows the selected allowance. `bench` samples driver
-memory throughout the run and fails if use exceeds the budget.
-`POS2GPU_VRAM_MARGIN_MB` changes the buffer; desktop activity may need more
+With `--verbose`, the `vram:` line shows the sampled decrease in free GPU
+memory and the modeled allowance. An over-budget sample produces a warning
+in ordinary plotting. With `--check-vram on`, the same observation fails
+the run. Work-queue benchmarks enable the check when the GPU has a measurable dedicated memory counter.
+Other activity can affect adapter-wide counters. Use an idle GPU when
+checking a tier's memory model.
+`--vram-margin SIZE` changes the buffer; desktop activity may need more
 than the default. Models scale with k.
 
 Lower VRAM tiers generally need more host RAM. Set `--max-host-ram` to leave
@@ -3077,19 +3636,37 @@ xchplot2 plot -k 28 -n 10 -f <farmer-pk> -c <pool-address>
 # Put the spill somewhere specific (a fast NVMe, not the array).
 xchplot2 plot ... --temp-dir /mnt/nvme/xchplot2-spill
 
-# Cap the pinned+anonymous host peak yourself. Accepts 8G / 8192M /
-# raw bytes, or `min` for "spill everything this tier can".
+# Cap the batch's modeled host memory across its workers.
 xchplot2 plot ... --max-host-ram 8G
 xchplot2 plot ... --max-host-ram min
 
-# Prefer a clear refusal over a slower plot.
+# Keep automatic plotting in RAM.
 xchplot2 plot ... --no-auto-spill
 ```
 
-`--no-auto-spill` disables this automatic fallback. An explicit `--max-host-ram`
-budget still applies and can route tables to disk. Use `--auto-spill` to re-enable
-the fallback after an earlier flag or configuration setting. If you set
-`XCHPLOT2_NO_AUTO_SPILL=1`, unset it to re-enable the fallback.
+A numeric `--max-host-ram` applies to the whole work queue. Native CPU workers
+share that budget with GPU workers. The persistent GPU pool can use fewer
+drain buffers, and streaming GPU tiers can also spill tables. A CPU-only
+job with `--max-host-ram min` runs one member at a time. Linux admission
+uses the memory available inside the process’s cgroup.
+The diagnostic `--sycl-cpu-test on` runs a device implementation on host
+memory and requires an uncapped test run. Use the native CPU backend for a
+RAM-limited CPU job.
+
+A single pending plot first tries a smaller output ring when host RAM is tight.
+With `--no-auto-spill`, any batch can reduce the ring from three slots to two
+or one to fit in RAM. An explicit `--drain-slots N` keeps that depth. For
+longer batches, automatic disk offload can preserve overlap between plotting
+and writing. If the temp directory is unavailable, the worker uses the largest
+ring that fits in RAM. GPU workers sharing one temp directory divide its available
+space, giving priority to plots that need disk to fit their RAM grant.
+
+A numeric `--max-host-ram` still allows disk spill and caps the reduced ring
+when spill storage is unavailable. `--max-host-ram min` requests all eligible
+tables on disk. Use `--auto-spill` to re-enable
+the fallback after an earlier flag or configuration setting. Replace an exported
+`XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
+or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
 
 The plotter makes these adjustments in order until the budget fits.
 
@@ -3105,7 +3682,7 @@ Notes:
 - **Only spilled tables need a temp directory.** Before spilling, xchplot2
   checks that the directory is writable and disk-backed. Spilling to a
   RAM-backed directory such as a `/tmp` mounted on tmpfs consumes host memory.
-  Set `XCHPLOT2_ALLOW_RAM_TEMP_DIR=1` to allow it.
+  Set `--allow-ram-temp on` to allow it.
 - **Budget ~7.1 GiB of free space** for tiny at k=28, ~5.1 GiB for
   compact or minimal — the latter two route `h_frags` as well, a full
   2.03 GiB table even though it makes no engine I/O. This is checked
@@ -3121,9 +3698,9 @@ Notes:
   instead: those bytes leave the dangerous class but stay resident
   until the kernel needs them back, so they still show in RSS. Where
   the two differ, the log reports both.
-- Files are unlinked at creation, so a crash cannot leave them behind,
-  and each is `fallocate`d as it is created — a disk that fills anyway
-  fails at once with its size rather than part-way through a table.
+- Linux unlinks temporary files at creation. Windows uses delete-on-close.
+  Streamed writes can grow the file on filesystems without preallocation.
+  Mapped scratch needs a filesystem that can back the writable range.
 
 ## Lower-level subcommands
 
@@ -3133,14 +3710,17 @@ Notes:
 xchplot2 test <k> <group-id-hex> [strength] [plot-index] [collection] [verbose]
 ```
 
-This accepts a 64-character hex group ID and derives its member ID. It uses CPU phases by default;
-`-G` / `--gpu-all` selects all available GPU phases, while `--gpu-t1`,
-`--gpu-t2`, and `--gpu-t3` select individual phases. `-P` / `--profile`
-prints phase timings. Use `-m` / `--memo HEX`, `-o` / `--out DIR`,
+This accepts a 64-character hex group ID and derives its member ID. It uses
+the reference CPU plotter by default. `-G` / `--gpu-all` selects the full GPU
+pipeline. Add `-P` / `--profile` to a GPU run to print phase timings. Use
+`-m` / `--memo HEX`, `-o` / `--out DIR`,
 `-N` / `--out-name NAME` for output parameters. `--raw` writes a temporary
 raw member and allows indices 0..65535; group output requires index 0.
 Use `-v`/`--verbose` for diagnostics; the positional verbose argument remains
 supported, with an explicit flag taking precedence.
+Ctrl-C stops the CPU reference at a construction boundary. A GPU stage already
+in flight can finish. Interruption before publication returns exit status 4
+and preserves any existing output.
 The [CPU-reference fixture](CONTRIBUTING.md#building-and-running-tests)
 shows a matching group-ID test and GPU batch. Arbitrary IDs and memos do not
 produce farmable plots.
@@ -3153,9 +3733,12 @@ xchplot2 verify /path/to/NAME.gplot --full --trials 100
 
 `verify` checks file structure, then samples quality chains for N random
 challenges (default 100). `--full` also reconstructs and cryptographically
-validates a full proof for every returned chain, failing if any cannot be
-validated. Both modes fail on an empty sample. Sampling does not validate
-every part of a plot; use byte comparison with a CPU reference for parity.
+validates a full proof for every returned chain. An invalid plot structure
+or invalid full proof returns status 2. In either mode, a sample with no
+quality chains is inconclusive and returns status 4. Increase `--trials`
+and retry. For byte parity, compare the plot with a matching CPU reference.
+Ctrl-C stops sampling at a challenge or proof boundary and reports the
+number of completed trials. An interrupted verification exits with status 4.
 
 ### Parity checks
 
@@ -3208,32 +3791,49 @@ common commands and options; use this reference for the complete command guide.
   otherwise). Use the printed `[N]` index with `--devices N` for
   `plot` / `batch`.
 
-- **"tier X needs ~N GiB of HOST RAM"**, or the plotter is
-  OOM-killed mid-batch: this is host memory, not VRAM, and a *lower*
-  `--tier` costs **more** of it, not less — the ladder buys VRAM with
-  host RAM. Do not respond by forcing a smaller tier. Either give the
-  spill a real disk (`--temp-dir /mnt/nvme/...`, and note `/tmp` is
-  usually tmpfs, which is refused), or free host RAM. The error names
-  the floor the spill can reach, so if it says the gap cannot be
-  closed, the box genuinely needs more RAM for that card. See [Host RAM
-  and disk-offload](#host-ram-and-disk-offload).
+- **A GPU tier exceeds the worker's host RAM budget.** The error shows
+  the tier's requirement and the budget left after reservations. Raise
+  `--max-host-ram` if it limits the worker, or free host RAM if the
+  machine is short. Tiers that fit smaller GPUs can need more host RAM.
+  If spilling can cover the shortfall, select a writable disk-backed
+  directory with `--temp-dir`. The error also reports when the tier
+  still needs more RAM with every eligible table spilled. [Host RAM and
+  disk-offload](#host-ram-and-disk-offload)
 
-- **Integrated Intel Level Zero plotting**: this path can produce invalid
-  plots and is not supported for production. Use `--devices cpu` on these
-  systems.
+- **Integrated Intel Level Zero plotting** can produce invalid plots.
+  Automatic plotting and compute offers skip this backend on integrated Intel
+  GPUs. Select `--devices cpu` for production on these systems. The numerical
+  GPU index remains available for diagnostics.
 
-- **Intel Arc B580 sort hangs**: on Fedora 44 with AdaptiveCpp 25.10 and
-  Intel compute-runtime 26.22, disable direct submission. Apply the workaround to the plotting process:
+- **Intel Arc B580 on Linux**. On Fedora 44 with Intel compute-runtime
+  26.35, use the default driver settings. Forcing `--tier pinned` at k28
+  has intermittently caused an `xe` engine timeout during partitioning.
+  If this happens, try `--tier minimal` when its host RAM budget fits,
+  or select `--devices cpu`. Use a disk-backed `--temp-dir` for spill.
+
+  With AdaptiveCpp 25.10 and Intel compute-runtime 26.22 on Fedora 44,
+  a plot can hang during sorting. For that driver and symptom, disable
+  direct submission for the plotting process:
 
   ```bash
   ACPP_VISIBILITY_MASK=ze NEOReadDebugKeys=1 EnableDirectSubmission=0 \
       xchplot2 bench -k 28 --devices 0 -o /scratch
   ```
 
-  These Intel driver settings are not set automatically. Use an up-to-date
-  build for the Level Zero disk-spill synchronization fix.
-  With Tiny/Pinned on this stack, set `POS2GPU_VRAM_MARGIN_MB=1024` to
-  accommodate the additional driver-reported VRAM use.
+  After a device loss, check the kernel journal and verify a completed k28
+  plot with `xchplot2 verify FILE --full` before using that configuration for
+  production.
+
+- **Radeon RX 6700 XT on Linux**. Ordinary k=28 plotting uses a 64 MiB
+  pinned transfer window and pageable writer slots on `gfx1031`. The
+  installation guide describes the driver workaround for an `amdgpu`
+  `SDMA0` page fault. [RX 6700 XT on Linux](INSTALL.md#radeon-rx-6700-xt-on-linux)
+
+- **Radeon RX 6700 XT on Windows**. At k=28 the Minimal, Pinned and Tiny
+  tiers use a 64 MiB pinned transfer window and keep the writer slots in
+  pageable RAM. If HIP reports a host allocation failure (`hipHostMalloc`)
+  while Windows still shows free RAM, retry with `--drain-slots 1` to
+  reduce the writer's memory use.
 
 - **Hybrid hosts (NVIDIA + AMD/Intel on the same box)**: a single
   binary handles all visible GPUs. `xchplot2 plot --devices gpu`
@@ -3257,8 +3857,8 @@ common commands and options; use this reference for the complete command guide.
   `gfx1012`, including the Radeon Pro W5700 / RX 5700 XT). The
   community `gfx1013` AOT-spoof default was observed to silently
   compile no-op kernel stubs on at least one W5700 + ROCm 6 +
-  AdaptiveCpp 25.10 host. Cargo now defaults to `ACPP_TARGETS=generic`
-  (SSCP JIT) for RDNA1, while the container script retains the spoof.
+  AdaptiveCpp 25.10 host. Cargo, CMake and the container helper select
+  `generic` (SSCP JIT) for RDNA1.
   Follow [AMD target selection](INSTALL.md#amd-target-selection) for the
   build path and explicit overrides. The startup self-
   test in `SyclBackend::queue()` catches the no-op-kernel case at
@@ -3273,44 +3873,49 @@ common commands and options; use this reference for the complete command guide.
   the device list). The runtime sort dispatcher fixes both — `git
   pull && cargo install --path . --force` to upgrade.
 
-- **Deep-pipeline diagnostics**: set `POS2GPU_T1_DEBUG=1` for verbose
+- **Deep-pipeline diagnostics**: set `--gpu-trace on` for verbose
   per-stage dumps (Xs gen / sort intermediates, T1 match input/output
   samples, AES T-table sanity). Useful when the symptom isn't on the
   list above and you want to localize where the data goes wrong.
 
-## Environment variables
+## Plotting controls
 
-| Variable                      | Effect                                                                  |
-|-------------------------------|-------------------------------------------------------------------------|
-| `NEOReadDebugKeys=1`, `EnableDirectSubmission=0` | Intel driver workaround for B580 submission hangs. See [troubleshooting](#troubleshooting). |
-| `XCHPLOT2_BUILD_CUDA=ON\|OFF` | Override the build-time CUB / nvcc-TU switch. Default is vendor-aware (NVIDIA → ON; AMD / Intel → OFF; no GPU → `nvcc`-presence). Force `OFF` on dual-toolchain hosts (CUDA + ROCm) where you want the SYCL-only build. |
-| `XCHPLOT2_STREAMING=1`        | Force the low-VRAM streaming pipeline even when the pool would fit.     |
-| `XCHPLOT2_STREAMING_TIER=plain\|compact\|minimal\|tiny\|pinned` | Force a streaming tier even when the pool fits. A non-auto `--tier` takes precedence. See [memory requirements](#memory-requirements). |
-| `XCHPLOT2_MAX_HOST_RAM=8G\|8192M\|<bytes>\|min` | Cap the streaming path's pinned and anonymous host memory. The plotter spills eligible tables largest first, then reduces the D2H drain slot count until the model fits. `min` spills every eligible table and uses one drain slot unless its count was set explicitly. Equivalent to `--max-host-ram`. See [Host RAM and disk-offload](#host-ram-and-disk-offload). |
-| `XCHPLOT2_TEMP_DIR=/path`     | Where spilled tables live. Falls back to `$TMPDIR`, then the system temp directory. The plotter checks this directory when it routes tables to disk. Equivalent CLI flag: `--temp-dir`. |
-| `XCHPLOT2_NO_AUTO_SPILL=1`    | Disable the automatic host-RAM fallback. An explicit host RAM budget can still route tables to disk. Equivalent to `--no-auto-spill`. |
-| `XCHPLOT2_ALLOW_RAM_TEMP_DIR=1` | Allow a RAM-backed spill directory with a warning. The spilled bytes consume RAM outside the stated host budget. No override is needed for a disk-backed directory. |
-| `XCHPLOT2_HOST_RESERVE_MB=N`  | Host RAM left for the rest of the box when admitting a streaming tier. Default 512. |
-| `XCHPLOT2_DRAIN_SLOTS=N`      | Pin the D2H drain slot count (1-3) and skip the budget's automatic reduction. Fewer slots means less pinned host memory and less producer/consumer overlap. |
-| `XCHPLOT2_SPILL_IO_THREADS=N` | Worker threads per spill I/O job, 1-32. Default 2. Threads share the staging memory; measure on the target drive before increasing the count. `1` processes the job serially. |
-| `XCHPLOT2_HOST_FREE_MB=N`     | Testing only — make the host report at most N MB free, so the host-RAM guard and the automatic spill can be exercised on a box that is not actually short. Clamps only: it can never talk the plotter past a real shortage. |
-| `POS2GPU_MAX_VRAM_MB=N` | Cap the free-VRAM query and enforce the selected budget. This tests admission and the watchdog on the current GPU; it does not emulate another physical card. |
-| `POS2GPU_VRAM_MARGIN_MB=N` | Buffer beyond the selected modeled VRAM peak, in MiB. Default 128. Raise it when other activity takes VRAM after admission. |
-| `POS2GPU_ASSERT_VRAM=1` | Fail when the sampled decrease in free VRAM exceeds the declared budget, including its margin. The Windows HIP reading covers the plotting process. On a backend with device-wide readings, repeat on an idle GPU before attributing a failure to the model. Enabled by `bench`. |
-| `POS2GPU_STREAMING_STATS=1`   | Log every streaming-path `malloc_device` / `free`.                      |
-| `POS2GPU_POOL_DEBUG=1`        | Log pool allocation sizes at construction.                              |
-| `POS2GPU_PHASE_TIMING=1`      | Writes phase timings for Xs, sort and T1–T3 to stderr. Group construction also reports controller waits and the target, collection and member range for hashing, fresh payload writes, file commit and durable publication. Per-target counters include time in codec, write and sync calls. Diagnostic synchronization can affect overlap. |
-| `ACPP_GFX=gfxXXXX` | AMD container AOT target; Cargo detects the GPU separately. See [AMD target selection](INSTALL.md#amd-target-selection). |
-| `ACPP_TARGETS=...` | Override Cargo target selection, such as `generic` or `hip:gfx1031`. For direct CMake use `-DACPP_TARGETS=...`. |
-| `CUDA_ARCHITECTURES=89`    | Override the CUDA arch autodetected from `nvidia-smi`.                  |
-| `CUDA_PATH=/path/to/cuda`     | Override the CUDA Toolkit root for linking (default: `/opt/cuda`, `/usr/local/cuda`). Useful on JetPack / non-standard installs. |
-| `CUDA_HOME=/path/to/cuda`     | Fallback for `CUDA_PATH` — same effect.                                 |
-| `POS2_CHIP_DIR=/path`         | Build-time: point at a local pos2-chip checkout instead of FetchContent.|
-| `XCHPLOT2_TEST_GPU_COUNT=N`   | Override `scripts/test-multi-gpu.sh`'s auto-detected GPU count (forces run / skip without consulting `nvidia-smi`). |
-| `XCHPLOT2_CPU_AUTO_WORKERS=N` | Override the automatic CPU worker starting count, before the host-RAM cap. |
-| `XCHPLOT2_CPU_RESERVE_MB=N` | Additional host RAM reserved from CPU workers, in MiB. |
-| `XCHPLOT2_CPU_WAIT_SECS=N` | Maximum wait for host RAM before retiring a CPU worker; default 300 seconds. |
-| `XCHPLOT2_CPU_NICE=N` | CPU worker nice value; default 10. |
-| `XCHPLOT2_CPU_NO_PIN=1` | Disable CPU NUMA affinity for comparison. |
-| `XCHPLOT2_CPU_WORKERS_UNGATED=1` | Bypass CPU host-RAM admission checks; an allocation failure can terminate the batch. |
-| `XCHPLOT2_TAIL_GUARD=0` | Disable the slower-worker tail guard. |
+Supply these flags directly or save their long names in the matching command
+section of `config.toml`. Sizes accept bytes or binary suffixes such as `512M`
+and `4G`. When migrating an old MiB value, include the `M` suffix. For example,
+replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
+
+| Option | Effect | Former environment setting |
+|---|---|---|
+| `--max-vram SIZE` | Limit local GPU memory admission. Zero uses measured headroom. | `POS2GPU_MAX_VRAM_MB` |
+| `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
+| `--phase-timing on\|off` | Print stage times. Group jobs also report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
+| `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
+| `--check-vram on\|off` | Fail if sampled dedicated GPU memory use exceeds the modeled budget. Enabled by default where work-queue `bench` can measure dedicated GPU memory. | `POS2GPU_ASSERT_VRAM` |
+| `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
+| `--drain-slots N` | Use one to three pinned output slots in single-member streaming. The RAM budget accounts for this ring before selecting tables to spill. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
+| `--spill-io-threads N` | Use one to 32 threads per single-member spill job. Default two. | `XCHPLOT2_SPILL_IO_THREADS` |
+| `--allow-ram-temp on\|off` | Permit single-member spill to RAM-backed storage. It consumes host RAM outside the spill budget. | `XCHPLOT2_ALLOW_RAM_TEMP_DIR` |
+| `--adaptive-cpu on\|off` | Adjust automatic batch CPU concurrency alongside GPUs using measured rates. | `XCHPLOT2_CPU_ADAPTIVE` |
+| `--pipeline-peer-copy on\|off` | Use device memory for the two-GPU pipeline handoff. | `POS2GPU_PIPELINE_PEER_COPY` |
+| `--host-guard on\|off` | Add guard regions to pinned host allocations for debugging. | `XCHPLOT2_HOST_GUARD` |
+| `--sycl-cpu-test on\|off` | Run SYCL kernels on a CPU for backend qualification. Ordinary CPU plotting uses the native C++ generator. | `XCHPLOT2_SYCL_CPU_BENCH` |
+
+Grouped plotting and `compute join` accept the local GPU cap, VRAM margin,
+phase timing and GPU trace. Single-member `plot`, `batch` and `bench` also
+accept the worker, spill and pipeline controls above. Check the command's
+`--help-all` for its options.
+
+Use `--tier` for `XCHPLOT2_STREAMING_TIER`, `--temp-dir` for
+`XCHPLOT2_TEMP_DIR`, and `--cpu-workers` for a specific CPU worker count.
+Replace `--max-ram` with `--max-host-ram` (or `-M`). The system temporary
+directory is the fallback for single-member spill. CPU affinity, the memory
+admission check and the slower-worker tail guard now follow the scheduler.
+
+### Environment variables
+
+Standard environment settings still locate user directories, the Chia
+configuration and installed toolchains. Driver settings such as
+`ACPP_VISIBILITY_MASK` belong to the backend. Cargo builds accept build-time
+selectors because `cargo install` does not forward CMake options. Direct CMake
+and container builds accept explicit build arguments. See [installation](INSTALL.md).

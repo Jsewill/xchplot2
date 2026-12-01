@@ -1,5 +1,6 @@
 #pragma once
 #include "host/GroupFillForecast.hpp"
+#include "host/ComputePoolChoice.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -384,10 +386,10 @@ class DashboardJob
             changed_supply = joined || left || slots != last_slots_ || std::any_of(routes.begin(), routes.end(),
                 [&](auto const& route) { return std::find(previous_routes_.begin(), previous_routes_.end(), route) == previous_routes_.end(); });
             if (joined)
-                change = (joined == 1 ? first : std::to_string(joined) + " helpers") + " now eligible for new work";
+                change = (joined == 1 ? first : std::to_string(joined) + " workers") + " now eligible for new work";
             if (left)
                 change += (change.empty() ? "" : ". ") + std::to_string(left) +
-                          (left == 1 ? " helper left the eligible pool" : " helpers left the eligible pool");
+                          (left == 1 ? " worker left the eligible pool" : " workers left the eligible pool");
         }
         if (fill_forecast_ && changed_supply)
         {
@@ -398,7 +400,7 @@ class DashboardJob
             fill_pool_changed_ = true; schedule_at_ = {};
         }
         if (change.empty() && registered && registered_ && *registered > *registered_)
-            change = "Helper registered. Waiting for an eligible assignment.";
+            change = "Worker registered. Waiting for an eligible assignment.";
         registered_ = registered;
         admission_rows_ = std::move(admission);
         previous_routes_ = routes;
@@ -599,7 +601,7 @@ class DashboardJob
                              [&](auto const& r) { return r.id == d.worker && r.instance == d.instance; }))
                 delivered(d, d.worker);
         frame.add(DashboardFrame::workers,
-                  shared ? "Press a for helper setup" : "Shared work requires an enrolled plotting host");
+                  shared ? "Press a for worker setup" : "Shared work requires an enrolled plotting host");
         if (decisions_.empty()) frame.add(DashboardFrame::decisions, "Waiting for a construction decision");
         for (auto it = decisions_.rbegin(); it != decisions_.rend(); ++it)
             frame.add(DashboardFrame::decisions, it->value, it->detail);
@@ -620,8 +622,23 @@ class DashboardJob
 
 // This terminal is an observer. Only stdin belonging to the same foreground
 // terminal supplies keys. In particular a piped plan or password is never read.
+struct DashboardPairing
+{
+    std::string id, reference, name, purpose;
+    bool needs_code = true;
+};
+struct DashboardPairingDecision
+{
+    std::string id;
+    bool approve;
+    std::string code;
+};
+
 class DashboardTerminal
 {
+  public:
+    enum class PoolPicker { Dashboard, List, Lend, Plot, Remove };
+  private:
     std::mutex mutex_;
     bool enabled_ = false, input_ = false, screen_ = false, help_ = false, adding_ = false, details_ = false,
          filtering_ = false;
@@ -629,6 +646,19 @@ class DashboardTerminal
     size_t tab_ = 0, row_ = 0, scroll_ = 0;
     std::pair<unsigned, unsigned> dimensions_{};
     DashboardFrame attached_frame_;
+    std::vector<DashboardPairing> pairings_;
+    std::string pairing_status_, selected_pairing_, displayed_pairing_, review_pairing_, entered_code_;
+    std::optional<DashboardPairingDecision> pairing_decision_;
+    std::string broker_policy_;
+    std::optional<std::string> policy_change_;
+    bool pairing_authority_ = false, declining_ = false, needs_code_ = true, choosing_policy_ = false;
+    PoolPicker pool_picker_;
+    bool pool_browser_available_ = false, browsing_pools_ = false, standalone_picker_ = false;
+    std::vector<pool::PoolChoice> pools_;
+    std::string pool_cursor_, displayed_pool_, pool_status_, pool_notice_;
+    std::optional<pool::PoolChoice> chosen_pool_, pool_action_;
+    std::string pool_action_status_;
+    bool can_change_pool_ = false, changing_pool_ = false;
     static constexpr std::array views{"Overview", "Resources", "Workers", "Decisions", "Farm"};
 #ifdef _WIN32
     HANDLE output_ = INVALID_HANDLE_VALUE;
@@ -639,6 +669,7 @@ class DashboardTerminal
 #else
     termios old_input_{};
     unsigned escape_ = 0;
+    std::chrono::steady_clock::time_point escape_time_{};
 #endif
     void leave()
     {
@@ -710,7 +741,8 @@ class DashboardTerminal
         auto const* term = std::getenv("TERM");
         return term && std::string_view(term) == "dumb";
     }
-    explicit DashboardTerminal(bool json)
+    explicit DashboardTerminal(bool json, PoolPicker mode = PoolPicker::Dashboard) :
+        pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
     {
         if (plain_terminal()) return;
 #ifdef _WIN32
@@ -720,7 +752,8 @@ class DashboardTerminal
                    ::SetConsoleMode(output_, old_mode_ | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
         console_input_ = ::GetStdHandle(STD_INPUT_HANDLE);
         input_ = enabled_ && ::GetConsoleMode(console_input_, &old_input_mode_) &&
-                 ::SetConsoleMode(console_input_, old_input_mode_ & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT));
+                 ::SetConsoleMode(console_input_, old_input_mode_ & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT |
+                     (standalone_picker_ ? ENABLE_PROCESSED_INPUT : 0)));
 #else
         if (!::isatty(STDERR_FILENO)) return;
         struct stat dst{}, in{}, out{};
@@ -732,6 +765,7 @@ class DashboardTerminal
         {
             auto mode = old_input_;
             mode.c_lflag &= ~(ICANON | ECHO);
+            if (standalone_picker_) mode.c_lflag &= ~ISIG;
             mode.c_cc[VMIN] = 0;
             mode.c_cc[VTIME] = 0;
             input_ = ::tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0;
@@ -748,6 +782,64 @@ class DashboardTerminal
     {
         std::lock_guard lock(mutex_);
         return input_;
+    }
+    void enable_pool_browser(bool can_change = false)
+    {
+        std::lock_guard lock(mutex_); pool_browser_available_ = true; can_change_pool_ = can_change;
+    }
+    bool browsing_pools()
+    {
+        std::lock_guard lock(mutex_); return browsing_pools_;
+    }
+    bool pool_choices(std::vector<pool::PoolChoice> rows, std::string status)
+    {
+        std::lock_guard lock(mutex_);
+        bool changed = pools_ != rows || status != pool_status_ || size() != dimensions_;
+        if (pools_ != rows)
+        {
+            auto cursor = std::find_if(rows.begin(), rows.end(), [&](auto const& p) { return p.id == pool_cursor_; });
+            if (cursor == rows.end() && !pool_cursor_.empty())
+            { pool_cursor_.clear(); pool_notice_ = "The selected pool disappeared. Choose another pool."; }
+            if (pool_cursor_.empty() && pool_notice_.empty() && !rows.empty())
+            {
+                auto preferred = std::find_if(rows.begin(), rows.end(), [](auto const& row) { return row.worker_default; });
+                pool_cursor_ = preferred == rows.end() ? rows.front().id : preferred->id;
+            }
+            pools_ = std::move(rows);
+        }
+        pool_status_ = std::move(status); return changed;
+    }
+    std::optional<pool::PoolChoice> chosen_pool()
+    {
+        std::lock_guard lock(mutex_); return chosen_pool_;
+    }
+    std::optional<pool::PoolChoice> take_pool_action()
+    {
+        std::lock_guard lock(mutex_); return std::exchange(pool_action_, std::nullopt);
+    }
+    void pool_action_status(std::string status, bool finished = false, bool changed = false)
+    {
+        std::lock_guard lock(mutex_); pool_action_status_ = std::move(status);
+        if (finished) changing_pool_ = false;
+        if (changed) chosen_pool_.reset();
+    }
+    void pairing_requests(std::vector<DashboardPairing> requests, std::string status, std::string policy = {})
+    {
+        std::lock_guard lock(mutex_);
+        pairing_authority_ = true;
+        pairings_ = std::move(requests);
+        pairing_status_ = std::move(status);
+        broker_policy_ = std::move(policy);
+    }
+    std::optional<std::string> take_broker_policy()
+    {
+        std::lock_guard lock(mutex_);
+        return std::exchange(policy_change_, std::nullopt);
+    }
+    std::optional<DashboardPairingDecision> take_pairing_decision()
+    {
+        std::lock_guard lock(mutex_);
+        return std::exchange(pairing_decision_, std::nullopt);
     }
     // Restore the normal screen before a published path, warning or final
     // result is printed. The next snapshot resumes the alternate screen.
@@ -797,11 +889,14 @@ class DashboardTerminal
 #else
             pollfd fd{STDIN_FILENO, POLLIN, 0};
             unsigned char byte;
-            if (::poll(&fd, 1, 0) <= 0 || !(fd.revents & POLLIN) || ::read(STDIN_FILENO, &byte, 1) != 1) break;
-            c = byte;
-            if (c == 27)
+            if (::poll(&fd, 1, 0) <= 0 || !(fd.revents & POLLIN) || ::read(STDIN_FILENO, &byte, 1) != 1)
             {
-                escape_ = 1;
+                if (!browsing_pools_ || escape_ != 1 || std::chrono::steady_clock::now() - escape_time_ < std::chrono::milliseconds(60)) break;
+                c = 27; escape_ = 0;
+            }
+            else if ((c = byte) == 27)
+            {
+                escape_ = 1; escape_time_ = std::chrono::steady_clock::now();
                 continue;
             }
             if (escape_ == 1 && c == '[')
@@ -813,6 +908,98 @@ class DashboardTerminal
             escape_ = 0;
 #endif
             changed = true;
+            if (browsing_pools_)
+            {
+                auto cursor = std::find_if(pools_.begin(), pools_.end(), [&](auto const& p) { return p.id == pool_cursor_; });
+                if (c == 'q' || c == 'Q' || c == 27 || c == 3 || c == 4)
+                {
+                    browsing_pools_ = false;
+                    if (standalone_picker_) stop();
+                }
+                else if (!pools_.empty() && (c == 'j' || c == 'k'))
+                {
+                    if (cursor == pools_.end()) cursor = pools_.begin();
+                    else if (c == 'j' && std::next(cursor) != pools_.end()) ++cursor;
+                    else if (c == 'k' && cursor != pools_.begin()) --cursor;
+                    pool_cursor_ = cursor->id; pool_notice_.clear();
+                }
+                else if ((c == '\r' || c == '\n') && cursor != pools_.end() && cursor->id == displayed_pool_)
+                {
+                    if ((pool_picker_ == PoolPicker::Lend || pool_picker_ == PoolPicker::Plot) && !cursor->selectable()) pool_notice_ = "Get a private invitation from the broker to enroll in this pool.";
+                    else
+                    {
+                        chosen_pool_ = *cursor; browsing_pools_ = false;
+                        if (standalone_picker_) stop();
+                    }
+                }
+                break;
+            }
+            if (help_ && adding_ && c == 'b' && pool_browser_available_ && review_pairing_.empty() && !choosing_policy_)
+            {
+                browsing_pools_ = true; pool_notice_.clear(); displayed_pool_.clear(); chosen_pool_.reset(); break;
+            }
+            if (help_ && adding_ && chosen_pool_ && c == 's' && can_change_pool_ && !changing_pool_ &&
+                (chosen_pool_->selectable() || chosen_pool_->plotting_source))
+            {
+                changing_pool_ = true; pool_action_ = chosen_pool_; pool_action_status_ = "Updating plotting pools…"; break;
+            }
+            if (help_ && adding_ && chosen_pool_ && (c == '\r' || c == '\n' || c == 'a'))
+            { chosen_pool_.reset(); break; }
+            if (help_ && adding_ && choosing_policy_)
+            {
+                if (c == 'o') policy_change_ = "open";
+                else if (c == 'a') policy_change_ = "approve";
+                else if (c == 'c') policy_change_ = "code";
+                else if (c == 'i') policy_change_ = "invite";
+                choosing_policy_ = false; break;
+            }
+            if (help_ && adding_ && !review_pairing_.empty())
+            {
+                if (declining_ || !needs_code_)
+                {
+                    if (c == 'y') pairing_decision_ = DashboardPairingDecision{review_pairing_, !declining_, {}};
+                    review_pairing_.clear(); break;
+                }
+                if (c == 7) { review_pairing_.clear(); entered_code_.clear(); break; }
+                if (c == 21) entered_code_.clear();
+                else if ((c == 8 || c == 127) && !entered_code_.empty()) entered_code_.pop_back();
+                else if (c == '\r' || c == '\n')
+                {
+                    if (entered_code_.size() == 16)
+                    {
+                        pairing_decision_ = DashboardPairingDecision{review_pairing_, true, std::move(entered_code_)};
+                        entered_code_.clear(); review_pairing_.clear();
+                    }
+                    break;
+                }
+                else
+                {
+                    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+                    if (c > 0 && c <= 127 && entered_code_.size() < 16 &&
+                        std::string_view("0123456789ABCDEFGHJKMNPQRSTVWXYZ").find(char(c)) != std::string_view::npos)
+                        entered_code_.push_back(char(c));
+                }
+                continue;
+            }
+            if (help_ && adding_ && !chosen_pool_ && c == 'p' && !broker_policy_.empty())
+            { choosing_policy_ = true; break; }
+            if (help_ && adding_ && !displayed_pairing_.empty())
+            {
+                auto selected = std::find_if(pairings_.begin(), pairings_.end(), [&](auto const& p) { return p.id == displayed_pairing_; });
+                if (c == '\r' || c == '\n' || c == 'd')
+                {
+                    if (selected != pairings_.end()) { review_pairing_ = selected->id; needs_code_ = selected->needs_code; }
+                    declining_ = c == 'd'; entered_code_.clear();
+                    break;
+                }
+                if (selected != pairings_.end() && (c == 'j' || c == 'k'))
+                {
+                    if (c == 'j' && std::next(selected) != pairings_.end()) ++selected;
+                    if (c == 'k' && selected != pairings_.begin()) --selected;
+                    selected_pairing_ = selected->id;
+                    break;
+                }
+            }
             if (filtering_)
             {
                 auto& filter = filters_[tab_];
@@ -850,9 +1037,11 @@ class DashboardTerminal
                 bool const add = c == 'a';
                 help_ = !help_ || adding_ != add;
                 adding_ = add;
+                chosen_pool_.reset();
+                review_pairing_.clear();
                 details_ = false;
                 scroll_ = 0;
-                continue;
+                break;
             }
             if (c == '\r' || c == '\n')
             {
@@ -930,6 +1119,38 @@ class DashboardTerminal
             if (used++) out << "\r\n";
             out << printable(text, width) << "\033[K";
         };
+        if (browsing_pools_)
+        {
+            switch (pool_picker_)
+            {
+            case PoolPicker::List: line("Choose a compute pool"); break;
+            case PoolPicker::Lend: line("Lend this machine to a pool"); break;
+            case PoolPicker::Plot: line("Use a pool for plotting"); break;
+            case PoolPicker::Remove: line("Remove a pool from plotting"); break;
+            case PoolPicker::Dashboard: line("Choose a compute pool"); break;
+            }
+            auto selected = std::find_if(pools_.begin(), pools_.end(), [&](auto const& p) { return p.id == pool_cursor_; });
+            auto index = selected == pools_.end() ? size_t(0) : size_t(selected - pools_.begin());
+            auto room = std::max(1u, height > 5 ? height - 5 : 1u);
+            auto first = index < room ? 0 : index - room + 1;
+            displayed_pool_.clear();
+            for (size_t i = first; i < pools_.size() && i - first < room; ++i)
+            {
+                auto const& p = pools_[i];
+                line((p.id == pool_cursor_ ? "> " : "  ") + p.name + "  " + p.id.substr(0, 12) + "  " + p.policy);
+                if (p.id == pool_cursor_) displayed_pool_ = p.id;
+            }
+            if (pools_.empty()) line(pool_status_);
+            if (selected != pools_.end())
+            {
+                line(selected->endpoint.empty() ? selected->policy : selected->endpoint + "  " + selected->policy);
+                line(selected->id);
+            }
+            if (!pool_notice_.empty()) line(pool_notice_);
+            line(standalone_picker_ ? "Up/Down Select  Enter Choose  q Cancel" : "Up/Down Select  Enter Pool actions  q Back");
+            out << "\033[J"; std::cerr << out.str() << std::flush;
+            return;
+        }
         std::vector<std::string> overlay;
         auto wrap = [&](std::string text) {
             text = printable(text, 4096);
@@ -960,9 +1181,11 @@ class DashboardTerminal
             nav += i == tab_ ? std::string("[") + views[i] + "]" : views[i];
         }
         line(width >= nav.size() ? nav : std::string(views[tab_]) + "   Tab to change view");
+        displayed_pairing_.clear();
         if (!help_ && !details_)
         {
             line(frame.summary);
+            if (!attached && !pairings_.empty()) line(std::to_string(pairings_.size()) + " pending compute pairing   a Review");
             if (frame.omitted[tab_]) line(std::to_string(frame.omitted[tab_]) + " additional rows beyond this view");
         }
         if (help_ && !adding_)
@@ -971,26 +1194,81 @@ class DashboardTerminal
             wrap("Tab or 1-5 changes view. Up and Down select a row. Enter opens or closes its details.");
             wrap("/ filters the current view by name or detail. Type a search and press Enter. Use / then Enter to "
                  "show all rows.");
-            wrap("Press a for the commands to add a helper.");
+            wrap(can_change_pool_ && !attached ? "Press a to select plotting pools, add a worker or review pairing requests." :
+                "Press a for worker and pairing instructions.");
             wrap(attached ? "q or Ctrl-C closes this observer." : "q returns to progress. Ctrl-C stops plotting.");
+        }
+        else if (help_ && chosen_pool_ && !attached)
+        {
+            wrap(chosen_pool_->name + "  " + chosen_pool_->policy);
+            wrap(chosen_pool_->can_join ? "Run on the worker" : "Run on an enrolled worker");
+            wrap("xchplot2 compute join --pool " + chosen_pool_->id);
+            if (!chosen_pool_->can_join) wrap("For a new worker, get a private invitation from this pool and run xchplot2 compute join FILE.");
+            if (can_change_pool_ && (chosen_pool_->selectable() || chosen_pool_->plotting_source))
+                wrap(chosen_pool_->plotting_source ? "s Stop using this pool for plotting" : "s Use this pool for plotting");
+            else if (!chosen_pool_->enrolled && !chosen_pool_->can_join)
+                wrap("For plotting, enroll with compute plotting add-pool --invitation FILE.");
+            else if (!chosen_pool_->plotting_source)
+                wrap("To use this pool for plotting, run xchplot2 compute plotting add-pool " + chosen_pool_->id);
+            if (!pool_action_status_.empty()) wrap(pool_action_status_);
+            wrap("b Browse pools   Enter Back");
         }
         else if (help_)
         {
-            if (frame.sharing == DashboardFrame::Sharing::local)
+            if (!attached && !pool_action_status_.empty()) wrap(pool_action_status_);
+            if (!attached && pool_browser_available_) wrap("b Browse compute pools");
+            if (!attached && !broker_policy_.empty()) wrap("Broker enrollment: " + broker_policy_ + "   p Change");
+            if (!attached && choosing_policy_)
+            {
+                wrap("Choose the minimum for new enrollments. A machine can require a stricter policy.");
+                wrap("o Open: automatically admit machines that choose open.");
+                wrap("a Approve: review each machine on the broker.");
+                wrap("c Code: enter the requesting machine's code.");
+                wrap("i Invite: use a private invitation file.");
+            }
+            else if (!attached && pairing_authority_ && !pairings_.empty())
+            {
+                auto id = review_pairing_.empty() ? selected_pairing_ : review_pairing_;
+                auto selected = std::find_if(pairings_.begin(), pairings_.end(), [&](auto const& p) { return p.id == id; });
+                if (selected == pairings_.end())
+                {
+                    review_pairing_.clear();
+                    selected = pairings_.begin();
+                }
+                selected_pairing_ = displayed_pairing_ = selected->id;
+                wrap(selected->name + "  (" + selected->purpose + ")");
+                wrap("Request " + selected->reference + "   " + std::to_string(selected - pairings_.begin() + 1) + " of " + std::to_string(pairings_.size()));
+                if (!review_pairing_.empty())
+                {
+                    if (declining_) wrap("Decline this request?");
+                    else if (!needs_code_) wrap("Approve this machine?");
+                    else
+                    {
+                        wrap("Enter the pairing code shown on the requesting machine");
+                        std::string code;
+                        for (auto c : entered_code_) { if (code.size() == 4 || code.size() == 9 || code.size() == 14) code += '-'; code += c; }
+                        wrap("Code  " + code + "_");
+                    }
+                }
+                else wrap(selected->needs_code ? "Use the code from the requesting machine to approve it." : "Press Enter to review this machine.");
+            }
+            else if (frame.sharing == DashboardFrame::Sharing::local)
             {
                 wrap("This job uses local compute.");
-                wrap("For the next shared job, run xchplot2 compute setup on the plotting host and use automatic "
-                     "compute.");
+                if (can_change_pool_ && !attached) wrap("Browse pools to select workers for plotting, or create a pool on this host with xchplot2 compute create.");
+                else wrap("For the next shared job, run xchplot2 compute create on the plotting host and use automatic compute.");
             }
             else
-                wrap("Add a helper during plotting");
-            wrap("1. Create an invitation on the pool administrator.");
-            wrap("xchplot2 compute invite helper.invite --name helper");
-            wrap("2. Transfer the invitation privately. On the helper run");
-            wrap("xchplot2 compute setup helper.invite");
-            wrap("3. Open Workers to see eligibility and the first delivery.");
-            wrap("xchplot2 compute status -v shows registrations and queue details.");
-            wrap(attached ? "q or Ctrl-C closes this observer." : "q returns to progress. Ctrl-C stops plotting.");
+            {
+                review_pairing_.clear();
+                wrap("Add a worker during plotting");
+                if (broker_policy_ == "invite") wrap("Create a private invitation with xchplot2 compute invite FILE --name NAME. On the worker run xchplot2 compute join FILE.");
+                else wrap("On the worker run xchplot2 compute join for this session, or xchplot2 compute join --background to keep lending at login.");
+                if (pairing_authority_ && !attached) wrap("Machines that need approval appear here.");
+                else wrap("The broker can review pending machines with xchplot2 compute approve.");
+                wrap("Open Workers to see registration and delivery.");
+            }
+            if (!attached && !pairing_status_.empty()) wrap(pairing_status_);
         }
         else
         {
@@ -1023,12 +1301,16 @@ class DashboardTerminal
             scroll_ = std::min(scroll_, overlay.size() > room ? overlay.size() - room : 0);
             for (size_t i = scroll_; i < overlay.size() && used + 1 < height; ++i)
                 line(overlay[i]);
-            if (input_) line(width >= 34 ? "Arrows Scroll  Enter Back  q Close" : "Up/Down  Enter Back  q Exit");
+            if (input_ && help_ && adding_ && choosing_policy_) line("o Open  a Approve  c Code  i Invite  Other key Back");
+            else if (input_ && help_ && adding_ && !displayed_pairing_.empty())
+                line(review_pairing_.empty() ? "Up/Down Select  Enter Approve  d Decline  a Back" :
+                     declining_ ? "y Decline  Other key Back" : !needs_code_ ? "y Approve  Other key Back" : "Enter Submit  Ctrl-U Clear  Ctrl-G Back");
+            else if (input_) line(width >= 34 ? "Arrows Scroll  Enter Back  q Close" : "Up/Down  Enter Back  q Exit");
         }
         else if (filtering_)
             line("Enter Apply  Ctrl-U Clear");
         else if (input_)
-            line(width >= 72   ? "1-5 Views  Arrows Browse  Enter Details  / Filter  a Add helper  ? Help  q Close"
+            line(width >= 72   ? "1-5 Views  Arrows Browse  Enter Details  / Filter  a Add worker  ? Help  q Close"
                  : width >= 35 ? "Tab Views  / Filter  a Add  ? Help  q Exit"
                                : "Tab Views  ? Help  q Exit");
         out << "\033[J";

@@ -1,5 +1,6 @@
 // Read-only attachment to a proven local farming owner. This transient page
-// contains display rows only. An observer never reopens the plotting data.
+// contains display rows and the current compute selection. An observer never
+// reopens the plotting data or receives the owner's TLS credentials.
 #pragma once
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmOwner.hpp"
@@ -17,6 +18,14 @@ namespace group_grow
 {
 class DashboardFeed
 {
+public:
+    struct Compute
+    {
+        std::string directory, broker, backend;
+        bool pooled = false, pinned = false, private_devices = false;
+        bool operator==(Compute const&) const = default;
+    };
+private:
     using Clock = std::chrono::steady_clock;
     struct Key
     {
@@ -35,6 +44,14 @@ class DashboardFeed
         std::array<char, 60 * 1024> data{};
     };
     static_assert(std::is_trivially_copyable_v<Page> && sizeof(Page) <= 64 * 1024);
+    // Older readers consume only the rows below used. The unused tail of
+    // their zero-initialized pages has no selection marker.
+    struct ComputeRecord
+    {
+        uint8_t present = 0, pooled = 0, pinned = 0, private_devices = 0;
+        char directory[4097]{}, broker[320]{}, backend[8]{};
+    };
+    ComputeRecord compute_;
     template<size_t N> static void copy(char (&dest)[N], std::string const& source)
     { std::memcpy(dest, source.data(), std::min(N - 1, source.size())); }
     template<size_t N> static std::string string(char const (&value)[N])
@@ -176,6 +193,17 @@ class DashboardFeed
     struct Reader { Key key; Clock::time_point seen, next; std::unique_ptr<Endpoint> endpoint; };
     Key key_{};
     std::unique_ptr<Endpoint> endpoint_;
+    static bool current_owner(std::string const& job, FarmingOwnerHealth const& owner)
+    {
+        return owner.local_process_proven && owner.lock_held && owner.heartbeat_current && owner.last_state != "stopped" &&
+            owner.local_pid && owner.local_process_start && farming_update_digest(job) &&
+            process_start(owner.local_pid) == owner.local_process_start;
+    }
+    static bool matches(Page const& page, Key const& key)
+    {
+        return page.version == 3 && page.bytes == sizeof(Page) && page.pid == key.pid && page.start == key.start &&
+            string(page.job) == key.job && page.at_ms;
+    }
 public:
     explicit DashboardFeed(std::string const& job) noexcept
     {
@@ -194,6 +222,37 @@ public:
         catch (...) {} // An unavailable observer cannot interrupt construction.
     }
     bool wants_frame() const { return endpoint_ && endpoint_->interested(); }
+    void set_compute(Compute const& value)
+    {
+        compute_ = {};
+        if (value.directory.size() < sizeof(compute_.directory) && value.broker.size() < sizeof(compute_.broker) &&
+            value.backend.size() < sizeof(compute_.backend))
+        {
+            compute_.present = 1; compute_.pooled = value.pooled; compute_.pinned = value.pinned;
+            compute_.private_devices = value.private_devices;
+            copy(compute_.directory, value.directory); copy(compute_.broker, value.broker); copy(compute_.backend, value.backend);
+        }
+        publish({});
+    }
+    static std::optional<Compute> read_compute(std::string const& job, FarmingOwnerHealth const& owner) noexcept
+    {
+        try
+        {
+            if (!current_owner(job, owner)) return {};
+            Key key{job, owner.local_pid, owner.local_process_start};
+            // A single process can replace its executor when the pool selection
+            // changes. Attach to the owner's current handle for each observation.
+            Endpoint endpoint; Page page;
+            if (!endpoint.attach(key) || !endpoint.transfer(page, false) || !matches(page, key) ||
+                page.used > page.data.size() - sizeof(ComputeRecord)) return {};
+            ComputeRecord record;
+            std::memcpy(&record, page.data.data() + page.data.size() - sizeof(record), sizeof(record));
+            if (record.present != 1 || record.pooled > 1 || record.pinned > 1 || record.private_devices > 1) return {};
+            return Compute{string(record.directory), string(record.broker), string(record.backend),
+                bool(record.pooled), bool(record.pinned), bool(record.private_devices)};
+        }
+        catch (...) { return {}; }
+    }
     void publish(DashboardFrame const& frame) noexcept
     {
         if (!endpoint_) return;
@@ -202,6 +261,8 @@ public:
             Page page; page.pid = key_.pid; page.start = key_.start; page.at_ms = farming_owner_detail::now_ms();
             page.sharing = static_cast<uint32_t>(frame.sharing);
             copy(page.job, key_.job); copy(page.title, frame.title); copy(page.summary, frame.summary);
+            auto const row_bytes = page.data.size() - (compute_.present ? sizeof(compute_) : 0);
+            if (compute_.present) std::memcpy(page.data.data() + row_bytes, &compute_, sizeof(compute_));
             std::array<bool, DashboardFrame::count> full{};
             for (size_t i = 0; i < page.totals.size(); ++i)
                 page.totals[i] = uint32_t(std::min<size_t>(UINT32_MAX, frame.rows[i].size() + frame.omitted[i]));
@@ -215,7 +276,7 @@ public:
                     if (full[i] || row >= frame.rows[i].size()) continue;
                     auto const& source = frame.rows[i][row];
                     if (source.value.size() > UINT16_MAX || source.detail.size() > UINT16_MAX ||
-                        5 + source.value.size() + source.detail.size() > page.data.size() - page.used)
+                        5 + source.value.size() + source.detail.size() > row_bytes - page.used)
                     { full[i] = true; continue; }
                     auto const value = uint16_t(source.value.size()), detail = uint16_t(source.detail.size());
                     auto* out = page.data.data() + page.used;
@@ -234,9 +295,7 @@ public:
     {
         try
         {
-            if (!owner.local_process_proven || !owner.lock_held || !owner.heartbeat_current || owner.last_state == "stopped" ||
-                !owner.local_pid || !owner.local_process_start || !farming_update_digest(job) ||
-                process_start(owner.local_pid) != owner.local_process_start) return {};
+            if (!current_owner(job, owner)) return {};
             Key key{job, owner.local_pid, owner.local_process_start};
             static std::mutex mutex;
             static std::vector<Reader> readers;
@@ -261,8 +320,7 @@ public:
             Page page;
             if (!at->endpoint || !at->endpoint->transfer(page, false)) return {};
             auto const wall = farming_owner_detail::now_ms();
-            if (page.version != 3 || page.bytes != sizeof(Page) || page.used > page.data.size() || page.pid != key.pid || page.start != key.start ||
-                string(page.job) != key.job || !page.at_ms || page.at_ms > wall) return {};
+            if (!matches(page, key) || page.used > page.data.size() || !page.title[0] || page.at_ms > wall) return {};
             if (wall - page.at_ms > 5000) { at->endpoint.reset(); return {}; }
             DashboardFrame frame; frame.title = string(page.title); frame.summary = string(page.summary);
             if (page.sharing <= static_cast<uint32_t>(DashboardFrame::Sharing::enrolled))

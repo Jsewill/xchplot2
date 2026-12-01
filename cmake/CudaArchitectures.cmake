@@ -1,23 +1,16 @@
 # CUDA compatibility policy shared by Cargo and standalone CMake.
-# Default arch: `native` — CMake 3.24+ probes the locally-visible
-# GPUs and emits SASS only for those compute capabilities. Falls
-# back to sm_89 (RTX 4090) when no GPU is visible at configure
-# time (e.g., container builds, headless CI). Override either via
-# -DCMAKE_CUDA_ARCHITECTURES=89;86 (multi-arch fatbin) or a
-# specific value when cross-compiling for hardware that's not
-# plugged into the build host.
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    # Probe whether `native` resolves to anything; if no GPU is
-    # visible CMake will error out cryptically. Fall back to sm_89
-    # in that case.
-    execute_process(
-        COMMAND nvidia-smi -L
-        OUTPUT_VARIABLE _xchplot2_nvsmi_out
-        ERROR_QUIET
-        RESULT_VARIABLE _xchplot2_nvsmi_rc)
-    if(_xchplot2_nvsmi_rc EQUAL 0 AND _xchplot2_nvsmi_out MATCHES "GPU")
-        set(CMAKE_CUDA_ARCHITECTURES native)
-    else()
+# The shared selector has already filtered every visible NVIDIA architecture
+# against the project and toolkit floors. Honor CMake's native SASS-only mode.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
+    if(X2_CUDA_ARCHITECTURES)
+        if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
+            list(TRANSFORM X2_CUDA_ARCHITECTURES APPEND "-real" OUTPUT_VARIABLE CMAKE_CUDA_ARCHITECTURES)
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "${X2_CUDA_ARCHITECTURES}")
+        endif()
+    elseif(_x2_skipped_cuda)
+        message(FATAL_ERROR "xchplot2: no detected NVIDIA card meets this build's CUDA architecture floor. Use CUDA 12.9 for sm_50–72, disable CUDA, or set CMAKE_CUDA_ARCHITECTURES for a cross-build.")
+    elseif(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES 89)
     endif()
 endif()
@@ -100,76 +93,47 @@ if(_xchplot2_nvcc)
         endif()
     endif()
 endif()
-# Symmetric ceiling check: a target arch NEWER than this nvcc can
-# codegen — e.g. a Blackwell GeForce RTX 50-series (compute_cap 12.0 ->
-# sm_120) on a CUDA < 12.8 toolkit, where nvcc dies with "Unsupported
-# gpu architecture 'compute_120'". PTX is forward-compatible, so fall
-# back to PTX from the highest arch this nvcc supports (queried
-# authoritatively via `nvcc --list-gpu-arch`); the driver JIT-compiles
-# it to the real GPU at runtime. Applied to the Cargo install path too.
+# Keep every native target nvcc supports. For a newer GPU, its driver can
+# JIT PTX from the highest compute capability at or below the GPU's own.
 if(_xchplot2_nvcc)
-    execute_process(
-        COMMAND "${_xchplot2_nvcc}" --list-gpu-arch
-        OUTPUT_VARIABLE _nvcc_arch_out
-        RESULT_VARIABLE _nvcc_arch_rc
-        ERROR_QUIET
-        OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(NOT _nvcc_arch_rc EQUAL 0)
-        set(_nvcc_arch_out "")
+    execute_process(COMMAND "${_xchplot2_nvcc}" --list-gpu-arch
+        OUTPUT_VARIABLE _nvcc_arch_out RESULT_VARIABLE _nvcc_arch_rc ERROR_QUIET)
+    set(_supported)
+    if(_nvcc_arch_rc EQUAL 0)
+        string(REPLACE "\n" ";" _arches "${_nvcc_arch_out}")
+        foreach(_entry IN LISTS _arches)
+            string(STRIP "${_entry}" _entry)
+            if(_entry MATCHES "^compute_([0-9]+)$")
+                list(APPEND _supported "${CMAKE_MATCH_1}")
+            endif()
+        endforeach()
     endif()
-    # Highest compute_XX nvcc can emit. The list is NOT sorted on CUDA
-    # 13.x (compute_100, compute_110, compute_103, ...), so take the max.
-    set(_max_supported 0)
-    string(REGEX MATCHALL "compute_([0-9]+)" _arches "${_nvcc_arch_out}")
-    foreach(_m IN LISTS _arches)
-        string(REGEX REPLACE "compute_" "" _m "${_m}")
-        if(_m GREATER _max_supported)
-            set(_max_supported ${_m})
+    list(SORT _supported COMPARE NATURAL ORDER DESCENDING)
+    set(_targets)
+    foreach(_entry IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        string(REGEX REPLACE "^(sm_|compute_)" "" _entry "${_entry}")
+        if(_supported AND _entry MATCHES "^([0-9]+)(-(real|virtual))?$")
+            set(_arch "${CMAKE_MATCH_1}")
+            list(FIND _supported "${_arch}" _found)
+            if(_found EQUAL -1)
+                set(_ptx "")
+                foreach(_candidate IN LISTS _supported)
+                    if(_candidate LESS_EQUAL _arch)
+                        set(_ptx "${_candidate}")
+                        break()
+                    endif()
+                endforeach()
+                if(NOT _ptx)
+                    message(FATAL_ERROR "xchplot2: nvcc cannot emit native code or compatible PTX for sm_${_arch}. Its supported targets are ${_supported}.")
+                endif()
+                message(WARNING "xchplot2: nvcc cannot emit sm_${_arch}. Using compute_${_ptx} PTX for the driver to JIT on this GPU.")
+                set(_entry "${_ptx}-virtual")
+            endif()
         endif()
+        list(APPEND _targets "${_entry}")
     endforeach()
-    # Target arch: resolve `native`/`all` via the live GPU's compute_cap;
-    # otherwise take the max of the numeric CMAKE_CUDA_ARCHITECTURES list.
-    set(_want 0)
-    if(CMAKE_CUDA_ARCHITECTURES MATCHES "native|all")
-        execute_process(
-            COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits
-            OUTPUT_VARIABLE _cap_out
-            ERROR_QUIET
-            OUTPUT_STRIP_TRAILING_WHITESPACE)
-        if(_cap_out MATCHES "([0-9]+)\\.([0-9]+)")
-            math(EXPR _want "${CMAKE_MATCH_1} * 10 + ${CMAKE_MATCH_2}")
-        endif()
-    else()
-        foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
-            string(REGEX REPLACE "^(sm_|compute_)" "" _a "${_a}")
-            string(REGEX REPLACE "-(real|virtual)$" "" _a "${_a}")
-            if(_a MATCHES "^[0-9]+$" AND _a GREATER _want)
-                set(_want ${_a})
-            endif()
-        endforeach()
-    endif()
-    if(_max_supported GREATER 0 AND _want GREATER _max_supported)
-        message(WARNING
-            "xchplot2: target sm_${_want} is newer than this CUDA Toolkit can "
-            "codegen (nvcc tops out at compute_${_max_supported}; sm_100/sm_120 "
-            "Blackwell need CUDA 12.8+). Falling back to compute_${_max_supported} "
-            "PTX, which the driver JIT-compiles to your GPU at runtime. For native "
-            "SASS install CUDA 12.8+ and point cmake at it with "
-            "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc "
-            "(Cargo: CUDA_PATH=/usr/local/cuda-12.8 cargo install with your usual source/options).")
-        # Retain supported SASS entries in a requested fat binary.
-        set(_kept)
-        foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
-            string(REGEX REPLACE "^(sm_|compute_)" "" _n "${_a}")
-            string(REGEX REPLACE "-(real|virtual)$" "" _n "${_n}")
-            if(_n MATCHES "^[0-9]+$" AND _n LESS_EQUAL _max_supported)
-                list(APPEND _kept "${_a}")
-            endif()
-        endforeach()
-        list(APPEND _kept "${_max_supported}-virtual")
-        list(REMOVE_DUPLICATES _kept)
-        set(CMAKE_CUDA_ARCHITECTURES "${_kept}")
-    endif()
+    list(REMOVE_DUPLICATES _targets)
+    set(CMAKE_CUDA_ARCHITECTURES "${_targets}")
 endif()
 # Hand enable_language(CUDA) the nvcc the find_program above located.
 # CMake's built-in toolkit search covers CUDAToolkit_ROOT / CUDA_PATH /
