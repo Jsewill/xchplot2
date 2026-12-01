@@ -1216,6 +1216,7 @@ struct Backend
     std::shared_ptr<group_grow::PoolRemoteEncoder> pool_remote;
 #ifdef GROW_TEST_CONSTRUCTION
     std::shared_ptr<group_grow::RemoteEncoder> test_remote;
+    std::function<group_grow::pool::Resources(uint32_t)> test_local_resources;
 #endif
     std::mutex pool_mutex;
     uint64_t pool_retained = 0;
@@ -1454,6 +1455,9 @@ struct Backend
                 std::osyncstream(std::cerr) << name << " GPU generation is available again\n";
         };
         group_grow::WorkerConfig base;
+#ifdef GROW_TEST_CONSTRUCTION
+        base.available_resources = test_local_resources;
+#endif
         base.cpu_scheduler = cpu_scheduler; base.max_brokers = 1;
         base.tls.max_frame_bytes = uint32_t(args.pool_frame_bytes);
         base.max_task_bytes = sum(args.window, args.pool_frame_bytes);

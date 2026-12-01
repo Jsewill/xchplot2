@@ -50,8 +50,8 @@ std::vector<uint8_t> contents(fs::path const& path)
 { auto in = group_tools::input(path.string()); return {std::istreambuf_iterator<char>(in), {}}; }
 
 // Queue one real successor after source preparation. The standalone timing
-// run uses its measured cost. CTest supplies a busy-owner cost so a faster
-// runner still exercises remote publication and canonical byte validation.
+// run uses the normal speculative probe. The publication test requests a
+// complete comparison over the real connection with a known busy-owner cost.
 struct PrefetchEncoder final : RemoteEncoder
 {
     std::shared_ptr<PoolRemoteEncoder> remote;
@@ -72,7 +72,11 @@ struct PrefetchEncoder final : RemoteEncoder
     }
     void observe_local(uint8_t k, std::span<ChunkInput const> chunks,
         std::span<uint64_t const> sizes, std::span<EncodedBlock const> blocks, uint64_t elapsed) override
-    { remote->observe_local(k, chunks, sizes, blocks, std::max(elapsed, local_queue_ns)); }
+    {
+        if (local_queue_ns)
+            remote->compare_local(k, chunks, sizes, blocks, std::max(elapsed, local_queue_ns), local_queue_ns);
+        else remote->observe_local(k, chunks, sizes, blocks, elapsed);
+    }
     void join() { if (pending.valid()) pending.get(); }
 };
 
@@ -305,7 +309,7 @@ void accepted_remote_publication(std::optional<fs::path> retained = {})
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         return scheduler->submit(generate_successor);
-    }, retained ? 0 : 1'000'000'000);
+    }, retained ? 0 : args.pool_timeout_ms * 1'000'000ULL);
     backend->test_remote = encoder;
     std::vector<std::vector<uint64_t>> raw;
     {
@@ -324,8 +328,12 @@ void accepted_remote_publication(std::optional<fs::path> retained = {})
     auto const metrics = run_group(args, args.target, nullptr, requested, uint16_t(args.max_members), args.capacity, 0, backend);
     encoder->join();
     require(encoder->queued && completed_prefetch == 1, "codec publication did not run finite actual successor generation");
-    require(backend->pool_remote->counters.calibration_windows.load() && backend->pool_remote->counters.accepted_windows.load() &&
-        backend->pool_remote->counters.accepted_chunks.load(), "remote final codec was not accepted through complete publication");
+    auto const& counters = backend->pool_remote->counters;
+    require(counters.calibration_windows.load() && counters.accepted_windows.load() && counters.accepted_chunks.load(),
+        "remote final codec was not accepted through complete publication (probes " + std::to_string(counters.calibration_attempts.load()) +
+        ", calibrated " + std::to_string(counters.calibration_windows.load()) + ", unavailable " + std::to_string(counters.unavailable_windows.load()) +
+        ", declined " + std::to_string(counters.declined_windows.load()) + ", failures " + std::to_string(counters.failed_windows.load()) +
+        "): " + backend->pool_remote->last_failure());
     require(metrics.members == args.max_members && contents(args.target) == contents(canonical),
         "accepted remote codec changed complete canonical publication");
     if (retained) print_metrics(args, metrics, *backend);
@@ -1345,6 +1353,10 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     args.local_devices = {{pos2gpu::cpu_device_id(0), "auto", {}}, {pos2gpu::cpu_device_id(1), "auto", {}}};
     args.dashboard_job = std::make_shared<DashboardJob>();
     Backend backend; backend.cpu_scheduler = std::make_shared<CodecScheduler>(1);
+    // Both selected CPU services have one idle thread to offer. They still
+    // compete for the same single grant and run real generation on the host.
+    auto const local_resources = pool_test::fixed_resources({1, 1, args.pool_offer_ram, 0});
+    backend.test_local_resources = local_resources;
     backend.initialize(args, requested, 0, false);
     auto client = backend.acquire_pool_client();
     auto const hint = client->generation_capacity(18, 2);
@@ -1385,7 +1397,8 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     auto const cpu = output / "reference.gplot";
     { Engine engine(cpu.string(), cfg, false, initial_identity(requested)); engine.confirm_identity();
       require(engine.append(Members(reference)).accepted, "reference failed to append private test group"); }
-    std::unique_ptr<Backend> constructing;
+    auto constructing = std::make_unique<Backend>();
+    if (!retained) constructing->test_local_resources = local_resources;
     auto result = run_group(args, args.target, nullptr, requested, uint16_t(ids.size()), args.capacity, 0, constructing);
     require(result.members == ids.size() && !publication::pending(args.target) && contents(args.target) == contents(cpu),
         "complete private local publication differs from the independently generated CPU-reference group");
@@ -1403,7 +1416,8 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
             local.pool_offer_ram == args.pool_offer_ram && local.max_ram + local.pool_offer_ram == args.max_ram,
             "unenrolled plotting did not enforce its generation ceiling inside the combined RAM limit");
         local.target = scratch.path / "capped.gplot";
-        std::unique_ptr<Backend> capped;
+        auto capped = std::make_unique<Backend>();
+        capped->test_local_resources = local_resources;
         auto generated = run_group(local, local.target, nullptr, requested, uint16_t(ids.size()), local.capacity, 0, capped);
         require(generated.members == ids.size() && contents(local.target) == contents(cpu),
             "capped, unenrolled generation differs from the CPU reference");
@@ -1451,6 +1465,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
         "mixed owner, codec, session and private device grants exceed the combined cap");
     auto session = std::make_unique<pos2gpu::ComputeSession>(args);
     Backend mixed; mixed.cpu_scheduler = std::make_shared<CodecScheduler>(1);
+    mixed.test_local_resources = local_resources;
     mixed.configure_network(args);
     auto mixed_client = mixed.acquire_pool_client(); // The codec can create it before generation starts.
     mixed.private_schedule->worker_handoff_requested = [&] { return args.plotting_worker_identity->handoff_requested(); };
