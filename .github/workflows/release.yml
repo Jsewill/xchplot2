@@ -273,7 +273,8 @@ jobs:
               $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart' -Wait -PassThru
               if ($install.ExitCode -notin 0, 3010) { throw "HIP SDK component failed: $component ($($install.ExitCode))" }
           }
-          Remove-Item $installer, $unpacked -Recurse -Force
+          # The disposable runner can discard temporary files still in use after installation.
+          Remove-Item -LiteralPath $installer, $unpacked -Recurse -Force -ErrorAction Continue
           "HIP_PATH=$env:ProgramFiles\AMD\ROCm\6.4" >> $env:GITHUB_ENV
       - name: Configure Visual Studio
         id: vs
