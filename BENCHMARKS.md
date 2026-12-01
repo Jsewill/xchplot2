@@ -7,6 +7,27 @@ standard deviation (σ). Output size was approximately 0.921 GiB/plot.
 These measurements use the pre-1.0 cipher and raw format, not current `.gplot`
 output. Use [`xchplot2 bench`](REFERENCE.md#benchmarking) to measure your system.
 
+## Native CUDA matching
+
+On December 1, 2026, a shared Linux RTX 4090 built fixed-identity k26
+groups before and after the GPU buffer and matching changes. Every run
+used incremental construction, compact members, four CPU workers, a 6 GiB
+host RAM budget and the same local destination. Times include process
+startup and publication of the complete file.
+
+| Strength | Members per group | Paired runs | Earlier seconds per member, median (range) | Updated seconds per member, median (range) |
+|---:|---:|---:|---:|---:|
+| 2 | 2 | 4 | 1.32 (1.22–1.64) | 1.30 (1.17–1.40) |
+| 6 | 1 | 3 | 9.55 (9.34–11.79) | 7.79 (6.94–8.08) |
+
+The two builds ran in interleaved order with phase timing disabled. Other
+applications shared the GPU, and the strength-2 timing ranges overlapped.
+Each build produced the same bytes for each group and passed full proof
+verification. k26 is a test size. At farming size k28, reusing the inactive
+radix-sort key column saves 1,040 MiB in the GPU pool. See the
+[Linux Radeon k28 measurements](https://github.com/Jsewill/xchplot2/blob/v0.15.0/BENCHMARKS.md#gpu-matching-with-limited-vram)
+for the SYCL backend.
+
 ## Native CPU plotting
 
 ### Batched CPU matching

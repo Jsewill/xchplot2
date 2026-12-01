@@ -12,14 +12,9 @@
 //                               (keys_out + vals ping-pong pair; key input
 //                               ping-pongs against the match output's mi
 //                               column via cub::DoubleBuffer)
-//   d_pair_a       (~1.3 GB)  — T1/T2/T3 match output (reused across phases).
-//                               Sized to the largest match-output: cap·16 B
-//                               for T2 (meta+mi+xbits SoA). Does NOT alias the
-//                               Xs phase scratch — that lives in d_pair_b.
-//   d_pair_b       (~4.4 GB)  — *_sorted / frags_out (reused across phases),
-//                               AND the Xs construction scratch. Sized to
-//                               max(largest sorted-output, xs_temp_bytes);
-//                               at k=28 xs_temp dominates.
+//   d_pair_a       — T1/T2 metadata + match info (12 bytes per row), then T3 fragments.
+//   d_pair_b       — Xs sort workspace, then sorted metadata + unsorted T2 x-bits.
+//                    T2 permutes x-bits into the radix sort's unused key column.
 //   d_sort_scratch (~MB)      — CUB DoubleBuffer mode shrinks scratch from
 //                               ~2 GB to ~MB by ping-ponging caller buffers.
 //   d_counter      (8 B)      — reused uint64_t count output
@@ -29,12 +24,6 @@
 //                                 the other slots; channel depth N-1 keeps
 //                                 the producer from overwriting in-flight
 //                                 reads. N defaults to 3 (see kNumPinnedBuffers).
-//
-// MEASURED at k=28 (bench's VramWatchdog, i.e. the driver's own accounting, not
-// a sum of what we think we asked for): 11484 MiB of device buffers, and the
-// driver puts the running pipeline 18 MiB over that — run_gpu_pipeline allocates
-// nothing at runtime, so these buffers really are the whole footprint. Plus
-// ~6.6 GB pinned *host* (3 rotating slots), which costs no VRAM.
 //
 // The pool gate reserves the configured VRAM margin outside this footprint.
 // Optional D2H overlap needs an additional cap * sizeof(uint64_t). T1/T2/T3
@@ -117,8 +106,8 @@ struct GpuPoolSizing {
     uint64_t total_xs           = 0;
     uint64_t cap                = 0;
     size_t   storage_bytes      = 0;
-    size_t   pair_a_bytes       = 0; // max(T1/T2/T3 match-output footprints)
-    size_t   pair_b_bytes       = 0; // max(*_sorted footprints, xs_temp_bytes)
+    size_t   pair_a_bytes       = 0; // T1/T2 metadata and match info
+    size_t   pair_b_bytes       = 0; // max(metadata + x-bits, xs_temp_bytes)
     size_t   xs_temp_bytes      = 0; // scratch size the Xs phase asks for
     size_t   sort_scratch_bytes = 0;
     size_t   pinned_bytes       = 0; // per pinned buffer

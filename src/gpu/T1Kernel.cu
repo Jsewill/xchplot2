@@ -20,6 +20,7 @@
 
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchCandidates.cuh"
 #include "gpu/T1Kernel.cuh"
 
 #include <cuda_runtime.h>
@@ -148,6 +149,8 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     uint64_t out_capacity)
 {
     XCHPLOT2_AES_SMEM_DECL(sT);
+    __shared__ MatchCandidates<uint32_t> pairs;
+    if (threadIdx.x == 0) pairs.count = 0;
     XCHPLOT2_AES_SMEM_LOAD(sT);
     __syncthreads();
 
@@ -168,57 +171,53 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     uint32_t r_bucket = section_r * num_match_keys + match_key_r;
 
     uint64_t l = l_start + blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (l >= l_end) return;
-
-    uint32_t x_l = sorted_xs[l].x;
-
-    // Per pos2-chip/src/pos/ProofHashing.hpp:160, T1's matching_target uses
-    // extra_rounds_bits = strength - 2 (only T1, not T2/T3). The kernel arg
-    // already carries that value; we were passing 0 here, producing wrong
-    // target_l values at strength > 2.
-    uint32_t target_l = matching_target_smem(keys, 1u, match_key_r, uint64_t(x_l),
-                                              sT, extra_rounds_bits)
-                      & target_mask;
-
-    // Fine-bucket pre-index; see T3Kernel.cu for rationale.
-    uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-    uint32_t fine_key   = target_l >> fine_shift;
-    uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-    uint64_t lo         = d_fine_offsets[fine_idx];
-    uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-    uint64_t hi         = fine_hi;
-
-    while (lo < hi) {
-        uint64_t mid = lo + ((hi - lo) >> 1);
-        uint32_t target_mid = sorted_xs[mid].match_info & target_mask;
-        if (target_mid < target_l) lo = mid + 1;
-        else                       hi = mid;
-    }
-
     uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
                                                 : ((1u << num_test_bits) - 1u);
     uint32_t info_mask = (num_match_info_bits >= 32) ? 0xFFFFFFFFu
                                                      : ((1u << num_match_info_bits) - 1u);
 
-    for (uint64_t r = lo; r < fine_hi; ++r) {
-        uint32_t target_r = sorted_xs[r].match_info & target_mask;
-        if (target_r != target_l) break;
+    auto emit = [&](uint32_t left, uint32_t right) {
+        auto const hash = pairing_smem(keys, left, right, sT, extra_rounds_bits);
+        if (hash.r[3] & test_mask) return;
+        auto const idx = atomicAdd(out_count, 1ULL);
+        if (idx < out_capacity) {
+            out_meta[idx] = (uint64_t(left) << k) | right;
+            out_mi[idx] = hash.r[0] & info_mask;
+        }
+    };
 
-        uint32_t x_r = sorted_xs[r].x;
-        Result128 res = pairing_smem(keys, uint64_t(x_l), uint64_t(x_r), sT, extra_rounds_bits);
+    if (l < l_end) {
+        uint32_t x_l = sorted_xs[l].x;
 
-        uint32_t test_result = res.r[3] & test_mask;
-        if (test_result != 0) continue;
+        // Per pos2-chip/src/pos/ProofHashing.hpp:160, T1's matching_target uses
+        // extra_rounds_bits = strength - 2 (only T1, not T2/T3). The kernel arg
+        // already carries that value; we were passing 0 here, producing wrong
+        // target_l values at strength > 2.
+        uint32_t target_l = matching_target_smem(keys, 1u, match_key_r, uint64_t(x_l),
+                                                  sT, extra_rounds_bits)
+                          & target_mask;
 
-        uint32_t match_info_result = res.r[0] & info_mask;
+        // Fine-bucket pre-index; see T3Kernel.cu for rationale.
+        uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
+        uint32_t fine_key   = target_l >> fine_shift;
+        uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
+        uint64_t lo         = d_fine_offsets[fine_idx];
+        uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
+        uint64_t hi         = fine_hi;
 
-        unsigned long long out_idx = atomicAdd(out_count, 1ULL);
-        if (out_idx >= out_capacity) return;
-
-        uint64_t meta = (uint64_t(x_l) << k) | uint64_t(x_r);
-        out_meta[out_idx] = meta;
-        out_mi  [out_idx] = match_info_result;
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo) >> 1);
+            uint32_t target_mid = sorted_xs[mid].match_info & target_mask;
+            if (target_mid < target_l) lo = mid + 1;
+            else                       hi = mid;
+        }
+        bool full = false;
+        for (uint64_t r = lo; r < fine_hi && (sorted_xs[r].match_info & target_mask) == target_l; ++r) {
+            uint32_t const right = sorted_xs[r].x;
+            pairs.add(x_l, right, full, emit);
+        }
     }
+    pairs.drain(emit);
 }
 
 struct T1Derived {

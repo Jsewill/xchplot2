@@ -702,28 +702,15 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     // then final uint64_t fragments. Each subsequent phase's output overwrites
     // the previous (consumed) contents in the same slot.
     XsCandidateGpu* d_xs             = static_cast<XsCandidateGpu*>(pool.d_storage);
-    // T1 match output is SoA, carved out of d_pair_a. Layout: meta[cap]
-    // (cap·8 B) then mi[cap] (cap·4 B). Total cap·12 B, fits in d_pair_a's
-    // cap·16 B budget.
-    uint64_t*       d_t1_meta = static_cast<uint64_t*>(pool.d_pair_a);
-    uint32_t*       d_t1_mi   = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(pool.d_pair_a) + pool.cap * sizeof(uint64_t));
-    // Sorted T1 is now just meta (8 B/entry) — match_info comes from sort keys.
-    uint64_t*       d_t1_meta_sorted = static_cast<uint64_t*>      (pool.d_pair_b);
-    // T2 match output is SoA, carved out of d_pair_a. Layout: meta[cap]
-    // (cap·8 B), then mi[cap] (cap·4 B), then xbits[cap] (cap·4 B). Total
-    // cap·16 B, matching d_pair_a's size.
-    uint64_t*       d_t2_meta  = static_cast<uint64_t*>(pool.d_pair_a);
-    uint32_t*       d_t2_mi    = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(pool.d_pair_a) + pool.cap * sizeof(uint64_t));
-    uint32_t*       d_t2_xbits = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(pool.d_pair_a) + pool.cap * (sizeof(uint64_t) + sizeof(uint32_t)));
-    // Sorted T2 is SoA-split across d_pair_b: meta[cap] then xbits[cap],
-    // 12 B total per entry (fits in d_pair_b's 16 B/entry budget). T3
-    // match reads both; frags_out later reuses d_pair_b from offset 0.
-    uint64_t*       d_t2_meta_sorted  = static_cast<uint64_t*>      (pool.d_pair_b);
-    uint32_t*       d_t2_xbits_sorted = reinterpret_cast<uint32_t*>(
-        static_cast<uint8_t*>(pool.d_pair_b) + pool.cap * sizeof(uint64_t));
+    // T1 and T2 successively write the same metadata and match-info columns.
+    auto* d_t1_meta = static_cast<uint64_t*>(pool.d_pair_a);
+    auto* d_t1_mi = reinterpret_cast<uint32_t*>(d_t1_meta + cap);
+    auto* d_t2_meta = d_t1_meta;
+    auto* d_t2_mi = d_t1_mi;
+    auto* d_t1_meta_sorted = static_cast<uint64_t*>(pool.d_pair_b);
+    auto* d_t2_meta_sorted = d_t1_meta_sorted;
+    // T2 reads the sorted T1 metadata in B and writes x-bits just past it.
+    auto* d_t2_xbits = reinterpret_cast<uint32_t*>(d_t1_meta_sorted + cap);
     T3PairingGpu*   d_t3             = static_cast<T3PairingGpu*>  (pool.d_pair_a);
     uint64_t*       d_frags_out      = static_cast<uint64_t*>      (pool.d_pair_b);
 
@@ -900,7 +887,8 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
     int p_t2_sort = begin_phase("T2 sort");
-    uint32_t const* d_t2_mi_sorted = d_keys_out;
+    uint32_t const* d_t2_mi_sorted;
+    uint32_t* d_t2_xbits_sorted;
     {
         // T2 match emitted match_info as a SoA stream (d_t2_mi) — feed
         // it straight into CUB as the sort key input rather than
@@ -918,16 +906,16 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
             dk, dv,
             t2_count, 0, cfg.k, stream));
 
+        // CUB may leave the sorted keys in either column. Its unused column
+        // can hold the sorted x-bits through T3; the permutation indices live
+        // separately and T3 writes fragments below the match-info column in A.
+        d_t2_mi_sorted = dk.Current();
+        d_t2_xbits_sorted = dk.Alternate();
         permute_t2<<<blocks(t2_count), kThreads, 0, stream>>>(
             d_t2_meta, d_t2_xbits, dv.Current(),
             d_t2_meta_sorted, d_t2_xbits_sorted, t2_count);
         CHECK(cudaGetLastError());
 
-        // No copy-back needed here: T3 match only READS the sorted mi
-        // stream, and its d_t3 output occupies d_pair_a's [0, cap·8 B)
-        // meta column — disjoint from the mi column dk's alternate
-        // buffer lives in. Pass whichever buffer holds the result.
-        d_t2_mi_sorted = dk.Current();
     }
     end_phase(p_t2_sort);
 

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -54,15 +55,34 @@ struct PairKey {
     }
 };
 
-bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k, int strength)
+constexpr std::size_t skewed_pair_count = 600;
+
+std::vector<Xs_Candidate> make_skewed_xs(PlotProofParams const& params)
 {
-    uint64_t const total = 1ULL << k;
+    // A single left lane fills the 512-pair workgroup buffer. Give it
+    // distinct right partners that all pass the CPU pairing test so every
+    // staged and overflow entry is observable in the sorted comparison.
+    ProofCore reference(params);
+    uint32_t const left = 1u << (params.get_k() - 1);
+    uint32_t const right_info =
+        (reference.matching_section(0) << (params.get_k() - params.get_num_section_bits())) |
+        reference.matching_target(1, left, 0);
+    std::vector<Xs_Candidate> xs{{0, left}};
+    for (uint32_t right = 0; right < left && xs.size() <= skewed_pair_count; ++right) {
+        if (reference.pairing_t1(left, right)) xs.push_back({right_info, right});
+    }
+    return xs;
+}
 
-    std::printf("[%s  k=%d  strength=%d  N=%llu]\n",
-                label, k, strength, static_cast<unsigned long long>(total));
-
+bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k, int strength,
+                bool skewed = false)
+{
     auto const params = PlotProofParams::create_raw(PlotId(plot_id),
         static_cast<uint8_t>(k), static_cast<uint8_t>(strength));
+    auto skewed_xs = skewed ? make_skewed_xs(params) : std::vector<Xs_Candidate>{};
+    uint64_t const total = skewed ? skewed_xs.size() : 1ULL << k;
+    std::printf("[%s  k=%d  strength=%d  N=%llu]\n",
+                label, k, strength, static_cast<unsigned long long>(total));
 
     // ---- CPU reference (XsConstructor → Table1Constructor::construct) ----
     size_t max_section_pairs = max_pairs_per_section_possible(params);
@@ -75,7 +95,8 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
 
     auto xsV = layout.xs();
     XsConstructor xs_ctor(params);
-    auto xs_sorted = xs_ctor.construct(xsV.out, xsV.post_sort_tmp, xsV.minor);
+    auto xs_sorted = skewed ? std::span<Xs_Candidate>(skewed_xs) :
+        xs_ctor.construct(xsV.out, xsV.post_sort_tmp, xsV.minor);
 
     // Mirror Plotter::run() — if XsConstructor returned its output in the
     // PrimaryOut slot, copy it aside so T1's construct (which writes its
@@ -88,6 +109,11 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
     auto t1V = layout.t1();
     Table1Constructor t1_ctor(params, t1V.target, t1V.minor);
     auto t1_pairs = t1_ctor.construct(xs_sorted, t1V.out, t1V.post_sort_tmp);
+    if (skewed && t1_pairs.size() != skewed_pair_count) {
+        std::printf("  FAIL  skewed CPU fixture produced %zu pairs, expected %zu\n",
+                    t1_pairs.size(), skewed_pair_count);
+        return false;
+    }
 
     std::vector<PairKey> cpu_keys;
     cpu_keys.reserve(t1_pairs.size());
@@ -101,12 +127,17 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
     // ---- GPU pipeline: launch_construct_xs, then launch_t1_match ----
     pos2gpu::XsCandidateGpu* d_xs = nullptr;
     CHECK(cudaMalloc(&d_xs, sizeof(pos2gpu::XsCandidateGpu) * total));
-    size_t xs_temp_bytes = 0;
-    CHECK(pos2gpu::launch_construct_xs(plot_id.data(), k, false, nullptr, nullptr, &xs_temp_bytes));
-    void* d_xs_temp = nullptr;
-    CHECK(cudaMalloc(&d_xs_temp, xs_temp_bytes));
-    CHECK(pos2gpu::launch_construct_xs(plot_id.data(), k, false, d_xs, d_xs_temp, &xs_temp_bytes));
-    CHECK(cudaDeviceSynchronize());
+    if (skewed) {
+        CHECK(cudaMemcpy(d_xs, skewed_xs.data(), total * sizeof(Xs_Candidate), cudaMemcpyHostToDevice));
+    } else {
+        size_t xs_temp_bytes = 0;
+        CHECK(pos2gpu::launch_construct_xs(plot_id.data(), k, false, nullptr, nullptr, &xs_temp_bytes));
+        void* d_xs_temp = nullptr;
+        CHECK(cudaMalloc(&d_xs_temp, xs_temp_bytes));
+        CHECK(pos2gpu::launch_construct_xs(plot_id.data(), k, false, d_xs, d_xs_temp, &xs_temp_bytes));
+        CHECK(cudaDeviceSynchronize());
+        CHECK(cudaFree(d_xs_temp));
+    }
 
     auto t1p = pos2gpu::make_t1_params(k, strength);
     // Capacity: max_pairs from PlotLayout is the CPU's worst-case sizing;
@@ -138,7 +169,7 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
     auto free_all = [&]() {
         cudaFree(d_t1_temp); cudaFree(d_t1_count);
         cudaFree(d_t1_meta); cudaFree(d_t1_mi);
-        cudaFree(d_xs_temp); cudaFree(d_xs);
+        cudaFree(d_xs);
     };
 
     if (gpu_count > capacity) {
@@ -237,7 +268,8 @@ int main()
 {
     pos2gpu::initialize_aes_tables();
 
-    bool all_ok = true;
+    bool all_ok = run_for_id(derive_plot_id(1u), "skewed T1 bucket",
+                             /*k=*/18, /*strength=*/2, /*skewed=*/true);
     // Fixed plot_id for historical reproducibility.
     {
         std::array<uint8_t, 32> id{};

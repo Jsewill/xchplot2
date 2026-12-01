@@ -10,9 +10,6 @@
 #include "host/VramBudget.hpp"
 
 #include "gpu/XsKernel.cuh"
-#include "gpu/T1Kernel.cuh"
-#include "gpu/T2Kernel.cuh"
-#include "gpu/T3Kernel.cuh"
 
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -114,31 +111,16 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
         static_cast<size_t>(result.total_xs) * sizeof(XsCandidateGpu),
         static_cast<size_t>(result.cap) * 3 * sizeof(uint32_t));
 
-    // d_pair_a holds the *match output* of the current phase: T1 SoA
-    // (meta·8 B + mi·4 B = 12 B), T2 SoA (meta·8 B + mi·4 B + xbits·4 B =
-    // 16 B), then T3 (T3PairingGpu, 8 B). Worst case is T2 at 16 B/entry.
-    // It does NOT alias the Xs construction scratch — that's d_pair_b.
-    result.pair_a_bytes = std::max({
-        static_cast<size_t>(result.cap) * sizeof(T1PairingGpu),
-        static_cast<size_t>(result.cap) * sizeof(T2PairingGpu),
-        static_cast<size_t>(result.cap) * sizeof(T3PairingGpu),
-        static_cast<size_t>(result.cap) * sizeof(uint64_t),
-    });
+    // T1 and T2 each use a 64-bit metadata column and a 32-bit match-info
+    // column in A. T2 writes x-bits beside the sorted T1 metadata in B.
+    // After the radix sort, its unused key column receives the sorted x-bits.
+    result.pair_a_bytes = size_t(result.cap) * (sizeof(uint64_t) + sizeof(uint32_t));
 
-    // d_pair_b holds the *sort output* of the current phase (sorted T1
-    // meta, sorted T2 meta+xbits, T3 frags) AND the Xs construction
-    // scratch (~4.4 GB at k=28: 4 × total_xs uint32s + radix temp). Sized
-    // to the max of those — at k=28 the Xs scratch dominates by ~3 GB
-    // over the largest sorted output (cap·12 B for T2's meta+xbits).
     uint8_t dummy_plot_id[32] = {};
     POOL_CHECK(launch_construct_xs(dummy_plot_id, k, testnet,
                                    nullptr, nullptr, &result.xs_temp_bytes));
-    result.pair_b_bytes = std::max({
-        static_cast<size_t>(result.cap) * sizeof(uint64_t),                          // sorted T1 meta
-        static_cast<size_t>(result.cap) * (sizeof(uint64_t) + sizeof(uint32_t)),     // sorted T2 meta+xbits
-        static_cast<size_t>(result.cap) * sizeof(uint64_t),                          // T3 frags out
-        result.xs_temp_bytes,                                                        // Xs aliased scratch
-    });
+    // B holds the Xs sort workspace first, then one metadata and one x-bit column.
+    result.pair_b_bytes = std::max(result.xs_temp_bytes, result.pair_a_bytes);
 
     // Query CUB sort scratch sizes (largest across T1/T2/T3 sorts).
     // DoubleBuffer overloads: the pipeline ping-pongs the caller's own

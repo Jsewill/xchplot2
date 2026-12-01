@@ -11,6 +11,7 @@
 
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchCandidates.cuh"
 #include "gpu/FeistelCipherGpu.cuh"
 #include "gpu/T3Kernel.cuh"
 #include "host/PoolSizing.hpp"
@@ -164,6 +165,8 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     int64_t meta_l_index_bias,
     int64_t meta_r_index_bias)
 {
+    __shared__ MatchCandidates<uint64_t> pairs;
+    if (threadIdx.x == 0) pairs.count = 0;
     XCHPLOT2_AES_SMEM_DECL(sT);
     XCHPLOT2_AES_SMEM_LOAD(sT);
     __syncthreads();
@@ -186,60 +189,51 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     uint32_t r_bucket = section_r * num_match_keys + match_key_r;
 
     uint64_t l = l_start + blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (l >= l_end) return;
-
-    uint64_t const meta_l_idx = static_cast<uint64_t>(
-        static_cast<int64_t>(l) + meta_l_index_bias);
-    uint64_t meta_l = sorted_meta[meta_l_idx];
-    uint32_t xb_l   = sorted_xbits[l];
-
-    uint32_t target_l = matching_target_smem(keys, 3u, match_key_r, meta_l, sT, 0)
-                      & target_mask;
-
-    // Fine-bucket pre-index: narrows the bsearch range by 2^fine_bits
-    // using a precomputed offset table indexed by (r_bucket, top
-    // fine_bits of target_l). Two cached LDGs replace the outer d_offsets
-    // r_start/r_end and shrink the bsearch window 256× at fine_bits=8.
-    uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-    uint32_t fine_key   = target_l >> fine_shift;
-    uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-    uint64_t lo         = d_fine_offsets[fine_idx];
-    uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-    uint64_t hi         = fine_hi;
-
-    while (lo < hi) {
-        uint64_t mid = lo + ((hi - lo) >> 1);
-        uint32_t target_mid = sorted_mi[mid] & target_mask;
-        if (target_mid < target_l) lo = mid + 1;
-        else                       hi = mid;
-    }
-
     uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
                                                 : ((1u << num_test_bits) - 1u);
 
-    for (uint64_t r = lo; r < fine_hi; ++r) {
-        uint32_t target_r = sorted_mi[r] & target_mask;
-        if (target_r != target_l) break;
+    auto emit = [&](uint64_t left, uint64_t right) {
+        auto const meta_l = sorted_meta[static_cast<uint64_t>(static_cast<int64_t>(left) + meta_l_index_bias)];
+        auto const meta_r = sorted_meta[static_cast<uint64_t>(static_cast<int64_t>(right) + meta_r_index_bias)];
+        auto const res = pairing_smem(keys, meta_l, meta_r, sT, 0);
+        if (res.r[3] & test_mask) return;
+        auto const idx = atomicAdd(out_count, 1ULL);
+        if (idx < out_capacity) {
+            uint64_t const bits = (uint64_t(sorted_xbits[left]) << k) | sorted_xbits[right];
+            out[idx].proof_fragment = feistel_encrypt(g_t3_fk, bits);
+        }
+    };
 
-        uint64_t const meta_r_idx = static_cast<uint64_t>(
-            static_cast<int64_t>(r) + meta_r_index_bias);
-        uint64_t meta_r = sorted_meta[meta_r_idx];
-        uint32_t xb_r   = sorted_xbits[r];
+    if (l < l_end) {
+        uint64_t const meta_l_idx = static_cast<uint64_t>(
+            static_cast<int64_t>(l) + meta_l_index_bias);
+        uint64_t meta_l = sorted_meta[meta_l_idx];
 
-        Result128 res = pairing_smem(keys, meta_l, meta_r, sT, 0);
-        uint32_t test_result = res.r[3] & test_mask;
-        if (test_result != 0) continue;
+        uint32_t target_l = matching_target_smem(keys, 3u, match_key_r, meta_l, sT, 0)
+                          & target_mask;
 
-        uint64_t all_x_bits = (uint64_t(xb_l) << k) | uint64_t(xb_r);
-        uint64_t fragment   = feistel_encrypt(g_t3_fk, all_x_bits);
+        // Fine-bucket pre-index: narrows the bsearch range by 2^fine_bits
+        // using a precomputed offset table indexed by (r_bucket, top
+        // fine_bits of target_l). Two cached LDGs replace the outer d_offsets
+        // r_start/r_end and shrink the bsearch window 256× at fine_bits=8.
+        uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
+        uint32_t fine_key   = target_l >> fine_shift;
+        uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
+        uint64_t lo         = d_fine_offsets[fine_idx];
+        uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
+        uint64_t hi         = fine_hi;
 
-        unsigned long long out_idx = atomicAdd(out_count, 1ULL);
-        if (out_idx >= out_capacity) return;
-
-        T3PairingGpu p;
-        p.proof_fragment = fragment;
-        out[out_idx] = p;
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo) >> 1);
+            uint32_t target_mid = sorted_mi[mid] & target_mask;
+            if (target_mid < target_l) lo = mid + 1;
+            else                       hi = mid;
+        }
+        bool full = false;
+        for (uint64_t r = lo; r < fine_hi && (sorted_mi[r] & target_mask) == target_l; ++r)
+            pairs.add(l, r, full, emit);
     }
+    pairs.drain(emit);
 }
 
 // match_all_buckets_split: Tiny tier variant of match_all_buckets that
