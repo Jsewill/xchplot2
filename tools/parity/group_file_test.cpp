@@ -224,6 +224,24 @@ int main(int argc, char** argv) try
         require(io::read_at(current.fd, value.data(), value.size(), 0) == value.size() && value == first,
             "a new reader did not see the published revision");
     }
+#ifdef _WIN32
+    {
+        auto const next = directory.path / L"next";
+        { File staged(io::open_file(next, flags));
+          require(io::write_file(staged.fd, "n", 1) == 1 && !io::flush(staged.fd), "cannot stage a replacement"); }
+        HANDLE held = pos2gpu::create_private_file_handle(occupied, GENERIC_READ, OPEN_EXISTING, 0, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        File reader(::_open_osfhandle(reinterpret_cast<intptr_t>(held), _O_BINARY | _O_RDONLY));
+        require(io::rename_file(next, occupied) && (errno == EACCES || errno == EBUSY) && fs::file_size(next) == 1 &&
+            fs::file_size(occupied) == first.size(), "a non-sharing reader lost its revision or the staged replacement");
+        auto closing = std::async(std::launch::async, [&reader] { ::Sleep(80); reader.close(); });
+        require(!io::rename_file(next, occupied), "a brief non-sharing reader stopped publication");
+        closing.get();
+        File current(io::open_file(occupied, io::read_only | io::no_follow));
+        char value = 0;
+        require(!fs::exists(next) && io::read_at(current.fd, &value, 1, 0) == 1 && value == 'n',
+            "releasing the reader did not publish the staged revision");
+    }
+#endif
     require(!io::unlink_file(occupied) && !io::unlink_file(published), "native namespace removal failed");
     require(io::inspect_link(published, &written) != 0 && errno == ENOENT, "deleted file remained in native namespace");
     std::cout << "group native identity, allocation, positioned I/O, locks and publication passed\n";

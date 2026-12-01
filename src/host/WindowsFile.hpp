@@ -324,7 +324,8 @@ inline void move_private_path(std::filesystem::path const& source, std::filesyst
     auto const from = private_storage_path(source), to = private_storage_path(destination);
     if (::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) return;
     DWORD error = ::GetLastError();
-    if (replace && error == ERROR_ACCESS_DENIED)
+    auto reader_conflict = [](DWORD code) { return code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION; };
+    if (replace && reader_conflict(error))
     {
         // Classic replacement refuses even a reader that shares DELETE.
         // POSIX rename preserves its old handle and still enforces sharing,
@@ -337,11 +338,28 @@ inline void move_private_path(std::filesystem::path const& source, std::filesyst
         info->FileNameLength = DWORD(name.size() * sizeof(wchar_t));
         std::memcpy(info->FileName, name.data(), info->FileNameLength);
         HANDLE file = create_private_file_handle(source, GENERIC_WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH);
-        bool const renamed = ::SetFileInformationByHandle(file, FILE_INFO_BY_HANDLE_CLASS(22), info, DWORD(buffer.size()));
-        bool const flushed = renamed && ::FlushFileBuffers(file);
-        error = ::GetLastError();
+        bool renamed = ::SetFileInformationByHandle(file, FILE_INFO_BY_HANDLE_CLASS(22), info, DWORD(buffer.size()));
+        if (!renamed)
+        {
+            error = ::GetLastError();
+            if (reader_conflict(error) || error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_FUNCTION || error == ERROR_INVALID_PARAMETER)
+            {
+                // Some providers can replace only after the old reader closes.
+                // Retry ordinary replacement on the same staged file handle.
+                info->ReplaceIfExists = TRUE;
+                for (DWORD delay : {0u, 10u, 20u, 40u, 80u, 160u, 320u, 640u})
+                {
+                    if (delay) ::Sleep(delay);
+                    renamed = ::SetFileInformationByHandle(file, FileRenameInfo, info, DWORD(buffer.size()));
+                    if (renamed) break;
+                    error = ::GetLastError();
+                    if (!reader_conflict(error)) break;
+                }
+            }
+        }
+        if (renamed) error = ::FlushFileBuffers(file) ? ERROR_SUCCESS : ::GetLastError();
         ::CloseHandle(file);
-        if (flushed) return;
+        if (error == ERROR_SUCCESS) return;
     }
     throw std::filesystem::filesystem_error("publish private storage", source, destination, {static_cast<int>(error), std::system_category()});
 }
