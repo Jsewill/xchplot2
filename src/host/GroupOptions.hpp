@@ -93,8 +93,7 @@ struct GroupOptions : GroupComputeOptions
     bool farm_adapter_set = false, farm_adapter_timeout_set = false;
     bool chia_root_set = false, chia_executable_set = false, farming_profile_set = false;
     bool deferred_reader_selection = false;
-    uint64_t reclaim_before_bytes = 0;
-    bool reclaim_before_set = false;
+    std::optional<uint64_t> replot_delete_ahead_bytes; // automatic when unset, replacement-first when zero
     std::vector<std::filesystem::path> replot_source_roots, replot_exclude_roots;
     uint64_t replot_max_source_files = 0, replot_max_source_bytes = 0;
     bool replot_status = false, replot_revalidate = false;

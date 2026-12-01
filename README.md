@@ -103,9 +103,11 @@ for reusable options. `xchplot2 --help` prints command syntax.
 To replace an existing farm, use the separate
 [inventory and migration workflow](REFERENCE.md#replacing-an-existing-farm).
 Ordinary `fill` uses free space and does not remove existing plots. `fill --replot`
-prepares and saves its migration before removing selected old plots. It permits
-bounded early reclamation when needed; use `--reclaim-before-bytes 0` to require
-replacement-first retirement. Complete farming resource bounds are required.
+prepares and saves its migration before removing selected old plots. By default
+it may delete old plots early when a replacement needs their space or farming
+resources. Use `--replot-delete-ahead off` to keep each old plot until its
+replacement is ready, or supply a size such as `200G` to cap early deletion
+across the job. Complete farming resource bounds are required.
 New reviews use bounded structural checks on replacement groups; optional
 `sampled` or `strict` verification adds full proofs. Those later checks cannot
 recover old plots already deleted under the allowance.

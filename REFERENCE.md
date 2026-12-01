@@ -1875,15 +1875,16 @@ observations do not establish a farming latency guarantee on an unqualified HDD
 array; an allocation or synchronization call already running must return before
 the scheduler can yield that drive.
 
-Use `--reclaim-before-bytes 0` to require replacement-first retirement, or a
-positive byte limit to cap early deletion more tightly. To preview and save
-that explicit limit before executing:
+Use `--replot-delete-ahead off` to keep each old plot until its replacement is
+ready. With `auto` (the default), the planner can delete old plots first if
+the replacement needs their space or farming resources. A size sets an
+explicit job-wide limit. This example caps early deletion at 200 GiB.
 
 ```bash
 xchplot2 plan /disk-a/plots /disk-b/plots --replot-inventory inventory.plan \
   --harvester mixed-farm.json --compute off --devices cpu \
   --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
-  --reclaim-before-bytes "$EARLY_DELETE_LIMIT" --destination-temp on \
+  --replot-delete-ahead 200G --destination-temp on \
   --save-plan migration.plan --json
 xchplot2 fill migration.plan --compute off --devices cpu \
   --harvester mixed-farm.json \
@@ -1930,20 +1931,29 @@ early-deletion limit. A search-bound refusal does not establish that no feasible
 exists. It permits no additional retirement; existing pending commitments and
 used early-deletion allowance remain in the private journal.
 
-`--reclaim-before-bytes SIZE` belongs to the saved policy. When omitted, its
-limit covers the source bytes assigned to the three largest mapped replacement
-batches, matching the pending-output bound; admission still
-reclaims only the whole files needed for that batch. The preview reports the
-resulting allocated-byte limit.
-Zero requires each mapped replacement to be ready before its sources are
-removed. A positive value permits that many allocated source bytes to be
-committed to removal or removed while their mapped replacements are not yet
-ready. The used allowance includes pending committed removals and persists
-across interruptions and restarts. It is released when the mapped replacement
-is recorded ready. Removal is irreversible: the new plot cannot reconstruct an old
-one. This limit measures physical bytes, not lost income or equal farming
-value. Temporary space selected with `--temp-dir` or `--temp-dirs` is construction scratch;
-it is not automatically a farmable replacement.
+`--replot-delete-ahead auto|off|SIZE` applies to a fresh replot. The preview
+reports the allocated-byte limit and the saved plan carries it into execution.
+In `auto`, the limit covers the old plots assigned to the three largest
+replacement batches. The planner uses available resources first and selects
+only whole old files when it needs to free more. With `off`, the planner
+reports a batch as infeasible if it requires early deletion.
+
+A size limits the allocated bytes of old plots committed to deletion across
+all drives while their replacements are pending. This includes committed
+deletions still in progress. The allowance survives a restart and becomes
+available again as each mapped replacement is recorded ready. Deleting an old
+plot is irreversible. The limit measures space on disk. Changes in farming
+income require a separate estimate. Temporary space selected with `--temp-dir`
+or `--temp-dirs` is construction scratch.
+
+The 0.15.0 spelling `--reclaim-before-bytes SIZE` still works in scripts and
+configuration files. A size of `0` means `off` with either spelling. An
+existing job keeps its saved limit. If that limit exceeds the ceiling in
+your `[plan]` or `[fill]` config, or the one you supply when repeating
+`--replot` on a destination, the command stops before work resumes.
+Use `xchplot2 status DIR` or `xchplot2 plan --metadata-only PLAN` to
+inspect the saved policy.
+
 External construction with an early-deletion allowance also requires a joint output and
 scratch admission. The review and execution check the actual temporary roots,
 filesystem sharing, full output/checkpoint reservations and outstanding deletion

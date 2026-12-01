@@ -4,14 +4,21 @@
 #include <iostream>
 
 namespace {
+constexpr std::string_view replot_delete_ahead_help =
+    "  --replot-delete-ahead auto|off|SIZE\n"
+    "                           auto deletes old plots before replacements are ready only as needed (default)\n"
+    "                           off keeps each old plot until its replacement is ready\n"
+    "                           SIZE caps the allocated bytes awaiting ready replacements across all drives (e.g. 200G)\n"
+    "                           Deleting an old plot is irreversible.\n";
 void require(bool condition, std::string const& message)
 { if (!condition) throw std::invalid_argument(message); }
-pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<std::string> tokens)
+pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<std::string> tokens,
+    std::optional<uint64_t> configured_delete_ahead = {})
 {
     tokens.insert(tokens.begin(), "xchplot2 " + std::string(command));
     std::vector<char*> argv; argv.reserve(tokens.size());
     for (auto& token : tokens) argv.push_back(token.data());
-    auto args = pos2gpu::parse_group_options(int(argv.size()), argv.data(), command);
+    auto args = pos2gpu::parse_group_options(int(argv.size()), argv.data(), command, configured_delete_ahead);
     args.cancelled = pos2gpu::cancel_requested;
 #ifdef XCHPLOT2_GROUP_COMMANDS
     if (args.compute_mode != "off") args.change_plotting_pool = pos2gpu::change_dashboard_plotting_pool;
@@ -97,14 +104,13 @@ void command_help_all(std::string_view command)
         "  --replot-exclude-root ROOT  protect an exact inventory root; repeat for more roots\n"
         "  --replot-max-source-files N  maximum old files selected for this review\n"
         "  --replot-max-source-bytes SIZE  maximum allocated old-file bytes selected\n"
+        << replot_delete_ahead_help <<
         "  --status                 read ordinary job or migration progress without writer locks\n"
         "  --watch                  refresh status until interrupted\n"
         "  --inspect                status: scan outputs and check recovery checkpoints\n"
         "  --live                   status: query shared compute and migration service readiness\n"
         "  --timeout-ms N           status --live: total query time in milliseconds, 100..60000; default 5000\n"
         "  --revalidate             plan: save a successor for updated resources or verification policy\n"
-        "  --reclaim-before-bytes N  cap early deletion; default automatic for one replacement; 0 requires replacement first\n"
-        "                           Early deletion is irreversible: old plots may be removed before replacements are ready.\n"
         "  --farm-adapter chia|gigahorse|drchia  explicit installed inventory/reader adapter\n"
         "  --farm-adapter-timeout-ms N  inventory/migration adapter operation deadline, default 30000\n"
         "  --extend                 add destinations or refresh capacity, including during fill\n"
@@ -274,9 +280,7 @@ void command_help(std::string_view command, bool all)
             "  --replot-max-source-files N  bound old-file selection for a trial run\n"
             "  --replot-max-source-bytes SIZE  bound selected allocated old-file bytes\n"
             "  --status DIR|PLAN        inspect completed work, allowance and blocked reasons\n"
-            "  --revalidate              review updated resources or verification; use --from-plan and --save-plan\n"
-            "  --reclaim-before-bytes SIZE  cap automatic early deletion; 0 requires replacement first\n"
-            "Early deletion is irreversible: old plots may be removed before replacements are ready.\n";
+            "  --revalidate              review updated resources or verification; use --from-plan and --save-plan\n";
     else
         std::cout << "Fill selected directories or execute a saved plan.\n\n"
             "  xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS\n"
@@ -307,7 +311,7 @@ void command_help(std::string_view command, bool all)
         "  --calibrate FILE...       measure supplied plots; use --json or --save-profile FILE\n"
         "  --calibration-samples N   bounded quality lookups per plot, default 16\n";
 #endif
-    std::cout <<
+    std::cout << replot_delete_ahead_help <<
         "  --harvester local|FILE    use this harvester or a profile from another machine\n"
         "  --discover-drives DIR    select writable data volumes mounted at or below DIR, at any depth\n"
         "  --discover-farm          include configured farm directories; automatic with a fresh --replot scan\n"
@@ -373,7 +377,8 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
     return args;
 }
 
-int pos2gpu::run_group_command(std::string_view command, std::vector<std::string> const& tokens, std::chrono::steady_clock::time_point started)
+int pos2gpu::run_group_command(std::string_view command, std::vector<std::string> const& tokens, std::chrono::steady_clock::time_point started,
+    std::optional<uint64_t> configured_delete_ahead)
 {
     for (size_t i = 0; i < tokens.size(); ++i)
     {
@@ -385,7 +390,7 @@ int pos2gpu::run_group_command(std::string_view command, std::vector<std::string
     }
     try
     {
-        auto args = command_arguments(command, tokens);
+        auto args = command_arguments(command, tokens, configured_delete_ahead);
         args.command_started = started;
         return run_group(args);
     }
