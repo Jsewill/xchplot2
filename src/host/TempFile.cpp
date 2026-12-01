@@ -20,7 +20,6 @@
 #include "host/WindowsFile.hpp"
 #else
 #include <sys/mman.h>
-#include <sys/statvfs.h>  // statvfs — free_space
 #include <sys/vfs.h>    // statfs / struct statfs — dir_is_ram_backed
 #include <unistd.h>
 #endif
@@ -105,16 +104,16 @@ bool TempFile::dir_is_ram_backed(std::string const& dir)
 #endif
 }
 
-std::string TempFile::dir_problem(std::string const& dir)
+std::string TempFile::dir_problem(std::string const& dir, bool needs_mapping)
 {
     std::string const resolved = resolve_dir(dir);
     try {
-        // Construct-and-destroy is the probe: it exercises exactly the
-        // mkstemp the spill will do later, so a read-only mount, a full
-        // filesystem or an ACL that stat/access would wave through is caught
-        // here instead of mid-plot. The file is unlinked at construction and
-        // closed by the destructor, so nothing is left behind.
+        // Exercise the operation the spill will use. An empty file can still be
+        // created on a full volume, and some writable shares cannot map files.
         TempFile probe(resolved);
+        char const byte = 0;
+        probe.pwrite_at(0, &byte, 1);
+        if (needs_mapping) probe.map(1);
         return {};
     } catch (std::exception const& e) {
         return e.what();
@@ -221,19 +220,14 @@ TempFile& TempFile::operator=(TempFile&& other) noexcept
 
 std::uint64_t TempFile::free_space(std::string const& dir)
 {
-    std::string const resolved = resolve_dir(dir);
-#ifdef _WIN32
-    ULARGE_INTEGER available{};
-    if (!::GetDiskFreeSpaceExW(std::filesystem::path(resolved).c_str(), &available, nullptr, nullptr)) return 0;
-    return available.QuadPart;
-#else
-    struct statvfs st {};
-    if (::statvfs(resolved.c_str(), &st) != 0) return 0;   // unknown
-    // f_bavail, not f_bfree: the latter counts blocks reserved for root,
-    // which this process cannot have. Quoting those would let the check pass
-    // on a filesystem that is already full for everyone but root.
-    return std::uint64_t(st.f_bavail) * std::uint64_t(st.f_frsize);
-#endif
+    std::error_code error;
+    return free_space(dir, error);
+}
+
+std::uint64_t TempFile::free_space(std::string const& dir, std::error_code& error)
+{
+    auto const space = std::filesystem::space(resolve_dir(dir), error);
+    return error ? 0 : space.available;
 }
 
 void TempFile::preallocate(std::uint64_t bytes)

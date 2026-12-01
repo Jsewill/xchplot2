@@ -529,6 +529,7 @@ struct LiveWorker {
     std::atomic<double>      first_done{0.0};
     std::atomic<double>      last_done{0.0};
     std::optional<uint64_t>  gpu_host_share;
+    uint64_t gpu_temp_share = UINT64_MAX;
 
     // What to call this worker in a log line — "gpu0", "cpu#1". Written by
     // run_batch before any worker thread exists, read-only thereafter (the
@@ -696,6 +697,7 @@ struct BatchProgress {
     // and therefore any peer was a GPU. --cpu-workers makes that false: two CPU
     // workers and no GPU is now a legal batch, and nicing all of them equally
     // yields to nobody while permanently out-ranking them under the writer pool.
+    size_t gpu_temp_workers = 1;
     bool gpu_peer_present = false;
 
     // Admission control for the CPU workers, re-asked at every plot boundary.
@@ -1405,18 +1407,60 @@ HostRamSpillInputs tier_host_inputs(int k, StreamingTier tier, int strength)
                                         slots != 0, strength);
 }
 
-std::string spill_problem(HostRamSpillPlan const& plan)
+struct SpillDirectory {
+    std::string path, error, mapping_error;
+    uint64_t available = 0;
+
+    std::string problem(uint64_t need, bool mapped, LiveWorker const& worker, size_t temp_workers) const
+    {
+        if (!error.empty()) return error;
+        if (mapped && !mapping_error.empty()) return mapping_error;
+        if (need > available)
+            return "The spill temp dir '" + path + "' needs " + fmt_alloc_bytes(need) + " of free space and has " +
+                   fmt_alloc_bytes(available) + ". Set --temp-dir to a directory with more room.";
+        // If live pressure first calls for disk after placement, each GPU may use
+        // an equal portion of the directory without preempting its peers.
+        auto const share = worker.gpu_temp_share == UINT64_MAX ? available / temp_workers : worker.gpu_temp_share;
+        if (need > share)
+            return "The spill plan needs " + fmt_alloc_bytes(need) + " but this worker's share of '" + path +
+                   "' is " + fmt_alloc_bytes(share) + ". Set --temp-dir to a directory with more room.";
+        return {};
+    }
+};
+
+SpillDirectory inspect_spill_directory(bool check_mapping, std::string const& log_prefix = {})
 {
-    if (!plan.disk_extent) return {};
-    auto const dir = TempFile::resolve_dir(plot_runtime_options().temp_directory);
-    if (auto problem = TempFile::dir_problem(dir); !problem.empty()) return problem;
-    if (!plot_runtime_options().allow_ram_temp && TempFile::dir_is_ram_backed(dir))
-        return "temporary directory " + dir + " uses RAM; select a disk-backed --temp-dir";
-    auto const free = TempFile::free_space(dir);
-    if (free && free < plan.disk_extent)
-        return "temporary directory " + dir + " needs " + std::to_string(plan.disk_extent)
-             + " bytes but only " + std::to_string(free) + " bytes are available";
-    return {};
+    SpillDirectory result;
+    try {
+        result.path = TempFile::resolve_dir("");
+    } catch (std::filesystem::filesystem_error const& e) {
+        result.error = std::string(e.what()) + ". Set --temp-dir to an existing, writable directory on disk.";
+        return result;
+    }
+    if (TempFile::dir_is_ram_backed(result.path)) {
+        if (!plot_runtime_options().allow_ram_temp) {
+            result.error = "The spill temp dir '" + result.path +
+                "' is on a RAM-backed filesystem. Set --temp-dir to a directory on disk to enable offload.";
+            return result;
+        }
+        if (!log_prefix.empty()) std::fprintf(stderr, "%s WARNING: using RAM-backed spill temp dir '%s' (--allow-ram-temp)\n",
+                                               log_prefix.c_str(), result.path.c_str());
+    }
+    std::error_code error;
+    auto const bytes = TempFile::free_space(result.path, error);
+    if (!error && !bytes) return result;
+    if (auto problem = TempFile::dir_problem(result.path); !problem.empty()) {
+        result.error = "Cannot write a spill file in '" + result.path + "': " + problem +
+                       ". Set --temp-dir to an existing, writable directory on disk.";
+        return result;
+    }
+    result.available = error ? UINT64_MAX : bytes;
+    if (check_mapping) {
+        if (auto problem = TempFile::dir_problem(result.path, true); !problem.empty())
+            result.mapping_error = "Cannot map a spill file in '" + result.path + "': " + problem +
+                                   ". Select a --temp-dir that supports writable file mapping.";
+    }
+    return result;
 }
 
 } // namespace
@@ -1720,15 +1764,33 @@ BatchResult run_batch_slice(PendingPlots entries,
             if (requested && *requested != tier) continue;
             auto const peak = streaming_base_peak_bytes(k, tier, strength);
             auto input = tier_host_inputs(k, tier, strength);
-            input.budget = opts.has_max_host_ram || opts.auto_host_ram_spill ? budget : UINT64_MAX;
-            auto const plan = plan_host_ram_spill(input);
+            input.budget = budget;
+            auto const ram_only = plan_host_ram_spill(input, /*allow_disk=*/false);
+            auto const try_disk = opts.has_max_host_ram ||
+                (opts.auto_host_ram_spill && (entries.size() > 1 || !ram_only.meets_budget));
+            auto plan = try_disk ? plan_host_ram_spill(input) : ram_only;
             std::string reason;
             if (!vram_fits(free, peak, margin))
                 reason = "needs " + fmt_alloc_bytes(vram_peak_with_margin(peak, margin)) + " of VRAM";
             else if (!plan.meets_budget || plan.resident > available) {
                 reason = "needs " + fmt_alloc_bytes(plan.resident) + " of host RAM";
                 smallest_host_need = std::min(smallest_host_need, plan.resident);
-            } else reason = spill_problem(plan);
+            } else if (plan.disk_extent) {
+                auto const storage = inspect_spill_directory(plan.reclaimable != 0, log_prefix);
+                reason = storage.problem(plan.disk_extent, plan.reclaimable != 0, live.workers[worker_id], live.gpu_temp_workers);
+                // A numeric cap constrains the resident peak. Only "min" requests
+                // every routable table on disk even when a smaller ring could fit.
+                if (!reason.empty() && (!opts.has_max_host_ram || opts.max_host_ram)) {
+                    if (ram_only.meets_budget && ram_only.resident <= available) {
+                        plan = ram_only;
+                        reason.clear();
+                    } else {
+                        reason += " Without disk, this tier needs " + fmt_alloc_bytes(ram_only.floor_bytes) +
+                                  " of host RAM.";
+                        smallest_host_need = std::min(smallest_host_need, ram_only.floor_bytes);
+                    }
+                }
+            }
             if (!reason.empty()) {
                 reasons += std::string("\n  ") + native_tier_name(tier) + ": " + reason;
                 continue;
@@ -2473,12 +2535,26 @@ std::uint64_t host_reserve_bytes()
 }
 
 struct GpuHostReservations {
-    std::map<int, uint64_t> floors;
+    std::map<int, uint64_t> floors, temp_limits;
     uint64_t minimum = 0, physical = 0;
     void admit(int id, uint64_t floor, int k) {
         floors.emplace(id, floor);
         minimum += floor;
         physical += std::max(floor, gpu_worker_host_peak_bytes(k));
+    }
+    std::map<int, uint64_t> shares(std::vector<int> const& devices, uint64_t budget) const {
+        std::map<int, uint64_t> result;
+        auto remaining = budget;
+        for (int id : devices) {
+            auto floor = floors.find(id);
+            if (floor == floors.end()) continue;
+            auto share = floor->second;
+            if (budget >= minimum) share += (budget - minimum) / floors.size();
+            else if (share > remaining) share = 0;
+            result.emplace(id, share);
+            remaining -= share;
+        }
+        return result;
     }
 };
 
@@ -2739,12 +2815,48 @@ std::vector<std::string> worker_labels(std::vector<int> const& device_ids)
     return labels;
 }
 
+static uint64_t gpu_worker_budget(BatchOptions const& opts, uint64_t cpu_bytes = 0)
+{
+    auto const available = host_free_bytes_now();
+    uint64_t budget = available ? *available - std::min<uint64_t>(*available, streaming_host_reserve()) : UINT64_MAX;
+    if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
+    return budget - std::min(budget, cpu_bytes);
+}
+
+static std::vector<int> admit_gpu_host_floors(std::vector<int> const& device_ids,
+    std::map<int, uint64_t> const& host_floors, BatchOptions const& opts, int k,
+    GpuHostReservations& gpus, std::vector<std::string>* rejected)
+{
+    if (host_floors.empty()) return device_ids;
+    auto budget = gpu_worker_budget(opts);
+    bool const minimum = opts.has_max_host_ram && !opts.max_host_ram;
+    std::vector<int> admitted;
+    bool const fallback = !opts.cpu_selected() && std::none_of(device_ids.begin(), device_ids.end(),
+        [&](int id) { return !host_floors.contains(id) || host_floors.at(id) <= budget; });
+    for (int id : device_ids) {
+        auto it = host_floors.find(id);
+        if (it == host_floors.end()) { admitted.push_back(id); continue; }
+        // A GPU-only request with no fit runs its first device alone for
+        // the detailed allocation error.
+        if ((fallback && id == device_ids.front()) || (it->second <= budget && (!minimum || gpus.floors.empty()))) {
+            gpus.admit(id, it->second, k);
+            budget -= std::min(budget, it->second);
+            admitted.push_back(id);
+        } else if (rejected) {
+            rejected->push_back(device_label(id) + ": selected tier needs at least " +
+                std::to_string(it->second) + " host bytes; remaining budget " + std::to_string(budget) +
+                (minimum ? " (--max-host-ram min admits one GPU)" : ""));
+        }
+    }
+    return admitted;
+}
+
 static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 k,
                                        int                 strength,
                                        std::string*        gate_note,
                                        std::vector<std::string>* rejected,
-                                       GpuHostReservations& gpus)
+                                       GpuHostReservations& gpus, bool multiple_rows = true)
 {
     validate_plot_parameters(k, strength);
     std::vector<int> device_ids = opts.device_ids;
@@ -2807,6 +2919,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // else could carry the run — with a single worker there is nothing to fall
     // back to, and the original failure is a better message than "dropped".
     std::map<int, uint64_t> host_floors;
+    std::map<int, HostRamSpillInputs> disk_floor_inputs;
     if (strategy == BatchStrategy::WorkQueue && !device_ids.empty() &&
         (device_ids.size() > 1 || opts.cpu_selected())) {
         auto budget = [&](int id, StreamingTier tier) {
@@ -2826,9 +2939,11 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             auto const chosen = requested.value_or(pool_fits ? StreamingTier::Plain :
                 fit != native_tiers.end() ? *fit : StreamingTier::Tiny);
             auto pin = tier_host_inputs(k, chosen, strength);
-            if (!pool_fits && !opts.has_max_host_ram && !opts.auto_host_ram_spill)
-                pin.budget = UINT64_MAX; // streaming workers cannot spill to reach the floor
-            host_floors[id] = plan_host_ram_spill(pin).resident;
+            bool const allow_disk = opts.has_max_host_ram || opts.auto_host_ram_spill;
+            auto const minimum = plan_host_ram_spill(pin, allow_disk);
+            host_floors[id] = minimum.resident;
+            if (minimum.disk_extent && !(opts.has_max_host_ram && !opts.max_host_ram))
+                disk_floor_inputs.emplace(id, pin);
             return std::pair{mem.free_bytes, pool_fits ? pool_bytes : streaming_base_peak_bytes(k, tier, strength)};
         };
         std::vector<std::string> dropped;
@@ -2840,32 +2955,6 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             throw BatchAdmissionError(msg);
         }
     }
-    if (!host_floors.empty()) {
-        auto const available = host_free_bytes_now();
-        uint64_t budget = available ? *available - std::min<uint64_t>(*available, streaming_host_reserve()) : UINT64_MAX;
-        if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
-        bool const minimum = opts.has_max_host_ram && !opts.max_host_ram;
-        std::vector<int> admitted;
-        bool const fallback = !opts.cpu_selected() && std::none_of(device_ids.begin(), device_ids.end(),
-            [&](int id) { return !host_floors.contains(id) || host_floors.at(id) <= budget; });
-        for (int id : device_ids) {
-            auto it = host_floors.find(id);
-            if (it == host_floors.end()) { admitted.push_back(id); continue; }
-            // A GPU-only request with no fit runs its first device alone for
-            // the detailed allocation error.
-            if ((fallback && id == device_ids.front()) || (it->second <= budget && (!minimum || gpus.floors.empty()))) {
-                gpus.admit(id, it->second, k);
-                budget -= std::min(budget, it->second);
-                admitted.push_back(id);
-            } else if (rejected) {
-                rejected->push_back(device_label(id) + ": selected tier needs at least " +
-                    std::to_string(it->second) + " host bytes; remaining budget " + std::to_string(budget) +
-                    (minimum ? " (--max-host-ram min admits one GPU)" : ""));
-            }
-        }
-        device_ids = std::move(admitted);
-    }
-
     // Which CPU nodes are in. `cpu` / `all` take every node the host has, as
     // `gpu` takes every card; `cpu0` names one, as `gpu0` does. An unselected
     // CPU yields an empty list, and everything below is then a no-op.
@@ -2898,9 +2987,65 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // no idea several of them share a socket, because what they share (cores,
     // memory bandwidth) is not something it arbitrates. Resolved per node
     // (auto/max/exact) and RAM-trimmed host-wide.
+    auto const candidates = device_ids;
+    auto const hardware_rejections = rejected ? rejected->size() : 0;
+    auto const node_note = gate_note ? *gate_note : std::string{};
     std::vector<int> node_limits;
-    int const cpu_count =
-        cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, node_limits, gate_note);
+    auto place_workers = [&] {
+        gpus = {};
+        if (rejected) rejected->resize(hardware_rejections);
+        if (gate_note) *gate_note = node_note;
+        device_ids = admit_gpu_host_floors(candidates, host_floors, opts, k, gpus, rejected);
+        node_limits.clear();
+        return cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, node_limits, gate_note);
+    };
+    int cpu_count = place_workers();
+
+    // Multiple workers share both a host budget and one temp directory. Probe
+    // scratch only when a selected plan needs it. A lone GPU checks its own plan.
+    std::map<int, uint64_t> temp_limits;
+    for (auto const& [id, input] : disk_floor_inputs) temp_limits.emplace(id, UINT64_MAX);
+    if (!disk_floor_inputs.empty() && gpus.floors.size() + cpu_count > 1) {
+        auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_count * cpu_worker_peak_bytes(k, strength)));
+        std::vector<int> users;
+        std::vector<SpillSpaceRequest> requests;
+        std::vector<bool> mapped;
+        bool needs_disk = false;
+        for (int id : device_ids) {
+            auto const found = disk_floor_inputs.find(id);
+            if (found == disk_floor_inputs.end() || !shares.contains(id)) continue;
+            auto input = found->second;
+            input.budget = shares.at(id);
+            auto const memory = plan_host_ram_spill(input, /*allow_disk=*/false);
+            bool const required = memory.floor_bytes > input.budget;
+            auto const plan = opts.has_max_host_ram || multiple_rows || required ? plan_host_ram_spill(input) : memory;
+            users.push_back(id);
+            requests.push_back({plan.disk_extent, required});
+            mapped.push_back(plan.reclaimable != 0);
+            needs_disk |= required || (gpus.floors.size() > 1 && plan.disk_extent);
+        }
+        if (needs_disk) {
+            auto const storage = inspect_spill_directory(std::find(mapped.begin(), mapped.end(), true) != mapped.end());
+            bool const can_map = storage.mapping_error.empty();
+            for (size_t i = 0; i < users.size(); ++i)
+                if (mapped[i] && !can_map) requests[i].bytes = 0;
+            auto const limits = share_spill_space(requests, storage.available);
+            // A GPU that missed initial placement may later replace one whose
+            // scratch is unavailable. Its host floor must be feasible without it.
+            for (auto& [id, limit] : temp_limits) limit = 0;
+            for (size_t i = 0; i < users.size(); ++i) temp_limits.at(users[i]) = limits[i];
+            bool changed = false;
+            for (auto const& [id, input] : disk_floor_inputs) {
+                auto const floor = minimum_host_ram_for_temp_space(input, temp_limits.at(id), can_map);
+                if (floor != host_floors.at(id)) {
+                    host_floors[id] = floor;
+                    changed = true;
+                }
+            }
+            if (changed) cpu_count = place_workers();
+        }
+    }
+    gpus.temp_limits = std::move(temp_limits);
 
     // Round-robin across the selected nodes rather than filling one at a time:
     // the RAM trim is host-wide, so when it cuts the total the survivors should
@@ -3196,7 +3341,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     std::vector<std::string> rejected;
     GpuHostReservations gpus;
     std::vector<int> device_ids =
-        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus);
+        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, entries.size() > 1);
     for (auto const& reason : rejected)
         std::fprintf(stderr, "[batch] device dropped — %s\n", reason.c_str());
     std::string resolved_reason;
@@ -3375,20 +3520,15 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     // Reserve each GPU's selected tier before dividing spare RAM. Equal total
     // shares can starve one tier while its lighter peer has unused headroom.
     auto const cpu_bytes = cpu_workers_placed * cpu_worker_peak_bytes(pool_k, pool_strength);
-    auto const available = host_free_bytes_now();
-    uint64_t budget = available ? *available - std::min<uint64_t>(*available, streaming_host_reserve()) : UINT64_MAX;
-    if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
-    budget -= std::min(budget, cpu_bytes);
-    auto remaining = budget;
+    auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_bytes));
     for (size_t i = 0; i < N; ++i) {
-        auto floor = gpus.floors.find(device_ids[i]);
-        if (floor == gpus.floors.end()) continue;
-        uint64_t share = floor->second;
-        if (budget >= gpus.minimum) share += (budget - gpus.minimum) / gpus.floors.size();
-        else if (share > remaining) share = 0;
-        live.workers[i].gpu_host_share = share;
-        remaining -= share;
+        auto it = shares.find(device_ids[i]);
+        if (it != shares.end()) live.workers[i].gpu_host_share = it->second;
+        auto const temp = gpus.temp_limits.find(device_ids[i]);
+        if (temp != gpus.temp_limits.end()) live.workers[i].gpu_temp_share = temp->second;
     }
+    live.gpu_temp_workers = std::max<size_t>(1, std::count_if(device_ids.begin(), device_ids.end(),
+        [&](int id) { return gpus.temp_limits.contains(id); }));
 
     // Adaptive CPU throttle: only when opted in, and only on a mixed GPU+CPU team
     // — it reads GPU rate to gate CPU workers, so it needs both present. The spawn

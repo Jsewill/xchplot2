@@ -219,13 +219,8 @@ struct BatchOptions {
     bool     has_max_host_ram = false;
     uint64_t max_host_ram     = 0;   // bytes; 0 = min when has_max_host_ram
 
-    // Automatic disk-offload (--no-auto-spill turns
-    // it off). When no budget was named AND the tier does not fit host RAM,
-    // adopt the host's own free RAM as the budget and spill into it rather
-    // than refusing to plot. It fires only where the alternative is a hard
-    // error, so it cannot slow a run that already works — which is why the
-    // default is on. Off restores the "refuse" behaviour for anyone who would
-    // rather be told no than plot at disk speed.
+    // Longer batches can spill cold tables to preserve writer overlap. When
+    // automatic spill is off, an unforced output ring may still shrink to fit.
     bool     auto_host_ram_spill = true;
 
     // Phase 2.4: explicit strategy (Auto = picker decides). Legacy

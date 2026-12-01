@@ -40,7 +40,7 @@ constexpr uint64_t slots_freed(int baseline, int kept)
 
 }  // namespace
 
-HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
+HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_disk)
 {
     HostRamSpillPlan out;
 
@@ -66,7 +66,7 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     auto consider = [&](uint64_t table, bool available, bool& bit,
                         Passes passes, unsigned files,
                         bool mmap_class = false) {
-        if (!available) return;
+        if (!allow_disk || !available) return;
         routable_total += table;
         if (B == 0 || est > B) {
             bit = true;
@@ -106,13 +106,8 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     consider(table4, in.tier_minimal, out.mmap_h_t2_xbits,
              Passes{0, 0}, /*files=*/1, /*mmap_class=*/true);
 
-    // Drain slots are the LAST resort, deliberately. Spilling a table costs
-    // disk I/O per plot; giving up a drain slot costs producer/consumer
-    // overlap, which is the more expensive of the two once a batch is deeper
-    // than one plot. At n=1 the slots buy nothing (there is no next plot to
-    // overlap with) and cutting them is free — but the policy cannot see the
-    // batch depth from here, so it takes the cheaper lever first and stops as
-    // soon as the budget is met. "min" (B == 0) still drives to one slot.
+    // Routing cold tables first preserves overlap between producing and writing
+    // successive rows. A RAM-only plan skips those routes and reduces the ring.
     out.pinned_slots = in.pinned_slots;
     if (!in.forced_slots) {
         while ((B == 0 || est > B) && out.pinned_slots > 1) {
@@ -123,9 +118,7 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     out.drain_freed =
         slots_freed(in.baseline_slots, out.pinned_slots) * table8;
 
-    // The reachable floor spills every routable table AND keeps a single drain
-    // slot — the most this policy can do. Independent of the budget, so it is
-    // meaningful even when the budget is unreachable.
+    // The floor includes permitted table routes and respects a fixed drain count.
     uint64_t const reachable =
         routable_total + slots_freed(in.baseline_slots, in.forced_slots ? in.pinned_slots : 1) * table8;
     out.floor_bytes =
@@ -134,6 +127,46 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in)
     out.resident     = est;
     out.meets_budget = !(B != 0 && est > B);
     return out;
+}
+
+uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map)
+{
+    in.budget = 0;
+    auto const memory = plan_host_ram_spill(in, /*allow_disk=*/false);
+    if (!temp_space) return memory.resident;
+    auto const full = plan_host_ram_spill(in);
+    auto fits = [&](HostRamSpillPlan const& plan) {
+        return plan.meets_budget && plan.disk_extent <= temp_space && (can_map || !plan.reclaimable);
+    };
+    if (fits(full)) return full.resident;
+
+    // A larger grant routes the same table prefix or a shorter one. A directory
+    // too small for every table can still support a grant below the RAM-only floor.
+    auto low = full.resident, high = memory.resident;
+    while (low < high) {
+        in.budget = low + (high - low) / 2;
+        auto const plan = plan_host_ram_spill(in);
+        if (fits(plan)) high = in.budget;
+        else low = in.budget + 1;
+    }
+    return low;
+}
+
+std::vector<uint64_t> share_spill_space(std::vector<SpillSpaceRequest> const& requests, uint64_t available)
+{
+    std::vector<uint64_t> limits(requests.size());
+    if (limits.empty()) return limits;
+    for (bool required : {true, false}) {
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (requests[i].required != required) continue;
+            limits[i] = std::min(requests[i].bytes, available);
+            available -= limits[i];
+        }
+    }
+    // Spare capacity remains available to workers whose live host grant changes.
+    auto const extra = available / limits.size();
+    for (auto& limit : limits) limit += extra;
+    return limits;
 }
 
 } // namespace pos2gpu

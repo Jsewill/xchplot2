@@ -70,6 +70,60 @@ pos2gpu::HostRamSpillInputs base(std::uint64_t budget, bool compact = true)
 
 int main()
 {
+    // Tighten the effective worker grant across both slot boundaries without disk.
+    {
+        auto in = base(kCompactNeed);
+        auto ram = [&] { return pos2gpu::plan_host_ram_spill(in, /*allow_disk=*/false); };
+        check_eq(ram().pinned_slots, kBaselineSlots, "RAM-only: keep all slots at the exact baseline");
+        in.budget = kCompactNeed - 1;
+        auto plan = ram();
+        check(plan.meets_budget && !plan.disk_extent, "RAM-only: two slots fit without temporary storage");
+        check_eq(plan.pinned_slots, 2, "RAM-only: retain the largest fitting ring");
+        check_eq(plan.resident, kCompactNeed - kTable8, "RAM-only: exact two-slot peak");
+        in.budget = kCompactNeed - kTable8 - 1;
+        check_eq(ram().pinned_slots, 1, "RAM-only: reduce to one slot across the next boundary");
+        in.budget = kCompactNeed - 2*kTable8;
+        check(ram().meets_budget, "RAM-only: one slot fits its exact floor");
+        --in.budget;
+        check(!ram().meets_budget, "RAM-only: refuse below the one-slot floor");
+        check_eq(ram().floor_bytes, kCompactNeed - 2*kTable8, "RAM-only: report the true minimum");
+        in.forced_slots = true;
+        in.pinned_slots = 2;
+        check(!ram().meets_budget, "RAM-only: refuse an explicit two-slot ring rather than shrinking it");
+        check_eq(ram().floor_bytes, kCompactNeed - kTable8, "RAM-only: forced depth defines the floor");
+
+        in.forced_slots = false;
+        in.pinned_slots = kBaselineSlots;
+        in.budget = 0;
+        auto const disk = pos2gpu::plan_host_ram_spill(in);
+        auto const memory = ram();
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, 0), memory.resident, "missing scratch: reserve the RAM-only floor");
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, disk.disk_extent), disk.resident, "sufficient scratch: preserve the full spill floor");
+        auto const space = disk.disk_extent - 1;
+        auto const floor = pos2gpu::minimum_host_ram_for_temp_space(in, space);
+        in.budget = floor;
+        auto partial = pos2gpu::plan_host_ram_spill(in);
+        check(ram().meets_budget || (partial.meets_budget && partial.disk_extent <= space), "limited scratch: admitted floor fits");
+        --in.budget;
+        partial = pos2gpu::plan_host_ram_spill(in);
+        check(!ram().meets_budget && (!partial.meets_budget || partial.disk_extent > space), "limited scratch: a smaller grant cannot fit");
+
+        in.forced_slots = true;
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, 3 * kTable8), kCompactNeed - kTable8,
+                 "limited scratch: the three meta files leave the entire forced ring in RAM");
+
+        in.tier_compact = false;
+        in.tier_minimal = true;
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, UINT64_MAX, false), kCompactNeed,
+                 "no writable mapping: Minimal's fixed ring and mapped tables remain in RAM");
+        std::vector<pos2gpu::SpillSpaceRequest> const peers{{3, false}, {4, true}, {2, true}};
+        check(pos2gpu::share_spill_space(peers, 0) == std::vector<uint64_t>{0, 0, 0},
+              "full shared volume: no worker receives scratch");
+        check(pos2gpu::share_spill_space(peers, 7) == std::vector<uint64_t>{1, 4, 2},
+              "shared scratch: required extents precede optional overlap and never reuse space");
+        check(pos2gpu::share_spill_space(peers, 12) == std::vector<uint64_t>{4, 5, 3},
+              "shared scratch: keep room for every preferred plan when it fits");
+    }
     using pos2gpu::plan_host_ram_spill;
 
     // ---- tier gating: routability is a property of the TIER, never the

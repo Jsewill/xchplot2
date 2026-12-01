@@ -3570,7 +3570,7 @@ xchplot2 plot ... --temp-dir /mnt/nvme/xchplot2-spill
 xchplot2 plot ... --max-host-ram 8G
 xchplot2 plot ... --max-host-ram min
 
-# Prefer a clear refusal over a slower plot.
+# Keep automatic plotting in RAM.
 xchplot2 plot ... --no-auto-spill
 ```
 
@@ -3580,8 +3580,17 @@ slots, and streaming GPU tiers can route eligible tables to disk. A CPU-only
 job with `--max-host-ram min` runs one member at a time. On Linux, admission
 uses the headroom available inside the process's cgroup.
 
-`--no-auto-spill` disables automatic spill when memory is tight. An explicit
-`--max-host-ram` still applies and can route tables to disk. `--auto-spill`
+A single pending plot first tries a smaller output ring when host RAM is tight.
+With `--no-auto-spill`, any batch can reduce the ring from three slots to two
+or one to fit in RAM. An explicit `--drain-slots N` keeps that depth. For
+longer batches, automatic disk offload can preserve overlap between plotting
+and writing. If the temp directory is unavailable, the worker uses the largest
+ring that fits in RAM. GPU workers sharing one temp directory divide its available
+space, giving priority to plots that need disk to fit their RAM grant.
+
+A numeric `--max-host-ram` still allows disk spill and caps the reduced ring
+when spill storage is unavailable. `--max-host-ram min` requests all eligible
+tables on disk. `--auto-spill`
 re-enables the fallback after an earlier flag or configuration setting. Replace an exported `XCHPLOT2_MAX_HOST_RAM`
 or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE` (also `-M SIZE`) or `--no-auto-spill`.
 For persistent settings, use `max-host-ram` or `auto-spill` in the `plot`,

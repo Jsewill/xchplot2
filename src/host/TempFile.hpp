@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace pos2gpu {
 
@@ -95,6 +96,8 @@ public:
     // the same reason: an unprobeable filesystem must not veto a spill that
     // would have worked.
     static std::uint64_t free_space(std::string const& dir);
+    // The error overload distinguishes a full filesystem from an unavailable reading.
+    static std::uint64_t free_space(std::string const& dir, std::error_code& error);
 
     // High-water mark — max(end-offset) ever written.
     std::uint64_t size() const noexcept
@@ -124,16 +127,9 @@ public:
     // usability check; pair it with dir_problem().
     static bool dir_is_ram_backed(std::string const& dir);
 
-    // "" when a spill file can actually be created in `dir` (after
-    // resolve_dir), otherwise a human-readable reason.
-    //
-    // Probes by doing the real thing — create a temp file and delete it —
-    // rather than stat/access, which miss read-only mounts, full
-    // filesystems and ACLs, and would hand back a pass that fails minutes
-    // later. Without this, a mistyped --temp-dir (the flag the tmpfs error
-    // tells users to reach for) sails past the guard and dies deep in the
-    // pipeline with a raw mkstemp errno, after the batch has begun.
-    static std::string dir_problem(std::string const& dir);
+    // Empty when an anonymous spill file can be created and written here,
+    // and mapped when requested. Return the failed file operation otherwise.
+    static std::string dir_problem(std::string const& dir, bool needs_mapping = false);
 
 private:
     bool try_preallocate(std::uint64_t bytes);
