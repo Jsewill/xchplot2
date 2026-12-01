@@ -16,6 +16,9 @@
 
 namespace fs = std::filesystem;
 namespace process = group_grow::calibration_process;
+#ifdef __linux__
+namespace io_priority = process::io_priority;
+#endif
 using process::check;
 constexpr uint64_t allowance = uint64_t(256) << 20;
 
@@ -165,19 +168,20 @@ int direct(std::string const& mode)
         check((after != -1 || !errno) && after >= before, "background worker raised its inherited CPU priority");
         if (priority.cpu_applied) check(after >= 10, "background CPU setting was reported without enforcement");
 #if defined(SYS_ioprio_get) && defined(SYS_ioprio_set)
-        auto const io = ::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
-        if (priority.io_applied) check(io >= 0 && (IOPRIO_PRIO_CLASS(io) == IOPRIO_CLASS_IDLE ||
-            (IOPRIO_PRIO_CLASS(io) == IOPRIO_CLASS_BE && IOPRIO_PRIO_DATA(io) == IOPRIO_BE_NR - 1)),
+        auto const io = ::syscall(SYS_ioprio_get, io_priority::who_process, 0);
+        if (priority.io_applied) check(io >= 0 && ((io & io_priority::class_mask) == io_priority::idle ||
+            io == io_priority::lowest_best_effort),
             "background I/O setting was reported without enforcement");
         long inherited_io = -1; int inherited_cpu = 0;
-        std::thread worker([&] { inherited_cpu = ::getpriority(PRIO_PROCESS, 0); inherited_io = ::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0); });
+        std::thread worker([&] { inherited_cpu = ::getpriority(PRIO_PROCESS, 0); inherited_io = ::syscall(SYS_ioprio_get, io_priority::who_process, 0); });
         worker.join();
         if (priority.cpu_applied) check(inherited_cpu == after, "solver thread did not inherit background CPU priority");
         if (priority.io_applied) check(inherited_io == io, "solver thread did not inherit background I/O priority");
-        if (!::syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)))
+        if (!::syscall(SYS_ioprio_set, io_priority::who_process, 0, io_priority::idle))
         {
             auto const retained = process::install_background_priority();
-            check(retained.io_applied && IOPRIO_PRIO_CLASS(::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0)) == IOPRIO_CLASS_IDLE,
+            auto const actual = ::syscall(SYS_ioprio_get, io_priority::who_process, 0);
+            check(retained.io_applied && actual >= 0 && (actual & io_priority::class_mask) == io_priority::idle,
                 "background worker raised an inherited idle I/O priority");
         }
 #endif
@@ -638,7 +642,7 @@ int main(int argc, char** argv) try
     errno = 0; int const owner_priority = ::getpriority(PRIO_PROCESS, 0);
     check(owner_priority != -1 || !errno, "cannot inspect owner CPU priority");
 #if defined(SYS_ioprio_get)
-    auto const owner_io_priority = ::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
+    auto const owner_io_priority = ::syscall(SYS_ioprio_get, io_priority::who_process, 0);
 #endif
 #endif
     check(launch_direct("--direct-priority") == 0 && launch_direct("--direct-priority-unavailable") == 0,
@@ -650,7 +654,7 @@ int main(int argc, char** argv) try
     errno = 0; int const actual_owner_priority = ::getpriority(PRIO_PROCESS, 0);
     check((actual_owner_priority != -1 || !errno) && actual_owner_priority == owner_priority, "background worker changed its owner's CPU priority");
 #if defined(SYS_ioprio_get)
-    check(::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) == owner_io_priority, "background worker changed its owner's I/O priority");
+    check(::syscall(SYS_ioprio_get, io_priority::who_process, 0) == owner_io_priority, "background worker changed its owner's I/O priority");
 #endif
 #endif
     check(launch_direct("--direct-cpu") == 0, "direct proof CPU-affinity enforcement failed");
