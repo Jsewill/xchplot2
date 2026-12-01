@@ -12,7 +12,6 @@
 #else
 #include <sys/resource.h>
 #ifdef __linux__
-#include <linux/ioprio.h>
 #include <sys/syscall.h>
 #endif
 #endif
@@ -37,6 +36,18 @@ struct BackgroundPriority
     // Applied preferences are not CPU or device-service guarantees.
     bool cpu_applied = false, io_applied = false;
 };
+#ifdef __linux__
+// Linux UAPI linux/ioprio.h uses C++ keywords in some supported sysroots.
+// The syscall encodes the scheduling class in the top three bits of a 16-bit value.
+namespace io_priority
+{
+inline constexpr int who_process = 1;
+inline constexpr int class_shift = 13;
+inline constexpr int class_mask = 7 << class_shift;
+inline constexpr int idle = 3 << class_shift;
+inline constexpr int lowest_best_effort = (2 << class_shift) | 7;
+}
+#endif
 // Best effort only: admission and OS caps remain mandatory when priority
 // lowering is unavailable. Use only in an isolated migration worker before
 // its verifier creates threads; Linux nice/I/O settings are thread-local and
@@ -63,13 +74,13 @@ inline BackgroundPriority install_background_priority() noexcept
         result.cpu_applied = (actual != -1 || !errno) && actual >= target;
     }
 #if defined(SYS_ioprio_get) && defined(SYS_ioprio_set)
-    auto const previous = ::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
+    auto const previous = ::syscall(SYS_ioprio_get, io_priority::who_process, 0);
     if (previous >= 0)
     {
-        int const target = IOPRIO_PRIO_CLASS(previous) == IOPRIO_CLASS_IDLE ? int(previous) :
-            IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, IOPRIO_BE_NR - 1);
-        if (previous == target || !::syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, target))
-            result.io_applied = ::syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) == target;
+        int const target = (previous & io_priority::class_mask) == io_priority::idle ?
+            int(previous) : io_priority::lowest_best_effort;
+        if (previous == target || !::syscall(SYS_ioprio_set, io_priority::who_process, 0, target))
+            result.io_applied = ::syscall(SYS_ioprio_get, io_priority::who_process, 0) == target;
     }
 #endif
 #endif
