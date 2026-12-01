@@ -136,10 +136,14 @@ private:
             throw std::system_error(errno, std::generic_category(), "identify " + path);
         if (output) {
             wchar_t name[64]{};
-            if (!::GetVolumeInformationByHandleW(metadata.get(), nullptr, 0, nullptr, nullptr, nullptr, name, 64))
-                throw std::system_error(int(::GetLastError()), std::system_category(), "identify filesystem for benchmark cleanup at " + path);
-            std::wstring_view filesystem(name);
-            if (legacy_id || filesystem == L"FAT" || filesystem == L"FAT32" || filesystem == L"exFAT") {
+            if (!legacy_id && !::GetVolumeInformationByHandleW(metadata.get(), nullptr, 0, nullptr, nullptr, nullptr, name, 64)) {
+                DWORD const error = ::GetLastError();
+                if (error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION && error != ERROR_INVALID_PARAMETER)
+                    throw std::system_error(int(error), std::system_category(), "identify filesystem for benchmark cleanup at " + path);
+                name[0] = L'\0';
+            }
+            std::wstring_view const filesystem(name);
+            if (legacy_id || (filesystem != L"NTFS" && filesystem != L"ReFS")) {
                 // FAT has coarse timestamps. Some legacy providers finalize the
                 // write time only after the last handle closes, even a reader.
                 // Keep a reader on this same object through benchmark cleanup.
