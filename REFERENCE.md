@@ -3494,9 +3494,10 @@ xchplot2 bench -k 28 -o /scratch --compute-only
 | `--target-size TiB` | Estimate time to fill this capacity instead of the output directory's free space |
 | `-v`, `-q` | More worker detail, or quieter informational output |
 
-On Windows FAT, FAT32, exFAT and volumes that report only legacy file IDs,
-the benchmark allows reads and renames while protecting its plots from edits.
-Edit retained plots after the benchmark finishes.
+On Windows, the benchmark holds a read handle when the filesystem is outside
+NTFS and ReFS, its type is unavailable, or it reports only legacy file IDs.
+Other programs can read or rename these plots during the run and edit retained
+plots afterward.
 
 The queue contains `(warmup + num) × workers` plots. Faster workers can
 complete more of that queue; `-n` does not guarantee equal per-worker counts.
