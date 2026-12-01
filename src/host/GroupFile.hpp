@@ -175,6 +175,29 @@ inline Timestamp timestamp(LARGE_INTEGER value)
     if (fraction < 0) { --seconds; fraction += ticks; }
     return {seconds, long(fraction * 100)};
 }
+inline int legacy_file_id(HANDLE file, BY_HANDLE_FILE_INFORMATION const& identity, bool directory, FILE_ID_INFO& result)
+{
+    wchar_t name[32]{};
+    if (!::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, nullptr, name, DWORD(std::size(name))))
+        return failed();
+    std::wstring_view const filesystem(name);
+    // NTFS has a documented 64-bit file index. ReFS requires the full 128-bit ID.
+    if (filesystem != L"NTFS" && filesystem != L"FAT" && filesystem != L"FAT32" && filesystem != L"exFAT")
+    { errno = ENOTSUP; return -1; }
+    uint64_t const index = (uint64_t(identity.nFileIndexHigh) << 32) | identity.nFileIndexLow;
+    if (!index) {
+        if (!directory) { errno = ENOTSUP; return -1; }
+        if (filesystem == L"NTFS") {
+            FILE_NAME_INFO root{};
+            if (!::GetFileInformationByHandleEx(file, FileNameInfo, &root, sizeof(root)) ||
+                root.FileNameLength != sizeof(wchar_t) || root.FileName[0] != L'\\') { errno = ENOTSUP; return -1; }
+        }
+    }
+    result = {};
+    result.VolumeSerialNumber = identity.dwVolumeSerialNumber;
+    std::memcpy(result.FileId.Identifier, &index, sizeof(index));
+    return 0;
+}
 inline int inspect_handle(HANDLE file, Stat* out, FileUse use = FileUse::group, bool* wide_refs_id = nullptr)
 {
     BY_HANDLE_FILE_INFORMATION identity{}; FILE_BASIC_INFO basic{}; FILE_STANDARD_INFO allocation{};
@@ -186,17 +209,7 @@ inline int inspect_handle(HANDLE file, Stat* out, FileUse use = FileUse::group, 
         DWORD const error = ::GetLastError();
         if (error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_FUNCTION && error != ERROR_INVALID_PARAMETER)
             return failed(error);
-        // Older FAT providers expose only BY_HANDLE_FILE_INFORMATION. ReFS
-        // explicitly makes no uniqueness guarantee for that truncated field.
-        wchar_t filesystem[32]{};
-        if (!::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, nullptr, filesystem, DWORD(std::size(filesystem))))
-            return failed();
-        if (std::wstring_view(filesystem) != L"FAT" && std::wstring_view(filesystem) != L"FAT32" &&
-            std::wstring_view(filesystem) != L"exFAT") { errno = ENOTSUP; return -1; }
-        uint64_t const index = (uint64_t(identity.nFileIndexHigh) << 32) | identity.nFileIndexLow;
-        if (!index && !allocation.Directory) { errno = ENOTSUP; return -1; }
-        native_identity.VolumeSerialNumber = identity.dwVolumeSerialNumber;
-        std::memcpy(native_identity.FileId.Identifier, &index, sizeof(index));
+        if (legacy_file_id(file, identity, allocation.Directory, native_identity)) return -1;
     }
     uint64_t inode = 0; std::memcpy(&inode, native_identity.FileId.Identifier, sizeof(inode));
     if (use == FileUse::ordinary)
