@@ -5210,7 +5210,7 @@ def check_replot(binary, root, reference=None):
     debt_status = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
     assert debt_status["outstanding_predelete_bytes"] == structural_credit and debt_status["active_full_proof_validated"] is None
     assert snapshot(structural_farm) == debt_before, "structural predelete status changed recovery state"
-    private_dir, = structural_farm.glob(".xchplot2-retire-*")
+    private_dir = structural_farm / f".xchplot2-retire-{planned['job_id']}"
     parked = directory / "predelete private retirement directory"
     private_dir.rename(parked)
     try:
