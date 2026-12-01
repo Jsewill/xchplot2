@@ -53,6 +53,7 @@ struct GroupComputeOptions
     std::string pool_broker, pool_owner, pool_ca, pool_cert, pool_key, pool_listen, pool_advertise;
     std::string compute_mode = "auto", pool_directory, pool_server_name, pool_session_owner;
     bool automatic_compute = false, automatic_local_compute = true, pool_owner_explicit = false;
+    bool create_fill_pool = false;
     std::shared_ptr<ComputeSession> compute_session;
     std::shared_ptr<PlottingWorkerIdentity> plotting_worker_identity;
     std::shared_ptr<group_grow::WorkerIdentityReservation> compute_worker_reservation;

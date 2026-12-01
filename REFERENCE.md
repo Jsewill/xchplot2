@@ -384,7 +384,28 @@ xchplot2 plot -n 3 --group-members 4 \
 The normal private job manifest and `plot --resume` / `batch --resume`
 interfaces retain the prepared identities. New unseeded jobs get fresh keys.
 
-For a directory layout, pass the destination directories as trailing arguments.
+### Choosing destinations
+
+For a new job with the built-in settings, each directory passed to `plan` or
+`fill` is one output directory. `fill /mnt/farm` uses the filesystem
+containing `/mnt/farm`. For a saved job, any member directory selects the
+whole job and its recorded destinations.
+
+To use drives mounted below a common root, give `--discover-drives` that root. For
+example, if a drive is mounted at `/mnt/farm/rack/disk-a`, the following
+commands select that mount directory along with the other eligible mounts
+at or below `/mnt/farm`.
+
+```bash
+xchplot2 plan --discover-drives /mnt/farm
+xchplot2 fill --discover-drives /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
+```
+
+Discovery reads the operating system's mount list. To write into ordinary
+subdirectories such as `/mnt/farm/rack/disk-a/plots`, pass those exact paths
+to the command or use a path list. You can also set `discover-drives` or
+`paths-from` in the `[fill]` section of your
+[configuration file](#configuration-and-argument-files).
 Bash can expand globs, braces and arrays before running xchplot2.
 
 ```bash
@@ -399,9 +420,9 @@ The Windows executable accepts literal paths, including extended-length paths
 beginning with `\\?\`. To select directories by wildcard in PowerShell, expand
 the pattern with `Get-ChildItem -Directory` and pass the resulting `FullName` values.
 
-Without `--save-plan`, both forms perform the same read-only preview. They need
-existing destination directories but no keys, create no files or locks, and
-start no compute services.
+`plan DIR...` and `fill --plan-only DIR...` perform the same read-only preview.
+They need existing destination directories but no keys. Previewing without
+`--save-plan` creates no files or locks and starts no compute services.
 The default report summarizes the destinations, planned files and members,
 storage allowance and intended harvester. `-v` adds model assumptions and
 resource details; `--json` emits the machine-readable report. An infeasible
@@ -473,20 +494,25 @@ algorithm and representation checks. Legacy plans and checkpoints retain their
 original-build requirement.
 
 With no directories, `plan` lists candidate mounted data volumes with available
-space and detected media type. Discovery skips system, RAM-backed and
-read-only mounts. On Linux it recognizes block-backed mounts regardless
-of format. Use `--discover-drives DIR` to include other writable mounts
-that report capacity, including network shares beneath a directory. You can supply a writable
-destination directly even when it does not appear in automatic discovery.
+space and detected media type. These suggestions omit system, RAM-backed and
+read-only mounts. A new `fill` needs a destination selection. On Linux,
+`--discover-drives DIR` includes writable block-backed mounts regardless
+of format and can also select mounted network shares that report capacity.
+On Windows it enumerates fixed and removable volumes mounted within the
+requested directory. You can supply a writable destination directly even
+when it does not appear in automatic discovery.
 The planner sizes each group to its destination’s file-size limit, including
 when you supply a higher `--group-members` limit. On FAT32 an individual file
 can hold up to 4 GiB minus one byte. Other destinations keep their own limits.
 Ordinary `plan` and `fill` accept up to 1,024 destination directories in one
 job. Positional paths and nonempty entries from all path lists share that
 limit. Drive and configuration discovery also limit the combined selection
-to 1,024 distinct directories. A plain directory is one destination. Use
-`--discover-drives` to include eligible mounts beneath it. Directories on
-one filesystem share the available capacity.
+to 1,024 distinct directories. Aliases of the same mounted directory are
+deduplicated. Directories on one filesystem share the available capacity.
+Use `--discover-farm` to include plot directories from the harvester
+configuration in an ordinary fill. A fresh
+[replot scan](#replacing-an-existing-farm) includes configured directories
+by default.
 
 Use `--paths-from FILE` for one literal path per line, including paths with
 spaces. Blank lines are ignored; paths resolve from the current working
@@ -505,9 +531,10 @@ a path containing invalid UTF-8 is represented as `{"bytes_hex":"..."}`.
 The hex covers the entire native path. For example, the UTF-8 name `ÿ`
 is a string. A name consisting of the single byte `0xff` is `{"bytes_hex":"ff"}`.
 
-To build the layout, supply the farmer public key and one pool destination.
-The plot seed is generated automatically; `-S "$SEED"` remains available for
-reproducible identities:
+For a new layout, supply the farmer public key (`-f`) and exactly one Chia
+pool source. Choose a pool contract address (`-c`), a pool public key
+(`-p`), or a pool contract puzzle hash (`--pool-ph`). The plotter generates
+the seed automatically. Use `-S "$SEED"` for reproducible identities.
 
 ```bash
 xchplot2 fill -f "$FARMER_PK" -c "$POOL_ADDRESS" -- /disk-{a,b}/plots
@@ -651,14 +678,10 @@ All original destinations must be available for expansion. A new revision is
 saved across the members before new plotting starts; interrupted publication
 is completed with ordinary `fill -r`.
 
-Use `--discover-drives DIR` to select eligible writable mounts at or below
-a directory, at any depth. The option is repeatable and combines
-with explicit destinations or `--extend`. It reads the operating system's
-mount list; ordinary subdirectories are not treated as additional drives.
-Aliases of the same mounted directory are deduplicated. Shared filesystems
-still share one capacity budget. `-v` explains skipped mounts. A selection with
-no eligible drives or explicit destinations is an error. `--mounts-under` remains
-an alias.
+You can repeat `--discover-drives DIR` (also called `--mounts-under`) and
+combine the discovered mounts with explicit destinations or `--extend`.
+Use `-v` to see why a mount was skipped. A selection with no eligible
+destinations is an error.
 
 ```bash
 xchplot2 plan --discover-drives /mnt/farm --save-plan farm.plan
@@ -2292,6 +2315,53 @@ leases; workers return computed fragments directly to the plotting host.
 Workers never receive destination paths, farmer/pool keys, seeds or private
 plot memos. Enroll only machines you trust to compute correctly.
 
+With the default `--compute auto`, start an ordinary `fill` on the plotting
+host. For example, this fills the eligible drives mounted under `/mnt/farm`.
+
+```bash
+xchplot2 fill --discover-drives /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
+```
+
+On a machine with no saved compute membership, a fill with work ready
+creates a pool in the user's private compute directory and starts a broker
+for the job when its host RAM budget permits. The broker advertises the
+pool on the local link. A worker can join after plotting has started.
+On the worker, run
+
+```bash
+xchplot2 compute join
+```
+
+A first-time worker selects the sole eligible pool and lends in the
+foreground. The default `open` enrollment policy admits any machine that
+can reach the enrollment listener when both ends allow it. On a fresh
+plotting host, run `compute create --no-start --broker-policy approve`
+before the first fill to require approval from the first join.
+For other choices, see [enrolling workers](#enrolling-workers)
+and [networks and dedicated brokers](#networks-and-dedicated-brokers).
+
+The embedded broker stops when construction exits. The private host
+identity persists so returning workers can recognize the pool. For these
+automatically created pools, an ordinary fill keeps the same plot identities
+as local-only execution with the same seed and keys. Explicitly enrolled
+hosts and explicit `--compute-owner-id` settings use the storage owner's
+namespace. Existing jobs retain their saved owner and seed. A host with a
+saved enrollment uses the pools it has selected for plotting. Withdrawing
+them leaves the host's selection empty.
+Use `--compute off` on a job to use local devices exclusively, or
+`--compute-local off` to generate members on pool workers. If another
+machine already hosts the pool, `compute plotting add-pool ID` selects it
+for plotting on this host.
+
+The pool session needs a host RAM budget above 160 MiB, plus room for
+construction. An ordinary fill that can run locally may fall back to local
+work if the pool does not fit. If the default account location cannot store
+the new credentials, use `--compute-directory DIR` to choose a writable
+private location. Read-only plans, completed jobs with no work ready and
+`--compute off` runs do not create a pool.
+
+### Generation and delivery
+
 On a timed generation connection the worker reports its time sending results
 and the remaining time spent generating and encoding. After first output,
 the owner measures time reading frames, time waiting for the next frame,
@@ -2522,16 +2592,11 @@ the most generation requests the owner had outstanding at once, including
 requests waiting for a worker. The `phases` object gives the logical bytes
 read and written in each construction phase.
 
-On the plotting machine, create the pool and start its broker once.
+### Enrolling workers
 
-```bash
-xchplot2 compute create --name storage-a
-```
-
-An ordinary `fill` uses this machine's CPU and GPUs directly. One fill can
-also use workers from several pools at the same time. To lend another machine
-to this pool, run `xchplot2 compute join` there. Open **Workers** on the plotting
-machine to see registrations and validated deliveries.
+Use `compute create --name storage-a` to choose the name workers see during
+discovery. Open **Workers** in the plotting dashboard to see registrations
+and validated deliveries.
 
 | What you want to do | Command |
 |---|---|
@@ -2623,9 +2688,12 @@ file privately to the worker and run `xchplot2 compute join worker-b.invite`.
 Add `--background` to persist the worker. Issue a separate file for each
 machine and delete transferred copies after enrollment.
 
-`compute create` starts one persistent broker for the plotting host. To run
-an embedded broker with each job, use `compute create --no-start` on a new
-host. A managed broker can also be started explicitly with `compute broker`.
+Use `compute create` to start a persistent broker that workers can reach
+between jobs. Use `compute create --no-start` on a new host to choose
+settings before the first shared job. With the default `auto` broker route,
+a shared job starts an embedded broker on an available port and advertises
+it when LAN discovery is enabled. A configured broker address directs the
+job to that broker. You can also run a broker explicitly with `compute broker`.
 
 A plotting machine can use several independent pools at once. Run these
 commands on the plotting machine.
@@ -2643,8 +2711,9 @@ current group's assembly workspace must also fit. An automatic fill that can
 run locally can start or continue that way when the pool cannot supply usable
 work within those limits. After a worker outage, it continues checking for
 workers that can handle the remaining groups. A fill started with an enrolled
-pool keeps its original plot identity through a fallback. With no selected
-pools the full job budget is available for local generation and construction.
+pool keeps its original plot identity through a fallback. After all plotting
+sources are withdrawn, the full job budget is available for local generation
+and construction.
 On a routed network, supply
 `compute plotting add-pool --broker HOST:PORT`.
 Both this command and `compute join --broker HOST:PORT` try saved enrollments
@@ -2933,6 +3002,8 @@ Embedded per-job brokers choose available ports. Use a persistent broker
 when a firewall rule requires a fixed port.
 The current build reads older compute profiles automatically. Newly saved
 profiles include listener ports and require a build that supports them.
+Pools created by a first fill also record the local seed namespace. Reuse
+those profiles with a build that supports automatic fill pools.
 
 On a host with separate management and plotting links, the broker handles
 leases. The plotting host connects to the worker's advertised address for
@@ -3334,8 +3405,10 @@ do not establish support in a released farmer or network activation.
 
 ## Devices and CPU workers
 
-`xchplot2 devices` lists the IDs accepted by `--devices`. Without an enrolled
-compute pool or grouped construction, plotting uses one GPU by default. CPU plotting is opt-in and uses xchplot2's native C++ member generator.
+`xchplot2 devices` lists the IDs accepted by `--devices`. An ordinary
+single-member `plot` without shared compute uses one GPU by default.
+Grouped plotting and `fill` can select eligible CPU and GPU resources
+automatically. CPU plotting uses xchplot2's native C++ member generator.
 A CPU worker generates and sorts the member in RAM, then hands the fragments to
 the plot writer. The RAM estimate accounts for k, strength and the number of CPU
 threads. Supported plot sizes are even k values from 18 through 28. Strength ranges
@@ -3770,7 +3843,7 @@ Call the command with `--help-all` for its full syntax.
 |---|---|---|
 | `--max-vram SIZE` | Limit local GPU memory admission. Zero uses measured headroom. | `POS2GPU_MAX_VRAM_MB` |
 | `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 256 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
-| `--phase-timing on\|off` | Print stage times. Group jobs also report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
+| `--phase-timing on\|off` | Print stage times. Each completed ordinary plot reports compression, buffered writing, stdio flush, file sync, close and publication including directory durability. Group jobs report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
 | `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
 | `--check-vram on\|off` | Fail if sampled dedicated GPU memory use exceeds the modeled budget. Enabled by default where work-queue `bench` can measure dedicated GPU memory. | `POS2GPU_ASSERT_VRAM` |
 | `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |

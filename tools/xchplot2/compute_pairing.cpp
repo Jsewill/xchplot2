@@ -359,7 +359,7 @@ void change_dashboard_plotting_pool(std::filesystem::path const& directory, std:
         defaults.join_policy = primary->defaults.join_policy;
     }
     defaults.plotting_source = true;
-    auto member = pair_compute_machine(directory, defaults, primary ? primary->name : compute_machine_name(),
+    auto member = pair_compute_machine(directory, defaults, primary ? primary->name : pool::machine_name(),
         "plotter", id, false, stop, notice);
     pool::set_plotting_source(primary ? *primary : member, member, true);
 }

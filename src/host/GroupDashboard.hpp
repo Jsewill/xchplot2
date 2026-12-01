@@ -601,7 +601,7 @@ class DashboardJob
                              [&](auto const& r) { return r.id == d.worker && r.instance == d.instance; }))
                 delivered(d, d.worker);
         frame.add(DashboardFrame::workers,
-                  shared ? "Press a for worker setup" : "Shared work requires an enrolled plotting host");
+                  shared ? "Press a for worker setup" : "This job is using local resources");
         if (decisions_.empty()) frame.add(DashboardFrame::decisions, "Waiting for a construction decision");
         for (auto it = decisions_.rbegin(); it != decisions_.rend(); ++it)
             frame.add(DashboardFrame::decisions, it->value, it->detail);
@@ -1255,8 +1255,8 @@ class DashboardTerminal
             else if (frame.sharing == DashboardFrame::Sharing::local)
             {
                 wrap("This job uses local compute.");
-                if (can_change_pool_ && !attached) wrap("Browse pools to select workers for plotting, or create a pool on this host with xchplot2 compute create.");
-                else wrap("For the next shared job, run xchplot2 compute create on the plotting host and use automatic compute.");
+                if (can_change_pool_ && !attached) wrap("Browse pools to select workers for plotting on this host.");
+                else wrap("An ordinary fill can advertise a pool while plotting. Use xchplot2 compute create for a persistent broker.");
             }
             else
             {

@@ -297,18 +297,20 @@ void validate_defaults(ComputeDefaults const& value)
     for (auto const& name : value.interfaces)
         require(valid_saved_interface(name), "invalid compute network interface name");
 }
-std::string profile(std::string const& name, std::string const& node, ComputeDefaults const& defaults)
+std::string profile(std::string const& name, std::string const& node, ComputeDefaults const& defaults, bool local_fill_seed)
 {
     validate_name(name); validate_node(node); validate_defaults(defaults);
     std::ostringstream output;
-    output << "xchplot2-compute-8\n" << std::quoted(name) << ' ' << node << '\n'
+    output << (local_fill_seed ? "xchplot2-compute-9\n" : "xchplot2-compute-8\n") << std::quoted(name) << ' ' << node << '\n'
         << std::quoted(defaults.broker) << ' ' << defaults.cpus << ' ' << defaults.host_bytes << ' '
         << defaults.gpu_bytes << ' ' << defaults.backend << ' ' << defaults.discovery << ' ' << defaults.max_brokers
         << ' ' << defaults.broker_port << ' ' << defaults.worker_port
         << ' ' << pairing_policy_name(defaults.broker_policy) << ' ' << pairing_policy_name(defaults.join_policy)
         << ' ' << std::quoted(defaults.worker_pool) << ' ' << defaults.slots
         << ' ' << defaults.plotting_source << ' ' << worker_lifetime_name(defaults.worker_lifetime)
-        << ' ' << defaults.worker_arguments.size() << ' ' << defaults.idle_only << '\n';
+        << ' ' << defaults.worker_arguments.size() << ' ' << defaults.idle_only;
+    if (local_fill_seed) output << " local-fill-seed";
+    output << '\n';
     for (auto const& argument : defaults.worker_arguments) output << std::quoted(argument) << '\n';
     for (auto const& item : defaults.interfaces) output << std::quoted(item) << '\n';
     auto encoded = std::move(output).str();
@@ -561,7 +563,7 @@ void export_private(fs::path const& destination, std::span<uint8_t const> value,
 }
 PoolIdentity publish(fs::path const& directory, std::string const& name, std::string const& node,
     std::string const& ca, Identity const& identity, std::string const& authority = {}, Policy const& policy = {},
-    ComputeDefaults const& defaults = {})
+    ComputeDefaults const& defaults = {}, bool local_fill_seed = false)
 {
     require(!directory.empty() && !directory.filename().empty() && directory.filename() != "." && directory.filename() != "..",
         "pool directory must have a name");
@@ -572,7 +574,8 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
     pos2gpu::create_private_directory(temporary);
 #else
     std::string temporary = (parent / ".partial.XXXXXX").string();
-    require(::mkdtemp(temporary.data()), "cannot create private pool configuration directory");
+    if (!::mkdtemp(temporary.data()))
+        throw fs::filesystem_error("create private pool configuration directory", parent, {errno, std::generic_category()});
     File held{::open(temporary.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat status{};
     if (held.fd < 0 || ::fstat(held.fd, &status)) {
@@ -594,7 +597,7 @@ PoolIdentity publish(fs::path const& directory, std::string const& name, std::st
         if (!policy.encoded.empty()) encoded += policy_marker + hex(policy.encoded) + '\n';
         write_private(fs::path(temporary) / "credentials.pem", encoded, &staged);
         if (!authority.empty()) write_private(fs::path(temporary) / "authority.key", authority, &staged);
-        write_private(fs::path(temporary) / "profile", profile(name, node, defaults), &staged);
+        write_private(fs::path(temporary) / "profile", profile(name, node, defaults, local_fill_seed), &staged);
 #ifdef _WIN32
         pos2gpu::move_private_path(temporary, directory, false);
 #else
@@ -646,6 +649,18 @@ std::filesystem::path pool_directory()
 #endif
     return {};
 }
+std::string machine_name()
+{
+#ifdef _WIN32
+    wchar_t name[256]{}; DWORD size = 256;
+    if (!::GetComputerNameW(name, &size)) return "this machine";
+    auto text = fs::path(std::wstring(name, size)).u8string();
+    return std::string(reinterpret_cast<char const*>(text.data()), text.size()).substr(0, 64);
+#else
+    char name[256]{}; if (::gethostname(name, sizeof(name) - 1)) return "this machine";
+    return std::string(name).substr(0, 64);
+#endif
+}
 void require_pool_directory(fs::path const& directory)
 {
     require(!directory.empty(), "no per-account directory for saved compute setup; specify --directory DIR "
@@ -677,7 +692,7 @@ static PoolIdentity read_profile(fs::path const& directory)
     require(bool(input >> version >> std::quoted(result.name) >> result.node_id >> std::quoted(defaults.broker)
         >> defaults.cpus >> defaults.host_bytes >> defaults.gpu_bytes >> defaults.backend >> defaults.discovery) &&
         version.size() == std::string_view("xchplot2-compute-1").size() && version.starts_with("xchplot2-compute-") &&
-        version.back() >= '1' && version.back() <= '8', "invalid saved pool profile");
+        version.back() >= '1' && version.back() <= '9', "invalid saved pool profile");
     auto const format = version.back();
     if (format >= '2') require(bool(input >> defaults.max_brokers), "invalid saved compute broker limit");
     if (format >= '3')
@@ -695,6 +710,12 @@ static PoolIdentity read_profile(fs::path const& directory)
         std::string lifetime; unsigned count;
         require(bool(input >> defaults.plotting_source >> lifetime >> count) && count <= 128, "invalid saved compute roles");
         if (format >= '8') require(bool(input >> defaults.idle_only), "invalid worker idle policy");
+        if (format >= '9')
+        {
+            std::string scope;
+            require(bool(input >> scope) && scope == "local-fill-seed", "invalid fill seed namespace");
+            result.local_fill_seed = true;
+        }
         for (auto value : {WorkerLifetime::Legacy, WorkerLifetime::Foreground, WorkerLifetime::Background, WorkerLifetime::Stopped})
             if (lifetime == worker_lifetime_name(value)) defaults.worker_lifetime = value;
         require(lifetime == worker_lifetime_name(defaults.worker_lifetime), "invalid saved worker lifetime");
@@ -757,13 +778,27 @@ PoolIdentity saved_worker_pool(PoolIdentity const& primary)
     require(member && member->pool_id == id, "saved worker pool is unavailable; select a pool with compute join --tui");
     return std::move(*member);
 }
-PoolIdentity create_pool(fs::path const& directory, std::string const& name)
+static PoolIdentity issue_pool(fs::path const& directory, std::string const& name, bool local_fill_seed)
 {
     validate_name(name); auto ca = issue("xchplot2 compute pool");
     auto node = random_token().substr(0, 32); auto identity = issue(node, &ca);
     Policy policy; register_member(policy, node, name, identity.cert.get()); sign_policy(policy, ca);
     ComputeDefaults defaults; defaults.plotting_source = true;
-    return publish(directory, name, node, pem(ca.cert.get()), identity, pem(ca.key.get()), policy, defaults);
+    return publish(directory, name, node, pem(ca.cert.get()), identity, pem(ca.key.get()), policy, defaults, local_fill_seed);
+}
+PoolIdentity create_pool(fs::path const& directory, std::string const& name)
+{ return issue_pool(directory, name, false); }
+PoolIdentity open_or_create_pool(fs::path const& directory, std::string const& name, bool local_fill_seed)
+{
+    if (auto saved = load_pool(directory)) return std::move(*saved);
+    try { return issue_pool(enrollment_directory(directory), name, local_fill_seed); }
+    catch (fs::filesystem_error const& error)
+    {
+        if (error.code() != std::errc::file_exists && error.code() != std::errc::directory_not_empty) throw;
+        // A simultaneous fill, create or enrollment published first. Authenticate its complete profile.
+        if (auto saved = load_pool(directory)) return std::move(*saved);
+        throw;
+    }
 }
 namespace
 {
@@ -1256,7 +1291,7 @@ static void replace_private(fs::path const& path, std::string const& encoded)
     catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
 }
 static void write_profile(PoolIdentity const& pool, ComputeDefaults const& defaults)
-{ replace_private(pool.directory / "profile", profile(pool.name, pool.node_id, defaults)); }
+{ replace_private(pool.directory / "profile", profile(pool.name, pool.node_id, defaults, pool.local_fill_seed)); }
 std::string ComputeDefaults::local_broker_host() const
 {
     for (auto host : {"127.0.0.1", "::1"})

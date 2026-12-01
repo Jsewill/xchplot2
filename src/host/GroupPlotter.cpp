@@ -25061,6 +25061,7 @@ int run_farming(Arguments args)
     auto const cancelled = args.cancelled;
     bool use_selected_compute = false, try_other_compute = false;
 #ifdef XCHPLOT2_GROUP_COMMANDS
+    bool create_fill_pool = args.create_fill_pool && args.command == "fill" && !args.plan_only;
     std::optional<fs::file_time_type> checked_pool_selection;
     constexpr auto worker_probe_interval = std::chrono::seconds(5);
     auto check_pool_workers = std::chrono::steady_clock::time_point::max();
@@ -25499,7 +25500,7 @@ int run_farming(Arguments args)
         auto attach_compute = std::make_shared<std::atomic<bool>>(false);
         std::function<bool()> first_pool_selected;
 #ifdef XCHPLOT2_GROUP_COMMANDS
-        if (pos2gpu::optional_fill_pool(args) && !args.automatic_compute && args.pool_broker.empty() &&
+        if ((create_fill_pool || pos2gpu::optional_fill_pool(args)) && !args.automatic_compute && args.pool_broker.empty() &&
             sum(args.max_ram, args.compute_reserved_ram) > pos2gpu::ComputeSession::memory_bytes + (32ULL << 20))
         {
             std::set<std::pair<uint8_t, uint8_t>> shapes;
@@ -25537,6 +25538,21 @@ int run_farming(Arguments args)
                 initial_offer_shape.reset();
             }
             auto directory = args.pool_directory.empty() ? group_grow::pool::pool_directory() : file_io::native_path(args.pool_directory);
+            if (create_fill_pool && !shapes.empty())
+            {
+                // Keys, destinations and a runnable allocation have already been admitted and saved.
+                // Only credentials persist. ComputeSession owns the listener for this construction attempt.
+                create_fill_pool = false;
+                use_selected_compute = pos2gpu::open_fill_pool(args, directory);
+                try_other_compute = use_selected_compute && args.automatic_local_compute;
+                if (!use_selected_compute)
+                {
+                    args.seed_owner = watched->seed_owner;
+                    if (args.local_compute && !args.workers_set) args.workers = 0;
+                    pos2gpu::restore_group_compute_request(args);
+                    pos2gpu::configure_group_compute(args, false);
+                }
+            }
             if (!use_selected_compute && !shapes.empty() && !directory.empty())
             {
                 // Enrollment publishes profiles atomically and touches the primary directory for a changed selection.

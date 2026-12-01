@@ -5,7 +5,6 @@
 namespace pos2gpu
 {
 struct ComputeOutputOptions;
-std::string compute_machine_name();
 std::string compute_shell_path(std::filesystem::path const&);
 group_grow::pool::ComputeDefaults configured_compute_defaults(group_grow::pool::ComputeDefaults,
     std::vector<std::pair<std::string, std::string>> const&);

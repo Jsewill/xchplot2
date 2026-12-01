@@ -316,13 +316,33 @@ static bool reviewed_compute(GroupOptions const& args)
     return args.replot || args.protected_resources || (!args.from_plan.empty() &&
         group_grow::farm::inventory_detail::is_replot_review(args.from_plan));
 }
-bool optional_fill_pool(GroupOptions const& args)
+static bool automatic_fill_pool(GroupOptions const& args)
 {
     auto const& request = args.compute_requested ? *args.compute_requested : static_cast<GroupComputeOptions const&>(args);
     return (args.command == "fill" || args.command == "plan") && args.directory_farm && !reviewed_compute(args) &&
-        request.compute_mode == "auto" && request.automatic_local_compute &&
+        request.compute_mode == "auto" &&
         request.pool_broker.empty() && request.pool_owner.empty() && request.pool_ca.empty() && request.pool_cert.empty() &&
         request.pool_key.empty() && request.pool_listen.empty() && request.pool_advertise.empty() && !request.pool_codec_ram;
+}
+bool optional_fill_pool(GroupOptions const& args)
+{ return args.automatic_local_compute && automatic_fill_pool(args); }
+bool open_fill_pool(GroupOptions const& args, std::filesystem::path const& directory)
+{
+    auto local = [&](std::exception const& error)
+    {
+        if (!args.automatic_local_compute || !args.pool_directory.empty() || pool::load_pool(directory)) throw;
+        if (!args.quiet) std::cerr << "[fill] " << error.what() << ". Continuing locally. To let workers join, supply "
+            "a writable private location with --compute-directory DIR.\n";
+        return false;
+    };
+    try { (void)pool::open_or_create_pool(directory, pool::machine_name(), true); return true; }
+    catch (std::filesystem::filesystem_error const& error)
+    {
+        if (error.code() != std::errc::read_only_file_system && error.code() != std::errc::permission_denied &&
+            error.code() != std::errc::no_space_on_device) throw;
+        return local(error);
+    }
+    catch (PrivateStorageUnavailable const& error) { return local(error); }
 }
 void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
 {
@@ -436,7 +456,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         bool const native_cpu = requested_limits && args.directory_farm && args.pool_broker.empty() &&
             args.plotting_worker_identity && !args.automatic_devices.empty() &&
             (!args.pool_offer_ram_limit || args.max_ram <= args.pool_offer_ram_limit);
-        require(!args.pool_broker.empty() || native || native_cpu,
+        require(!args.pool_broker.empty() || args.create_fill_pool || native || native_cpu,
             "local generation cannot fit a member within --offer-ram and --max-host-ram");
         if (native_cpu) args.backend = "cpu";
         args.automatic_devices.clear(); args.local_compute = false;
@@ -449,7 +469,9 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         {
             if (!args.pool_offer_backend_set && defaults.backend == "auto") args.pool_offer_backend = args.backend;
             select_devices();
-            if (requested_limits)
+            if (args.create_fill_pool && !args.local_compute)
+                args.pool_offer_ram = args.pool_offer_cpus = args.pool_offer_vram = 0;
+            else if (requested_limits)
                 require(args.local_compute || !args.pool_broker.empty(), "no local device matches the requested plotting backend");
             // One native producer needs no private scheduling or transport partition.
             if (!requested_limits && args.automatic_devices.size() <= 1)
@@ -480,15 +502,23 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         standalone();
         return;
     }
-    auto identity = pool::load_pool(args.pool_directory.empty() ? pool::pool_directory() :
-        std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
+    auto const directory = args.pool_directory.empty() ? pool::pool_directory() :
+        std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str()));
+    auto identity = pool::load_pool(directory);
     if (!identity)
     {
         require(args.pool_broker.empty(), "shared compute needs saved pool membership; use compute create or compute plotting add-pool");
-        require(args.automatic_local_compute, "--compute-local off requires a selected plotting pool; use compute create or compute plotting add-pool");
+        args.create_fill_pool = use_saved_pool && !directory.empty() && automatic_fill_pool(args) &&
+            args.max_ram > ComputeSession::memory_bytes + (32ULL << 20);
+        require(args.automatic_local_compute || args.create_fill_pool,
+            "--compute-local off requires a selected plotting pool; use compute create or compute plotting add-pool");
+        if (!args.automatic_local_compute) return;
         standalone();
         return;
     }
+    if (identity->local_fill_seed && (args.command == "fill" || args.command == "plan") &&
+        !reviewed && !args.pool_owner_explicit && !args.seed_owner)
+        args.seed_owner.emplace();
     if (args.automatic_local_compute)
     {
         args.plotting_worker_identity = std::make_shared<PlottingWorkerIdentity>(*identity);
@@ -516,8 +546,8 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         return;
     }
     args.automatic_compute = true;
-    auto const directory = identity->directory.u8string();
-    args.pool_directory.assign(reinterpret_cast<char const*>(directory.data()), directory.size());
+    auto const encoded = identity->directory.u8string();
+    args.pool_directory.assign(reinterpret_cast<char const*>(encoded.data()), encoded.size());
     args.pool_ca = identity->tls.ca_file; args.pool_cert = identity->tls.cert_file; args.pool_key = identity->tls.key_file;
     args.pool_server_name = identity->server_name;
     if (args.pool_owner.empty()) args.pool_owner = identity->node_id;
@@ -585,7 +615,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                 result.next_action = "continue fill when intended; execution rechecks device and task admission"; return result;
             }
             result.status = "not-configured"; result.reason = "no saved compute enrollment or explicit connection was selected";
-            result.next_action = "continue with local execution, or use compute create or compute plotting add-pool on this machine"; return result;
+            result.next_action = "start an ordinary fill to host a pool when resources permit, or select an existing pool with compute plotting add-pool"; return result;
         }
 #ifdef _WIN32
         result.service_lifecycle = "background compute uses Task Scheduler for the logged-in user; changed defaults, executable or imported credentials require compute service restart; manager state was not queried";

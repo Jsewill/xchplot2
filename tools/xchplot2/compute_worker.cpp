@@ -522,7 +522,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         member = pool::join_pool(options.invitation, options.directory, pool::JoinMode::AddPool, enrollment, options.selector);
     else if (!saved)
         member = pos2gpu::pair_compute_machine(options.directory, enrollment,
-            options.name.empty() ? (primary ? primary->name : pos2gpu::compute_machine_name()) : options.name,
+            options.name.empty() ? (primary ? primary->name : pool::machine_name()) : options.name,
             "worker", options.selector, options.tui);
     if (!options.invitation.empty() && !options.output.quiet) std::cout << "Delete the transferred invitation copies after joining.\n";
     if (!primary) primary = pool::load_pool(options.directory);

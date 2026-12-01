@@ -98,10 +98,11 @@ def check_unselected_seed_scopes(binary, root):
         directory.mkdir(exist_ok=True)
         target = ["-o", directory] if command == "plot" else [
             directory, "--max-total-members", 1, "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
-        pool.run([binary, command, *target, "--group-members", 1, "-k", 18, "--collection", 0,
-                  "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--backend", "cpu",
-                  "--compute-directory", enrollment, "--workers", 1, "--max-host-ram", "512M",
-                  "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--quiet", "--config", os.devnull, *options])
+        result = pool.run([binary, command, *target, "--group-members", 1, "-k", 18, "--collection", 0,
+                           "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--backend", "cpu",
+                           "--compute-directory", enrollment, "--workers", 1, "--max-host-ram", "512M",
+                           "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--verbose", "--config", os.devnull, *options])
+        assert "Automatic broker on port" not in result.stderr, result
         output, = directory.glob("*.gplot")
         return output
 
@@ -837,7 +838,8 @@ def check(binary, root, service_manager=False):
             return [binary, "fill", destination, "-k", "18", "--group-members", str(members), "--max-groups", "1",
                     "--max-total-members", str(members), "--capacity-bytes", "32M", "--leave-free", "0",
                     "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, *selection,
-                    "--compute-directory", directories[owner], *(["--compute-local", "off", "-M", "512M"] if remote_only else []),
+                    *(["--compute-directory", directories[owner]] if owner else []),
+                    *(["--compute-local", "off", "-M", "512M"] if remote_only else []),
                     "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--json", "--config", os.devnull]
         invalid = root / "invalid-owner-transport"
         invalid.mkdir()
@@ -925,6 +927,15 @@ def check(binary, root, service_manager=False):
         run("fill-owner", "plotting", "add-pool", first_pool[:12])
         assert status("fill-owner")["plotting_source"]
         run("worker", "resume", "--worker", worker_address)
+        # Resume updates the worker first. Wait for each broker's offer before
+        # starting a short job that expects both workers to contribute.
+        def primary_accepting():
+            broker, = status("authority", "--broker", broker_address)["brokers"]
+            return any(w["identity"] == live["workers"][0]["identity"] and w["admission"] == "accepting"
+                       for w in broker["workers"])
+
+        until(primary_accepting)
+        until(lambda: secondary_offer("accepting"))
         target = root / "both-pools-active"
         target.mkdir()
         both = pool.Process([*fill_command(target, "fill-owner", 8, selection=("--devices", "all")), "--construction", "staged",
@@ -955,18 +966,82 @@ def check(binary, root, service_manager=False):
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         print("PASS automatic in-process generation on the broker host, zero worker payload traffic and full proofs", flush=True)
         directories["unenrolled"] = root / "unenrolled"
-        local_plots = []
-        for name, cap in (("automatic", "0"), ("limited", "256M")):
-            target = root / ("unenrolled-" + name)
+        local_only = root / "fresh-local"
+        local_only.mkdir()
+        limits = fill_command(local_only, "unenrolled", 1, remote_only=False, selection=("--backend", "cpu"))
+        for command_name in ("plan", "fill"):
+            preview = limits.copy()
+            preview[1] = command_name
+            assert json.loads(pool.run([*preview, "--plan-only", "-M", "512M"]).stdout)["feasible"]
+        for label, extra in (("off", ["--compute", "off", "-M", "512M"]), ("low", ["-M", "160M"])):
+            folder = local_only / label
+            folder.mkdir()
+            result = pool.run([*fill_command(folder, "unenrolled", remote_only=False, selection=("--backend", "cpu")),
+                               "--workers", 1, "--verbose", *extra])
+            assert "Automatic broker on port" not in result.stderr and list(folder.glob("*.gplot")), result
+        assert not directories["unenrolled"].exists()
+
+        # Use the ordinary account location. The owner's small offer leaves real CPU
+        # generation queued until a different machine enrolls in this job's pool.
+        account = root / "fresh-fill-account"
+        directories["fresh-fill"] = account / "xchplot2" / "compute"
+        directories["late-lender"] = root / "late-lender"
+        destination = root / "fresh-fill"
+        destination.mkdir()
+        job = pool.Process([*fill_command(destination, None, remote_only=False, selection=("--backend", "cpu")),
+                            "--offer-ram", "16M", "--max-host-ram", "512M", "--workers", 1,
+                            "--compute-frame-bytes", "4K", "--compute-timeout-ms", 45000, "--verbose"],
+                           root / "fresh-fill.log", extra_env={"XDG_CONFIG_HOME": str(account)})
+        services.append(job)
+
+        def job_broker():
+            log = job.log.read_text()
+            assert job.process.poll() is None, log
+            return re.search(r"Automatic broker on port (\d+)", log)
+
+        port = int(until(job_broker)[1])
+        address = f"127.0.0.1:{port}"
+        first = status("fresh-fill", "--broker", address)
+        assert first["plotting_source"] and first["worker_lifetime"] == "stopped", first
+        broker, = first["brokers"]
+        assert broker["authenticated"] and broker["pool_id"] == first["pool_id"], broker
+        if os.name != "nt":
+            for name in ("credentials.pem", "authority.key"):
+                assert (directories["fresh-fill"] / name).stat().st_mode & 0o777 == 0o600
+        lender_port = pool.port()
+        lender = start("late-lender", "join", "--broker", address, "--listen", f"127.0.0.1:{lender_port}",
+                       "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", "--max-brokers", 1,
+                       "--discovery", "off", port=lender_port)
+        completed = job.finish()
+        report, = [r for line in completed.splitlines() if line.startswith("{") and
+                   "pool_wire_output_bytes" in (r := json.loads(line))]
+        assert report["pool_wire_output_bytes"] and not report["pool_local_direct_tasks"], report
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            assert probe.connect_ex(("127.0.0.1", port)) != 0, "broker still listening after fill"
+        run("late-lender", "leave")
+        lender.finish()
+        reference, = (local_only / "off").glob("*.gplot")
+        expected = pool.digest(reference)
+        remote, = destination.glob("*.gplot")
+        assert pool.digest(remote) == expected
+        proof = pool.run([binary, "verify", remote, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+
+        directories["first-local"] = root / "first-local"
+        for owner, extra in (("first-local", []), ("fresh-fill", ["--offer-ram", "256M"])):
+            target = root / (owner + "-local-output")
             target.mkdir()
-            args = fill_command(target, "unenrolled", remote_only=False, selection=("--backend", "cpu"))
-            result = pool.run([*args, "--max-host-ram", "512M", "--offer-ram", cap])
-            if name == "limited":
+            args = fill_command(target, owner, remote_only=False, selection=("--backend", "cpu"))
+            result = pool.run([*args, "--max-host-ram", "512M", *extra])
+            if extra:
                 report, = [r for line in result.stdout.splitlines() if line.startswith("{") and "pool_offered_ram_bytes" in (r := json.loads(line))]
                 assert 0 < report["pool_offered_ram_bytes"] <= 256 << 20 and report["pool_local_direct_tasks"] > 0, report
             plot, = target.glob("*.gplot")
-            local_plots.append(pool.digest(plot))
-        assert local_plots[0] == local_plots[1] and not directories["unenrolled"].exists()
+            assert pool.digest(plot) == expected
+        assert status("first-local")["plotting_source"]
+        assert status("fresh-fill")["node_id"] == first["node_id"]
+        print("PASS first fill, late worker, job broker shutdown and repeat local byte parity", flush=True)
         directories["capped-fallback"] = root / "capped-fallback"
         run("capped-fallback", "create", "--no-start", "--discovery", "off", "--offer-cpus", "1", "--offer-ram", "16M")
         capped_port = pool.port()

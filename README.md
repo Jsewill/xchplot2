@@ -18,21 +18,6 @@ Only k28 plots are intended for farming; smaller supported sizes are for testing
 
 Linux and experimental native Windows builds include
 [grouped plotting, drive filling and growth](REFERENCE.md#grouped-plotting-and-drive-filling).
-Use `plot --group-members N` for several members per file, or `fill DIR...` to
-plan and fill drives. `plan DIR...` previews the operation and can optionally
-save a layout for later execution. Add `fill --replot` to
-[replace eligible old plots](REFERENCE.md#replacing-an-existing-farm), using
-configured farm directories and optional exclusions. Use the intended harvester's profile when plotting
-on another machine. Repeat `fill DIR` to continue through any member, or add
-options to change future work while keeping existing plots and reservations.
-`pause`, `drain`, `resume` and `retire` control a job or selected destinations.
-Use `fill DIR --tui` to see seconds per newly published member, construction
-decisions, hardware activity and worker deliveries. From another terminal,
-`xchplot2 status DIR --tui` opens a read-only view. Press `q` to close it.
-`--discover-drives DIR` selects supported drives mounted beneath a directory
-at any depth. See [drive filling](REFERENCE.md#grouped-plotting-and-drive-filling)
-for recovery and policy changes. [Shared compute](REFERENCE.md#shared-compute)
-lets enrolled machines contribute CPU/GPU capacity to multiple plotting hosts.
 These commands are included in native CUDA source builds and CUDA packages
 starting with version 0.15.0.
 
@@ -42,30 +27,58 @@ starting with version 0.15.0.
 
 ## Quick start
 
-For prebuilt release archives, follow [binary installation](INSTALL.md#binary-archives).
-To build from source, install the [build dependencies](INSTALL.md#requirements) first.
-For containers or Windows, follow [INSTALL.md](INSTALL.md).
+Install a [binary archive](INSTALL.md#binary-archives), use a
+[container](INSTALL.md#container), or [build from source](#build).
+
+### Fill plot drives
+
+For one existing destination directory, preview the layout with `plan`.
+To start filling it, set `FARMER_PK` to your farmer public key in hex and
+`POOL_ADDRESS` to your Chia pool contract address (`xch1…` or `txch1…`).
 
 ```bash
-cargo install --git https://github.com/Jsewill/xchplot2 --locked --branch cuda-only
-xchplot2 devices
-
-# Replace the key, contract address, and output directory with your values.
-xchplot2 plot -k 28 -n 10 \
-    -f <farmer-pk-hex> \
-    -c <pool-contract-xch1-or-txch1> \
-    -o /mnt/plots
+xchplot2 plan /mnt/plots
+xchplot2 fill /mnt/plots -f "$FARMER_PK" -c "$POOL_ADDRESS"
 ```
 
-Each completed output path is printed to stdout. Check one output with:
+`plan` is read-only and needs no keys. `fill` chooses how many plot members
+to put in each file and uses available space within the farming limits.
+Repeat `xchplot2 fill /mnt/plots` to continue the saved job with its keys.
+
+For a new job, a plain directory names one destination. If your drives are
+mounted under `/mnt/farm`, use `--discover-drives` to select each eligible writable mount
+at or below it, at any depth. Plots go directly into the selected mount
+directories. To use a `plots` subdirectory on each drive, pass those paths
+explicitly, for example `/mnt/farm/disk-a/plots /mnt/farm/disk-b/plots`.
 
 ```bash
-xchplot2 verify /mnt/plots/NAME.gplot --full --trials 100
+xchplot2 plan --discover-drives /mnt/farm
+xchplot2 fill --discover-drives /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
 ```
 
-`verify --full` samples challenges and validates the resulting full proofs;
-it does not check every byte. See [validation](CONTRIBUTING.md#building-and-running-tests)
-for CPU-reference comparisons.
+### Let another machine help
+
+Start either `fill` command above on the plotting host. On a new machine,
+an ordinary fill uses the available local CPU and GPU resources and, when
+its memory budget allows, creates a compute pool and advertises it on
+the LAN while plotting. On each machine you want to lend to that fill, run
+
+```bash
+xchplot2 compute join
+```
+
+On first use, the worker picks the sole eligible pool or prompts you in the
+terminal to choose among several. Leave it open to lend CPU or GPU capacity.
+The plotting host keeps the keys and writes the files. The broker stops
+when the job ends, and the saved enrollment lets workers recognize the
+same pool on later fills.
+
+By default, any machine that can reach the broker can enroll automatically.
+To require approval from the first join, run `xchplot2 compute create
+--no-start --broker-policy approve` on the plotting host before its first
+fill. Add `--compute off` to a fill to keep that job local. See
+[shared compute](#shared-compute) for background workers, pool selection
+and direct connections.
 
 ## Hardware compatibility
 
@@ -74,7 +87,7 @@ for CPU-reference comparisons.
 | NVIDIA | Maxwell or newer. Pre-Turing GPUs require a CUDA 12.x build. RTX 4090 is in the current hardware benchmark set. |
 | VRAM | Tiny needs 1,320 MiB free after context creation at k=28, including native CUDA's default 256 MiB buffer. |
 | Host RAM | Depends on tier and worker count. Lower VRAM tiers generally use more host RAM; see [memory requirements](REFERENCE.md#memory-requirements). |
-| CPU plotting | Opt in with `--devices cpu`, `--devices all`, or `--cpu`; uses xchplot2’s native C++ member generator. |
+| CPU plotting | `fill` can use CPU workers automatically. For ordinary `plot`, select `--devices cpu`, `--devices all` or `--cpu`. |
 | OS | Linux is tested. WSL2 uses the Linux build; native Windows remains experimental. macOS is unsupported. |
 
 The [benchmark report](BENCHMARKS.md) records tested hardware and toolchains.
@@ -84,9 +97,16 @@ the latest benchmark set; a software VRAM cap does not certify another card.
 
 ## Build
 
-See [INSTALL.md](INSTALL.md) for dependencies, containers, Cargo, CMake,
-architecture selection, and Windows/WSL2. CMake also builds the parity and
-host test binaries.
+Install the [build dependencies](INSTALL.md#requirements), then build the CLI
+and list the devices it sees.
+
+```bash
+cargo install --git https://github.com/Jsewill/xchplot2 --locked --branch cuda-only
+xchplot2 devices
+```
+
+The [installation guide](INSTALL.md) covers Cargo, CMake, architecture
+selection, containers and Windows/WSL2. CMake also builds the parity and host tests.
 
 ## Use
 
@@ -99,6 +119,17 @@ for reusable options. `xchplot2 --help` prints command syntax.
 |---|---|
 | [xchplot2 plan](REFERENCE.md#grouped-plotting-and-drive-filling) | Preview a farming layout; optionally save it for execution |
 | [xchplot2 fill](REFERENCE.md#grouped-plotting-and-drive-filling) | Populate destination drives and resume interrupted work |
+
+With no paths, `xchplot2 plan` lists candidate volumes. Use
+`--paths-from FILE` for a list of directories, or `--discover-farm` for
+the plot directories in your harvester configuration. If you plot on a
+different machine, use the [intended harvester's profile](REFERENCE.md#farming-layout).
+
+Add `--tui` to `fill` to see progress and worker deliveries, or run
+`xchplot2 status /mnt/plots --tui` in another terminal and press `q` to
+close the view. Use `pause`, `drain`, `resume` and `retire` to control
+the job or individual destinations. You can also
+[revise an existing fill](REFERENCE.md#revising-a-running-fill) as capacity changes.
 
 To replace an existing farm, use the separate
 [inventory and migration workflow](REFERENCE.md#replacing-an-existing-farm).
@@ -118,26 +149,19 @@ recover old plots already deleted under the allowance.
 |---|---|
 | [xchplot2 compute](REFERENCE.md#shared-compute) | Set up sharing, offer capacity, or run a dedicated broker |
 
-A normal `fill` uses the plotting machine's available CPU, GPU and RAM
-automatically. For a shared job, run `xchplot2 compute create` once on the
-plotting host to start its broker. The plotter generates members locally
-while workers generate other members of the same job.
+On the worker, `xchplot2 compute discover` lists nearby pools.
+Use `xchplot2 compute join --pool ID` to choose one explicitly or
+`xchplot2 compute join --tui` for an interactive choice. Add `--background`
+to keep lending at future logins, or `--lend-when idle` to wait for low CPU
+and GPU activity. `xchplot2 compute leave` finishes accepted work and stops lending.
 
-1. On a worker, run `xchplot2 compute join`. Add `--background` to keep
-   lending after closing the terminal and at future logins. Add `--lend-when idle`
-   to wait for low CPU and GPU activity before taking new tasks.
-2. One eligible pool is selected automatically on first use. If several are
-   available, choose with `xchplot2 compute join --tui`, or run
-   `xchplot2 compute discover` and pass `--pool ID`.
-3. Open **Workers** on the plotting host to see the worker's first validated
-   delivery. Run `xchplot2 compute leave` on the worker to finish accepted work
-   and stop lending.
-
-Any machine that can reach an open broker can request membership. To require
-approval, set `xchplot2 compute configure --broker-policy approve` or press
-`a`, then `p`, in the broker's plotting dashboard. A worker can set its own
-minimum with `--join-policy`. The stricter setting wins.
-[Enrollment policies](REFERENCE.md#shared-compute)
+Open **Workers** in the plotting dashboard to see the first validated delivery.
+Run `xchplot2 compute create` on the plotting host if you want a persistent
+broker that remains available between jobs.
+Change the broker's enrollment policy with `xchplot2 compute configure
+--broker-policy approve` or press `a`, then `p`, in the dashboard on the broker.
+The worker can set its own minimum with `--join-policy`. The stricter setting
+applies. See [enrolling workers](REFERENCE.md#enrolling-workers).
 
 A single `fill` can use the local machine and workers from several pools at
 once. On the plotting machine, run `xchplot2 compute plotting add-pool ID`
@@ -168,8 +192,17 @@ see the [network guide](REFERENCE.md#networks-and-dedicated-brokers).
 | [xchplot2 batch](REFERENCE.md#batch-manifests) | Run or resume a saved plot manifest |
 | [xchplot2 grow](REFERENCE.md#growing-an-existing-group) | Extend or recover an existing group file |
 
-See [plotting and recovery](REFERENCE.md#plotting-and-recovery) for saved jobs
-and resuming interrupted work.
+To make ten individual k28 files in a directory, run
+
+```bash
+xchplot2 plot -k 28 -n 10 -f "$FARMER_PK" -c "$POOL_ADDRESS" -o /mnt/plots
+```
+
+Ordinary `plot` without shared compute uses one GPU by default.
+Use `--devices gpu` for all GPUs or `--devices all` to include CPU workers.
+Add `--group-members N` to put several members in each file.
+Keep the generated `xchplot2-job-*.tsv` manifest private. It contains plot
+keys and lets you [resume an interrupted job](REFERENCE.md#plotting-and-recovery).
 
 ### Checks and performance
 
@@ -178,6 +211,14 @@ and resuming interrupted work.
 | [xchplot2 devices](REFERENCE.md#devices-and-cpu-workers) | List GPUs and CPU NUMA nodes |
 | [xchplot2 bench](REFERENCE.md#benchmarking) | Measure throughput and estimate time to fill storage |
 | [xchplot2 verify](REFERENCE.md#verification) | Check an existing plot, including full proofs with `--full` |
+
+Use a completed output path printed by `plot` to sample challenges and
+validate full proofs. The [validation guide](CONTRIBUTING.md#building-and-running-tests)
+also covers byte-for-byte CPU-reference comparisons.
+
+```bash
+xchplot2 verify /mnt/plots/NAME.gplot --full --trials 100
+```
 
 ### Testing
 

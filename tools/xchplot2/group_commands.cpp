@@ -177,7 +177,7 @@ void command_help_all(std::string_view command)
         "  --calibration-memory-bytes SIZE  reader worker memory limit, default 512M\n";
 #endif
     std::cout <<
-        "  --compute auto|off        use configured plotting pools, default auto\n"
+        "  --compute auto|off        use shared compute (auto) or run locally (off)\n"
         "  --compute-local on|off    use this machine for local generation, default on\n"
         "  --compute-directory DIR  saved pool membership directory\n"
         "  --compute-broker HOST:PORT --compute-owner-id ID\n"
@@ -288,7 +288,9 @@ void command_help(std::string_view command, bool all)
             "  xchplot2 fill /disk-a/plots\n"
             "Repeat fill DIR to continue a saved job; explicit options revise future work.\n"
             "Run fill -r from a destination directory to keep its saved policy without supplying a path.\n"
-            "New jobs require a farmer key and one pool source; saved jobs restore their keys.\n\n"
+            "New jobs require a farmer key and one pool source; saved jobs restore their keys.\n"
+            "By default a new host can advertise a compute pool while filling. On a worker, run xchplot2 compute join.\n"
+            "Use --compute off for a local-only job.\n\n"
             "  -F, --from-plan FILE      execute a saved plan (also accepts positional PLAN)\n"
             "  --status DIR|PLAN        inspect ordinary job or migration progress without plotting\n"
             "  -r, --resume              recover the saved job without changing its future policy\n"
