@@ -2,6 +2,7 @@
 
 #include "host/GroupFile.hpp"
 #include "host/WindowsFile.hpp"
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <system_error>
@@ -100,13 +101,22 @@ struct PlotOutputTemp {
         if (!renamed) remove();
     }
 
-    void sync_and_close(group_grow::file_io::Stat* identity = nullptr) { close_output(identity, nullptr); }
-    void sync_for_publication(PublishedPlotFile& output) { close_output(&output.info, &output); }
+    struct CloseTimings {
+        using Clock = std::chrono::steady_clock;
+        Clock::time_point flushed, synced, closing, closed;
+    };
+    void sync_and_close(group_grow::file_io::Stat* identity = nullptr, CloseTimings* timing = nullptr) {
+        close_output(identity, nullptr, timing);
+    }
+    void sync_for_publication(PublishedPlotFile& output, CloseTimings* timing = nullptr) {
+        close_output(&output.info, &output, timing);
+    }
 
 private:
-    void close_output(group_grow::file_io::Stat* identity, PublishedPlotFile* output) {
+    void close_output(group_grow::file_io::Stat* identity, PublishedPlotFile* output, CloseTimings* timing) {
         namespace io = group_grow::file_io;
         if (std::fflush(file)) throw std::system_error(errno, std::generic_category(), "flush " + path);
+        if (timing) timing->flushed = CloseTimings::Clock::now();
 #ifdef _WIN32
         int const fd = ::_fileno(file);
         int const result = ::_commit(fd);
@@ -115,6 +125,7 @@ private:
         int const result = io::flush(fd, io::FileUse::ordinary);
 #endif
         if (result) throw std::system_error(errno, std::generic_category(), "sync " + path);
+        if (timing) timing->synced = CloseTimings::Clock::now();
 #ifdef _WIN32
         // Retain the writer's object while closing its writable handle.
         PublishedPlotFile::Handle metadata;
@@ -128,8 +139,10 @@ private:
         if (identity && io::inspect_fd(fd, identity, io::FileUse::ordinary))
             throw std::system_error(errno, std::generic_category(), "identify " + path);
 #endif
+        if (timing) timing->closing = CloseTimings::Clock::now();
         if (std::fclose(std::exchange(file, nullptr)))
             throw std::system_error(errno, std::generic_category(), "close " + path);
+        if (timing) timing->closed = CloseTimings::Clock::now();
 #ifdef _WIN32
         bool legacy_id = false;
         if (identity && io::inspect_handle(metadata.get(), identity, io::FileUse::ordinary, nullptr, &legacy_id))

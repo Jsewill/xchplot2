@@ -13,6 +13,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/PlotOutputTemp.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/Cancel.hpp"
 #include "host/CpuTables.hpp"
 #include "host/NumaTopology.hpp"
@@ -44,6 +45,8 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iomanip>
+#include <iostream>
 #include <mutex>
 #include <limits>
 #include <optional>
@@ -51,6 +54,7 @@
 #include <random>
 #include <stdexcept>
 #include <system_error>
+#include <syncstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -467,6 +471,10 @@ size_t write_plot_file_parallel(
     // Compression tasks share the existing process-wide worker pool. A task
     // coalesces its chunks into one buffer: grouped k28 has 2^22 chunks, so
     // storing a separate vector per chunk would add millions of allocations.
+    using Clock = std::chrono::steady_clock;
+    bool const timing = plot_runtime_options().phase_timing;
+    auto const now = [timing] { return timing ? Clock::now() : Clock::time_point{}; };
+    auto const compression_begin = now();
     if (thread_count == 0)
         thread_count = static_cast<unsigned>(WriterThreadPool::instance().size());
     uint64_t const range_per_chunk = 1ull << (k + (entry.raw
@@ -524,6 +532,8 @@ size_t write_plot_file_parallel(
 
     // Exclusive temporary file in the destination directory. Keep its open
     // descriptor through the durability barrier; never reopen a pathname.
+    auto const write_begin = now();
+    Clock::duration index_compression{};
     std::vector<char> iobuf(size_t{4} << 20);
     PlotOutputTemp temporary(group_grow::file_io::native_path(filename), OutputAccess::destination);
     if (std::setvbuf(temporary.file, iobuf.data(), _IOFBF, iobuf.size()) != 0)
@@ -562,7 +572,9 @@ size_t write_plot_file_parallel(
         PlotGroupFile::Header const header{PlotGroupFile::MAGIC,
             PlotGroupFile::FORMAT_VERSION, PlotGroupId(entry.group_id),
             k, strength, 1, collection, offset, memo_size};
+        auto const index_begin = now();
         gsz_encode(chunk_sizes, 1, group_index);
+        if (timing) index_compression = Clock::now() - index_begin;
         write(&header, sizeof(header));
         write(memo.data(), memo.size());
     }
@@ -575,8 +587,10 @@ size_t write_plot_file_parallel(
         write(bytes.data(), bytes.size());
     }
     PublishedPlotFile written;
-    if (on_visible) temporary.sync_for_publication(written);
-    else temporary.sync_and_close();
+    PlotOutputTemp::CloseTimings close_times;
+    auto const flush_begin = now();
+    if (on_visible) temporary.sync_for_publication(written, timing ? &close_times : nullptr);
+    else temporary.sync_and_close(nullptr, timing ? &close_times : nullptr);
 
     // Serialize ordinary replacements in this process. Grow and other
     // processes use the native file lock, including across final -> .partial.
@@ -615,12 +629,32 @@ size_t write_plot_file_parallel(
     written.confirm_rename(io::native_path(filename));
 #endif
     publish_lock.unlock();
-    if (on_visible) on_visible(entry, std::move(written));
+    Clock::duration callback{};
+    if (on_visible) {
+        auto const begin = now();
+        on_visible(entry, std::move(written));
+        if (timing) callback = Clock::now() - begin;
+    }
 #ifndef _WIN32
     // Windows rename_file already publishes with write-through.
     io::sync_and_close(std::exchange(directory_lock.fd, -1), parent, "plot publication directory");
     check_parent();
 #endif
+    if (timing) {
+        auto const close = close_times.closed - close_times.closing;
+        // Publication includes identity checks, the name change and directory durability.
+        auto const publish = Clock::now() - close_times.synced - close - callback;
+        auto const ns = [](Clock::duration d) { return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count(); };
+        int const saved = errno;
+        try {
+            std::osyncstream(std::cerr) << "[phase-timing][writer] target=" << std::quoted(filename)
+                << " written_bytes=" << bytes_written << " compression_ns=" << ns(write_begin - compression_begin + index_compression)
+                << " write_ns=" << ns(flush_begin - write_begin - index_compression) << " flush_ns=" << ns(close_times.flushed - flush_begin)
+                << " file_sync_ns=" << ns(close_times.synced - close_times.flushed) << " close_ns=" << ns(close)
+                << " publish_ns=" << ns(publish) << '\n';
+        } catch (...) { } // Diagnostics cannot fail a completed publication.
+        errno = saved;
+    }
     return bytes_written;
 }
 

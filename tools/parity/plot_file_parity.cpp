@@ -13,6 +13,7 @@
 #include "host/Cancel.hpp"
 #include "host/CpuPlotMemory.hpp"
 #include "host/GroupFile.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "gpu/AsyncErrorLog.hpp"
 
 #include <algorithm>
@@ -23,10 +24,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <iostream>
 #include <iterator>
 #include <random>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -180,7 +184,29 @@ bool file_safety(bool raw)
     { std::ofstream unrelated(path); unrelated << "private recovery manifest\n"; }
     if (!refuses_replacement()) return false;
     std::filesystem::remove(path);
-    write();
+    {
+        // Run an ordinary batch-style consumer with timing off for the group
+        // file and on for the raw file. Both must publish normally.
+        struct Capture {
+            std::ostringstream text;
+            std::streambuf* previous = std::cerr.rdbuf(text.rdbuf());
+            bool previous_timing = pos2gpu::plot_runtime_options().phase_timing;
+            ~Capture() {
+                pos2gpu::plot_runtime_options().phase_timing = previous_timing;
+                std::cerr.rdbuf(previous);
+            }
+        } capture;
+        pos2gpu::plot_runtime_options().phase_timing = raw;
+        std::async(std::launch::async, write).get();
+        auto const report = capture.text.str();
+        for (auto field : {"[phase-timing][writer] target=", " written_bytes=", " compression_ns=",
+                           " write_ns=", " flush_ns=", " file_sync_ns=", " close_ns=", " publish_ns="}) {
+            if ((report.find(field) != std::string::npos) != raw) {
+                std::fprintf(stderr, "unexpected writer timing for %s (field %s)\n", entry.out_name.c_str(), field);
+                return false;
+            }
+        }
+    }
     // Cancel after the replacement has been flushed. The original file must
     // keep its identity and the temporary file must be removed.
     namespace io = group_grow::file_io;
