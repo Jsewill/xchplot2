@@ -529,6 +529,7 @@ struct LiveWorker {
     std::atomic<double>      first_done{0.0};
     std::atomic<double>      last_done{0.0};
     std::optional<uint64_t>  gpu_host_share;
+    uint64_t gpu_temp_share = UINT64_MAX;
 
     // What to call this worker in a log line — "gpu0", "cpu#1". Written by
     // run_batch before any worker thread exists, read-only thereafter (the
@@ -696,6 +697,7 @@ struct BatchProgress {
     // and therefore any peer was a GPU. --cpu-workers makes that false: two CPU
     // workers and no GPU is now a legal batch, and nicing all of them equally
     // yields to nobody while permanently out-ranking them under the writer pool.
+    size_t gpu_temp_workers = 1;
     bool gpu_peer_present = false;
 
     // Admission control for the CPU workers, re-asked at every plot boundary.
@@ -1445,6 +1447,62 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
     return inputs;
 }
 
+struct SpillDirectory {
+    std::string path, error, mapping_error;
+    uint64_t available = 0;
+
+    std::string problem(uint64_t need, bool mapped, LiveWorker const& worker, size_t temp_workers) const
+    {
+        if (!error.empty()) return error;
+        if (mapped && !mapping_error.empty()) return mapping_error;
+        if (need > available)
+            return "The spill temp dir '" + path + "' needs " + fmt_alloc_bytes(need) + " of free space and has " +
+                   fmt_alloc_bytes(available) + ". Set --temp-dir to a directory with more room.";
+        // If live pressure first calls for disk after placement, each GPU may use
+        // an equal portion of the directory without preempting its peers.
+        auto const share = worker.gpu_temp_share == UINT64_MAX ? available / temp_workers : worker.gpu_temp_share;
+        if (need > share)
+            return "The spill plan needs " + fmt_alloc_bytes(need) + " but this worker's share of '" + path +
+                   "' is " + fmt_alloc_bytes(share) + ". Set --temp-dir to a directory with more room.";
+        return {};
+    }
+};
+
+SpillDirectory inspect_spill_directory(bool check_mapping, std::string const& log_prefix = {})
+{
+    SpillDirectory result;
+    try {
+        result.path = TempFile::resolve_dir("");
+    } catch (std::filesystem::filesystem_error const& e) {
+        result.error = std::string(e.what()) + ". Set --temp-dir to an existing, writable directory on disk.";
+        return result;
+    }
+    if (TempFile::dir_is_ram_backed(result.path)) {
+        if (!plot_runtime_options().allow_ram_temp) {
+            result.error = "The spill temp dir '" + result.path +
+                "' is on a RAM-backed filesystem. Set --temp-dir to a directory on disk to enable offload.";
+            return result;
+        }
+        if (!log_prefix.empty()) std::fprintf(stderr, "%s WARNING: using RAM-backed spill temp dir '%s' (--allow-ram-temp)\n",
+                                               log_prefix.c_str(), result.path.c_str());
+    }
+    std::error_code error;
+    auto const bytes = TempFile::free_space(result.path, error);
+    if (!error && !bytes) return result;
+    if (auto problem = TempFile::dir_problem(result.path); !problem.empty()) {
+        result.error = "Cannot write a spill file in '" + result.path + "': " + problem +
+                       ". Set --temp-dir to an existing, writable directory on disk.";
+        return result;
+    }
+    result.available = error ? UINT64_MAX : bytes;
+    if (check_mapping) {
+        if (auto problem = TempFile::dir_problem(result.path, true); !problem.empty())
+            result.mapping_error = "Cannot map a spill file in '" + result.path + "': " + problem +
+                                   ". Select a --temp-dir that supports writable file mapping.";
+    }
+    return result;
+}
+
 } // namespace
 
 // run_epoch (default null) is the steady_clock origin every worker in a
@@ -1823,9 +1881,9 @@ BatchResult run_batch_slice(PendingPlots entries,
         // The persistent pool retains the same fragment drain ring as Plain.
         // Choose its depth before allocating any device or pinned buffers.
         auto pool_host = tier_host_inputs(pool_k, pool_strength, StreamingTier::Plain, writer_window_bytes);
-        pool_host.budget = opts.has_max_host_ram ? budget_limit : (have_host ? usable_host : UINT64_MAX);
+        pool_host.budget = opts.has_max_host_ram ? budget_limit : usable_host;
         auto const ring = plan_host_ram_spill(pool_host);
-        if (!ring.meets_budget || (have_host && ring.resident > usable_host)) {
+        if (!ring.meets_budget || ring.resident > usable_host) {
             pool_host_limited = true;
             throw InsufficientVramError("persistent pool exceeds the host RAM budget");
         }
@@ -1924,6 +1982,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                 return host_bytes_with_drain_slots(pin.host_required, pin.cap_entries, pin.baseline_slots, pin.pinned_slots);
             };
             uint64_t const host_required = configured_host_need(tier);
+            auto host_inputs = tier_host_inputs(pool_k, pool_strength, tier, writer_window_bytes);
+            host_inputs.budget = opts.has_max_host_ram && opts.max_host_ram ? budget_limit : usable_host;
+            auto const ram_only = plan_host_ram_spill(host_inputs, /*allow_disk=*/false);
 
             // A forced tier that costs MORE host RAM than the auto-pick is
             // worth saying out loud: --tier tiny is the obvious reach for "use
@@ -1951,96 +2012,24 @@ BatchResult run_batch_slice(PendingPlots entries,
             // in the allocation block further down so the pipeline OWNS and
             // spills them.
             //
-            // Two ways in. EXPLICIT: --max-host-ram names the budget. AUTO:
-            // nobody named one, but the tier does not fit host RAM and the
-            // guard below would throw — so adopt the budget the host actually
-            // has and spill into it. AUTO fires only where the alternative is
-            // refusing to plot at all, so it can never slow down a run that
-            // works today; that asymmetry is what makes it safe to have on by
-            // default. --no-auto-spill opts out,
-            // for anyone who would rather be told no than plot slowly.
+            // An explicit cap permits disk to preserve writer overlap. Automatic
+            // spill uses measured headroom, with a RAM-only ring for a single
+            // pending row when it fits. --no-auto-spill keeps automatic work in RAM.
             bool        spill_auto  = false;
             bool        do_spill    = opts.has_max_host_ram;
             uint64_t    budget      = budget_limit;   // 0 == "min"
-            bool        auto_blocked_ram_dir = false;
-            bool        auto_blocked_bad_dir = false;
             std::string auto_dir_problem;
-            std::string auto_ram_dir;
             uint64_t    auto_floor_bytes = 0;
             bool        auto_unreachable = false;
 
-            if (!do_spill && opts.auto_host_ram_spill && have_host
-                && usable_host < host_required) {
-                budget     = usable_host;   // nothing to spare -> "min"
+            // A single plot has no subsequent producer to overlap with its writer.
+            // Longer batches may keep their drain depth by spilling cold tables first.
+            if (!do_spill && opts.auto_host_ram_spill && usable_host < host_required
+                && (entries.size() > 1 || !ram_only.meets_budget)) {
+                budget     = usable_host;
                 do_spill   = true;
                 spill_auto = true;
             }
-
-            // An explicit disk spill reports its own error. An automatic one returns
-            // the reason to the host-RAM guard when it cannot rescue the plot.
-            auto check_spill_dir = [&](std::string const& spill_dir, uint64_t need) {
-                if (TempFile::dir_is_ram_backed(spill_dir)) {
-                    if (pos2gpu::plot_runtime_options().allow_ram_temp) {
-                        std::fprintf(stderr,
-                            "%s WARNING: host-RAM spill temp dir '%s' "
-                            "is on a RAM-backed filesystem (tmpfs); "
-                            "proceeding anyway because "
-                            "--allow-ram-temp is on.\n",
-                            log_prefix.c_str(), spill_dir.c_str());
-                    } else if (spill_auto) {
-                        auto_blocked_ram_dir  = true;
-                        auto_ram_dir          = spill_dir;
-                        return false;
-                    } else {
-                        throw std::runtime_error(
-                            "--max-host-ram is set but the spill temp dir '" +
-                            spill_dir + "' is on a RAM-backed filesystem "
-                            "(tmpfs); spilling there consumes RAM and "
-                            "defeats the budget. Set --temp-dir to a directory on disk.");
-                    }
-                }
-
-                std::string const problem = TempFile::dir_problem(spill_dir);
-                if (!problem.empty()) {
-                    if (spill_auto) {
-                        auto_blocked_bad_dir = true;
-                        auto_dir_problem     = problem;
-                        auto_ram_dir         = spill_dir;
-                        return false;
-                    } else {
-                        throw std::runtime_error(
-                            "--max-host-ram is set but no spill file can be "
-                            "created in the temp dir '" + spill_dir +
-                            "': " + problem +
-                            ". Set --temp-dir to an "
-                            "existing, writable directory on real disk.");
-                    }
-                }
-
-                // Check the whole routed set before allocating any of the tables.
-                uint64_t const avail = TempFile::free_space(spill_dir);
-                // 0 == statvfs could not answer; treat as unknown and let
-                // the per-table fallocate be the backstop, rather than
-                // refusing a spill that would have worked.
-                if (avail != 0 && avail < need) {
-                    auto const detail = "needs " + fmt_alloc_bytes(need) +
-                                        " of free space and has " + fmt_alloc_bytes(avail);
-                    if (spill_auto) {
-                        auto_blocked_bad_dir = true;
-                        auto_ram_dir         = spill_dir;
-                        auto_dir_problem     = detail;
-                        return false;
-                    } else {
-                        throw std::runtime_error(
-                            log_prefix + " temp dir '" + spill_dir + "' for tier " +
-                            tier_name(tier) + " at k=" + std::to_string(pool_k) + " " + detail +
-                            ". Set --temp-dir to a directory on a "
-                            "filesystem with more room, free space there, or "
-                            "raise --max-host-ram so fewer tables spill.");
-                    }
-                }
-                return true;
-            };
 
             if (do_spill) {
                 uint64_t const B = budget;   // 0 == "min"
@@ -2087,19 +2076,16 @@ BatchResult run_batch_slice(PendingPlots entries,
                 // the user actually watches. Track them separately and report
                 // both, or a user who measures 7.26 GiB against a modelled
                 // "5.33 GiB" concludes the tool lied to them.
-                auto pin = tier_host_inputs(pool_k, pool_strength, tier, writer_window_bytes);
-                pin.budget = B;
+                host_inputs.budget = B;
+                HostRamSpillPlan const sp = plan_host_ram_spill(host_inputs);
 
-                HostRamSpillPlan const sp = plan_host_ram_spill(pin);
-
-                num_pinned_slots                         = sp.pinned_slots;
                 StreamingPinnedScratch::SpillPlan const& plan = sp.tables;
                 uint64_t const est           = sp.resident;
                 uint64_t const reclaimable   = sp.reclaimable;
                 uint64_t const drain_freed   = sp.drain_freed;
                 uint64_t const floor_bytes   = sp.floor_bytes;
 
-                if (!sp.meets_budget || (have_host && est > usable_host)) {
+                if (!sp.meets_budget || est > usable_host) {
                     // AUTO cannot reach the host's own free RAM even with
                     // everything routed. Do not throw here — the user never
                     // asked for a spill, so the honest error is the host-RAM
@@ -2129,11 +2115,18 @@ BatchResult run_batch_slice(PendingPlots entries,
 
                 std::string spill_dir;
                 if (do_spill && plan.any()) {
-                    spill_dir = TempFile::resolve_dir("");
-                    do_spill = check_spill_dir(spill_dir, sp.spilled_bytes);
+                    auto const storage = inspect_spill_directory(sp.reclaimable != 0, log_prefix);
+                    spill_dir = storage.path;
+                    auto_dir_problem = storage.problem(sp.spilled_bytes, sp.reclaimable != 0, live.workers[worker_id], live.gpu_temp_workers);
+                    if (!auto_dir_problem.empty()) {
+                        if (!spill_auto && !opts.max_host_ram)
+                            throw std::runtime_error(log_prefix + " " + auto_dir_problem);
+                        do_spill = false;
+                    }
                 }
 
                 if (do_spill) {
+                    num_pinned_slots = sp.pinned_slots;
                     stream_scratch.spill = plan;
                     auto const budget_label = B ? fmt_alloc_bytes(B) : "min";
                     std::string spilled;
@@ -2178,8 +2171,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                             "traffic per plot (~%.1f GiB of it WRITES — size "
                             "the drive's endurance from that). Pass "
                             "--max-host-ram to control this, --temp-dir to "
-                            "move it, or --no-auto-spill to be refused "
-                            "instead.\n",
+                            "move it, or --no-auto-spill to keep automatic plotting in RAM.\n",
                             log_prefix.c_str(), tier_name(tier),
                             to_gib(host_required), to_gib(budget),
                             spill_dir.c_str(),
@@ -2191,24 +2183,11 @@ BatchResult run_batch_slice(PendingPlots entries,
 
             // The host-RAM guard. Reached only when no spill is in play —
             // either none was needed, or the rescue above was unavailable.
-            if (!do_spill
-                && have_host && usable_host < host_required) {
+            if (!do_spill) num_pinned_slots = ram_only.pinned_slots;
+            if (!do_spill && !ram_only.meets_budget) {
                 std::string why;
-                if (auto_blocked_ram_dir) {
-                    why = " Automatic disk-offload could have run this, but the "
-                          "temp dir '" + auto_ram_dir + "' is on a RAM-backed "
-                          "filesystem (tmpfs), where spilling would consume the "
-                          "same RAM. Set --temp-dir to a directory on disk to enable offload.";
-                } else if (auto_blocked_bad_dir) {
-                    // Covers two causes — the dir cannot hold a file at all,
-                    // and it cannot hold ENOUGH — so the wording has to fit
-                    // both. auto_dir_problem carries the specific reason.
-                    why = " Automatic disk-offload could have run this, but the "
-                          "temp dir '" + auto_ram_dir + "' cannot take the "
-                          "spill: " + auto_dir_problem +
-                          ". Set --temp-dir to an "
-                          "existing, writable directory on real disk with room "
-                          "to spare to enable it.";
+                if (!auto_dir_problem.empty()) {
+                    why = " Automatic disk-offload is unavailable. " + auto_dir_problem;
                 } else if (auto_unreachable) {
                     why = " Automatic disk-offload cannot close this gap. With every routable "
                           "table spilled at the minimum allowed D2H drain depth, tier " + std::string(tier_name(tier)) +
@@ -2216,13 +2195,25 @@ BatchResult run_batch_slice(PendingPlots entries,
                 } else if (!opts.auto_host_ram_spill) {
                     why = " Automatic disk-offload is disabled by --no-auto-spill.";
                 }
-                throw std::runtime_error(
+                auto const worker_budget = opts.has_max_host_ram && opts.max_host_ram ? budget_limit : usable_host;
+                auto const ram_floor = [&](Tier which) {
+                    auto const pin = tier_host_inputs(pool_k, pool_strength, which, GpuWriterWindow::bytes_for(pool_k, which));
+                    return plan_host_ram_spill(pin, /*allow_disk=*/false).floor_bytes;
+                };
+                std::string message =
                     log_prefix + " tier " + tier_name(tier) + " at k=" + std::to_string(pool_k) +
-                    " needs " + fmt_alloc_bytes(host_required) + " of host RAM. The host RAM budget for this worker is " +
-                    fmt_alloc_bytes(usable_host) + " after reservations. The host reports " + fmt_alloc_bytes(host_free) +
-                    " available of " + fmt_alloc_bytes(host_total) + " with a reserve of " + fmt_alloc_bytes(host_reserve) +
-                    ". Plain needs " + fmt_alloc_bytes(configured_host_need(Tier::Plain)) + " and Tiny needs " +
-                    fmt_alloc_bytes(configured_host_need(Tier::Tiny)) + "." + why + " Free host RAM or adjust --reserve-ram.");
+                    " needs " + fmt_alloc_bytes(ram_only.resident) + " of host RAM. The host RAM budget for this worker is " +
+                    fmt_alloc_bytes(worker_budget) + " after reservations.";
+                if (have_host)
+                    message += " The host reports " + fmt_alloc_bytes(host_free) + " available of " + fmt_alloc_bytes(host_total) +
+                               " with a reserve of " + fmt_alloc_bytes(host_reserve) + ".";
+                throw std::runtime_error(message + " With " + std::to_string(ram_only.pinned_slots) +
+                    (ram_only.pinned_slots == 1 ? " output slot, " : " output slots, ") +
+                    "Plain needs " + fmt_alloc_bytes(ram_floor(Tier::Plain)) + " and Tiny needs " +
+                    fmt_alloc_bytes(ram_floor(Tier::Tiny)) + "." + why +
+                    (opts.has_max_host_ram && opts.max_host_ram && opts.max_host_ram < ram_only.floor_bytes
+                        ? " Raise --max-host-ram or provide working spill storage."
+                        : " Free host RAM or adjust --reserve-ram."));
             }
 
             // Two-phase match candidate scratch (see SyclBackend.hpp): grant
@@ -2246,12 +2237,12 @@ BatchResult run_batch_slice(PendingPlots entries,
             if (opts.verbose) {
                 std::fprintf(stderr,
                     "%s streaming tier: %s "
-                    "(%.2f GiB plotting budget, %.2f GiB peak, %.2f GiB plain floor)\n",
+                    "(%.2f GiB plotting budget, %.2f GiB peak, %.2f GiB plain floor, %d output slots)\n",
                     log_prefix.c_str(),
                     tier_name(tier),
                     to_gib(mem.free_bytes),
                     to_gib(required),
-                    to_gib(streaming_plain_peak_bytes(pool_k, pool_strength) + margin));
+                    to_gib(streaming_plain_peak_bytes(pool_k, pool_strength) + margin), num_pinned_slots);
             }
         }
         // Size the pinned buffers using the same cap formula as the pool.
@@ -3186,12 +3177,26 @@ std::uint64_t host_reserve_bytes()
 }
 
 struct GpuHostReservations {
-    std::map<int, uint64_t> floors;
+    std::map<int, uint64_t> floors, temp_limits;
     uint64_t minimum = 0, physical = 0;
     void admit(int id, uint64_t floor, int k) {
         floors.emplace(id, floor);
         minimum += floor;
         physical += std::max(floor, gpu_worker_host_peak_bytes(k));
+    }
+    std::map<int, uint64_t> shares(std::vector<int> const& devices, uint64_t budget) const {
+        std::map<int, uint64_t> result;
+        auto remaining = budget;
+        for (int id : devices) {
+            auto floor = floors.find(id);
+            if (floor == floors.end()) continue;
+            auto share = floor->second;
+            if (budget >= minimum) share += (budget - minimum) / floors.size();
+            else if (share > remaining) share = 0;
+            result.emplace(id, share);
+            remaining -= share;
+        }
+        return result;
     }
 };
 
@@ -3452,12 +3457,48 @@ std::vector<std::string> worker_labels(std::vector<int> const& device_ids)
     return labels;
 }
 
+static uint64_t gpu_worker_budget(BatchOptions const& opts, uint64_t cpu_bytes = 0)
+{
+    auto const available = host_free_bytes_now();
+    uint64_t budget = available ? *available - std::min<uint64_t>(*available, host_memory_reserve()) : UINT64_MAX;
+    if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
+    return budget - std::min(budget, cpu_bytes);
+}
+
+static std::vector<int> admit_gpu_host_floors(std::vector<int> const& device_ids,
+    std::map<int, uint64_t> const& host_floors, BatchOptions const& opts, int k,
+    GpuHostReservations& gpus, std::vector<std::string>* rejected)
+{
+    if (host_floors.empty()) return device_ids;
+    auto budget = gpu_worker_budget(opts);
+    bool const minimum = opts.has_max_host_ram && !opts.max_host_ram;
+    std::vector<int> admitted;
+    bool const fallback = !opts.cpu_selected() && std::none_of(device_ids.begin(), device_ids.end(),
+        [&](int id) { return !host_floors.contains(id) || host_floors.at(id) <= budget; });
+    for (int id : device_ids) {
+        auto it = host_floors.find(id);
+        if (it == host_floors.end()) { admitted.push_back(id); continue; }
+        // A GPU-only request with no fit runs its first device alone for
+        // the detailed allocation error.
+        if ((fallback && id == device_ids.front()) || (it->second <= budget && (!minimum || gpus.floors.empty()))) {
+            gpus.admit(id, it->second, k);
+            budget -= std::min(budget, it->second);
+            admitted.push_back(id);
+        } else if (rejected) {
+            rejected->push_back(device_label(id) + ": selected tier needs at least " +
+                std::to_string(it->second) + " host bytes; remaining budget " + std::to_string(budget) +
+                (minimum ? " (--max-host-ram min admits one GPU)" : ""));
+        }
+    }
+    return admitted;
+}
+
 static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 k,
                                        int                 strength,
                                        std::string*        gate_note,
                                        std::vector<std::string>* rejected,
-                                       GpuHostReservations& gpus)
+                                       GpuHostReservations& gpus, bool multiple_rows = true)
 {
     validate_plot_parameters(k, strength);
     std::vector<int> device_ids = opts.device_ids;
@@ -3517,6 +3558,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // else could carry the run — with a single worker there is nothing to fall
     // back to, and the original failure is a better message than "dropped".
     std::map<int, uint64_t> host_floors;
+    std::map<int, HostRamSpillInputs> disk_floor_inputs;
     if (strategy == BatchStrategy::WorkQueue && !device_ids.empty() &&
         (device_ids.size() > 1 || opts.cpu_selected())) {
         auto budget = [&](int id, StreamingTier tier) {
@@ -3533,9 +3575,11 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             auto const chosen = requested ? *requested : pool_fits ? StreamingTier::Plain :
                 automatic_streaming_tier(k, strength, mem.free_bytes);
             auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k, chosen));
-            if (!pool_fits && !opts.has_max_host_ram && !opts.auto_host_ram_spill)
-                pin.budget = UINT64_MAX; // streaming workers cannot spill to reach the floor
-            host_floors[id] = plan_host_ram_spill(pin).resident;
+            bool const allow_disk = opts.has_max_host_ram || opts.auto_host_ram_spill;
+            auto const minimum = plan_host_ram_spill(pin, allow_disk);
+            host_floors[id] = minimum.resident;
+            if (minimum.spilled_bytes && !(opts.has_max_host_ram && !opts.max_host_ram))
+                disk_floor_inputs.emplace(id, pin);
             return std::pair{mem.free_bytes, pool_fits ? pool_bytes : streaming_tier_peak_bytes(k, tier, strength)};
         };
         std::vector<std::string> dropped;
@@ -3547,32 +3591,6 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             throw BatchAdmissionError(msg);
         }
     }
-    if (!host_floors.empty()) {
-        auto const available = host_free_bytes_now();
-        uint64_t budget = available ? *available - std::min<uint64_t>(*available, host_memory_reserve()) : UINT64_MAX;
-        if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
-        bool const minimum = opts.has_max_host_ram && !opts.max_host_ram;
-        std::vector<int> admitted;
-        bool const fallback = !opts.cpu_selected() && std::none_of(device_ids.begin(), device_ids.end(),
-            [&](int id) { return !host_floors.contains(id) || host_floors.at(id) <= budget; });
-        for (int id : device_ids) {
-            auto it = host_floors.find(id);
-            if (it == host_floors.end()) { admitted.push_back(id); continue; }
-            // A GPU-only request with no fit runs its first device alone for
-            // the detailed allocation error.
-            if ((fallback && id == device_ids.front()) || (it->second <= budget && (!minimum || gpus.floors.empty()))) {
-                gpus.admit(id, it->second, k);
-                budget -= std::min(budget, it->second);
-                admitted.push_back(id);
-            } else if (rejected) {
-                rejected->push_back(device_label(id) + ": selected tier needs at least " +
-                    std::to_string(it->second) + " host bytes; remaining budget " + std::to_string(budget) +
-                    (minimum ? " (--max-host-ram min admits one GPU)" : ""));
-            }
-        }
-        device_ids = std::move(admitted);
-    }
-
     // Which CPU nodes are in. `cpu` / `all` take every node the host has, as
     // `gpu` takes every card; `cpu0` names one, as `gpu0` does. An unselected
     // CPU yields an empty list, and everything below is then a no-op.
@@ -3605,9 +3623,65 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // no idea several of them share a socket, because what they share (cores,
     // memory bandwidth) is not something it arbitrates. Resolved per node
     // (auto/max/exact) and RAM-trimmed host-wide.
+    auto const candidates = device_ids;
+    auto const hardware_rejections = rejected ? rejected->size() : 0;
+    auto const node_note = gate_note ? *gate_note : std::string{};
     std::vector<int> node_limits;
-    int const cpu_count =
-        cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, node_limits, gate_note);
+    auto place_workers = [&] {
+        gpus = {};
+        if (rejected) rejected->resize(hardware_rejections);
+        if (gate_note) *gate_note = node_note;
+        device_ids = admit_gpu_host_floors(candidates, host_floors, opts, k, gpus, rejected);
+        node_limits.clear();
+        return cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, node_limits, gate_note);
+    };
+    int cpu_count = place_workers();
+
+    // Multiple workers share both a host budget and one temp directory. Probe
+    // scratch only when a selected plan needs it. A lone GPU checks its own plan.
+    std::map<int, uint64_t> temp_limits;
+    for (auto const& [id, input] : disk_floor_inputs) temp_limits.emplace(id, UINT64_MAX);
+    if (!disk_floor_inputs.empty() && gpus.floors.size() + cpu_count > 1) {
+        auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_count * cpu_worker_peak_bytes(k, strength)));
+        std::vector<int> users;
+        std::vector<SpillSpaceRequest> requests;
+        std::vector<bool> mapped;
+        bool needs_disk = false;
+        for (int id : device_ids) {
+            auto const found = disk_floor_inputs.find(id);
+            if (found == disk_floor_inputs.end() || !shares.contains(id)) continue;
+            auto input = found->second;
+            input.budget = shares.at(id);
+            auto const memory = plan_host_ram_spill(input, /*allow_disk=*/false);
+            bool const required = memory.floor_bytes > input.budget;
+            auto const plan = opts.has_max_host_ram || multiple_rows || required ? plan_host_ram_spill(input) : memory;
+            users.push_back(id);
+            requests.push_back({plan.spilled_bytes, required});
+            mapped.push_back(plan.reclaimable != 0);
+            needs_disk |= required || (gpus.floors.size() > 1 && plan.spilled_bytes);
+        }
+        if (needs_disk) {
+            auto const storage = inspect_spill_directory(std::find(mapped.begin(), mapped.end(), true) != mapped.end());
+            bool const can_map = storage.mapping_error.empty();
+            for (size_t i = 0; i < users.size(); ++i)
+                if (mapped[i] && !can_map) requests[i].bytes = 0;
+            auto const limits = share_spill_space(requests, storage.available);
+            // A GPU that missed initial placement may later replace one whose
+            // scratch is unavailable. Its host floor must be feasible without it.
+            for (auto& [id, limit] : temp_limits) limit = 0;
+            for (size_t i = 0; i < users.size(); ++i) temp_limits.at(users[i]) = limits[i];
+            bool changed = false;
+            for (auto const& [id, input] : disk_floor_inputs) {
+                auto const floor = minimum_host_ram_for_temp_space(input, temp_limits.at(id), can_map);
+                if (floor != host_floors.at(id)) {
+                    host_floors[id] = floor;
+                    changed = true;
+                }
+            }
+            if (changed) cpu_count = place_workers();
+        }
+    }
+    gpus.temp_limits = std::move(temp_limits);
 
     // Round-robin across the selected nodes rather than filling one at a time:
     // the RAM trim is host-wide, so when it cuts the total the survivors should
@@ -3906,7 +3980,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     std::vector<std::string> rejected;
     GpuHostReservations gpus;
     std::vector<int> device_ids =
-        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus);
+        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, entries.size() > 1);
     for (auto const& reason : rejected)
         std::fprintf(stderr, "[batch] device dropped — %s\n", reason.c_str());
     std::string resolved_reason;
@@ -4086,20 +4160,15 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     // Reserve each GPU's selected tier before dividing spare RAM. Equal total
     // shares can starve one tier while its lighter peer has unused headroom.
     auto const cpu_bytes = cpu_workers_placed * cpu_worker_peak_bytes(pool_k, pool_strength);
-    auto const available = host_free_bytes_now();
-    uint64_t budget = available ? *available - std::min<uint64_t>(*available, host_memory_reserve()) : UINT64_MAX;
-    if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
-    budget -= std::min(budget, cpu_bytes);
-    auto remaining = budget;
+    auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_bytes));
     for (size_t i = 0; i < N; ++i) {
-        auto floor = gpus.floors.find(device_ids[i]);
-        if (floor == gpus.floors.end()) continue;
-        uint64_t share = floor->second;
-        if (budget >= gpus.minimum) share += (budget - gpus.minimum) / gpus.floors.size();
-        else if (share > remaining) share = 0;
-        live.workers[i].gpu_host_share = share;
-        remaining -= share;
+        auto it = shares.find(device_ids[i]);
+        if (it != shares.end()) live.workers[i].gpu_host_share = it->second;
+        auto const temp = gpus.temp_limits.find(device_ids[i]);
+        if (temp != gpus.temp_limits.end()) live.workers[i].gpu_temp_share = temp->second;
     }
+    live.gpu_temp_workers = std::max<size_t>(1, std::count_if(device_ids.begin(), device_ids.end(),
+        [&](int id) { return gpus.temp_limits.contains(id); }));
 
     // Adaptive CPU throttle: only when opted in, and only on a mixed GPU+CPU team
     // — it reads GPU rate to gate CPU workers, so it needs both present. The spawn

@@ -224,6 +224,9 @@ int main()
         all_ok = check(pos2gpu::TempFile::dir_problem(temp).empty(),
                        "dir_problem: usable dir reports no problem") && all_ok;
 
+        all_ok = check(pos2gpu::TempFile::dir_problem(temp, true).empty(),
+                       "dir_problem: the writable mapping matches the spill requirement") && all_ok;
+
         std::string const missing =
             pos2gpu::TempFile::dir_problem("/nonexistent-xchplot2-probe");
         all_ok = check(!missing.empty(),
@@ -317,7 +320,19 @@ int main()
         // free_space answers for a real dir, and returns the documented 0 for
         // one that cannot be probed. 0 means "unknown" to callers, so a bogus
         // path must not come back looking like a full disk.
-        std::uint64_t const here = pos2gpu::TempFile::free_space(temp);
+        std::error_code space_error;
+        auto const here = pos2gpu::TempFile::free_space(temp, space_error);
+        all_ok = check(!space_error, "free_space: a successful reading is distinct from an error") && all_ok;
+        (void)pos2gpu::TempFile::free_space("/nonexistent-xchplot2-probe", space_error);
+        all_ok = check(bool(space_error), "free_space: a missing directory has a query error") && all_ok;
+#ifdef __linux__
+        // sysfs commonly reports a genuine zero available to an unprivileged caller.
+        auto const sys_space = std::filesystem::space("/sys", space_error);
+        if (!space_error && sys_space.available == 0) {
+            auto const empty = pos2gpu::TempFile::free_space("/sys", space_error);
+            all_ok = check(!space_error && !empty, "free_space: a known zero remains zero") && all_ok;
+        }
+#endif
         all_ok = check(here > 0, "free_space: reports something for the temp directory")
                  && all_ok;
         std::uint64_t const nowhere =

@@ -3633,7 +3633,7 @@ xchplot2 plot ... --temp-dir /mnt/nvme/xchplot2-spill
 xchplot2 plot ... --max-host-ram 8G
 xchplot2 plot ... --max-host-ram min
 
-# Prefer a clear refusal over a slower plot.
+# Keep automatic plotting in RAM.
 xchplot2 plot ... --no-auto-spill
 ```
 
@@ -3646,8 +3646,17 @@ The diagnostic `--sycl-cpu-test on` runs a device implementation on host
 memory and requires an uncapped test run. Use the native CPU backend for a
 RAM-limited CPU job.
 
-`--no-auto-spill` disables this automatic fallback. An explicit `--max-host-ram`
-budget still applies and can route tables to disk. Use `--auto-spill` to re-enable
+A single pending plot first tries a smaller output ring when host RAM is tight.
+With `--no-auto-spill`, any batch can reduce the ring from three slots to two
+or one to fit in RAM. An explicit `--drain-slots N` keeps that depth. For
+longer batches, automatic disk offload can preserve overlap between plotting
+and writing. If the temp directory is unavailable, the worker uses the largest
+ring that fits in RAM. GPU workers sharing one temp directory divide its available
+space, giving priority to plots that need disk to fit their RAM grant.
+
+A numeric `--max-host-ram` still allows disk spill and caps the reduced ring
+when spill storage is unavailable. `--max-host-ram min` requests all eligible
+tables on disk. Use `--auto-spill` to re-enable
 the fallback after an earlier flag or configuration setting. Replace an exported
 `XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
 or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
