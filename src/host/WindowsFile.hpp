@@ -317,6 +317,8 @@ inline void create_private_directory(std::filesystem::path const& path)
     catch (...) { ::RemoveDirectoryW(native.c_str()); throw; }
 }
 
+inline constexpr DWORD reader_retry_delays[] = {0, 10, 20, 40, 80, 160, 320, 640};
+
 inline void move_private_path(std::filesystem::path const& source, std::filesystem::path const& destination, bool replace)
 {
     if (destination.filename().native().find(L':') != std::wstring::npos)
@@ -347,7 +349,7 @@ inline void move_private_path(std::filesystem::path const& source, std::filesyst
                 // Some providers can replace only after the old reader closes.
                 // Retry ordinary replacement on the same staged file handle.
                 info->ReplaceIfExists = TRUE;
-                for (DWORD delay : {0u, 10u, 20u, 40u, 80u, 160u, 320u, 640u})
+                for (DWORD delay : reader_retry_delays)
                 {
                     if (delay) ::Sleep(delay);
                     renamed = ::SetFileInformationByHandle(file, FileRenameInfo, info, DWORD(buffer.size()));

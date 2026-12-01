@@ -96,11 +96,8 @@ struct Stamp
     auto fields() { return std::tie(device, inode, bytes, mtime, ctime, mtime_ns, ctime_ns); }
     bool operator==(Stamp const&) const = default;
 };
-Stamp stamp(fs::path const& path)
+Stamp stamp(file_io::Stat const& value) noexcept
 {
-    file_io::Stat value{};
-    require(file_io::inspect_link(path.c_str(), &value) == 0 && file_io::is_regular(value.st_mode),
-            "expected regular file: " + file_io::path_text(path));
 #ifdef __APPLE__
     auto const modified = value.st_mtimespec, changed = value.st_ctimespec;
 #else
@@ -108,6 +105,13 @@ Stamp stamp(fs::path const& path)
 #endif
     return {uint64_t(value.st_dev), uint64_t(value.st_ino), uint64_t(value.st_size),
             modified.tv_sec, changed.tv_sec, uint32_t(modified.tv_nsec), uint32_t(changed.tv_nsec)};
+}
+Stamp stamp(fs::path const& path)
+{
+    file_io::Stat value{};
+    require(file_io::inspect_link(path.c_str(), &value) == 0 && file_io::is_regular(value.st_mode),
+            "expected regular file: " + file_io::path_text(path));
+    return stamp(value);
 }
 // A preflight file size is an allocation bound, even if the file grows or is
 // replaced before it is opened. Never follow a changed input to its new EOF.

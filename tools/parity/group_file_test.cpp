@@ -15,6 +15,16 @@ struct File
     ~File() { if (fd >= 0) io::close_file(fd); }
     void close() { int const opened = fd; fd = -1; require(!io::close_file(opened), "cannot close group file fixture"); }
 };
+#ifdef _WIN32
+File hold_without_delete(fs::path const& path, bool writable = false)
+{
+    HANDLE handle = pos2gpu::create_private_file_handle(path, GENERIC_READ | (writable ? GENERIC_WRITE : 0),
+        OPEN_EXISTING, 0, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    int const fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_BINARY | (writable ? _O_RDWR : _O_RDONLY));
+    if (fd < 0) ::CloseHandle(handle);
+    return File(fd);
+}
+#endif
 void same_metadata(io::Stat const& before, io::Stat const& after)
 {
     bool same = true;
@@ -229,8 +239,7 @@ int main(int argc, char** argv) try
         auto const next = directory.path / L"next";
         { File staged(io::open_file(next, flags));
           require(io::write_file(staged.fd, "n", 1) == 1 && !io::flush(staged.fd), "cannot stage a replacement"); }
-        HANDLE held = pos2gpu::create_private_file_handle(occupied, GENERIC_READ, OPEN_EXISTING, 0, FILE_SHARE_READ | FILE_SHARE_WRITE);
-        File reader(::_open_osfhandle(reinterpret_cast<intptr_t>(held), _O_BINARY | _O_RDONLY));
+        auto reader = hold_without_delete(occupied);
         require(io::rename_file(next, occupied) && (errno == EACCES || errno == EBUSY) && fs::file_size(next) == 1 &&
             fs::file_size(occupied) == first.size(), "a non-sharing reader lost its revision or the staged replacement");
         auto closing = std::async(std::launch::async, [&reader] { ::Sleep(80); reader.close(); });
@@ -240,6 +249,32 @@ int main(int argc, char** argv) try
         char value = 0;
         require(!fs::exists(next) && io::read_at(current.fd, &value, 1, 0) == 1 && value == 'n',
             "releasing the reader did not publish the staged revision");
+    }
+    {
+        auto const record = directory.path / L"progress", moved = directory.path / L"previous progress";
+        { File create(io::open_file(record, flags)); }
+        io::Stat saved{};
+        require(!io::inspect_link(record, &saved), "cannot identify the progress record");
+        auto matches = [&](io::Stat const& held) noexcept { return io::same_file(saved, held) && saved.st_size == held.st_size; };
+        auto writer = hold_without_delete(record, true);
+        auto changing = std::async(std::launch::async, [&writer] {
+            ::Sleep(80);
+            require(::_write(writer.fd, "changed", 7) == 7, "cannot change the held record");
+            writer.close();
+        });
+        require(io::unlink_file_if(record, matches) && errno == EAGAIN, "retirement removed a revision changed during the wait");
+        changing.get();
+        fs::rename(record, moved);
+        { File create(io::open_file(record, flags)); }
+        require(io::unlink_file_if(record, matches) && errno == EAGAIN && fs::file_size(record) == 0 && fs::file_size(moved) == 7,
+            "retirement removed a different file at the original name");
+        require(!io::inspect_link(record, &saved), "cannot identify the new progress record");
+        auto reader = hold_without_delete(record);
+        require(io::unlink_file_if(record, matches) && errno == EBUSY && fs::exists(record), "a held progress record was removed");
+        auto closing = std::async(std::launch::async, [&reader] { ::Sleep(80); reader.close(); });
+        require(!io::unlink_file_if(record, matches), "a brief reader stopped retirement of the incorporated revision");
+        closing.get();
+        require(!fs::exists(record) && fs::file_size(moved) == 7, "retirement changed the wrong record");
     }
 #endif
     require(!io::unlink_file(occupied) && !io::unlink_file(published), "native namespace removal failed");

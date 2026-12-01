@@ -509,14 +509,8 @@ template <typename Path> inline int rename_file(Path const& from, Path const& to
     catch (std::system_error const& error) { return failed(DWORD(error.code().value())); }
     catch (std::exception const&) { errno = EACCES; return -1; }
 }
-template <typename Path> inline int remove_path(Path const& path, bool dir)
+inline int dispose_and_close(HANDLE file)
 {
-    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path), dir).c_str(), DELETE | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH | (dir ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
-    if (file == INVALID_HANDLE_VALUE) return failed();
-    Stat value{}; if (inspect_handle(file, &value) || is_directory(value.st_mode) != dir)
-    { int const saved = errno; ::CloseHandle(file); errno = saved ? saved : EINVAL; return -1; }
     struct Disposition { DWORD flags; } disposition{1u | 2u};
     // Keep deletion bound to the inspected handle on every provider.
     BOOL deleted = ::SetFileInformationByHandle(file, FILE_INFO_BY_HANDLE_CLASS(21), &disposition, sizeof(disposition));
@@ -528,6 +522,43 @@ template <typename Path> inline int remove_path(Path const& path, bool dir)
         error = deleted ? ERROR_SUCCESS : ::GetLastError();
     }
     BOOL const closed = ::CloseHandle(file); if (!deleted) return failed(error); return closed ? 0 : failed();
+}
+template <typename Path> inline int remove_path(Path const& path, bool dir)
+{
+    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path), dir).c_str(), DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH | (dir ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
+    if (file == INVALID_HANDLE_VALUE) return failed();
+    Stat value{}; if (inspect_handle(file, &value) || is_directory(value.st_mode) != dir)
+    { int const saved = errno; ::CloseHandle(file); errno = saved ? saved : EINVAL; return -1; }
+    return dispose_and_close(file);
+}
+template <typename Matches> inline int unlink_file_if(fs::path const& path, Matches matches)
+{
+    auto const name = pos2gpu::private_storage_path(path);
+    for (DWORD delay : pos2gpu::reader_retry_delays)
+    {
+        if (delay) ::Sleep(delay);
+        // Wait for a conflicting reader, then exclude writers and renames while
+        // checking the revision and disposing of that same native object.
+        HANDLE file = ::CreateFileW(name.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            DWORD const error = ::GetLastError();
+            if (error == ERROR_SHARING_VIOLATION) continue;
+            return failed(error);
+        }
+        Stat held{};
+        if (inspect_handle(file, &held)) {
+            int const error = errno; ::CloseHandle(file); errno = error; return -1;
+        }
+        static_assert(noexcept(matches(held)));
+        if (!is_regular(held.st_mode) || !matches(held)) {
+            ::CloseHandle(file); errno = EAGAIN; return -1;
+        }
+        return dispose_and_close(file);
+    }
+    return failed(ERROR_SHARING_VIOLATION);
 }
 template <typename Path> inline int unlink_file(Path const& path) { return remove_path(path, false); }
 template <typename Path> inline int remove_directory(Path const& path) { return remove_path(path, true); }
