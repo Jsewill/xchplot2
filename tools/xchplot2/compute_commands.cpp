@@ -419,6 +419,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             }
         }
         output.validate();
+        pool::require_pool_directory(directory);
         bool const broker_selected = std::any_of(settings.begin(), settings.end(), [](auto const& setting) { return setting.first == "--broker"; });
         auto identity = pool::load_pool(directory);
         if (create)

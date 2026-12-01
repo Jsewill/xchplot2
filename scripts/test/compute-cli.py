@@ -39,6 +39,59 @@ def check_lending_admission(worker, idle_only=False):
         assert state == ("paused", "resource-availability") and capacity == active, worker
 
 
+def check_without_account_directory(binary, root):
+    work = root / "no account compute directory"
+    work.mkdir()
+    farm = work / "farm"
+    farm.mkdir()
+    env = dict(os.environ)
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA", "LOCALAPPDATA"):
+        env.pop(key, None)
+
+    def run(*args, code=0, environment=env):
+        result = subprocess.run([str(binary), *map(str, args), "--config", os.devnull],
+                                cwd=work, env=environment, capture_output=True, text=True, encoding="utf-8", timeout=90)
+        assert result.returncode == code, (args[0], result.returncode, result.stderr)
+        return result
+
+    options = [farm, "-k", 18, "--group-members", 1, "--collection", 0, "--max-total-members", 1,
+               "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0, "--destination-temp", "off",
+               "--backend", "cpu", "--max-host-ram", "512M", "--workers", 1, "--window-bytes", "64K",
+               "--checkpoint-bytes", "64K"]
+    for args in ((), ("--compute", "off"), ("--compute-directory", work / "missing")):
+        assert json.loads(run("plan", *options, *args, "--json").stdout)["feasible"]
+    assert json.loads(run("compute", "status", "--json").stdout) == {"configured": False}
+    for action in (("create", "--no-start"), ("join", "--discovery", "off")):
+        assert "--directory" in run("compute", *action, code=1).stderr
+    assert set(work.iterdir()) == {farm}
+    assert "--compute-local off requires a selected plotting pool" in run(
+        "plan", *options, "--compute-local", "off", code=2).stderr
+    run("fill", *options, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--quiet")
+    group, = farm.glob("*.gplot")
+    proof = run("verify", group, "--full", "--trials", 100)
+    matched = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+    assert matched and int(matched[1]) > 0 and set(work.iterdir()) == {farm}
+
+    enrollment = work / "account-enrollment"
+    run("compute", "create", "--directory", enrollment, "--no-start", "--discovery", "off")
+    run("compute", "members", "--directory", enrollment)
+    (enrollment / "profile").write_bytes(b"invalid enrollment")
+    rejected = run("plan", *options, "--compute-directory", enrollment, "--json", code=2)
+    assert "invalid saved pool profile" in rejected.stderr and not rejected.stdout
+    relative = dict(env, XDG_CONFIG_HOME=".config", LOCALAPPDATA=".config", HOME=".")
+    config = work / ".config"
+    trap = config / "xchplot2" / "compute"
+    trap.parent.mkdir(parents=True)
+    enrollment.rename(trap)
+    configured = dict(env, XDG_CONFIG_HOME=str(config))
+    fallback = dict(env, XDG_CONFIG_HOME=".config", LOCALAPPDATA=str(config), HOME=str(work))
+    for active in (configured, fallback):
+        assert "invalid saved pool profile" in run("plan", *options, code=2, environment=active).stderr
+    assert json.loads(run("plan", *options, "--compute", "off", "--json", environment=configured).stdout)["feasible"]
+    assert json.loads(run("plan", *options, "--json", environment=relative).stdout)["feasible"]
+    print("PASS standalone planning and fill without an account configuration directory", flush=True)
+
+
 def check_unselected_seed_scopes(binary, root):
     def produce(command, name, enrollment, *options):
         directory = root / (command + "-" + name)
@@ -333,6 +386,7 @@ def check(binary, root, service_manager=False):
             detailed = run("authority", name, "--help-all").stdout
             assert "--verbose" in common and advanced not in common and advanced in detailed
         assert not status("authority")["configured"]
+        check_without_account_directory(binary, root)
         check_unselected_seed_scopes(binary, root)
         initialized = run("authority", "create", "--no-start", "--name", "authority", "--quiet")
         assert "Created pool" in initialized.stdout and "Plot, fill" not in initialized.stdout

@@ -103,7 +103,9 @@ void request_worker_handoff(PoolIdentity const& primary);
 std::optional<std::filesystem::file_time_type> worker_handoff_stamp(std::filesystem::path const& directory);
 bool worker_selection_current(PoolIdentity const& primary);
 void finish_foreground_worker(PoolIdentity const& primary);
+// An absent account default is an unenrolled machine for read-only discovery.
 std::filesystem::path pool_directory();
+void require_pool_directory(std::filesystem::path const&);
 std::optional<PoolIdentity> load_pool(std::filesystem::path const&);
 PoolIdentity saved_worker_pool(PoolIdentity const& primary);
 PoolIdentity create_pool(std::filesystem::path const&, std::string const& name);

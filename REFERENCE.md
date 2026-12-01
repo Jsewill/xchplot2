@@ -2991,6 +2991,7 @@ and [UFW manual](https://manpages.ubuntu.com/manpages/jammy/man8/ufw.8.html).
 The saved setup is in `$XDG_CONFIG_HOME/xchplot2/compute`, falling back to
 `$HOME/.config/xchplot2/compute`; Windows instead defaults to
 `%LOCALAPPDATA%\xchplot2\compute` when `XDG_CONFIG_HOME` is unset.
+If neither account path is absolute, planning and plotting use local resources by default.
 `compute ... --directory DIR` or plotting's
 `--compute-directory DIR` selects another setup. Pool credentials and
 exported invitations require a location that enforces owner-only access.

@@ -203,6 +203,7 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     std::string const& name, std::string const& purpose, std::string const& selector, bool tui,
     std::stop_token stop, std::function<void(std::string)> const& notice)
 {
+    pool::require_pool_directory(directory);
     auto saved = saved_compute_pools(directory);
     std::string const invitation = purpose == "worker" ? "compute join FILE" : "compute plotting add-pool --invitation FILE";
     auto const invite_only = "this machine requires a private invitation; use " + invitation;
