@@ -77,6 +77,31 @@ int main() try
     File file(io::open_file(target, flags));
     io::Stat initial{}; require(!io::inspect_fd(file.fd, &initial) && io::is_regular(initial.st_mode) && initial.st_nlink == 1,
         "native file identity/type is unavailable");
+#ifdef _WIN32
+    auto const handle = io::handle(file.fd);
+    wchar_t volume[32]{};
+    require(::GetVolumeInformationByHandleW(handle, nullptr, 0, nullptr, nullptr, nullptr, volume, DWORD(std::size(volume))),
+        "cannot identify the test volume");
+    BY_HANDLE_FILE_INFORMATION legacy{};
+    require(::GetFileInformationByHandle(handle, &legacy), "cannot inspect legacy file metadata");
+    FILE_ID_INFO id{};
+    if (std::wstring_view(volume) == L"NTFS") {
+        require(!io::legacy_file_id(handle, legacy, false, id), "NTFS legacy identity is unavailable");
+        uint64_t index = 0;
+        std::memcpy(&index, id.FileId.Identifier, sizeof(index));
+        require(index && index == io::native_inode_low(initial) && id.VolumeSerialNumber == legacy.dwVolumeSerialNumber,
+            "NTFS legacy identity changed the file index or volume");
+        legacy.nFileIndexHigh = legacy.nFileIndexLow = 0;
+        require(io::legacy_file_id(handle, legacy, false, id) == -1 && errno == ENOTSUP,
+            "missing NTFS file index was accepted");
+        File parent(io::open_file(directory.path, io::read_only | io::directory | io::no_follow));
+        require(io::legacy_file_id(io::handle(parent.fd), legacy, true, id) == -1 && errno == ENOTSUP,
+            "a non-root NTFS directory was accepted with a missing file index");
+    } else if (std::wstring_view(volume) == L"ReFS") {
+        require(io::legacy_file_id(handle, legacy, false, id) == -1 && errno == ENOTSUP,
+            "a truncated legacy ReFS identifier was accepted");
+    }
+#endif
     require(!io::lock_file(file.fd, io::lock_exclusive | io::lock_nonblocking), "cannot lock group file");
     {
         File competitor(io::open_file(target, io::read_write | io::no_follow));
