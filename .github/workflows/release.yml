@@ -57,8 +57,59 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
 
 jobs:
+  retag:
+    name: Check an updated release tag
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      retained: ${{ steps.candidate.outputs.retained }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Find the full manual build for a published release
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLAVOR: sycl
+        run: |
+          set -euo pipefail
+          tag=${GITHUB_REF_NAME%-cuda-only}
+          published=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' |
+            jq -s --arg tag "$tag" 'any(.[][]; .tag_name == $tag and .draft == false)')
+          if [[ $published != true ]]; then exit 0; fi
+
+          source=$(git rev-parse "$GITHUB_SHA^{commit}")
+          version=$(sed -n 's/^project([^ ]* VERSION \([^ ]*\) .*/v\1/p' CMakeLists.txt)
+          if [[ $tag != "$version" ]]; then
+            echo "Release tag $tag does not match the CMake project version $version" >&2
+            exit 1
+          fi
+          runs=$(gh api --paginate "repos/{owner}/{repo}/actions/workflows/release.yml/runs?event=workflow_dispatch&status=success&head_sha=$source&per_page=100" |
+            jq -r --arg sha "$source" '.workflow_runs[] | select(.head_sha == $sha and .event == "workflow_dispatch" and
+              .status == "completed" and .conclusion == "success" and .path == ".github/workflows/release.yml") | .id')
+          for run in $runs; do
+            names=$(gh api --paginate "repos/{owner}/{repo}/actions/runs/$run/artifacts?per_page=100" |
+              jq -cs '[.[].artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name]')
+            if jq -e --arg flavor "$FLAVOR" '
+              [("linux", "windows") as $os | ("x86_64", "aarch64") as $arch |
+               "\($os)-\($arch)-\($flavor)", "qualification-\($os)-\($arch)"] - . == []' <<< "$names" > /dev/null; then
+              echo "Using retained release artifacts from manual run $run for $source"
+              echo 'retained=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "Published release $tag requires a successful full manual Binary release run for $source with all package and qualification artifacts" >&2
+          exit 1
+
   changes:
     name: Select release checks
+    needs: retag
+    if: >-
+      !cancelled() && (needs.retag.result == 'skipped' ||
+        (needs.retag.result == 'success' && needs.retag.outputs.retained != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -116,6 +167,7 @@ jobs:
   linux-sycl:
     needs: changes
     if: >-
+      !cancelled() && needs.changes.result == 'success' &&
       needs.changes.outputs.toolchain_only != 'true' && inputs.platform != 'windows' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
        needs.changes.outputs.linux == 'true')
@@ -173,6 +225,7 @@ jobs:
   windows-sycl:
     needs: changes
     if: >-
+      !cancelled() && needs.changes.result == 'success' &&
       inputs.platform != 'linux' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
        needs.changes.outputs.windows == 'true')
@@ -367,7 +420,9 @@ jobs:
           if-no-files-found: error
 
   draft:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: >-
+      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
+      needs.linux-sycl.result == 'success' && needs.windows-sycl.result == 'success'
     needs: [linux-sycl, windows-sycl]
     runs-on: ubuntu-24.04
     timeout-minutes: 15

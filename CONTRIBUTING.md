@@ -161,7 +161,7 @@ on both branches. A change to that pin runs all four archive checks.
 Build workflows select jobs by their inputs.
 Release PRs select Linux and Windows builds separately. Manual dispatch runs
 all checks for the selected workflow, subject to its platform, architecture
-or suite inputs. Scheduled installation checks and tag release builds run
+or suite inputs. Scheduled installation checks and new tag release builds run
 their full matrices.
 CI and installation workflows keep each push run because their job filters
 cover only that push. Their PR and manual runs, and architecture workflow
@@ -578,7 +578,7 @@ makes library paths relative.
 
 PR and manual builds retain workflow artifacts. PRs select platforms by
 their changed inputs. Manual builds can select one platform and host
-architecture. Tag runs build both architectures on each platform.
+architecture. New tag runs build both architectures on each platform.
 Only tag pushes attach archives to a draft release; manual checks against a
 tag retain their archives as workflow artifacts.
 Keep the version in `Cargo.toml`, `Cargo.lock`, and `CMakeLists.txt` identical
@@ -589,6 +589,15 @@ its source revision; both workflows attach their archives to the same
 archives and checksums are present and the extracted archives have been
 qualified on the supported GPUs. Do not rebuild between qualification and
 publication.
+
+To reissue a published version, run the full `Binary release` workflow
+manually at each candidate commit and qualify the retained archives before
+moving either tag. On updates to existing tags for a published release, the
+workflow checks that a successful manual run at the tagged commit still has
+the Linux and Windows packages and their qualification tools for both host
+architectures. It skips rebuilding and attaching files when that check passes.
+Replace the public archives and checksums with the exact qualified files.
+
 The Linux job checks extraction, bundled libraries, offline AMD and Intel
 kernel compilation, the packaged SYCL JIT through `hellosycl`, CPU/SYCL plot
 byte parity, and full proofs in an image without development toolchains.
