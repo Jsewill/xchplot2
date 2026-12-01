@@ -1099,9 +1099,9 @@ bool finish_bench_files(BenchMeasurement& pass, bool keep)
         io::Stat current{};
 #ifdef _WIN32
         pos2gpu::PublishedPlotFile::Handle removal;
-        if (file.published->fat_file && !(keep && file.ready)) {
+        if (file.published->guarded_file && !(keep && file.ready)) {
             // Deny another write or rename while checking and removing this original object.
-            HANDLE guard = ::ReOpenFile(file.published->fat_file.get(), GENERIC_READ | DELETE, FILE_SHARE_READ, 0);
+            HANDLE guard = ::ReOpenFile(file.published->guarded_file.get(), GENERIC_READ | DELETE, FILE_SHARE_READ, 0);
             if (guard == INVALID_HANDLE_VALUE) {
                 auto const error = std::system_category().message(int(::GetLastError()));
                 if (io::inspect_link(file.path, &current, io::FileUse::ordinary) && errno == ENOENT) continue;
@@ -1976,10 +1976,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 if (compute_dir.empty()) {
                     compute_dir = out_dir;
                     compute_label = "compute+cache";
-                    std::fprintf(stderr,
-                        "[bench] No writable RAM filesystem with %.2f GiB free; "
-                        "compute+cache uses %s\n",
-                        static_cast<double>(e2e.result.bytes_written) / kGiBBytes, compute_dir.c_str());
+                    std::cerr << "[bench] The RAM pass needs " << e2e.result.bytes_written
+                              << " bytes of writable RAM-backed storage, so compute+cache uses " << compute_dir << '\n';
                 } else {
 #ifdef _WIN32
                     compute_label = "ramdisk";

@@ -38,6 +38,17 @@ def windows_filesystem(file):
     return name.value
 
 
+def windows_legacy_file_id(file):
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(file.fileno()))
+    file_id = ctypes.create_string_buffer(24)  # FILE_ID_INFO
+    if kernel.GetFileInformationByHandleEx(handle, 18, file_id, len(file_id)):
+        return False
+    assert ctypes.get_last_error() in (1, 50, 87)
+    return True
+
+
 def check_test_interruption(binary, out, cancel_signal):
     destination = out / "diagnostic plot"
     args = [binary, "test", "22", "ab" * 32, "--out", str(destination), "--config", os.devnull]
@@ -385,9 +396,10 @@ def check_bench_interruption(binary, out, cancel_signal):
                         with changed.open("rb") as plot:
                             prefix = plot.read(len(marker))
                             filesystem = windows_filesystem(plot) if os.name == "nt" else ""
-                        if filesystem in ("FAT", "FAT32", "exFAT"):
+                            guarded = filesystem in ("FAT", "FAT32", "exFAT") or (os.name == "nt" and windows_legacy_file_id(plot))
+                        if guarded:
                             # First reproduce a natural equal-length edit with an unchanged FAT timestamp.
-                            if filesystem != "exFAT":
+                            if filesystem in ("FAT", "FAT32"):
                                 control = destination / "timestamp control"
                                 for attempt in range(4):
                                     control.write_bytes(b"original")
