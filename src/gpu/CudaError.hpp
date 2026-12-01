@@ -1,6 +1,6 @@
 // Preserve native status across the host producer and worker recovery boundary.
 #pragma once
-#include <cuda_runtime_api.h>
+#include "gpu/CudaErrorText.hpp"
 #include <stdexcept>
 #include <string>
 
@@ -8,7 +8,7 @@ namespace pos2gpu {
 class CudaError : public std::runtime_error {
 public:
     CudaError(cudaError_t code, std::string const& operation)
-        : std::runtime_error(operation + ": " + cudaGetErrorName(code) + " (" + cudaGetErrorString(code) + ")"), code(code) {}
+        : std::runtime_error(operation + ": " + cuda_error_text(code)), code(code) {}
     cudaError_t code;
 };
 

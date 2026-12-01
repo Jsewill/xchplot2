@@ -99,7 +99,7 @@ CudaDeviceQueryResult list_cuda_devices()
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
     if (err != cudaSuccess) {
-        out.error = cudaGetErrorString(err);
+        out.error = cuda_error_text(err);
         return out;
     }
 
@@ -111,7 +111,7 @@ CudaDeviceQueryResult list_cuda_devices()
             CudaDeviceInfo info{};
             info.id = i;
             info.name = std::string("(cudaGetDeviceProperties failed: ")
-                      + cudaGetErrorString(perr) + ")";
+                      + cuda_error_text(perr) + ")";
             out.devices.push_back(std::move(info));
             continue;
         }

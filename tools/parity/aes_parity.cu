@@ -38,7 +38,7 @@ using pos2gpu::parity::compare;
 #define CHECK(call) do { \
     cudaError_t err = (call); \
     if (err != cudaSuccess) { \
-        std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
+        std::fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, pos2gpu::cuda_error_text(err).c_str()); \
         std::exit(2); \
     } \
 } while (0)

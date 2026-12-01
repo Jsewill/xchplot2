@@ -395,7 +395,7 @@ try
         auto const status = on_device ? cudaMalloc(&storage, bytes) : cudaHostAlloc(&storage, bytes, cudaHostAllocPortable);
         if (status == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
-            throw StageBoundaryAllocation(std::string(name) + " allocation failed: " + cudaGetErrorString(status));
+            throw StageBoundaryAllocation(std::string(name) + " allocation failed: " + cuda_error_text(status));
         }
         check_cuda(status, name);
         ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(storage);

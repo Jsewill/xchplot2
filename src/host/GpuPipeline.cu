@@ -198,7 +198,8 @@ struct StreamingStats {
             // cudaFree does not implicitly wait for cudaMallocAsync pointers.
             // Drain the last default-stream use before retiring these owners.
             auto const status = cudaStreamSynchronize(nullptr);
-            if (status != cudaSuccess) std::fprintf(stderr, "CUDA streaming cleanup wait failed: %s\n", cudaGetErrorString(status));
+            if (status != cudaSuccess) std::fprintf(stderr, "CUDA streaming cleanup wait failed: %s (status %d)\n",
+                cuda_error_description(status), static_cast<int>(status));
         }
         for (auto const& [ptr, allocation] : sizes)
             release_gpu_memory("CUDA streaming device buffer", allocation.bytes, &GpuCleanupCharges::device,
@@ -646,7 +647,8 @@ struct CudaTimingEvents {
         for (auto event : events) if (event) {
             auto const status = cudaEventDestroy(event);
             if (status != cudaSuccess)
-                std::fprintf(stderr, "CUDA timing event cleanup failed: %s\n", cudaGetErrorString(status));
+                std::fprintf(stderr, "CUDA timing event cleanup failed: %s (status %d)\n",
+                    cuda_error_description(status), static_cast<int>(status));
         }
     }
 };

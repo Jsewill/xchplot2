@@ -334,7 +334,8 @@ void GpuBufferPool::release_allocations(bool partial) noexcept
                 [&] { POOL_CHECK(cudaFreeHost(owned)); }, partial);
     }
     auto report = [](cudaError_t error) {
-        if (error != cudaSuccess) std::fprintf(stderr, "CUDA pool handle cleanup failed: %s\n", cudaGetErrorString(error));
+        if (error != cudaSuccess) std::fprintf(stderr, "CUDA pool handle cleanup failed: %s (status %d)\n",
+            cuda_error_description(error), static_cast<int>(error));
     };
     for (auto* handle : {&e_t3_sorted, &e_evacuated, &e_d2h_done})
         if (auto* event = std::exchange(*handle, nullptr)) report(cudaEventDestroy(static_cast<cudaEvent_t>(event)));
