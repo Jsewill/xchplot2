@@ -3266,7 +3266,7 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
         {**template, "id": workload["id"], "plot_count": workload["plot_count"], "format": workload["format"]}
         for workload in catalog["farm_resources"]["workloads"]]
     local_profile.write_text(json.dumps(declared), encoding="utf-8")
-    selectors = ["--replot", inventory, "--harvester", local_profile, *adapter, *options, "--reclaim-before-bytes", 0]
+    selectors = ["--replot", inventory, "--harvester", local_profile, *adapter, *options, "--replot-delete-ahead", "off"]
     excluded = run("plan", parent, *selectors, "--replot-exclude-root", child, code=2)
     assert "no supported PoS1 retirement candidates" in excluded.stderr
     included = json.loads(run("plan", parent, *selectors, "--replot-source-root", child, "--json").stdout)
@@ -3666,10 +3666,12 @@ def check_replot(binary, root, reference=None):
     assert preview["feasible"] and preview["farming_confirmation"] == "directory"
     assert preview["selected_source_files"] == 1 and preview["protected_inventory_entries"] == 2
     assert preview["reclaim_before_bytes"] == catalog["plots"][0]["identity"]["allocated_bytes"]
-    dry = json.loads(run("fill", *direct_args, "--plan-only", "--json").stdout)
+    dry = json.loads(run("fill", *direct_args, "--replot-delete-ahead", "auto", "--plan-only", "--json").stdout)
     assert dry["feasible"] and dry["selected_source_files"] == preview["selected_source_files"]
+    assert dry["reclaim_before_bytes"] == preview["reclaim_before_bytes"]
     direct_setup = json.loads(run("plan", *direct_args, "--save-profile", directory / "direct setup.json", "--json").stdout)
     guided_command = shlex.split(direct_setup["next_command"])[1:]
+    assert guided_command[guided_command.index("--replot-delete-ahead") + 1] == "auto"
     assert "" not in guided_command and "--replot" in guided_command and "--exclude-destination" in guided_command
     guided_command[guided_command.index("--save-plan") + 1] = str(directory / "direct preview.plan")
     guided_preview = json.loads(run(*guided_command, "--json").stdout)
@@ -3680,6 +3682,11 @@ def check_replot(binary, root, reference=None):
     assert prepared.is_file() and prepared.stat().st_mode & 0o077 == 0 and not private_record(direct, "grow-replot.plan").exists()
     assert digest(direct / "legacy.plot") == source_hash and (snapshot(farm), snapshot(excluded)) == (unchanged[0], unchanged[2])
     prepared_hash = digest(prepared)
+    for command in ("plan", "fill"):
+        refused = run(command, *direct_args, "--replot-delete-ahead", "off", code=2)
+        assert "exceeding the requested --replot-delete-ahead off" in refused.stderr
+        assert digest(prepared) == prepared_hash and digest(direct / "legacy.plot") == source_hash
+        assert not private_record(direct, "grow-replot.plan").exists()
     status = json.loads(run("status", direct, "--json").stdout)
     assert status["durable_phase"] == "no-journal-found" and digest(prepared) == prepared_hash
     dotted = str(direct) + "/./.xchplot2/../.xchplot2/./grow-replot.review"
@@ -3761,7 +3768,7 @@ def check_replot(binary, root, reference=None):
     queue_options = [*options, "--max-groups", 5, "--max-total-members", 5]
     queue_plan = json.loads(run("plan", *queue_dirs, "--replot-inventory", queue_inventory,
                                "--harvester", queue_profile_file, *queue_adapter, *queue_options,
-                               "--reclaim-before-bytes", 0, "--save-plan", queue_review, "--json").stdout)
+                               "--replot-delete-ahead", "off", "--save-plan", queue_review, "--json").stdout)
     assert queue_plan["feasible"] and len(queue_plan["batches"]) == 10
     queue_execute = ["fill", "--from-plan", queue_review, *queue_options]
     run(*queue_execute, "--harvester", queue_profile_file, *queue_adapter,
@@ -4031,16 +4038,22 @@ def check_replot(binary, root, reference=None):
     assert snapshot(farm) == guarded, "malformed ordinary reader inputs changed the farm"
     scratch_guarded = snapshot(external_scratch)
     accepted = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", external_file,
-                              *adapter, *external_options, "--reclaim-before-bytes", positive_credit,
+                              *adapter, *external_options, "--replot-delete-ahead", positive_credit,
                               "--save-plan", external_review, "--json").stdout)
     assert accepted["feasible"] and accepted["reclaim_before_bytes"] == positive_credit and snapshot(farm) == guarded
     assert snapshot(external_scratch) == scratch_guarded
-    external_assessment = ["plan", "--from-plan", external_review, "--harvester", external_file,
+    replot_config = directory / "fresh replot defaults.toml"
+    replot_config.write_text("[plan]\nreplot-delete-ahead=1G\n[fill]\nreclaim-before-bytes=0\n", encoding="utf-8")
+    external_assessment = ["plan", "--from-plan", external_review, "--config", replot_config, "--harvester", external_file,
                            *adapter, *external_options, "--json"]
     metadata_directory = farm / ".xchplot2"
     assert not metadata_directory.exists()
     absent_metadata = json.loads(run(*external_assessment).stdout)
     assert absent_metadata["feasible"] and absent_metadata["reclaim_before_bytes"] == positive_credit
+    blocked = run("fill", external_review, "--config", replot_config, "--harvester", external_file,
+                  *adapter, *external_options, code=2)
+    assert "exceeding the requested --replot-delete-ahead off" in blocked.stderr
+    assert not metadata_directory.exists()
     assert absent_metadata["batches"] == accepted["batches"]
     assert snapshot(farm) == guarded and snapshot(external_scratch) == scratch_guarded
     metadata_directory.mkdir(mode=0o700)
@@ -4075,17 +4088,17 @@ def check_replot(binary, root, reference=None):
     invalid_temp.write_text("not a directory", encoding="utf-8")
     bad_temp_review = directory / "invalid temporary.plan"
     invalid = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", temporary_file,
-                             *adapter, *options, "--temp-dir", invalid_temp, "--reclaim-before-bytes", 1,
+                             *adapter, *options, "--temp-dir", invalid_temp, "--replot-delete-ahead", 1,
                              "--json", code=2).stdout)
     assert any("cannot inspect scratch/destination directory" in reason for reason in invalid["infeasibility_reasons"])
     invalid_saved = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", temporary_file, *adapter, *options,
-                                   "--temp-dir", invalid_temp, "--reclaim-before-bytes", 1, "--save-plan", bad_temp_review,
+                                   "--temp-dir", invalid_temp, "--replot-delete-ahead", 1, "--save-plan", bad_temp_review,
                                    "--json", code=2).stdout)
     assert invalid_saved["infeasibility_reasons"] == invalid["infeasibility_reasons"] and not invalid_saved["saved_plan"]
     assert not bad_temp_review.exists() and snapshot(farm) == guarded
     temporary_review = directory / "valid temporary.plan"
     valid = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", temporary_file,
-                           *adapter, *options, "--temp-dir", str(valid_temp) + "/.", "--reclaim-before-bytes", 1,
+                           *adapter, *options, "--temp-dir", str(valid_temp) + "/.", "--replot-delete-ahead", 1,
                            "--save-plan", temporary_review, "--json").stdout)
     assert valid["feasible"] and valid["native_request"]["scratch_resources"] == disks
     assert json.loads(run("plan", temporary_review, "--harvester", temporary_file, *adapter, *options,
@@ -4163,10 +4176,12 @@ def check_replot(binary, root, reference=None):
         assert snapshot(farm) == before, "source selection refusal changed the farm"
     review = json.loads(run("plan", farm, "--replot", inventory_file, "--harvester", profile_file,
                             *adapter, *options, *selection, "--replot-verification", "strict",
-                            "--replot-confirmation", "file", "--reclaim-before-bytes", 0,
+                            "--replot-confirmation", "file", "--replot-delete-ahead", "off",
                             "--save-plan", review_file, "--json").stdout)
     assert review["replot_review"] and review["feasible"] and not review["live_readiness_checked"]
     assert review["reclaim_before_bytes"] == 0 and review["farming_value_preserved"] is None
+    assert "Delete ahead is off" in run("plan", "--metadata-only", review_file).stdout
+    assert "Delete ahead is off" in run("status", review_file).stdout
     assert len(review["sources"]) == len(review["batches"]) == 1 and snapshot(farm) == before
     assert review["inventory_entries"] == len(catalog["plots"]) and review["selected_source_files"] == 1
     assert review["selected_source_allocated_bytes"] == positive_credit
@@ -4870,7 +4885,7 @@ def check_replot(binary, root, reference=None):
     assert observed["plots"][0]["harvester"] == "old-gh" and observed["network"]["target_route"] == "new-chia"
     routed_review = directory / "routed migration.plan"
     reviewed = json.loads(run("plan", routed_farm, "--replot", routed_inventory, "--harvester", routed_file,
-                              *external_options, "--reclaim-before-bytes", observed["plots"][0]["identity"]["allocated_bytes"], "--save-plan", routed_review, "--json").stdout)
+                              *external_options, "--replot-delete-ahead", observed["plots"][0]["identity"]["allocated_bytes"], "--save-plan", routed_review, "--json").stdout)
     assert reviewed["feasible"] and reviewed["reclaim_before_bytes"] > 0
     before = snapshot(routed_farm)
     run("fill", routed_review, *keys, "--harvester", routed_file, *external_options, "--temp-capacity-bytes", 1, code=2)
@@ -4944,7 +4959,7 @@ def check_replot(binary, root, reference=None):
             guarded_inventory = directory / f"source guard {when} {change}.inventory"
             run("plan", "--inventory", guarded_farm, "--harvester", guarded_file, "--save-plan", guarded_inventory, "--json")
             guarded_review = directory / f"source guard {when} {change}.plan"
-            policy = ["--replot-confirmation", "directory", "--reclaim-before-bytes", 0] if change == "replacement" else []
+            policy = ["--replot-confirmation", "directory", "--replot-delete-ahead", "off"] if change == "replacement" else []
             planned = json.loads(run("plan", guarded_farm, "--replot", guarded_inventory, "--harvester", guarded_file,
                                      *options, *policy, "--save-plan", guarded_review, "--json").stdout)
             assert planned["feasible"]
@@ -5071,11 +5086,11 @@ def check_replot(binary, root, reference=None):
     resource_file.write_text(json.dumps(resource_profile), encoding="utf-8")
     before = snapshot(resource_farm)
     refused = json.loads(run("plan", resource_farm, "--replot", resource_inventory, "--harvester", resource_file,
-                            *resource_adapter, *options, "--replot-verification", "strict", "--reclaim-before-bytes", 0, "--json", code=2).stdout)
+                            *resource_adapter, *options, "--replot-verification", "strict", "--replot-delete-ahead", "off", "--json", code=2).stdout)
     assert not refused["feasible"] and any("response-deadline-exceeded" in reason for reason in refused["infeasibility_reasons"])
     refused_file = directory / "infeasible resource review.plan"
     refused_saved = json.loads(run("plan", resource_farm, "--replot", resource_inventory, "--harvester", resource_file,
-                                  *resource_adapter, *options, "--replot-verification", "strict", "--reclaim-before-bytes", 0,
+                                  *resource_adapter, *options, "--replot-verification", "strict", "--replot-delete-ahead", "off",
                                   "--save-plan", refused_file, "--json", code=2).stdout)
     assert refused_saved["infeasibility_reasons"] == refused["infeasibility_reasons"] and not refused_saved["saved_plan"]
     assert not refused_file.exists() and snapshot(resource_farm) == before, "infeasible saved review changed the farm"
@@ -5159,15 +5174,15 @@ def check_replot(binary, root, reference=None):
     structural_review = directory / "structural predelete migration.plan"
     before = snapshot(structural_farm)
     no_credit = json.loads(run("plan", structural_farm, "--replot", structural_inventory, "--harvester", structural_profile_file,
-                              *structural_adapter, *options, "--reclaim-before-bytes", 0, "--json", code=2).stdout)
+                              *structural_adapter, *options, "--replot-delete-ahead", "off", "--json", code=2).stdout)
     assert not no_credit["feasible"] and snapshot(structural_farm) == before
     planned = json.loads(run("plan", structural_farm, "--replot", structural_inventory, "--harvester", structural_profile_file,
-                             *structural_adapter, *options, "--reclaim-before-bytes", structural_credit,
+                             *structural_adapter, *options, "--replot-delete-ahead", structural_credit,
                              "--save-plan", structural_review, "--json").stdout)
     assert planned["feasible"] and planned["verification_policy"]["mode"] == "structural"
     assert not planned["batches"][0]["full_proof_required"] and snapshot(structural_farm) == before
     strict_without_grant = json.loads(run("plan", structural_farm, "--replot", structural_inventory, "--harvester", structural_profile_file,
-                                          *structural_adapter, *options, "--reclaim-before-bytes", structural_credit,
+                                          *structural_adapter, *options, "--replot-delete-ahead", structural_credit,
                                           "--replot-verification", "strict", "--json", code=2).stdout)
     assert not strict_without_grant["feasible"] and snapshot(structural_farm) == before
     run("fill", structural_review, "--harvester", structural_profile_file, *structural_adapter, *options, *keys,
@@ -5332,6 +5347,7 @@ def check_replot(binary, root, reference=None):
                                   *compute_adapter, *compute_options, "--reclaim-before-bytes", compute_credit,
                                   "--save-profile", saved_compute_file, "--json").stdout)
     continued = shlex.split(compute_setup["next_command"])[1:]
+    assert continued[continued.index("--replot-delete-ahead") + 1] == str(compute_credit)
     continued[continued.index("--save-plan") + 1] = str(compute_review)
     cpu_node = available_cpu_node(run("devices").stdout)
     conflict = run(*continued, "--devices", cpu_node, "--compute-local", "off", "--json", code=2)
@@ -5357,7 +5373,7 @@ def check_replot(binary, root, reference=None):
     assert snapshot(compute_farm) == before and not private_record(compute_farm, "grow-replot.plan").exists(), "bad local offer claimed a source before executor admission"
     execute = shlex.split(reviewed_compute["next_command"])[1:]
     assert execute[execute.index("--devices") + 1] == cpu_node
-    assert "--reclaim-before-bytes" not in execute, "execution command repeated a saved review selection"
+    assert "--replot-delete-ahead" not in execute and "--reclaim-before-bytes" not in execute
     run(*execute, *keys, point="replot-local-bindings-durable", code=86)
     assert not private_record(compute_farm, "grow-replot.plan").exists()
     replot_artifacts(compute_farm, reviewed_compute["job_id"]).joinpath("local-bindings").unlink()

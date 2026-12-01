@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host/GroupPlotter.hpp"
+#include "size_options.hpp"
 #include <filesystem>
 #include <optional>
 
@@ -35,6 +36,19 @@ inline unsigned group_option_values(std::string_view option)
 inline bool group_path_list_option(std::string_view option)
 {
     return option == "--temp-dirs" || option == "--exclude-destination" || option == "--farm-config";
+}
+inline bool replot_delete_ahead_option(std::string_view option)
+{
+    return option == "--replot-delete-ahead" || option == "--reclaim-before-bytes";
+}
+inline std::optional<uint64_t> replot_delete_ahead_limit(std::string const& option, std::string const& value)
+{
+    if (option == "--reclaim-before-bytes") return compute_byte_size(value, option);
+    if (value == "auto") return {};
+    if (value == "off") return 0;
+    uint64_t bytes = 0;
+    if (!parse_byte_size(value, bytes)) throw std::invalid_argument(option + " requires auto, off or a size such as 8G");
+    return bytes;
 }
 struct FarmOptionScope
 {
@@ -104,9 +118,11 @@ struct FarmOptionScope
         return nullptr;
     }
 };
-GroupOptions parse_group_options(int argc, char** argv, std::string_view command = {});
+GroupOptions parse_group_options(int argc, char** argv, std::string_view command = {},
+    std::optional<uint64_t> configured_delete_ahead = {});
 GroupOptions group_batch_options(BatchOptions const&, std::vector<std::string> const&);
-int run_group_command(std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started);
+int run_group_command(std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started,
+    std::optional<uint64_t> configured_delete_ahead);
 int run_compute_broker(int argc, char** argv);
 int run_compute_worker(int argc, char** argv);
 int run_compute_pool_command(int argc, char** argv);

@@ -11616,7 +11616,9 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
     for (auto const& path : args.temporary) command.insert(command.end(), {"--temp-dir", file_io::path_text(path)});
     if (fresh)
     {
-        if (args.reclaim_before_set) command.insert(command.end(), {"--reclaim-before-bytes", std::to_string(args.reclaim_before_bytes)});
+        std::string delete_ahead = "auto";
+        if (auto bytes = args.replot_delete_ahead_bytes) delete_ahead = *bytes ? std::to_string(*bytes) : "off";
+        command.insert(command.end(), {"--replot-delete-ahead", delete_ahead});
         limit("--replot-max-source-files", args.replot_max_source_files, 0); limit("--replot-max-source-bytes", args.replot_max_source_bytes, 0);
         for (auto const& value : args.farming_resource_settings) command.insert(command.end(), {"--resource-setting", value});
         for (auto const& path : args.replot_source_roots) command.insert(command.end(), {"--replot-source-root", file_io::path_text(path)});
@@ -12679,7 +12681,8 @@ ReplotInputs make_replot_review(Arguments const& args)
         state.config.strength <= result.inventory.network.max_strength, "requested replacement parameters differ from the observed network projection");
     state.fingerprint = state.seed = std::string(64, '0'); state.farmer = std::string(96, '0'); state.pool = std::string(64, '0');
     std::array<uint8_t, 32> nonce{}; pos2gpu::read_random_bytes(nonce.data(), nonce.size()); state.job_id = group_tools::hex(nonce);
-    set_farming_state_profile(state, farming_profile(args, state.config)); review.reclaim_before_bytes = args.reclaim_before_bytes;
+    set_farming_state_profile(state, farming_profile(args, state.config));
+    review.reclaim_before_bytes = args.replot_delete_ahead_bytes.value_or(0);
     review.memory_limit_bytes = args.max_ram;
     std::vector<fs::path> directories{args.target}; directories.insert(directories.end(), args.destinations.begin(), args.destinations.end());
     require(directories.size() <= limits.max_roots, "too many migration destinations");
@@ -12736,9 +12739,8 @@ ReplotInputs make_replot_review(Arguments const& args)
     candidates = limit_replot_sources(args, result.inventory, rank_replot_sources(result.resources, result.inventory, candidates, ranking_grant,
         args.replot_max_source_files ? args.replot_max_source_files : uint64_t(replot_maximum_batch_sources), args.replot_max_source_bytes));
     require(!candidates.empty(), "replot source limits do not select any whole eligible old files");
-    // Selecting --replot authorizes the existing bounded, whole-file bootstrap
-    // selector. An explicit zero retains replacement-first operation.
-    if (!args.reclaim_before_set) for (auto index : candidates)
+    // Auto considers all selected sources during mapping, then bounds the allowance by the mapped batches.
+    if (!args.replot_delete_ahead_bytes) for (auto index : candidates)
         review.reclaim_before_bytes = sum(review.reclaim_before_bytes, result.inventory.plots.at(size_t(index)).identity.allocated_bytes);
     for (auto index : candidates)
     {
@@ -12874,7 +12876,7 @@ ReplotInputs make_replot_review(Arguments const& args)
     require(sum(result.memory_bytes, resource_memory) < args.max_ram / 2, "resource-aware source mapping exceeds --max-host-ram");
     map_replot_sources(review, result.inventory, candidates, args.max_ram / 2 - result.memory_bytes - resource_memory,
         resource_capacity, &result.mapping_search_exhausted);
-    if (!args.reclaim_before_set)
+    if (!args.replot_delete_ahead_bytes)
     {
         std::array<uint64_t, replot_pending_output_limit> outstanding{};
         for (auto const& batch : review.batches)
@@ -13557,6 +13559,18 @@ Arguments replot_review_options(Arguments const& supplied, group_grow::ReplotRev
     }
     return args;
 }
+void print_replot_delete_ahead(uint64_t limit, std::optional<uint64_t> outstanding = {})
+{
+    if (!limit && !outstanding.value_or(0))
+    {
+        std::cout << "Delete ahead is off. Each old plot stays until its replacement is ready.\n";
+        return;
+    }
+    std::cout << "Delete ahead ";
+    if (outstanding) std::cout << "uses " << *outstanding << " of ";
+    else std::cout << "allows up to ";
+    std::cout << limit << " allocated bytes for old plots committed to deletion while their replacements are pending.\n";
+}
 int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -13702,8 +13716,9 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
         std::cout << "Replot review: " << (successor ? "saved successor metadata only" : metadata ? "saved metadata only" : assessment.feasible ? "conditionally feasible" : "infeasible")
             << "; " << review.sources.size() << " selected old files mapped to " << review.batches.size() << " planned replacement files.\n"
             << "Selected old files: " << review.sources.size() << ", " << selected_bytes << " allocated bytes. Protected/unselected inventory: "
-            << protected_entries << " entries, " << protected_bytes << " allocated bytes (aliases counted once).\n"
-            << "Early-deletion limit: " << review.reclaim_before_bytes << " allocated bytes awaiting ready replacements. Farming/reward value change: unknown.\n"
+            << protected_entries << " entries, " << protected_bytes << " allocated bytes (aliases counted once).\n";
+        print_replot_delete_ahead(review.reclaim_before_bytes);
+        std::cout << "Farming/reward value change: unknown.\n"
             << "No live farming readiness is implied. Physical release requires fresh free-space probes.\n";
         if (replot_resources(inputs).adaptive)
             std::cout << "Automatic limits: reserve farming headroom and pause on unavailable farming health or resource pressure. "
@@ -21128,10 +21143,9 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 << "Selected policy: " << policy_binding << ".\n"
                 << "Farming confirmation: " << (review.directory_confirmation ? "once per directory" : "every replacement file") << ".\n"
                 << "Verification policy: " << replot_verification_name(replot_verification(inputs).mode)
-                << "; completed groups with a validated full proof: " << (!saved.present || !saved.state.batch || receipts_verified ? std::to_string(completed_proof_groups) : "unknown") << ".\n"
-                << "Early-deletion allowance used: " << debt << " / " << review.reclaim_before_bytes
-                << " allocated bytes (including pending committed removals) awaiting ready replacements.\n"
-                << "Current filesystem observations are separate from saved history. "
+                << "; completed groups with a validated full proof: " << (!saved.present || !saved.state.batch || receipts_verified ? std::to_string(completed_proof_groups) : "unknown") << ".\n";
+            print_replot_delete_ahead(review.reclaim_before_bytes, debt);
+            std::cout << "Current filesystem observations are separate from saved history. "
                 << (args.status_live ? "Live prerequisite observations are bounded; execution still rechecks protected actions.\n" :
                     "Live service health and current compute admission have not been queried; use --live for bounded diagnostics.\n");
             if (reconcile) std::cout << "Journal replica publication is pending; resume reconciles the saved revision before new work.\n";
@@ -26062,6 +26076,10 @@ int run(Arguments const& supplied)
         if (args.local_compute || !args.local_devices.empty()) pos2gpu::configure_group_compute(args);
 #endif
         auto migration = load_replot_review(args);
+        if (auto cap = args.replot_delete_ahead_bytes; cap && migration.review.reclaim_before_bytes > *cap)
+            throw std::runtime_error("the saved job permits " + std::to_string(migration.review.reclaim_before_bytes) +
+                " allocated bytes of early deletion, exceeding the requested --replot-delete-ahead " +
+                (*cap ? std::to_string(*cap) : "off") + ". Inspect the saved policy with xchplot2 status");
 #if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
         if (!args.farm_action.empty())
         {

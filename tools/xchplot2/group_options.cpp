@@ -383,12 +383,14 @@ void pos2gpu::configure_group_reader_options(GroupOptions& result, bool migratio
     else { auto checked = result; configure_group_compute(checked); }
     result.deferred_reader_selection = false;
 }
-pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::string_view command)
+pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::string_view command,
+    std::optional<uint64_t> configured_delete_ahead)
 {
     FarmOptionScope scope(command);
     bool const action = scope.action;
     require(argc > 1 || command == "plan" || command == "status" || action, "destination required; use --help");
     GroupOptions result;
+    result.replot_delete_ahead_bytes = configured_delete_ahead;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     result.backend = "auto";
 #endif
@@ -572,8 +574,11 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--farm-adapter") { result.farm_adapter = value; result.farm_adapter_set = true; }
             else if (key == "--farm-adapter-timeout-ms")
             { result.farm_adapter_timeout_ms = number(value.c_str(), argv[i - 1]); result.farm_adapter_timeout_set = true; }
-            else if (key == "--reclaim-before-bytes")
-            { result.reclaim_before_bytes = number(value.c_str(), argv[i - 1]); result.reclaim_before_set = true; }
+            else if (replot_delete_ahead_option(key))
+            {
+                require(result.replot, key + " belongs in a fresh --replot job");
+                result.replot_delete_ahead_bytes = replot_delete_ahead_limit(key, value);
+            }
             else if (key == "--replot-source-root" || key == "--replot-exclude-root")
             {
                 require(!value.empty(), "empty replot source root selector");
@@ -835,7 +840,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(!result.replot || (farm_command &&
         result.from_plan.empty() && result.manifest.empty() && !result.resume && !result.extend && result.relocations.empty() && !result.allow_missing),
         "--replot requires plan or fill without an existing job selector");
-    require(!result.reclaim_before_set || result.replot, "--reclaim-before-bytes belongs in a fresh --replot job");
     require((result.replot_source_roots.empty() && result.replot_exclude_roots.empty() &&
         !result.replot_max_source_files && !result.replot_max_source_bytes) || result.replot,
         "replot source selection belongs in a fresh --replot review");

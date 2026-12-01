@@ -1432,6 +1432,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         return 1;
     }
     std::vector<std::string> config_tokens;
+    std::optional<uint64_t> configured_delete_ahead;
     if (!config_path.empty()) {
         std::map<std::string, std::vector<pos2gpu::config_detail::Argument>> configured;
         try {
@@ -1441,9 +1442,15 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     throw std::invalid_argument(config_path + ": unknown configuration section [" + section +
                         "]; use [defaults] or a command section such as [fill]");
             auto read_section = [&](std::string const& section) {
+                bool delete_ahead_seen = false;
                 for (auto const& [key, value] : cfg.section_view(section)) {
                     try {
-                        configured[section].push_back(pos2gpu::config_detail::argument(cfg, section, key, value));
+                        auto argument = pos2gpu::config_detail::argument(cfg, section, key, value);
+                        if (pos2gpu::replot_delete_ahead_option(argument.flag)) {
+                            if (delete_ahead_seen) throw std::invalid_argument("set replot-delete-ahead only once per section");
+                            delete_ahead_seen = true;
+                        }
+                        configured[section].push_back(std::move(argument));
                     } catch (std::exception const& error) {
                         throw std::invalid_argument(config_path + ": " + (section.empty() ? "top-level" : "[" + section + "]") +
                             " " + key + ": " + error.what());
@@ -1517,6 +1524,13 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         for (auto const& section : sections) {
             for (auto const& argument : configured[section]) {
                 if (pool_command && section != selector_section && pool_selector(argument)) continue;
+                if (pos2gpu::replot_delete_ahead_option(argument.flag)) {
+                    // A configured cap also protects existing jobs reached through a plan file or a destination.
+                    if (farm_scope && (expanded[1] == "plan" || expanded[1] == "fill") &&
+                        !farm_scope->inspection() && !farm_scope->status)
+                        configured_delete_ahead = pos2gpu::replot_delete_ahead_limit(argument.flag, *argument.value);
+                    continue;
+                }
                 if (farm_scope) {
                     if (auto mode = farm_scope->configured_mode(argument.flag)) {
                         if (explicit_farm_mode || !*mode) continue;
@@ -1554,7 +1568,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         if (!group_commands_available()) return 1;
 #ifdef XCHPLOT2_GROUP_COMMANDS
         try {
-            return pos2gpu::run_group_command(mode, group_arguments({expanded.begin() + 2, expanded.end()}), command_started);
+            return pos2gpu::run_group_command(mode, group_arguments({expanded.begin() + 2, expanded.end()}), command_started,
+                configured_delete_ahead);
         } catch (std::exception const& error) {
             std::cerr << '[' << mode << "] " << error.what() << '\n'; return 1;
         }
@@ -3025,7 +3040,7 @@ _xchplot2() {
     case "${prev}" in
         --tier)            COMPREPLY=( $(compgen -W "${tiers}" -- "$cur") ); return 0 ;;
         -d|--devices)      COMPREPLY=( $(compgen -W "${devices_tokens}" -- "$cur") ); return 0 ;;
-        --compute)         COMPREPLY=( $(compgen -W "auto off" -- "$cur") ); return 0 ;;
+        --compute|--replot-delete-ahead) COMPREPLY=( $(compgen -W "auto off" -- "$cur") ); return 0 ;;
         --compute-output) COMPREPLY=( $(compgen -W "auto packed encoded" -- "$cur") ); return 0 ;;
         --compute-writers) COMPREPLY=( $(compgen -W "auto" -- "$cur") ); return 0 ;;
         --compute-local|--discovery|--pairing|--io-overlap|--cache-release) COMPREPLY=( $(compgen -W "on off" -- "$cur") ); return 0 ;;
@@ -3071,7 +3086,7 @@ _xchplot2() {
         return 0
     fi
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy --sycl-cpu-test --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --reclaim-before-bytes --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy --sycl-cpu-test --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
         return 0
     fi
     if [[ "${COMP_WORDS[1]}" == plan || "${COMP_WORDS[1]}" == fill || "${COMP_WORDS[1]}" == status || "${COMP_WORDS[1]}" == pause || "${COMP_WORDS[1]}" == drain || "${COMP_WORDS[1]}" == resume || "${COMP_WORDS[1]}" == retire ]]; then
@@ -3203,7 +3218,7 @@ _xchplot2() {
         '--replot-max-source-bytes[Maximum selected allocated old-file bytes]:size:' \
         '--farm-adapter[Installed native farm adapter]:adapter:(chia gigahorse drchia)' \
         '--farm-adapter-timeout-ms[Inventory or migration adapter operation deadline]:milliseconds:' \
-        '--reclaim-before-bytes[Allocated-byte limit for early deletion before replacements are ready]:size:' \
+        '--replot-delete-ahead[Delete old plots ahead of ready replacements]:auto, off or size:(auto off)' \
         '--no-assess-jobs[Restore ordinary plan mode]' \
         '--calibrate[Measure explicitly supplied plot files]' \
         '--no-calibrate[Disable reader calibration]' \
@@ -3438,7 +3453,7 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-source
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-exclude-root -r -a '(__fish_complete_directories)' -d 'Exact inventory root to protect'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-max-source-files -r -d 'Maximum selected old files'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-max-source-bytes -r -d 'Maximum selected allocated old-file bytes'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l reclaim-before-bytes -r -d 'Allocated-byte limit for early deletion before replacements are ready'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-delete-ahead -x -a 'auto off' -d 'Delete old plots ahead of ready replacements (auto, off or size)'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l save-plan -r -F -d 'Save a plan without private plot keys'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -s F -l from-plan -r -F -d 'Use a saved plan'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l save-profile -r -F -d 'Export reusable harvester or migration setup'

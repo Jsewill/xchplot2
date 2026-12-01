@@ -429,11 +429,12 @@ int main(int argc, char** argv)
         auto const [code, script] = capture({"completions", shell, "--config", config.string()});
         assert(code == 0 && script.find("verify") != std::string::npos);
         for (auto const* option : {"save-plan", "from-plan", "save-profile", "harvester", "help-all",
-                "version",
+                "version", "replot-delete-ahead",
                 "discover-drives", "mounts-under", "leave-free", "headroom-bytes", "watch", "inspect", "destination", "retire",
                 "policy-only", "alternative", "upgrade-job"})
             assert(script.find(option) != std::string::npos);
         assert(script.find("farming-detect-local") == std::string::npos && script.find("farming-profile") == std::string::npos);
+        assert(script.find("reclaim-before-bytes") == std::string::npos);
         if (std::string(shell) == "zsh") {
             assert(script.find("'2:plot file:_files'") != std::string::npos);
             assert(script.find("'--trials[Random challenges]:count:'") != std::string::npos);
@@ -1077,6 +1078,8 @@ int main(int argc, char** argv)
     auto const [fill_all_code, fill_all] = capture({"fill", "--config", config.string(), "--help-all"});
     assert(fill_all_code == 0 && fill_all.find("--paths-from") != std::string::npos && fill_all.size() > fill_help.size());
     assert(fill_help.find("--collection") != std::string::npos && fill_all.find("--collection") != std::string::npos);
+    assert(fill_help.find("--replot-delete-ahead auto|off|SIZE") != std::string::npos &&
+        fill_all.find("--replot-delete-ahead auto|off|SIZE") != std::string::npos);
     auto const [grow_help_code, grow_help] = capture({"grow", "--config", config.string(), "--help"});
     assert(grow_help_code == 0 && grow_help.find("always enabled") != std::string::npos);
     assert(grow_help.find("--paths-from") == std::string::npos && grow_help.find("--manifest") == std::string::npos);
@@ -1149,7 +1152,35 @@ int main(int argc, char** argv)
     assert(last_group_options.farm_configs == last_group_options.temporary &&
         last_group_options.excluded_destinations == last_group_options.temporary);
     assert(last_group_options.destination_temp == "off" && !last_group_options.destination_temp_set);
-    assert(last_group_options.replot_confirmation == "directory" && last_group_options.reclaim_before_set && !last_group_options.reclaim_before_bytes);
+    assert(last_group_options.replot_confirmation == "directory" && last_group_options.replot_delete_ahead_bytes == 0);
+    {
+        auto const policy_config = dir / "replot policy.toml";
+        put(policy_config, "[plan]\nreclaim-before-bytes=0\n");
+        assert(cli({"plan", dir.string(), "--replot", "--config", policy_config.string()}) == 0);
+        assert(last_group_options.replot_delete_ahead_bytes == 0);
+        assert(cli({"plan", dir.string(), "--config", policy_config.string(), "--replot-delete-ahead", "auto", "--replot"}) == 0);
+        assert(!last_group_options.replot_delete_ahead_bytes);
+        put(policy_config, "[fill]\nreplot-delete-ahead=off\n");
+        assert(cli({"fill", dir.string(), "--replot", "--config", policy_config.string()}) == 0);
+        assert(last_group_options.replot_delete_ahead_bytes == 0);
+        assert(cli({"fill", dir.string(), "--config", policy_config.string(), "--plan-only"}) == 0);
+        assert(!last_group_options.replot);
+        for (auto spelling : {"--replot-delete-ahead", "--reclaim-before-bytes"}) {
+            assert(cli({"fill", dir.string(), "--replot", "--config", policy_config.string(), spelling, "1.5GiB"}) == 0);
+            assert(last_group_options.replot_delete_ahead_bytes == (1536ULL << 20));
+            assert(cli({"fill", dir.string(), "--replot", "--config", policy_config.string(), spelling, "0"}) == 0);
+            assert(last_group_options.replot_delete_ahead_bytes == 0);
+        }
+        assert(cli({"plan", dir.string(), "--config", policy_config.string(), "--replot-delete-ahead", "auto"}) != 0);
+        for (auto invalid : {"on", "-1", "18446744073709551616"}) {
+            assert(cli({"plan", dir.string(), "--replot", "--config", policy_config.string(), "--replot-delete-ahead", invalid}) != 0);
+        }
+        assert(cli({"plan", dir.string(), "--replot", "--config", policy_config.string(), "--reclaim-before-bytes", "off"}) != 0);
+        put(policy_config, "[fill]\nreplot-delete-ahead=on\n");
+        assert(cli({"fill", dir.string(), "--replot", "--config", policy_config.string()}) != 0);
+        put(policy_config, "[fill]\nreclaim-before-bytes=0\nreplot-delete-ahead=auto\n");
+        assert(cli({"fill", dir.string(), "--replot", "--config", policy_config.string()}) != 0);
+    }
     {
         put(dir / "automatic.gplot", "existing group fixture");
         for (auto const* command : {"plan", "fill", "grow", "plot"})
