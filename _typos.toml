@@ -17,6 +17,20 @@ hge = "hge"
 Collet = "Collet"
 # POSIX / Windows CRT file-open mode.
 WRONLY = "WRONLY"
-# C++20 trailing-bit count and POSIX ancillary message length.
-countr = "countr"
-controllen = "controllen"
+
+[default.extend-identifiers]
+# The Windows SDK spells this filename error with a single E.
+ERROR_FILENAME_EXCED_RANGE = "ERROR_FILENAME_EXCED_RANGE"
+# C++20 trailing-bit counts and the POSIX ancillary message length.
+countr_one = "countr_one"
+countr_zero = "countr_zero"
+msg_controllen = "msg_controllen"
+
+[type.parity-input]
+extend-glob = ["cli_host_test.cpp", "group_inventory_test.cpp", "group_harvester_profile_test.cpp"]
+extend-ignore-re = [
+    # Deliberately invalid section and case-folded French filenames.
+    'compute\.jion\b', '[Gg]roupe-[Éé]',
+    # Escaped Latin-1 and UTF-8 encodings of the final letter in café.
+    'caf\\+x(?:E9|c3\\xa9)',
+]
