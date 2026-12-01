@@ -39,6 +39,24 @@ def check_lending_admission(worker, idle_only=False):
         assert state == ("paused", "resource-availability") and capacity == active, worker
 
 
+def observe_worker(run, name, address, *options, ready=None):
+    result = run(name, "status", "--worker", address, *options, "--json", "--timeout-ms", 2000, code=(0, 1))
+    assert result.stdout.strip(), (result.returncode, result.stderr)
+    report = json.loads(result.stdout)
+    assert report["configured"] is True and not report["brokers"], report
+    if result.returncode == 1:
+        # A worker can be listening before its first authenticated status request completes.
+        assert not report["workers"] and len(report["errors"]) == 1, report
+        error = report["errors"][0]
+        assert error["role"] == "worker" and error["endpoint"] == address and error["message"] in (
+            "cannot connect to network endpoint", "network operation timed out", "status time budget exhausted"), report
+        return None
+    assert not report["errors"] and len(report["workers"]) == 1, report
+    worker = report["workers"][0]
+    assert worker["authenticated"] is True and worker["endpoint"] == address, worker
+    return worker if ready is None or worker[ready] else None
+
+
 def check_without_account_directory(binary, root):
     work = root / "no account compute directory"
     work.mkdir()
@@ -199,7 +217,8 @@ def check(binary, root, service_manager=False):
         result = subprocess.run(command(name, *args, config=config), capture_output=True, text=True, encoding="utf-8", timeout=30, env=env)
         sequence += 1
         (root / f"{sequence:03d}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
-        assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
+        expected = (code,) if isinstance(code, int) else code
+        assert result.returncode in expected, (args, result.returncode, result.stdout, result.stderr)
         assert "PRIVATE KEY" not in result.stdout + result.stderr
         return result
 
@@ -690,7 +709,7 @@ def check(binary, root, service_manager=False):
         run("authority", "configure", "--broker-policy", "open")
         print("PASS open defaults and all broker/join policy combinations on a running broker", flush=True)
         until(lambda: "accepting plotting work." in worker.log.read_text(encoding="utf-8"))
-        primary_worker = until(lambda: next(iter(status("owner", "--worker", worker_address)["workers"]), None))
+        primary_worker = until(lambda: observe_worker(run, "owner", worker_address))
         worker_node = primary_worker["node_id"]
         assert primary_worker["broker_limit"] == 32
         common = run("owner", "status", "--worker", worker_address).stdout
@@ -821,14 +840,7 @@ def check(binary, root, service_manager=False):
                             assert picker.poll() is None, picker.returncode
                             if not (directories["picker"] / "profile").exists():
                                 return None
-                            # Enrollment publishes the profile before the foreground listener starts.
-                            try:
-                                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                                    pass
-                            except ConnectionRefusedError:
-                                return None
-                            snapshot = status("picker", "--worker", f"127.0.0.1:{port}")
-                            return snapshot if snapshot["workers"] and snapshot["workers"][0]["healthy_brokers"] else None
+                            return observe_worker(run, "picker", f"127.0.0.1:{port}", ready="healthy_brokers")
                         assert until(selected_worker)["pool_id"] == target
                 finally:
                     if picker.poll() is None:
@@ -1217,7 +1229,7 @@ def check(binary, root, service_manager=False):
                            "--listen", lender_address, "--advertise", lender_address, "--offer-cpus", 1,
                            "--offer-backend", "cpu", "--offer-ram", "256M", "--max-frame-bytes", "4K",
                            "--max-task-bytes", "16M", "--discovery", "off", port=lender_port)
-            until(lambda: status("capped-fallback", "--worker", lender_address)["workers"][0]["healthy_brokers"])
+            until(lambda: observe_worker(run, "capped-fallback", lender_address, ready="healthy_brokers"))
             return lender
 
         def start_fill(folder, owner, members, remote_only, selection, *extra):
@@ -1280,7 +1292,7 @@ def check(binary, root, service_manager=False):
             if active:
                 borrowed = start_fill("embedded-borrower", "capped-fallback", 1, True, ("--devices", "cpu"),
                                       "-k", 20, "--compute-broker", capped_address)
-                until(lambda: status("capped-fallback", "--pool", capped_id, "--worker", embedded_address)["workers"][0]["accepted_tasks"])
+                until(lambda: observe_worker(run, "capped-fallback", embedded_address, "--pool", capped_id, ready="accepted_tasks"))
             lender = lend_to_second()
             assert not embedded_worker()
             if active:
@@ -1587,13 +1599,13 @@ def check(binary, root, service_manager=False):
         run("worker", "renew-import", replacement)
         worker.stop()
         worker = start("worker", *worker_args, root / "worker.invite", port=worker_port)
-        renewed = until(lambda: (value if (value := status("worker", "--worker", worker_address))["workers"] else None))
-        assert renewed["workers"][0]["node_id"] == worker_node
-        assert renewed["workers"][0]["identity"] != before
+        renewed = until(lambda: observe_worker(run, "worker", worker_address))
+        assert renewed["node_id"] == worker_node
+        assert renewed["identity"] != before
         # Repeating the same foreground selection keeps the original worker instance.
         result = run("worker", *worker_args, root / "worker.invite")
         assert "Already lending" in result.stdout and worker.process.poll() is None, result
-        assert status("worker", "--worker", worker_address)["workers"][0]["instance"] == renewed["workers"][0]["instance"]
+        assert status("worker", "--worker", worker_address)["workers"][0]["instance"] == renewed["instance"]
         run("authority", "revoke", worker_node)
         policy = root / "policy"
         run("authority", "policy-export", policy)
