@@ -1421,7 +1421,8 @@ struct BrokerServer::Impl
                 if (!job.observed) pending_delivery[job.lease->worker_identity].push_back(&job);
             }
             else if (job.state == State::Finished && job.unreported_finish != Clock::time_point{} &&
-                job.unreported_finish > recent && active_owner(job)) pending_delivery[job.lease->worker_identity].push_back(&job);
+                job.lease->task.kind != Kind::Pack && job.unreported_finish > recent && active_owner(job))
+                pending_delivery[job.lease->worker_identity].push_back(&job);
         for (auto& [owner, queue] : queued)
             std::sort(queue.begin(), queue.end(), [](Job const* a, Job const* b)
             { return a->requested.sequence < b->requested.sequence; });
@@ -2077,7 +2078,7 @@ struct BrokerServer::Impl
                 update_capacity(lease, update, job);
                 // Leave the owner its delivery window after a long-running lease.
                 if (active_owner(job)) owners.at(job.owner).seen = Clock::now();
-                if (job.state == State::Running && !job.observed && lease.task.kind != Kind::Pack)
+                if (job.state == State::Running && !job.observed)
                     job.unreported_finish = Clock::now();
             }
             job.state = State::Finished; job.touched = Clock::now(); schedule(); break;
@@ -2140,9 +2141,12 @@ struct BrokerServer::Impl
                     throw StaleDelivery("delivery observation owner or lease was fenced");
                 require(elapsed && output && !job.observed, "invalid or repeated delivery observation");
                 auto worker = workers.find(lease.worker_identity);
-                if (worker == workers.end() || worker->second.offer.instance != lease.worker_instance)
-                    throw StaleDelivery("delivery worker registration expired");
-                if (worker->second.offer.endpoint == lease.endpoint && job.granted_at >= worker->second.route_since)
+                bool const current = worker != workers.end() && worker->second.offer.instance == lease.worker_instance;
+                // A drained worker can leave after Finish while its owner is validating the result.
+                if (job.state == State::Finished && job.unreported_finish == Clock::time_point{})
+                    throw StaleDelivery("compute lease finished without a pending result");
+                if (job.state == State::Running && !current) throw StaleDelivery("delivery worker registration expired");
+                if (current && worker->second.offer.endpoint == lease.endpoint && job.granted_at >= worker->second.route_since)
                     history(worker->second, lease.task, lease.task.kind, job.owner, lease.task.resources.cpu_threads).add({elapsed, input, output}, lease.task.work_units, lease.task.resources, std::move(origin));
                 job.observed = true; job.unreported_finish = {}; break;
             }

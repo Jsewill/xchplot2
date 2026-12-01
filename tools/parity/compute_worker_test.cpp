@@ -454,16 +454,18 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
             leaving.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready, "leaving worker dropped its accepted request");
         rejects([&] { WorkerService::remote_control(endpoint, tls, WorkerControl::Resume); });
     }
-    channel.send(pool::Message::Data, payload.data()); bool ended = false;
+    channel.send(pool::Message::Data, payload.data()); bool ended = false; uint64_t output_bytes = 0;
     while (!ended)
     {
         auto frame = channel.receive(); require(frame.type != pool::Message::Error, "drain interrupted accepted work");
+        if (frame.type == pool::Message::Result || frame.type == pool::Message::Data) output_bytes += frame.payload.size();
         ended = frame.type == pool::Message::End;
     }
     if (leaving.valid())
     {
         leaving.get();
         require(owner.status().worker_records.empty(), "departed worker kept its broker registration");
+        owner.delivered(*lease, {1, payload.data().size(), output_bytes});
         return;
     }
     until = Clock::now() + std::chrono::seconds(3);
