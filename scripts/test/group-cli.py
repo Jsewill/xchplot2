@@ -2155,6 +2155,47 @@ def check(binary, root, reference=None, suite="all"):
     assert not forecast["feasible"] and forecast["required_reader_memory_bytes"] > forecast["memory_bytes"]
     assert forecast["infeasibility_reason"] in refused.stderr and "inspect plan" in refused.stderr
     assert json.loads(refused.stdout)["infeasibility_reason"] == forecast["infeasibility_reason"]
+    collision = root / "infeasible fill with foreign lock"
+    collision.mkdir()
+    (collision / ".xchplot2.directory.lock").write_bytes(b"foreign contents")
+    before_collision = snapshot(collision)
+    refused = run("fill", collision, *constrained[2:], *keys, "--compute", "off", code=2)
+    assert not json.loads(refused.stdout)["feasible"] and snapshot(collision) == before_collision
+    # Linux NFS coordinates through a regular sentinel. These directory-flock
+    # probes exercise the local lock, independently of the snapshot on every provider.
+    local_flock = False
+    if os.name != "nt":
+        import fcntl
+        fd = os.open(review_a, os.O_RDONLY)
+        try:
+            local_flock = True
+            if sys.platform.startswith("linux"):
+                try:
+                    info = Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                    mount_id = next((row.split()[1] for row in info if row.startswith("mnt_id:")), "")
+                    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+                        local_flock = any(row.startswith(mount_id + " ") and
+                                          row.split(" - ", 1)[1].split()[0] not in ("nfs", "nfs4") for row in mounts)
+                except (FileNotFoundError, PermissionError):
+                    local_flock = False
+            if local_flock:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                refused = run("fill", *constrained, *keys, "--compute", "off", code=2)
+                assert json.loads(refused.stdout)["infeasibility_reason"] == forecast["infeasibility_reason"]
+                busy = run("fill", *review_options, *keys, "--compute", "off", code=2)
+                assert "already in use by another writer" in busy.stderr
+        finally:
+            os.close(fd)
+    if local_flock:
+        probe = runpy.run_path(str(Path(__file__).with_name("recovery.py")))["publication_sync_environment"](root)
+        if probe:
+            racing = root / "fresh fill race"
+            racing.mkdir()
+            occupied = racing / "grow-group-00000000000000000000.gplot"
+            refused = run("fill", racing, *review_options[2:], *keys, "--compute", "off", code=2,
+                          environment=dict(probe, FARM_OUTPUT_RACE=str(racing)))
+            assert "unplanned farming output appeared" in refused.stderr
+            assert list(racing.iterdir()) == [occupied] and occupied.read_bytes() == b"competing output"
     assert (snapshot(review_a), snapshot(review_b)) == review_before
     reviewed = json.loads(run("plan", *review_options, "--harvester", profile_file, "--save-plan", review, "--json").stdout)
     assert reviewed["farming_profile"] == reviewed_profile

@@ -10101,8 +10101,8 @@ void settle_farming_membership(Arguments const& args, FarmingJob const& job, Far
     run.membership_mailbox = std::move(mailbox);
     run.all_replicas = farming_members_available(run.state, run.available);
 }
-std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys, FarmingJob const& job,
-    std::vector<std::unique_ptr<DirectoryLock>> held_locks = {})
+std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys const* keys, FarmingJob const& job,
+    std::vector<std::unique_ptr<DirectoryLock>>& held_locks)
 {
     auto run = std::make_unique<FarmingRun>();
     group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
@@ -10167,7 +10167,8 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             (!job.pending || job.published)), message + " Independent recovery can use --resume --allow-missing.");
     }
     run->all_replicas = missing.empty();
-    if (!args.plan_only || !held_locks.empty())
+    bool const fresh_writer = !args.plan_only && !job.saved && !job.migration_managed && held_locks.empty();
+    auto lock_destinations = [&]
     {
         std::vector<size_t> order;
         for (size_t i = 0; i < directories.size(); ++i) if (run->available[i]) order.push_back(i);
@@ -10187,7 +10188,8 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             require(run->locks[i]->path == directories[i], "farming update destination changed after locking");
             run->locks[i]->check();
         }
-    }
+    };
+    if ((!args.plan_only && !fresh_writer) || !held_locks.empty()) lock_destinations();
     if (job.saved) run->all_replicas = farming_members_available(*job.saved, run->available);
     job.check();
     if (!job.requested_identities.empty())
@@ -10228,6 +10230,15 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     std::map<std::string, uint64_t> allocated, space_available;
     std::vector<uint64_t> plan_charges(directories.size());
     uint64_t alignment = 1;
+    auto observe_space = [&](fs::path const& path, std::string const& filesystem)
+    {
+        file_io::Space space{};
+        require(!file_io::space_path(path, &space), "cannot inspect farming storage capacity: " + file_io::path_text(path));
+        auto const bytes = product(space.f_bavail, space.f_frsize);
+        auto [where, inserted] = space_available.emplace(filesystem, bytes);
+        if (!inserted) where->second = std::min(where->second, bytes);
+        alignment = std::max({alignment, uint64_t(space.f_bsize), uint64_t(space.f_frsize)});
+    };
     for (size_t i = 0; i < directories.size(); ++i)
     {
         if (!run->available[i]) continue;
@@ -10263,12 +10274,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
             farming_auxiliary_charge(*run->metadata_directories[i]));
         allocated[devices[i].filesystem] = sum(allocated[devices[i].filesystem],
             run->metadata_directories[i]->destination_allocation(plan_charges[i]));
-        file_io::Space space{};
-        require(!file_io::space_path(directories[i].c_str(), &space), "cannot inspect farming destination capacity");
-        uint64_t const bytes = product(space.f_bavail, space.f_frsize);
-        auto [where, inserted] = space_available.emplace(devices[i].filesystem, bytes);
-        if (!inserted) where->second = std::min(where->second, bytes);
-        alignment = std::max({alignment, uint64_t(space.f_bsize), uint64_t(space.f_frsize)});
+        observe_space(directories[i], devices[i].filesystem);
     }
     if (job.saved)
     {
@@ -10693,12 +10699,7 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
         auto const& records = *run->metadata_directories[i];
         if (records.separate_record_volume()) {
             filesystem = group_grow::storage_device(records.record_volume()).filesystem;
-            file_io::Space space{};
-            require(!file_io::space_path(records.record_volume(), &space), "cannot inspect private account state capacity");
-            auto const available = product(space.f_bavail, space.f_frsize);
-            auto [it, inserted] = space_available.emplace(filesystem, available);
-            if (!inserted) it->second = std::min(it->second, available);
-            alignment = std::max({alignment, uint64_t(space.f_bsize), uint64_t(space.f_frsize)});
+            observe_space(records.record_volume(), filesystem);
         }
         replacement_bytes[filesystem] = sum(replacement_bytes[filesystem], metadata_charge - plan_charges[i]);
     }
@@ -10794,6 +10795,38 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
                 farming_staging_memory(run->state, farming_staging_workers(physical, selected, run->metadata_workers), true));
             require(publication_metadata < args.max_ram, "farming publication metadata exceeds --max-host-ram");
             run->planning_peak = std::max(run->planning_peak, publication_metadata);
+            if (fresh_writer)
+            {
+                // Windows and NFS may create permanent lock files. Admit the new job
+                // before taking those locks, then validate the reviewed inputs under them.
+                lock_destinations(); job.check();
+                std::map<std::string, uint64_t> quotas;
+                space_available.clear();
+                for (size_t i = 0; i < directories.size(); ++i)
+                {
+                    auto const& records = *run->metadata_directories[i];
+                    records.require_fresh();
+                    require(!records.recorded && job.native_identity(directories[i]) == identities[i],
+                        "farming destination or job changed during preparation; inspect it and repeat fill");
+                    auto const& filesystem = devices[i].filesystem;
+                    observe_space(directories[i], filesystem);
+                    quotas[filesystem] = sum(quotas[filesystem], run->state.directories[i].capacity_bytes);
+                    if (records.separate_record_volume())
+                        observe_space(records.record_volume(), group_grow::storage_device(records.record_volume()).filesystem);
+                }
+                run->check();
+                for (auto const& [filesystem, bytes] : replacement_bytes)
+                    require(bytes <= space_available.at(filesystem), "record storage cannot hold the next farming-job revision");
+                for (auto const& [filesystem, quota] : quotas)
+                {
+                    auto const bytes = sum(space_available.at(filesystem), allocated[filesystem]);
+                    if (bytes >= args.headroom && quota <= bytes - args.headroom) continue;
+                    require(!job.preview, "saved farming preview capacity is no longer available; save a fresh preview");
+                    // Release this tentative plan's memory before replanning under the locks.
+                    held_locks = std::move(run->locks);
+                    return {};
+                }
+            }
             // A revised policy can withdraw the terminal probe's ordinal.
             // Retire its empty private target under the old writer lock
             // before staging the new policy. The old plan also accepts absence.
@@ -10977,6 +11010,13 @@ std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys,
     else for (size_t lane = 0; lane < run->progress.size(); ++lane) if (run->progress[lane])
         require(stream_state::stamp(run->metadata_directories[lane]->path / "grow-farm.progress") == run->progress[lane]->stamp,
             "farming progress changed during review; retry with the current observations");
+    return run;
+}
+std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys, FarmingJob const& job,
+    std::vector<std::unique_ptr<DirectoryLock>> held_locks = {})
+{
+    auto run = prepare_farming_run(args, keys, job, held_locks);
+    if (!run) run = prepare_farming_run(args, keys, job, held_locks);
     return run;
 }
 void save_farming_export(fs::path const& path, std::string const& contents)

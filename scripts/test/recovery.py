@@ -66,15 +66,30 @@ def publication_sync_environment(out):
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 static _Thread_local int synced_for_close = -1;
+
+int flock(int fd, int operation)
+{
+    const char *parent = getenv("FARM_OUTPUT_RACE");
+    struct stat held, directory;
+    if (parent && (operation & LOCK_EX) && !fstat(fd, &held) && S_ISDIR(held.st_mode) &&
+        !stat(parent, &directory) && held.st_dev == directory.st_dev && held.st_ino == directory.st_ino) {
+        int out = openat(fd, "grow-group-00000000000000000000.gplot", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        static const char contents[] = "competing output";
+        if (out < 0 || write(out, contents, sizeof(contents) - 1) != sizeof(contents) - 1 || close(out)) _exit(90);
+    }
+    return syscall(SYS_flock, fd, operation);
+}
 
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(void *), void *arg)
 {
