@@ -2124,13 +2124,52 @@ void stale_delivery(BrokerOptions options, TlsOptions const& owner_tls, TlsOptio
     RunningBroker running(options); auto endpoint = running.server.endpoint();
     BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
     worker.register_worker(offer("stale-delivery", 49505)); auto session = owner.open_owner("stale-delivery");
+    auto stale = [&](Lease const& lease)
+    {
+        try { owner.delivered(lease, {1000000, 32, 1024}); } catch (StaleDelivery const&) { return true; }
+        return false;
+    };
+    auto duplicate = [&](Lease const& lease)
+    {
+        permanent_rejects([&] { owner.delivered(lease, {1000000, 32, 1024}); },
+            "compute broker: invalid or repeated delivery observation");
+    };
     auto grant = owner.acquire(session, task("stale"));
     require(grant && worker.begin(*grant, grant->owner_identity), "stale delivery task did not begin");
     owner.open_owner("stale-delivery");
-    bool stale = false;
-    try { owner.delivered(*grant, {1000000, 32, 1024}); } catch (StaleDelivery const&) { stale = true; }
-    require(stale, "fenced delivery was indistinguishable from a transient broker outage");
+    require(stale(*grant), "fenced delivery was indistinguishable from a transient broker outage");
     worker.finish(*grant);
+
+    session = owner.open_owner("worker-handoff");
+    auto finished = owner.acquire(session, task("completed", 1));
+    require(finished && worker.begin(*finished, finished->owner_identity), "handoff task did not begin");
+    worker.finish(*finished);
+    auto unfinished = owner.acquire(session, task("unfinished", 2));
+    require(unfinished && worker.begin(*unfinished, unfinished->owner_identity), "unfinished handoff task did not begin");
+    worker.unregister_worker(finished->worker_instance);
+    auto replacement = offer("replacement", 49505);
+    worker.register_worker(replacement);
+    auto altered = *finished; altered.worker_instance = replacement.instance;
+    rejects([&] { owner.delivered(altered, {1000000, 32, 1024}); });
+    rejects([&] { worker.delivered(*finished, {1000000, 32, 1024}); });
+    require(stale(*unfinished), "unfinished lease survived worker departure");
+    owner.delivered(*finished, {1000000, 32, 1024}, std::string(64, 'd'));
+    duplicate(*finished);
+
+    auto early = owner.acquire(session, task("early-receipt", 3));
+    require(early && worker.begin(*early, early->owner_identity), "early receipt task did not begin");
+    owner.delivered(*early, {1000000, 32, 1024}); worker.finish(*early);
+    duplicate(*early);
+    auto rejected = owner.acquire(session, task("rejected", 4));
+    require(rejected && rejected->worker_instance == replacement.instance && worker.begin(*rejected, rejected->owner_identity),
+        "replacement did not receive its own lease");
+    worker.reject(*rejected, FailureCode::UnsupportedResources);
+    auto cancelled = owner.acquire(session, task("cancelled", 5));
+    require(bool(cancelled), "unstarted cancellation grant missing");
+    owner.cancel(session, cancelled->task.task_id, cancelled->task.attempt);
+    require(stale(*rejected) && stale(*cancelled), "unfinished results were accepted from a registered worker");
+    worker.unregister_worker(replacement.instance);
+    require(stale(*rejected) && stale(*cancelled), "unfinished results were accepted after worker departure");
 }
 void compact_heartbeat(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
 {
