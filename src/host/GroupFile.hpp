@@ -296,7 +296,7 @@ inline int space_handle(HANDLE file, Space* out)
 inline int space_fd(int fd, Space* out) { return space_handle(handle(fd), out); }
 template <typename Path> inline int space_path(Path const& path, Space* out)
 {
-    HANDLE file = ::CreateFileW(native_path(path).c_str(), FILE_READ_ATTRIBUTES,
+    HANDLE file = ::CreateFileW(pos2gpu::private_storage_path(native_path(path)).c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return failed();

@@ -18,7 +18,7 @@ struct ScratchRoot
 
     static ScratchRoot inspect(std::filesystem::path const& path)
     {
-        auto const directory = std::filesystem::canonical(file_io::native_path(path));
+        auto const directory = file_io::resolved_path(path);
         file_io::Stat value{}; file_io::Space space{};
         long const page = file_io::page_size();
         require(!file_io::inspect_path(directory.c_str(), &value) && file_io::is_directory(value.st_mode) && value.st_blksize > 0 &&

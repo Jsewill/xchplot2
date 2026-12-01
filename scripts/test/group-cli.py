@@ -225,6 +225,16 @@ def available_cpu_node(devices):
     return nodes[0]
 
 
+def inspection_path(path):
+    """Use the native long name for fixture I/O while the CLI receives its ordinary spelling."""
+    if os.name != "nt":
+        return path
+    name = str(path.absolute())
+    if name.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -2550,22 +2560,27 @@ def check(binary, root, reference=None, suite="all"):
     directory.mkdir()
     manifest = root / "long external.tsv"
     limit = 255 if os.name == "nt" else os.pathconf(directory, "PC_NAME_MAX")
-    external = ["batch", manifest, "--construction", "external", "--batch-members", 1, *construction,
-                "-t", scratch, "--temp-capacity-bytes", "256M", "--compute", "off", "--quiet"]
-    for initial, point in (("a", "external-pack-initialized-after-checkpoint"), ("r", "external-handoff-retired")):
+    # The retired case also reopens runs under a long user-supplied scratch root.
+    segment = "s" * min(90, limit)
+    deep_scratch = scratch / segment / segment / segment
+    inspection_path(deep_scratch).mkdir(parents=True)
+    for initial, point, temp in (("a", "external-pack-initialized-after-checkpoint", scratch),
+                                 ("r", "external-handoff-retired", deep_scratch)):
+        external = ["batch", manifest, "--construction", "external", "--batch-members", 1, *construction,
+                    "-t", temp, "--temp-capacity-bytes", "256M", "--compute", "off", "--quiet"]
         target = directory / (initial * (limit - len(".gplot")) + ".gplot")
         manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2-grouped {group} {memo} "
                             f"{json.dumps(str(directory), ensure_ascii=False)} {target.name} {count}\n", encoding="utf-8")
         run(*external, point=point, code=86)
         index, = directory.glob(".xchplot2-work-*")
-        work = index / target.name
-        assert not target.exists() and (work / "group.partial").is_file()
+        work = inspection_path(index / target.name)
+        assert not inspection_path(target).exists() and (work / "group.partial").is_file()
         if point == "external-handoff-retired":
             assert len(list((work / "retired").iterdir())) == 1
         else:
             assert (work / "external" / "checkpoint").is_file()
         run(*external, "--resume")
-        assert digest(target) == expected
+        assert digest(inspection_path(target)) == expected
         verify(target)
     print("PASS full-length external group names recover before and after checkpoint retirement", flush=True)
 
@@ -5865,7 +5880,10 @@ def main():
         if not allocated_console and ctypes.get_last_error() != 5:
             raise ctypes.WinError(ctypes.get_last_error())
     try:
-        with tempfile.TemporaryDirectory(prefix="xchplot2 group é-", dir=args.scratch.resolve()) as work:
+        scratch = args.scratch.resolve()
+        # Give Python a removable tree even when Windows long paths are disabled.
+        with tempfile.TemporaryDirectory(prefix="xchplot2 group é-", dir=inspection_path(scratch)) as temporary:
+            work = scratch / Path(temporary).name
             os.environ["XDG_CONFIG_HOME"] = str(Path(work) / "empty-compute-settings")
             os.environ["XDG_STATE_HOME"] = str(Path(work) / "migration-state")
             os.environ["XDG_CACHE_HOME"] = str(Path(work) / "performance-cache")

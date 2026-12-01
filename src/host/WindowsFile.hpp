@@ -6,6 +6,14 @@
 namespace pos2gpu {
 enum class OutputAccess { private_record, destination };
 struct PrivateStorageUnavailable : std::runtime_error { using std::runtime_error::runtime_error; };
+
+template<class F> bool any_private_entry(std::filesystem::path const& directory, F matches);
+template<class F> void for_each_private_entry(std::filesystem::path const& directory, F visit)
+{
+    any_private_entry(directory, [&](auto const& name) { visit(name); return false; });
+}
+inline bool private_directory_empty(std::filesystem::path const& directory)
+{ return !any_private_entry(directory, [](auto const&) { return true; }); }
 }
 
 // Windows counterpart of mkstemp's exclusive creation and owner-only access.
@@ -127,7 +135,7 @@ inline std::filesystem::path weakly_canonical_storage_path(std::filesystem::path
     }
 }
 
-template<class F> void for_each_private_entry(std::filesystem::path const& directory, F visit)
+template<class F> bool any_private_entry(std::filesystem::path const& directory, F matches)
 {
     // MinGW's _wopendir builds the search pattern in a MAX_PATH buffer.
     auto const pattern = private_storage_path(directory / L"*");
@@ -136,17 +144,18 @@ template<class F> void for_each_private_entry(std::filesystem::path const& direc
     if (search == INVALID_HANDLE_VALUE)
     {
         auto const error = ::GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND) return;
+        if (error == ERROR_FILE_NOT_FOUND) return false;
         throw std::filesystem::filesystem_error("list private directory", directory, {static_cast<int>(error), std::system_category()});
     }
     struct Close { HANDLE search; ~Close() { ::FindClose(search); } } close{search};
     do {
         std::wstring_view const name(entry.cFileName);
-        if (name != L"." && name != L"..") visit(std::filesystem::path(name));
+        if (name != L"." && name != L".." && matches(std::filesystem::path(name))) return true;
     } while (::FindNextFileW(search, &entry));
     auto const error = ::GetLastError();
     if (error != ERROR_NO_MORE_FILES)
         throw std::filesystem::filesystem_error("list private directory", directory, {static_cast<int>(error), std::system_category()});
+    return false;
 }
 
 inline void discard_private_tree(std::filesystem::path const& path) noexcept
@@ -374,8 +383,12 @@ inline int create_private_temp(std::string& path, DWORD flags = 0)
 #else
 namespace pos2gpu {
 inline std::filesystem::path const& private_storage_path(std::filesystem::path const& path, bool = false) { return path; }
-template<class F> void for_each_private_entry(std::filesystem::path const& directory, F visit)
-{ for (auto const& entry : std::filesystem::directory_iterator(directory)) visit(entry.path().filename()); }
+template<class F> bool any_private_entry(std::filesystem::path const& directory, F matches)
+{
+    for (auto const& entry : std::filesystem::directory_iterator(directory))
+        if (matches(entry.path().filename())) return true;
+    return false;
+}
 inline void discard_private_tree(std::filesystem::path const& path) noexcept
 { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
 }

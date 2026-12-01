@@ -23,6 +23,13 @@ namespace group_grow
 {
 namespace external_detail
 {
+// Keep the caller's logical path for checkpoint identities. The directory
+// enumerator applies native Windows path spelling only to the filesystem call.
+template<class F> void for_each_file(std::string const& directory, F visit)
+{
+    auto const root = file_io::native_path(directory);
+    pos2gpu::for_each_private_entry(root, [&](auto const& name) { visit(root / name); });
+}
 struct IOContext
 {
     char const* role = "unclassified";
@@ -1332,11 +1339,11 @@ inline void ExternalEngine::save(std::string const& label, std::span<Summary con
     {
         auto target_guard = target_lock(); check_paths(); check_summary();
         uint64_t occupied = 0;
-        for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(work_)))
+        external_detail::for_each_file(work_, [&](auto const& entry)
         {
-            file_io::Stat value{}; require(!file_io::inspect_link(entry.path().c_str(), &value) && file_io::is_regular(value.st_mode), "unrecognized external checkpoint contents");
+            file_io::Stat value{}; require(!file_io::inspect_link(entry.c_str(), &value) && file_io::is_regular(value.st_mode), "unrecognized external checkpoint contents");
             occupied = grow_add(occupied, std::max(uint64_t(value.st_size), multiply(uint64_t(value.st_blocks), 512)));
-        }
+        });
         file_io::Space allocation{}; require(!file_io::space_path(work_.c_str(), &allocation), "cannot inspect external checkpoint allocation");
         uint64_t const alignment = allocation.f_frsize ? allocation.f_frsize : allocation.f_bsize;
         std::string temporary = work_ + "/checkpoint.partial.XXXXXX";
@@ -1545,10 +1552,10 @@ inline void ExternalEngine::load()
     for (size_t i = 0; i < roots_.size(); ++i)
     {
         auto& root = roots_[i];
-        for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(root.path)))
+        external_detail::for_each_file(root.path, [&](auto const& entry)
         {
             config_.check_running();
-            std::string const name = file_io::path_text(entry.path().filename());
+            std::string const name = file_io::path_text(entry.filename());
             uint64_t id = 0; uint32_t ordinal = 0; auto const dash = name.find('-', 4);
             bool named = name.starts_with("run-") && dash != name.npos;
             if (named)
@@ -1562,54 +1569,54 @@ inline void ExternalEngine::load()
                 if (run.id == id && ordinal < run.segments.size())
                 {
                     auto const& segment = run.segments[ordinal];
-                    known = segment.root == i && segment_path(run, segment) == entry.path(); break;
+                    known = segment.root == i && file_io::native_path(segment_path(run, segment)) == entry; break;
                 }
             if (named && id == summary_run_.id && ordinal < summary_run_.segments.size())
             {
                 auto const& segment = summary_run_.segments[ordinal];
-                known = segment.root == i && segment_path(summary_run_, segment) == entry.path();
+                known = segment.root == i && file_io::native_path(segment_path(summary_run_, segment)) == entry;
             }
-            if (known) continue;
-            auto const value = stamp(file_io::path_text(entry.path())); file_io::Stat allocation{};
-            require(!file_io::inspect_link(entry.path().c_str(), &allocation), "cannot inspect external orphan allocation");
+            if (known) return;
+            auto const value = stamp(file_io::path_text(entry)); file_io::Stat allocation{};
+            require(!file_io::inspect_link(entry.c_str(), &allocation), "cannot inspect external orphan allocation");
             uint64_t const reserved = std::max(aligned(value.bytes, root.alignment), multiply(uint64_t(allocation.st_blocks), 512));
             root.used = grow_add(root.used, reserved);
-            if (!named || value.bytes < segment_header_bytes) continue;
+            if (!named || value.bytes < segment_header_bytes) return;
             Run run; run.id = id; Segment segment; segment.ordinal = ordinal;
             std::array<uint8_t, segment_header_bytes> header{};
-            Descriptor file(file_io::open_file(entry.path().c_str(), file_io::read_only | file_io::no_follow | file_io::close_on_exec)); read(file.fd, 0, header, nullptr, {"scratch_ownership", &path_});
+            Descriptor file(file_io::open_file(entry.c_str(), file_io::read_only | file_io::no_follow | file_io::close_on_exec)); read(file.fd, 0, header, nullptr, {"scratch_ownership", &path_});
             if (header == segment_header(run, segment))
             {
                 require(grow_add(segments, orphans_.size()) < descriptor_limit(external_), "external orphan metadata exceeds its memory reservation");
                 orphans_.push_back({uint32_t(i), name, value, reserved,
-                    capture_identity(file.fd, file_io::path_text(entry.path()), value.file)});
+                    capture_identity(file.fd, file_io::path_text(entry), value.file)});
             }
-        }
+        });
         require(root.used <= root.capacity && root.peak <= root.capacity, "external scratch occupancy exceeds its saved grant");
         root.peak = std::max(root.peak, root.used);
     }
-    for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(work_)))
+    external_detail::for_each_file(work_, [&](auto const& entry)
     {
         config_.check_running();
-        if (!file_io::path_text(entry.path().filename()).starts_with("checkpoint.partial.")) continue;
-        auto const saved = stamp(file_io::path_text(entry.path()));
-        if (saved.bytes < 65 || saved.bytes > checkpoint_buffer_bytes(external_) || saved.bytes > config_.memory_limit_bytes / 8) continue;
-        Descriptor file(file_io::open_file(entry.path().c_str(), file_io::read_only | file_io::close_on_exec | file_io::no_follow));
+        if (!file_io::path_text(entry.filename()).starts_with("checkpoint.partial.")) return;
+        auto const saved = stamp(file_io::path_text(entry));
+        if (saved.bytes < 65 || saved.bytes > checkpoint_buffer_bytes(external_) || saved.bytes > config_.memory_limit_bytes / 8) return;
+        Descriptor file(file_io::open_file(entry.c_str(), file_io::read_only | file_io::close_on_exec | file_io::no_follow));
         std::string partial(size_t(saved.bytes), '\0'); read(file.fd, 0, {reinterpret_cast<uint8_t*>(partial.data()), partial.size()}, nullptr, io_context("checkpoint_manifest", &execution_destination_));
-        if (partial[64] != '\n' || std::string_view(partial).substr(0, 64) != digest(std::string_view(partial).substr(65))) continue;
+        if (partial[64] != '\n' || std::string_view(partial).substr(0, 64) != digest(std::string_view(partial).substr(65))) return;
         CheckpointInput candidate(std::string_view(partial).substr(65));
         auto const candidate_header = read_checkpoint_header(candidate, false, true); bool const durable = candidate_header.durable;
-        if (candidate_header.identity.format.empty()) continue;
+        if (candidate_header.identity.format.empty()) return;
         auto const candidate_target = get_string(candidate);
         if (checkpoint_destination(candidate_target, path_, config_.path_bindings) &&
-            get_string(candidate) == token_ && checkpoint_scope(candidate, durable, path_, work_, file_io::path_text(entry.path())))
+            get_string(candidate) == token_ && checkpoint_scope(candidate, durable, path_, work_, file_io::path_text(entry)))
         {
             check_checkpoint_header(candidate_header);
             require(grow_add(segments, orphans_.size()) < descriptor_limit(external_), "external orphan metadata exceeds its memory reservation");
-            orphans_.push_back({uint32_t(roots_.size()), file_io::path_text(entry.path().filename()), saved, 0,
-                capture_identity(file.fd, file_io::path_text(entry.path()), saved.file)});
+            orphans_.push_back({uint32_t(roots_.size()), file_io::path_text(entry.filename()), saved, 0,
+                capture_identity(file.fd, file_io::path_text(entry), saved.file)});
         }
-    }
+    });
 }
 inline void ExternalEngine::validate_runs() const
 {
@@ -1650,7 +1657,7 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
     std::vector<std::string> canonical_roots; std::vector<FileIdentity> root_identities;
     for (auto& grant : external_.scratch)
     {
-        grant.directory = file_io::path_text(std::filesystem::canonical(file_io::native_path(grant.directory)));
+        grant.directory = file_io::path_text(file_io::resolved_path(file_io::native_path(grant.directory)));
         auto const root_identity = file_identity(grant.directory, true);
         require(root_identity.inode && grant.capacity_bytes <= uint64_t(INT64_MAX), "invalid external scratch grant");
         require(std::find(root_identities.begin(), root_identities.end(), root_identity) == root_identities.end(), "duplicate external scratch directory inode");
@@ -4233,14 +4240,14 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
         ScratchGrant const grant{file_io::path_text(file_io::native_path(root).parent_path()), capacity};
         external.scratch.push_back(grant); result.scratch.push_back(grant);
         uint64_t bytes = 0, occupied = exists ? multiply(uint64_t(root_exists.st_blocks), 512) : 0;
-        if (exists) for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(root)))
+        if (exists) external_detail::for_each_file(root, [&](auto const& entry)
         {
-            if (binding) binding->capture(file_io::path_text(entry.path()));
-            auto const saved = stamp(file_io::path_text(entry.path())); file_io::Stat allocation{};
-            require(!file_io::inspect_link(entry.path().c_str(), &allocation), "cannot inspect external scratch allocation");
+            if (binding) binding->capture(file_io::path_text(entry));
+            auto const saved = stamp(file_io::path_text(entry)); file_io::Stat allocation{};
+            require(!file_io::inspect_link(entry.c_str(), &allocation), "cannot inspect external scratch allocation");
             uint64_t const allocated = multiply(uint64_t(allocation.st_blocks), 512);
             bytes = grow_add(bytes, std::max(aligned(saved.bytes, alignment), allocated)); occupied = grow_add(occupied, allocated);
-        }
+        });
         require(bytes <= capacity, "external scratch occupancy exceeds saved grant"); result.reserved_bytes.push_back(bytes); result.peak_reserved_bytes.push_back(std::max(peak, bytes)); result.allocated_bytes.push_back(0); result.occupied_bytes.push_back(occupied);
     }
     auto const phase = get<Phase>(in); result.members = get<uint16_t>(in); auto const next_id = get<uint64_t>(in);
@@ -4370,17 +4377,17 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
     if (!retired && (phase == Phase::done || (phase == Phase::empty && completed.file.inode))) completed = bind_stamp(current, completed, target_native);
     result.metadata_reserved_bytes = metadata_bytes(header.k, external);
     uint64_t actual_metadata = 0;
-    for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(work)))
+    external_detail::for_each_file(work, [&](auto const& entry)
     {
-        if (binding && file_io::path_text(entry.path()) != checkpoint) binding->capture(file_io::path_text(entry.path()));
-        auto const saved = stamp(file_io::path_text(entry.path()));
-        file_io::Stat allocation{}; require(!file_io::inspect_link(entry.path().c_str(), &allocation), "cannot inspect external metadata allocation");
+        if (binding && file_io::path_text(entry) != checkpoint) binding->capture(file_io::path_text(entry));
+        auto const saved = stamp(file_io::path_text(entry));
+        file_io::Stat allocation{}; require(!file_io::inspect_link(entry.c_str(), &allocation), "cannot inspect external metadata allocation");
         uint64_t const allocated = multiply(uint64_t(allocation.st_blocks), 512);
         actual_metadata = grow_add(actual_metadata, std::max(saved.bytes, allocated));
         result.metadata_occupied_bytes = grow_add(result.metadata_occupied_bytes, allocated);
-        if (entry.path() == checkpoint || (entry.path().filename() == index_name && saved.file == index_identity))
+        if (entry == file_io::native_path(checkpoint) || (entry.filename() == index_name && saved.file == index_identity))
             result.metadata_allocated_bytes = grow_add(result.metadata_allocated_bytes, allocated);
-    }
+    });
     file_io::Stat work_allocation{}; require(!file_io::inspect_link(work.c_str(), &work_allocation), "cannot inspect external metadata directory allocation");
     result.metadata_occupied_bytes = grow_add(result.metadata_occupied_bytes, multiply(uint64_t(work_allocation.st_blocks), 512));
     result.metadata_reserved_bytes = retired ? result.metadata_occupied_bytes : std::max(result.metadata_reserved_bytes, actual_metadata);
@@ -4416,9 +4423,9 @@ inline bool ExternalEngine::release_completed()
     auto const checkpoint = stamp(work_ + "/checkpoint");
     require(checkpoint.file == checkpoint_identity_, "external checkpoint changed before handoff");
     bool clean = true;
-    for (auto const& root : roots_) clean = clean && std::filesystem::is_empty(file_io::native_path(root.path));
-    for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(work_)))
-        clean = clean && entry.path().filename() == "checkpoint";
+    for (auto const& root : roots_) clean = clean && pos2gpu::private_directory_empty(file_io::native_path(root.path));
+    pos2gpu::for_each_private_entry(file_io::native_path(work_),
+        [&](auto const& name) { clean = clean && name == "checkpoint"; });
     // On retry the last segment may already be unlinked, before its
     // directory writeback. Keep the checkpoint until each namespace is safe to free.
     if (clean) for (auto const& root : roots_)
@@ -4451,7 +4458,7 @@ inline bool ExternalEngine::release_completed()
     for (auto const& root : roots_)
     {
         require(bind_identity(file_io::path_text(file_io::native_path(root.path).parent_path()), true, root.parent, root.parent_identity) == root.parent &&
-            bind_identity(root.path, true, root.directory, root.directory_identity) == root.directory && std::filesystem::is_empty(file_io::native_path(root.path)),
+            bind_identity(root.path, true, root.directory, root.directory_identity) == root.directory && pos2gpu::private_directory_empty(file_io::native_path(root.path)),
             "external scratch namespace changed before final cleanup");
         require(!file_io::remove_directory(root.path.c_str()), "cannot remove completed external scratch namespace");
         sync_directory(file_io::path_text(file_io::native_path(root.path).parent_path()), {"directory", &path_});
@@ -4500,27 +4507,31 @@ inline std::string ExternalEngine::checkpoint_path(std::string const& work, std:
     // The initial atomic-save record is complete and synced before its test
     // boundary. Recover that record read-only; confirmation installs it before
     // any cleanup. Later checkpoints are never inferred from temporary files.
-    for (auto const& entry : std::filesystem::directory_iterator(file_io::native_path(work)))
+    auto const directory = file_io::native_path(work);
+    std::string recovered;
+    if (pos2gpu::any_private_entry(directory, [&](auto const& name)
     {
+        auto const entry = directory / name;
         if (runtime) runtime->check_running();
         if (inspection) inspection->check();
-        if (!file_io::path_text(entry.path().filename()).starts_with("checkpoint.partial.")) continue;
-        auto const saved = stamp(file_io::path_text(entry.path())); if (saved.bytes < 65 || saved.bytes > limit) continue;
-        Descriptor file(file_io::open_file(entry.path().c_str(), file_io::read_only | file_io::no_follow | file_io::close_on_exec));
+        if (!file_io::path_text(name).starts_with("checkpoint.partial.")) return false;
+        auto const saved = stamp(file_io::path_text(entry)); if (saved.bytes < 65 || saved.bytes > limit) return false;
+        Descriptor file(file_io::open_file(entry.c_str(), file_io::read_only | file_io::no_follow | file_io::close_on_exec));
         std::string record(size_t(saved.bytes), '\0'); read(file.fd, 0, {reinterpret_cast<uint8_t*>(record.data()), record.size()}, nullptr, {"checkpoint_manifest", &target});
-        if (record[64] != '\n' || std::string_view(record).substr(0, 64) != digest(std::string_view(record).substr(65))) continue;
+        if (record[64] != '\n' || std::string_view(record).substr(0, 64) != digest(std::string_view(record).substr(65))) return false;
         CheckpointInput in(std::string_view(record).substr(65));
         auto const checkpoint_header = read_checkpoint_header(in, false, true); bool const durable = checkpoint_header.durable;
-        if (checkpoint_header.identity.format.empty()) continue;
+        if (checkpoint_header.identity.format.empty()) return false;
         auto const recorded_target = get_string(in);
-        if (!checkpoint_destination(recorded_target, target, path_bindings)) continue;
+        if (!checkpoint_destination(recorded_target, target, path_bindings)) return false;
         (void)get_string(in);
-        if (checkpoint_scope(in, durable, target, work, file_io::path_text(entry.path())))
+        if (checkpoint_scope(in, durable, target, work, file_io::path_text(entry)))
         {
             check_checkpoint_header(checkpoint_header);
-            return file_io::path_text(entry.path());
+            recovered = file_io::path_text(entry); return true;
         }
-    }
+        return false;
+    })) return recovered;
     throw std::runtime_error("external construction has no durable initial checkpoint; no members were acknowledged");
 }
 }
@@ -4724,7 +4735,7 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_receipt(std::string co
         "invalid terminal external ownership receipt");
     result.complete = result.finishing = true;
     result.metadata_occupied_bytes = multiply(uint64_t(value.st_blocks), 512);
-    require(std::filesystem::is_empty(file_io::native_path(holder)), "unrecognized contents in retired external holder");
+    require(pos2gpu::private_directory_empty(file_io::native_path(holder)), "unrecognized contents in retired external holder");
     auto const current = published ? published->path : publication::path(path);
     auto const output = stamp(current); file_io::Stat allocation{}; require(!file_io::inspect_link(current.c_str(), &allocation), "cannot inspect retired target allocation");
     result.target_allocated_bytes = multiply(uint64_t(allocation.st_blocks), 512);
