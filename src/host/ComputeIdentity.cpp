@@ -771,6 +771,15 @@ std::optional<PoolIdentity> load_pool(fs::path const& path)
     result.tls.membership_directory = path_text(directory); result.policy_generation = saved_policy(directory, ca.get()).generation;
     result.can_invite = storage_exists(directory / "authority.key"); return result;
 }
+std::string const& PoolIdentity::worker_pool_id() const
+{
+    if (!defaults.worker_pool.empty()) return defaults.worker_pool;
+    // Older workers left the primary ID implicit, including after a foreground worker stopped.
+    if (!local_fill_seed || defaults.worker_lifetime != WorkerLifetime::Stopped || !defaults.worker_arguments.empty() ||
+        (!directory.empty() && storage_exists(directory / "worker-command.lock") && storage_exists(directory / "worker-running.lock")))
+        return pool_id;
+    return defaults.worker_pool;
+}
 PoolIdentity saved_worker_pool(PoolIdentity const& primary)
 {
     auto const& id = primary.defaults.worker_pool;

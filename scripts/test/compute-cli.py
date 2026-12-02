@@ -896,6 +896,26 @@ def check(binary, root, service_manager=False):
                            "--offer-cpus", 1, "--listen", f"127.0.0.1:{port}", port=port)
         assert status("discovered-open")["pool_id"] == second_pool and "Pairing code:" not in discovered.log.read_text()
         discovered.stop()
+        # This machine has finished an ordinary fill but has never chosen a pool for lending.
+        directories["former-plotter"] = root / "unpartitioned-account"
+        former = status("former-plotter")
+        assert former["plotting_scope"] == "ordinary-fill" and not former["worker_pool_id"], former
+        refused = run("former-plotter", "join", "--interface", "lo", "--join-policy", "invite", code=1)
+        assert "private invitation" in refused.stderr and not status("former-plotter")["worker_pool_id"], refused
+        # Discover the sole live pool, then explicitly choose the offline primary. Its next
+        # plain join must preserve that choice even though the other pool is still advertising.
+        for expected_pool, selection in ((second_pool, []), (former["pool_id"], ["--pool", former["pool_id"]]),
+                                         (former["pool_id"], [])):
+            port = pool.port()
+            address = f"127.0.0.1:{port}"
+            lender = start("former-plotter", "join", *selection, "--interface", "lo", "--listen", address,
+                           "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", port=port)
+            remote = expected_pool == second_pool
+            observed = until(lambda: observe_worker(run, "former-plotter", address, ready="healthy_brokers" if remote else None))
+            assert observed["pool_id"] == expected_pool and bool(observed["healthy_brokers"]) == remote, observed
+            run("former-plotter", "leave")
+            lender.finish()
+        print("PASS first lending after a fill, private invitation policy and saved offline worker choice", flush=True)
         run("second", "configure", "--broker-policy", "code")
         directories["relayed-code"] = root / "relayed-code"
         guarded = launch("relayed-code", "plotting", "add-pool", "--name", "guarded", "--broker", second_address)
@@ -1292,7 +1312,7 @@ def check(binary, root, service_manager=False):
         assert first["plotting_source"] and first["plotting_scope"] == "ordinary-fill" and first["worker_lifetime"] == "stopped", first
         rows = json.loads(run("fresh-fill", "discover", "--interface", "lo", "--timeout-ms", 100, "--json").stdout)["pools"]
         row, = [item for item in rows if item["pool_id"] == first["pool_id"]]
-        assert row["plotting_source"] and row["plotting_scope"] == "ordinary-fill", row
+        assert row["plotting_source"] and row["plotting_scope"] == "ordinary-fill" and not row["worker_default"], row
         fill_compute = json.loads(pool.run([binary, "status", destination, "--live", "--json", "--config", os.devnull]).stdout)["compute"]
         assert fill_compute["scope"] == "active-job" and fill_compute["generation_backend"] == "cpu", fill_compute
         assert fill_compute["brokers_observed"] == 1 and fill_compute["registered_workers"] == 0, fill_compute

@@ -392,7 +392,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     bool const explicit_workers = !workers.empty();
     bool const explicit_endpoints = explicit_workers || !brokers.empty();
     auto const local = identity->defaults;
-    auto const worker_pool_id = identity->defaults.worker_pool.empty() ? identity->pool_id : identity->defaults.worker_pool;
+    auto const worker_pool_id = identity->worker_pool_id();
     if (!selector.empty() || control || explicit_workers) identity = selected_worker_pool(*identity, selector);
     auto const& limits = control || explicit_workers ? local : identity->defaults;
     bool const query_primary = control || !selector.empty() || identity->defaults.plotting_source || identity->pool_id == worker_pool_id;
@@ -517,7 +517,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
             << (!identity->defaults.plotting_source ? "  saved enrollment" :
                 identity->defaults.fill_only ? "  plotting source (ordinary fills only)" : "  plotting source")
             << "\nBroker: " << (identity->defaults.broker.empty() ? automatic_broker : identity->defaults.broker)
-            << "\nWorker pool: " << worker_pool_id << " (" << pool::worker_lifetime_name(local.worker_lifetime) << ")\n";
+            << "\nWorker pool: " << (worker_pool_id.empty() ? "not selected" : worker_pool_id) << " (" << pool::worker_lifetime_name(local.worker_lifetime) << ")\n";
         if (additional) for (auto const& member : additional->members())
             std::cout << (member.defaults.plotting_source ? "Plotting source " : "Saved enrollment ")
                 << (output.details() ? member.pool_id : member.pool_id.substr(0, 12))

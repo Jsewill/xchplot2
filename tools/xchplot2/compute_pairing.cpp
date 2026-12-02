@@ -108,6 +108,8 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
         require(!cancel_requested(), "pool selection cancelled");
         if (browser) advertised = browser->pools();
         auto rows = matching_pools(advertised, saved, defaults.join_policy, selector);
+        if (worker && selector.empty() && !saved.empty() && saved.front().worker_pool_id().empty())
+            std::erase_if(rows, [&](auto const& row) { return !advertised.contains(row.id); });
         require(!rows.empty(), (browser ? browser->status() : "LAN discovery is off") +
             ". No matching pool. Use compute discover to list pools, --pool ID for a saved pool or --broker HOST:PORT for a direct route.");
         if (!selector.empty() && rows.size() > 1)

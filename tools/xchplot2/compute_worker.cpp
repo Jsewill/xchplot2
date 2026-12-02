@@ -68,7 +68,8 @@ void help(std::string_view command, bool all)
         "  --directory DIR         saved compute enrollment\n"
         "  --interface NAME        sharing/discovery interface; repeat to select several\n"
         "  --discovery on|off      LAN discovery, default from saved settings\n"
-        "  --worker-port N         listener port (0 for an available port). New background workers default to 18445\n";
+        "  --worker-port N         listener port (0 for an available port). Existing enrollments keep their saved port.\n"
+        "                          A background join with no saved enrollment defaults to 18445.\n";
 #else
     all = true;
     std::cout << "Usage: pos2_pr118_grow_worker --broker HOST:PORT --listen HOST:PORT\n"
@@ -511,9 +512,6 @@ void update_arguments(std::vector<std::string>& arguments, Settings const& chang
     for (auto const& [key, entries] : values)
         for (auto const& value : entries) arguments.insert(arguments.end(), {key, value});
 }
-std::string worker_pool_id(pool::PoolIdentity const& primary)
-{ return primary.defaults.worker_pool.empty() ? primary.pool_id : primary.defaults.worker_pool; }
-
 void stop_lending(pool::PoolIdentity& primary)
 {
     if (primary.defaults.worker_lifetime == Lifetime::Stopped) return;
@@ -562,10 +560,15 @@ int leave_pool(JoinOptions const& options)
     auto command = pool::lock_worker_command(*primary);
     primary = pool::load_pool(options.directory);
     require(bool(primary), "worker enrollment changed");
-    auto const selected = worker_pool_id(*primary);
+    auto const selected = primary->worker_pool_id();
     if (!options.selector.empty() && pos2gpu::selected_worker_pool(*primary, options.selector).pool_id != selected)
     {
         if (!options.output.quiet) std::cout << "This machine is not lending to that pool.\n";
+        return 0;
+    }
+    if (selected.empty())
+    {
+        if (!options.output.quiet) std::cout << "This machine has no saved worker selection.\n";
         return 0;
     }
     stop_lending(*primary);
@@ -637,7 +640,8 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     enrollment.broker = options.invitation.empty() ? route : "";
     if (!primary && options.background) enrollment.worker_port = 18445;
     enrollment = pos2gpu::configured_compute_defaults(enrollment, options.settings);
-    bool const saved = primary && options.invitation.empty() && !pick_pool && options.selector.empty() && route.empty();
+    bool const saved = primary && !primary->worker_pool_id().empty() && options.invitation.empty() &&
+        !pick_pool && options.selector.empty() && route.empty();
     pool::PoolIdentity member;
     if (saved) member = pool::saved_worker_pool(*primary);
     if (!saved || broker_changed || !changes.empty() || !options.settings.empty())
@@ -669,7 +673,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     auto const previous = primary->defaults.worker_lifetime;
     auto const lifetime = options.background ? Lifetime::Background : Lifetime::Foreground;
     auto local = pos2gpu::configured_compute_defaults(primary->defaults, options.settings);
-    bool const same_pool = worker_pool_id(*primary) == member.pool_id;
+    bool const same_pool = primary->worker_pool_id() == member.pool_id;
     for (size_t i = 0; i < options.brokers.size(); ++i)
     {
         auto const& address = options.brokers[i];
@@ -679,7 +683,8 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
             known = known || (local.worker_arguments[j] == "--broker" && local.worker_arguments[j + 1] == address);
         if (!known) pos2gpu::verify_compute_broker(member, address);
     }
-    local.worker_pool = member.pool_id == primary->pool_id ? "" : member.pool_id;
+    if (!same_pool || previous == Lifetime::Stopped)
+        local.worker_pool = member.pool_id == primary->pool_id && !primary->local_fill_seed ? "" : member.pool_id;
     local.worker_lifetime = lifetime;
     if (previous == Lifetime::Stopped && !restore_service_options) local.worker_arguments.clear();
     update_arguments(local.worker_arguments, changes, broker_changed || !same_pool);

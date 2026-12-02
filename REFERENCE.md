@@ -2678,6 +2678,9 @@ hexadecimal characters. `compute discover --tui` prints the selected pool ID.
 
 A worker can lend to one pool at a time. It shares its resource limits across
 that pool's brokers. Switching pools lets accepted work finish first.
+If this machine has only hosted an ordinary fill, its first `compute join`
+discovers pools to lend to. Use `compute join --pool ID` to choose its own
+pool explicitly, even while its broker is offline.
 If `compute join --background` replaces a live worker and the new service
 fails to start, the command restores the previous settings and tries to
 resume the previous worker.
@@ -3058,9 +3061,11 @@ discovered broker can use the remaining capacity. With `--discovery off`,
 a standalone worker needs a direct broker. Broker and worker `--listen` / `--advertise`
 options override saved listener settings. Save predictable ports with
 `compute configure --broker-port 18444 --worker-port 18445`, then restart
-the affected services. A newly enrolled foreground worker chooses an available
-port. A newly enrolled background worker defaults to TCP 18445 so a firewall
-rule can remain in place across logins. Ordinary local generation needs no
+the affected services. On a machine with no saved compute enrollment, a
+foreground join chooses an available port and a background join defaults to
+TCP 18445. A machine with an existing enrollment keeps its configured worker
+port, including `0` for an available port. Use `--worker-port 18445` when a
+firewall rule requires the same port across logins. Ordinary local generation needs no
 worker listener. Changing a local dedicated broker port updates its matching saved
 loopback route. Update explicit routes on remote machines to use the new port.
 Older compute profiles default to TCP 18444 for the broker and an available

@@ -672,10 +672,10 @@ std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::spa
     bool include_fill_source)
 {
     std::map<std::string, PoolChoice> choices;
+    auto const preferred_pool = saved.empty() ? std::string{} : saved.front().worker_pool_id();
     for (auto const& member : saved)
     {
-        auto const& primary = saved.front();
-        bool preferred = member.pool_id == (primary.defaults.worker_pool.empty() ? primary.pool_id : primary.defaults.worker_pool);
+        bool preferred = member.pool_id == preferred_pool;
         auto const name = member.can_invite ? member.name : "Pool " + member.pool_id.substr(0, 12);
         choices[member.pool_id] = {member.pool_id, name, member.defaults.broker, "enrolled", true, false, preferred,
             member.defaults.used_for_plotting(include_fill_source), member.defaults.plotting_source && member.defaults.fill_only};
