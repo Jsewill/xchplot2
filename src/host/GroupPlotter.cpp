@@ -26992,7 +26992,9 @@ int run(Arguments const& supplied)
         if (!args.target.empty()) selectors.insert(selectors.begin(), args.target);
         for (auto const& root : selectors)
         {
-            if (!fs::is_directory(root)) continue;
+            // Private records belong to their enclosing job. Ordinary discovery
+            // checks whether a reserved path is itself a saved legacy member.
+            if (!fs::is_directory(root) || group_grow::farming_metadata_namespace(root)) continue;
             auto const moved = std::find_if(args.relocations.begin(), args.relocations.end(), [&](auto const& entry) {
                 std::error_code error; return fs::equivalent(root, entry.second, error) && !error;
             });

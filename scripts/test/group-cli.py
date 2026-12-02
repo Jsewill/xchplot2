@@ -3704,12 +3704,21 @@ def check_replot_offline_source(run, review, source_root, destination):
     assert all(row["matches_reviewed_identity"] for row in restored["current_source_root_observations"])
 
 
+def check_external_review_hint(run, refusal, expected):
+    assert "This destination has a reviewed migration" in refusal.stderr and "--from-plan" in refusal.stderr
+    if os.name != "nt":
+        command = shlex.split(refusal.stderr.split("Inspect it with ", 1)[1].split(". To resume", 1)[0])
+        assert len(command) == 4 and command[:3] == ["xchplot2", "status", "--from-plan"] and Path(command[3]).is_file()
+        current = json.loads(run(*command[1:], "--json").stdout)
+        assert all(current[key] == expected[key] for key in ("origin_review_digest", "active_policy_digest", "journal_revision", "journal_digest"))
+
+
 def check_replot_changed_source(run, review, source, destination):
     parked = source.parent.with_name("held reviewed source")
     original = digest(source)
     before = json.loads(run("status", "--from-plan", review, "--json").stdout)
     lookup = run("status", destination, "--json", code=2)
-    assert "status --from-plan REVIEW" in lookup.stderr and "active saved migration review" in lookup.stderr
+    check_external_review_hint(run, lookup, before)
     published = {path: digest(path) for path in destination.glob("*.gplot")}
     assert published
     source.rename(parked)
@@ -3746,8 +3755,11 @@ def check_replot_changed_source(run, review, source, destination):
 def check_replot_confirmation_wait(run, process, review):
     # A current heartbeat distinguishes this coordinator from a stopped owner's
     # last observation. The farmer's replacement list is intentionally empty.
-    for options in ((), ("--live", "--compute", "off", "--timeout-ms", 15000)):
-        until = time.monotonic() + 60
+    # The live observation also launches the source and target reader probes
+    # while the coordinator is polling the same fixture. Allow the full query
+    # budget for this positive check. The bounded timeout is tested separately.
+    for options in ((), ("--live", "--compute", "off", "--timeout-ms", 60000)):
+        until = time.monotonic() + 120
         while True:
             result = json.loads(run("status", "--from-plan", review, *options, "--json").stdout)
             wait = result["coordinator"]["wait_reason"]
@@ -3778,12 +3790,7 @@ def check_external_review_entry(run, root, destination, review):
     initial = snapshot(destination, observations=False)
     for operation in ("plan", "fill", "status"):
         refused = run(operation, destination, code=2)
-        assert "This destination has a reviewed migration" in refused.stderr and "--from-plan" in refused.stderr
-        if operation == "plan" and os.name != "nt":
-            shown = shlex.split(refused.stderr.split("Inspect it with ", 1)[1].split(". To resume", 1)[0])
-            assert shown[:3] == ["xchplot2", "status", "--from-plan"] and Path(shown[3]).is_file()
-            actual = json.loads(run(*shown[1:], "--json").stdout)
-            assert actual["origin_review_digest"] == original["origin_review_digest"] and actual["journal_revision"] == original["journal_revision"]
+        check_external_review_hint(run, refused, original)
     assert snapshot(destination, observations=False) == initial
     copied = root / "copied active migration journal"
     (copied / ".xchplot2").mkdir(parents=True, mode=0o700)
@@ -4562,6 +4569,14 @@ def check_replot(binary, root, reference=None):
     assert status["durable_phase"] == "no-journal-found" and digest(prepared) == prepared_hash
     dotted = str(direct) + "/./.xchplot2/../.xchplot2/./grow-replot.review"
     assert json.loads(run("status", "--from-plan", dotted, "--json").stdout)["durable_phase"] == status["durable_phase"]
+    private_alias = directory / "private metadata alias"
+    private_alias.symlink_to(prepared.parent, target_is_directory=True)
+    before = snapshot(direct)
+    for selector in (prepared.parent, private_alias):
+        for operation in (("plan",), ("fill",), ("status",), ("plan", "--status"), ("pause", "--policy-only")):
+            refused = run(*operation, selector, code=2)
+            assert "reserved .xchplot2" in refused.stderr, (operation, selector, refused.stderr)
+            assert snapshot(direct) == before, "private directory selection changed the prepared migration"
     copied = directory / "other job" / ".xchplot2"
     copied.mkdir(mode=0o700, parents=True)
     shutil.copy2(prepared, copied / prepared.name)
@@ -5323,13 +5338,17 @@ def check_replot(binary, root, reference=None):
         raw_manifest.write_text(f"{staged_k} {staged_strength} 0 {staged_meta} raw-v2 {staged_group} {staged_memo} " +
                                 json.dumps(str(reserved), ensure_ascii=False) + ' "ordinary.plot2"\n', encoding="utf-8")
         for operation in (
+                ("plan", reserved, *options),
                 ("fill", reserved, *keys, *options),
+                ("status", reserved),
+                ("pause", reserved, "--policy-only"),
                 ("plot", "-k", 18, "-n", 1, *keys, "-o", reserved,
                  "--devices", "cpu", "--compute", "off", "-M", ram),
                 ("batch", raw_manifest, "--devices", "cpu", "--compute", "off", "-M", ram)):
             refused = run(*operation, code=2)
-            assert "reserved .xchplot2" in refused.stdout + refused.stderr
-            assert migration_snapshot() == guarded, "ordinary fill, plot or raw batch changed reserved migration bookkeeping"
+            diagnostic = refused.stdout + refused.stderr
+            assert "reserved .xchplot2" in diagnostic, (operation[0], reserved, diagnostic)
+            assert migration_snapshot() == guarded, "a reserved directory selection changed migration bookkeeping"
     run(*execute, point="replot-replacement-published", code=86)
     check_external_review_entry(run, directory, farm, review_file)
     replacement_hash = digest(final)
