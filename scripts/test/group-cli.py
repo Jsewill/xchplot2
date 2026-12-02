@@ -706,6 +706,7 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
         moved.rename(policy)
     run("fill", *lanes, "--resume", *external)
     verify(next(lanes[1].glob("*.gplot")))
+    check_retired_external_owner(run, verify, root, runtime)
 
     auto_job = root / "automatic scratch recovery"
     auto_job.mkdir()
@@ -722,6 +723,50 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
     finally:
         policy.rmdir()
         moved.rename(policy)
+
+
+def check_retired_external_owner(run, verify, root, runtime):
+    # Interrupt before an optional filesystem receipt can replace the terminal checkpoint.
+    job = root / "retained external assignment"
+    scratch = root / "retained assignment scratch"
+    job.mkdir()
+    scratch.mkdir()
+    external = [*runtime, "--construction", "external", "--batch-members", 1,
+                "-t", scratch, "--temp-capacity-bytes", "64M"]
+    run("fill", job, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "--group-members", 1,
+        "--max-groups", 1, "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
+        *external, point="external-handoff-retired", code=86)
+    run("fill", job, "--resume", *external)
+    published, = job.glob("*.gplot")
+    expected = digest(published)
+    operator_name = job / "operator kept this group"
+    published.rename(operator_name)
+    inspected = json.loads(run("status", job, "--inspect", "--json").stdout)
+    assert inspected["inspection_complete"] and inspected["destinations"][0]["completed_members"] == 1
+    saved = root / "preserved original outside the assignment"
+    operator_name.rename(saved)
+    repaired = json.loads(run("fill", job, "--resume", *external, "--json").stdout.splitlines()[-1])
+    recovered, = job.glob("*.gplot")
+    assert repaired["generated_members"] == 1 and digest(recovered) == digest(saved) == expected
+    verify(recovered)
+
+    # A literal manifest filename resembling an old farm work key has no directory grant.
+    literal = root / "literal external target"
+    literal.mkdir()
+    lookalike = literal / ("grow-group-" + "0" * 20 + ".gplot")
+    group, k, strength, members, collection, memo = header(recovered)
+    manifest = root / "literal external.tsv"
+    manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2-grouped {group} {memo} "
+                        f"{json.dumps(str(literal), ensure_ascii=False)} {lookalike.name} {members}\n", encoding="utf-8")
+    named = ["batch", manifest, *external]
+    run(*named, point="external-handoff-retired", code=86)
+    run(*named, "--resume")
+    original = root / "preserved literal external object"
+    lookalike.rename(original)
+    shutil.copyfile(original, lookalike)
+    refused = run("grow", lookalike, "--max-members", members + 1, *external, code=2)
+    assert "external native owner changed" in refused.stderr, refused.stderr
+    assert digest(lookalike) == digest(original) == expected
 
 
 def watch_status(command, log, *selectors, after_first=None, timeout=30):
@@ -2005,9 +2050,8 @@ def check_farm_returning_drives(run, command, verify, root):
 
 
 def check_empty_capacity_probe(run, root, keys, construction):
-    # An older external writer can leave its retired, empty private target at
-    # the first unused grant after a capacity stop. Preserve and guard it on
-    # resume without charging a pending group or counting a publication.
+    # A user file and an empty target left by an older writer can have the
+    # same name. Neither can establish an assignment on its own.
     probe_dirs = [root / "probe capacity a", root / "probe capacity b"]
     probe_scratch = root / "probe scratch"
     for directory in [*probe_dirs, probe_scratch]:
@@ -2038,18 +2082,21 @@ def check_empty_capacity_probe(run, root, keys, construction):
     run("plan", probe_dirs[0], "--capacity-bytes", "16M", "--json")
     unexpected = probe_dirs[0] / f"grow-group-{closed['allocation_grant_files']:020d}.gplot.partial"
     unexpected.touch(exist_ok=False)
-    run("plan", "--resume", probe_dirs[0], "--json", code=2)
+    run("plan", "--resume", probe_dirs[0], "--json")
     assert unexpected.stat().st_size == 0
-    unexpected.unlink()
     placeholder.write_bytes(b"occupied")
-    run("plan", "--resume", probe_dirs[0], "--json", code=2)
+    run("plan", "--resume", probe_dirs[0], "--json")
     assert placeholder.read_bytes() == b"occupied"
     placeholder.write_bytes(b"")
+    unexpected.write_bytes(b"occupied")
     run("retire", probe_dirs[0], "--destination", probe_dirs[0], "--quiet")
-    retired = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)["destinations"][0]
+    status = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)
+    assert status["inspection_complete"]
+    retired = status["destinations"][0]
     assert retired["detached_reclaimed"] and retired["completed_members"] == closed["completed_members"]
-    assert not placeholder.exists()
-    print("PASS capacity-stop recovery, occupied target refusal and retirement of the withdrawn probe", flush=True)
+    assert placeholder.stat().st_ino == stamp.st_ino and not placeholder.stat().st_size
+    assert unexpected.read_bytes() == b"occupied"
+    print("PASS capacity-stop recovery and retirement preserve unclaimed files", flush=True)
 
 
 def check_missing_sealed_groups(run, verify, root):
@@ -2145,6 +2192,17 @@ def check_missing_sealed_groups(run, verify, root):
     run(*fill, "--quiet", code=2)
     assert digest(plots[1]) == wrong and plan.read_bytes() == identity
     plots[1].unlink()
+    # A sealed assignment can be regenerated, but it does not own a new
+    # operator file at its old construction path.
+    member = hashlib.sha256(bytes.fromhex(group) + bytes([0, 0, collection])).hexdigest()
+    obstacles = [directory / f"grow-group-{ordinal:020d}-p{member}.gplot.partial" for ordinal in range(3)]
+    for obstacle in obstacles:
+        obstacle.write_bytes(b"keep")
+    refusal = run(*fill, "--quiet", code=2).stderr
+    assert "Move that file aside" in refusal and any(str(obstacle) in refusal for obstacle in obstacles), refusal
+    assert all(obstacle.read_bytes() == b"keep" for obstacle in obstacles)
+    for obstacle in obstacles:
+        obstacle.unlink()
     run(*fill, "--quiet", point="initialized", code=86)
     run(*fill, "--quiet")
     assert lookalike.read_bytes() == b"unrelated file with the old plot name"

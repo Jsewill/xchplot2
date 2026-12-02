@@ -242,6 +242,8 @@ use a verified, uniquely assigned group at its new location even when another
 file occupies the previous path. When the requested group needs to be
 written and another file occupies its path, xchplot2 preserves that file
 and reports the conflict. Move it aside or choose an unused output name.
+On Windows, if another program has a possible match open for writing,
+let it finish and repeat the same resume command.
 If `grow` has extended a completed group, `plot --resume` and `batch --resume`
 preserve its members and can still reconstruct missing files in the same job.
 Grouped construction normally appends `.partial` to a `.gplot` or `.plot2`
@@ -926,6 +928,9 @@ membership. To wait for backups, run `xchplot2 pause DIR --destination DIR
 destination writer has stopped, restore the original files, then run
 `xchplot2 resume DIR --destination DIR`. A rebuilt group keeps its original identity and uses its new publication
 time in the filename. Status shows the actual path of each located group.
+An empty or truncated working file without a checkpoint stays in place when
+you retire a destination. If it occupies the exact path needed to rebuild a
+group, the diagnostic identifies the file to move aside before resuming.
 
 Inspection checks publication identity, membership and construction records.
 Use `xchplot2 verify FILE --full` to check proofs. If a published file is

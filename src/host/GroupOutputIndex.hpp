@@ -5,6 +5,7 @@
 #include "host/GroupEngine.hpp"
 #include "host/GroupFarmInventory.hpp"
 #include <map>
+#include <tuple>
 
 namespace group_grow
 {
@@ -52,6 +53,29 @@ private:
         }
         return true;
     }
+#ifdef _WIN32
+    using GroupFields = std::tuple<std::array<uint8_t, 32>, uint8_t, uint8_t, uint8_t>;
+    std::map<GroupFields, Path> unpinned_groups_;
+    static GroupFields group_fields(Header const& h) { return {h.group_id.data(), h.meta_group, h.k, h.strength}; }
+    // A log or another active plot can share reads while declining the inventory
+    // pin. Read the fixed identity fields twice, allowing unrelated payload writes.
+    // A shared handle can exclude an assignment but cannot establish a match.
+    static std::optional<Header> shared_header(Path const& path, file_io::Stat const& named)
+    {
+        auto const use = file_io::FileUse::ordinary;
+        int const fd = file_io::open_file(path, file_io::read_only | file_io::no_follow | file_io::close_on_exec, 0600, use);
+        if (fd < 0) return {};
+        farm::inventory_detail::Handle file(fd);
+        file_io::Stat opened{}, current{};
+        Header first{}, last{};
+        auto const observed = [&](Header& h) { return file_io::read_at(fd, &h, sizeof(h), 0) == file_io::Count(sizeof(h)); };
+        if (!observed(first) || file_io::inspect_fd(fd, &opened, use) || !file_io::same_file(opened, named) ||
+            !observed(last) || first.magic != last.magic ||
+            (first.magic == PlotGroupFile::MAGIC && group_fields(first) != group_fields(last)) ||
+            file_io::inspect_link(path, &current, use) || !file_io::same_file(opened, current)) return {};
+        return first;
+    }
+#endif
 public:
     // Fast path for a saved locator. The owning writer still checks its entire
     // index and publication barriers before crediting the file.
@@ -93,6 +117,11 @@ public:
 #ifdef __linux__
         auto const mount = farming_mount_id(root.handle.fd);
 #endif
+        auto charge = [&](uint64_t bytes, size_t depth) {
+            require(bytes <= memory_limit - std::min(memory_limit, memory_ + (depth + 1) * 4096),
+                "public plot identity index exceeds --max-host-ram");
+            memory_ += bytes;
+        };
         auto observe = [&](Root const& parent, Path const& name, file_io::Stat const& before,
             Path const& logical, Entry location, size_t depth)
         {
@@ -102,6 +131,18 @@ public:
             try { pin.emplace(parent, file_io::path_text(name), false, false, use); }
             catch (std::runtime_error const&)
             {
+#ifdef _WIN32
+                if (auto const h = shared_header(path, named))
+                {
+                    if (h->magic == PlotGroupFile::MAGIC && !unpinned_groups_.contains(group_fields(*h)))
+                    {
+                        charge(sizeof(decltype(unpinned_groups_)::value_type) + 256 +
+                            2 * path.native().size() * sizeof(Path::value_type), depth);
+                        unpinned_groups_.emplace(group_fields(*h), path);
+                    }
+                    return;
+                }
+#endif
                 if (unreadable_.empty()) unreadable_ = path;
                 return;
             }
@@ -159,11 +200,8 @@ public:
             require(stream_state::stamp(farm::inventory_detail::stat(source.handle, use)) == stamp &&
                 !file_io::inspect_link(path, &named, use) && file_io::same_file(held, named) && stream_state::stamp(named) == stamp,
                 "public plot changed while its header was read");
-            uint64_t const bytes = sizeof(Candidate) + sizeof(Key) + 256 + memo.capacity() +
-                2 * observed.path.native().size() * sizeof(Path::value_type);
-            require(bytes <= memory_limit - std::min(memory_limit, memory_ + (depth + 1) * 4096),
-                "public plot identity index exceeds --max-host-ram");
-            memory_ += bytes;
+            charge(sizeof(Candidate) + sizeof(Key) + 256 + memo.capacity() +
+                2 * observed.path.native().size() * sizeof(Path::value_type), depth);
             (location == Entry::staged ? pending_ : candidates_).emplace(Key{header.group_id.data(), header.meta_group},
                 Candidate{std::move(observed), header.k, header.strength, std::move(memo), complete_memo, location, internal});
         };
@@ -319,11 +357,28 @@ public:
         scan(scan, root, 0, false);
     }
     uint64_t memory_bytes() const { return memory_; }
-    Path const& unreadable() const { return unreadable_; }
+    Path const& unreadable() const {
+#ifdef _WIN32
+        if (unreadable_.empty() && !unpinned_groups_.empty()) return unpinned_groups_.begin()->second;
+#endif
+        return unreadable_;
+    }
     size_t size() const { return candidates_.size(); }
     size_t pending_size() const { return pending_.size(); }
     bool has_moves() const { return moves_; }
     std::optional<Observation> find(Identity const& expected) const { return match(candidates_, expected); }
+    std::optional<Observation> find_manifest_output(Identity const& expected) const
+    {
+        auto found = find(expected);
+        Path const* blocked = !found && !unreadable_.empty() ? &unreadable_ : nullptr;
+#ifdef _WIN32
+        if (auto const active = unpinned_groups_.find(group_fields(expected.header)); active != unpinned_groups_.end())
+            blocked = &active->second;
+#endif
+        if (blocked) throw std::runtime_error("cannot locate the saved plot while " + file_io::path_text(*blocked) +
+            " cannot be inspected; close any writer using it or restore read access and retry");
+        return found;
+    }
     // Private bytes can identify the original construction target for its
     // writer. They cannot establish visibility or satisfy a publication.
     std::optional<Observation> find_pending(Identity const& expected, uint64_t ordinal) const { return match(pending_, expected, false, ordinal); }
