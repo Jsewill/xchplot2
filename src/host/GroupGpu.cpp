@@ -484,9 +484,7 @@ std::string GpuProducer::device_loss(std::exception_ptr failure, std::string_vie
     try { if (failure) std::rethrow_exception(failure); }
     catch (pos2gpu::CudaError const& e)
     {
-        if (e.code == cudaErrorIllegalAddress || e.code == cudaErrorContextIsDestroyed ||
-            e.code == cudaErrorLaunchFailure || e.code == cudaErrorAssert ||
-            e.code == cudaErrorLaunchTimeout || e.code == cudaErrorECCUncorrectable)
+        if (e.device_lost())
             return e.what();
     }
     catch (...) {}

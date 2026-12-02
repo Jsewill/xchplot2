@@ -12,6 +12,7 @@
 #include "device_options.hpp"
 #include "runtime_options.hpp"
 #include "size_options.hpp"
+#include "host/ShellArgument.hpp"
 #include "gpu/DeviceIds.hpp"   // device_label() — never print a raw device id
 #include "host/GpuPlotter.hpp"
 #include "host/TempFile.hpp"
@@ -772,6 +773,26 @@ int batch_exit_code(pos2gpu::BatchResult const& res, std::size_t requested)
 {
     if (res.plots_failed) return 3;
     return res.plots_written + res.plots_skipped < requested ? 4 : 0;
+}
+
+// The saved manifest holds the identities of an unseeded job. A fresh plot
+// command could generate different ones, especially after a quiet failure.
+void print_job_recovery(char const* command, std::filesystem::path const& manifest,
+                        pos2gpu::BatchOptions const& opts, std::string const& devices, bool cpu)
+{
+    std::cerr << '[' << command << "] " << (cpu ? "To resume this job on the CPU, run " : "To resume this job, run ")
+              << "xchplot2 batch --resume";
+    if (cpu) std::cerr << " --devices cpu";
+    else if (!devices.empty()) std::cerr << " --devices " << pos2gpu::shell_argument(devices);
+    if (cpu && !opts.cpu_workers) std::cerr << " --cpu-workers auto";
+    else if (opts.cpu_workers != pos2gpu::kCpuWorkersAuto)
+        std::cerr << " --cpu-workers " << (opts.cpu_workers == pos2gpu::kCpuWorkersMax ? "max" : std::to_string(opts.cpu_workers));
+    else if (!cpu && opts.cpu_opt_in) std::cerr << " --cpu";
+    if (opts.has_max_host_ram) std::cerr << " --max-host-ram " << (opts.max_host_ram ? std::to_string(opts.max_host_ram) : "min");
+    auto const& scratch = pos2gpu::plot_runtime_options().temp_directory;
+    if (!cpu && !scratch.empty()) std::cerr << " --temp-dir " << pos2gpu::shell_path(group_grow::file_io::native_path(scratch));
+    if (!cpu && !opts.auto_host_ram_spill) std::cerr << " --no-auto-spill";
+    std::cerr << " -- " << pos2gpu::shell_path(manifest) << '\n';
 }
 
 // Allocate a private directory on the roomiest writable RAM filesystem.
@@ -2102,6 +2123,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     if (mode == "batch") {
         if (argc < 3) { print_command_help(argv[0], mode, std::cerr); return 1; }
         std::string manifest;
+        std::filesystem::path ordinary_manifest;
+        std::string recovery_devices;
         pos2gpu::BatchOptions opts{};
         std::vector<std::string> group_options;
         std::string single_member_tuning;
@@ -2210,6 +2233,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                                  "(got '" << argv[i] << "')\n";
                     return 1;
                 }
+                recovery_devices = argv[i];
             }
             else {
                 std::cerr << "Error: unknown argument: " << a << "\n";
@@ -2249,15 +2273,20 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     throw std::invalid_argument("--compute requires auto or off");
                 if (requests_group_executor(group_options) || opts.streaming_tier == "pool")
                     throw std::invalid_argument("group construction options require a grouped manifest created with plot --group-members");
+                ordinary_manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
                 res = pos2gpu::run_batch(entries, opts);
             }
             if (!opts.quiet) print_run_summary("[batch]", res, opts.verbose);
+            if (res.plots_failed && !ordinary_manifest.empty())
+                print_job_recovery("batch", ordinary_manifest, opts, recovery_devices, res.gpu_admission_failed || !res.lost_gpu_devices.empty());
             return batch_exit_code(res, entries.size());
         } catch (pos2gpu::PlotInterrupted const& e) {
             std::cerr << "[batch] " << e.what() << "\n";
             return 4;
         } catch (std::exception const& e) {
             std::cerr << "[batch] FAILED: " << e.what() << "\n";
+            if (!ordinary_manifest.empty()) print_job_recovery("batch", ordinary_manifest, opts, recovery_devices,
+                pos2gpu::batch_gpu_unavailable(e));
             return 2;
         }
     }
@@ -2443,6 +2472,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         std::string seed_hex;
         std::string manifest_path;
         std::vector<int> plot_device_ids;
+        std::string recovery_devices;
         bool plot_use_all_devices = false;
         bool plot_devices_specified = false;
         int  plot_cpu_workers     = pos2gpu::kCpuWorkersAuto;  // count, once selected
@@ -2595,6 +2625,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                                  "of device ids (got '" << argv[i] << "')\n";
                     return 1;
                 }
+                recovery_devices = argv[i];
                 plot_device_ids       = std::move(tmp.device_ids);
                 plot_use_all_devices  = tmp.use_all_devices;
                 plot_devices_specified = true;
@@ -2712,8 +2743,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             have_base_seed = true;
         }
 
+        std::filesystem::path ordinary_manifest;
+        pos2gpu::BatchOptions opts{};
         try {
-            pos2gpu::BatchOptions opts{};
             opts.verbose           = verbose;
             opts.skip_existing     = skip_existing;
             opts.continue_on_error = continue_on_error;
@@ -2938,14 +2970,21 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (group_requested) res = pos2gpu::run_group_batch(entries, opts, std::move(parsed_group_options));
             else
 #endif
+            {
+                ordinary_manifest = io::absolute_path(job_path);
                 res = pos2gpu::run_batch(entries, opts);
+            }
             if (!plot_quiet) print_run_summary("[plot]", res, verbose);
+            if (res.plots_failed && !ordinary_manifest.empty())
+                print_job_recovery("plot", ordinary_manifest, opts, recovery_devices, res.gpu_admission_failed || !res.lost_gpu_devices.empty());
             return batch_exit_code(res, entries.size());
         } catch (pos2gpu::PlotInterrupted const& e) {
             std::cerr << "[plot] " << e.what() << "\n";
             return 4;
         } catch (std::exception const& e) {
             std::cerr << "[plot] FAILED: " << e.what() << "\n";
+            if (!ordinary_manifest.empty()) print_job_recovery("plot", ordinary_manifest, opts, recovery_devices,
+                pos2gpu::batch_gpu_unavailable(e));
             return 2;
         }
     }

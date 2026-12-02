@@ -9,6 +9,11 @@ class CudaError : public std::runtime_error {
 public:
     CudaError(cudaError_t code, std::string const& operation)
         : std::runtime_error(operation + ": " + cuda_error_text(code)), code(code) {}
+    bool device_lost() const noexcept {
+        return code == cudaErrorIllegalAddress || code == cudaErrorContextIsDestroyed ||
+            code == cudaErrorLaunchFailure || code == cudaErrorAssert ||
+            code == cudaErrorLaunchTimeout || code == cudaErrorECCUncorrectable;
+    }
     cudaError_t code;
 };
 

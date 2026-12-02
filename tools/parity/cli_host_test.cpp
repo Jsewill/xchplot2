@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include "gpu/CudaDeviceList.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/BatchGpuSelection.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupFile.hpp"
 #include "host/WindowsFile.hpp"
@@ -91,6 +92,11 @@ std::vector<pos2gpu::BatchEntry> last_entries;
 std::size_t write_limit = std::numeric_limits<std::size_t>::max();
 bool fail_remaining = false;
 bool throw_remaining = false;
+bool lose_gpu = false;
+class TestGpuUnavailable : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 int keygen_calls = 0;
 int interrupt_keygen_call = 0;
 int cli(std::vector<std::string> args)
@@ -120,6 +126,7 @@ std::vector<GpuDeviceInfo> list_gpu_devices() { return {}; }
 std::string plot_to_file(GpuPlotOptions const& options, std::string const&)
 { last_test_options = options; return {}; }
 std::vector<std::string> worker_labels(std::vector<int> const& d) { return std::vector<std::string>(d.size(), "test"); }
+bool batch_gpu_unavailable(std::exception const& error) { return dynamic_cast<TestGpuUnavailable const*>(&error); }
 size_t batch_worker_count(BatchOptions const&, int, int) { return 1; }
 BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const& opts)
 {
@@ -134,6 +141,12 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
             continue;
         }
         if (result.plots_written == write_limit) {
+            if (lose_gpu) {
+                if (throw_remaining) throw TestGpuUnavailable("test GPU unavailable");
+                ++result.plots_failed;
+                result.lost_gpu_devices.insert(0);
+                break;
+            }
             if (throw_remaining) throw std::runtime_error("test write failure");
             if (fail_remaining) { ++result.plots_failed; continue; }
             break;
@@ -882,6 +895,23 @@ int main(int argc, char** argv)
     catch (std::exception const&) { refused = true; }
     assert(refused && !std::filesystem::exists(dir / "bad.tsv"));
 
+    // A shape change on an all-device run must not probe a lost GPU or
+    // select a different backend for it. The already-admitted peer survives.
+    {
+        pos2gpu::BatchOptions selection; selection.use_all_devices = true; selection.device_ids = {2};
+        pos2gpu::BatchResult prior;
+        int enumerations = 0;
+        auto discover = [&] { ++enumerations; return std::vector<int>{1, 2, 3}; };
+        assert((pos2gpu::batch_gpu_candidates(selection, prior, discover) == std::vector<int>{1, 2, 3}));
+        for (int id : {-2, 1, 2}) {
+            pos2gpu::WorkerTimeline worker; worker.device_id = id; prior.workers.push_back(worker);
+        }
+        prior.lost_gpu_devices.insert(2);
+        assert((pos2gpu::batch_gpu_candidates(selection, prior, discover) == std::vector<int>{1}));
+        selection.use_all_devices = false;
+        assert(pos2gpu::batch_gpu_candidates(selection, prior, discover).empty() && enumerations == 1);
+    }
+
     auto const plots = dir / "plots with spaces";
     std::vector<std::string> args = {"plot", "--config", config.string(), "-k", "18", "-n", "3",
         "-f", std::string(96, 'a'), "--pool-ph", std::string(64, 'b'), "-o", plots.string(),
@@ -964,6 +994,29 @@ int main(int argc, char** argv)
     for (auto const& file : std::filesystem::directory_iterator(plots))
         if (file.path().extension() == ".tsv") job = file.path();
     assert(pos2gpu::parse_manifest(job.string()) == original);
+    // A GPU failure after private identities exist includes the exact original
+    // manifest even in quiet mode. Generic failures keep the selected device.
+    auto failed_job = args;
+    auto const loss_path = dir / "worker's job.tsv";
+    failed_job.insert(failed_job.end(), {"--manifest", loss_path.string(), "-d", "gpu0"});
+    std::string recovery;
+    lose_gpu = true;
+    assert(capture(failed_job, &recovery).first == 3);
+    auto const cpu_retry = "xchplot2 batch --resume --devices cpu --max-host-ram 268435456 -- ";
+#ifdef _WIN32
+    std::string const quote_name = "worker''s job.tsv'";
+#else
+    std::string const quote_name = "worker'\\''s job.tsv'";
+#endif
+    assert(recovery.find(cpu_retry) != recovery.npos && recovery.find(quote_name) != recovery.npos);
+    auto batch_retry = std::vector<std::string>{"batch", loss_path.string(), "--config", config.string(),
+        "--resume", "--devices", "gpu0", "-M", "256M", "--quiet"};
+    throw_remaining = true; write_limit = 0;
+    assert(capture(batch_retry, &recovery).first == 2 && recovery.find(cpu_retry) != recovery.npos);
+    lose_gpu = false;
+    assert(capture(batch_retry, &recovery).first == 2 && recovery.find("--devices 'gpu0'") != recovery.npos &&
+        recovery.find("on the CPU") == recovery.npos);
+    throw_remaining = false; write_limit = 1;
     assert(failed_output == (plots / original[0].out_name).string() + '\n');
     write_limit = 0; fail_remaining = false;
     auto resume = args; resume.push_back("-r");

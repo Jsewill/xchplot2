@@ -576,6 +576,40 @@ def check_manifest_owner(args, job):
         foreign.unlink()
 
 
+def check_ordinary_gpu_recovery(binary, out, farmer):
+    # Hide GPUs so the real admission boundary fails without resetting a device.
+    directory = out / "farmer's $plots"
+    directory.mkdir()
+    env = dict(os.environ, ACPP_VISIBILITY_MASK="omp", CUDA_VISIBLE_DEVICES="",
+               XDG_CONFIG_HOME=str(directory / "empty-config"))
+
+    def run(*args, status=0):
+        result = subprocess.run([binary, *args], env=env, text=True, capture_output=True, timeout=90)
+        assert result.returncode == status, (args, result.stdout, result.stderr)
+        return result
+
+    def retry(failure, manifest):
+        line, = (line for line in failure.stderr.splitlines() if "To resume this job on the CPU, run " in line)
+        args = shlex.split(line.split(", run ", 1)[1])
+        assert args == ["xchplot2", "batch", "--resume", "--devices", "cpu",
+                        "--max-host-ram", "536870912", "--", str(manifest)], args
+        run(*args[1:])
+
+    options = ["--config", os.devnull, "--compute", "off", "--quiet", "--max-host-ram", "512M"]
+    failure = run("plot", *options, "-k", "18", "-n", "2", "-f", farmer, "--pool-ph", "42" * 32,
+                  "-o", directory, status=2)
+    manifest, = directory.glob("xchplot2-job-*.tsv")
+    assert not list(directory.glob("*.gplot"))
+    retry(failure, manifest)
+    first, second = sorted(directory.glob("*.gplot"))
+    original = (first.stat().st_ino, first.stat().st_mtime_ns, first.read_bytes())
+    missing = second.read_bytes()
+    second.unlink()
+    failure = run("batch", manifest, *options, "--devices", "gpu", "--resume", "--continue-on-error", status=3)
+    retry(failure, manifest)
+    assert original == (first.stat().st_ino, first.stat().st_mtime_ns, first.read_bytes()) and second.read_bytes() == missing
+
+
 def main(cancel_signal):
     windows = os.name == "nt"
     label = "Windows Ctrl-Break" if windows else signal.Signals(cancel_signal).name
@@ -593,6 +627,8 @@ def main(cancel_signal):
             out = Path(directory)
             # These checks exercise local CPU plotting with its ordinary defaults.
             os.environ["XDG_CONFIG_HOME"] = str(out / "empty-compute-settings")
+            if sys.platform == "linux" and cancel_signal == signal.SIGINT:
+                check_ordinary_gpu_recovery(binary, out, farmer)
             args = [binary, "plot", "--config", os.devnull, "-k", "22", "-n", "12",
                     "-f", farmer, "--pool-ph", "42" * 32, "-o", str(out),
                     "--devices", "cpu", "--cpu-workers", "2", "--quiet", "--no-progress"]

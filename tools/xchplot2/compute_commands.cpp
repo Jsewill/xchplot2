@@ -3,6 +3,7 @@
 #include "firewall_options.hpp"
 #include "size_options.hpp"
 #include "compute_pairing.hpp"
+#include "host/ShellArgument.hpp"
 #include "host/Cancel.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputePool.hpp"
@@ -28,30 +29,8 @@ bool enabled(std::string const& value)
     require(value == "on" || value == "off" || value == "true" || value == "false", "--discovery requires on or off");
     return value == "on" || value == "true";
 }
-std::string powershell_literal(std::string value)
-{
-    // PowerShell accepts typographic apostrophes as single-quote delimiters.
-    for (std::string_view quote : {"'", "‘", "’", "‚", "‛"})
-        for (size_t i = value.find(quote); i != value.npos; i = value.find(quote, i + 2 * quote.size()))
-            value.insert(i, quote);
-    return "'" + value + "'";
-}
 } // namespace
-std::string pos2gpu::compute_shell_path(std::filesystem::path const& path)
-{
-    auto const text = path.u8string();
-#ifdef _WIN32
-    return powershell_literal({text.begin(), text.end()});
-#else
-    std::string result = "'";
-    for (char8_t c : text)
-    {
-        if (c == '\'') result += "'\\'";
-        result += char(c);
-    }
-    return result + '\'';
-#endif
-}
+std::string pos2gpu::compute_shell_path(std::filesystem::path const& path) { return shell_path(path); }
 pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults defaults,
     std::vector<std::pair<std::string, std::string>> const& settings)
 {

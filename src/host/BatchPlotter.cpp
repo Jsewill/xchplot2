@@ -2,6 +2,7 @@
 
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/BatchGpuSelection.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmMetadata.hpp"
@@ -22,6 +23,7 @@
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/TempFile.hpp"  // resolve_dir / dir_is_ram_backed — spill temp-dir guard
 #include "gpu/CudaDeviceList.hpp"
+#include "gpu/CudaError.hpp"
 #include "gpu/DeviceIds.hpp"  // kCpuDeviceId for the --cpu device-list mixin
 #include "host/NumaTopology.hpp"  // CPU-node enumeration + per-worker pinning
 
@@ -181,6 +183,17 @@ class BatchAdmissionError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+
+class BatchGpuUnavailable : public BatchAdmissionError {
+public:
+    using BatchAdmissionError::BatchAdmissionError;
+};
+
+bool batch_device_lost(std::exception const& error)
+{
+    auto const* cuda = dynamic_cast<CudaError const*>(&error);
+    return cuda && cuda->device_lost();
+}
 
 // Rough per-plot upper-bound estimate for the disk preflight. The actual
 // compressed plot file is smaller (FSE over proof-fragment stubs); this
@@ -1869,8 +1882,9 @@ BatchResult run_batch_slice(PendingPlots entries,
     live_work_start(live, worker_id, res.work_start_seconds);
 
     std::atomic<size_t> plots_failed_consumer{0};
-    auto stop_consumer = [&] {
-        stop_claiming();
+    std::atomic<bool> device_lost{false};
+    auto stop_consumer = [&](bool stop_team = true) {
+        if (stop_team) stop_claiming();
         consumer_failed = true;
         chan.close();
         slot_gate.abort();
@@ -1921,8 +1935,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                         "%s plot %zu FAILED (write %s): %s\n",
                         log_prefix.c_str(),
                         item.index, full_path.c_str(), e.what());
-                    if (!opts.continue_on_error) {
-                        stop_consumer();
+                    if (batch_device_lost(e)) device_lost = true;
+                    if (!opts.continue_on_error || device_lost) {
+                        stop_consumer(!opts.continue_on_error);
                         return;
                     }
                 }
@@ -2026,10 +2041,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                 std::fprintf(stderr,
                     "%s plot %zu FAILED (%s): %s\n",
                     log_prefix.c_str(), index, "CUDA", e.what());
-                if (!opts.continue_on_error) {
-                    stop_claiming();
-                    break;
-                }
+                if (batch_device_lost(e)) device_lost = true;
+                if (!opts.continue_on_error) stop_claiming();
+                if (!opts.continue_on_error || device_lost) break;
                 continue;
             }
 
@@ -2080,6 +2094,7 @@ BatchResult run_batch_slice(PendingPlots entries,
 
     res.plots_written = plots_done.load();
     res.plots_failed  = producer_failed + plots_failed_consumer.load();
+    if (device_lost) res.lost_gpu_devices.insert(device_id);
     res.total_wall_seconds = std::chrono::duration<double>(
                                 std::chrono::steady_clock::now() - t_start).count();
     return res;
@@ -2218,6 +2233,11 @@ BatchResult run_batch_sharded(PendingPlots entries,
                 index, entry.out_name.c_str(), e.what());
             ++plots_failed_producer;
             live_fail(live, 0, "[shard-plot]", opts, t_start);
+            if (batch_device_lost(e)) {
+                // All the devices form one worker for this explicit strategy.
+                res.lost_gpu_devices.insert(device_ids.begin(), device_ids.end());
+                break;
+            }
             if (!opts.continue_on_error) {
                 break;
             }
@@ -2856,21 +2876,16 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 strength,
                                        std::string*        gate_note,
                                        std::vector<std::string>* rejected,
-                                       GpuHostReservations& gpus, bool multiple_rows = true)
+                                       GpuHostReservations& gpus, bool multiple_rows = true,
+                                       BatchResult const& prior = {})
 {
     validate_plot_parameters(k, strength);
-    std::vector<int> device_ids = opts.device_ids;
-    if (opts.use_all_devices) {
-        // A named index can opt a device into a mixed selector even when
-        // automatic dispatch skips it. An overlapping index gets one worker.
-        for (auto const& gpu : list_gpu_devices()) {
-            if (!gpu.auto_dispatchable) continue;
-            int const id = static_cast<int>(gpu.id);
-            if (std::find(device_ids.begin(), device_ids.end(), id) == device_ids.end()) device_ids.push_back(id);
-        }
-        std::sort(device_ids.begin(), device_ids.end());
-    }
-    if (opts.devices_specified && !opts.use_all_devices && device_ids.empty() && !opts.cpu_selected())
+    auto device_ids = batch_gpu_candidates(opts, prior, [] {
+        std::vector<int> ids;
+        for (auto const& gpu : list_gpu_devices()) if (gpu.auto_dispatchable) ids.push_back(int(gpu.id));
+        return ids;
+    });
+    if (opts.devices_specified && !opts.use_all_devices && opts.device_ids.empty() && !opts.cpu_selected())
         throw std::invalid_argument("no local devices selected");
 
     // Zero-config (no --devices and not --devices all) historically means "the
@@ -2886,7 +2901,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     // a GPU onto a run that named CPU and only CPU.
     bool const gpu_implicit = device_ids.empty() && !opts.use_all_devices
                               && !opts.devices_specified;
-    if (gpu_implicit) {
+    if (gpu_implicit && prior.lost_gpu_devices.empty()) {
         auto const id = default_gpu_device();
         if (id >= 0) device_ids.push_back(id);
     }
@@ -2952,7 +2967,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
         if (device_ids.empty() && !opts.cpu_selected() && !dropped.empty()) {
             std::string msg = "no selected device passed plotting admission:";
             for (auto const& d : dropped) msg += "\n  - " + d;
-            throw BatchAdmissionError(msg);
+            throw BatchGpuUnavailable(msg);
         }
     }
     // Which CPU nodes are in. `cpu` / `all` take every node the host has, as
@@ -3133,6 +3148,11 @@ std::size_t batch_worker_count(BatchOptions const& opts, int k, int strength)
     return device_ids.size();
 }
 
+bool batch_gpu_unavailable(std::exception const& error)
+{
+    return dynamic_cast<BatchGpuUnavailable const*>(&error) || batch_device_lost(error);
+}
+
 static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opts,
     std::chrono::steady_clock::time_point t_start, size_t total, BatchResult const& prior);
 
@@ -3280,6 +3300,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         } catch (BatchAdmissionError const& e) {
             if (cancel_requested()) break;
             if (!opts.continue_on_error) throw;
+            if (dynamic_cast<BatchGpuUnavailable const*>(&e)) result.gpu_admission_failed = true;
             for (auto i : pending.first(count)) {
                 if (cancel_requested()) break;
                 report_failure(i, e);
@@ -3288,6 +3309,8 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
             continue;
         }
         if (count == entries.size()) return part;
+        result.lost_gpu_devices.merge(part.lost_gpu_devices);
+        result.gpu_admission_failed |= part.gpu_admission_failed;
         result.plots_written += part.plots_written;
         result.plots_skipped += part.plots_skipped;
         result.plots_failed += part.plots_failed;
@@ -3341,7 +3364,8 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     std::vector<std::string> rejected;
     GpuHostReservations gpus;
     std::vector<int> device_ids =
-        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, entries.size() > 1);
+        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, entries.size() > 1, prior);
+    if (device_ids.empty() && !prior.lost_gpu_devices.empty() && !opts.cpu_selected()) return {};
     for (auto const& reason : rejected)
         std::fprintf(stderr, "[batch] device dropped — %s\n", reason.c_str());
     std::string resolved_reason;
@@ -3381,7 +3405,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     }
 
     if (opts.use_all_devices && device_ids.empty())
-        throw BatchAdmissionError("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
+        throw BatchGpuUnavailable("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
 
     if (opts.verbose) {
         char const* name = "work-queue";
@@ -3462,7 +3486,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
             // CPU workers may have been trimmed to fund this GPU. Until a
             // row is claimed they can be re-admitted with its budget released.
             if (is_cpu_device(dev) || live.workers[0].work_start.load()) throw;
-            if (!opts.cpu_selected()) throw BatchAdmissionError(e.what());
+            if (!opts.cpu_selected()) throw BatchGpuUnavailable(e.what());
             std::fprintf(stderr, "[batch] device dropped — %s: %s\n", device_label(dev).c_str(), e.what());
             return run_selected_cpus();
         }
@@ -3572,7 +3596,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
                 // Memory, scratch availability or device initialization may
                 // change after preflight. Setup owns no rows to retry.
                 if (!is_cpu_device(device_ids[i]) && live.workers[i].work_start.load() == 0) {
-                    admission_refusals[i] = std::make_exception_ptr(BatchAdmissionError(e.what()));
+                    admission_refusals[i] = std::make_exception_ptr(BatchGpuUnavailable(e.what()));
                     std::fprintf(stderr, "[batch] device dropped — %s: %s\n", labels[i].c_str(), e.what());
                 } else {
                     per_worker_exc[i] = std::current_exception();
@@ -3613,6 +3637,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     for (size_t i = 0; i < N; ++i) {
         if (admission_refusals[i]) continue;
         BatchResult const& r = per_worker[i];
+        agg.lost_gpu_devices.insert(r.lost_gpu_devices.begin(), r.lost_gpu_devices.end());
         agg.plots_written += r.plots_written;
         agg.plots_skipped += r.plots_skipped;
         agg.plots_failed  += r.plots_failed;

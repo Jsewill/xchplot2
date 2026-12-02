@@ -97,8 +97,12 @@ volume, resume needs write access to an ordinary plot to confirm a replacement
 was flushed.
 If a previous build reported a GPU error while writing
 a file, use `xchplot2 verify FILE --full` to check a sample of its proofs.
-`--continue-on-error` logs per-plot failures and
-continues; both options work in `plot` and `batch` modes. Manifest paths may
+After a failed ordinary job, `plot` and `batch` print a resume command with
+the original manifest, including in quiet mode. When a GPU is unavailable,
+the command selects `--devices cpu` and keeps any host RAM limit. With
+`--continue-on-error`, workers continue past per-plot failures. A worker
+that loses its GPU stops claiming plots. Other selected workers can finish
+the remaining queue. Manifest paths may
 be double-quoted to include spaces, quotes, or backslashes; line breaks in
 paths are unsupported.
 
