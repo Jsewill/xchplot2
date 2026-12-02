@@ -47,65 +47,6 @@ namespace {
 // (e.g. cub::DeviceRadixSort::SortPairs<uint32_t, uint32_t>(...)).
 #define CHECK(...) ::pos2gpu::check_cuda((__VA_ARGS__), #__VA_ARGS__)
 
-// =====================================================================
-// T1 sort: by match_info, low k bits, stable. Uses CUB SortPairs with
-// (key=match_info, value=index) then permutes T1Pairings.
-// =====================================================================
-
-// Permute the T1 match output by sort indices, writing only the 8-byte
-// meta (meta_hi << 32 | meta_lo). match_info already lives in the sort's
-// key-output stream so we don't rematerialise it; the T2 match kernel
-// consumes (sorted_meta, sorted_mi) directly.
-__global__ void permute_t1(
-    T1PairingGpu const* __restrict__ src,
-    uint32_t const* __restrict__ indices,
-    uint64_t* __restrict__ dst_meta,
-    uint64_t count)
-{
-    uint64_t idx = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (idx >= count) return;
-    T1PairingGpu s = src[indices[idx]];
-    dst_meta[idx] = (uint64_t(s.meta_hi) << 32) | uint64_t(s.meta_lo);
-}
-
-__global__ void extract_t1_keys(
-    T1PairingGpu const* __restrict__ src,
-    uint32_t* __restrict__ keys_out,
-    uint32_t* __restrict__ vals_out,
-    uint64_t count)
-{
-    uint64_t idx = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (idx >= count) return;
-    keys_out[idx] = src[idx].match_info;
-    vals_out[idx] = uint32_t(idx);
-}
-
-// =====================================================================
-// T2 sort: same shape — sort indices by match_info.
-// =====================================================================
-
-// T3 match reads meta (8 B) and x_bits (4 B) from sorted_t2 but does not
-// touch match_info (passed as the parallel sorted_mi stream). Splitting
-// the sort output into meta[] and xbits[] arrays drops the per-access
-// line footprint from 16 B to 12 B, cutting L1/TEX line fetches on an
-// L1-throughput-bound kernel.
-//
-// Reads SoA input (src_meta/src_xbits) since T2 match emits SoA.
-__global__ void permute_t2(
-    uint64_t const* __restrict__ src_meta,
-    uint32_t const* __restrict__ src_xbits,
-    uint32_t const* __restrict__ indices,
-    uint64_t* __restrict__ dst_meta,
-    uint32_t* __restrict__ dst_xbits,
-    uint64_t count)
-{
-    uint64_t idx = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (idx >= count) return;
-    uint32_t i = indices[idx];
-    dst_meta[idx]  = src_meta[i];
-    dst_xbits[idx] = src_xbits[i];
-}
-
 // Fills vals[i] = i — used in place of the old extract_t2_keys, now
 // that T2 match emits match_info directly as a SoA stream (no need to
 // pull it out of a struct on host).
@@ -538,99 +479,6 @@ __global__ void merge_pairs_stable_2way(
     }
 }
 
-// =====================================================================
-// Fused merge-path + permute kernels.
-//
-// The streaming pipeline does (tile-sort → merge → permute) in three
-// passes. The merge pass only exists to materialise merged (keys, vals)
-// arrays that the permute pass then consumes. Fusing merge with permute
-// lets us skip materialising `merged_vals` entirely — each thread
-// computes its merge-path winner, then gathers src[winner].meta
-// directly and writes it to the permuted meta stream.
-//
-// The win is that `d_vals_in` (or equivalent) can be freed before the
-// fused kernel runs, reclaiming ~1 GB at k=28. See
-// docs/streaming-pipeline-design.md Phase 6 section for the budget.
-//
-// merged_keys is still written out (downstream match kernels want
-// match_info as a separate slim stream for binary search) — that slot
-// aliases the CUB extract-input buffer, which is dead by the time the
-// fused kernel runs.
-// =====================================================================
-__global__ void merge_permute_t1(
-    uint32_t const* __restrict__ A_keys, uint32_t const* __restrict__ A_vals, uint64_t nA,
-    uint32_t const* __restrict__ B_keys, uint32_t const* __restrict__ B_vals, uint64_t nB,
-    uint64_t const* __restrict__ src_meta,
-    uint32_t* __restrict__ out_keys, uint64_t* __restrict__ out_meta, uint64_t total)
-{
-    uint64_t p = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (p >= total) return;
-
-    uint64_t lo = (p > nB) ? (p - nB) : 0;
-    uint64_t hi = (p < nA) ? p : nA;
-    while (lo < hi) {
-        uint64_t i = lo + (hi - lo + 1) / 2;
-        uint64_t j = p - i;
-        uint32_t a_prev = A_keys[i - 1];
-        uint32_t b_here = (j < nB) ? B_keys[j] : 0xFFFFFFFFu;
-        if (a_prev > b_here) hi = i - 1;
-        else                 lo = i;
-    }
-    uint64_t i = lo;
-    uint64_t j = p - i;
-
-    bool take_a;
-    if (i >= nA)      take_a = false;
-    else if (j >= nB) take_a = true;
-    else              take_a = A_keys[i] <= B_keys[j];
-
-    uint32_t val; uint32_t key;
-    if (take_a) { val = A_vals[i]; key = A_keys[i]; }
-    else        { val = B_vals[j]; key = B_keys[j]; }
-
-    out_keys[p] = key;
-    out_meta[p] = src_meta[val];
-}
-
-__global__ void merge_permute_t2(
-    uint32_t const* __restrict__ A_keys, uint32_t const* __restrict__ A_vals, uint64_t nA,
-    uint32_t const* __restrict__ B_keys, uint32_t const* __restrict__ B_vals, uint64_t nB,
-    uint64_t const* __restrict__ src_meta,
-    uint32_t const* __restrict__ src_xbits,
-    uint32_t* __restrict__ out_keys,
-    uint64_t* __restrict__ out_meta, uint32_t* __restrict__ out_xbits,
-    uint64_t total)
-{
-    uint64_t p = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (p >= total) return;
-
-    uint64_t lo = (p > nB) ? (p - nB) : 0;
-    uint64_t hi = (p < nA) ? p : nA;
-    while (lo < hi) {
-        uint64_t i = lo + (hi - lo + 1) / 2;
-        uint64_t j = p - i;
-        uint32_t a_prev = A_keys[i - 1];
-        uint32_t b_here = (j < nB) ? B_keys[j] : 0xFFFFFFFFu;
-        if (a_prev > b_here) hi = i - 1;
-        else                 lo = i;
-    }
-    uint64_t i = lo;
-    uint64_t j = p - i;
-
-    bool take_a;
-    if (i >= nA)      take_a = false;
-    else if (j >= nB) take_a = true;
-    else              take_a = A_keys[i] <= B_keys[j];
-
-    uint32_t val; uint32_t key;
-    if (take_a) { val = A_vals[i]; key = A_keys[i]; }
-    else        { val = B_vals[j]; key = B_keys[j]; }
-
-    out_keys[p]  = key;
-    out_meta[p]  = src_meta[val];
-    out_xbits[p] = src_xbits[val];
-}
-
 } // namespace
 
 namespace {
@@ -696,57 +544,24 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 
     cudaStream_t stream = nullptr; // default stream
 
-    // ---- pool aliases ----
-    // d_pair_a carries the "current phase match output": T1, then T2, then T3.
-    // d_pair_b carries the "current phase sort output": sorted T1, sorted T2,
-    // then final uint64_t fragments. Each subsequent phase's output overwrites
-    // the previous (consumed) contents in the same slot.
-    XsCandidateGpu* d_xs             = static_cast<XsCandidateGpu*>(pool.d_storage);
-    // T1 and T2 successively write the same metadata and match-info columns.
-    auto* d_t1_meta = static_cast<uint64_t*>(pool.d_pair_a);
-    auto* d_t1_mi = reinterpret_cast<uint32_t*>(d_t1_meta + cap);
-    auto* d_t2_meta = d_t1_meta;
-    auto* d_t2_mi = d_t1_mi;
-    auto* d_t1_meta_sorted = static_cast<uint64_t*>(pool.d_pair_b);
-    auto* d_t2_meta_sorted = d_t1_meta_sorted;
-    // T2 reads the sorted T1 metadata in B and writes x-bits just past it.
-    auto* d_t2_xbits = reinterpret_cast<uint32_t*>(d_t1_meta_sorted + cap);
-    T3PairingGpu*   d_t3             = static_cast<T3PairingGpu*>  (pool.d_pair_a);
-    uint64_t*       d_frags_out      = static_cast<uint64_t*>      (pool.d_pair_b);
+    auto* storage = static_cast<uint32_t*>(pool.d_storage);
+    auto* pair_a = static_cast<uint32_t*>(pool.d_pair_a);
+    auto* pair_b = static_cast<uint32_t*>(pool.d_pair_b);
+    auto* d_xs = reinterpret_cast<XsCandidateGpu*>(storage);
+    auto* d_meta = reinterpret_cast<uint64_t*>(pair_a);
+    auto* d_t1_mi = pair_b;
+    auto* d_t1_meta_sorted = reinterpret_cast<uint64_t*>(pair_b);
+    auto* d_t1_mi_sorted = storage + 2 * cap;
+    auto* d_t2_mi = storage;
+    auto* d_t2_xbits = storage + cap;
+    auto* d_frags_out = reinterpret_cast<uint64_t*>(pair_b);
+    auto* d_count = pool.d_counter;
+    auto* d_sort_scratch = pool.d_sort_scratch;
+    uint64_t* h_pinned_t3 = nullptr;
 
-    uint64_t*       d_count        = pool.d_counter;
-    // Xs phase needs ~4.34 GB scratch at k=28; d_pair_b is idle through
-    // the whole Xs phase (not touched until T1 sort permute writes to it),
-    // so we alias it rather than allocating separately.
-    void*           d_xs_temp      = pool.d_pair_b;
-    void*           d_sort_scratch = pool.d_sort_scratch;
-    uint64_t*       h_pinned_t3    = nullptr;
-    void* d_match_temp = pool.d_sort_scratch;
-
-    // Sort key/val arrays alias d_storage. Safe because Xs is fully consumed
-    // by T1 match (stream-synchronised) before we enter T1 sort. Only three
-    // cap-sized arrays are needed: the key INPUT stream is the match
-    // output's mi column (d_t1_mi / d_t2_mi in d_pair_a), which ping-pongs
-    // against d_keys_out via cub::DoubleBuffer — shrinking d_sort_scratch
-    // from ~cap·8 B (~2.1 GB at k=28) to a few MB and lowering the pool's
-    // VRAM floor accordingly.
-    auto     storage_u32 = static_cast<uint32_t*>(pool.d_storage);
-    uint32_t* d_keys_out = storage_u32 + 0 * cap;
-    uint32_t* d_vals_in  = storage_u32 + 1 * cap;
-    uint32_t* d_vals_out = storage_u32 + 2 * cap;
-
-    // T2/T3 retain only the sorted keys during matching. Their two unused
-    // permutation columns can hold a wider index without growing the pool.
     auto index_bits = [&](auto const& params) {
-        uint64_t const buckets = uint64_t{1} << (params.num_section_bits + params.num_match_key_bits);
-        if (match_index_bytes(buckets, params.fine_bits) <= pool.sort_scratch_bytes) {
-            d_match_temp = pool.d_sort_scratch;
-            return params.fine_bits;
-        }
-        auto const available = 2 * cap * sizeof(uint32_t);
-        if (match_index_bytes(buckets, 0) > available) throw std::logic_error("CUDA match index exceeds pooled workspace");
-        d_match_temp = d_vals_in;
-        return match_index_bits(buckets, params.fine_bits, available);
+        auto const buckets = uint64_t{1} << (params.num_section_bits + params.num_match_key_bits);
+        return match_index_bits(buckets, params.fine_bits, pool.sort_scratch_bytes);
     };
 
     // ---- profiling: cudaEvent helpers ----
@@ -785,9 +600,6 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     };
 
     // ---------- Phase Xs ----------
-    size_t xs_temp_bytes = 0;
-    CHECK(launch_construct_xs(cfg.plot_id.data(), cfg.k, cfg.testnet,
-                              nullptr, nullptr, &xs_temp_bytes));
     cudaEvent_t e_xs_start = nullptr, e_xs_gen_done = nullptr, e_xs_sort_done = nullptr;
     if (cfg.profile) {
         e_xs_start = timers.event();
@@ -795,9 +607,19 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         e_xs_sort_done = timers.event();
         CHECK(cudaEventRecord(e_xs_start, stream));
     }
-    CHECK(launch_construct_xs_profiled(cfg.plot_id.data(), cfg.k, cfg.testnet,
-                                       d_xs, d_xs_temp, &xs_temp_bytes,
-                                       e_xs_gen_done, e_xs_sort_done, stream));
+    // Generation, radix sort and pack share the default stream. Both
+    // CUB sides are already allocated and separate from the packed Xs.
+    CHECK(launch_xs_gen(cfg.plot_id.data(), cfg.k, cfg.testnet, pair_a, pair_a + cap, stream));
+    if (e_xs_gen_done) CHECK(cudaEventRecord(e_xs_gen_done, stream));
+    {
+        cub::DoubleBuffer<uint32_t> keys(pair_a, pair_b);
+        cub::DoubleBuffer<uint32_t> values(pair_a + cap, pair_b + cap);
+        size_t sort_bytes = pool.sort_scratch_bytes;
+        CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, keys, values,
+                                              total_xs, 0, cfg.k, stream));
+        if (e_xs_sort_done) CHECK(cudaEventRecord(e_xs_sort_done, stream));
+        CHECK(launch_xs_pack(keys.Current(), values.Current(), d_xs, total_xs, stream));
+    }
 
     // ---------- Phase T1 ----------
     auto t1p = make_t1_params(cfg.k, cfg.strength);
@@ -806,14 +628,17 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                           nullptr, nullptr, d_count, cap,
                           nullptr, &t1_temp_bytes));
     CHECK(cudaMemsetAsync(d_count, 0, sizeof(uint64_t), stream));
+    // Packed Xs occupies at most two columns. The third is idle until
+    // T1 completes and can hold its fixed 16-bucket index.
+    void* d_t1_index = d_sort_scratch;
     if (t1_temp_bytes > pool.sort_scratch_bytes) {
-        if (t1_temp_bytes > pool.pair_b_bytes) throw std::logic_error("CUDA T1 index exceeds pooled workspace");
-        d_match_temp = pool.d_pair_b; // Xs no longer needs its construction scratch.
+        if (t1_temp_bytes > cap * sizeof(uint32_t)) throw std::logic_error("CUDA T1 index exceeds pooled workspace");
+        d_t1_index = storage + 2 * cap;
     }
     int p_t1 = begin_phase("T1 match");
     CHECK(launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
-                          d_t1_meta, d_t1_mi, d_count, cap,
-                          d_match_temp, &t1_temp_bytes, stream));
+                          d_meta, d_t1_mi, d_count, cap,
+                          d_t1_index, &t1_temp_bytes, stream));
     end_phase(p_t1);
 
     // No explicit sync: the next cudaMemcpy (non-async, default stream)
@@ -825,49 +650,29 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     validate_t1_count(t1_count, cfg.k);
 
 
-    // Sort T1 by match_info (low k bits). d_storage is now repurposed
-    // as (keys_in, keys_out, vals_in, vals_out), Xs having been fully
-    // consumed by T1 match above. T1 match emits match_info in a SoA
-    // stream (d_t1_mi), so we feed that directly to CUB as the sort key
-    // input rather than extracting from a packed struct.
+    // All three storage columns are free after T1 consumed packed Xs.
     int p_t1_sort = begin_phase("T1 sort");
     {
-        init_u32_identity<<<blocks(t1_count), kThreads, 0, stream>>>(
-            d_vals_in, t1_count);
+        init_u32_identity<<<blocks(t1_count), kThreads, 0, stream>>>(storage, t1_count);
         CHECK(cudaGetLastError());
-
-        // DoubleBuffer mode: keys ping-pong between the match output's
-        // mi column and d_keys_out (both dead after this phase's
-        // consumers), cutting the scratch requirement from ~cap·8 B to
-        // a few MB.
-        cub::DoubleBuffer<uint32_t> dk(d_t1_mi, d_keys_out);
-        cub::DoubleBuffer<uint32_t> dv(d_vals_in, d_vals_out);
+        cub::DoubleBuffer<uint32_t> dk(d_t1_mi, d_t1_mi_sorted);
+        cub::DoubleBuffer<uint32_t> dv(storage, storage + cap);
         size_t sort_bytes = pool.sort_scratch_bytes;
-        CHECK(cub::DeviceRadixSort::SortPairs(
-            d_sort_scratch, sort_bytes,
-            dk, dv,
-            t1_count, /*begin_bit=*/0, /*end_bit=*/cfg.k, stream));
+        CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, dk, dv,
+                                              t1_count, 0, cfg.k, stream));
 
-        gather_u64<<<blocks(t1_count), kThreads, 0, stream>>>(
-            d_t1_meta, dv.Current(), d_t1_meta_sorted, t1_count);
-        CHECK(cudaGetLastError());
-
-        // T2 match writes d_t2_mi into the SAME d_pair_a mi column that
-        // dk's alternate buffer occupies while reading the sorted T1
-        // match_info stream. If the sort left its result there, move it
-        // to d_keys_out so T2 match never reads memory it is writing.
-        if (dk.Current() != d_keys_out) {
-            CHECK(cudaMemcpyAsync(d_keys_out, dk.Current(),
-                                  t1_count * sizeof(uint32_t),
+        // B will receive metadata. Preserve the sorted keys first if CUB
+        // left them in their input column in B.
+        if (dk.Current() != d_t1_mi_sorted)
+            CHECK(cudaMemcpyAsync(d_t1_mi_sorted, dk.Current(), t1_count * sizeof(uint32_t),
                                   cudaMemcpyDeviceToDevice, stream));
-        }
+        gather_u64<<<blocks(t1_count), kThreads, 0, stream>>>(
+            d_meta, dv.Current(), d_t1_meta_sorted, t1_count);
+        CHECK(cudaGetLastError());
     }
     end_phase(p_t1_sort);
 
     // ---------- Phase T2 ----------
-    // Sorted T1 = (d_t1_meta_sorted: uint64 meta, d_keys_out: uint32 match_info).
-    // No AoS struct anymore — saves 33 % of sorted-T1 bandwidth on both the
-    // permute write and the match-kernel hot path.
     auto t2p = make_t2_params(cfg.k, cfg.strength);
     t2p.fine_bits = index_bits(t2p);
     size_t t2_temp_bytes = 0;
@@ -876,9 +681,9 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                           nullptr, &t2_temp_bytes));
     CHECK(cudaMemsetAsync(d_count, 0, sizeof(uint64_t), stream));
     int p_t2 = begin_phase("T2 match");
-    CHECK(launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_keys_out, t1_count,
-                          d_t2_meta, d_t2_mi, d_t2_xbits, d_count, cap,
-                          d_match_temp, &t2_temp_bytes, stream));
+    CHECK(launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count,
+                          d_meta, d_t2_mi, d_t2_xbits, d_count, cap,
+                          d_sort_scratch, &t2_temp_bytes, stream));
     end_phase(p_t2);
 
     uint64_t t2_count = 0;
@@ -887,35 +692,52 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
     int p_t2_sort = begin_phase("T2 sort");
-    uint32_t const* d_t2_mi_sorted;
+    uint32_t* d_t2_mi_sorted;
     uint32_t* d_t2_xbits_sorted;
+    uint64_t* d_t2_meta_sorted;
+    T3PairingGpu* d_t3;
     {
-        // T2 match emitted match_info as a SoA stream (d_t2_mi) — feed
-        // it straight into CUB as the sort key input rather than
-        // re-extracting from a packed struct. vals_in just needs a
-        // 0..n-1 identity fill.
-        init_u32_identity<<<blocks(t2_count), kThreads, 0, stream>>>(
-            d_vals_in, t2_count);
+        auto* const indices_in = storage + 2 * cap;
+        auto* const indices_out = pair_b + cap;
+        init_u32_identity<<<blocks(t2_count), kThreads, 0, stream>>>(indices_in, t2_count);
         CHECK(cudaGetLastError());
-
-        cub::DoubleBuffer<uint32_t> dk(d_t2_mi, d_keys_out);
-        cub::DoubleBuffer<uint32_t> dv(d_vals_in, d_vals_out);
+        cub::DoubleBuffer<uint32_t> dk(d_t2_mi, pair_b);
+        cub::DoubleBuffer<uint32_t> dv(indices_in, indices_out);
         size_t sort_bytes = pool.sort_scratch_bytes;
-        CHECK(cub::DeviceRadixSort::SortPairs(
-            d_sort_scratch, sort_bytes,
-            dk, dv,
-            t2_count, 0, cfg.k, stream));
+        CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, dk, dv,
+                                              t2_count, 0, cfg.k, stream));
 
-        // CUB may leave the sorted keys in either column. Its unused column
-        // can hold the sorted x-bits through T3; the permutation indices live
-        // separately and T3 writes fragments below the match-info column in A.
+        // Keep the actual CUB outputs live through both gathers. Each
+        // branch consumes one input before the next gather reuses its space.
         d_t2_mi_sorted = dk.Current();
-        d_t2_xbits_sorted = dk.Alternate();
-        permute_t2<<<blocks(t2_count), kThreads, 0, stream>>>(
-            d_t2_meta, d_t2_xbits, dv.Current(),
-            d_t2_meta_sorted, d_t2_xbits_sorted, t2_count);
-        CHECK(cudaGetLastError());
-
+        if (dv.Current() == indices_out) {
+            d_t2_xbits_sorted = dk.Alternate();
+            d_t2_meta_sorted = reinterpret_cast<uint64_t*>(storage + cap);
+            gather_u32<<<blocks(t2_count), kThreads, 0, stream>>>(
+                d_t2_xbits, dv.Current(), d_t2_xbits_sorted, t2_count);
+            CHECK(cudaGetLastError());
+            gather_u64<<<blocks(t2_count), kThreads, 0, stream>>>(
+                d_meta, dv.Current(), d_t2_meta_sorted, t2_count);
+            CHECK(cudaGetLastError());
+            d_t3 = reinterpret_cast<T3PairingGpu*>(pair_a);
+        } else {
+            // B must receive the metadata. If a backend selected B for keys
+            // alone, move them to their other column before writing B.
+            if (d_t2_mi_sorted != d_t2_mi) {
+                CHECK(cudaMemcpyAsync(d_t2_mi, d_t2_mi_sorted, t2_count * sizeof(uint32_t),
+                                      cudaMemcpyDeviceToDevice, stream));
+                d_t2_mi_sorted = d_t2_mi;
+            }
+            d_t2_meta_sorted = reinterpret_cast<uint64_t*>(pair_b);
+            d_t2_xbits_sorted = pair_a;
+            gather_u64<<<blocks(t2_count), kThreads, 0, stream>>>(
+                d_meta, dv.Current(), d_t2_meta_sorted, t2_count);
+            CHECK(cudaGetLastError());
+            gather_u32<<<blocks(t2_count), kThreads, 0, stream>>>(
+                d_t2_xbits, dv.Current(), d_t2_xbits_sorted, t2_count);
+            CHECK(cudaGetLastError());
+            d_t3 = reinterpret_cast<T3PairingGpu*>(storage + cap);
+        }
     }
     end_phase(p_t2_sort);
 
@@ -936,7 +758,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                           d_t2_meta_sorted, d_t2_xbits_sorted,
                           d_t2_mi_sorted, t2_count,
                           d_t3, d_count, cap,
-                          d_match_temp, &t3_temp_bytes, stream));
+                          d_sort_scratch, &t3_temp_bytes, stream));
     end_phase(p_t3);
 
     uint64_t t3_count = 0;
@@ -944,17 +766,9 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                      cudaMemcpyDeviceToHost));
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
-    // Sort T3 by proof_fragment (low 2k bits). T3PairingGpu is just a
-    // uint64_t, so reinterpret the d_pair_a slot directly.
-    //
-    // Pool alias table (P3 D2H overlap):
-    //   d_frags_in  = d_pair_a (T3 match output)
-    //   d_frags_out = overlap_d2h ? d_frags_dedicated : d_pair_b
-    // When overlap is on, DoubleBuffer(d_frags_in, d_frags_dedicated):
-    //   - sort ends in dedicated → D2H directly; e_evacuated = e_t3_sorted
-    //   - sort ends in d_frags_in → D2D evacuate to dedicated (~3 ms), then
-    //     D2H; default stream waits on e_evacuated once before next plot's
-    //     first op so pair_a ownership handoff is a single event.
+    // The fragment input may be in A or storage, depending on the T2 sort.
+    // A dedicated destination enables D2H overlap; the existing evacuation
+    // event protects the actual sorted input until its copy finishes.
     uint64_t* d_frags_in = reinterpret_cast<uint64_t*>(d_t3);
     if (output) {
         d_frags_out = output->destination(t3_count).data();
@@ -1016,7 +830,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 
             uint64_t const* d2h_src = d_frags_sorted;
             if (!sort_ended_in_dedicated) {
-                // Evacuate pair_a → dedicated before plot N+1 touches pair_a.
+                // Evacuate before the next plot reuses the input columns.
                 CHECK(cudaMemcpyAsync(d_frags_out,
                                       const_cast<uint64_t*>(d_frags_sorted),
                                       sizeof(uint64_t) * t3_count,

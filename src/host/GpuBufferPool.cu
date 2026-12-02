@@ -9,7 +9,7 @@
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/VramBudget.hpp"
 
-#include "gpu/XsKernel.cuh"
+#include "host/PlotParameters.hpp"
 
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -92,45 +92,29 @@ inline void pool_alloc_host(void** out, size_t bytes, char const* what)
 
 } // namespace
 
-GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
+GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
 {
     Sizing result;
     if (testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (k < 18 || k > 28 || (k & 1)) throw std::invalid_argument("k must be even in [18, 28]");
+    validate_plot_parameters(k, strength);
     int const num_section_bits = (k < 28) ? 2 : (k - 26);
     result.total_xs = 1ULL << k;
     result.cap      = max_pairs_per_section(k, num_section_bits) * (1ULL << num_section_bits);
 
-    // d_storage must hold EITHER total_xs XsCandidateGpu (8 B each) OR
-    // three cap-sized uint32 key/val arrays during sort (keys_out +
-    // vals ping-pong pair; the key INPUT stream lives in d_pair_a's mi
-    // column and ping-pongs against keys_out via cub::DoubleBuffer).
-    // Cast everything to size_t so std::max's template deduction finds
-    // one common type.
-    result.storage_bytes = std::max(
-        static_cast<size_t>(result.total_xs) * sizeof(XsCandidateGpu),
-        static_cast<size_t>(result.cap) * 3 * sizeof(uint32_t));
-
-    // T1 and T2 each use a 64-bit metadata column and a 32-bit match-info
-    // column in A. T2 writes x-bits beside the sorted T1 metadata in B.
-    // After the radix sort, its unused key column receives the sorted x-bits.
-    result.pair_a_bytes = size_t(result.cap) * (sizeof(uint64_t) + sizeof(uint32_t));
-
-    uint8_t dummy_plot_id[32] = {};
-    POOL_CHECK(launch_construct_xs(dummy_plot_id, k, testnet,
-                                   nullptr, nullptr, &result.xs_temp_bytes));
-    // B holds the Xs sort workspace first, then one metadata and one x-bit column.
-    result.pair_b_bytes = std::max(result.xs_temp_bytes, result.pair_a_bytes);
+    result.storage_bytes = size_t(result.cap) * 3 * sizeof(uint32_t);
+    result.pair_a_bytes = result.pair_b_bytes = size_t(result.cap) * sizeof(uint64_t);
 
     // Query CUB sort scratch sizes (largest across T1/T2/T3 sorts).
     // DoubleBuffer overloads: the pipeline ping-pongs the caller's own
     // key/val buffers, so CUB's scratch drops from ~cap·8 B (~2.1 GB at
     // k=28 with the pointer overloads, which internally allocate a full
     // alternate copy) to a few MB — lowering the pool's VRAM floor.
-    size_t s_pairs = 0;
+    size_t s_xs = 0, s_pairs = 0;
     {
         cub::DoubleBuffer<uint32_t> dk(nullptr, nullptr);
         cub::DoubleBuffer<uint32_t> dv(nullptr, nullptr);
+        POOL_CHECK(cub::DeviceRadixSort::SortPairs(
+            nullptr, s_xs, dk, dv, result.total_xs, 0, k, nullptr));
         POOL_CHECK(cub::DeviceRadixSort::SortPairs(
             nullptr, s_pairs, dk, dv, result.cap, 0, k, nullptr));
     }
@@ -140,7 +124,18 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
         POOL_CHECK(cub::DeviceRadixSort::SortKeys(
             nullptr, s_keys, dk64, result.cap, 0, 2 * k, nullptr));
     }
-    result.sort_scratch_bytes = std::max(s_pairs, s_keys);
+    result.sort_scratch_bytes = std::max({s_xs, s_pairs, s_keys});
+
+    // T2 has no spare column while matching. Preserve the index depth
+    // previously obtained from two permutation columns, including both
+    // end offsets when the highest strength needs a zero-bit index.
+    int const bucket_bits = num_section_bits + strength;
+    uint64_t const buckets = uint64_t{1} << bucket_bits;
+    int const desired = streaming_match_index_bits(bucket_bits, k - bucket_bits);
+    if (match_index_bytes(buckets, desired) > result.sort_scratch_bytes) {
+        int const bits = match_index_bits(buckets, desired, result.pair_b_bytes);
+        result.sort_scratch_bytes = std::max(result.sort_scratch_bytes, size_t(match_index_bytes(buckets, bits)));
+    }
 
     result.pinned_bytes = result.cap * sizeof(uint64_t);
 
@@ -149,7 +144,7 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
 
 GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t device_limit, int pinned_slots,
                              bool allow_overlap)
-    : GpuPoolSizing(sizing(k_, testnet_)), k(k_), strength(strength_), testnet(testnet_)
+    : GpuPoolSizing(sizing(k_, testnet_, strength_)), k(k_), strength(strength_), testnet(testnet_)
 {
     if (pinned_slots < 0 || pinned_slots > kNumPinnedBuffers)
         throw std::invalid_argument("pinned output slot count exceeds the pool ring");
@@ -206,10 +201,10 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             free_b/1e9, total_b/1e9);
         std::fprintf(stderr,
             "[pool] sizes: storage=%.2fGB pair_a=%.2fGB pair_b=%.2fGB "
-            "xs_temp(alias→pair_b)=%.2fGB sort_scratch=%.2fGB pinned=%.2fGB "
+            "sort_scratch=%.2fGB pinned=%.2fGB "
             "overlap_d2h=%s\n",
             storage_bytes/1e9, pair_a_bytes/1e9, pair_b_bytes/1e9,
-            xs_temp_bytes/1e9, sort_scratch_bytes/1e9, pinned_bytes/1e9,
+            sort_scratch_bytes/1e9, pinned_bytes/1e9,
             overlap_d2h ? "yes" : "no");
         std::fprintf(stderr,
             "[pool] device: required=%.0f MiB frags=%.0f MiB margin=%.0f MiB "

@@ -6,17 +6,11 @@
 // ~600 ms). Amortising that across a batch of plots removes the gap
 // between device time (~2.75 s) and producer wall time (~5.1 s).
 //
-// Memory layout with aliasing (k=28 worst-case sizes in parens):
-//   d_storage      (~2-3 GB)  — Xs candidates during Xs phase, then
-//                               3×uint32[cap] sort keys/vals during sorts
-//                               (keys_out + vals ping-pong pair; key input
-//                               ping-pongs against the match output's mi
-//                               column via cub::DoubleBuffer)
-//   d_pair_a       — T1/T2 metadata + match info (12 bytes per row), then T3 fragments.
-//   d_pair_b       — Xs sort workspace, then sorted metadata + unsorted T2 x-bits.
-//                    T2 permutes x-bits into the radix sort's unused key column.
-//   d_sort_scratch (~MB)      — CUB DoubleBuffer mode shrinks scratch from
-//                               ~2 GB to ~MB by ping-ponging caller buffers.
+// The pool has seven cap-wide uint32 columns (1,040 MiB each at k=28).
+//   d_storage      — three columns for packed Xs, keys, xbits, metadata or fragments.
+//   d_pair_a       — two columns for Xs sorting, unsorted metadata or T3 fragments.
+//   d_pair_b       — two columns for radix outputs, sorted metadata or final fragments.
+//   d_sort_scratch — reused for radix workspace and match indices.
 //   d_counter      (8 B)      — reused uint64_t count output
 //   h_pinned_t3[N] (~2.2 GB ea) — rotating final-fragments DMA targets.
 //                                 Producer writes plot K into slot K mod N
@@ -106,9 +100,8 @@ struct GpuPoolSizing {
     uint64_t total_xs           = 0;
     uint64_t cap                = 0;
     size_t   storage_bytes      = 0;
-    size_t   pair_a_bytes       = 0; // T1/T2 metadata and match info
-    size_t   pair_b_bytes       = 0; // max(metadata + x-bits, xs_temp_bytes)
-    size_t   xs_temp_bytes      = 0; // scratch size the Xs phase asks for
+    size_t   pair_a_bytes       = 0;
+    size_t   pair_b_bytes       = 0;
     size_t   sort_scratch_bytes = 0;
     size_t   pinned_bytes       = 0; // per pinned buffer
 
@@ -117,7 +110,7 @@ struct GpuPoolSizing {
 
 struct GpuBufferPool : GpuPoolSizing {
     using Sizing = GpuPoolSizing;
-    static Sizing sizing(int k, bool testnet = false);
+    static Sizing sizing(int k, bool testnet = false, int strength = 2);
     uint64_t* ensure_pinned(int slot);
     void release_pinned(int slot);
     // Allocates all buffers sized for (k, strength, testnet). Throws

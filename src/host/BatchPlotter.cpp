@@ -1758,7 +1758,7 @@ BatchResult run_batch_slice(PendingPlots entries,
     pool_inputs.budget = budget;
     auto const ring = plan_host_ram_spill(pool_inputs);
     if (!requested && ring.meets_budget && ring.resident <= available &&
-        vram_fits(device.free_bytes, GpuBufferPool::sizing(k, testnet).device_bytes(), margin)) {
+        vram_fits(device.free_bytes, GpuBufferPool::sizing(k, testnet, strength).device_bytes(), margin)) {
         try {
             pool_ptr = std::make_unique<GpuBufferPool>(k, strength, testnet,
                                                        device.free_bytes, ring.pinned_slots);
@@ -2946,7 +2946,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                     throw std::runtime_error("no dedicated-memory measurement for --check-vram on");
             }
             auto const requested = requested_streaming_tier(opts, id);
-            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k).device_bytes();
+            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k, false, strength).device_bytes();
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
             auto const fit = std::find_if(native_tiers.begin(), native_tiers.end(), [&](StreamingTier t) {
                 return vram_fits(mem.free_bytes, streaming_base_peak_bytes(k, t, strength), vram_safety_margin());
