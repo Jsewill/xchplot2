@@ -1377,6 +1377,52 @@ def check(binary, root, service_manager=False):
         proof = pool.run([binary, "verify", remote, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
 
+        def check_late_output():
+            # Start the fill before its only worker so that the first capacity
+            # observation cannot accidentally decide the requested output format.
+            late_port = pool.port()
+            late_address = f"127.0.0.1:{late_port}"
+            late_broker = start("fresh-fill", "broker", "--listen", late_address, "--discovery", "off", port=late_port)
+            invite = root / "late-output.invite"
+            run("fresh-fill", "invite", invite, "--name", "late output worker")
+            directories["output-lender"] = root / "output-lender"
+            for form, width in (("packed", 2), ("encoded", 2), ("encoded", 1)):
+                target = root / f"late-{form}-{width}"
+                target.mkdir()
+                job = pool.Process([*fill_command(target, "fresh-fill"), "--compute-broker", late_address,
+                                    "--workers", 2, "--batch-members", 2, "--construction", "incremental",
+                                    "--compute-output", form, "--compute-timeout-ms", 45000], target.with_suffix(".log"))
+                services.append(job)
+
+                def queued_without_worker():
+                    assert job.process.poll() is None, job.log.read_text()
+                    broker, = status("fresh-fill", "--broker", late_address)["brokers"]
+                    assert broker["authenticated"] and not broker["workers"], broker
+                    return [task for task in broker["jobs"] if task["state"] == "queued" and task["waiting"] == "no_workers"]
+
+                queued = until(queued_without_worker)
+                if form == "encoded":
+                    assert [task["work_units"] for task in queued] == [2], queued
+                offered_port = pool.port()
+                offered = start("output-lender", "join", invite, "--broker", late_address, "--discovery", "off",
+                                "--listen", f"127.0.0.1:{offered_port}", "--offer-cpus", 1, "--offer-ram", "512M",
+                                "--offer-backend", "cpu", "--max-brokers", 1, "--max-batch-members", width, port=offered_port)
+                report = json.loads(job.finish().splitlines()[-1])
+                fresh = form == "encoded" and width == 2
+                assert report["new_durable_members"] == 2 and report["pool_wire_output_bytes"] and not report["pool_local_direct_tasks"], report
+                assert report["pool_fresh_groups"] == int(fresh) and report["pool_packed_members"] == (0 if fresh else 2), report
+                output, = target.glob("*.gplot")
+                assert pool.digest(output) == expected
+                proof = pool.run([binary, "verify", output, "--full", "--trials", 100, "--config", os.devnull])
+                assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+                run("output-lender", "leave")
+                offered.finish()
+                until(lambda: not status("fresh-fill", "--broker", late_address)["brokers"][0]["workers"])
+            late_broker.stop()
+            print("PASS queued worker output preferences, narrow batch fallback and full CPU byte parity", flush=True)
+
+        check_late_output()
+
         directories["first-local"] = root / "first-local"
         for owner, extra in (("first-local", []), ("fresh-fill", ["--offer-ram", "256M"])):
             target = root / (owner + "-local-output")

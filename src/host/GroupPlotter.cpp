@@ -1706,10 +1706,15 @@ struct Backend
         if (required > room) return 0;
         return required + (ahead <= room - required ? ahead : 0);
     }
-    unsigned fresh_group_slots(Identity const& identity, size_t count)
+    unsigned fresh_group_limit(Identity const& identity, size_t count, Arguments const* request = nullptr)
     {
         if (pool_client_config.local_only || !count || count > group_grow::pool::max_generation_batch_members) return 0;
         auto const hint = acquire_pool_client()->generation_capacity(identity.params.get_k(), identity.params.get_strength(), false);
+        // A remote-only job already has to wait for a worker. Queue its preferred
+        // whole group while the offer is unknown. A narrower grant sends the owner
+        // back to ordinary member generation. Forecasts use observed slots.
+        if (!hint.slots && request && request->pool_output == "encoded" && !request->local_compute &&
+            !request->pool_offer_ram && !request->retry_unpooled_generation) return 1;
         return count <= hint.batch ? hint.slots : 0;
     }
     static bool available_fresh_worker(group_grow::WorkerGenerationCapacity const& capacity, size_t count)
@@ -6259,7 +6264,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             Backend::fresh_receive_grant(args, sum(sum(fixed, backend->retained()), prefetched.resident_bytes())) : 0;
         bool const whole_stream = fresh_bytes && args.io_overlap && args.generation_overlap && engine.incremental && !engine.identity().pending &&
             !metrics.members && incoming.empty() && wanted == maximum;
-        bool const direct = whole_stream && args.pool_output != "packed" && backend->fresh_group_slots(identity, wanted);
+        bool const direct = whole_stream && args.pool_output != "packed" && backend->fresh_group_limit(identity, wanted, &args);
         std::optional<bool> incumbent, prior;
         if (direct && args.pool_output == "auto" && group_grow::storage_device(target.parent_path()).rotating)
         {
@@ -17725,7 +17730,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             if (!external && encoded && args.io_overlap && args.generation_overlap && (future || !d.metrics.members) &&
                 batch == (future ? future : d.maximum) && (future || !d.engine || !d.fresh_declined) &&
                 (mode == "auto" || mode == "incremental") && (future || !d.engine || d.engine->incremental) &&
-                backend->fresh_group_slots(d.requested, batch)) return GenerationOutput::Fresh;
+                backend->fresh_group_limit(d.requested, batch)) return GenerationOutput::Fresh;
         }
         return GenerationOutput::Packed;
     };
@@ -20840,7 +20845,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     direct = terminal_wave ? terminal_wave->select(pool_publications[0], shape, ordinary, incumbent, prior) : incumbent.value_or(ordinary);
                     if (terminal_wave && terminal_wave->route->promoted.load()) task.publication = terminal_wave->route;
                 }
-                if (auto slots = direct ? backend->fresh_group_slots(d.requested, wanted) : 0)
+                if (auto slots = direct ? backend->fresh_group_limit(d.requested, wanted, &args) : 0)
                 {
                     // A whole-group stream holds a remote slot through its
                     // writes. Other destinations can assemble packed members
