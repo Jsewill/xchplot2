@@ -15,7 +15,7 @@ template<class Word>
 bool local_match_pairs_fit(sycl::device const& device)
 {
     auto const backend = device.get_backend();
-    return (backend == sycl::backend::cuda || backend == sycl::backend::hip) &&
+    return (backend == sycl::backend::cuda || backend == sycl::backend::hip || backend == sycl::backend::level_zero) &&
         device.get_info<sycl::info::device::local_mem_size>() >=
             4 * 256 * sizeof(uint32_t) + match_pair_capacity * sizeof(MatchPair<Word>) + sizeof(uint32_t);
 }
