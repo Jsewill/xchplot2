@@ -343,6 +343,24 @@ inline std::string legacy_id_from_loaded_key(std::string const& public_key, std:
     // chia.types.blockchain_format.proof_of_space.calculate_plot_id_pk/ph.
     auto bytes = group_tools::hex(pool), key = group_tools::hex(public_key); bytes.insert(bytes.end(), key.begin(), key.end()); return group_tools::hex(grow_digest(bytes));
 }
+[[noreturn]] inline void adapter_deadline_expired(char const* service = nullptr)
+{
+    auto const operation = service ? std::string(service) + " RPC" : std::string("farm adapter");
+    throw FarmServiceUnavailable("native " + operation + " deadline expired. Check that the farming services respond. "
+        "If the snapshot needs more time, increase --farm-adapter-timeout-ms");
+}
+inline void check_adapter_running(InventoryLimits const& limits, calibration_process::Clock::time_point until,
+    calibration_process::Clock::time_point observed = {})
+{
+    require(!limits.cancelled || !limits.cancelled(), "farm inventory cancelled");
+    if (std::max(calibration_process::Clock::now(), observed) >= until) adapter_deadline_expired();
+}
+inline uint64_t remaining_timeout_ms(calibration_process::Clock::duration remaining, uint64_t limit)
+{
+    auto const ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
+    if (ms <= 0) adapter_deadline_expired();
+    return std::min(uint64_t(ms), limit);
+}
 inline std::string implementation_identity(std::filesystem::path const& path, InventoryLimits const& limits,
     std::chrono::steady_clock::time_point until)
 {
@@ -352,7 +370,7 @@ inline std::string implementation_identity(std::filesystem::path const& path, In
     struct sha256 hash; sha256_init(&hash); std::array<uint8_t, 65536> buffer{}; uint64_t at = 0;
     while (at < before.bytes)
     {
-        inventory_detail::check(limits, until); size_t bytes = size_t(std::min<uint64_t>(buffer.size(), before.bytes - at));
+        check_adapter_running(limits, until); size_t bytes = size_t(std::min<uint64_t>(buffer.size(), before.bytes - at));
         auto count = file_io::read_at(source.handle.fd, buffer.data(), bytes, at);
         if (count < 0 && errno == EINTR) continue; require(count > 0, "native farm executable changed while fingerprinting");
         sha256_update(&hash, buffer.data(), size_t(count)); at += uint64_t(count);
@@ -719,8 +737,10 @@ class Session
     RetirementReaderContext retirement_;
     std::map<std::string, std::unique_ptr<Session>> services_;
 public:
-    explicit Session(HarvesterAdapterOptions const& options)
-        : options_(options), until_(calibration_process::deadline(options.limits.timeout_ms)), root_(options.root), config_(root_, "config/config.yaml")
+    explicit Session(HarvesterAdapterOptions const& options,
+        calibration_process::Clock::time_point ceiling = calibration_process::Clock::time_point::max())
+        : options_(options), until_(std::min(ceiling, calibration_process::deadline(options.limits.timeout_ms))),
+          root_(options.root), config_(root_, "config/config.yaml")
     {
         inventory_detail::validate_limits(options.limits);
         require(options.limits.memory_bytes >= 32 * 1024 * 1024, process_memory_shortage);
@@ -763,7 +783,7 @@ public:
                 continue;
             }
             auto child = options; child.services.clear(); child.root = binding.root; child.rpc_host = binding.rpc_host; child.host = binding.host;
-            auto context = std::make_unique<Session>(child); bindings += context->reader_identity() + '\n';
+            auto context = std::make_unique<Session>(child, until_); bindings += context->reader_identity() + '\n';
             auto const& observed = context->retirement_context(); compatible = compatible && !observed.retirement_identity.empty();
             retirement_bindings += observed.retirement_identity + '\n';
             for (auto const& config : observed.configurations)
@@ -782,11 +802,8 @@ public:
         }
         unchanged();
     }
-    void running() const
-    {
-        require(!options_.limits.cancelled || !options_.limits.cancelled(), "farm inventory cancelled");
-        require_service_available(std::chrono::steady_clock::now() < until_, "native farm adapter deadline expired");
-    }
+    void running(calibration_process::Clock::time_point observed = {}) const
+    { check_adapter_running(options_.limits, until_, observed); }
     void unchanged() const
     {
         running();
@@ -809,8 +826,6 @@ public:
         default: break;
         }
         if (auto found = services_.find(service); found != services_.end()) return found->second->rpc(operation, height);
-        auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(until_ - std::chrono::steady_clock::now()).count();
-        require(remaining > 0, "native farm adapter deadline expired");
         AdapterCommand command; command.operation = operation; command.root = options_.root; command.executable = options_.executable;
         command.height = height;
         // DrChia's published Chia 2.2-based RPC exposes no get_version.
@@ -819,12 +834,12 @@ public:
         if (operation == AdapterOperation::harvester_version && options_.kind == HarvesterAdapterKind::drchia)
             command.operation = AdapterOperation::reader_cli_version;
         // Reserve parent capture/JSON structure separately from the child OS cap.
-        calibration_process::Limits limits{options_.limits.memory_bytes / 2, std::min(uint64_t(remaining), options_.limits.timeout_ms),
+        calibration_process::Limits limits{options_.limits.memory_bytes / 2, remaining_timeout_ms(until_ - calibration_process::Clock::now(), options_.limits.timeout_ms),
             std::min(options_.limits.max_output_bytes, options_.limits.memory_bytes / 64), options_.limits.cancelled};
         AdapterResult result;
         try { result = run_farm_adapter(command, limits); }
         catch (calibration_process::DeadlineExpired const&)
-        { throw FarmServiceUnavailable("native " + std::string(service) + " RPC deadline expired"); }
+        { adapter_deadline_expired(service); }
         require_service_available(result.exit_code == 0, "native " + std::string(service) + " RPC failed (native output withheld)"); unchanged();
         if (command.operation == AdapterOperation::reader_cli_version)
         {
@@ -882,13 +897,12 @@ public:
     void begin_inventory_files(uint64_t entries)
     {
         unchanged(); until_ = inventory_detail::catalog_deadline(options_.limits, entries);
-        for (auto& [service, context] : services_) { (void)service; context->begin_inventory_files(entries); }
+        for (auto& [service, context] : services_) { (void)service; context->until_ = until_; }
     }
     InventoryLimits remaining_limits() const
     {
         unchanged(); auto result = options_.limits;
-        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until_ - std::chrono::steady_clock::now()).count();
-        require(left > 0, "native inventory deadline expired"); result.timeout_ms = std::min(uint64_t(left), options_.limits.timeout_ms); return result;
+        result.timeout_ms = remaining_timeout_ms(until_ - calibration_process::Clock::now(), result.timeout_ms); return result;
     }
 };
 inline bool matches_reviewed_reader(Session const& session, HarvesterAdapterOptions const& options,
@@ -2601,9 +2615,9 @@ class TargetReadinessSnapshot
     uint64_t peak_timestamp_ = 0;
     uint8_t k_ = 0, strength_ = 0;
     bool healthy_ = true;
-    void current() const
+    void current(calibration_process::Clock::time_point observed = {}) const
     {
-        session_.running(); inventory_detail::require(healthy_, "target readiness snapshot contains a failed replacement check");
+        session_.running(observed); inventory_detail::require(healthy_, "target readiness snapshot contains a failed replacement check");
         auto const now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
         require_service_available(now >= 0 && peak_timestamp_ <= uint64_t(now) && uint64_t(now) - peak_timestamp_ <= options_.max_peak_age_seconds,
             "target readiness snapshot's transaction peak became stale");
@@ -2644,11 +2658,11 @@ public:
     TargetReadinessSnapshot& operator=(TargetReadinessSnapshot&&) = delete;
     TargetPoolState const& pool_state() const { return services_->pool; }
     std::vector<OtherHarvesterObservation> const& other_harvesters() const { return services_->other_harvesters; }
-    void finish()
+    void finish(calibration_process::Clock::time_point observed = {})
     {
         try
         {
-            current(); ReplacementExpectation expected; expected.k = k_; expected.strength = strength_;
+            current(observed); ReplacementExpectation expected; expected.k = k_; expected.strength = strength_;
             inventory_detail::require(adapter_detail::version(session_.rpc(AdapterOperation::harvester_version)) == projection_.reader_version &&
                 adapter_detail::version(session_.rpc(AdapterOperation::full_node_version)) == projection_.version,
                 "target harvester or full-node version changed during the readiness phase");
@@ -2665,14 +2679,15 @@ public:
         }
         catch (...) { healthy_ = false; throw; }
     }
-    ReplacementReadiness check(ReplacementExpectation const& expected, ReplacementPublication const& publication)
+    ReplacementReadiness check(ReplacementExpectation const& expected, ReplacementPublication const& publication,
+        calibration_process::Clock::time_point observed = {})
     {
         ReplacementReadiness result; result.host = options_.host.empty() ? profile_detail::host_name() : options_.host;
         result.captured_at = projection_.captured_at; result.method = "authenticated-configured-native-rpc";
         result.network = projection_.network; result.version = projection_.reader_version;
         try
         {
-            current(); adapter_detail::require_publication(expected, publication);
+            current(observed); adapter_detail::require_publication(expected, publication);
             inventory_detail::require(expected.k == k_ && expected.strength == strength_ && expected.network == projection_.network &&
                 expected.genesis_challenge == projection_.genesis_challenge && expected.reader_identity == reviewed_reader_identity_ &&
                 expected.reader_version == projection_.reader_version && expected.network_version == projection_.version && expected.target_route == projection_.target_route &&
