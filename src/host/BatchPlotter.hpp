@@ -22,6 +22,8 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,8 @@ struct BatchEntry {
 
     bool operator==(BatchEntry const&) const = default;
 };
+
+bool batch_gpu_unavailable(std::exception const& error);
 
 struct BatchResult {
     size_t plots_written = 0;
@@ -76,6 +80,8 @@ struct BatchResult {
     // Set by run_batch_slice and copied into the WorkerTimeline above; see the
     // field there for why a caller needs it.
     std::string pipeline;
+    std::set<int> lost_gpu_devices; // A terminal driver error excludes this worker from later shapes.
+    bool gpu_admission_failed = false;
 };
 
 // Options controlling batch behavior.
