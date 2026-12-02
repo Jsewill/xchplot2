@@ -21716,7 +21716,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         std::string_view const policy_binding = saved.present ? replot_policy_binding(saved.state, saved.digest, inputs.policy_digest,
             inputs.revalidation ? &*inputs.revalidation : nullptr) : "no-journal";
         std::string next;
-        if (saved.authority_missing) next = "Restore the migration's saved controller state directory; destination copies cannot replace its durable authority.";
+        if (saved.authority_missing) next = replot_authority_recovery(saved.state);
         else if (!available) next = saved.authority ? "The coordinator can continue independent admitted work on available drives. Restore missing drives to resume their retained assignments and finish handoff." :
             "Restore every reviewed destination before resuming; unavailable replicas may contain newer durable progress.";
         else if (!source_roots_available) next = "Reconnect the original source volume at the reported path and check its native identity with status. Keep its reserved work and private claims in place.";
@@ -27055,9 +27055,7 @@ void require_external_replot_review(Arguments const& args, group_grow::FarmingMe
             if (!state.authority_directory.empty())
             {
                 auto const controller = replot_authority_directory(state.review_digest);
-                require(file_io::path_text(controller) == state.authority_directory && fs::is_directory(controller) &&
-                    farming_directory_identity(controller) == state.authority_identity && state.authority_host == profile_detail::host_name() &&
-                    state.authority_user == replot_authority_user(), "restore the original account's migration controller");
+                require_replot_authority(state, controller);
                 auto inspect = args;
                 inspect.max_ram -= args.max_ram / 4;
                 inspect.from_plan = FarmingMetadataDirectory(controller).path / "grow-replot.review";

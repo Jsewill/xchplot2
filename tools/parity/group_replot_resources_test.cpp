@@ -514,6 +514,27 @@ int main() try
             stream_state::atomic_save(returning.authority->path, fork_body + stream_state::digest(fork_body) + '\n');
             require(!replot_authority_matches(returning, load_replot_journals(scope, initial.review_digest, 64 * mib)),
                 "returning drive accepted a controller revision outside its owned publication");
+            auto wrong_controller = returning.state;
+            auto controller_error = [&]
+            {
+                auto const text = replot_journal_text(wrong_controller);
+                stream_state::atomic_save(returning.authority->path, text + stream_state::digest(text) + '\n');
+                try { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); }
+                catch (std::runtime_error const& error) { return std::string(error.what()); }
+                return std::string{};
+            };
+            wrong_controller.authority_host = "old-container\n\x1b";
+            auto const mismatch = controller_error();
+            std::ostringstream quoted_path; profile_detail::quote(quoted_path, returning.state.authority_directory);
+            require(mismatch.find(quoted_path.str()) != mismatch.npos && mismatch.find("host \"old-container\\u000a\\u001b\"") != mismatch.npos &&
+                mismatch.find("account ID \"" + replot_authority_user() + '"') != mismatch.npos && mismatch.find("saved hostname") != mismatch.npos &&
+                mismatch.find_first_of("\n\x1b") == mismatch.npos, "controller mismatch omitted its safe original host, account, state path or recovery");
+            wrong_controller.review_digest = stream_state::digest("a different reviewed migration");
+            require(controller_error() == "migration controller journal belongs to another reviewed migration",
+                "a different review received controller recovery instructions for the wrong job");
+            wrong_controller = initial;
+            require(controller_error().find("no saved controller binding") != std::string::npos,
+                "an unbound destination journal was treated as a controller with known recovery details");
             stream_state::atomic_save(returning.authority->path, body + stream_state::digest(body) + '\n');
             stream_state::atomic_save(returning.replicas.back().path, fork_body + stream_state::digest(fork_body) + '\n');
             rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },

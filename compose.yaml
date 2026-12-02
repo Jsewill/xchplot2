@@ -5,9 +5,11 @@ x-plot-volumes: &plot-volumes
   - ./plots:/out
   - settings:/root/.config/xchplot2
   - state:/root/.local/state/xchplot2
+x-plot-hostname: &plot-hostname "${HOSTNAME:-${COMPUTERNAME:-}}"
 
 services:
   cuda:
+    hostname: *plot-hostname
     build:
       context: .
       dockerfile: Containerfile
@@ -38,6 +40,7 @@ services:
     volumes: *plot-volumes
 
   rocm:
+    hostname: *plot-hostname
     build:
       context: .
       dockerfile: Containerfile
@@ -84,6 +87,7 @@ services:
     volumes: *plot-volumes
 
   intel:
+    hostname: *plot-hostname
     build:
       context: .
       dockerfile: Containerfile
@@ -100,6 +104,7 @@ services:
     volumes: *plot-volumes
 
   cpu:
+    hostname: *plot-hostname
     # CPU plotting uses xchplot2's native C++ generator. The OpenMP
     # target builds the parity tools without a GPU runtime.
     build:

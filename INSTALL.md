@@ -144,12 +144,16 @@ podman run --rm --network host --hostname "$(hostname)" -v xchplot2-worker:/root
     xchplot2:cpu compute join --offer-backend cpu --lend-when idle
 ```
 
-Migration recovery checks the controller's hostname, user, state directory
-and destination mounts. Before preparing a migration, set the service's
-`hostname` to the host's stable name in `compose.override.yaml` and keep
-those mounts at the same paths on subsequent runs. With `podman run`, pass
-`--hostname "$(hostname)"` and mount the controller's state at
-`/root/.local/state/xchplot2`. See [replacing an existing farm](REFERENCE.md#replacing-an-existing-farm).
+For farm migrations, Compose uses the host's exported `HOSTNAME` or the
+Windows `COMPUTERNAME` so a fresh container can resume the job. If your
+shell supplies neither, run `export HOSTNAME="$(hostname)"` before using
+Compose, or set the service's `hostname` in `compose.override.yaml`.
+With a direct `podman run` or `docker run`, use `--hostname "$(hostname)"`
+from the first run and mount the controller's state at `/root/.local/state/xchplot2`.
+Keep the same user, state volume and destination mounts. To resume a job
+from a container that used a generated name, use the hostname printed in
+the recovery message as the service's `hostname` or the value of `--hostname`.
+See [replacing an existing farm](REFERENCE.md#replacing-an-existing-farm).
 
 Plot files land in `./plots/` on the host. The container also bundles
 the parity tests (`sycl_sort_parity`, `sycl_g_x_parity`, etc.) under
