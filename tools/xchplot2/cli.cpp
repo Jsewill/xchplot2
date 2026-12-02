@@ -2260,12 +2260,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         try {
             bool saved_plot_job = false;
             auto entries = pos2gpu::parse_manifest(manifest, &saved_plot_job);
-            if (saved_plot_job) {
-                check_saved_plot_keys(entries);
+            if (saved_plot_job) check_saved_plot_keys(entries);
 #ifdef XCHPLOT2_GROUP_COMMANDS
-                pos2gpu::locate_saved_plot_outputs(entries, opts);
+            pos2gpu::locate_saved_plot_outputs(entries, opts);
 #endif
-            }
             if (!opts.quiet) {
                 std::cerr << "[batch] " << entries.size() << " plots queued\n";
             }

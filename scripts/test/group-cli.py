@@ -1764,31 +1764,39 @@ def check_farm_returning_drives(run, command, verify, root):
             verify(renamed)
         finally:
             renamed.rename(plot)
-    manual = root / "manual renamed publication"
-    manual.mkdir()
-    manual_child = manual / "saved elsewhere"
-    manual_child.mkdir()
-    manifest = root / "manual renamed publication.tsv"
-    group, k, strength, count, collection, memo = header(plot)
-    assert count == 1
-    manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2 {group} {memo} "
-                        f"{json.dumps(str(manual), ensure_ascii=False)} saved.gplot\n", encoding="utf-8")
-    expected = digest(plot)
+    ordinary = root / "saved ordinary publication"
+    ordinary_child = ordinary / "saved elsewhere"
+    ordinary_child.mkdir(parents=True)
+    manifest = root / "saved ordinary job.tsv"
+    cpu = ["--compute", "off", "--devices", "cpu", "-M", "512M", "--quiet"]
+    output = Path(run("plot", "-k", 18, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
+                      "-o", ordinary, "--manifest", manifest, *cpu).stdout.strip())
+    explicit = root / "handwritten ordinary output.tsv"
+    explicit.write_text("".join(line for line in manifest.read_text(encoding="utf-8").splitlines(keepends=True)
+                                if line.strip() and not line.lstrip().startswith("#")), encoding="utf-8")
+    expected, ordinary_expected = digest(plot), digest(output)
     for label in ("plot.partial.ABC123", ".partial.aB12X9", "grow-farm.notes", ".xchplot2-stage-seaside.building"):
         renamed = plot.rename(nested / label)
-        manual_copy = manual_child / label
-        shutil.copyfile(renamed, manual_copy)
+        relocated = output.rename(ordinary_child / label)
         try:
             status = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)
             reason = status["destinations"][0]["reason"]
             assert not status["inspection_complete"] and str(renamed) in reason and "unused .gplot name" in reason
             assert str(renamed) in run("fill", separate, *runtime, "--quiet", code=2).stderr
-            refusal = run("batch", manifest, "--resume", "--compute", "off", "--devices", "cpu", "-M", "512M", code=2)
-            assert str(manual_copy) in refusal.stderr and "resume its original job" in refusal.stderr
-            assert not plot.exists() and not (manual / "saved.gplot").exists() and digest(renamed) == digest(manual_copy) == expected
+            for job in (manifest, explicit):
+                refusal = run("batch", job, "--resume", *cpu, code=2)
+                assert str(relocated) in refusal.stderr and "resume its original job" in refusal.stderr
+            assert not plot.exists() and not output.exists() and digest(renamed) == expected and digest(relocated) == ordinary_expected
         finally:
             renamed.rename(plot)
-            manual_copy.unlink()
+            relocated.rename(output)
+    relocated = output.rename(ordinary_child / "my completed group")
+    original_stamp = relocated.stat().st_mtime_ns
+    run("batch", explicit, "--resume", *cpu)
+    assert not output.exists() and relocated.stat().st_mtime_ns == original_stamp and digest(relocated) == ordinary_expected
+    # A fresh handwritten job still writes the exact pathname it requests.
+    run("batch", explicit, *cpu)
+    assert digest(output) == digest(relocated) == ordinary_expected
     orphan = nested / "plot.partial.ABC123"
     for source in (unrelated, plot):
         shutil.copyfile(source, orphan)
