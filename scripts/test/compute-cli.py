@@ -1411,7 +1411,7 @@ def check(binary, root, service_manager=False):
                 fresh = form == "encoded" and width == 2
                 assert report["new_durable_members"] == 2 and report["pool_wire_output_bytes"] and not report["pool_local_direct_tasks"], report
                 assert report["pool_fresh_groups"] == int(fresh) and report["pool_packed_members"] == (0 if fresh else 2), report
-                assert report["pool_failed_tasks"] == 0, report
+                assert not report["pool_local_fallbacks"], report
                 output, = target.glob("*.gplot")
                 assert pool.digest(output) == expected
                 proof = pool.run([binary, "verify", output, "--full", "--trials", 100, "--config", os.devnull])
