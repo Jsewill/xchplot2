@@ -148,6 +148,22 @@ New reviews use bounded structural checks on replacement groups; optional
 `sampled` or `strict` verification adds full proofs. Those later checks cannot
 recover old plots already deleted under the allowance.
 
+### Continue a stopped or interrupted fill
+
+Run `xchplot2 status DIR --inspect` from any available member directory to see what the job can still use and what needs attention. Add `--tui` for the dashboard. The Farm ledger shows files on each destination. A plain `xchplot2 fill DIR` continues a saved job.
+
+| What happened | What you can do |
+|---|---|
+| A drive went offline | Run `xchplot2 fill HEALTHY_DIR` on a remaining member. It uses its existing reservations and waits for the original drive when needed. Use `xchplot2 fill --resume --allow-missing HEALTHY_DIR` to finish available work and exit with status 4 while a drive is missing. |
+| A drive is permanently lost | `xchplot2 retire HEALTHY_DIR --destination LOST_DIR` detaches it from the job. Its outstanding reservations stay bound to the original drive until it returns. For new work beyond the healthy drives’ remaining reservations, start a separate `fill` in an empty directory. |
+| A completed group is missing from an online drive | Run `xchplot2 fill DIR` to rebuild it. To restore your own copy, use `xchplot2 pause DIR --destination DIR --policy-only`, restore the original file, then run `xchplot2 resume DIR --destination DIR`. Other active drives can keep plotting. |
+| A file is damaged or belongs to another job | `xchplot2 status DIR --inspect` names the file. Stop the writer, preserve that file outside the plot directory, then restore the correct file or let `xchplot2 fill DIR` rebuild the missing group. |
+| Space or RAM is tight | `xchplot2 plan DIR` shows what fits. Check the free space on the named drive, the `--leave-free` reserve and any `--capacity-bytes` limit. For a local CPU memory limit the preview reports the minimum required. |
+| A scratch drive disappeared | Automatic construction can use the destination for fresh work. Reconnect the original scratch drive if a checkpoint still needs its data. |
+| A worker is unavailable | Open Workers in the TUI or run `xchplot2 status DIR --live`. An automatic fill can use local resources when they fit. On a worker, run `xchplot2 compute join` to offer compute again. |
+
+For unattended retries on removable drives, use `xchplot2 fill --resume` with an existing member directory or the saved manifest. If every copy of the saved job is offline, reconnect a member or restore its job records. You can start a separate job in another empty directory with your farmer public key and pool address. [Drive recovery and controls](REFERENCE.md#revising-a-running-fill)
+
 ### Shared compute
 
 | Command | Purpose and guide |

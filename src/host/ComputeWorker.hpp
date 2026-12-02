@@ -412,6 +412,7 @@ struct WorkerClientConfig
     // without a broker, TLS identity, listener or enrollment. Encoding remains
     // an owner codec responsibility in this mode.
     bool local_only = false;
+    bool retry_unpooled_generation = false;
     pool::Kind generation_kind = pool::Kind::GenerateAny;
     unsigned generation_threads = 0, max_window_chunks = pool::default_max_codec_chunks;
     uint64_t max_task_bytes = pool::default_codec_task_bytes;
@@ -431,6 +432,7 @@ struct WorkerClientConfig
     // The plotting client's normal cached broker query publishes changed
     // eligible routes. No network request is needed by a display observer.
     std::function<void(uint8_t, uint8_t, WorkerGenerationCapacity const&)> generation_capacity_changed;
+    std::function<void()> broker_queue_full;
     WorkerGenerationCalibration generation_calibration;
     // The plotting host and its receive policy bind dated observations across
     // logical jobs. The source address and adapter come from the actual data route.

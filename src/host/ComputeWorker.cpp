@@ -5139,6 +5139,10 @@ struct WorkerClient::Impl
             *private_grant = config.acquire_private_generation(k, strength, unsigned(work_units), task.generation_output, cancel, false);
             return bool(*private_grant);
         };
+        auto can_retry_unpooled = [&] {
+            return config.retry_unpooled_generation && operation != Operation::Encode &&
+                (!config.private_generation_capacity || !config.private_generation_capacity(k, strength).slots);
+        };
         auto check_private_shape = [&]
         {
             if (independent && config.acquire_private_generation)
@@ -5158,6 +5162,8 @@ struct WorkerClient::Impl
                     options.publication || options.packed_route) throw WorkerTaskDeclined();
                 if (take_private()) return false;
                 check_private_shape();
+                if (can_retry_unpooled())
+                    throw WorkerResourcesUnavailable("no selected plotting pool has a broker route for this member");
                 cancel.check(); std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
             return true;
@@ -5168,7 +5174,7 @@ struct WorkerClient::Impl
         std::optional<pool::Lease> lease;
         pool::OwnerSession session;
         std::shared_ptr<worker_detail::TaskState> state;
-        bool submitted = false, declined = false;
+        bool submitted = false, declined = false, table_full = false;
         auto acquire = [&]
         {
             auto horizon = options.other_work_until;
@@ -5184,12 +5190,15 @@ struct WorkerClient::Impl
             task.sequence = state->sequence; task.attempt = std::max(identity.attempt, state->next_attempt);
             require(task.attempt < UINT64_MAX, "compute task attempt exhausted"); state->next_attempt = task.attempt + 1;
             submitted = true;
-            try { lease = acquire(); }
+            try { lease = acquire(); table_full = false; }
             catch (pool::TaskTableFull const&)
             {
                 // The broker rejected this new row before consuming its sequence.
                 // Other tasks may be admitted before our next submission.
                 submitted = false; state->sequence = 0; state->next_attempt = task.attempt;
+                if (!table_full && config.broker_queue_full && operation != Operation::Encode && !options.publication && !options.immediate_fresh)
+                    try { config.broker_queue_full(); } catch (...) {}
+                table_full = true;
             }
         };
         auto change_broker = [&](bool disconnected)
@@ -5271,9 +5280,24 @@ struct WorkerClient::Impl
                     next_hint = Clock::now() + std::chrono::seconds(1);
                     continue;
                 }
+                if (table_full && can_retry_unpooled())
+                {
+                    declined = true;
+                    throw WorkerResourcesUnavailable("the selected broker task queue is full");
+                }
                 if (operation != Operation::Encode && Clock::now() >= next_hint)
                 {
                     auto const current = capacity(k, strength, cancel.deadline);
+                    if (auto const& admission = current.availability.admission;
+                        admission && !admission->eligible && current.control_ns && can_retry_unpooled())
+                    {
+                        // No worker accepted the queued task. The owner can recover its same member identities locally.
+                        declined = true;
+                        if (!current.roster || !current.roster->complete)
+                            throw WorkerResourcesUnavailable("the reachable brokers report no eligible worker for this member");
+                        throw WorkerResourcesUnavailable(admission->registered ? "no registered worker can accept this member" :
+                            "the selected brokers have no registered workers");
+                    }
                     if (config.acquire_private_generation && !current.slots)
                     {
                         if (operation == Operation::Fresh) { declined = true; throw WorkerTaskDeclined(); }
@@ -6227,7 +6251,13 @@ WorkerGenerationCapacity WorkerClient::Impl::capacity(uint8_t k, uint8_t strengt
             }
         }
     }
-    if (result.control_ns && roster) result.roster = std::move(roster);
+    if (result.control_ns && roster)
+    {
+        // Addresses in one enrollment can be alternatives for the same broker. A missing pool has unknown workers.
+        if (std::any_of(peers.begin(), peers.end(), [&](auto const& peer)
+            { return !observed_pools.contains(peer->route.tls.membership_directory); })) roster->complete = false;
+        result.roster = std::move(roster);
+    }
     if (!full_admission) result.availability.admission.reset();
     bool changed;
     {

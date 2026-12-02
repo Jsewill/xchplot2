@@ -893,7 +893,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         {
             result.status = "no-workers"; result.blocking = !private_devices;
             result.reason = "the authenticated brokers currently report no registered workers";
-            result.next_action = "inspect compute service status on the enrolled worker machines and restore the intended worker connection";
+            result.next_action = "run xchplot2 compute join on a lending machine, or check its existing registration with compute status --verbose";
         }
         else if (!(compatible_kinds & required_generation) || !(compatible_kinds & codec_kind))
         {
@@ -950,7 +950,11 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
         if (private_devices)
         {
             result.unknowns += "; the job can also use its selected local devices subject to runtime admission";
-            if (!result.accepting_generation) result.next_action = "continue using local devices, or inspect the selected plotting pools with compute status";
+            if (!result.accepting_generation)
+            {
+                if (!result.next_action.ends_with('.')) result.next_action += '.';
+                result.next_action += " Local execution can continue within the job's device and resource limits.";
+            }
         }
     }
     catch (std::exception const& error)

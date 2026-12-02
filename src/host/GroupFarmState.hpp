@@ -719,15 +719,18 @@ struct FarmingStateFile
     std::string body, digest;
     stream_state::Stamp stamp;
 };
-inline FarmingStateFile read_farming_state(std::filesystem::path const& path, uint64_t memory_limit)
+inline FarmingStateFile read_farming_state(std::filesystem::path const& path, uint64_t memory_limit,
+    std::string_view checksum_help = "Preserve the damaged record and restore a matching copy from backup.")
 {
     auto const stamp = stream_state::stamp(path);
     check_farming_state_size(stamp.bytes, memory_limit);
     auto contents = stream_state::read_exact(path, stamp.bytes);
-    require(contents.size() >= 65 && contents.back() == '\n', "invalid checksum in saved farming record: " + file_io::path_text(path));
+    auto corrupt = [&](char const* reason)
+    { return std::runtime_error(std::string(reason) + " in saved farming record: " + file_io::path_text(path) + ". " + std::string(checksum_help)); };
+    if (contents.size() < 65 || contents.back() != '\n') throw corrupt("invalid checksum");
     auto const digest = contents.substr(contents.size() - 65, 64);
     contents.resize(contents.size() - 65);
-    require(digest == stream_state::digest(contents), "checksum mismatch in saved farming record: " + file_io::path_text(path));
+    if (digest != stream_state::digest(contents)) throw corrupt("checksum mismatch");
     require(stream_state::stamp(path) == stamp, "saved farming record changed while loading: " + file_io::path_text(path));
     return {std::move(contents), digest, stamp};
 }

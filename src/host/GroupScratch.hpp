@@ -23,7 +23,8 @@ struct ScratchRoot
         long const page = file_io::page_size();
         require(!file_io::inspect_path(directory.c_str(), &value) && file_io::is_directory(value.st_mode) && value.st_blksize > 0 &&
             !file_io::space_path(directory.c_str(), &space) && space.f_frsize && space.f_bsize && page > 0,
-            "cannot inspect scratch/destination directory");
+            "cannot inspect scratch/destination directory: " + file_io::path_text(directory) +
+            ". Check that the original drive is mounted and accessible");
         require(uint64_t(space.f_bavail) <= UINT64_MAX / uint64_t(space.f_frsize), "scratch capacity overflow");
         return {file_io::path_text(directory), storage_device(directory), uint64_t(space.f_bavail) * uint64_t(space.f_frsize),
             std::max({uint64_t(space.f_frsize), uint64_t(space.f_bsize), uint64_t(value.st_blksize), uint64_t(page)}),
@@ -32,9 +33,10 @@ struct ScratchRoot
     void check() const
     {
         file_io::Stat value{};
-        require(!file_io::inspect_path(directory.c_str(), &value) && file_io::is_directory(value.st_mode) &&
-            uint64_t(value.st_dev) == directory_device && uint64_t(value.st_ino) == directory_inode,
-            "scratch/destination directory changed during the run");
+        if (file_io::inspect_path(directory.c_str(), &value) || !file_io::is_directory(value.st_mode) ||
+            uint64_t(value.st_dev) != directory_device || uint64_t(value.st_ino) != directory_inode)
+            throw std::runtime_error("scratch/destination directory changed during the run: " + directory +
+                ". Reconnect the original drive and resume");
     }
 };
 
@@ -552,7 +554,8 @@ private:
         for (size_t i = 0; i < roots_.size(); ++i) if (roots_[i].supplied &&
             roots_[i].value.directory_device == supplied.directory_device && roots_[i].value.directory_inode == supplied.directory_inode)
         { roots_[i].value.check(); return i; }
-        throw std::runtime_error("saved scratch directory was not supplied");
+        throw std::runtime_error("saved scratch directory was not supplied: " + directory +
+            ". Reconnect the original drive and resume with its recorded --temp-dir");
     }
     static bool overlap(StorageDevice const& left, StorageDevice const& right)
     {

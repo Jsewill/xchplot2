@@ -136,6 +136,7 @@ class DashboardJob
     std::deque<DashboardFrame::Row> decisions_;
     std::vector<DashboardFrame::Row> roster_;
     std::vector<DashboardFrame::Row> admission_rows_;
+    DashboardFrame::Row pool_wait_;
     std::map<std::string, DashboardFrame::Row> local_gpu_status_;
     std::optional<unsigned> registered_;
     std::string roster_state_;
@@ -444,7 +445,7 @@ class DashboardJob
     }
     std::string roster(uint8_t k, uint8_t strength, unsigned slots, bool sampled, bool observed, bool complete,
                        std::vector<Route> const& routes, std::optional<unsigned> registered = {},
-                       std::vector<DashboardFrame::Row> admission = {})
+                       std::vector<DashboardFrame::Row> admission = {}, DashboardFrame::Row wait = {})
     {
         std::lock_guard lock(mutex_);
         std::string change;
@@ -484,6 +485,12 @@ class DashboardJob
         }
         if (change.empty() && registered && registered_ && *registered > *registered_)
             change = "Worker registered. Waiting for an eligible assignment.";
+        if (!wait.value.empty() && wait.value != pool_wait_.value)
+        {
+            if (!change.empty()) change += ". ";
+            change += wait.value + ". " + wait.detail;
+        }
+        pool_wait_ = std::move(wait);
         registered_ = registered;
         admission_rows_ = std::move(admission);
         previous_routes_ = routes;
@@ -561,7 +568,8 @@ class DashboardJob
         }
         frame.metrics[2] = {"Published groups", std::to_string(files)};
         auto& compute = frame.panels[0]; compute.heading = "Compute";
-        compute.rows[0] = {"Source", shared ? roster_state_.empty() ? "Awaiting broker observation" : roster_state_ : "Local plotting"};
+        compute.rows[0] = {"Source", shared ? !pool_wait_.value.empty() ? pool_wait_.value :
+            roster_state_.empty() ? "Awaiting broker observation" : roster_state_ : "Local plotting"};
         compute.rows[1] = {"Last delivery", latest_delivery_.empty() ? "None observed" : latest_delivery_};
         auto& destination = frame.panels[1]; destination.heading = "Destination";
         auto const count = farm_.destinations.size() + farm_.omitted;
@@ -679,11 +687,17 @@ class DashboardJob
                                                         " s");
         }
         if (target) frame.add(DashboardFrame::overview, "Target  " + std::to_string(target) + " members");
-        frame.add(DashboardFrame::workers,
-                  roster_state_.empty() ? (shared ? "Waiting for a broker capacity observation" : "Local plotting")
-                                        : roster_state_);
-        for (auto const& row : admission_rows_)
-            frame.add(DashboardFrame::workers, row.value, row.detail);
+        frame.add(DashboardFrame::workers, shared ? roster_state_.empty() ? "Waiting for a broker capacity observation" : roster_state_ : "Local plotting");
+        if (shared)
+        {
+            if (!pool_wait_.value.empty())
+            {
+                frame.add(DashboardFrame::overview, pool_wait_.value, pool_wait_.detail);
+                frame.add(DashboardFrame::workers, pool_wait_.value, pool_wait_.detail);
+            }
+            for (auto const& row : admission_rows_)
+                frame.add(DashboardFrame::workers, row.value, row.detail);
+        }
         for (auto const& [device, status] : local_gpu_status_)
             frame.add(DashboardFrame::workers, "Local " + device + "   " + status.value, status.detail);
         auto delivered = [&](Delivery const& d, std::string const& name) {

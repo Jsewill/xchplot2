@@ -959,6 +959,8 @@ void network_deadlines()
         require(!full.acquire(blocker, gpu), "CPU worker accepted the GPU task");
         WorkerClientConfig config; config.broker = primary; config.tls = member.tls; config.owner_id = "pinned";
         config.generation_kind = pool::Kind::GenerateCpu; config.task_timeout_ms = 5000;
+        std::atomic<unsigned> full_notifications{0};
+        config.broker_queue_full = [&] { ++full_notifications; };
         WorkerClient pinned(config);
         std::array<uint8_t, 32> id{};
         auto generate = [&](WorkerClient& client, WorkerCancellation cancel = {})
@@ -979,6 +981,17 @@ void network_deadlines()
             if (add_alternate.load()) routes.push_back({alternate, member.tls});
             return routes;
         };
+        {
+            auto optional = config; optional.owner_id = "optional"; optional.retry_unpooled_generation = true;
+            WorkerClient local_fallback(optional);
+            bool yielded = false;
+            auto const previous_notifications = full_notifications.load();
+            try { (void)generate(local_fallback); }
+            catch (WorkerResourcesUnavailable const& error)
+            { yielded = std::string_view(error.what()).find("task queue is full") != std::string_view::npos; }
+            require(yielded && full.status().queued == 1 && !local_fallback.stats().failed_tasks && full_notifications == previous_notifications + 1,
+                "an authenticated full queue failed a worker or held an optional owner to its deadline");
+        }
         WorkerClient movable(config);
         auto waiting = std::async(std::launch::async, [&] { return generate(pinned); });
         auto moving = std::async(std::launch::async, [&] { return generate(movable); });
@@ -2200,13 +2213,13 @@ void automatic_pool_growth(bool separate_pool = false)
     require(initial.roster && initial.roster->complete && initial.roster->routes.size() == 1 &&
         initial.roster->routes.front().cpu_slots == 1 && !initial.roster->routes.front().gpu_slots,
         "automatic owner did not observe its original CPU executor");
-    auto wait_for_roster = [&](auto matches)
+    auto wait_for_roster = [&](auto matches, bool complete = true)
     {
         auto const until = Clock::now() + std::chrono::seconds(5);
         do
         {
             auto value = client.generation_capacity(18, 2);
-            if (value.roster && value.roster->complete && matches(*value.roster)) return true;
+            if (value.roster && value.roster->complete == complete && matches(*value.roster)) return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         } while (Clock::now() < until);
         return false;
@@ -2233,6 +2246,8 @@ void automatic_pool_growth(bool separate_pool = false)
         return other;
     }();
     auto const second_worker_identity = pool::certificate_identity(second_worker_id.tls.cert_file);
+    if (separate_pool) require(wait_for_roster([](auto const& roster) { return roster.routes.size() == 1; }, false),
+        "an unreachable selected pool was reported as an observed empty registry");
     std::vector<uint64_t> remote;
     size_t receipts_before_release;
     {

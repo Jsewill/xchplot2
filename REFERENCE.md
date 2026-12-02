@@ -413,6 +413,16 @@ xchplot2 plan --discover-drives /mnt/farm
 xchplot2 fill --discover-drives /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
 ```
 
+When several destinations are supplied for an ordinary new job, `plan` and
+`fill` can start on drives with room above `--leave-free`. They name each
+skipped full drive. Supply that path alongside a saved member when space
+becomes available to preview adding it. Existing members keep their recorded
+identity and grants. A saved preview retains its reviewed destination list.
+
+A feasible farming layout can still project zero plot members at the available
+capacity. The preview identifies that case. Actual compressed sizes determine
+how many members a capacity fill can publish.
+
 Discovery reads the operating system's mount list. To write into ordinary
 subdirectories such as `/mnt/farm/rack/disk-a/plots`, pass those exact paths
 to the command or use a path list. You can also set `discover-drives` or
@@ -858,11 +868,20 @@ report. Use `xchplot2 status DIR --inspect` to check which files are
 present now. It also reports the number of missing sealed files and their
 member count. On the original destination, a normal `xchplot2 fill DIR`
 can rebuild missing ordinary groups with their saved identities and
-membership. A rebuilt group whose old filename contained only its ordinal
-uses the current filename with its first member ID. Leave the job metadata
-in place. A disconnected destination
-can resume after its original drive returns. Reviewed replot migrations
-follow their own journal and recovery controls.
+membership. To wait for backups, run `xchplot2 pause DIR --destination DIR
+--policy-only`. Other active drives keep their existing grants. Once the
+destination writer has stopped, restore the original files, then run
+`xchplot2 resume DIR --destination DIR`. A rebuilt group whose old filename
+contained only its ordinal uses the current filename with its first member ID.
+
+Inspection checks publication identity, membership and construction records.
+Use `xchplot2 verify FILE --full` to check proofs. If a published file is
+damaged or belongs to another job, stop the writer and preserve that file
+outside the destination before running `fill DIR` to rebuild it. Keep the
+saved job and unfinished construction files in place. If a whole drive is
+offline, restore the original drive. An available member can continue the
+job under its saved grants. Reviewed replot migrations follow their own
+journal and recovery controls.
 `status PLAN` checks that destination metadata belongs to the reviewed job.
 For a fresh preview created and executed by older releases, use
 `status --manifest FILE` if the preview cannot identify its running job.
@@ -1057,6 +1076,13 @@ grant as the batch.
 Repeat `-t`/`--temp-dir DIR` to offer scratch on additional filesystems, or use
 `--temp-dirs /scratch-a /scratch-b`. End a multi-directory list with another
 option or `--`; destinations after `--` are positional arguments.
+If a saved scratch drive goes offline, automatic construction can start fresh
+groups in-file. It keeps the saved scratch policy for when the drive returns.
+An external checkpoint must reopen the original scratch data. A missing drive,
+or another drive mounted at the same path, cannot supply that data.
+To insist on fresh external construction, restore the original drive or
+select other disk scratch for new work with `--temp-dir`.
+
 For new jobs, destination directories are available for temporary files by
 default when no explicit temporary directories are supplied. With `--temp-dir`
 or `--temp-dirs`, only those directories are offered by default.

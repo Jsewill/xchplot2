@@ -1,6 +1,7 @@
 #include "runtime_options.hpp"
 #include "group_commands.hpp"
 #include "host/Cancel.hpp"
+#include <filesystem>
 #include <iostream>
 
 namespace {
@@ -395,6 +396,19 @@ int pos2gpu::run_group_command(std::string_view command, std::vector<std::string
         auto args = command_arguments(command, tokens, configured_delete_ahead);
         args.command_started = started;
         return run_group(args);
+    }
+    catch (std::filesystem::filesystem_error const& error)
+    {
+        std::cerr << '[' << command << "] FAILED: " << error.what();
+        auto const code = error.code().default_error_condition();
+        if (code == std::errc::permission_denied)
+            std::cerr << ". Check that the account running xchplot2 has access to the named path";
+        else if (code == std::errc::read_only_file_system)
+            std::cerr << ". Restore write access to the original filesystem before resuming this job";
+        else if (code == std::errc::no_space_on_device)
+            std::cerr << ". Free space on the named filesystem, preserve any checkpoints and rerun the command";
+        std::cerr << '\n';
+        return 2;
     }
     catch (std::exception const& error)
     { std::cerr << '[' << command << "] FAILED: " << error.what() << '\n'; return 2; }
