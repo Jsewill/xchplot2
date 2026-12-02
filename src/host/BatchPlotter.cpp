@@ -927,11 +927,12 @@ void emit_progress_line(std::string const& log_prefix,
         view.add(Frame::overview,std::to_string(retired)+" / "+std::to_string(total)+" queue entries finished");
         view.add(Frame::overview,std::string(eta.lower_bound ? "Estimated remaining at least  " : "Estimated remaining  ")+format_duration_hms(eta.seconds));
         for (auto const& w : live.workers)
-            view.add(Frame::workers,(w.label.empty() ? log_prefix : w.label)+"   "+std::to_string(w.written.load())+
-                " written   "+std::to_string(w.in_flight.load())+" in flight");
-        view.add(Frame::resources,"Process memory   "+std::to_string(self_rss_bytes()/(1u<<20))+" MiB resident");
-        view.add(Frame::resources,"Output rate   "+group_grow::dashboard_number(rate_tib_s*3600)+" TiB/hour");
-        view.add(Frame::decisions,std::to_string(unclaimed)+" queued entries   "+std::to_string(in_flight_total)+" already assigned");
+            view.add(Frame::workers,w.label.empty() ? log_prefix : w.label,
+                std::to_string(w.written.load())+" written   "+std::to_string(w.in_flight.load())+" in flight");
+        auto const rss = self_rss_bytes();
+        view.add(Frame::resources,"Process memory",rss ? std::to_string(rss/(1u<<20))+" MiB resident" : "Resident memory unknown");
+        view.add(Frame::resources,"Output rate",group_grow::dashboard_number(rate_tib_s*3600)+" TiB/hour since start");
+        view.add(Frame::decisions,"Work queue",std::to_string(unclaimed)+" queued entries   "+std::to_string(in_flight_total)+" already assigned");
         view.add(Frame::farm,"Live harvester data unavailable for this job");
         if (opts.display_progress(std::move(view))) return;
     }
@@ -3179,7 +3180,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         frame.sharing = group_grow::DashboardFrame::Sharing::local;
         frame.summary="Waiting for first publication";
         frame.add(group_grow::DashboardFrame::overview,std::to_string(entries.size())+" plots requested");
-        frame.add(group_grow::DashboardFrame::workers,"Initializing local workers");
+        frame.add(group_grow::DashboardFrame::workers,"Local workers","Initializing");
         run_opts.display_progress = [&](group_grow::DashboardFrame next) {
             if (!terminal.active()) return false;
             std::lock_guard lock(mutex); frame=std::move(next); return true;

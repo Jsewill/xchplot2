@@ -215,6 +215,7 @@ void concurrent_writer_publication(grow_controller_test::Arguments args, fs::pat
     args.workers = args.pool_inflight = 4; args.headroom = 0; args.farming_max_eligible_groups = 16;
     args.max_groups = 1; args.max_members = args.batch = args.group_members = args.max_total_members = 3;
     args.capacity = uint64_t(256) << 20; args.json = true; args.quiet = true;
+    args.dashboard_job = std::make_shared<DashboardJob>();
     std::array<std::string, 4> drives{"disk-a", "disk-b", "disk-c", "disk-d"};
     struct Fixture
     {
@@ -285,12 +286,17 @@ void concurrent_writer_publication(grow_controller_test::Arguments args, fs::pat
     Keys keys(args); Config cfg; cfg.capacity_bytes = args.capacity; cfg.memory_limit_bytes = args.max_ram; cfg.workers = 1;
     cfg.window_bytes = args.window; cfg.checkpoint_bytes = args.checkpoint_bytes; cfg.codec_bytes = uint64_t(8) << 20;
     worker_detail::CpuLimit limit(1);
+    DashboardFrame frame; args.dashboard_job->fill(frame, true);
+    auto const& decisions = frame.rows[DashboardFrame::decisions];
     for (auto const& lane : state.directories)
     {
         auto const requested = farming_identity(keys, state, lane, 0);
         auto const directory = file_io::native_path(lane.directory);
         auto const actual = GroupOutputIndex(directory, args.max_ram / 8).find(initial_identity(requested));
         require(actual.has_value(), "published group for the assigned lane is missing");
+        require(std::any_of(decisions.begin(), decisions.end(), [&](auto const& row)
+            { return row.value == "Published" && row.detail.ends_with("   " + file_io::path_text(actual->path)); }),
+            "the fill dashboard announcement did not name the published group found at its assigned destination");
         std::vector<std::vector<uint64_t>> raw;
         for (uint16_t i = 0; i < args.group_members; ++i)
             raw.push_back(worker_original_reference(requested.params.get_k(), requested.params.get_strength(),
@@ -1428,7 +1434,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     DashboardFrame frame; args.dashboard_job->fill(frame, false);
     for (auto const* selector : {"Local cpu0", "Local cpu1"})
         require(std::any_of(frame.rows[DashboardFrame::workers].begin(), frame.rows[DashboardFrame::workers].end(),
-            [&](auto const& row) { return row.value.starts_with(selector) && row.value.find("2 delivered") != row.value.npos; }),
+            [&](auto const& row) { return row.value == selector && row.detail.starts_with("2 delivered"); }),
             "private selector did not receive its own displayed delivery count");
     worker_detail::CpuLimit limit(1);
     std::vector<std::vector<uint64_t>> reference;
@@ -1767,9 +1773,29 @@ void owner_dashboard_feed()
         "a resume audit reported a new publication, an exact open target, or known output on an unavailable drive");
     healed.published(2, 2, DashboardJob::LaneFile{0, 0});
     healed.published(3, 3, DashboardJob::LaneFile{0, 2});
-    healed.granted("/farm/a/middle", "RAM", 1);
+    fs::path const directory = "/farm/a", literal = directory / "grow-group-00000000000000000001.gplot";
+    auto const middle = grow_controller_test::ConstructionTarget{directory, 1}.label();
+    auto const next = grow_controller_test::ConstructionTarget{directory, 2}.label();
+    require(middle == file_io::path_text(directory) + "   group 2" && next == file_io::path_text(directory) + "   group 3" &&
+        grow_controller_test::ConstructionTarget{literal, {}}.label() == file_io::path_text(literal),
+        "construction labels lost the assigned ordinal or changed an explicitly named file");
+    healed.granted(middle, "RAM", 1, 1);
+    healed.waiting(next, dashboard_group_prefix(2) + "storage lease", middle);
+    DashboardFrame queued; healed.fill(queued, false);
+    auto const& admissions = queued.rows[DashboardFrame::decisions];
+    require(std::any_of(admissions.begin(), admissions.end(), [&](auto const& row)
+        { return row.value == "Active grant" && row.detail.starts_with("Group 2   RAM") && row.detail.ends_with(middle); }) &&
+        std::any_of(admissions.begin(), admissions.end(), [&](auto const& row)
+        { return row.value == "Waiting for admission" && row.detail.starts_with("Group 3   storage lease") && row.detail.ends_with(next) &&
+            row.detail.find("Held by " + middle) != std::string::npos; }),
+        "a waiting or held grant lost its distinct group at the same destination");
     healed.published(3, 0, DashboardJob::LaneFile{0, 1}, "/farm/a/middle", "group-limit");
-    healed.released("/farm/a/middle", true);
+    healed.released(middle, "/farm/a/middle");
+    healed.granted(next, "RAM", 0, 2);
+    healed.released(next, {});
+    healed.granted(next, "RAM", 0, 2);
+    healed.waiting(middle, "storage lease", next);
+    healed.finish_admissions();
     for (size_t i = 0; i < 3; ++i) healed.published(i ? 3 : 2, i ? 3 : 2, DashboardJob::LaneFile{0, i});
     healed.published(4, 3, DashboardJob::LaneFile{0, 2}, "/farm/a/last");
     healed.published(4, 4, DashboardJob::LaneFile{0, 2});
@@ -1777,6 +1803,22 @@ void owner_dashboard_feed()
     auto const repaired = healed.progress();
     DashboardFrame after;
     healed.fill(after, true);
+    auto const& decisions = after.rows[DashboardFrame::decisions];
+    require(std::any_of(decisions.begin(), decisions.end(), [](auto const& row)
+        { return row.value == "Published" && row.detail.starts_with("Group 2   ") &&
+            row.detail.find("s from grant to publication") < row.detail.find("forecast") && row.detail.ends_with("   /farm/a/middle"); }) &&
+        std::none_of(decisions.begin(), decisions.end(), [&](auto const& row)
+        { return row.value.starts_with("Active grant") || row.value.starts_with("Waiting for admission") ||
+            (row.value == "Published" && (row.detail.ends_with(next) || row.detail.ends_with(middle))); }),
+        "a release reported an assignment as its publication or left a stale grant");
+    auto const& activity = after.rows[DashboardFrame::stages];
+    require(std::any_of(activity.begin(), activity.end(), [&](auto const& row) {
+        return row.value == "Construction admitted" && row.detail.find("Group 2   RAM") < row.detail.find(middle) && row.detail.ends_with(middle);
+    }) && std::any_of(activity.begin(), activity.end(), [](auto const& row) {
+        return row.value == "Restored group" && row.detail.ends_with("Group 2   /farm/a/middle");
+    }) && std::any_of(activity.begin(), activity.end(), [](auto const& row) {
+        return row.value == "Published group" && row.detail.ends_with("Group 3   /farm/a/last");
+    }), "stage history hid the admitted group or lost its exact publication path");
     require(repaired.files == 3 && repaired.fresh == 4 && repaired.inherited == 5 && after.latest_output == "/farm/a/last" &&
         after.ledger[0].files == 3 && after.ledger[0].members == 9 && after.ledger[0].missing_files == 0 &&
         after.ledger[0].missing_members == 0 && after.ledger[0].state == "group-limit" &&
@@ -1849,14 +1891,14 @@ void owner_dashboard_feed()
         DashboardFrame frame; progress.fill(frame, false);
         auto const& workers = frame.rows[DashboardFrame::workers];
         auto const row = std::find_if(workers.begin(), workers.end(), [](auto const& entry)
-            { return entry.value.starts_with("Local gpu0   "); });
+            { return entry.value == "Local gpu0"; });
         return row == workers.end() ? DashboardFrame::Row{} : *row;
     };
     auto waiting = gpu_status({}, true);
-    require(waiting.value == "Local gpu0   Waiting for GPU memory" && waiting.detail.empty(),
+    require(waiting.value == "Local gpu0" && waiting.detail == "Waiting for GPU memory",
         "private GPU memory pressure was missing from the worker view");
     auto recovering = gpu_status("device lost", false);
-    require(recovering.value == "Local gpu0   GPU recovering" && recovering.detail == "device lost",
+    require(recovering.value == "Local gpu0" && recovering.detail == "GPU recovering   device lost",
         "private GPU recovery lost its driver cause after waiting for memory");
     require(gpu_status({}, false).value.empty(), "available GPU retained its previous worker status");
     progress.roster(18, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 1}});
@@ -1865,11 +1907,28 @@ void owner_dashboard_feed()
     progress.fill(snapshot, true);
     auto const& worker_rows = snapshot.rows[DashboardFrame::workers];
     require(std::any_of(worker_rows.begin(), worker_rows.end(), [](auto const& row)
-        { return row.value.find("worker   1 failed assignment") != row.value.npos && row.detail == "insufficient memory"; }) &&
-        std::none_of(worker_rows.begin(), worker_rows.end(), [](auto const& row) { return row.value.find(" delivered") != row.value.npos; }),
+        { return row.value == "worker" && row.detail == "1 failed assignment   insufficient memory"; }) &&
+        std::any_of(worker_rows.begin(), worker_rows.end(), [](auto const& row)
+        { return row.value == "worker" && row.detail == "GPU   1 eligible slot   endpoint   worker id"; }) &&
+        std::none_of(worker_rows.begin(), worker_rows.end(), [](auto const& row) { return row.detail.find(" delivered") != row.detail.npos; }),
         "an unsuccessful worker did not show its failure separately from delivered work");
     require(progress.delivery("id", "process", 1, 100, 10, 4, 2, 3, 0) == "worker",
         "a failed assignment consumed the worker's first validated delivery announcement");
+    DashboardFrame readings;
+    readings.add(DashboardFrame::stages, "Generate", "0 active");
+    readings.add(DashboardFrame::stages, "Transfer", "1 MiB received");
+    readings.add(DashboardFrame::stages, "Assembly", "1 member");
+    std::array active_phase{DashboardFrame::Row{"packing   1 active", "128 KiB written"}};
+    progress.fill(readings, true, 0, false, active_phase);
+    auto const& delivered = readings.rows[DashboardFrame::workers];
+    require(std::any_of(delivered.begin(), delivered.end(), [](auto const& row) {
+        return row.value == "worker" && row.detail.starts_with("1 delivered") &&
+            row.detail.find("Total validated") != std::string::npos;
+    }), "the worker view lost the validated delivery or its timing");
+    auto const& stages = readings.rows[DashboardFrame::stages];
+    require(readings.activity_start == 5 && stages[0].value == "Generate" && stages[1].value == "Transfer" &&
+        stages[2].value == "Assembly" && stages[3].value == "Publish" && stages[4].detail == "128 KiB written" &&
+        stages.at(5).value == "Accepted delivery", "summary stages, measured phases and newest worker activity lost their order");
 #if defined(__linux__) || defined(_WIN32)
     std::string const job(64, 'f');
     DashboardFeed feed(job);
@@ -1904,7 +1963,7 @@ void owner_dashboard_feed()
     require(rows.size() > 96 && rows.size() < 256 && rows.back().value ==
         std::to_string(310 - (rows.size() - 1)) + " additional rows on the plotting host",
         "bounded packed snapshot lost the total rows omitted by its source or transfer");
-    require(got->role == DashboardFrame::Role::general && !got->progress && got->ledger.empty(),
+    require(got->role == DashboardFrame::Role::general && !got->progress && !got->activity_start && got->ledger.empty(),
         "a legacy-only snapshot acquired Operations data");
     DashboardFeed::Compute selection{"/private/account", "127.0.0.1:18444", "cpu", true, false, true};
     feed.set_compute(selection);
@@ -1915,7 +1974,8 @@ void owner_dashboard_feed()
     rich.panels[0].rows[2] = {"Workers", "One eligible"}; rich.panels[1].rows[3] = {"Last output", "3 s ago"};
     rich.elapsed_seconds = 48;
     rich.progress.emplace(0, 17);
-    rich.add(DashboardFrame::stages, "Generate", "Remote"); rich.omitted[DashboardFrame::stages] = 3;
+    rich.add(DashboardFrame::stages, "Generate", "Remote"); rich.activity_start = 1;
+    rich.omitted[DashboardFrame::stages] = 3;
     rich.add_destination({"plots/online", "Online", true, 0, 7, {}, 0, 1, 8});
     rich.add_destination({"plots/absent", "Offline", false, {}, {}, 2, 11, {}, {}});
     rich.omitted_destinations = 4;
@@ -1927,7 +1987,7 @@ void owner_dashboard_feed()
         got->panels[1].heading == "Receivers" && got->panels[1].rows[1].value == "CPU" &&
         got->panels[1].rows[1].detail == "Ready" && got->progress == rich.progress && !got->member_limit_progress &&
         got->elapsed_seconds == 48 && got->panels[0].rows[2].detail == "One eligible" && got->panels[1].rows[3].detail == "3 s ago" &&
-        got->rows[DashboardFrame::stages].at(0).detail == "Remote" && got->omitted[DashboardFrame::stages] == 3 &&
+        got->rows[DashboardFrame::stages].at(0).detail == "Remote" && got->activity_start == 1 && got->omitted[DashboardFrame::stages] == 3 &&
         got->ledger.size() == 2 && got->omitted_destinations == 4 && DashboardFeed::read_compute(job, owner) == selection,
         "Operations round trip changed the frame, stage count, destination count or v3 compute selection");
     auto const& online = got->ledger[0]; auto const& offline = got->ledger[1];
@@ -1943,7 +2003,10 @@ void owner_dashboard_feed()
     DashboardFrame original;
     require(header.bytes < length && dashboard_feed_detail::read_operations(std::span(extension).first(header.bytes), original) &&
         original.panels[1].rows[1].detail == "Ready" && original.panels[0].rows[2].value.empty() && original.progress == rich.progress &&
-        !original.elapsed_seconds, "original two-row Operations field indices or exact progress changed");
+        !original.elapsed_seconds && !original.activity_start, "original two-row Operations field indices or exact progress changed");
+    require(dashboard_feed_detail::read_operations(std::span(extension).first(length - sizeof(dashboard_feed_detail::ActivityBoundary)), original) &&
+        original.elapsed_seconds == rich.elapsed_seconds && !original.activity_start,
+        "the earlier Operations feed with panel details acquired a stage history boundary");
     DashboardFrame fallback; fallback.title = "Legacy frame";
     require(length > sizeof(dashboard_feed_detail::OperationsHeader) &&
         !dashboard_feed_detail::read_operations(std::span(extension).first(length - 1), fallback),
@@ -1969,10 +2032,12 @@ void owner_dashboard_feed()
         rich.add_destination({std::string(350, 'd'), "Saved"});
         rich.add(DashboardFrame::resources, "Drive " + std::to_string(i), std::string(350, 'r'));
     }
+    rich.activity_start = rich.rows[DashboardFrame::stages].size();
     feed.publish(rich); got = DashboardFeed::read(job, owner);
     require(got && got->role == rich.role && !got->progress && got->ledger.size() > 2 && got->ledger.size() < 256 &&
         got->ledger.size() + got->omitted_destinations == 306 && got->rows[DashboardFrame::stages].size() > 1 &&
         got->rows[DashboardFrame::stages].size() + got->omitted[DashboardFrame::stages] == 304 &&
+        got->activity_start == got->rows[DashboardFrame::stages].size() &&
         got->rows[DashboardFrame::resources].size() > 2 && DashboardFeed::read_compute(job, owner) == selection,
         "saturated Operations snapshot lost omissions, existing views or its compute selection");
     for (size_t i = 0; i < dashboard_feed_detail::legacy_views; ++i)

@@ -193,6 +193,18 @@ void foreground(bool private_console)
         check(dashboard.keys(), "worker Activity key was not consumed");
         dashboard.draw(frame);
         check(console.take().find("Accepted 2 members") != std::string::npos, "worker Activity did not show its event");
+        keys(input, L"\r");
+        check(dashboard.keys(), "worker Activity detail key was not consumed");
+        dashboard.draw(frame);
+        check(console.take().find("Row details") != std::string::npos, "worker Activity detail did not open");
+        auto& events = frame.rows[group_grow::DashboardFrame::stages];
+        events.insert(events.begin(), {"New worker event", "Subsequent delivery"});
+        dashboard.draw(frame);
+        check(console.take().empty(), "a new worker event replaced the open event details");
+        keys(input, L"\r");
+        check(dashboard.keys(), "worker Activity return key was not consumed");
+        dashboard.draw(frame);
+        check(console.take().find("New worker event") != std::string::npos, "closing details did not restore live Activity");
     }
     check(console.take().find("\033[?25h\033[?1049l") != std::string::npos && restored(),
         "dashboard destruction did not restore cursor, screen and console modes");

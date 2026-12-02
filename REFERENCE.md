@@ -142,11 +142,17 @@ On a worker, Operations shows current work, the resources offered, and recent
 activity. Press `2` there for the complete activity list. On a plotting host,
 press `2` for Resources, `3` for Workers, `4` for Decisions, `5` for
 the Farm ledger and `6` for Stages. Tab cycles through these views.
-Stages shows observed generation, receipt, assembly and publication. The
-ledger distinguishes current disk observations from saved counts. In a
-read-only plan it shows the planned files and members for each destination.
-A question mark means a count is unavailable.
-Use the arrow keys to select a row and Enter to see its details.
+Resources shows hardware readings and configured limits. Workers shows
+eligibility and deliveries. Decisions shows why a group is waiting, where
+it is being built, and its actual path after publication. Use the arrow
+keys to browse. Wide terminals show the selected entry's details alongside
+the list. Press Enter at any width to read the full text.
+
+Farm shows observed, missing and planned groups and members for the selected
+destination. Its table labels counts from disk inspection or saved progress.
+A dash marks an unavailable count. Stages puts generation, transfer,
+assembly and publication above the newest events. On a worker, Activity
+shows session totals and its event history.
 Press `/` to filter the current view by name or detail, then Enter
 to apply the filter. An empty filter shows all rows. Press `a` for the
 commands to add a worker during a fill and `?` for keyboard help. In a
