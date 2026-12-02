@@ -112,6 +112,7 @@ struct GroupOptions : GroupComputeOptions
     std::vector<std::filesystem::path> calibration_plots;
     uint64_t calibration_samples = 16, calibration_timeout_ms = 30000, calibration_memory_bytes = 512 * 1024 * 1024;
     std::vector<std::filesystem::path> destinations, temporary, mounts_under;
+    std::vector<std::pair<std::filesystem::path, uint64_t>> full_destinations;
     std::vector<std::pair<std::filesystem::path, std::filesystem::path>> relocations;
     std::optional<std::string> group, memo;
     std::optional<std::string> farmer, pool_pk, pool_ph, pool_address, seed;
@@ -176,6 +177,7 @@ struct GroupOptions : GroupComputeOptions
     std::map<std::string, std::string> compute_settings;
     std::optional<GroupComputeOptions> compute_requested;
     bool reviewed_fill_pool = false; // The saved migration reserves shared compute.
+    bool retry_unpooled_generation = false; // This ordinary fill can retry with its original local budget.
     uint64_t compute_reserved_ram = 0;
     std::string compute_requested_backend;
 };

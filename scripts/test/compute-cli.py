@@ -110,6 +110,34 @@ def check_without_account_directory(binary, root):
     print("PASS standalone planning and fill without an account configuration directory", flush=True)
 
 
+def check_first_fill_compute_room(binary, root):
+    local, automatic = (root / name for name in ("unpartitioned-local", "unpartitioned-first-fill"))
+    local.mkdir()
+    automatic.mkdir()
+    enrollment = root / "unpartitioned-account"
+    options = ["-k", 22, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+               "--capacity-bytes", "128M", "--leave-free", 0, "--batch-members", 1, "--backend", "cpu",
+               "--workers", 1, "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--config", os.devnull,
+               "--compute-directory", enrollment, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED]
+    for budget, status in (("360M", "minimum-fits"), ("300M", "local-insufficient")):
+        plan = json.loads(pool.run([binary, "plan", automatic, *options, "-M", budget, "--json"]).stdout)
+        assert plan["feasible"] and plan["construction_ram"] == status, plan
+        if status == "local-insufficient":
+            assert not plan["infeasibility_reason"] and "compute join" in plan["construction_next"], plan
+    strict = json.loads(pool.run([binary, "plan", automatic, *options, "-M", "300M", "--compute-local", "off", "--json"]).stdout)
+    assert strict["feasible"] and strict["construction_ram"] == "unassessed", strict
+    assert not enrollment.exists() and not list(automatic.iterdir())
+    pool.run([binary, "fill", local, *options, "-M", "360M", "--compute", "off"])
+    result = pool.run([binary, "fill", automatic, *options, "-M", "360M", "--compute-timeout-ms", 5000, "--verbose"])
+    assert "No local pool executor fits" in result.stderr and "Automatic broker on port" not in result.stderr, result
+    path, = automatic.glob("*.gplot")
+    reference, = local.glob("*.gplot")
+    assert enrollment.is_dir() and pool.digest(path) == pool.digest(reference)
+    proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+    assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+    print("PASS first-fill native CPU fallback, read-only local and remote-only admission, seed parity and full proofs", flush=True)
+
+
 def check_first_fill_plot_routes(binary, root, enrollment, pool_id):
     selection = ["--devices", "cpu", "--compute-directory", enrollment, "--max-host-ram", "512M", "--config", os.devnull]
     keys = ["-k", 18, "--collection", 0, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED]
@@ -517,6 +545,7 @@ def check(binary, root, service_manager=False):
             assert "--verbose" in common and advanced not in common and advanced in detailed
         assert not status("authority")["configured"]
         check_without_account_directory(binary, root)
+        check_first_fill_compute_room(binary, root)
         check_unselected_seed_scopes(binary, root)
         initialized = run("authority", "create", "--no-start", "--name", "authority", "--quiet")
         assert "Created pool" in initialized.stdout and "Plot, fill" not in initialized.stdout
@@ -1241,7 +1270,7 @@ def check(binary, root, service_manager=False):
         destination.mkdir()
         job = pool.Process([*fill_command(destination, None, remote_only=False, selection=("--backend", "cpu")),
                             "--offer-ram", "16M", "--max-host-ram", "512M", "--workers", 1,
-                            "--compute-frame-bytes", "4K", "--compute-timeout-ms", 45000, "--verbose"],
+                            "--compute-frame-bytes", "4K", "--compute-timeout-ms", 45000, "--verbose", "--progress"],
                            root / "fresh-fill.log", extra_env={"XDG_CONFIG_HOME": str(account)})
         services.append(job)
 
@@ -1259,13 +1288,15 @@ def check(binary, root, service_manager=False):
                 return snapshot
 
         first = until(first_queued)
+        until(lambda: "No registered workers. Run xchplot2 compute join" in job.log.read_text())
         assert first["plotting_source"] and first["plotting_scope"] == "ordinary-fill" and first["worker_lifetime"] == "stopped", first
         rows = json.loads(run("fresh-fill", "discover", "--interface", "lo", "--timeout-ms", 100, "--json").stdout)["pools"]
         row, = [item for item in rows if item["pool_id"] == first["pool_id"]]
         assert row["plotting_source"] and row["plotting_scope"] == "ordinary-fill", row
         fill_compute = json.loads(pool.run([binary, "status", destination, "--live", "--json", "--config", os.devnull]).stdout)["compute"]
         assert fill_compute["scope"] == "active-job" and fill_compute["generation_backend"] == "cpu", fill_compute
-        assert fill_compute["brokers_observed"] == 1, fill_compute
+        assert fill_compute["brokers_observed"] == 1 and fill_compute["registered_workers"] == 0, fill_compute
+        assert fill_compute["diagnosis"]["status"] == "no-workers" and "compute join" in fill_compute["diagnosis"]["next_safe_action"], fill_compute
         broker, = first["brokers"]
         assert broker["authenticated"] and broker["pool_id"] == first["pool_id"], broker
         if os.name != "nt":
@@ -1646,14 +1677,14 @@ def check(binary, root, service_manager=False):
         run("fresh", "resume", "--worker", worker_endpoint)
         run("fill-owner", "configure", "--pool", second_pool, "--broker", second_address)
         run("fill-owner", "configure", "--offer-ram", combined["defaults"]["host_bytes"])
-        # This owner can continue natively after a pool task expires. Its selected pool stays enrolled.
+        # An authenticated admission hold returns unstarted work to the native owner before its task deadline.
         run("fill-owner", "plotting", "remove-pool", second_pool)
         recovered = root / "returning-worker"
         recovered.mkdir()
         resumed = pool.Process([*fill_command(recovered, "fill-owner", remote_only=False, selection=("--backend", "cpu")),
                                 "-k", 20, "--workers", 1, "-M", "244M", "--max-groups", 24, "--max-total-members", 48,
                                 "--capacity-bytes", "512M", "--construction", "staged", "--batch-members", 1,
-                                "--compute-output", "packed", "--compute-timeout-ms", 3000, "--phase-timing", "on", "--no-json"],
+                                "--compute-output", "packed", "--compute-timeout-ms", 90000, "--phase-timing", "on", "--no-json"],
                                root / "returning-worker.log")
         services.append(resumed)
         until(lambda: "phase=append " in resumed.log.read_text())

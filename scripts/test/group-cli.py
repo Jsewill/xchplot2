@@ -640,6 +640,22 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
     run("fill", *lanes, "--resume", *external)
     verify(next(lanes[1].glob("*.gplot")))
 
+    auto_job = root / "automatic scratch recovery"
+    auto_job.mkdir()
+    run("fill", auto_job, *limits, *runtime, "-t", policy, "-f", FARMER, "--pool-ph", POOL,
+        point="farm-plan-published", code=86)
+    policy.rename(moved)
+    policy.mkdir()
+    try:
+        view = json.loads(run("plan", auto_job, *runtime, "--json").stdout)
+        assert Path(view["unavailable_scratch"]) == policy and not list(auto_job.glob("*.gplot"))
+        run("fill", auto_job, *runtime)
+        verify(next(auto_job.glob("*.gplot")))
+        assert not list(policy.iterdir()) and not list(moved.iterdir())
+    finally:
+        policy.rmdir()
+        moved.rename(policy)
+
 
 def watch_status(command, log, *selectors):
     with log.open("w", encoding="utf-8") as output:
@@ -676,7 +692,9 @@ def check_farm_guided_plans(run, command, verify, root):
             plan = json.loads(run(*action, *bounded, "--json", code=2).stdout)
             assert plan["farming_feasible"] and not plan["feasible"] and plan["construction_ram"] == "insufficient", plan
             assert "--max-host-ram" in plan["infeasibility_reason"]
-        assert "construction is blocked" in run("plan", *bounded, "-v", code=2).stdout
+        guidance = run("plan", *bounded, "-v", code=2).stdout
+        assert "construction is blocked" in guidance and "raise --max-host-ram" in guidance
+        assert "raise --max-host-ram" in plan["construction_next"] and "MiB" in plan["infeasibility_reason"]
     fits = json.loads(run("plan", *admission, "-k", 18, "-M", "512M", "--capacity-bytes", "64M", "--json").stdout)
     assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
     if sys.platform.startswith("linux"):
@@ -708,6 +726,39 @@ def check_farm_guided_plans(run, command, verify, root):
     run("fill", *raw, "-M", "512M", "--quiet")
     verify(next(blocked_fill.glob("*.gplot")))
     check_farm_scratch_recovery(run, verify, root, runtime)
+    fresh = root / "fresh resource limits"
+    fresh.mkdir()
+    missing = run("fill", fresh, *runtime, "-k", 18, "--max-total-members", 1, code=2)
+    assert "-f FARMER_PK -c POOL_ADDRESS" in missing.stderr and "--seed" not in missing.stderr
+    mistaken = root / "file instead of destination"
+    mistaken.write_bytes(b"unrelated file")
+    mistake = run("plan", mistaken, code=2)
+    assert "opened as a saved preview" in mistake.stderr and str(mistaken) in mistake.stderr and "--save-plan" in mistake.stderr
+    assert mistaken.read_bytes() == b"unrelated file"
+    capped = [fresh, *runtime, "-k", 28, "--max-total-members", 1, "--capacity-bytes", "4M"]
+    assert "no members forecast to fit" in run("plan", *capped).stdout
+    assert "--capacity-bytes" in json.loads(run("plan", *capped, "--json").stdout)["construction_next"]
+    no_room = run("plan", fresh, *runtime, "--leave-free", shutil.disk_usage(fresh).free + (128 << 20), code=2)
+    assert str(fresh) in no_room.stderr and "--leave-free" in no_room.stderr and "Free space" in no_room.stderr
+    assert not list(fresh.iterdir())
+    if sys.platform.startswith("linux") and os.access("/dev/shm", os.W_OK):
+        # Exercise different filesystem capacities without filling either one.
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="xchplot2-full-drive-") as mounted:
+            smaller = Path(mounted)
+            left, right = (shutil.disk_usage(path).free for path in (smaller, fresh))
+            if left + (128 << 20) < right and smaller.stat().st_dev != fresh.stat().st_dev:
+                mixed = [smaller, fresh, *runtime, "-k", 18, "--group-members", 1, "--max-total-members", 1,
+                         "--max-groups", 1, "--destination-temp", "off", "--leave-free", left + (16 << 20)]
+                preview = json.loads(run("plan", *mixed, "--json").stdout)
+                assert preview["required_destinations"] == 1
+                skipped, = preview["skipped_full_destinations"]
+                assert Path(skipped["directory"]) == smaller and skipped["available_bytes"] < skipped["leave_free_bytes"]
+                review = root / "one available drive.plan"
+                run("plan", *mixed, "--save-plan", review)
+                assert "Skipped" in run("fill", *mixed, "-f", FARMER, "--pool-ph", POOL).stderr
+                verify(next(fresh.glob("*.gplot")))
+                run("fill", *mixed)
+                assert not list(smaller.iterdir())
     limits = ["-k", 18, "--group-members", 2, "--collection", 0, "--max-groups", 2,
               "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
               "--destination-temp", "off"]
@@ -1761,9 +1812,13 @@ def check_missing_sealed_groups(run, verify, root):
         assert (lane["missing_files"], lane["missing_members"]) == (missing_files, missing_members), lane
         assert lane["completed_members"] == 5 - missing_members, lane
         if missing_files:
-            assert lane["status"] == "missing-outputs", lane
-        run("plan", directory, *runtime, "--json")
-        run("fill", directory, *runtime, "--plan-only", "--json")
+            assert lane["status"] == "missing-outputs" and "--policy-only" in lane["next_action"], lane
+            assert str(directory) in lane["next_action"] and "Rebuild" in lane["next_action"]
+        for preview in (["plan", directory], ["fill", directory, "--plan-only"]):
+            planned = json.loads(run(*preview, *runtime, "--json").stdout)["destinations"][0]
+            assert (planned["missing_files"], planned["missing_members"]) == (missing_files, missing_members)
+            if missing_files:
+                assert planned["next_action"] == lane["next_action"]
         assert snapshot(directory) == before
 
     # A proof-valid public group with the saved identity still needs every sealed member.
@@ -1786,7 +1841,28 @@ def check_missing_sealed_groups(run, verify, root):
     assert refusal in run(*fill, "--quiet", code=2).stderr
     assert snapshot(directory, observations=False) == protected
 
+    assert status["destinations"][0]["inspection_path"] == str(plots[1])
+    assert "move it outside the destination" in status["destinations"][0]["next_action"]
+
+    # A different group's valid contents and matching first-ID suffix still
+    # belong to the wrong ordinal in this saved farm. Review must catch it too.
     plots[1].unlink()
+    foreign = directory / (plots[1].name.split("-p")[0] + "-p" + plots[0].name.split("-p")[1])
+    shutil.copyfile(plots[0], foreign)
+    verify(foreign)
+    before = snapshot(directory)
+    for operation in (["plan", directory], ["fill", directory, "--plan-only"]):
+        refusal = run(*operation, *runtime, "--json", code=2).stderr
+        assert "identity" in refusal and str(foreign) in refusal
+    assert snapshot(directory) == before
+    foreign.rename(root / "preserved foreign.gplot")
+    plots[1].write_bytes(b"damaged public header")
+    before = snapshot(directory, observations=False)
+    for command in (["plan", directory], ["fill", directory]):
+        refusal = run(*command, *runtime, "--quiet", code=2).stderr
+        assert "truncated group header" in refusal and str(plots[1]) in refusal and "from backup" in refusal
+    assert snapshot(directory, observations=False) == before
+    plots[1].rename(root / "preserved damaged.gplot")
     inspect(1, 2)
     survivors = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in (plots[0], plots[2])}
     # Never accept another valid group's bytes under the missing group's name.
@@ -1808,7 +1884,56 @@ def check_missing_sealed_groups(run, verify, root):
     assert {p: digest(p) for p in directory.glob("*.gplot")} == expected
     for path in plots:
         verify(path)
-    print("PASS missing sealed groups recover original members and preserve intact files", flush=True)
+    first, second = root / "held drive", root / "healthy drive"
+    first.mkdir()
+    second.mkdir()
+    run("fill", first, second, *runtime, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1, "--capacity-bytes", "32M",
+        "--leave-free", 0, "--destination-temp", "off", "--quiet")
+    held, = first.glob("*.gplot")
+    rebuilt, = second.glob("*.gplot")
+    backup = root / "held original.gplot"
+    held.rename(backup)
+    healthy_digest = digest(rebuilt)
+    rebuilt.unlink()
+    run("pause", first, "--destination", first, "--policy-only", "--quiet")
+    run("fill", second, *runtime, "--quiet")
+    assert not held.exists() and digest(rebuilt) == healthy_digest
+    state = json.loads(run("status", second, "--inspect", "--json").stdout)
+    held_status = next(item for item in state["destinations"] if item["directory"] == str(first))
+    assert held_status["status"] == "paused" and held_status["missing_files"] == 1
+    assert "--destination" in held_status["next_action"] and str(first) in held_status["next_action"]
+    backup.rename(held)
+    original = held.stat()
+    run("resume", first, "--destination", first, "--policy-only", "--quiet")
+    run("fill", second, *runtime, "--quiet")
+    assert (held.stat().st_ino, held.stat().st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
+    verify(held)
+    verify(rebuilt)
+
+    away = root / "held farm offline"
+    first.rename(away)
+    try:
+        first.mkdir()
+        (first / "unrelated.txt").write_text("replacement mount", encoding="utf-8")
+        replacement = snapshot(first)
+        available = snapshot(second)
+        report = json.loads(run("status", second, "--inspect", "--json", code=2).stdout)
+        missing = next(item for item in report["destinations"] if item["directory"] == str(first))
+        assert not missing["available"] and "missing_files" not in missing and "different directory" in missing["reason"]
+        assert "--allow-missing" in missing["next_action"] and str(second) in missing["next_action"]
+        plan = run("plan", second, *runtime, code=2)
+        assert "--allow-missing" in plan.stdout and str(second) in plan.stdout
+        assert snapshot(first) == replacement and snapshot(second) == available
+        run("fill", "--resume", "--allow-missing", second, *runtime, "--quiet", code=4)
+        assert snapshot(first) == replacement
+    finally:
+        if first.exists():
+            first.rename(root / "preserved replacement mount")
+        away.rename(first)
+    run("fill", second, *runtime, "--quiet")
+    assert (held.stat().st_ino, held.stat().st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
+    print("PASS missing group recovery, foreign and damaged output refusal, held restoration and independent healthy-drive work", flush=True)
 
 
 def check_farm(run, command, verify, root):
@@ -3437,6 +3562,7 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
     run("fill", output, *selectors, *keys, point="replot-controller-authority-durable", code=86)
     saved = private_record(output, "grow-replot.review")
     raw_before = digest(saved)
+    check_replot_offline_source(run, saved, parent, output)
     control_path = private_record(output, "grow-farm.plan.next")
     refused = run("plan", "--revalidate", "--from-plan", saved, "--harvester", local_profile, *adapter, *options,
                   "--save-plan", control_path, code=2)
@@ -3465,6 +3591,97 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
     for selector in ((producer,), (output,)):
         refused = run("fill", *selector, "--farm-adapter-timeout-ms", 120000, *options, code=2)
         assert "requires inventory" in refused.stderr
+
+
+def check_replot_offline_source(run, review, source_root, destination):
+    parked = source_root.with_name("offline reviewed source")
+    before = snapshot(destination)
+    source_root.rename(parked)
+    try:
+        for substituted in (False, True):
+            if substituted:
+                source_root.mkdir()
+            status = json.loads(run("status", "--from-plan", review, "--json", code=2).stdout)
+            detail = next(row for row in status["current_source_root_observations"] if Path(row["path"]) == source_root)
+            assert not detail["matches_reviewed_identity"] and all(row["available"] for row in status["replicas"])
+            assert "original source volume" in status["diagnosis"]["next_safe_action"] and snapshot(destination) == before
+            if substituted:
+                assert not list(source_root.iterdir())
+    finally:
+        if source_root.exists():
+            source_root.rmdir()
+        parked.rename(source_root)
+    restored = json.loads(run("status", "--from-plan", review, "--json").stdout)
+    assert all(row["matches_reviewed_identity"] for row in restored["current_source_root_observations"])
+
+
+def check_replot_changed_source(run, review, source, destination):
+    parked = source.parent.with_name("held reviewed source")
+    original = digest(source)
+    before = json.loads(run("status", "--from-plan", review, "--json").stdout)
+    lookup = run("status", destination, "--json", code=2)
+    assert "status --from-plan REVIEW" in lookup.stderr and "active saved migration review" in lookup.stderr
+    published = {path: digest(path) for path in destination.glob("*.gplot")}
+    assert published
+    source.rename(parked)
+    try:
+        for substituted in (False, True):
+            if substituted:
+                shutil.copyfile(parked, source)
+            unchanged = snapshot(source.parent)
+            status = json.loads(run("status", "--from-plan", review, "--json", code=2).stdout)
+            record = next(row for row in status["active_sources"] if Path(row["original_path"]) == source)
+            assert record["current_native_observation"] == "unavailable-or-changed" and record["issue"]
+            assert status["diagnosis"]["blocking"] and "leave the migration stopped" in status["next_safe_action"]
+            assert record["durable_state"] == "active" and status["completed_retirements"] == before["completed_retirements"] == 0
+            assert digest(parked) == original and snapshot(source.parent) == unchanged
+            refused = run("fill", "--from-plan", review, "--compute", "off", code=2)
+            prefix = "[fill] Inspect the reviewed source and private claim paths with "
+            hint = next(line for line in refused.stderr.splitlines() if line.startswith(prefix))
+            assert shlex.split(hint[len(prefix):]) == ["xchplot2", "status", "--from-plan", str(review), "--live"]
+            assert "[fill] FAILED:" in refused.stderr
+            if substituted:
+                assert "differs" in refused.stderr or "changed" in refused.stderr
+            else:
+                assert "cannot open farm inventory source" in refused.stderr
+            assert digest(parked) == original and {path: digest(path) for path in destination.glob("*.gplot")} == published
+            assert source.exists() == substituted
+            if substituted:
+                assert digest(source) == original
+    finally:
+        if source.exists():
+            source.unlink()
+        parked.rename(source)
+
+
+def check_replot_confirmation_wait(run, process, review):
+    # A current heartbeat distinguishes this coordinator from a stopped owner's
+    # last observation. The farmer's replacement list is intentionally empty.
+    for options in ((), ("--live", "--compute", "off", "--timeout-ms", 15000)):
+        until = time.monotonic() + 60
+        while True:
+            result = json.loads(run("status", "--from-plan", review, *options, "--json").stdout)
+            wait = result["coordinator"]["wait_reason"]
+            current = any(owner["lock_held"] and owner["heartbeat_current"] and owner["activity"] == wait
+                          for owner in result["coordinator"]["destinations"])
+            # Journal publication has precedence while the active owner
+            # replicates a revision. Its heartbeat may still name its last wait.
+            if any(replica["publication_pending"] for replica in result["replicas"]):
+                assert result["diagnosis"]["status"] == "publication-pending" and result["diagnosis"]["blocking"]
+            elif current and wait == "waiting-farming-confirmation":
+                break
+            elif current and wait == "waiting-host-resources":
+                assert result["diagnosis"]["status"] == wait and result["diagnosis"]["blocking"]
+                assert "release the constrained resource" in result["next_safe_action"]
+            assert process.poll() is None and time.monotonic() < until, result["coordinator"]
+            time.sleep(0.1)
+        if options:
+            assert result["services"]["complete"] and result["services"]["checked"]
+        diagnosis = result["diagnosis"]
+        assert diagnosis["status"] == result["coordinator"]["wait_reason"] == "waiting-farming-confirmation"
+        assert diagnosis["blocking"] and "held owner lock" in diagnosis["evidence"]
+        assert "farmer completes plot synchronization" in diagnosis["next_safe_action"]
+        assert result["active_published"] and not result["active_ready_history"] and result["completed_retirements"] == 0
 
 
 def check_mount_boundaries(binary, directory, options):
@@ -3864,6 +4081,7 @@ def check_replot(binary, root, reference=None):
             assert 1 <= len(publications) <= 2 and digest(direct / "legacy.plot") == source_hash
             published_hash = digest(publications[0])
             assert not list(direct.rglob("*.building")), "farming confirmation retained construction scratch"
+            check_replot_confirmation_wait(run, waiting, prepared)
             flags(roots=[str(farm), str(direct), str(excluded)], first_replacement_only=True)
             assert waiting.wait(timeout=120) == 0, waiting_log.read_text(encoding="utf-8")
             assert digest(publications[0]) == published_hash
@@ -5175,6 +5393,12 @@ def check_replot(binary, root, reference=None):
                     assert "manifest line 1: output directory is in the reserved .xchplot2 metadata or group workspace directories" in refusal.stderr, refusal.stderr
                     assert digest(claim) == guarded_hash and snapshot(claim.parent) == before, "raw batch changed a private retirement claim"
             assert not private_record(guarded_farm, "grow-farm.plan").exists()
+            if when == "published" and change == "version":
+                old_fixture = Path(guarded_routes[0]["root"]) / "fixture.json"
+                restored_reader = json.loads(old_fixture.read_text(encoding="utf-8"))
+                restored_reader["version"] = "fixture-gh-v1"
+                old_fixture.write_text(json.dumps(restored_reader), encoding="utf-8")
+                check_replot_changed_source(run, guarded_review, guarded_source, guarded_farm)
     print("PASS source reader checks and mapped replacement preservation before claim and unlink", flush=True)
 
     # A native plots-remove operation rewrites YAML as well as unloading the
