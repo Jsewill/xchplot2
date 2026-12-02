@@ -8586,9 +8586,9 @@ void farming_path_rebinding(fs::path const& root, Members input, Config cfg)
     attempt.dashboard_job->published(1, 0, DashboardJob::LaneFile{0, 0}, file_io::path_text(group_path(current, 0)));
     require(!multiple_destinations(attempt, &keys, live_run.get()), "moved publication audit failed");
     DashboardFrame frame; attempt.dashboard_job->fill(frame, false);
-    auto const moved = attempt.dashboard_job->progress();
+    auto const moved_progress = attempt.dashboard_job->progress();
     require(frame.latest_output == file_io::path_text(group_path(returned_first, 0)) &&
-        moved.files == 1 && moved.fresh == 1 && !moved.inherited,
+        moved_progress.files == 1 && moved_progress.fresh == 1 && !moved_progress.inherited,
         "rechecking the last published path left its former mountpoint or credited another publication");
     live_run.reset();
     auto const copied = root / "native-rebind-copy"; fs::create_directory(copied);
