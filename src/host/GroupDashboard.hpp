@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <deque>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -46,6 +47,7 @@ struct DashboardFrame
         workers,
         decisions,
         farm,
+        stages,
         count
     };
     enum class Sharing : uint8_t
@@ -54,8 +56,31 @@ struct DashboardFrame
         local,
         enrolled
     };
+    enum class Role : uint8_t { general, fill, worker };
+    struct Panel
+    {
+        std::string heading;
+        std::array<Row, 2> rows;
+    };
+    struct Ledger
+    {
+        std::string path, state;
+        bool inspected = false;
+        std::optional<uint64_t> files, members, missing_files, missing_members, planned_files, planned_members;
+    };
     Sharing sharing = Sharing::unknown;
-    std::string title, summary;
+    Role role = Role::general;
+    std::string title, summary, state, latest_output;
+    std::array<Row, 3> metrics;
+    std::array<Panel, 2> panels;
+    std::optional<std::pair<uint64_t, uint64_t>> progress;
+    std::vector<Ledger> ledger;
+    size_t omitted_destinations = 0;
+    void add_destination(Ledger destination)
+    {
+        if (ledger.size() < 256) ledger.push_back(std::move(destination));
+        else ++omitted_destinations;
+    }
     std::array<std::vector<Row>, count> rows;
     std::array<size_t, count> omitted{};
     void add(View tab, std::string value, std::string detail = {})
@@ -75,6 +100,15 @@ inline std::string dashboard_number(double value, unsigned precision = 2)
 
 class DashboardJob
 {
+  public:
+    struct Farm
+    {
+        std::vector<DashboardFrame::Ledger> destinations;
+        size_t omitted = 0;
+        std::optional<uint64_t> member_limit;
+        uint64_t observed_files = 0, observed_members = 0;
+    };
+  private:
     using Clock = std::chrono::steady_clock;
     struct Delivery
     {
@@ -90,6 +124,14 @@ class DashboardJob
     Clock::time_point const started_;
     Clock::time_point first_publication_{}, last_publication_{};
     std::deque<std::pair<Clock::time_point, uint64_t>> publications_;
+    std::string latest_output_, latest_delivery_;
+    struct Event { Clock::time_point at; std::string action, detail; };
+    std::deque<Event> events_;
+    void event(std::string action, std::string detail)
+    {
+        if (events_.size() == 12) events_.pop_front();
+        events_.push_back({Clock::now(), std::move(action), std::move(detail)});
+    }
     std::deque<Delivery> deliveries_;
     std::deque<DashboardFrame::Row> decisions_;
     std::vector<DashboardFrame::Row> roster_;
@@ -112,9 +154,12 @@ class DashboardJob
     std::map<std::string, AdmissionWait> waiting_;
     uint64_t decision_count_ = 0;
     uint64_t fresh_ = 0, inherited_ = 0, files_ = 0, first_fresh_ = 0;
-    // Saved farm output is ordered within a lane. Re-inspecting a revision or
-    // extending its last file must count only the additional durable members.
-    std::map<size_t, std::pair<uint64_t, uint64_t>> lane_publications_;
+    // Contiguous ordinals need a single range. A missing sealed group can
+    // publish after both its neighbours. Only a range's last file may grow.
+    struct PublishedRange { uint64_t last, members_in_last; };
+    std::map<size_t, std::map<uint64_t, PublishedRange>> lane_publications_;
+    Farm farm_;
+    bool fill_exact_ = false;
     std::optional<FillCompletionForecast> fill_forecast_;
     uint64_t forecast_start_members_ = 0;
     Clock::time_point forecast_start_{}, schedule_at_{};
@@ -221,9 +266,12 @@ class DashboardJob
         uint64_t first_fresh, delivery_routes;
     };
     using LaneFile = std::pair<size_t, uint64_t>;
-    void plan_fill(FillCompletionForecast forecast)
+    void plan_fill(FillCompletionForecast forecast) { plan_fill(std::move(forecast), {}); }
+    void plan_fill(FillCompletionForecast forecast, Farm farm)
     {
         std::lock_guard lock(mutex_);
+        farm_ = std::move(farm);
+        fill_exact_ = !forecast.members.open && !forecast.members.waiting;
         fill_forecast_ = std::move(forecast); forecast_start_members_ = fresh_;
         forecast_start_ = fresh_ ? Clock::now() : started_; schedule_at_ = {}; fill_pool_changed_ = false;
     }
@@ -257,7 +305,8 @@ class DashboardJob
         if (fill_forecast_) return remaining_fill(Clock::now());
         return {};
     }
-    void published(uint64_t members, uint64_t inherited, std::optional<LaneFile> file = {})
+    void published(uint64_t members, uint64_t inherited, std::optional<LaneFile> file = {},
+                   std::string path = {}, std::optional<std::string> restored_state = {})
     {
         if (!members) return;
         std::lock_guard lock(mutex_);
@@ -265,17 +314,47 @@ class DashboardJob
         bool new_file = true;
         if (file)
         {
-            auto [at, inserted] = lane_publications_.try_emplace(file->first, file->second, members);
-            if (!inserted)
+            auto& ranges = lane_publications_[file->first];
+            auto const ordinal = file->second;
+            auto next = ranges.upper_bound(ordinal);
+            auto previous = next == ranges.begin() ? ranges.end() : std::prev(next);
+            if (previous != ranges.end() && ordinal <= previous->second.last)
             {
-                auto& [ordinal, previous] = at->second;
-                if (file->second < ordinal || (file->second == ordinal && members <= previous)) return;
-                new_file = file->second > ordinal;
-                auto const credited = new_file ? 0 : previous;
-                ordinal = file->second;
-                previous = members;
+                auto& range = previous->second;
+                if (ordinal != range.last || members <= range.members_in_last) return;
+                new_file = false;
+                auto const credited = range.members_in_last;
+                range.members_in_last = members;
                 members -= credited;
                 inherited -= std::min(inherited, credited);
+            }
+            else
+            {
+                if (previous != ranges.end() && ordinal - previous->second.last == 1)
+                    previous->second = {ordinal, members};
+                else previous = ranges.emplace_hint(next, ordinal, PublishedRange{ordinal, members});
+                if (next != ranges.end() && next->first - ordinal == 1)
+                {
+                    previous->second = next->second;
+                    ranges.erase(next);
+                }
+            }
+        }
+        if (!path.empty())
+        {
+            latest_output_ = std::move(path);
+            event(restored_state ? "Restored group" : "Published group", latest_output_);
+            if (file && file->first < farm_.destinations.size())
+            {
+                auto& d = farm_.destinations[file->first];
+                if (d.files && new_file) ++*d.files;
+                if (d.members) *d.members += members;
+                if (restored_state)
+                {
+                    d.state = std::move(*restored_state);
+                    if (d.missing_files && *d.missing_files) --*d.missing_files;
+                    if (d.missing_members) *d.missing_members -= std::min(*d.missing_members, members);
+                }
             }
         }
         if (new_file) ++files_;
@@ -306,6 +385,7 @@ class DashboardJob
     {
         std::lock_guard lock(mutex_);
         waiting_.erase(target);
+        event("Construction admitted", target);
         if (grants_.size() < 256)
             grants_.insert_or_assign(std::move(target), Grant{std::move(description), Clock::now(), expected_seconds});
     }
@@ -353,11 +433,14 @@ class DashboardJob
         record.send_ns = send_ns;
         record.receiver_ns = receiver_ns;
         record.ingress = ingress;
-        if (!first) return {};
-        if (!record.local_device.empty()) return "Local " + record.local_device;
         auto const route = std::find_if(previous_routes_.begin(), previous_routes_.end(),
                                         [&](auto const& r) { return r.id == id && r.instance == instance; });
-        return route == previous_routes_.end() || route->host.empty() ? id : route->host;
+        auto const source = !record.local_device.empty() ? "Local " + record.local_device :
+            route == previous_routes_.end() || route->host.empty() ? id : route->host;
+        latest_delivery_ = source + "   " + std::to_string(members) + (members == 1 ? " member" : " members");
+        event("Accepted delivery", latest_delivery_);
+        if (first) return source;
+        return {};
     }
     std::string roster(uint8_t k, uint8_t strength, unsigned slots, bool sampled, bool observed, bool complete,
                        std::vector<Route> const& routes, std::optional<unsigned> registered = {},
@@ -452,18 +535,57 @@ class DashboardJob
         if (decisions_.size() == 32) decisions_.pop_front();
         decisions_.push_back({std::move(chosen), std::move(why)});
     }
-    void fill(DashboardFrame& frame, bool shared, uint64_t target = 0) const
+    void fill(DashboardFrame& frame, bool shared, uint64_t target = 0, bool exact_target = false) const
     {
         std::lock_guard lock(mutex_);
         frame.sharing = shared ? DashboardFrame::Sharing::enrolled : DashboardFrame::Sharing::local;
         auto const now = Clock::now();
         auto const elapsed = std::chrono::duration<double>(now - started_).count();
         auto const last = std::chrono::duration<double>(last_publication_ - started_).count();
+        frame.role = DashboardFrame::Role::fill;
+        frame.latest_output = latest_output_;
+        frame.ledger = farm_.destinations;
+        frame.omitted_destinations = farm_.omitted;
+        // The writer can begin drawing before it replays the audited paths.
+        // Pending and unavailable files have contributed to neither count.
+        auto const durable = std::max(fresh_ + inherited_, farm_.observed_members);
+        auto const files = std::max(files_, farm_.observed_files);
+        auto const limit = fill_forecast_ ? farm_.member_limit : target ? std::optional{target} : std::nullopt;
+        if (fill_forecast_) exact_target = fill_exact_;
+        frame.metrics[0] = {"Seconds / new member", fresh_ ? dashboard_number(elapsed / fresh_, 1) + " s" : "Awaiting publication"};
+        frame.metrics[1] = {"Durable members", std::to_string(durable)};
+        if (limit && *limit && durable <= *limit)
+        {
+            frame.metrics[1].detail += (exact_target ? " / " : "   up to ") + std::to_string(*limit);
+            if (exact_target) frame.progress = std::pair{durable, *limit};
+        }
+        frame.metrics[2] = {"Published groups", std::to_string(files)};
+        auto& compute = frame.panels[0]; compute.heading = "Compute";
+        compute.rows[0] = {"Source", shared ? roster_state_.empty() ? "Awaiting broker observation" : roster_state_ : "Local plotting"};
+        compute.rows[1] = {"Last delivery", latest_delivery_.empty() ? "None observed" : latest_delivery_};
+        auto& destination = frame.panels[1]; destination.heading = "Destination";
+        auto const count = farm_.destinations.size() + farm_.omitted;
+        if (count) destination.rows[0] = {"Storage", count == 1 ? farm_.destinations.front().path : std::to_string(count) + " destinations"};
+        if (!grants_.empty())
+        {
+            if (!count) destination.rows[0] = {"Output", grants_.begin()->first};
+            destination.rows[1] = {"Admission", std::to_string(grants_.size()) + (grants_.size() == 1 ? " active grant" : " active grants")};
+        }
+        else if (!waiting_.empty()) destination.rows[1] = {"Waiting for", waiting_.begin()->second.resource};
+        else if (fresh_) destination.rows[1] = {"Last publication",
+            dashboard_number(std::chrono::duration<double>(now - last_publication_).count(), 1) + " s ago"};
+        frame.add(DashboardFrame::stages, "Publish", std::to_string(files) + " durable groups   " +
+            std::to_string(fresh_) + " new members   " + std::to_string(durable - fresh_) + " inherited");
+        for (auto it = events_.rbegin(); it != events_.rend(); ++it)
+            frame.add(DashboardFrame::stages, it->action, dashboard_number(std::chrono::duration<double>(it->at - started_).count(), 1) +
+                " s from start   " + it->detail);
+        if (frame.state.empty()) frame.state = !grants_.empty() ? "Constructing" :
+            !waiting_.empty() ? "Waiting for admission" : "Observing";
         frame.summary = std::to_string(fresh_) + " new durable members   " +
                         (fresh_ ? dashboard_number(elapsed / fresh_) + " s/member since start"
                                 : "Waiting for first new publication");
         frame.add(DashboardFrame::overview,
-                  std::to_string(files_) + " published files   " + std::to_string(inherited_) + " inherited members");
+                  std::to_string(files) + " published files   " + std::to_string(durable - fresh_) + " inherited members");
         frame.add(DashboardFrame::overview,
                   "Elapsed  " + dashboard_number(elapsed, 1) + " s" +
                       (fresh_ ? "    Last new publication  " + dashboard_number(last, 1) + " s" : ""),
@@ -640,8 +762,11 @@ class DashboardTerminal
     enum class PoolPicker { Dashboard, List, Lend, Plot, Remove };
   private:
     std::mutex mutex_;
-    bool enabled_ = false, input_ = false, screen_ = false, help_ = false, adding_ = false, details_ = false,
+    bool enabled_ = false, input_ = false, screen_ = false, stdout_on_screen_ = false, help_ = false, adding_ = false, details_ = false,
          filtering_ = false;
+    bool worker_view_ = false, color_ = true;
+    std::vector<std::string> last_lines_;
+    std::string last_path_;
     std::array<std::string, DashboardFrame::count> filters_;
     size_t tab_ = 0, row_ = 0, scroll_ = 0;
     std::pair<unsigned, unsigned> dimensions_{};
@@ -659,7 +784,8 @@ class DashboardTerminal
     std::optional<pool::PoolChoice> chosen_pool_, pool_action_;
     std::string pool_action_status_;
     bool can_change_pool_ = false, changing_pool_ = false;
-    static constexpr std::array views{"Overview", "Resources", "Workers", "Decisions", "Farm"};
+    static constexpr std::array<std::string_view, DashboardFrame::count> views{"Operations", "Resources", "Workers", "Decisions", "Farm", "Stages"};
+    static constexpr std::array<std::string_view, 2> worker_views{"Operations", "Activity"};
 #ifdef _WIN32
     HANDLE output_ = INVALID_HANDLE_VALUE;
     HANDLE console_input_ = INVALID_HANDLE_VALUE;
@@ -678,6 +804,34 @@ class DashboardTerminal
             std::cerr << "\033[?25h\033[?1049l" << std::flush;
             screen_ = false;
         }
+        if (!last_path_.empty())
+        {
+            std::cout << last_path_ << '\n' << std::flush;
+            last_path_.clear();
+        }
+    }
+    void present(std::vector<std::string> lines)
+    {
+        if (screen_ && lines == last_lines_) return;
+        std::ostringstream out;
+        if (!screen_) out << "\033[?1049h\033[?25l";
+        if (!screen_ || last_lines_.empty())
+        {
+            out << "\033[H";
+            for (size_t i = 0; i < lines.size(); ++i)
+                out << (i ? "\r\n" : "") << lines[i];
+            out << "\033[J";
+        }
+        else
+        {
+            for (size_t i = 0; i < lines.size(); ++i)
+                if (i >= last_lines_.size() || lines[i] != last_lines_[i])
+                    out << "\033[" << i + 1 << ";1H" << lines[i];
+            if (lines.size() < last_lines_.size()) out << "\033[" << lines.size() + 1 << ";1H\033[J";
+        }
+        std::cerr << out.str() << std::flush;
+        screen_ = true;
+        last_lines_ = std::move(lines);
     }
     void stop()
     {
@@ -703,11 +857,12 @@ class DashboardTerminal
                          : c >= 0xe0 && c <= 0xef ? 3
                          : c >= 0xf0 && c <= 0xf4 ? 4
                                                   : 0;
-            if (len && i + len <= source.size() && out.size() + len <= width && c >= 32 && c != 127 &&
+            if (len && i + len <= source.size() && c >= 32 && c != 127 &&
                 !(c == 0xc2 && uint8_t(source[i + 1]) <= 0x9f) &&
                 std::all_of(source.begin() + i + 1, source.begin() + i + len,
                             [](unsigned char b) { return (b & 0xc0) == 0x80; }))
             {
+                if (len > width - out.size()) break;
                 out.append(source.substr(i, len));
                 i += len;
             }
@@ -745,8 +900,13 @@ class DashboardTerminal
         pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
     {
         if (plain_terminal()) return;
+        auto const no_color = std::getenv("NO_COLOR");
+        color_ = !no_color || !*no_color;
 #ifdef _WIN32
-        if (!::_isatty(::_fileno(stderr)) || (json && ::_isatty(::_fileno(stdout)))) return;
+        if (!::_isatty(::_fileno(stderr))) return;
+        DWORD stdout_mode = 0;
+        stdout_on_screen_ = ::GetConsoleMode(::GetStdHandle(STD_OUTPUT_HANDLE), &stdout_mode) != 0;
+        if (json && stdout_on_screen_) return;
         output_ = ::GetStdHandle(STD_ERROR_HANDLE);
         enabled_ = ::GetConsoleMode(output_, &old_mode_) &&
                    ::SetConsoleMode(output_, old_mode_ | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
@@ -758,7 +918,8 @@ class DashboardTerminal
         if (!::isatty(STDERR_FILENO)) return;
         struct stat dst{}, in{}, out{};
         if (::fstat(STDERR_FILENO, &dst)) return;
-        if (json && !::fstat(STDOUT_FILENO, &out) && dst.st_rdev == out.st_rdev && ::isatty(STDOUT_FILENO)) return;
+        stdout_on_screen_ = ::isatty(STDOUT_FILENO) && !::fstat(STDOUT_FILENO, &out) && dst.st_rdev == out.st_rdev;
+        if (json && stdout_on_screen_) return;
         enabled_ = true;
         if (::isatty(STDIN_FILENO) && !::fstat(STDIN_FILENO, &in) && in.st_rdev == dst.st_rdev &&
             ::tcgetpgrp(STDIN_FILENO) == ::getpgrp() && !::tcgetattr(STDIN_FILENO, &old_input_))
@@ -777,6 +938,11 @@ class DashboardTerminal
     {
         std::lock_guard lock(mutex_);
         return enabled_;
+    }
+    bool owns_stdout()
+    {
+        std::lock_guard lock(mutex_);
+        return enabled_ && stdout_on_screen_;
     }
     bool interactive()
     {
@@ -841,8 +1007,7 @@ class DashboardTerminal
         std::lock_guard lock(mutex_);
         return std::exchange(pairing_decision_, std::nullopt);
     }
-    // Restore the normal screen before a published path, warning or final
-    // result is printed. The next snapshot resumes the alternate screen.
+    // Warnings and final reports belong on the normal screen.
     void suspend()
     {
         std::lock_guard lock(mutex_);
@@ -853,6 +1018,12 @@ class DashboardTerminal
         std::lock_guard lock(mutex_);
         leave();
         print();
+    }
+    void output_path(std::string const& path, bool existing = false)
+    {
+        std::lock_guard lock(mutex_);
+        if (!enabled_ || !stdout_on_screen_) std::cout << path << '\n' << std::flush;
+        else if (!existing) last_path_ = path;
     }
     bool keys()
     {
@@ -1032,7 +1203,7 @@ class DashboardTerminal
                 stop();
                 break;
             }
-            if (c == '?' || c == 'a')
+            if (c == '?' || (c == 'a' && !worker_view_))
             {
                 bool const add = c == 'a';
                 help_ = !help_ || adding_ != add;
@@ -1062,7 +1233,7 @@ class DashboardTerminal
             }
             if (c == 'j')
             {
-                row_ = std::min<size_t>(255, row_ + 1);
+                row_ = std::min<size_t>(511, row_ + 1);
                 details_ = false;
                 continue;
             }
@@ -1072,12 +1243,13 @@ class DashboardTerminal
                 details_ = false;
                 continue;
             }
-            if (c >= '1' && c <= '5')
+            auto const pages = worker_view_ ? worker_views.size() : views.size();
+            if (c >= '1' && size_t(c - '1') < pages)
                 tab_ = size_t(c - '1');
             else if (c == '\t' || c == 'l')
-                tab_ = (tab_ + 1) % views.size();
+                tab_ = (tab_ + 1) % pages;
             else if (c == 'h')
-                tab_ = (tab_ + views.size() - 1) % views.size();
+                tab_ = (tab_ + pages - 1) % pages;
             else
                 continue;
             row_ = scroll_ = 0;
@@ -1104,30 +1276,68 @@ class DashboardTerminal
         std::lock_guard lock(mutex_);
         if (!enabled_) return;
         auto [cols, rows] = size();
+        if (dimensions_ != std::pair{cols, rows}) last_lines_.clear();
         dimensions_ = {cols, rows};
         unsigned width = std::clamp(cols, 2u, 240u) - 1, height = std::clamp(rows, 2u, 100u);
-        std::ostringstream out;
-        if (!screen_)
-        {
-            out << "\033[?1049h\033[?25l";
-            screen_ = true;
-        }
-        out << "\033[H";
+        worker_view_ = frame.role == DashboardFrame::Role::worker;
+        auto const pages = worker_view_ ? worker_views.size() : views.size();
+        if (tab_ >= pages) { tab_ = row_ = scroll_ = 0; details_ = false; }
+        auto const view = worker_view_ && tab_ == 1 ? DashboardFrame::stages : DashboardFrame::View(tab_);
+        enum Tone { plain, banner, heading, emphasis, selected, keys_color };
+        constexpr std::array ink{"", "\033[1;30;106m", "\033[1;36m", "\033[1m", "\033[7m", "\033[36m"};
+        std::vector<std::string> lines;
+        lines.reserve(height);
         unsigned used = 0;
-        auto line = [&](std::string const& text) {
+        auto line = [&](std::string_view text, Tone tone = plain) {
             if (used == height) return;
-            if (used++) out << "\r\n";
-            out << printable(text, width) << "\033[K";
+            ++used;
+            auto s = printable(text, width);
+            if (tone == plain || !color_) lines.emplace_back(s + "\033[K");
+            else lines.emplace_back(std::string(ink[tone]) + s + "\033[K\033[0m");
+        };
+        struct Cell { unsigned col; std::string_view value; Tone tone = plain; };
+        // Position columns with the terminal's own cursor. UTF-8 input is
+        // sanitized before any trusted styling or positioning sequence.
+        auto cells = [&](std::initializer_list<Cell> cells) {
+            if (used == height) return;
+            ++used;
+            std::ostringstream out;
+            out << "\033[2K";
+            for (auto it = cells.begin(); it != cells.end() && it->col < width; ++it)
+            {
+                auto const next = it + 1;
+                auto end = next == cells.end() ? width : std::min(width, next->col - 1);
+                if (end <= it->col) continue;
+                if (it->col) out << "\033[" << it->col + 1 << 'G';
+                if (color_ && it->tone != plain) out << ink[it->tone];
+                out << printable(it->value, end - it->col);
+                if (color_ && it->tone != plain) out << "\033[0m";
+            }
+            lines.push_back(std::move(out).str());
+        };
+        auto footer = [&](std::string_view keys) {
+            while (used + 1 < height) line("");
+            line(keys, keys_color);
+        };
+        auto navigation_footer = [&](std::initializer_list<std::string_view> hints) {
+            std::string exit_key = attached ? "q Close" : "q Detach";
+            for (auto hint : hints)
+                if (hint.size() + 2 + exit_key.size() <= width)
+                {
+                    footer(std::string(hint) + "  " + exit_key);
+                    return;
+                }
+            footer(exit_key);
         };
         if (browsing_pools_)
         {
             switch (pool_picker_)
             {
-            case PoolPicker::List: line("Choose a compute pool"); break;
-            case PoolPicker::Lend: line("Lend this machine to a pool"); break;
-            case PoolPicker::Plot: line("Use a pool for plotting"); break;
-            case PoolPicker::Remove: line("Remove a pool from plotting"); break;
-            case PoolPicker::Dashboard: line("Choose a compute pool"); break;
+            case PoolPicker::List: line("Choose a compute pool", banner); break;
+            case PoolPicker::Lend: line("Lend this machine to a pool", banner); break;
+            case PoolPicker::Plot: line("Use a pool for plotting", banner); break;
+            case PoolPicker::Remove: line("Remove a pool from plotting", banner); break;
+            case PoolPicker::Dashboard: line("Choose a compute pool", banner); break;
             }
             auto selected = std::find_if(pools_.begin(), pools_.end(), [&](auto const& p) { return p.id == pool_cursor_; });
             auto index = selected == pools_.end() ? size_t(0) : size_t(selected - pools_.begin());
@@ -1137,7 +1347,8 @@ class DashboardTerminal
             for (size_t i = first; i < pools_.size() && i - first < room; ++i)
             {
                 auto const& p = pools_[i];
-                line((p.id == pool_cursor_ ? "> " : "  ") + p.name + "  " + p.id.substr(0, 12) + "  " + p.policy);
+                line((p.id == pool_cursor_ ? "> " : "  ") + p.name + "  " + p.id.substr(0, 12) + "  " + p.policy,
+                    p.id == pool_cursor_ ? Tone::selected : plain);
                 if (p.id == pool_cursor_) displayed_pool_ = p.id;
             }
             if (pools_.empty()) line(pool_status_);
@@ -1147,8 +1358,8 @@ class DashboardTerminal
                 line(selected->id);
             }
             if (!pool_notice_.empty()) line(pool_notice_);
-            line(standalone_picker_ ? "Up/Down Select  Enter Choose  q Cancel" : "Up/Down Select  Enter Pool actions  q Back");
-            out << "\033[J"; std::cerr << out.str() << std::flush;
+            footer(standalone_picker_ ? "Up/Down Select  Enter Choose  q Cancel" : "Up/Down Select  Enter Pool actions  q Back");
+            present(std::move(lines));
             return;
         }
         std::vector<std::string> overlay;
@@ -1173,30 +1384,108 @@ class DashboardTerminal
                     remaining.remove_prefix(1);
             }
         };
-        line("xchplot2  " + frame.title);
+        std::string title = "xchplot2  " + frame.title;
+        if (!frame.state.empty() && width >= 30)
+        {
+            auto state = printable(frame.state, width / 2);
+            title = printable(title, width - state.size() - 2);
+            title.append(width - title.size() - state.size() - 1, ' ');
+            title += state;
+        }
+        line(title, banner);
         std::string nav;
-        for (size_t i = 0; i < views.size(); ++i)
+        auto name = [&](size_t i) { return worker_view_ ? worker_views[i] : views[i]; };
+        for (size_t i = 0; i < pages; ++i)
         {
             if (i) nav += "  ";
-            nav += i == tab_ ? std::string("[") + views[i] + "]" : views[i];
+            nav += std::to_string(i + 1) + " ";
+            if (i == tab_) nav += '[';
+            nav += name(i);
+            if (i == tab_) nav += ']';
         }
-        line(width >= nav.size() ? nav : std::string(views[tab_]) + "   Tab to change view");
+        line(width >= nav.size() ? nav : std::string(name(tab_)) + "   Tab to change view", heading);
         displayed_pairing_.clear();
         if (!help_ && !details_)
         {
-            line(frame.summary);
+            bool const operations = view == DashboardFrame::overview && !filtering_ && filters_[tab_].empty() &&
+                !frame.metrics.front().value.empty() && height >= 8;
+            if (operations)
+            {
+                auto const& m = frame.metrics;
+                if (width >= 68)
+                {
+                    unsigned const b = width * 4 / 10, c = width * 7 / 10;
+                    cells({{0, m[0].value}, {b, m[1].value}, {c, m[2].value}});
+                    cells({{0, m[0].detail, heading}, {b, m[1].detail, emphasis}, {c, m[2].detail, emphasis}});
+                }
+                else
+                    for (auto const& metric : m) if (!metric.value.empty())
+                        line(metric.value + "  " + metric.detail, emphasis);
+                if (frame.progress && frame.progress->second && height >= 12 && width >= 24)
+                {
+                    auto const [done, total] = *frame.progress;
+                    long double ratio = static_cast<long double>(std::min(done, total)) / total;
+                    auto pct = std::to_string(unsigned(ratio * 100)) + "%";
+                    auto const track = width - unsigned(pct.size()) - 4;
+                    auto const filled = unsigned(ratio * track);
+                    line("[" + std::string(filled, '#') + std::string(track - filled, '-') + "]  " + pct, heading);
+                }
+                if (height >= 16 && !frame.panels[0].heading.empty())
+                {
+                    auto const& a = frame.panels[0]; auto const& b = frame.panels[1];
+                    auto field = [](DashboardFrame::Row const& r) { return r.value.empty() ? r.detail : r.value + "  " + r.detail; };
+                    if (width >= 68)
+                    {
+                        auto split = width / 2;
+                        auto section = [](std::string title, size_t columns) {
+                            if (title.size() + 3 < columns)
+                                title += " " + std::string(columns - title.size() - 2, '-');
+                            return title;
+                        };
+                        cells({{0, section(a.heading, split), heading}, {split, section(b.heading, width - split), heading}});
+                        for (size_t i = 0; i < a.rows.size(); ++i)
+                            cells({{0, field(a.rows[i])}, {split, field(b.rows[i])}});
+                    }
+                    else for (auto const& panel : frame.panels) if (!panel.heading.empty())
+                        line(panel.heading + " | " + field(panel.rows.front()));
+                }
+            }
+            else if (!frame.summary.empty()) line(frame.summary, emphasis);
+            auto const& path = last_path_.empty() ? frame.latest_output : last_path_;
+            if (view == DashboardFrame::overview && !path.empty() && used + 2 < height)
+            {
+                std::string_view display(path);
+                constexpr std::string_view label = "Published  ";
+                if (width > label.size() + 6 && display.size() > width - label.size())
+                {
+                    auto base = display.find_last_of("/\\");
+                    if (base != std::string_view::npos) display.remove_prefix(base + 1);
+                }
+                if (width > label.size() + 6 && display.size() > width - label.size())
+                {
+                    auto const room = width - label.size() - 3, front = room / 2;
+                    auto tail = display.size() - (room - front);
+                    while (tail < display.size() && (uint8_t(display[tail]) & 0xc0) == 0x80) ++tail;
+                    line(std::string(label) + printable(display, front) + "..." + std::string(display.substr(tail)), heading);
+                }
+                else line(std::string(label) + std::string(display), heading);
+            }
+            if (view == DashboardFrame::stages) line(worker_view_ ? "Worker activity" : "Work stages", heading);
+            if (view == DashboardFrame::farm) line("Farm ledger", heading);
             if (!attached && !pairings_.empty()) line(std::to_string(pairings_.size()) + " pending compute pairing   a Review");
-            if (frame.omitted[tab_]) line(std::to_string(frame.omitted[tab_]) + " additional rows beyond this view");
+            if (frame.omitted[view]) line(std::to_string(frame.omitted[view]) + " additional rows beyond this view");
         }
         if (help_ && !adding_)
         {
             wrap("Dashboard help");
-            wrap("Tab or 1-5 changes view. Up and Down select a row. Enter opens or closes its details.");
+            wrap(worker_view_ ? "Tab or 1-2 switches between Operations and Activity. Up and Down select a row. Enter opens or closes its details." :
+                "Tab or 1-6 changes view. Press 5 for the farm ledger or 6 for work stages. Up and Down select a row. Enter opens or closes its details.");
             wrap("/ filters the current view by name or detail. Type a search and press Enter. Use / then Enter to "
                  "show all rows.");
-            wrap(can_change_pool_ && !attached ? "Press a to select plotting pools, add a worker or review pairing requests." :
+            if (!worker_view_) wrap(can_change_pool_ && !attached ? "Press a to select plotting pools, add a worker or review pairing requests." :
                 "Press a for worker and pairing instructions.");
-            wrap(attached ? "q or Ctrl-C closes this observer." : "q returns to progress. Ctrl-C stops plotting.");
+            wrap(attached ? "q or Ctrl-C closes this observer." : worker_view_ ?
+                "q returns to ordinary worker output. Ctrl-C stops lending." : "q returns to progress. Ctrl-C stops plotting.");
         }
         else if (help_ && chosen_pool_ && !attached)
         {
@@ -1277,27 +1566,81 @@ class DashboardTerminal
         else
         {
             auto const& query = filters_[tab_];
-            std::vector<DashboardFrame::Row const*> items;
+            struct Item { DashboardFrame::Row const* row; DashboardFrame::Ledger const* destination; };
+            std::vector<Item> items;
+            std::vector<DashboardFrame::Row> destinations;
             auto matches = [&](std::string const& value) {
                 auto folded = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : int(c); };
                 return std::search(value.begin(), value.end(), query.begin(), query.end(),
                                    [&](char x, char y) { return folded(x) == folded(y); }) != value.end();
             };
-            for (auto const& item : frame.rows[tab_])
-                if (query.empty() || matches(item.value) || matches(item.detail)) items.push_back(&item);
+            auto add = [&](DashboardFrame::Row const& item, DashboardFrame::Ledger const* drive = nullptr) {
+                if (query.empty() || matches(item.value) || matches(item.detail)) items.push_back({&item, drive});
+            };
+            auto number = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : std::string("?"); };
+            bool const table = view == DashboardFrame::farm && !frame.ledger.empty() && width >= 70;
+            bool const wide_ledger = table && width >= 105;
+            if (view == DashboardFrame::farm)
+            {
+                auto count = [&](std::optional<uint64_t> value, char const* unit) {
+                    return number(value) + " " + unit + (value == 1 ? "" : "s");
+                };
+                destinations.reserve(frame.ledger.size());
+                for (auto const& d : frame.ledger)
+                {
+                    std::string counts = d.inspected ? "Present" : (d.files || d.members) ? "Saved" : "Unobserved";
+                    counts += "  " + count(d.files, "file") + ", " + count(d.members, "member") + ". Missing  " +
+                        count(d.missing_files, "file") + ", " + count(d.missing_members, "member") + ". Planned  " +
+                        count(d.planned_files, "file") + ", " + count(d.planned_members, "member") + ".";
+                    destinations.push_back({d.path + "   " + d.state, std::move(counts)});
+                    add(destinations.back(), &d);
+                }
+                if (frame.omitted_destinations && !details_)
+                    line(std::to_string(frame.omitted_destinations) + " further destinations");
+                if (wide_ledger && !details_)
+                    cells({{0, "  Destination", heading}, {width / 3, "State", heading}, {width * 55 / 100, "Files", heading},
+                        {width * 64 / 100, "Members", heading}, {width * 74 / 100, "Missing", heading},
+                        {width * 84 / 100, "Plan files", heading}, {width * 95 / 100, "Basis", heading}});
+                else if (table && !details_)
+                    cells({{0, "  Destination", heading}, {width * 4 / 10, "State", heading},
+                        {width * 7 / 10, "Files", heading}, {width * 8 / 10, "Missing", heading}, {width * 9 / 10, "Basis", heading}});
+            }
+            for (auto const& item : frame.rows[view]) add(item);
             if (filtering_ || !query.empty()) line("Filter  " + query + (filtering_ ? "_" : ""));
             if (!query.empty() && items.empty()) line("No matching rows");
+            if (query.empty() && items.empty() && view == DashboardFrame::stages)
+                line(worker_view_ ? "Waiting for worker activity" : "No work stages observed");
+            if (view == DashboardFrame::stages && !details_ && !items.empty() && width >= 60)
+                cells({{0, worker_view_ ? "  Event" : "  Stage / event", heading}, {width / 3, "Observation", heading}});
             row_ = items.empty() ? 0 : std::min(row_, items.size() - 1);
             auto const room = height > used + 1 ? height - used - 1 : 0;
             auto const first = room && row_ >= room ? row_ - room + 1 : 0;
             if (details_ && !items.empty())
             {
-                wrap(items[row_]->value);
-                if (!items[row_]->detail.empty()) wrap(items[row_]->detail);
+                wrap(items[row_].row->value);
+                if (!items[row_].row->detail.empty()) wrap(items[row_].row->detail);
             }
             else
                 for (size_t i = first; i < items.size() && used + 1 < height; ++i)
-                    line((i == row_ ? "> " : "  ") + items[i]->value);
+                {
+                    auto prefix = i == row_ ? "> " : "  ";
+                    auto tone = i == row_ ? selected : plain;
+                    auto const* d = items[i].destination;
+                    if (wide_ledger && d)
+                        cells({{0, prefix + d->path, tone}, {width / 3, d->state, tone}, {width * 55 / 100, number(d->files), tone},
+                            {width * 64 / 100, number(d->members), tone}, {width * 74 / 100, number(d->missing_files), tone},
+                            {width * 84 / 100, number(d->planned_files), tone}, {width * 95 / 100, d->inspected ? "Disk" : d->files ? "Saved" : "?", tone}});
+                    else if (table && d)
+                        cells({{0, prefix + d->path, tone}, {width * 4 / 10, d->state, tone},
+                            {width * 7 / 10, number(d->files), tone}, {width * 8 / 10, number(d->missing_files), tone},
+                            {width * 9 / 10, d->inspected ? "Disk" : d->files ? "Saved" : "?", tone}});
+                    else if (view == DashboardFrame::stages && !items[i].row->detail.empty())
+                    {
+                        if (width >= 60) cells({{0, prefix + items[i].row->value, tone}, {width / 3, items[i].row->detail}});
+                        else line(prefix + items[i].row->value + "  " + items[i].row->detail, tone);
+                    }
+                    else line(prefix + items[i].row->value, tone);
+                }
         }
         if (help_ || details_)
         {
@@ -1305,20 +1648,20 @@ class DashboardTerminal
             scroll_ = std::min(scroll_, overlay.size() > room ? overlay.size() - room : 0);
             for (size_t i = scroll_; i < overlay.size() && used + 1 < height; ++i)
                 line(overlay[i]);
-            if (input_ && help_ && adding_ && choosing_policy_) line("o Open  a Approve  c Code  i Invite  Other key Back");
+            if (input_ && help_ && adding_ && choosing_policy_) footer("o Open  a Approve  c Code  i Invite  Other key Back");
             else if (input_ && help_ && adding_ && !displayed_pairing_.empty())
-                line(review_pairing_.empty() ? "Up/Down Select  Enter Approve  d Decline  a Back" :
+                footer(review_pairing_.empty() ? "Up/Down Select  Enter Approve  d Decline  a Back" :
                      declining_ ? "y Decline  Other key Back" : !needs_code_ ? "y Approve  Other key Back" : "Enter Submit  Ctrl-U Clear  Ctrl-G Back");
-            else if (input_) line(width >= 34 ? "Arrows Scroll  Enter Back  q Close" : "Up/Down  Enter Back  q Exit");
+            else if (input_) navigation_footer({"Arrows Scroll  Enter Back", "Enter Back"});
         }
         else if (filtering_)
-            line("Enter Apply  Ctrl-U Clear");
+            footer("Enter Apply  Ctrl-U Clear");
+        else if (input_ && worker_view_)
+            navigation_footer({"1 Operations  2 Activity  Enter Details  ? Help", "Tab Views  ? Help", "? Help"});
         else if (input_)
-            line(width >= 72   ? "1-5 Views  Arrows Browse  Enter Details  / Filter  a Add worker  ? Help  q Close"
-                 : width >= 35 ? "Tab Views  / Filter  a Add  ? Help  q Exit"
-                               : "Tab Views  ? Help  q Exit");
-        out << "\033[J";
-        std::cerr << out.str() << std::flush;
+            navigation_footer({"1-6 Views  Arrows Browse  Enter Details  / Filter  a Add  ? Help",
+                "Tab Views  / Filter  a Add  ? Help", "Tab Views  ? Help", "? Help"});
+        present(std::move(lines));
     }
 };
 } // namespace group_grow

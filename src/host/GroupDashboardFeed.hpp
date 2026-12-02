@@ -4,8 +4,10 @@
 #pragma once
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmOwner.hpp"
+#include <cstddef>
 #include <cstring>
 #include <memory>
+#include <span>
 #ifdef __linux__
 #include <dirent.h>
 #include <sys/file.h>
@@ -16,6 +18,144 @@
 
 namespace group_grow
 {
+namespace dashboard_feed_detail
+{
+inline constexpr size_t legacy_views = 5;
+static_assert(DashboardFrame::farm + 1 == legacy_views && DashboardFrame::stages == legacy_views);
+inline constexpr std::array<char, 8> operations_id{'X','C','H','O','P','S','0','1'};
+struct OperationsHeader
+{
+    std::array<char, 8> id = operations_id;
+    uint32_t bytes = 0, stages = 0, destinations = 0;
+    uint8_t role = 0, progress = 0;
+    uint16_t reserved = 0;
+    uint64_t completed = 0, target = 0;
+};
+static_assert(sizeof(OperationsHeader) == 40);
+enum class Field : uint8_t { state, output, metric, panel, panel_row, stage, destination };
+inline constexpr std::array numbers{&DashboardFrame::Ledger::files, &DashboardFrame::Ledger::members,
+    &DashboardFrame::Ledger::missing_files, &DashboardFrame::Ledger::missing_members,
+    &DashboardFrame::Ledger::planned_files, &DashboardFrame::Ledger::planned_members};
+inline uint32_t total(size_t stored, size_t omitted)
+{
+    auto const count = std::min<size_t>(stored, UINT32_MAX);
+    return uint32_t(count + std::min<size_t>(omitted, UINT32_MAX - count));
+}
+
+// Each record has a field, index, option bits, two 16-bit text lengths, then
+// the text and any present ledger counts. An empty count differs from zero.
+inline size_t write_operations(std::span<char> data, DashboardFrame const& frame)
+{
+    OperationsHeader header;
+    if (data.size() < sizeof(header)) return 0;
+    size_t used = sizeof(header);
+    auto append = [&](Field field, size_t index, std::string const& value, std::string const& detail,
+                      DashboardFrame::Ledger const* drive = nullptr)
+    {
+        if (value.size() > UINT16_MAX || detail.size() > UINT16_MAX) return false;
+        uint8_t flags = drive && drive->inspected ? 0x40 : 0;
+        size_t bytes = 7 + value.size() + detail.size();
+        if (drive) for (size_t i = 0; i < numbers.size(); ++i) if (drive->*numbers[i])
+        { flags |= uint8_t(1u << i); bytes += sizeof(uint64_t); }
+        if (bytes > data.size() - used) return false;
+        auto* out = data.data() + used;
+        out[0] = char(field); out[1] = char(index); out[2] = char(flags);
+        auto const a = uint16_t(value.size()), b = uint16_t(detail.size());
+        std::memcpy(out + 3, &a, 2); std::memcpy(out + 5, &b, 2);
+        std::memcpy(out + 7, value.data(), a); std::memcpy(out + 7 + a, detail.data(), b);
+        out += 7 + a + b;
+        if (drive) for (auto member : numbers) if (auto const& number = drive->*member)
+        { std::memcpy(out, &*number, sizeof(*number)); out += sizeof(*number); }
+        used += bytes; return true;
+    };
+    header.role = uint8_t(frame.role);
+    if (frame.progress) { header.progress = 1; header.completed = frame.progress->first; header.target = frame.progress->second; }
+    if (!frame.state.empty()) append(Field::state, 0, frame.state, {});
+    if (!frame.latest_output.empty()) append(Field::output, 0, frame.latest_output, {});
+    for (size_t i = 0; i < frame.metrics.size(); ++i)
+        if (auto const& row = frame.metrics[i]; !row.value.empty() || !row.detail.empty()) append(Field::metric, i, row.value, row.detail);
+    for (size_t i = 0; i < frame.panels.size(); ++i)
+    {
+        auto const& panel = frame.panels[i];
+        if (!panel.heading.empty()) append(Field::panel, i, panel.heading, {});
+        for (size_t j = 0; j < panel.rows.size(); ++j)
+            if (auto const& row = panel.rows[j]; !row.value.empty() || !row.detail.empty())
+                append(Field::panel_row, i * panel.rows.size() + j, row.value, row.detail);
+    }
+    auto const& stages = frame.rows[DashboardFrame::stages];
+    header.stages = total(stages.size(), frame.omitted[DashboardFrame::stages]);
+    header.destinations = total(frame.ledger.size(), frame.omitted_destinations);
+    bool stage_full = false, ledger_full = false;
+    for (size_t i = 0; i < 256 && (i < stages.size() || i < frame.ledger.size()); ++i)
+    {
+        if (!stage_full && i < stages.size())
+            stage_full = !append(Field::stage, 0, stages[i].value, stages[i].detail);
+        if (!ledger_full && i < frame.ledger.size())
+            ledger_full = !append(Field::destination, 0, frame.ledger[i].path, frame.ledger[i].state, &frame.ledger[i]);
+    }
+    if (used == sizeof(header) && !header.role && !header.progress && !header.stages && !header.destinations) return 0;
+    header.bytes = uint32_t(used); std::memcpy(data.data(), &header, sizeof(header)); return used;
+}
+
+inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
+{
+    OperationsHeader header;
+    if (data.size() < sizeof(header)) return false;
+    std::memcpy(&header, data.data(), sizeof(header));
+    if (header.id != operations_id || header.bytes < sizeof(header) || header.bytes > data.size() ||
+        header.reserved || header.role > uint8_t(DashboardFrame::Role::worker) || header.progress > 1) return false;
+    data = data.first(header.bytes).subspan(sizeof(header));
+    DashboardFrame extra; extra.role = DashboardFrame::Role(header.role);
+    if (header.progress) extra.progress.emplace(header.completed, header.target);
+    while (!data.empty())
+    {
+        if (data.size() < 7) return false;
+        auto const field = Field(uint8_t(data[0])); size_t const index = uint8_t(data[1]); auto const flags = uint8_t(data[2]);
+        uint16_t a, b; std::memcpy(&a, data.data() + 3, 2); std::memcpy(&b, data.data() + 5, 2);
+        if (7u + a + b > data.size() || (field != Field::destination && flags) || (flags & 0x80)) return false;
+        std::string value(data.data() + 7, a), detail(data.data() + 7 + a, b);
+        data = data.subspan(7u + a + b);
+        switch (field)
+        {
+        case Field::state: case Field::output:
+            if (index || b) return false;
+            (field == Field::state ? extra.state : extra.latest_output) = std::move(value); break;
+        case Field::metric:
+            if (index >= extra.metrics.size()) return false;
+            extra.metrics[index] = {std::move(value), std::move(detail)}; break;
+        case Field::panel:
+            if (index >= extra.panels.size() || b) return false;
+            extra.panels[index].heading = std::move(value); break;
+        case Field::panel_row:
+        {
+            auto const n = extra.panels.front().rows.size();
+            if (index / n >= extra.panels.size()) return false;
+            extra.panels[index / n].rows[index % n] = {std::move(value), std::move(detail)}; break;
+        }
+        case Field::stage:
+            if (index || extra.rows[DashboardFrame::stages].size() >= std::min<uint32_t>(256, header.stages)) return false;
+            extra.add(DashboardFrame::stages, std::move(value), std::move(detail)); break;
+        case Field::destination:
+        {
+            if (index || extra.ledger.size() >= std::min<uint32_t>(256, header.destinations)) return false;
+            DashboardFrame::Ledger drive; drive.path = std::move(value); drive.state = std::move(detail); drive.inspected = flags & 0x40;
+            for (size_t i = 0; i < numbers.size(); ++i) if (flags & (1u << i))
+            {
+                if (data.size() < sizeof(uint64_t)) return false;
+                uint64_t number; std::memcpy(&number, data.data(), sizeof(number)); data = data.subspan(sizeof(number));
+                drive.*numbers[i] = number;
+            }
+            extra.add_destination(std::move(drive)); break;
+        }
+        default: return false;
+        }
+    }
+    extra.omitted[DashboardFrame::stages] = header.stages - extra.rows[DashboardFrame::stages].size();
+    extra.omitted_destinations = header.destinations - extra.ledger.size();
+    frame = std::move(extra); return true;
+}
+} // namespace dashboard_feed_detail
+
 class DashboardFeed
 {
 public:
@@ -40,10 +180,10 @@ private:
         uint32_t sharing = 0, used = 0;
         uint64_t pid = 0, start = 0, at_ms = 0;
         char job[65]{}, title[192]{}, summary[256]{};
-        std::array<uint32_t, DashboardFrame::count> totals{};
+        std::array<uint32_t, dashboard_feed_detail::legacy_views> totals{};
         std::array<char, 60 * 1024> data{};
     };
-    static_assert(std::is_trivially_copyable_v<Page> && sizeof(Page) <= 64 * 1024);
+    static_assert(std::is_trivially_copyable_v<Page> && offsetof(Page, data) == 576 && sizeof(Page) == 62016);
     // Older readers consume only the rows below used. The unused tail of
     // their zero-initialized pages has no selection marker.
     struct ComputeRecord
@@ -261,17 +401,23 @@ public:
             Page page; page.pid = key_.pid; page.start = key_.start; page.at_ms = farming_owner_detail::now_ms();
             page.sharing = static_cast<uint32_t>(frame.sharing);
             copy(page.job, key_.job); copy(page.title, frame.title); copy(page.summary, frame.summary);
-            auto const row_bytes = page.data.size() - (compute_.present ? sizeof(compute_) : 0);
-            if (compute_.present) std::memcpy(page.data.data() + row_bytes, &compute_, sizeof(compute_));
-            std::array<bool, DashboardFrame::count> full{};
+            auto const compute_offset = page.data.size() - sizeof(compute_);
+            if (compute_.present) std::memcpy(page.data.data() + compute_offset, &compute_, sizeof(compute_));
+            // The v3 reader stops at used and probes only the fixed compute slot.
+            // Stage the extension in this same page, leaving at least half the
+            // row budget to the five legacy tabs even for a full drive ledger.
+            auto const extra = dashboard_feed_detail::write_operations(std::span(page.data).first(compute_offset / 2), frame);
+            auto const row_bytes = extra ? compute_offset - extra : compute_.present ? compute_offset : page.data.size();
+            if (extra) std::memmove(page.data.data() + row_bytes, page.data.data(), extra);
+            std::array<bool, dashboard_feed_detail::legacy_views> full{};
             for (size_t i = 0; i < page.totals.size(); ++i)
-                page.totals[i] = uint32_t(std::min<size_t>(UINT32_MAX, frame.rows[i].size() + frame.omitted[i]));
+                page.totals[i] = dashboard_feed_detail::total(frame.rows[i].size(), frame.omitted[i]);
             // Interleave views so a large device inventory leaves room for
             // actions and farming evidence. Each view retains its own order.
             for (size_t row = 0; row < 256; ++row)
             {
                 bool added = false;
-                for (size_t i = 0; i < frame.rows.size(); ++i)
+                for (size_t i = 0; i < page.totals.size(); ++i)
                 {
                     if (full[i] || row >= frame.rows[i].size()) continue;
                     auto const& source = frame.rows[i][row];
@@ -287,6 +433,7 @@ public:
                 }
                 if (!added) break;
             }
+            if (extra) std::memmove(page.data.data() + page.used, page.data.data() + row_bytes, extra);
             (void)endpoint_->transfer(page, true);
         }
         catch (...) {}
@@ -322,7 +469,12 @@ public:
             auto const wall = farming_owner_detail::now_ms();
             if (!matches(page, key) || page.used > page.data.size() || !page.title[0] || page.at_ms > wall) return {};
             if (wall - page.at_ms > 5000) { at->endpoint.reset(); return {}; }
-            DashboardFrame frame; frame.title = string(page.title); frame.summary = string(page.summary);
+            DashboardFrame frame;
+            auto const end = page.data.size() - sizeof(ComputeRecord);
+            if (page.used <= end)
+                (void)dashboard_feed_detail::read_operations(std::span(page.data).subspan(page.used,
+                    std::min(end - page.used, end / 2)), frame);
+            frame.title = string(page.title); frame.summary = string(page.summary);
             if (page.sharing <= static_cast<uint32_t>(DashboardFrame::Sharing::enrolled))
                 frame.sharing = static_cast<DashboardFrame::Sharing>(page.sharing);
             for (uint32_t offset = 0; offset < page.used;)
@@ -331,7 +483,7 @@ public:
                 auto const* in = page.data.data() + offset;
                 auto const tab = size_t(uint8_t(in[0])); uint16_t value, detail;
                 std::memcpy(&value, in + 1, 2); std::memcpy(&detail, in + 3, 2);
-                if (tab >= frame.rows.size() || 5u + value + detail > page.used - offset ||
+                if (tab >= page.totals.size() || 5u + value + detail > page.used - offset ||
                     frame.rows[tab].size() >= std::min<uint32_t>(256, page.totals[tab])) return {};
                 frame.add(DashboardFrame::View(tab), {in + 5, value}, {in + 5 + value, detail});
                 offset += 5u + value + detail;

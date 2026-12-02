@@ -129,23 +129,35 @@ to attach to an active local owner, even if the fill started with
 drive observations. Add `--live` to request bounded service and compute
 checks from status. `plan DIR --tui` lets you inspect the proposed layout.
 
-Press `1` through `5` or Tab to switch between Overview, Resources, Workers,
-Decisions and Farm. Use the arrow keys to select a row and Enter to see its
-details. Press `/` to filter the current view by name or detail, then Enter
+Operations opens first. It shows the elapsed seconds per newly published
+member, durable members, and published groups. A progress bar appears when
+the member target is known. An open-ended fill shows its forecast or upper
+bound. Press `2` for Resources, `3` for Workers, `4` for Decisions, `5` for
+the Farm ledger and `6` for Stages. Tab cycles through these views.
+Stages shows observed generation, receipt, assembly and publication. The
+ledger distinguishes current disk observations from saved counts. In a
+read-only plan it shows the planned files and members for each destination.
+A question mark means a count is unavailable.
+Use the arrow keys to select a row and Enter to see its details.
+Press `/` to filter the current view by name or detail, then Enter
 to apply the filter. An empty filter shows all rows. Press `a` for the
 commands to add a worker during a fill and `?` for keyboard help. In a
 foreground fill, `q` returns to ordinary progress and Ctrl-C requests a
 cooperative stop. In an attached view either key closes the observer.
-Output paths and JSON still go to stdout. Redirected stderr and terminals
+When stdout shares the dashboard terminal, the dashboard shows the latest
+published path. Redirect stdout to a file or pipe to collect each path as soon
+as it is published. JSON goes to stdout, and a shared terminal uses plain
+output for JSON. Redirected stderr and terminals
 with `TERM=dumb` use ordinary output. Use `--no-tui` to select it explicitly.
+Set `NO_COLOR` to a nonempty value for a monochrome dashboard.
 
-For grouped jobs, Overview divides the time since this invocation started
+For grouped jobs, Operations divides the time since this invocation started
 by the number of newly published members. The rate includes time spent
 waiting between publications. Members already visible at a final output
 name when the job opens are inherited. Work recovered from a private
 construction file counts when its output becomes visible. The recent rate
 and remaining-time estimates use observed publication intervals. For an open
-fill, Overview shows the remaining destination allowance. The final construction
+fill, Operations shows the remaining destination allowance. The final construction
 JSON includes `new_durable_members`, `inherited_members`,
 `first_new_publication_seconds`, `last_new_publication_seconds`
 and `seconds_per_new_durable_member`. Those publication times are null until
@@ -460,12 +472,12 @@ that received only packed members with those that received only complete
 encoded groups on the same layout. If automatic worker output has no matching
 fill of its own, those two measurements supply an observed time range.
 
-During a fill, Overview updates the same forecast from durable publications
+During a fill, Operations updates the same forecast from durable publications
 and from a measured schedule covering the remaining work. Its limiting resource
 can identify generation and delivery, owner encoding, a physical disk, shared
 storage bandwidth or previously committed work. A range based on earlier fills
 describes observed variation at the displayed member count. If a predicted
-publication takes longer, Overview keeps the remaining members visible and
+publication takes longer, Operations keeps the remaining members visible and
 waits for a fresh timing observation.
 
 To execute a reviewed layout, save a plan without private plot keys:
@@ -842,7 +854,15 @@ a separate recovery job. Upgrade before losing a drive when possible.
 `status DIR` reports saved progress without opening plots for writing or
 acquiring construction locks. New jobs use each drive's durable progress record,
 including its observation time and last writer state. `--watch` repeats the
-report; `--inspect` also scans outputs and checks construction metadata.
+report. Use `xchplot2 status DIR --inspect` to check which files are
+present now. It also reports the number of missing sealed files and their
+member count. On the original destination, a normal `xchplot2 fill DIR`
+can rebuild missing ordinary groups with their saved identities and
+membership. A rebuilt group whose old filename contained only its ordinal
+uses the current filename with its first member ID. Leave the job metadata
+in place. A disconnected destination
+can resume after its original drive returns. Reviewed replot migrations
+follow their own journal and recovery controls.
 `status PLAN` checks that destination metadata belongs to the reviewed job.
 For a fresh preview created and executed by older releases, use
 `status --manifest FILE` if the preview cannot identify its running job.
@@ -2602,7 +2622,19 @@ read and written in each construction phase.
 
 Use `compute create --name storage-a` to choose the name workers see during
 discovery. Open **Workers** in the plotting dashboard to see registrations
-and validated deliveries.
+and validated deliveries. A foreground worker also reports work it accepts
+and results it sends. When a fill's broker goes offline, the worker waits
+for another connection. LAN discovery can find the next fill in the same
+pool. A worker using a fixed broker route retries that address.
+
+On the worker, `compute join --tui` lets you select a pool, then opens
+Operations for the foreground lending session. A direct `--broker HOST:PORT`
+or an invitation already identifies the pool and opens Operations after
+enrollment. The dashboard shows registration,
+members and codec chunks in flight, results sent and payload bytes. Press
+`2` for Activity, `q` to keep lending with ordinary output, or Ctrl-C to stop
+after accepted work drains. With `--background`, the terminal only handles
+pool selection. `--quiet` suppresses worker progress.
 
 | What you want to do | Command |
 |---|---|

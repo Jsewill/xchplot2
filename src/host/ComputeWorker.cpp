@@ -1139,6 +1139,7 @@ struct WorkerService::Impl
     bool departing = false;
     std::optional<pool::PoolIdentity> control_identity;
     uint64_t accepted_tasks = 0;
+    WorkerProgress progress;
     std::atomic<uint64_t> gpu_active{0};
     std::mutex jobs_mutex, heartbeat_mutex;
     std::condition_variable jobs_ready, heartbeat_ready;
@@ -1569,6 +1570,7 @@ struct WorkerService::Impl
     catch (AdmissionRefused const&) { report_refusal(lease, owner, cancel.deadline); throw; }
     void refresh_brokers()
     {
+        auto const refresh_deadline = Clock::now() + std::chrono::milliseconds(config.broker_refresh_ms);
         auto addresses = config.brokers;
         if (config.broker.port) addresses.push_back(config.broker);
         if (config.discover_brokers)
@@ -1576,33 +1578,43 @@ struct WorkerService::Impl
             auto discovered = config.discover_brokers();
             addresses.insert(addresses.end(), discovered.begin(), discovered.end());
         }
-        rotate_brokers(addresses);
         std::vector<std::shared_ptr<Registration>> snapshot;
         {
             std::lock_guard lock(brokers_mutex);
-            // Task copies retain their own channels. Failed routes age out,
-            // making room for later discovery results within the RAM budget.
-            std::erase_if(brokers, [](auto const& broker)
+            // Task copies retain their channels. At expiry, a waiting route gets
+            // the slot before the same unreachable address is admitted again.
+            auto const now = Clock::now();
+            auto expired = [&](auto const& broker)
             {
-                if (broker->client.shared()) return false;
-                if (broker->retired) { broker->client.disconnect_idle(); return true; }
-                return !broker->healthy && Clock::now() - broker->seen > std::chrono::seconds(30);
-            });
+                return !broker->client.shared() && (broker->retired || (!broker->healthy && now - broker->seen > std::chrono::seconds(30)));
+            };
             deferred_brokers = 0;
             if (!addresses.empty())
             {
-                discovery_cursor %= addresses.size();
+                auto const first = discovery_cursor % addresses.size();
+                size_t next_stale = 0;
                 for (size_t i = 0; i < addresses.size(); ++i)
                 {
-                    auto const& address = addresses[(discovery_cursor + i) % addresses.size()];
+                    auto const index = (first + i) % addresses.size();
+                    auto const& address = addresses[index];
                     if (!address.port || address.host.empty()) continue;
                     if (std::any_of(brokers.begin(), brokers.end(), [&](auto const& broker)
                         { return std::find(broker->routes.begin(), broker->routes.end(), address) != broker->routes.end(); })) continue;
-                    if (brokers.size() == config.max_brokers) { ++deferred_brokers; continue; }
+                    if (brokers.size() == config.max_brokers)
+                    {
+                        while (next_stale < brokers.size() && !expired(brokers[next_stale])) ++next_stale;
+                        if (next_stale == brokers.size()) { ++deferred_brokers; continue; }
+                        brokers[next_stale]->client.disconnect_idle(); brokers.erase(brokers.begin() + next_stale);
+                    }
                     brokers.push_back(std::make_shared<Registration>(address, config.tls));
+                    discovery_cursor = index + 1;
                 }
-                discovery_cursor = (discovery_cursor + 1) % addresses.size();
             }
+            std::erase_if(brokers, [&](auto const& broker)
+            {
+                if (!expired(broker)) return false;
+                broker->client.disconnect_idle(); return true;
+            });
             if (!brokers.empty())
             {
                 refresh_cursor %= brokers.size();
@@ -1721,21 +1733,26 @@ struct WorkerService::Impl
             }
         }));
         for (auto& request : requests) request.get();
+        // Refresh active brokers first. A replacement probe uses only the time
+        // left in this refresh and shares the retiring registration's channel.
+        rotate_brokers(addresses, refresh_deadline);
     }
-    void rotate_brokers(std::vector<pool::Endpoint> const& addresses)
+    void rotate_brokers(std::vector<pool::Endpoint> const& addresses, Clock::time_point until)
     {
-        if (addresses.empty()) return;
+        if (addresses.empty() || Clock::now() >= until) return;
         std::shared_ptr<Registration> candidate;
         std::optional<pool::Endpoint> replacement;
         {
             std::lock_guard lock(brokers_mutex);
             if (brokers.size() < config.max_brokers) return;
+            size_t next = 0;
             for (size_t offset = 0; offset < addresses.size(); ++offset)
             {
-                auto const& address = addresses[(discovery_cursor + offset) % addresses.size()];
+                auto const index = (discovery_cursor + offset) % addresses.size();
+                auto const& address = addresses[index];
                 if (!address.port || address.host.empty() || std::any_of(brokers.begin(), brokers.end(), [&](auto const& broker)
                     { return std::find(broker->routes.begin(), broker->routes.end(), address) != broker->routes.end(); })) continue;
-                replacement = address; break;
+                replacement = address; next = index + 1; break;
             }
             if (!replacement) return;
             auto const now = Clock::now(); auto const cadence = std::chrono::milliseconds(config.broker_rotation_ms);
@@ -1743,11 +1760,15 @@ struct WorkerService::Impl
                 if (broker->healthy && !broker->retired && !broker->client.shared() && now - broker->admitted >= cadence &&
                     now - broker->rotation_attempt >= cadence && (!candidate || broker->rotation_attempt < candidate->rotation_attempt)) candidate = broker;
             if (!candidate) return;
+            discovery_cursor = next;
             candidate->rotation_attempt = now;
         }
         try
         {
-            if (!candidate->client.with_deadline(Clock::now() + std::chrono::milliseconds(config.broker_refresh_ms)).retire_worker(instance)) return;
+            auto tls = config.tls; tls.read_only_membership = true;
+            auto probe = candidate->client.for_peer(*replacement, tls).with_deadline(until);
+            (void)probe.status({pool::StatusSection::Workers, 0, 1});
+            if (!candidate->client.with_deadline(until).retire_worker(instance)) return;
         }
         catch (...) { return; }
         {
@@ -2791,7 +2812,8 @@ struct WorkerService::Impl
         uint64_t registered_revision = 0;
         std::atomic<bool> cancelled{false};
         std::exception_ptr renewal_failure;
-        bool begun = false, output_started = false;
+        bool begun = false, output_started = false, use_gpu = false;
+        uint64_t result_bytes = 0;
         bool generation_failpoint_checked = false;
         std::mutex output_mutex;
         bool keepalive_enabled = false;
@@ -2803,6 +2825,7 @@ struct WorkerService::Impl
         {
             auto const start = timed ? Clock::now() : Clock::time_point{};
             std::lock_guard lock(output_mutex); channel.send(type, bytes);
+            result_bytes += bytes.size();
             if (timed) sending += Clock::now() - start;
             if (type == pool::Message::Data && !std::exchange(generation_failpoint_checked, true))
             {
@@ -2828,6 +2851,11 @@ struct WorkerService::Impl
             auto active = broker->with_deadline(cancel.deadline);
             begin_assigned(accepted, *broker, *lease, channel.peer_identity(), cancel);
             begun = true;
+            {
+                std::lock_guard lock(admission_mutex);
+                if (lease->task.kind == pool::Kind::Pack) progress.accepted_chunks += lease->task.chunk_count;
+                else progress.accepted_members += lease->task.work_units;
+            }
             // The Work frame carries all generation inputs. Its owner can be waiting for
             // a reply while this worker queues for a slot or its first CPU permit.
             // Encode enables keepalives after reading its separate upload below.
@@ -2855,7 +2883,7 @@ struct WorkerService::Impl
                 // The request is fully decoded. Its reserved frame can now hold
                 // the previous contribution while the encoder fills the next one.
                 std::vector<uint8_t>().swap(frame.payload);
-                bool const use_gpu = lease->task.kind == pool::Kind::GenerateGpu || (lease->task.kind == pool::Kind::GenerateAny && offered_gpu_bytes());
+                use_gpu = lease->task.kind == pool::Kind::GenerateGpu || (lease->task.kind == pool::Kind::GenerateAny && offered_gpu_bytes());
                 if (use_gpu && !offered_gpu_bytes())
                 {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -2999,6 +3027,13 @@ struct WorkerService::Impl
                 end.u32(generation_slots(lease->task));
             }
             { std::lock_guard lock(output_mutex); keepalive_enabled = false; channel.send(pool::Message::End, end.data()); }
+            {
+                std::lock_guard lock(admission_mutex);
+                progress.sent_bytes += result_bytes + end.data().size();
+                if (lease->task.kind == pool::Kind::Pack) progress.sent_chunks += lease->task.chunk_count;
+                else if (use_gpu) progress.sent_gpu_members += lease->task.work_units;
+                else progress.sent_cpu_members += lease->task.work_units;
+            }
         }
         catch (std::exception const&)
         {
@@ -3007,7 +3042,13 @@ struct WorkerService::Impl
             catch (std::exception const& error)
             { kind = error_kind(error); message = error.what(); repriced = dynamic_cast<GenerationCapacityChanged const*>(&error); }
             bool const unsupported = !output_started && kind == WorkerError::Unsupported;
-            if (begun) trace_task_failure(*lease, "worker", message.c_str());
+            if (begun)
+            {
+                trace_task_failure(*lease, "worker", message.c_str());
+                std::lock_guard lock(admission_mutex); ++progress.failed_tasks;
+                if (lease->task.kind == pool::Kind::Pack) progress.failed_chunks += lease->task.chunk_count;
+                else progress.failed_members += lease->task.work_units;
+            }
             if (kind == WorkerError::Unsupported && !unsupported) kind = WorkerError::Permanent;
             if (unsupported && begun && !repriced) try
             { auto cleanup = worker_detail::cleanup_control(*broker, config.tls);
@@ -3181,6 +3222,8 @@ std::vector<pool::Endpoint> WorkerService::bound_endpoints() const
 bool WorkerService::owns(pool::Lease const& lease) const
 { return lease.worker_instance == impl_->instance && lease.task.compatibility == worker_compatibility(lease.task.kind); }
 WorkerStatus WorkerService::status() const { return impl_->status(); }
+WorkerProgress WorkerService::progress() const
+{ std::lock_guard lock(impl_->admission_mutex); return impl_->progress; }
 WorkerStatus WorkerService::control(WorkerControl operation) { return impl_->control(operation); }
 char const* worker_hold_name(WorkerHold hold)
 {

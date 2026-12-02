@@ -458,7 +458,14 @@ def check_dashboard(binary, root):
                 received.extend(os.read(primary, 8192))
             return received
 
-        assert b"\x1b[?1049h" in until(b"2 saved members")
+        opening = until(b"q Close")
+        assert b"\x1b[?1049h" in opening and b"2 saved members" in opening, opening
+        os.write(primary, b"5")
+        until(b"Farm ledger")
+        os.write(primary, b"6")
+        until(b"Work stages")
+        os.write(primary, b"1")
+        until(b"[Operations]")
         os.write(primary, b"?")
         until(b"Dashboard help")
         os.write(primary, b"a")
@@ -476,6 +483,18 @@ def check_dashboard(binary, root):
         stdout, _ = process.communicate(timeout=15)
         assert process.returncode == 0 and not stdout, (process.returncode, stdout)
         assert termios.tcgetattr(terminal) == initial
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+        process = subprocess.Popen(command("plan", *runtime, "--tui"), stdin=terminal, stderr=terminal,
+                                   stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
+        until(b"read-only preview")
+        os.write(primary, b"5")
+        until(b"Farm ledger")
+        os.write(primary, b"\r")
+        detail = until(b"Planned  1 file, 2 members")
+        assert b"Present  1 file, 2 members" in detail, detail
+        os.write(primary, b"q")
+        process.communicate(timeout=15)
+        assert process.returncode == 0 and termios.tcgetattr(terminal) == initial
     finally:
         if process.poll() is None:
             process.kill()
@@ -484,6 +503,60 @@ def check_dashboard(binary, root):
         os.close(terminal)
     assert snapshot(directory) == before, "dashboard changed a saved farm"
     print("PASS durable member accounting, redirected output, terminal navigation, resize and read-only detach", flush=True)
+    for mode in ("terminal", "redirected", "detach"):
+        target = root / ("dashboard fill " + mode)
+        target.mkdir()
+        primary, terminal = pty.openpty()
+        initial = termios.tcgetattr(terminal)
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 75 if mode == "detach" else 120, 0, 0))
+        with tempfile.TemporaryFile() as paths:
+            process = subprocess.Popen([str(binary), "fill", str(target), "--config", os.devnull, *map(str, limits),
+                                        *runtime, "-k", "20", "--group-members", "1", "--max-groups", "8",
+                                        "--max-total-members", "8", "--capacity-bytes", "128M", "--tui"],
+                                       stdin=terminal, stderr=terminal, stdout=paths if mode == "redirected" else terminal,
+                                       env={**os.environ, "TERM": "xterm", "NO_COLOR": "1" if mode == "detach" else ""}, preexec_fn=foreground)
+            try:
+                data = bytearray()
+                deadline = time.monotonic() + 120
+                streaming = detached = False
+                while time.monotonic() < deadline:
+                    if select.select([primary], [], [], 0.1)[0]:
+                        data.extend(os.read(primary, 32768))
+                    elif process.poll() is not None:
+                        break
+                    if mode == "redirected" and paths.tell() and process.poll() is None:
+                        streaming = True
+                    if mode == "detach" and not detached and b"\x1b[?1049h" in data and any(target.glob("*.gplot")):
+                        os.write(primary, b"q")
+                        detached = True
+                assert process.poll() == 0 and termios.tcgetattr(terminal) == initial, bytes(data[-4000:])
+                enter, leave = b"\x1b[?1049h", b"\x1b[?1049l"
+                assert data.count(enter) == data.count(leave) == 1, (mode, bytes(data[-4000:]))
+                dashboard = bytes(data).split(enter, 1)[1].split(leave, 1)[0]
+                assert b"[Operations]" in dashboard and b"Durable members" in dashboard and b"Published groups" in dashboard, dashboard
+                assert b"q Detach" in dashboard, dashboard
+                assert bool(re.search(rb"\x1b\[[\d;]+m", dashboard)) == (mode != "detach"), mode
+                normal = bytes(data).split(leave)[1]
+                assert b"8 new durable members" in normal, normal
+                expected = {os.fsencode(path) for path in target.glob("*.gplot")}
+                assert len(expected) == 8
+                if mode == "redirected":
+                    paths.seek(0)
+                    published = paths.read().splitlines()
+                    assert streaming and len(published) == 8 and set(published) == expected, published
+                else:
+                    published = [path for line in normal.splitlines() if (path := line.removeprefix(b"\x1b[K")) in expected]
+                    if mode == "detach":
+                        assert detached and len(published) >= 2, normal
+                    else:
+                        assert len(published) == 1, normal
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=15)
+                os.close(primary)
+                os.close(terminal)
+    print("PASS foreground fill dashboard, streamed paths, detach and final summary", flush=True)
 
 
 def replot_artifacts(directory, job_id):
@@ -1662,7 +1735,81 @@ def check_empty_capacity_probe(run, root, keys, construction):
     print("PASS capacity-stop recovery, occupied target refusal and retirement of the withdrawn probe", flush=True)
 
 
+def check_missing_sealed_groups(run, verify, root):
+    directory = root / "missing sealed plots"
+    directory.mkdir()
+    runtime = ["--compute", "off", "--backend", "cpu", "--workers", 1, "-M", "512M"]
+    fill = ["fill", directory, *runtime]
+    run(*fill, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 2,
+        "--max-groups", 3, "--max-total-members", 5, "--capacity-bytes", "64M", "--leave-free", 0, "--destination-temp", "off", "--quiet")
+    plots = sorted(directory.glob("*.gplot"))
+    assert len(plots) == 3
+    expected = {path: digest(path) for path in plots}
+    plan = private_record(directory, "grow-farm.plan")
+    identity = plan.read_bytes()
+    job = json.loads(run("status", directory, "--json").stdout)["job_id"]
+
+    def inspect(missing_files, missing_members):
+        before = snapshot(directory)
+        result = json.loads(run("status", directory, "--inspect", "--json").stdout)
+        lane, = result["destinations"]
+        assert result["job_id"] == job and result["inspection_complete"] and lane["completed_files"] == 3 - missing_files, lane
+        assert (lane["admitted_files"], lane["admitted_members"]) == (3, 5), lane
+        assert (lane["missing_files"], lane["missing_members"]) == (missing_files, missing_members), lane
+        assert lane["completed_members"] == 5 - missing_members, lane
+        if missing_files:
+            assert lane["status"] == "missing-outputs", lane
+        run("plan", directory, *runtime, "--json")
+        run("fill", directory, *runtime, "--plan-only", "--json")
+        assert snapshot(directory) == before
+
+    # A proof-valid public group with the saved identity still needs every sealed member.
+    group, k, strength, count, collection, memo = header(plots[1])
+    assert count == 2
+    shorter, manifest = root / "shorter.gplot", root / "shorter.tsv"
+    manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2-grouped {group} {memo} "
+                        f"{json.dumps(str(root), ensure_ascii=False)} {shorter.name} 1\n", encoding="utf-8")
+    run("batch", manifest, *runtime, "--quiet")
+    verify(shorter)
+    shutil.copyfile(shorter, plots[1])
+    refusal = "published farming membership differs from its saved seal"
+    before = snapshot(directory)
+    status = json.loads(run("status", directory, "--inspect", "--json", code=2).stdout)
+    assert not status["inspection_complete"] and status["diagnosis"]["blocking"]
+    assert status["destinations"][0]["reason"] == refusal
+    assert refusal in run("plan", directory, *runtime, "--json", code=2).stderr
+    assert snapshot(directory) == before
+    protected = snapshot(directory, observations=False)
+    assert refusal in run(*fill, "--quiet", code=2).stderr
+    assert snapshot(directory, observations=False) == protected
+
+    plots[1].unlink()
+    inspect(1, 2)
+    survivors = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in (plots[0], plots[2])}
+    # Never accept another valid group's bytes under the missing group's name.
+    shutil.copyfile(plots[0], plots[1])
+    wrong = digest(plots[1])
+    run(*fill, "--quiet", code=2)
+    assert digest(plots[1]) == wrong and plan.read_bytes() == identity
+    plots[1].unlink()
+    run(*fill, "--quiet", point="initialized", code=86)
+    run(*fill, "--quiet")
+    assert {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in survivors} == survivors
+    assert {p: digest(p) for p in plots} == expected
+
+    for path in plots:
+        path.unlink()
+    inspect(3, 5)
+    run(*fill, "--quiet")
+    inspect(0, 0)
+    assert {p: digest(p) for p in directory.glob("*.gplot")} == expected
+    for path in plots:
+        verify(path)
+    print("PASS missing sealed groups recover original members and preserve intact files", flush=True)
+
+
 def check_farm(run, command, verify, root):
+    check_missing_sealed_groups(run, verify, root)
     check_farm_guided_plans(run, command, verify, root)
     check_farm_membership_lifecycle(run, command, verify, root)
     check_farm_v8_retirement(run, command, verify, root)
@@ -4634,6 +4781,25 @@ def check_replot(binary, root, reference=None):
     assert header(final)[3] == 1
     run("fill", farm, "--resume", "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet")
     assert digest(final) == replacement_hash and list(farm.glob("*.gplot")) == [final]
+    held = directory / "held migration replacement"
+    final.rename(held)
+    foreign = farm / f"grow-group-{0:020d}-p{'ab' * 32}.gplot"
+    handoff_status = ["status", "--manifest", private_record(farm, "grow-farm.plan"), "--inspect", "--json"]
+    try:
+        for renamed in (False, True):
+            if renamed:
+                held.rename(foreign)
+            surviving = snapshot(farm)
+            check = json.loads(run(*handoff_status, code=2).stdout)
+            assert not check["inspection_complete"] and "migration replacement missing" in check["destinations"][0]["reason"]
+            for action in ("plan", "fill"):
+                refused = run(action, farm, "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet", code=2)
+                assert "migration replacement missing" in refused.stderr
+            assert snapshot(farm) == surviving and digest(foreign if renamed else held) == replacement_hash
+            assert not source.exists()
+    finally:
+        (foreign if foreign.exists() else held).rename(final)
+    assert json.loads(run(*handoff_status).stdout)["inspection_complete"]
     if reference:
         group, k, strength, count, meta, memo = header(final)
         fragments = directory / "reference fragments"

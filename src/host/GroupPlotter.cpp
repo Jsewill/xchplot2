@@ -88,6 +88,7 @@ struct ProgressRegistry
     std::vector<std::weak_ptr<WorkProgress>> work;
     std::weak_ptr<DiskIoGovernor> bandwidth;
     std::atomic<uint64_t> members{0}, published{0}, generated{0}, received_bytes{0}, target{0};
+    std::atomic<bool> exact_target{false};
     std::atomic<uint64_t> unpublished_capacity{UINT64_MAX};
     std::atomic<uint32_t> waits{0};
 };
@@ -394,18 +395,29 @@ public:
                 {
                     frame = {};
                     frame.title = args_.command+"   "+file_io::path_text(args_.target.filename());
-                    args_.dashboard_job->fill(frame, args_.automatic_compute || !args_.pool_broker.empty(), state->target.load());
                     using Frame = group_grow::DashboardFrame;
+                    auto const generated = state->generated.load(), assembled = state->members.load(), received = state->received_bytes.load();
+                    auto const waits = state->waits.load();
+                    if (active) frame.state = "Running";
+                    else if (waits) frame.state = "Waiting for " + progress_waits(waits);
+                    frame.add(Frame::stages, "Generate", std::to_string(generated) + " members generated this session   " +
+                        std::to_string(counts[size_t(Phase::generate)]) + " active generation operations");
+                    frame.add(Frame::stages, "Transfer", std::to_string(received) + " bytes received this session");
+                    args_.dashboard_job->fill(frame, args_.automatic_compute || !args_.pool_broker.empty(),
+                        state->target.load(), state->exact_target.load());
                     auto const capacity = state->unpublished_capacity.load();
                     if (capacity != UINT64_MAX)
                         frame.add(Frame::overview, "Open capacity target   "+std::to_string(capacity/mib)+" MiB of unpublished allowance",
                             "Remaining destination allowance includes space held by active groups. Final member count depends on encoded sizes.");
-                    frame.add(Frame::overview, std::to_string(state->generated.load())+" generated   "+
-                        std::to_string(state->members.load())+" assembled   "+std::to_string(state->received_bytes.load()/mib)+" MiB received");
+                    frame.add(Frame::overview, std::to_string(generated)+" generated   "+
+                        std::to_string(assembled)+" assembled   "+std::to_string(received/mib)+" MiB received");
+                    frame.add(Frame::stages, "Assembly", std::to_string(assembled) + " members assembled, including resumed members");
                     for (size_t i=1; i<counts.size(); ++i) if (counts[i])
-                        frame.add(Frame::overview, std::string(names[i])+"   "+std::to_string(counts[i])+" active   "+
-                            std::to_string(elapsed[i])+" s","Phase I/O   "+std::to_string(read[i]/mib)+" MiB read   "+std::to_string(written[i]/mib)+" MiB written");
-                    auto waits=state->waits.load();
+                    {
+                        auto const label = std::string(names[i])+"   "+std::to_string(counts[i])+" active   "+std::to_string(elapsed[i])+" s";
+                        auto const io = "Phase I/O   "+std::to_string(read[i]/mib)+" MiB read   "+std::to_string(written[i]/mib)+" MiB written";
+                        frame.add(Frame::overview, label, io); frame.add(Frame::stages, label, io);
+                    }
                     if (waits) frame.add(Frame::overview,"Controller waiting   "+progress_waits(waits),"Several groups can wait on different resources at once");
                     try
                     {
@@ -523,10 +535,11 @@ public:
         std::lock_guard lock(state->mutex);
         state->bandwidth = scratch.bandwidth_feedback();
     }
-    void published(uint64_t members, uint64_t inherited, std::optional<group_grow::DashboardJob::LaneFile> file = {})
+    void published(uint64_t members, uint64_t inherited, std::optional<group_grow::DashboardJob::LaneFile> file = {},
+                   fs::path const& path = {}, std::optional<std::string> restored_state = {})
     {
         if (state) state->published.fetch_add(1);
-        if (args_.dashboard_job) args_.dashboard_job->published(members, inherited, file);
+        if (args_.dashboard_job) args_.dashboard_job->published(members, inherited, file, file_io::path_text(path), std::move(restored_state));
     }
     void finish()
     {
@@ -546,15 +559,17 @@ private:
 
 void report_output(Arguments const& args, fs::path const& path, uint16_t members, uint64_t bytes, bool existing = false)
 {
-    if (args.on_output || (!args.command.empty() && !args.json && members)) clear_progress(args);
-    auto print = [&]
+    if (args.on_output)
     {
-        if (args.on_output) args.on_output(path, members, bytes, existing);
-        else if (!args.command.empty() && !args.json && members)
-            std::cout << file_io::path_text(path) << '\n' << std::flush;
-    };
-    if (args.dashboard) args.dashboard->output(print);
-    else print();
+        auto notify = [&] { args.on_output(path, members, bytes, existing); };
+        if (args.dashboard && args.dashboard->active()) args.dashboard->output(notify);
+        else { clear_progress(args); notify(); }
+    }
+    else if (!args.command.empty() && !args.json && members)
+    {
+        if (args.dashboard && args.dashboard->active()) args.dashboard->output_path(file_io::path_text(path), existing);
+        else { clear_progress(args); std::cout << file_io::path_text(path) << '\n' << std::flush; }
+    }
 }
 
 group_grow::Identity initial_identity(Identity const& requested)
@@ -3456,7 +3471,7 @@ struct Output
     int64_t modified_seconds = 0, modified_nanoseconds = 0;
     int64_t changed_seconds = 0, changed_nanoseconds = 0;
     uint16_t members = 0, pending_members = 0;
-    bool pending = false, empty_capacity_probe = false;
+    bool pending = false, empty_capacity_probe = false, missing = false, complete = false;
     uint64_t auxiliary = 0, auxiliary_allocated = 0, retired = 0, retired_allocated = 0, reservation = 0;
     // Keep the observed first member or job nonce, including historical names.
     std::array<uint8_t, 32> publication_id{};
@@ -6599,10 +6614,11 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     {
         metrics.record_generation(backend->mode, producer.generation_peak);
     }
-    clear_progress(args); engine.release_external();
+    engine.release_external();
     bool const newly_published = engine.publish();
     auto const durable_elapsed = group_grow::elapsed_ns(mode_started);
-    if (metrics.members && config.private_output) progress.published(metrics.members, newly_published ? inherited_publication : metrics.members);
+    if (metrics.members && config.private_output) progress.published(metrics.members,
+        newly_published ? inherited_publication : metrics.members, {}, newly_published ? target : fs::path{});
     if (args.dashboard_job) args.dashboard_job->released(file_io::path_text(target), newly_published);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     if (terminal_wave && newly_published && metrics.members == maximum && !metrics.recovered && !metrics.automatic_fallbacks &&
@@ -7702,6 +7718,15 @@ struct FillPerformance
                 if (published_modes == (1u << i)) save(forecast.policies[i]);
     }
 };
+group_grow::DashboardFrame::Ledger planned_dashboard_destination(group_grow::FarmingDirectory const& directory,
+    std::string path, std::string state)
+{
+    group_grow::DashboardFrame::Ledger row;
+    row.path = std::move(path); row.state = std::move(state);
+    row.planned_files = group_grow::farming_layout_files(directory);
+    row.planned_members = group_grow::farming_layout_members(directory);
+    return row;
+}
 struct FarmingRun
 {
     struct RolloverForecast
@@ -7746,6 +7771,10 @@ struct FarmingRun
     {
         std::vector<Output> outputs;
         size_t group_count() const { return outputs.size() - (!outputs.empty() && outputs.back().empty_capacity_probe); }
+        size_t dashboard_lane = 0, completed_files = 0, missing_files = 0;
+        uint64_t missing_members = 0;
+        bool repairing() const
+        { return missing_files || (ordinal + 1 < group_count() && outputs[size_t(ordinal + 1)].complete); }
         uint64_t ordinal = 0, completed_charge = 0, manifest_charge = 0;
         uint64_t completed_members = 0, completed_bytes = 0;
         uint16_t visible_prefix = 0;
@@ -7801,6 +7830,49 @@ struct FarmingRun
 
     fs::path directory_path(size_t lane) const
     { return bound_directories.empty() ? file_io::native_path(state.directories.at(lane).directory) : bound_directories.at(lane); }
+    std::string dashboard_state(size_t lane, bool missing_outputs) const
+    {
+        auto const& d = state.directories[lane];
+        if (!available[lane]) return "unavailable";
+        if (!group_grow::farming_member(d)) return "detached";
+        auto const control = effective_control(lane);
+        if (control != "active") return control;
+        if (missing_outputs) return "missing-outputs";
+        return d.fill_stop.empty() ? control : d.fill_stop;
+    }
+    group_grow::DashboardFrame::Ledger dashboard_destination(size_t i, bool audited) const
+    {
+        auto const& lane = lanes[i];
+        auto row = planned_dashboard_destination(state.directories[i], file_io::path_text(directory_path(i)),
+            dashboard_state(i, lane.missing_files != 0));
+        if (audited && available[i])
+        {
+            row.inspected = true;
+            row.files = lane.completed_files; row.members = lane.completed_members;
+            row.missing_files = lane.missing_files; row.missing_members = lane.missing_members;
+        }
+        else if (row.state == "active") row.state = "planned";
+        return row;
+    }
+    void dashboard_plan(group_grow::DashboardJob& job) const
+    {
+        group_grow::DashboardFrame frame;
+        group_grow::DashboardJob::Farm farm;
+        std::optional<uint64_t> limit = 0;
+        for (size_t i = 0; i < state.directories.size(); ++i)
+        {
+            auto const& d = state.directories[i];
+            auto destination = dashboard_destination(i, true);
+            farm.observed_files = sum(farm.observed_files, destination.files.value_or(0));
+            farm.observed_members = sum(farm.observed_members, destination.members.value_or(0));
+            auto const cap = performance.forecast.members.open ? state.max_total_members : *destination.planned_members;
+            if (!group_grow::farming_member(d) || cap == UINT64_MAX || (limit && cap > UINT64_MAX - *limit)) limit.reset();
+            else if (limit) *limit += cap;
+            frame.add_destination(std::move(destination));
+        }
+        farm.destinations = std::move(frame.ledger); farm.omitted = frame.omitted_destinations; farm.member_limit = limit;
+        job.plan_fill(performance.forecast, std::move(farm));
+    }
     std::vector<group_grow::ConstructionPathBinding> construction_bindings(size_t lane) const
     {
         require(lane < state.directories.size(), "construction binding lane is outside the saved job");
@@ -7829,19 +7901,22 @@ struct FarmingRun
         summary.observed_at = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
         summary.writer_state = writer;
-        summary.completed_files = std::min(current.ordinal, directory.sealed_files);
+        while (summary.completed_files < directory.sealed_files && summary.completed_files < current.outputs.size() &&
+            current.outputs[size_t(summary.completed_files)].complete) ++summary.completed_files;
         for (uint64_t file = 0; file < summary.completed_files; ++file)
             summary.completed_members = sum(summary.completed_members, directory.extents[size_t(file)]);
         // A zero-member seal drops the reservation before its external
         // checkpoint finishes retiring. Its storage remains charged below.
         auto const groups = std::min(current.group_count(), directory.extents.size());
-        summary.pending_files = groups - std::min<uint64_t>(groups, summary.completed_files);
+        summary.pending_files = std::count_if(current.outputs.begin(), current.outputs.begin() + groups,
+            [](auto const& output) { return !output.complete && !output.missing; });
+        if (active && current.ordinal < groups && current.outputs[size_t(current.ordinal)].missing) ++summary.pending_files;
         if (active && current.ordinal >= groups && current.ordinal < directory.extents.size()) ++summary.pending_files;
         // Output charges are observed separately from inexpensive live metadata
         // accounting. The full metadata grant remains reserved for recovery.
         summary.charged_bytes = current.completed_charge - current.manifest_charge;
-        for (size_t file = size_t(std::min<uint64_t>(current.ordinal, current.outputs.size())); file < current.outputs.size(); ++file)
-            summary.charged_bytes = sum(summary.charged_bytes, current.outputs[file].charge());
+        for (auto const& output : current.outputs) if (!output.complete)
+            summary.charged_bytes = sum(summary.charged_bytes, output.charge());
         summary.reserved_bytes = state.manifest_reserved_bytes;
         auto next = group_grow::advance_farming_progress(progress[lane]->progress, directory, std::move(summary));
         auto const old = progress[lane]->allocated_bytes;
@@ -8397,7 +8472,8 @@ struct FarmingRun
     fs::path path(size_t lane, uint64_t ordinal, Identity const& requested) const
     {
         auto const& outputs = lanes[lane].outputs; auto const directory = directory_path(lane);
-        return ordinal < outputs.size() ? group_output_path(directory, outputs[size_t(ordinal)]) : member_group_path(directory, ordinal, requested);
+        return ordinal < outputs.size() && !outputs[size_t(ordinal)].missing ?
+            group_output_path(directory, outputs[size_t(ordinal)]) : member_group_path(directory, ordinal, requested);
     }
     uint16_t file_maximum(size_t lane, uint64_t ordinal) const
     {
@@ -8416,6 +8492,8 @@ struct FarmingRun
     {
         auto const& current = lanes[lane];
         auto const& directory = state.directories[lane];
+        if (current.ordinal < current.outputs.size() && current.outputs[size_t(current.ordinal)].missing)
+            return accepts_future(lane) && !current.no_capacity ? file_maximum(lane, current.ordinal) : 0;
         bool const started = current.ordinal < current.group_count();
         if (recovery_only() && !started) return 0;
         auto const control = effective_control(lane);
@@ -8514,13 +8592,48 @@ struct FarmingRun
         std::map<std::string, uint64_t> const& space_available, size_t previous,
         FarmingStageSubmit const& submit = {})
     {
+        // A saved seal fixes the identity and membership even when the public
+        // file is gone. Fill gaps only after incorporating authenticated local
+        // progress. Fixed migration assignments retain their journal protocol.
+        for (size_t i = 0; i < previous; ++i) if (available[i])
+        {
+            auto& lane = lanes[i];
+            auto const sealed = state.directories[i].sealed_files;
+            bool const ordinary = state.capacity_fill && !migration_managed;
+            uint64_t next = 0;
+            for (auto const& output : lane.outputs)
+            {
+                require(output.ordinal >= next, "multiple farming outputs claim the same ordinal");
+                require(output.ordinal == next || (ordinary && output.ordinal <= sealed),
+                    "saved farming output sequence has a hole outside its sealed assignments");
+                next = sum(output.ordinal, 1);
+            }
+            require(ordinary || !state.capacity_fill || next >= sealed, "saved farming seal refers to a missing output");
+            if (ordinary) next = std::max(next, sealed);
+            size_t observed = lane.outputs.size();
+            if (next == observed) continue;
+            metadata = sum(metadata, product(next - observed, sizeof(Output) * 4));
+            require(metadata < args.max_ram / 2, "saved farming output metadata exceeds --max-host-ram");
+            lane.missing_files = size_t(next - observed);
+            lane.outputs.resize(size_t(next));
+            for (size_t ordinal = lane.outputs.size(); ordinal--;)
+                if (observed && lane.outputs[observed - 1].ordinal == ordinal)
+                {
+                    --observed;
+                    if (ordinal != observed) lane.outputs[ordinal] = lane.outputs[observed];
+                }
+                else
+                {
+                    lane.outputs[ordinal] = Output{};
+                    lane.outputs[ordinal].ordinal = ordinal; lane.outputs[ordinal].missing = true;
+                    lane.missing_members = sum(lane.missing_members, state.directories[i].extents.at(ordinal));
+                }
+        }
         auto audit_lane = [&](size_t i, group_grow::Config const& configuration, group_grow::Stats& stats)
         {
             auto cfg = configuration; cfg.path_bindings = construction_bindings(i);
             auto& lane = lanes[i];
             require(state.version >= 8 || lane.outputs.size() <= args.max_groups, "saved farming outputs exceed --max-groups");
-            require(!state.capacity_fill || state.directories[i].sealed_files <= lane.outputs.size(),
-                "saved farming seal refers to a missing output");
             uint64_t audited_members = 0, audited_charge = 0;
             auto const first_batch = first_migration_batch(state, i);
             std::optional<uint64_t> unfinished;
@@ -8529,6 +8642,7 @@ struct FarmingRun
             {
                 check_cancel(args);
                 auto& output = lane.outputs[ordinal];
+                if (output.missing) continue;
                 check_farming_publication_assignment(output, state, first_batch);
                 auto const target = group_output_path(directories[i], output);
                 auto const path = file_io::path_text(target);
@@ -8574,9 +8688,12 @@ struct FarmingRun
                 require(!output.pending || maximum, "pending farming output requires room under --max-total-members");
                 bool const full = !output.pending && output.members == maximum &&
                     (!state.capacity_fill || ordinal < state.directories[i].sealed_files);
+                output.complete = full;
+                require(!state.capacity_fill || ordinal >= state.directories[i].sealed_files || full || output.pending,
+                    "published farming membership differs from its saved seal");
                 // A full acknowledged external prefix can precede its staged
                 // successor; publication and cleanup still resume at the prefix.
-                if (unfinished)
+                if (unfinished && !(full && state.capacity_fill && !migration_managed))
                     require(ordinal == sum(*unfinished, 1) && ordinal + 1 == lane.outputs.size() &&
                         prior_external_complete && inspected.external && inspected.saved.can_append,
                         "only consecutive external farming outputs with a full prior membership may be incomplete");
@@ -8589,15 +8706,19 @@ struct FarmingRun
                 audited_members = sum(audited_members, output.pending_members);
                 audited_charge = sum(audited_charge, output.charge());
                 require(state.version >= 8 || audited_members <= args.max_total_members, "saved farming transactions exceed --max-total-members");
-                if (!unfinished)
+                if (full)
                 {
+                    ++lane.completed_files;
                     lane.completed_charge = sum(lane.completed_charge, output.charge());
                     lane.completed_members = sum(lane.completed_members, output.members);
-                    lane.completed_bytes = sum(lane.completed_bytes, output.bytes); lane.ordinal = ordinal + 1;
+                    lane.completed_bytes = sum(lane.completed_bytes, output.bytes);
                 }
                 else if (ordinal == *unfinished) lane.reserved_members = output.pending_members;
                 else lane.next_reserved_members = output.pending_members;
             }
+            if (!unfinished || (lane.outputs[size_t(*unfinished)].empty_capacity_probe && lane.missing_files))
+                lane.ordinal = size_t(std::find_if(lane.outputs.begin(), lane.outputs.begin() + lane.group_count(),
+                    [](auto const& output) { return output.missing; }) - lane.outputs.begin());
             require(audited_charge <= state.directories[i].capacity_bytes, "saved farming outputs exceed planned capacity");
             lane.no_capacity = lane.ordinal == lane.group_count() &&
                 (space_available.at(devices[i].filesystem) <= args.headroom || !state.directories[i].layout.total_members);
@@ -8628,6 +8749,7 @@ struct FarmingRun
             for (size_t i = 0; i < previous; ++i) if (selected[i])
                 for (auto const& output : lanes[i].outputs)
                 {
+                    if (output.missing) continue;
                     auto const path = file_io::path_text(group_output_path(directories[i], output));
                     if (group_grow::ExternalEngine::pending(path) || group_grow::MergeEngine::pending(path) ||
                         group_grow::StagingEngine::pending(path) || group_grow::Engine::pending(path))
@@ -8687,19 +8809,19 @@ struct FarmingRun
                     return;
                 }
                 if (metadata_only) return;
-                require(*ordinal < lane.outputs.size() ||
+                require((*ordinal < lane.outputs.size() && !lane.outputs[size_t(*ordinal)].missing) ||
                     (writing && *ordinal == lane.ordinal) || (successor && *ordinal == *successor),
                     "unplanned farming output appeared during the run");
                 ++seen;
             });
             if (metadata_only) return auxiliary;
-            size_t expected = lane.outputs.size();
-            if (writing && lane.ordinal == expected) ++expected;
-            if (successor && *successor == expected) ++expected;
+            size_t expected = lane.outputs.size() - lane.missing_files;
+            if (writing && (lane.ordinal == lane.outputs.size() || lane.outputs[size_t(lane.ordinal)].missing)) ++expected;
+            if (successor && *successor >= lane.outputs.size()) ++expected;
             require(seen == expected, "farming output disappeared during the run");
             for (auto const& saved : lane.outputs)
             {
-                if ((writing && saved.ordinal == lane.ordinal) || (successor && saved.ordinal == *successor)) continue;
+                if (saved.missing || (writing && saved.ordinal == lane.ordinal) || (successor && saved.ordinal == *successor)) continue;
                 auto const now = snapshot(group_output_path(file_io::native_path(directory), saved), saved.ordinal);
                 require(same_output_stamp(now, saved), "saved farming output changed during the run");
             }
@@ -8966,6 +9088,7 @@ struct FarmingJob
     fs::path preview_path;
     std::vector<Copy> copies;
     std::vector<std::pair<fs::path, stream_state::Stamp>> migration_copies;
+    std::map<std::string, uint64_t> migration_files;
     std::vector<fs::path> directories;
     std::set<size_t> relocated, rebound;
     std::map<fs::path, std::shared_ptr<group_grow::FarmingMetadataDirectory>> relocation_metadata;
@@ -9333,6 +9456,11 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
             auto const file = group_grow::read_farming_state(path, args.max_ram / 4);
             auto const migration = group_grow::parse_replot_journal(file.body, args.max_ram / 4);
             job.migration_managed = true; job.migration_copies.emplace_back(path, file.stamp);
+            if (migration.phase >= group_grow::ReplotPhase::handoff) for (auto const& member : migration.farm.directories)
+            {
+                auto const [at, inserted] = job.migration_files.emplace(member.directory_identity, member.layout.files);
+                require(inserted || at->second == member.layout.files, "migration replicas disagree about their fixed replacements");
+            }
             require(args.plan_only || migration.phase == group_grow::ReplotPhase::complete,
                 "destination belongs to an unfinished migration; resume with fill and its original migration.plan");
         }
@@ -10016,7 +10144,9 @@ void settle_farming_membership(Arguments const& args, FarmingJob const& job, Far
     std::vector<size_t> detach, acknowledge, reclaim;
     auto drained = [&](size_t lane)
     {
-        return run.available[lane] && run.lanes[lane].ordinal >= run.lanes[lane].group_count() &&
+        auto const& current = run.lanes[lane];
+        return run.available[lane] && std::none_of(current.outputs.begin(), current.outputs.begin() + current.group_count(),
+            [](auto const& output) { return !output.complete && !output.missing; }) &&
             run.state.directories[lane].sealed_files >= run.lanes[lane].group_count();
     };
     for (size_t lane = 0; lane < run.state.directories.size(); ++lane)
@@ -10140,6 +10270,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
     std::vector<fs::path> missing;
     for (size_t i = 0; i < directories.size(); ++i)
     {
+        run->lanes[i].dashboard_lane = i;
         std::error_code error;
         bool present = fs::is_directory(directories[i], error);
         require(!error || error == std::errc::no_such_file_or_directory,
@@ -10257,15 +10388,23 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             require(run->metadata < args.max_ram / 2, "saved farming output metadata exceeds --max-host-ram");
         });
         std::sort(lane.outputs.begin(), lane.outputs.end(), [](auto const& a, auto const& b) { return a.ordinal < b.ordinal; });
-        for (size_t ordinal = 0; ordinal < lane.outputs.size(); ++ordinal)
+        if (auto at = job.migration_files.find(identities[i]); at != job.migration_files.end())
         {
-            require(lane.outputs[ordinal].ordinal == ordinal, "saved farming output sequence has a hole");
-            output_auxiliary(group_output_path(directories[i], lane.outputs[ordinal]), lane.outputs[ordinal], args.max_ram - run->metadata,
+            // A completed replacement has a receipt on the original migration.
+            // An ordinary member-named group cannot take its place.
+            require(lane.outputs.size() >= at->second, "migration replacement missing; restore its original file and inspect the migration journal");
+            for (size_t file = 0; file < at->second; ++file)
+                require(lane.outputs[file].ordinal == file && lane.outputs[file].migration_output,
+                    "migration replacement missing from its assigned name; restore its original file and inspect the migration journal");
+        }
+        for (auto& output : lane.outputs)
+        {
+            output_auxiliary(group_output_path(directories[i], output), output, args.max_ram - run->metadata,
                 [&](fs::path const& original, fs::path const& requested) -> std::optional<group_grow::ExternalEngine::PublishedTarget>
                 { return job.saved ? retired_farming_publication(*job.saved, original, keys, requested, nullptr, legacy_metadata, directories) : std::nullopt; },
                 legacy_metadata, run->construction_bindings(i), exclusions);
             allocated[devices[i].filesystem] = sum(allocated[devices[i].filesystem],
-                sum(lane.outputs[ordinal].allocated, lane.outputs[ordinal].auxiliary_allocated));
+                sum(output.allocated, output.auxiliary_allocated));
         }
         for (auto const& copy : job.copies) if (copy.stamp && copy.path.parent_path() == run->metadata_directories[i]->path)
         {
@@ -10394,7 +10533,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         {
             auto const& lane = run->lanes[i];
             for (auto const& output : lane.outputs)
-                if (output.ordinal < lane.ordinal || (output.ordinal == lane.ordinal && lane.visible_prefix))
+                if (output.complete || (output.ordinal == lane.ordinal && lane.visible_prefix))
                     publication::sync_private_parent(group_output_path(directories[i], output));
             file_io::sync_directory(directories[i], "group publication directory");
             run->locks[i]->check();
@@ -13642,7 +13781,10 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
             assessment.feasible ? "Feasible under the reviewed farming limits" : "Blocked under the reviewed farming limits");
         if (!next.empty()) frame.add(Frame::overview, "Next command", next);
         for (auto const& dir : state.directories)
+        {
+            frame.add_destination(planned_dashboard_destination(dir, dir.directory, "reviewed"));
             frame.add(Frame::resources, dir.directory, std::to_string(dir.capacity_bytes/mib)+" MiB budget");
+        }
         for (auto const& reason : assessment.reasons) frame.add(Frame::decisions, reason);
         frame.add(Frame::farm, std::to_string(protected_entries)+" protected inventory entries",
             std::to_string(protected_bytes/mib)+" MiB outside the selected source set");
@@ -14360,6 +14502,12 @@ StatusDiagnosis farming_status_diagnosis(std::string const& state, std::string c
     result.evidence += owner.checked ? "; current local owner observation" : "; owner not checked";
     result.unknowns = "compute admission and farming service readiness are separate live observations";
     if (state == "detached" || state == "retirement-unacknowledged") return result;
+    if (state == "missing-outputs")
+    {
+        result.affected_work = "restoring the missing plot groups from their saved identities";
+        result.blocking = !owner.lock_held;
+        return result;
+    }
     if (state == "unavailable" || state == "inspection-incomplete" || state == "legacy-checkpoint-blocked")
     { result.blocking = true; return result; }
     if (control != "active")
@@ -14668,7 +14816,12 @@ int print_farming_status_once(Arguments args)
             if (args.dashboard)
             {
                 auto frame = status_dashboard(diagnosis,compute);
-                for (auto const& member : members) frame.add(group_grow::DashboardFrame::overview, member.directory, member.reason);
+                for (size_t i = 0; i < members.size(); ++i)
+                {
+                    auto const& member = members[i];
+                    frame.add_destination(planned_dashboard_destination(preview.preview.state.directories[i], member.directory, member.status));
+                    frame.add(group_grow::DashboardFrame::overview, member.directory, member.reason);
+                }
                 args.dashboard->observe(frame);
                 if (!args.json) return unstarted && compute.complete ? 0 : 2;
             }
@@ -14716,6 +14869,7 @@ int print_farming_status_once(Arguments args)
         std::string inspected_path, legacy_build, legacy_engine;
         std::vector<group_grow::ConstructionCheckpointIdentity> checkpoints;
         uint64_t files = 0, members = 0, active = 0, charged = 0, allowance = 0, free = 0, owner_observed_at_ms = 0;
+        uint64_t missing_files = 0, missing_members = 0;
         bool available = false, observed = false;
     };
     std::vector<Status> destinations;
@@ -14874,21 +15028,36 @@ int print_farming_status_once(Arguments args)
                 });
                 std::sort(outputs.begin(), outputs.end());
                 auto const first_batch = first_migration_batch(state, lane);
-                for (size_t file = 0; file < outputs.size(); ++file)
+                auto const migration = job.migration_files.find(d.directory_identity);
+                uint64_t const replacements = migration == job.migration_files.end() ? 0 : migration->second;
+                status.inspected_path = file_io::path_text(directory);
+                require(outputs.size() >= replacements, "migration replacement missing; restore its original file and inspect the migration journal");
+                auto missing = [&](uint64_t first, uint64_t end)
                 {
-                    require(outputs[file].first == file, "saved output sequence has a missing file");
+                    require(state.capacity_fill && !job.migration_managed && first < end && end <= d.sealed_files && end <= d.extents.size(),
+                        "saved output sequence has a missing or duplicate file");
+                    status.missing_files = sum(status.missing_files, end - first);
+                    for (auto file = first; file < end; ++file) status.missing_members = sum(status.missing_members, d.extents[file]);
+                };
+                uint64_t next_file = 0;
+                for (auto const& [file, path] : outputs)
+                {
                     check_cancel(args);
-                    status.inspected_path = file_io::path_text(outputs[file].second);
-                    auto output = snapshot(outputs[file].second, file);
+                    status.inspected_path = file_io::path_text(path);
+                    auto output = snapshot(path, file);
+                    require(next_file >= replacements || (file == next_file && output.migration_output),
+                        "migration replacement missing from its assigned name; restore its original file and inspect the migration journal");
+                    if (file != next_file) missing(next_file, file);
+                    next_file = sum(file, 1);
                     check_farming_publication_assignment(output, state, first_batch);
-                    output_auxiliary(outputs[file].second, output, observation_memory,
+                    output_auxiliary(path, output, observation_memory,
                         [&](fs::path const& original, fs::path const& requested)
                         { return retired_farming_publication(state, original, &*keys, requested, nullptr, job.legacy_metadata, job.directories); },
                         job.legacy_metadata, cfg.path_bindings);
                     group_grow::ConstructionInspectionLimits limits{observation_memory,
                         std::chrono::steady_clock::now() + std::chrono::seconds(30), args.cancelled};
                     auto const expected = farming_identity(*keys, state, d, file);
-                    auto inspected = Construction::inspect(file_io::path_text(outputs[file].second), cfg, limits, initial_identity(expected));
+                    auto inspected = Construction::inspect(status.inspected_path, cfg, limits, initial_identity(expected));
                     check_farming_publication_identity(output, d, inspected.saved.identity, inspected.staging);
                     if (!inspected.saved.checkpoint_identity.format.empty())
                     {
@@ -14897,7 +15066,7 @@ int print_farming_status_once(Arguments args)
                             "status checkpoint identities exceed --max-host-ram; use a larger inspection budget");
                     }
                     same_identity(expected, identity_from(inspected.saved.identity));
-                    if (stopped_empty_probe(state, d, output, inspected, outputs[file].second))
+                    if (stopped_empty_probe(state, d, output, inspected, path))
                     {
                         status.charged = sum(status.charged, output.charge());
                         continue;
@@ -14908,12 +15077,15 @@ int print_farming_status_once(Arguments args)
                         "output membership exceeds the saved reservation");
                     if (!inspected.external) output.reservation = std::max(inspected.saved.identity.bytes, inspected.saved.identity.pending_peak_bytes);
                     status.charged = sum(status.charged, output.charge());
-                    bool const complete = !publication::pending(outputs[file].second) && !inspected.staging && !inspected.saved.identity.pending &&
-                        (state.capacity_fill ? file < d.sealed_files : inspected.saved.committed_members == maximum);
+                    bool const pending = inspected.saved.identity.pending || inspected.staging || publication::pending(path);
+                    bool const sealed = state.capacity_fill && file < d.sealed_files;
+                    require(!sealed || pending || inspected.saved.committed_members == maximum,
+                        "published farming membership differs from its saved seal");
+                    bool const complete = !pending && inspected.saved.committed_members == maximum && (!state.capacity_fill || sealed);
                     if (complete) { ++status.files; status.members = sum(status.members, inspected.saved.committed_members); }
                     else ++status.active;
                 }
-                require(d.sealed_files <= outputs.size(), "sealed output is missing");
+                if (next_file < d.sealed_files) missing(next_file, d.sealed_files);
                 status.observed = true;
                 status.observed_at = std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count());
@@ -14958,6 +15130,24 @@ int print_farming_status_once(Arguments args)
                 status.state = "retiring";
                 status.reason = "retirement requested; started files may drain while membership remains required until detachment is published";
                 status.next = "continue fill through an available member to finish started files and publish detachment";
+            }
+            if (status.missing_files)
+            {
+                auto const absent = "Missing " + std::to_string(status.missing_files) +
+                    (status.missing_files == 1 ? " plot file containing " : " plot files containing ") +
+                    std::to_string(status.missing_members) + (status.missing_members == 1 ? " saved member" : " saved members");
+                if (group_grow::farming_member(d) && control == "active")
+                {
+                    status.state = "missing-outputs"; status.reason = absent;
+                    status.next = status.owner.lock_held ? "watch the current fill with status --inspect --watch DIR" :
+                        "run fill DIR to rebuild the missing groups using their saved identities";
+                }
+                else if (!group_grow::farming_member(d))
+                {
+                    status.reason = absent + " on this detached destination";
+                    status.next = "restore historical plots from backup if needed. Continue the job through a remaining member";
+                }
+                else status.reason = absent + ". " + status.reason;
             }
             if (job.pending && group_grow::farming_member(d))
             { status.reason = "replicated revision needs recovery"; status.next = "resume with fill -r DIR"; }
@@ -15036,16 +15226,41 @@ int print_farming_status_once(Arguments args)
     {
         using Frame=group_grow::DashboardFrame;
         auto frame=status_dashboard(diagnosis,compute);
-        uint64_t members=0, files=0;
+        uint64_t members=0, files=0, missing_files=0;
+        size_t unknown=0;
+        auto observed_members = [inspect](uint64_t n) {
+            auto text = std::to_string(n) + (inspect ? " member" : " saved member");
+            if (n != 1) text += 's';
+            if (inspect) text += " present";
+            return text;
+        };
         for (auto const& d : destinations)
         {
-            members=sum(members,d.members); files=sum(files,d.files);
-            frame.add(Frame::resources,d.directory+"   "+d.state,
-                std::to_string(d.members)+" saved members   "+std::to_string(d.allowance/mib)+" MiB allowance remaining");
+            auto const& directory = state.directories[size_t(&d - destinations.data())];
+            auto destination = planned_dashboard_destination(directory, d.directory,
+                d.state == "stopped" && !directory.fill_stop.empty() ? directory.fill_stop : d.state);
+            if (d.observed && d.state != "inspection-incomplete")
+            {
+                destination.inspected = inspect;
+                destination.files = d.files; destination.members = d.members;
+                if (inspect) { destination.missing_files = d.missing_files; destination.missing_members = d.missing_members; }
+                members=sum(members,d.members); files=sum(files,d.files); missing_files=sum(missing_files,d.missing_files);
+                frame.add(Frame::resources,d.directory+"   "+d.state,
+                    observed_members(d.members)+"   "+std::to_string(d.allowance/mib)+" MiB allowance remaining");
+            }
+            else
+            {
+                ++unknown;
+                frame.add(Frame::resources,d.directory+"   "+d.state,inspect ? "On-disk counts unavailable" : "No saved counts available");
+            }
+            frame.add_destination(std::move(destination));
             if (d.diagnosis.blocking) frame.add(Frame::decisions,d.directory+"   "+d.diagnosis.condition,d.diagnosis.next);
         }
-        frame.summary=std::to_string(members)+" saved members   "+std::to_string(files)+" published files";
-        frame.add(Frame::overview,"Saved drive observations   revision "+std::to_string(state.revision));
+        frame.summary=unknown==destinations.size() ? "Output counts unavailable" :
+            observed_members(members)+"   "+std::to_string(files)+(files == 1 ? " published file" : " published files");
+        if (missing_files) frame.summary+="   "+std::to_string(missing_files)+(missing_files == 1 ? " missing file" : " missing files");
+        if (unknown) frame.summary+="   "+std::to_string(unknown)+(unknown==1 ? " destination unobserved" : " destinations unobserved");
+        frame.add(Frame::overview,(inspect ? "Inspected outputs   revision " : "Saved drive observations   revision ")+std::to_string(state.revision));
         frame.add(Frame::farm,"Configured lookup deadline  "+group_grow::dashboard_number(double(state.config.deadline_seconds))+" s");
         frame.add(Frame::farm,"Live harvester lookup observations unavailable in saved progress");
         std::set<uint64_t> checked_owners;
@@ -15062,6 +15277,11 @@ int print_farming_status_once(Arguments args)
                     owner_frame->title += "   attached   "+std::to_string(age/1000)+" s ago";
                     owner_frame->add(Frame::overview,frame.summary,"Durable observations across the saved farm");
                     owner_frame->add(Frame::decisions,diagnosis.condition,diagnosis.next);
+                    if (inspect || owner_frame->ledger.empty())
+                    {
+                        owner_frame->ledger = std::move(frame.ledger);
+                        owner_frame->omitted_destinations = frame.omitted_destinations;
+                    }
                     frame=std::move(*owner_frame);
                     attached = true;
                 }
@@ -15107,8 +15327,9 @@ int print_farming_status_once(Arguments args)
             std::cout << "{\"directory\":" << json_string(d.directory);
             print_farming_membership(std::cout, state, state.directories[size_t(&d - destinations.data())], true);
             std::cout << ",\"available\":" << (d.available ? "true" : "false")
-                << ",\"status\":" << json_string(d.state) << ",\"completed_files\":" << d.files << ",\"completed_members\":" << d.members
-                << ",\"control\":" << json_string(d.control) << ",\"control_status\":" << json_string(d.control_status)
+                << ",\"status\":" << json_string(d.state) << ",\"completed_files\":" << d.files << ",\"completed_members\":" << d.members;
+            if (inspect && d.observed) std::cout << ",\"missing_files\":" << d.missing_files << ",\"missing_members\":" << d.missing_members;
+            std::cout << ",\"control\":" << json_string(d.control) << ",\"control_status\":" << json_string(d.control_status)
                 << ",\"pending_files\":" << d.active << ",\"charged_bytes\":" << d.charged << ",\"remaining_allowance_bytes\":" << d.allowance
                 << ",\"available_after_headroom_bytes\":" << d.free << ",\"reason\":" << json_string(d.reason)
                 << ",\"observation_available\":" << (d.observed ? "true" : "false")
@@ -15155,7 +15376,7 @@ int print_farming_status_once(Arguments args)
             << ", strength " << unsigned(state.config.strength) << ", "
             << (state.config.group_members_override ? std::to_string(state.config.group_members_override) : "automatic") << " members per file\n";
         std::cout << group_grow::farming_member_count(state) << " required destinations.\n";
-        if (!inspect) std::cout << "Saved progress observations; storage charges may have advanced. Owner checks are reported separately. Use --inspect for construction checks.\n";
+        if (!inspect) std::cout << "Counts come from the last saved progress. Use status --inspect DIR to check the files currently present.\n";
         if (!controls.conflicts.empty()) std::cout << "Concurrent control intent remains restricted. Reconnect peers and submit an explicit action for each conflicting scope.\n";
         if (update_status != "none") std::cout << "Update: " << update_status << (update_reason.empty() ? "" : ": " + update_reason)
             << "\nUse fill --cancel-update to cancel waiting policy requests; saved local controls require an explicit pause, drain or resume action.\n";
@@ -15335,8 +15556,9 @@ void forecast_farming_fill(FarmingRun& run, Arguments const& args)
             // Unstarted forecast extents may shrink on a capacity probe.
             // Sealed reservations still awaiting publication remain obligations.
             minimum = 0;
-            for (size_t j = size_t(current.ordinal); j < current.outputs.size(); ++j)
+            for (size_t j = 0; j < current.outputs.size(); ++j)
             {
+                if (current.outputs[j].complete) continue;
                 auto const owed = j < d.sealed_files ? d.extents.at(j) : current.outputs[j].pending_members;
                 auto const inherited = j == current.ordinal ? current.visible_prefix : uint16_t(0);
                 minimum = sum(minimum, owed - std::min(owed, inherited));
@@ -15364,8 +15586,7 @@ void forecast_farming_fill(FarmingRun& run, Arguments const& args)
                 auto const& lane = run.lanes[i];
                 for (auto const& file : lane.outputs)
                 {
-                    if (file.ordinal >= lane.ordinal) break;
-                    if (file.ordinal < d.layout_first || file.pending || !file.members ||
+                    if (!file.complete || file.ordinal < d.layout_first || !file.members ||
                         file.members != d.layout.group_members || !file.bytes) continue;
                     auto const bytes = static_cast<long double>(file.charge()) / file.members;
                     smallest = samples ? std::min(smallest, bytes) : bytes;
@@ -15508,12 +15729,15 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         using Frame = group_grow::DashboardFrame;
         Frame frame; frame.title="plan   read-only preview";
         uint64_t total_members=0, files=0;
-        for (auto const& d : run.state.directories)
+        for (size_t i = 0; i < run.state.directories.size(); ++i)
         {
-            auto members=group_grow::farming_layout_members(d); auto groups=group_grow::farming_layout_files(d);
+            auto const& d = run.state.directories[i];
+            auto destination = run.dashboard_destination(i, i < run.previous_destinations);
+            auto const members = *destination.planned_members, groups = *destination.planned_files;
             total_members=sum(total_members,members); files=sum(files,groups);
-            frame.add(Frame::resources,d.directory+"   "+std::to_string(members)+" planned members",
+            frame.add(Frame::resources,destination.path+"   "+std::to_string(members)+" planned members",
                 std::to_string(groups)+" files   "+farming_size(d.capacity_bytes)+" capacity budget");
+            frame.add_destination(std::move(destination));
         }
         frame.summary=std::to_string(total_members)+" planned members   "+std::to_string(files)+" files";
         frame.add(Frame::overview,run.feasible() ? "Feasible under the selected farming profile" : run.infeasibility_reason());
@@ -15615,7 +15839,11 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
                 auto const& lane = run.lanes[index];
                 if (lane.ordinal || !lane.outputs.empty() || !d.fill_stop.empty())
                 {
-                    out << "    Completed: " << lane.ordinal << " files, " << lane.completed_members << " members";
+                    auto const completed = std::count_if(lane.outputs.begin(), lane.outputs.end(),
+                        [](auto const& output) { return output.complete; });
+                    out << "    Completed: " << completed << " files, " << lane.completed_members << " members";
+                    if (lane.missing_files) out << "; " << lane.missing_files << " sealed "
+                        << (lane.missing_files == 1 ? "file missing" : "files missing");
                     if (d.fill_stop == "capacity") out << "; capacity reached";
                     else if (d.fill_stop == "group-limit") out << "; file limit reached";
                     else if (d.fill_stop == "total-member-limit") out << "; member limit reached";
@@ -16258,7 +16486,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             auto const filesystem = group_grow::storage_device(farm->directory_path(i)).filesystem;
             capacities[filesystem] = sum(capacities[filesystem], directory.capacity_bytes);
             total.writer_count = std::max(total.writer_count, farm->state.directories[i].resource + 1);
-            groups = sum(groups, lane.group_count());
+            groups = sum(groups, lane.group_count() - lane.missing_files);
             for (auto const& output : lane.outputs) accounted = sum(accounted, output.charge());
             if (lane.group_count()) last_members = lane.outputs[lane.group_count() - 1].members;
         }
@@ -16271,10 +16499,10 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         for (size_t i = 0; i < farm->lanes.size(); ++i)
         {
             auto const& lane = farm->lanes[i];
-            for (auto const& output : lane.outputs) if (!output.empty_capacity_probe)
+            for (auto const& output : lane.outputs) if (!output.missing && !output.empty_capacity_probe)
             {
                 if (args.dashboard_job) args.dashboard_job->published(output.members, output.members,
-                    group_grow::DashboardJob::LaneFile{i, output.ordinal});
+                    group_grow::DashboardJob::LaneFile{lane.dashboard_lane, output.ordinal});
                 report_output(args, group_output_path(farm->directory_path(i),
                     output), uint16_t(output.members), output.bytes, true);
             }
@@ -16398,7 +16626,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     if (farm) for (size_t i = 0; i < paths.size(); ++i)
     {
         auto const& lane = farm->lanes[i];
-        if (lane.ordinal + 1 >= lane.group_count()) continue;
+        if (lane.ordinal + 1 >= lane.group_count() || !lane.outputs[size_t(lane.ordinal + 1)].pending) continue;
         auto next = std::make_unique<GroupSuccessor>(group_output_path(paths[i].parent_path(), lane.outputs[lane.ordinal + 1]),
             farm->identity(*keys, i, lane.ordinal + 1), farm->file_maximum(i, lane.ordinal + 1), 0);
         next->owner = paths.size() + i; next->guard = lane.outputs[lane.ordinal + 1];
@@ -16697,6 +16925,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     {
         if (farm && (!farm->maximum(args, i) || !farm_capacities[i]) && !has_saved_work(i))
         {
+            require(farm_capacities[i] || !farm->maximum(args, i) || !farm->lanes[i].missing_files,
+                "insufficient capacity to restore the missing farming groups; free space on " + file_io::path_text(paths[i].parent_path()));
             bool const reserved = scratch_pool && farm->maximum(args, i);
             if (!farm_capacities[i]) farm->lanes[i].no_capacity = true;
             auto destination = std::make_unique<Destination>(paths[i], farm->identity(*keys, i, farm->lanes[i].ordinal));
@@ -18369,7 +18599,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         d.metrics.selected_window_bytes = engine.config.window_bytes;
         d.metrics.selected_checkpoint_bytes = engine.selected_checkpoint_bytes();
         d.metrics.construction_selected = engine.mode();
-        engine.confirm_identity(); clear_progress(args); engine.release_external();
+        engine.confirm_identity(); engine.release_external();
         bool const newly_published = engine.publish();
         auto const durable_at = execution_now();
         if (farm && newly_published) farm->performance.published(engine.mode());
@@ -18391,8 +18621,16 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (d.metrics.members)
         {
             std::optional<group_grow::DashboardJob::LaneFile> file;
-            if (farm) file.emplace(d.owner, farm->lanes[d.owner].ordinal);
-            progress_reporter.published(d.metrics.members, newly_published ? d.inherited_members : d.metrics.members, file);
+            std::optional<std::string> restored_state;
+            if (farm)
+            {
+                auto const& lane = farm->lanes[d.owner];
+                file.emplace(lane.dashboard_lane, lane.ordinal);
+                if (lane.ordinal < lane.outputs.size() && lane.outputs[size_t(lane.ordinal)].missing)
+                    restored_state = farm->dashboard_state(d.owner, lane.missing_files > 1);
+            }
+            progress_reporter.published(d.metrics.members, newly_published ? d.inherited_members : d.metrics.members,
+                file, newly_published ? d.path : fs::path{}, std::move(restored_state));
         }
         if (args.dashboard_job) args.dashboard_job->released(file_io::path_text(d.path), newly_published);
         d.guard = snapshot(d.path, 0);
@@ -18537,6 +18775,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         output_auxiliary(d.path, output, args.max_ram - metadata, {}, {}, path_bindings);
         output.members = output.pending_members = uint16_t(d.metrics.members);
         output.empty_capacity_probe = !d.metrics.members;
+        if (lane.ordinal < lane.outputs.size() && lane.outputs[size_t(lane.ordinal)].missing)
+        {
+            --lane.missing_files;
+            lane.missing_members -= farm->state.directories[d.owner].extents.at(size_t(lane.ordinal));
+        }
+        output.complete = d.metrics.members && d.metrics.stop_reason != "capacity" && d.metrics.scratch_released;
         if (lane.ordinal < lane.outputs.size()) lane.outputs[lane.ordinal] = output;
         else
         {
@@ -18548,11 +18792,26 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             farm->metadata = sum(farm->metadata, extra);
         }
         if (!d.metrics.members || d.metrics.stop_reason == "capacity" || !d.metrics.scratch_released) { discard_farm_future(d); return false; }
+        ++lane.completed_files;
         lane.completed_charge = sum(lane.completed_charge, output.charge());
         lane.completed_members = sum(lane.completed_members, output.members);
         lane.completed_bytes = sum(lane.completed_bytes, output.bytes);
         lane.successor_ordinal.reset(); ++lane.ordinal; d.farm_counted = true;
         lane.reserved_members = lane.next_reserved_members; lane.next_reserved_members = 0;
+        if (!d.successor)
+        {
+            // Existing private construction owns its scratch grants first.
+            // After it finishes, restore holes and step past audited survivors.
+            if (lane.missing_files)
+            {
+                auto const end = lane.outputs.begin() + lane.group_count();
+                auto next = std::find_if(lane.outputs.begin() + std::min<size_t>(lane.ordinal, lane.group_count()), end,
+                    [](auto const& file) { return file.missing; });
+                if (next == end) next = std::find_if(lane.outputs.begin(), end, [](auto const& file) { return file.missing; });
+                lane.ordinal = size_t(next - lane.outputs.begin());
+            }
+            else while (lane.ordinal < lane.group_count() && lane.outputs[size_t(lane.ordinal)].complete) ++lane.ordinal;
+        }
         { auto const before = farm->metadata; farm->observe_progress(d.owner, "running"); sync_farm(before); }
         if (recovery_only) { discard_farm_future(d); return false; }
         uint16_t maximum = farm->maximum(args, d.owner);
@@ -18560,7 +18819,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         require(lane.completed_charge <= quota, "completed farming outputs exceed their planned capacity");
         uint64_t const room = std::min(quota - lane.completed_charge,
             group_grow::maximum_file_bytes(file_io::path_text(d.path.parent_path())));
-        if (!room) { lane.no_capacity = true; d.metrics.stop_reason = "capacity"; discard_farm_future(d); return false; }
+        if (!room)
+        {
+            require(!lane.missing_files, "insufficient capacity to restore the missing farming groups; free space on " +
+                file_io::path_text(d.path.parent_path()));
+            lane.no_capacity = true; d.metrics.stop_reason = "capacity"; discard_farm_future(d); return false;
+        }
         if (!maximum && farm->state.capacity_fill && (farm->all_replicas || farm->state.version >= 9) && farm->accepts_future(d.owner) &&
             farm->state.directories[d.owner].fill_stop.empty())
         {
@@ -18570,6 +18834,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     };
     auto prepare_next = [&](Destination& d, unsigned available)
     {
+        if (farm && farm->lanes[d.owner].repairing()) return false;
         long double receive_rate = 0;
         uint64_t receive_task_bytes = 0;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -18918,6 +19183,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     };
     auto prefetch = [&](Destination& d)
     {
+        if (farm && farm->lanes[d.owner].repairing()) return false;
         bool const ram_rollover = farm && farm->state.capacity_fill && d.engine;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         unsigned receiver_limit = UINT_MAX;
@@ -19224,7 +19490,10 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 change.rejected = Kind::stop; changes.push_back(std::move(change));
             }
             else if (!d.engine && !d.guard && !d.metrics.members && d.output_capacity_rejected)
+            {
+                require(lane.ordinal >= directory.sealed_files, "insufficient capacity to restore the saved farming group");
                 changes.push_back({Kind::seal, d.owner, lane.ordinal, 0, "capacity"});
+            }
             else if (d.engine && (d.needs_finish || d.metrics.members == d.maximum || !d.metrics.stop_reason.empty()) &&
                 lane.ordinal >= directory.sealed_files && lane.ordinal < directory.extents.size())
             {
@@ -19323,9 +19592,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     if (farm) for (size_t i = 0; i < farm->lanes.size(); ++i)
     {
         auto const& lane = farm->lanes[i];
-        for (auto const& output : lane.outputs) if (output.ordinal < lane.ordinal)
+        for (auto const& output : lane.outputs) if (output.complete)
         {
-            progress_reporter.published(output.members, output.members, group_grow::DashboardJob::LaneFile{i, output.ordinal});
+            progress_reporter.published(output.members, output.members, group_grow::DashboardJob::LaneFile{lane.dashboard_lane, output.ordinal});
             report_output(args, group_output_path(farm->directory_path(i), output),
                 uint16_t(output.members), output.bytes, true);
         }
@@ -19333,7 +19602,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     auto progress_file = [&](Destination const& d) -> std::optional<group_grow::DashboardJob::LaneFile>
     {
         if (!farm) return {};
-        return group_grow::DashboardJob::LaneFile{d.owner, farm->lanes[d.owner].ordinal};
+        auto const& lane = farm->lanes[d.owner];
+        return group_grow::DashboardJob::LaneFile{lane.dashboard_lane, lane.ordinal};
     };
     for (auto const& d : destinations) if (d->complete && d->metrics.members)
     {
@@ -19351,6 +19621,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (farm && !farm->state.capacity_fill)
             for (auto const& dir : farm->state.directories) target=sum(target,group_grow::farming_layout_members(dir));
         else if (!farm) for (auto const& d : destinations) target=sum(target,d->maximum);
+        progress_reporter.state->exact_target = !farm && !named.empty();
         progress_reporter.state->target=target;
         if (farm && farm->state.capacity_fill) farm_peak();
     }
@@ -19891,6 +20162,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             if (d.pending) { progress = submit(d) || progress; continue; }
             if (d.needs_finish || (!d.needs_resume && (d.metrics.members == d.maximum || !d.metrics.stop_reason.empty())))
             {
+                if (farm && farm->state.capacity_fill && farm->lanes[d.owner].ordinal < farm->state.directories[d.owner].sealed_files)
+                    require(d.metrics.members == d.maximum, "insufficient capacity to restore the saved farming group");
                 if (farm && farm->state.capacity_fill && !d.needs_resume &&
                     farm->lanes[d.owner].ordinal >= farm->state.directories[d.owner].sealed_files &&
                     farm->lanes[d.owner].ordinal < farm->state.directories[d.owner].extents.size())
@@ -20483,7 +20756,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     uint64_t output_count = 0, accounted = farm ? farm->manifest_charge : 0, last_members = 0;
     if (farm) for (auto const& lane : farm->lanes)
     {
-        output_count = sum(output_count, lane.group_count());
+        output_count = sum(output_count, lane.group_count() - lane.missing_files);
         for (auto const& output : lane.outputs) accounted = sum(accounted, output.charge());
         if (lane.group_count()) last_members = lane.outputs[lane.group_count() - 1].members;
     }
@@ -23210,7 +23483,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         audit_file(batch, final, *verified.verified_stage, true, verified.verified_stage_identity);
         auto const& plan = review.batches.at(size_t(batch));
         auto const members = review.farm.directories.at(size_t(plan.lane)).layout.file_members(plan.ordinal);
-        migration_progress.published(members, staged ? 0 : members, group_grow::DashboardJob::LaneFile{size_t(plan.lane), plan.ordinal});
+        migration_progress.published(members, staged ? 0 : members, group_grow::DashboardJob::LaneFile{size_t(plan.lane), plan.ordinal},
+            staged ? final : fs::path{});
         if (staged) grow_failpoint(failpoint);
         return stream_state::stamp(final);
     };
@@ -25410,7 +25684,7 @@ int run_farming(Arguments args)
         }
         bool const missing = !farming_members_available(farm->state, farm->available);
         if (args.plan_only) return missing ? 2 : 0;
-        if (args.dashboard_job) args.dashboard_job->plan_fill(farm->performance.forecast);
+        if (args.dashboard_job) farm->dashboard_plan(*args.dashboard_job);
         if (automatic && missing && farm->state.version >= 9)
             for (size_t lane = 0; lane < farm->state.directories.size(); ++lane)
                 if (group_grow::farming_member(farm->state.directories[lane]) && farm->effective_control(lane) == "active" &&

@@ -267,6 +267,17 @@ struct WorkerConfig
 enum class WorkerControl : uint8_t { Pause = 1, Drain, Resume };
 enum class WorkerHold : uint8_t { Unknown, Operator, Farming, Idle, Resources, Leaving };
 char const* worker_hold_name(WorkerHold);
+// Process-local totals for authenticated work from plotting hosts. A successful
+// send ends at the worker's final result frame, before the owner seals its plot.
+struct WorkerProgress
+{
+    uint64_t accepted_members = 0, accepted_chunks = 0, sent_cpu_members = 0, sent_gpu_members = 0;
+    uint64_t sent_chunks = 0, sent_bytes = 0, failed_tasks = 0;
+    uint64_t failed_members = 0, failed_chunks = 0;
+    uint64_t active_members() const { return accepted_members - sent_cpu_members - sent_gpu_members - failed_members; }
+    uint64_t active_chunks() const { return accepted_chunks - sent_chunks - failed_chunks; }
+    bool operator==(WorkerProgress const&) const = default;
+};
 struct WorkerStatus
 {
     std::string identity, node_id, instance;
@@ -337,6 +348,7 @@ public:
     std::vector<pool::Endpoint> bound_endpoints() const;
     bool owns(pool::Lease const&) const;
     WorkerStatus status() const;
+    WorkerProgress progress() const;
     WorkerLocalOffer local_generation_offer(uint8_t k, uint8_t strength, unsigned members) const;
     WorkerStatus control(WorkerControl);
     static WorkerStatus remote_status(pool::Endpoint const&, pool::TlsOptions const&, std::string const& expected_peer = {});
