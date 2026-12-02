@@ -47,15 +47,15 @@ Repeat `xchplot2 fill /mnt/plots` to continue the saved job with its keys.
 If a completed group was deleted from that destination, the same command
 can rebuild it from the saved job.
 
-For a new job, a plain directory names one destination. If your drives are
-mounted under `/mnt/farm`, use `--discover-drives` to select each eligible writable mount
-at or below it, at any depth. Plots go directly into the selected mount
-directories. To use a `plots` subdirectory on each drive, pass those paths
-explicitly, for example `/mnt/farm/disk-a/plots /mnt/farm/disk-b/plots`.
+For a new job, a directory with no mounted drives underneath is one
+destination. If your drives are mounted under `/mnt/farm`, pass that parent
+to see the eligible drives and write directly to their mount directories.
+Use `--directory-only` to plot directly in a parent that contains mounted
+drives. To use a `plots` subdirectory on each drive, pass those directories.
 
 ```bash
-xchplot2 plan --discover-drives /mnt/farm
-xchplot2 fill --discover-drives /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
+xchplot2 plan /mnt/farm
+xchplot2 fill /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
 ```
 
 ### Let another machine help
@@ -154,6 +154,7 @@ Run `xchplot2 status DIR --inspect` from any available member directory to see w
 
 | What happened | What you can do |
 |---|---|
+| A Chia configuration names an offline drive | `plan --farm-config CONFIG` reports the skipped path and previews the available drives. Reconnect the original drive and repeat discovery to include it. |
 | A drive went offline | Run `xchplot2 fill HEALTHY_DIR` on a remaining member. It uses its existing reservations and waits for the original drive when needed. Use `xchplot2 fill --resume --allow-missing HEALTHY_DIR` to finish available work and exit with status 4 while a drive is missing. |
 | A drive is permanently lost | `xchplot2 retire HEALTHY_DIR --destination LOST_DIR` detaches it from the job. Its outstanding reservations stay bound to the original drive until it returns. For new work beyond the healthy drives’ remaining reservations, start a separate `fill` in an empty directory. |
 | A completed group is missing from an online drive | Run `xchplot2 fill DIR` to rebuild it. To restore your own copy, use `xchplot2 pause DIR --destination DIR --policy-only`, restore the original file, then run `xchplot2 resume DIR --destination DIR`. Other active drives can keep plotting. |

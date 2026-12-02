@@ -402,26 +402,40 @@ interfaces retain the prepared identities. New unseeded jobs get fresh keys.
 
 ### Choosing destinations
 
-For a new job with the built-in settings, each directory passed to `plan` or
-`fill` is one output directory. `fill /mnt/farm` uses the filesystem
-containing `/mnt/farm`. For a saved job, any member directory selects the
-whole job and its recorded destinations.
-
-To use drives mounted below a common root, give `--discover-drives` that root. For
-example, if a drive is mounted at `/mnt/farm/rack/disk-a`, the following
-commands select that mount directory along with the other eligible mounts
-at or below `/mnt/farm`.
+For a fresh ordinary job, pass the parent of your mounted drives. If
+`/mnt/farm/rack/disk-a` is a mount directory, the following commands
+select it along with the other eligible child mounts below `/mnt/farm`.
+The preview names the selected directories. If the parent contains data
+mounts but none is eligible, the command reports the problem. Use
+`--directory-only` to choose the parent itself. A directory with no
+mounted drives below it is a single destination.
 
 ```bash
-xchplot2 plan --discover-drives /mnt/farm
-xchplot2 fill --discover-drives /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
+xchplot2 plan /mnt/farm
+xchplot2 fill /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
 ```
 
 When several destinations are supplied for an ordinary new job, `plan` and
 `fill` can start on drives with room above `--leave-free`. They name each
 skipped full drive. Supply that path alongside a saved member when space
 becomes available to preview adding it. Existing members keep their recorded
-identity and grants. A saved preview retains its reviewed destination list.
+identity and grants. A saved job or preview keeps its reviewed destination
+list when another drive appears under the same parent. Any member directory
+selects the whole saved job.
+
+When a plain `fill PARENT` admits mounted drives, xchplot2 records the parent
+and its job in your account's private state. The parent can be read-only.
+If every original drive is offline or has been replaced, reconnect a member
+and repeat the command. You can include another parent or member of the same
+job to locate the remaining reservations. To choose replacement drives,
+review them with `xchplot2 plan --discover-drives PARENT`, then use
+`xchplot2 fill --discover-drives PARENT` with your intended plotting settings.
+To plot at the parent itself, preview it with `xchplot2 plan --directory-only PARENT`.
+When the account cannot save the first selection, supply the individual mount
+directories with `--directory-only`. An interrupted first fill can resume from
+a member's saved policy. If no member policy was published, reconnect the
+complete original set and retry with the same settings, or review a new set
+with `--discover-drives`. Previews leave the saved selection untouched.
 
 A feasible farming layout can still project zero plot members at the available
 capacity. The preview identifies that case. Actual compressed sizes determine
@@ -429,7 +443,8 @@ how many members a capacity fill can publish.
 
 Discovery reads the operating system's mount list. To write into ordinary
 subdirectories such as `/mnt/farm/rack/disk-a/plots`, pass those exact paths
-to the command or use a path list. You can also set `discover-drives` or
+to the command or use a path list. Entries supplied with `--paths-from` or
+`--paths0-from` always name exact directories. You can also set `discover-drives` or
 `paths-from` in the `[fill]` section of your
 [configuration file](#configuration-and-argument-files).
 Bash can expand globs, braces and arrays before running xchplot2.
@@ -527,8 +542,8 @@ read-only mounts. A new `fill` needs a destination selection. On Linux,
 `--discover-drives DIR` includes writable block-backed mounts regardless
 of format and can also select mounted network shares that report capacity.
 On Windows it enumerates fixed and removable volumes mounted within the
-requested directory. You can supply a writable destination directly even
-when it does not appear in automatic discovery.
+requested directory. Use `--directory-only` to choose an exact writable
+directory when its mounted children would otherwise be selected.
 The planner sizes each group to its destination’s file-size limit, including
 when you supply a higher `--group-members` limit. On FAT32 an individual file
 can hold up to 4 GiB minus one byte. Other destinations keep their own limits.
@@ -546,8 +561,8 @@ Use `--paths-from FILE` for one literal path per line, including paths with
 spaces. Blank lines are ignored; paths resolve from the current working
 directory. Use `--paths0-from FILE` for NUL-delimited paths. Either accepts `-`
 to read standard input. Lists do not expand shell expressions or comments.
-An empty explicit list is an error. `--` makes subsequent arguments literal,
-including names beginning with `-` or `@`:
+An empty explicit list is an error. Use `--` before positional directory
+names beginning with `-` or `@`.
 
 ```bash
 xchplot2 plan --paths-from destinations.txt
@@ -706,8 +721,9 @@ All original destinations must be available for expansion. A new revision is
 saved across the members before new plotting starts; interrupted publication
 is completed with ordinary `fill -r`.
 
-You can repeat `--discover-drives DIR` (also called `--mounts-under`) and
-combine the discovered mounts with explicit destinations or `--extend`.
+Use `--discover-drives DIR` (also called `--mounts-under`) to require
+discovery at or below a directory. You can repeat it or combine it with
+explicit destinations or `--extend`.
 Use `-v` to see why a mount was skipped. A selection with no eligible
 destinations is an error.
 
@@ -1581,6 +1597,15 @@ Chia-family configurations. A root names its `config/config.yaml`. The selected
 profile's adapter roots and `--chia-root` are included; otherwise discovery uses
 `CHIA_ROOT` or the normal local Chia root when present. This reads configurations;
 it does not configure services or enroll other machines.
+
+Ordinary `plan` and `fill` use the available directories in those configurations.
+They report configured paths skipped because they are unavailable or excluded.
+Reconnect the original drive and repeat discovery to include it. A directory named
+explicitly must be present for a new job. If one is missing, the diagnostic gives
+a read-only `plan --directory-only` command for the available directories. A saved
+job keeps its existing reservations when a member is offline. Inventory and replot
+need every configured root to account for its farming workload, including roots
+excluded from writing and retirement.
 
 Paths are normalized and deduplicated. `--exclude-destination /keep-a /keep-b`
 accepts several exclusions at once, including descendants and filesystem

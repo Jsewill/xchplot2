@@ -16,6 +16,7 @@ inline unsigned group_option_values(std::string_view option)
     if (option == "--relocate" || option == "--harvester-log") return 2;
     if (option == "--" || !option.starts_with('-') || option == "--resume" || option == "-r" ||
         option == "--no-resume" || option == "--plan-only" || option == "--no-plan-only" ||
+        option == "--directory-only" || option == "--no-directory-only" ||
         option == "--metadata-only" || option == "--no-metadata-only" ||
         option == "--assess-jobs" || option == "--no-assess-jobs" ||
         option == "--inventory" || option == "--no-inventory" ||

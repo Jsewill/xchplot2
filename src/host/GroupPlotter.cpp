@@ -13,6 +13,7 @@
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupComputeSettings.hpp"
 #include "host/GroupFarmState.hpp"
+#include "host/GroupFarmParent.hpp"
 #include "host/GroupFarmMembership.hpp"
 #include "host/GroupFarmPreview.hpp"
 #include "host/GroupFarmUpdate.hpp"
@@ -7762,7 +7763,7 @@ struct FillPerformance
                 if (published_modes == (1u << i)) save(forecast.policies[i]);
     }
 };
-std::string farming_next_command(std::vector<std::string> const& arguments);
+using group_grow::farming_next_command;
 std::string missing_farming_output_action(std::string const& directory, bool rebuilding = false)
 {
     auto action = rebuilding ? "This fill will rebuild the missing groups from their saved identities." :
@@ -9406,7 +9407,7 @@ group_grow::FarmingScratchPolicy farming_scratch_arguments(Arguments& args, grou
             unavailable(path, "farming scratch directory is unavailable: ");
             continue;
         }
-        path = fs::canonical(path);
+        path = file_io::canonical_path(path);
         auto const identity = group_grow::farming_directory_identity(path);
         if (selected)
         {
@@ -9469,7 +9470,7 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         old = file_io::resolved_path(old);
         if (old != old.root_path() && old.filename().empty()) old = old.parent_path();
         bool const reserved = group_grow::farming_metadata_namespace(replacement);
-        replacement = fs::canonical(replacement);
+        replacement = file_io::canonical_path(replacement);
         if (reserved) reserved_requested.insert(replacement);
         require(!fs::exists(old) || fs::equivalent(old, replacement), "old destination is still present; take it offline before relocating its job");
         auto metadata = std::make_shared<group_grow::FarmingMetadataDirectory>(replacement, std::nullopt, true, old);
@@ -9800,6 +9801,10 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
             if (saved.version >= 8 && saved.capacity_fill) job.policy_changed = true;
         }
         rebind_farming_directories(job, requested);
+        // Discovery cannot remove a member's saved reservation. Its native
+        // availability is reported with the rest of the saved job below.
+        for (auto const& directory : saved.directories)
+            args.skipped_destinations.erase(file_io::native_path(directory.directory));
         group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
         if (!exclusions.empty()) for (size_t i = 0; i < job.directories.size(); ++i)
         {
@@ -9827,7 +9832,13 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
                 [&](auto const& directory) { return file_io::native_path(directory.directory) == path; })) continue;
             bool const old_location = std::any_of(args.relocations.begin(), args.relocations.end(),
                 [&](auto const& relocation) { return relocation.first == path; });
-            if (old_location || skip_full(path)) continue;
+            if (old_location) continue;
+            if (args.implicit_mount_destinations.contains(path))
+            {
+                args.skipped_destinations.emplace(path, "outside the saved job. To add this drive, supply its directory explicitly alongside a saved member");
+                continue;
+            }
+            if (skip_full(path)) continue;
             require(args.extend || args.update || args.plan_only || automatic,
                 "destination is not in the saved job; preview with plan, then add it with fill --extend: " + file_io::path_text(path));
             require(saved.fixed_extent, "reference farming jobs cannot add destinations; start a managed fill job");
@@ -10391,7 +10402,7 @@ void settle_farming_membership(Arguments const& args, FarmingJob const& job, Far
     run.all_replicas = farming_members_available(run.state, run.available);
 }
 std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys const* keys, FarmingJob const& job,
-    std::vector<std::unique_ptr<DirectoryLock>>& held_locks)
+    std::vector<std::unique_ptr<DirectoryLock>>& held_locks, group_grow::FarmingParentBindings* parents = nullptr)
 {
     auto run = std::make_unique<FarmingRun>();
     group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
@@ -10437,13 +10448,29 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         if (present)
         {
             identities[i] = job.native_identity(directories[i]);
+            if (auto mount = args.implicit_mount_destinations.find(directories[i]); mount != args.implicit_mount_destinations.end())
+                require(mount->second == identities[i], "mounted destination changed after discovery: " + file_io::path_text(directories[i]) +
+                    ". Reconnect the selected drive and retry, or preview the current drives with plan");
             if (i < previous && !job.relocated.contains(i) &&
                 identities[i] != job.saved->directories[i].directory_identity) present = false;
         }
         if (!present)
         {
-            require(i < previous, "new destination must be an existing directory: " + file_io::path_text(directories[i]) +
-                ". Check that the intended drive is mounted before selecting or creating a plot directory on it");
+            if (i >= previous)
+            {
+                std::string message = "new destination must be an existing directory: " + file_io::path_text(directories[i]) +
+                    ". Mount the intended drive at its original path before retrying.";
+                std::vector<std::string> preview{"xchplot2", "plan", "--directory-only", "--"};
+                for (size_t lane = 0; lane < directories.size(); ++lane)
+                {
+                    auto const& path = directories[lane];
+                    if (!fs::is_directory(path, error) || (lane < previous &&
+                        job.native_identity(path) != job.saved->directories[lane].directory_identity)) continue;
+                    preview.push_back(file_io::path_text(path));
+                }
+                if (preview.size() > 4) message += " To preview just the available directories, run " + farming_next_command(preview);
+                throw std::runtime_error(message);
+            }
             identities[i] = job.saved->directories[i].directory_identity;
             if (group_grow::farming_member(job.saved->directories[i])) missing.push_back(directories[i]);
         }
@@ -11068,6 +11095,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
     if (!args.plan_only && run->feasible())
     {
         job.check();
+        if (parents) parents->stage(run->state);
         std::string digest;
         std::unique_ptr<group_grow::FarmingUpdateMailbox> relocation_mailbox;
         std::vector<group_grow::farm::inventory_detail::Handle> binding_locks;
@@ -11294,6 +11322,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             require(plan_charges[i] <= run->state.manifest_reserved_bytes, "farming job exceeds its metadata reservation");
             run->metadata = sum(run->metadata, product(uint64_t(plan.st_size), 4));
         }
+        if (parents) parents->publish();
     }
     else
     {
@@ -11351,10 +11380,10 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
     return run;
 }
 std::unique_ptr<FarmingRun> farming_run(Arguments const& args, Keys const* keys, FarmingJob const& job,
-    std::vector<std::unique_ptr<DirectoryLock>> held_locks = {})
+    std::vector<std::unique_ptr<DirectoryLock>> held_locks = {}, group_grow::FarmingParentBindings* parents = nullptr)
 {
-    auto run = prepare_farming_run(args, keys, job, held_locks);
-    if (!run) run = prepare_farming_run(args, keys, job, held_locks);
+    auto run = prepare_farming_run(args, keys, job, held_locks, parents);
+    if (!run) run = prepare_farming_run(args, keys, job, held_locks, parents);
     return run;
 }
 void save_farming_export(fs::path const& path, std::string const& contents)
@@ -14288,7 +14317,7 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
             std::error_code error; bool const present = fs::is_directory(path, error);
             require(!error || error == std::errc::no_such_file_or_directory,
                 "cannot inspect joint farming destination: " + saved.directory);
-            if (present) path = fs::canonical(path);
+            if (present) path = file_io::canonical_path(path);
             for (auto const& previous : lanes)
             {
                 auto const& before = result.sources[previous.job].saved.preview.state.directories[previous.directory];
@@ -14419,29 +14448,6 @@ int print_farming_joint_assessment(Arguments const& args)
     }
     std::cout << "]}\n";
     return assessment.feasible ? 0 : 2;
-}
-std::string farming_next_command(std::vector<std::string> const& arguments)
-{
-    std::string result;
-#ifdef _WIN32
-    result = "& ";
-#endif
-    for (auto const& argument : arguments)
-    {
-        if (!result.empty() && result.back() != ' ') result += ' ';
-        result += '\'';
-        for (char c : argument)
-        {
-#ifdef _WIN32
-            if (c == '\'') result += '\'';
-#else
-            if (c == '\'') result += "'\\'";
-#endif
-            result += c;
-        }
-        result += '\'';
-    }
-    return result;
 }
 fs::path farming_recovery_source(Arguments const& args, FarmingJob const& job)
 {
@@ -15970,6 +15976,20 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     for (auto const& [path, available] : args.full_destinations)
         if (args.dashboard_job) args.dashboard_job->decision("Skipped " + file_io::path_text(path),
             farming_size(available) + " available. This drive has no room above --leave-free.");
+    auto show_skipped = [&](auto&& show)
+    {
+        if (args.verbose || args.skipped_destinations.size() <= 8)
+        {
+            for (auto const& [path, reason] : args.skipped_destinations) show("Skipped " + file_io::path_text(path), reason);
+            return;
+        }
+        std::map<std::string, size_t> counts;
+        for (auto const& entry : args.skipped_destinations) ++counts[entry.second];
+        for (auto const& [reason, count] : counts)
+            show("Skipped " + std::to_string(count) + (count == 1 ? " destination" : " destinations"),
+                reason + ". Use --verbose to list their paths");
+    };
+    if (args.dashboard_job) show_skipped([&](auto label, auto reason) { args.dashboard_job->decision(std::move(label), std::move(reason)); });
     if (!scratch_notice.empty() && args.dashboard_job)
         args.dashboard_job->decision("Saved scratch unavailable",scratch_notice);
     // A capacity fill may probe beyond its size forecast. A zero-member
@@ -16023,6 +16043,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         for (auto const& [path, available] : args.full_destinations)
             frame.add(Frame::resources,"Skipped " + file_io::path_text(path),
                 farming_size(available) + " available. Free space above --leave-free to use this drive.");
+        show_skipped([&](auto label, auto reason) { frame.add(Frame::resources, std::move(label), std::move(reason)); });
         if (!construction_error.empty())
         {
             frame.add(Frame::overview,run.construction_blocked() ? "Construction is blocked" : "Local CPU construction exceeds the available RAM",construction_error);
@@ -16068,6 +16089,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         for (auto const& [path, bytes] : args.full_destinations)
             out << "Skipped " << file_io::path_text(path) << " (" << farming_size(bytes) << " available, "
                 << farming_size(args.headroom) << " reserved by --leave-free). To include it later, free space and supply it to plan again.\n";
+        show_skipped([&](auto const& label, auto const& reason) { out << label << ": " << reason << '\n'; });
         if (!scratch_notice.empty()) out << scratch_notice << '\n';
         if (empty_forecast) out << capacity_next << '\n';
         if (!construction_error.empty()) out << construction_error << ". " << run.construction_ram->next() << '\n';
@@ -16224,6 +16246,12 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         if (i) std::cout << ',';
         std::cout << "{\"directory\":" << json_string(file_io::path_text(path))
             << ",\"available_bytes\":" << available << ",\"leave_free_bytes\":" << args.headroom << '}';
+    }
+    std::cout << "],\"skipped_destinations\":[";
+    for (auto at = args.skipped_destinations.begin(); at != args.skipped_destinations.end(); ++at)
+    {
+        if (at != args.skipped_destinations.begin()) std::cout << ',';
+        std::cout << "{\"directory\":" << json_string(file_io::path_text(at->first)) << ",\"reason\":" << json_string(at->second) << '}';
     }
     std::cout << "],\"model\":" << json_string(group_grow::farming_state_model(run.state))
         << ",\"required_destinations\":" << group_grow::farming_member_count(run.state)
@@ -25515,17 +25543,25 @@ std::vector<fs::path> farming_runtime_bindings(group_grow::FarmingState const& s
         if (cancelled && cancelled()) return result;
         std::error_code error;
         if (!fs::is_directory(root, error)) continue;
-        auto const scope = fs::canonical(root, error); if (error) continue;
+        auto const scope = group_grow::farming_mount_path(fs::canonical(root, error)); if (error) continue;
         group_grow::FarmingDestinationDiscovery found;
         try { found = discover ? discover(scope) : group_grow::farming_destination_discovery(scope); }
         catch (std::runtime_error const&) { continue; } // A disconnected scope is retried by the next observation.
         for (auto const& candidate : found.selected)
         {
             if (cancelled && cancelled()) return result;
-            auto const path = fs::canonical(candidate, error);
-            if (error || !group_grow::farming_mount_within(path, scope)) continue;
-            std::string identity;
-            try { identity = group_grow::farming_directory_identity(path); }
+            fs::path path; std::string identity;
+            try
+            {
+                path = file_io::canonical_path(candidate);
+                // A Windows mounted folder can resolve to a different drive.
+                // Accept that alias only with its scoped OS discovery identity.
+                auto const named = found.identities.find(candidate);
+                if (!group_grow::farming_mount_within(path, scope) &&
+                    (!group_grow::farming_mount_within(candidate, scope) || named == found.identities.end())) continue;
+                identity = group_grow::farming_directory_identity(path);
+                if (named != found.identities.end() && named->second != identity) continue;
+            }
             catch (std::runtime_error const&) { continue; } // The mount may disappear after enumeration.
             for (size_t lane = 0; lane < state.directories.size(); ++lane)
                 if (missing[lane] && identity == state.directories[lane].directory_identity)
@@ -25730,7 +25766,7 @@ std::unique_ptr<FarmingRun> farming_guided_plan(Arguments& args, FarmingJob& job
     run->review = std::move(review);
     return run;
 }
-int run_farming(Arguments args)
+int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_mounts = {})
 {
     auto const cancelled = args.cancelled;
     bool use_selected_compute = false, try_other_compute = false;
@@ -25771,7 +25807,9 @@ int run_farming(Arguments args)
         }
     }
 #endif
+    auto const parent_roots = args.positional_mount_roots, explicit_scopes = args.mounts_under;
     auto discovery_scopes = args.mounts_under;
+    discovery_scopes.insert(discovery_scopes.end(), args.positional_mount_roots.begin(), args.positional_mount_roots.end());
     for (auto& root : discovery_scopes) root = file_io::resolved_path(root);
     bool const control_command = !args.farm_action.empty();
     bool const start_control = (args.farm_action == "resume" || args.farm_action == "retire") && !args.policy_only;
@@ -25791,6 +25829,11 @@ int run_farming(Arguments args)
     FarmingJob job;
     try { job = farming_arguments(args, revise_scratch); }
     catch (group_grow::LegacyFarmingPlanBuildError const&) { return print_legacy_farming_plan(std::move(args)); }
+    std::optional<group_grow::FarmingParentBindings> parent_bindings;
+    if (args.command == "fill" && !args.plan_only && !args.replot && args.from_plan.empty() &&
+        (!parent_roots.empty() || !explicit_scopes.empty()))
+        parent_bindings.emplace(parent_roots, explicit_scopes, args.max_ram, job.saved ? std::string_view(job.saved->job_id) : std::string_view{},
+            args.implicit_mount_destinations, explicit_mounts);
     std::map<fs::path, std::set<fs::path>> reader_destinations;
     if (!args.harvester_logs.empty())
     {
@@ -25853,7 +25896,7 @@ int run_farming(Arguments args)
         require(manifest != job.copies.end(), "saved farming revision has no available copy");
         resume(*job.saved, manifest->path);
         auto recovery_job = reload(*job.saved, job.directories); Keys keys(args);
-        auto recovered = farming_run(args, &keys, recovery_job);
+        auto recovered = farming_run(args, &keys, recovery_job, {}, parent_bindings ? &*parent_bindings : nullptr);
         require(recovered->feasible(), "saved farming revision cannot be recovered under its harvester limits");
         recovered.reset(); args = std::move(intended); job = reload(*job.saved, job.directories);
     }
@@ -26003,7 +26046,7 @@ int run_farming(Arguments args)
         try
         {
             farm = args.upgrade_job || !args.farming_alternative.empty() ? farming_guided_plan(args, job, std::move(held_locks)) :
-                farming_run(args, keys ? &*keys : nullptr, job, std::move(held_locks));
+                farming_run(args, keys ? &*keys : nullptr, job, std::move(held_locks), parent_bindings ? &*parent_bindings : nullptr);
             if (renewing_grants && !update && !farm->feasible())
             {
                 // Renewal is optional capacity admission. An infeasible
@@ -26633,19 +26676,147 @@ int start_replot(Arguments args, ReplotInputs inputs)
     return execute_replot(args, std::move(inputs));
 }
 #endif
-void discover_farm_destinations(Arguments& args)
+// A positional directory may be a saved member, an ordinary destination,
+// or a container of mounted drives. File lists and reviewed inputs are exact.
+void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::string>& explicit_mounts)
+{
+    using namespace group_grow;
+    if (args.directory_only || args.positional_destination_indices.empty() || args.target.empty() ||
+        (args.command != "plan" && args.command != "fill") || !args.from_plan.empty() || !args.manifest.empty() ||
+        args.inventory || args.replot || args.replot_status || args.metadata_only || args.assess_jobs || args.calibrate ||
+        args.extend || args.update || !args.relocations.empty() || args.cancel_update || args.upgrade_job ||
+        !args.farming_alternative.empty()) return;
+
+    std::vector<fs::path> inputs{args.target};
+    inputs.insert(inputs.end(), args.destinations.begin(), args.destinations.end());
+    FarmingPathExclusions const exclusions(args.excluded_destinations);
+    std::vector<fs::path> roots;
+    std::vector<fs::path> parent(inputs.size());
+    for (auto index : args.positional_destination_indices)
+    {
+        auto const& input = inputs.at(index);
+        std::error_code error;
+        if (!fs::is_directory(input, error) || farming_metadata_namespace(input) || exclusions.contains(input)) continue;
+        parent[index] = farming_mount_path(file_io::resolved_path(input));
+        roots.push_back(parent[index]);
+    }
+    if (roots.empty()) return;
+    std::sort(roots.begin(), roots.end());
+    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+    auto const mounted = farming_destination_discovery(roots, true);
+    std::vector<fs::path> alternatives;
+    for (auto const& path : mounted.selected)
+        if (!exclusions.contains(path)) alternatives.push_back(path);
+    for (auto const& path : inputs)
+    {
+        std::error_code error;
+        if (fs::is_directory(path, error) && !exclusions.contains(path)) alternatives.push_back(path);
+    }
+    std::set<fs::path> expanded, chosen;
+    for (auto const& root : roots)
+    {
+        auto below = [&](fs::path const& path) { return farming_mount_below(path, root); };
+        std::vector<fs::path> children;
+        bool has_mounts = false;
+        for (auto const& mount : mounted.selected) if (below(mount))
+        {
+            has_mounts = true;
+            if (!exclusions.contains(mount)) children.push_back(mount);
+        }
+        auto const remembered = remembered_farming_parent(root, children, args.max_ram, alternatives);
+        if (!remembered)
+        {
+            if (!has_mounts && std::none_of(mounted.skipped.begin(), mounted.skipped.end(),
+                [&](auto const& skip) { return below(skip.first); })) continue;
+            if (FarmingMetadataDirectory(root).recorded) continue;
+        }
+        expanded.insert(root);
+        for (auto const& [path, reason] : mounted.skipped)
+            if (below(path) && !exclusions.contains(path)) args.skipped_destinations.emplace(path, reason);
+        if (remembered)
+        {
+            chosen.insert(remembered->begin(), remembered->end());
+            for (auto const& path : children)
+                if (std::find(remembered->begin(), remembered->end(), path) == remembered->end())
+                    args.skipped_destinations.emplace(path, "outside the saved job. Supply this drive explicitly alongside a saved member to review adding it");
+        }
+        else chosen.insert(children.begin(), children.end());
+        require(chosen.size() <= 1024, "too many eligible mounted drives; select a narrower parent directory");
+        if (remembered || !children.empty()) args.positional_mount_roots.push_back(root);
+    }
+    if (expanded.empty()) return;
+    std::vector<fs::path> selected;
+    std::set<fs::path> exact;
+    for (size_t i = 0; i < inputs.size(); ++i) if (!expanded.contains(parent[i]))
+    {
+        selected.push_back(inputs[i]);
+        exact.insert(file_io::resolved_path(inputs[i]));
+    }
+    for (auto const& path : chosen)
+    {
+        args.skipped_destinations.erase(path);
+        auto const resolved = file_io::resolved_path(path);
+        auto const at = mounted.identities.find(path);
+        if (!exact.insert(resolved).second)
+        {
+            if (at != mounted.identities.end()) explicit_mounts.emplace(path, at->second);
+            continue;
+        }
+        if (at != mounted.identities.end())
+        {
+            args.implicit_mount_destinations.emplace(path, at->second);
+            if (resolved != path) args.implicit_mount_destinations.emplace(resolved, at->second);
+        }
+        selected.push_back(resolved);
+        require(selected.size() <= 1024, "too many destinations; select a narrower parent directory");
+    }
+    if (selected.empty() && args.mounts_under.empty() && args.farm_configs.empty() && !args.discover_farm)
+    {
+        auto const root = file_io::path_text(*expanded.begin());
+        std::string message = "no eligible mounted drives beneath " + root +
+            ". Check mounts, permissions and exclusions, then repeat the command. To target the parent itself, preview it with " +
+            farming_next_command({"xchplot2", "plan", "--directory-only", "--", root});
+        for (auto const& [path, reason] : args.skipped_destinations)
+            message += "\n  " + file_io::path_text(path) + ": " + reason;
+        throw std::runtime_error(message);
+    }
+    args.target = selected.empty() ? fs::path{} : selected.front();
+    args.destinations.assign(selected.empty() ? selected.end() : std::next(selected.begin()), selected.end());
+}
+
+void discover_farm_destinations(Arguments& args, std::map<fs::path, std::string>& explicit_mounts)
 {
     using namespace group_grow;
     bool const configured = args.discover_farm || !args.farm_configs.empty() ||
         (args.replot && args.replot_inventory.empty() && !args.discover_farm_set);
-    if (!configured && args.mounts_under.empty() && args.excluded_destinations.empty()) return;
+    if (!configured && args.mounts_under.empty() && args.excluded_destinations.empty() && args.positional_mount_roots.empty()) return;
     std::vector<fs::path> roots;
     std::set<std::string> identities;
-    auto add = [&](fs::path const& input)
+    bool const inventory_scope = args.inventory || args.replot;
+    FarmingPathExclusions const exclusions(args.excluded_destinations);
+    auto add = [&](fs::path const& input, bool from_config = false)
     {
         check_cancel(args); auto const path = file_io::resolved_path(input);
-        require(fs::is_directory(path), "farm directory is unavailable: " + file_io::path_text(input));
-        if (!identities.insert(farming_directory_identity(path)).second) return;
+        bool const excluded = !inventory_scope && exclusions.contains(input);
+        std::error_code error;
+        bool const present = !excluded && fs::is_directory(path, error);
+        if (excluded || (from_config && !inventory_scope && !present))
+        {
+            if (from_config)
+            {
+                args.skipped_destinations.emplace(path, excluded ? "excluded by --exclude-destination" :
+                    "configured plot directory is unavailable. Check its path, permissions and original mount, then repeat discovery");
+                args.skipped_farm_config_paths.insert(path);
+                require(args.skipped_farm_config_paths.size() <= 1024, "too many farm directories; select a narrower discovery scope");
+            }
+            return;
+        }
+        if (present)
+        {
+            if (!identities.insert(farming_directory_identity(path)).second) return;
+        }
+        else require(!inventory_scope, "farm directory is unavailable: " + file_io::path_text(input) +
+            ". Reconnect the original drive so the complete farm workload can be inventoried");
         require(roots.size() < 1024, "too many farm directories; select a narrower discovery scope"); roots.push_back(path);
     };
     if (!args.target.empty()) add(args.target);
@@ -26674,7 +26845,7 @@ void discover_farm_destinations(Arguments& args)
             auto const memory = std::min<uint64_t>(args.max_ram / 16, 16 * mib);
             auto const text = profile_detail::read_text(input, std::min<uint64_t>(memory / 4, mib));
             auto const dirs = farm::adapter_detail::RetirementConfigReader(text, memory).read(false);
-            for (auto const& directory : dirs.directories) add(profile_detail::chia_root(file_io::native_path(directory)));
+            for (auto const& directory : dirs.directories) add(profile_detail::chia_root(file_io::native_path(directory)), true);
         }
     }
     for (auto const& root : args.mounts_under)
@@ -26682,11 +26853,18 @@ void discover_farm_destinations(Arguments& args)
         auto const found = farming_destination_discovery(root);
         if (args.verbose) for (auto const& [path, reason] : found.skipped)
             std::cerr << "[fill] skipped " << file_io::path_text(path) << ": " << reason << '\n';
-        for (auto const& path : found.selected) add(path);
+        for (auto const& path : found.selected)
+        {
+            add(path);
+            if (!inventory_scope && args.command == "fill" && !args.plan_only && !exclusions.contains(path))
+                explicit_mounts.emplace(path, found.identities.at(path));
+        }
     }
-    args.inventory_roots = roots;
-    FarmingPathExclusions const exclusions(args.excluded_destinations);
-    std::erase_if(roots, [&](auto const& path) { return exclusions.contains(path); });
+    if (inventory_scope)
+    {
+        args.inventory_roots = roots;
+        std::erase_if(roots, [&](auto const& path) { return exclusions.contains(path); });
+    }
     if (std::erase_if(args.temporary, [&](auto const& path) { return exclusions.contains(path); }) && args.temporary.empty())
         args.destination_temp_set = true; // An explicitly empty selection must survive saved-policy restoration.
     if (roots.empty() && !(args.inventory && !args.inventory_roots.empty()))
@@ -26698,13 +26876,61 @@ void discover_farm_destinations(Arguments& args)
                 inspect.insert(inspect.end(), {"--discover-drives", file_io::path_text(scope)});
             throw std::runtime_error("no eligible drives found. Check that the intended drives are mounted. "
                 "To inspect the selection, run " + farming_next_command(inspect) +
-                ". For a plot directory on an existing mount, use xchplot2 plan DIR directly");
+                ". To preview a specific plot directory, use xchplot2 plan --directory-only DIR");
         }
-        throw std::runtime_error("no eligible farm directories. Check --exclude-destination and the plot paths in "
-            "your selected farm configuration, or supply a mounted destination directory directly");
+        std::string message = "no eligible farm directories. Check --exclude-destination and the plot paths in "
+            "your selected farm configuration, or use xchplot2 plan --directory-only DIR with an existing plot directory";
+        for (auto const& [path, reason] : args.skipped_destinations)
+            message += "\n  " + file_io::path_text(path) + ": " + reason;
+        throw std::runtime_error(message);
     }
     args.target = roots.empty() ? fs::path{} : roots.front();
     args.destinations.assign(roots.empty() ? roots.end() : std::next(roots.begin()), roots.end());
+}
+void require_external_replot_review(Arguments const& args, group_grow::FarmingMetadataDirectory const& metadata)
+{
+    using namespace group_grow;
+    for (auto const* name : {"grow-replot.plan.next", "grow-replot.plan"})
+    {
+        auto const path = metadata.path / name;
+        if (!farm_metadata_detail::present(path)) continue;
+        auto const directory = file_io::path_text(metadata.root);
+        std::string help = "A saved migration journal is present at " + directory +
+            ". Use the original saved review with xchplot2 status --from-plan REVIEW to inspect its recovery";
+        try
+        {
+            auto const file = read_farming_state(path, args.max_ram / 4);
+            auto const state = parse_replot_journal(file.body, args.max_ram / 4);
+            auto const identity = metadata.directory_identity();
+            require(std::any_of(state.farm.directories.begin(), state.farm.directories.end(),
+                [&](auto const& drive) { return drive.directory_identity == identity; }),
+                "the migration journal belongs to a different native destination. Restore the original drive");
+            if (!state.authority_directory.empty())
+            {
+                auto const controller = replot_authority_directory(state.review_digest);
+                require(file_io::path_text(controller) == state.authority_directory && fs::is_directory(controller) &&
+                    farming_directory_identity(controller) == state.authority_identity && state.authority_host == profile_detail::host_name() &&
+                    state.authority_user == replot_authority_user(), "restore the original account's migration controller");
+                auto inspect = args;
+                inspect.max_ram -= args.max_ram / 4;
+                inspect.from_plan = FarmingMetadataDirectory(controller).path / "grow-replot.review";
+                auto const review = load_replot_review(inspect);
+                require(review.digest == state.review_digest && review.review.farm.job_id == state.farm.job_id,
+                    "the controller review does not match this destination's journal");
+                auto const saved = file_io::path_text(inspect.from_plan);
+                help = "This destination has a reviewed migration at " + directory + ". Inspect it with " +
+                    farming_next_command({"xchplot2", "status", "--from-plan", saved});
+                auto const current = load_replot_journals(review.review, review.digest, inspect.max_ram - review.memory_bytes, true);
+                if (current.present && current.state.policy_digest == review.policy_digest)
+                    help += ". To resume that reviewed job, run " + farming_next_command({"xchplot2", "fill", "--from-plan", saved});
+                else if (current.present)
+                    help += ". To resume, use xchplot2 fill --from-plan with the saved successor matching active policy " +
+                        current.state.policy_digest;
+            }
+        }
+        catch (std::runtime_error const& error) { help += ". "; help += error.what(); }
+        throw std::runtime_error(help);
+    }
 }
 int run(Arguments const& supplied)
 {
@@ -26713,7 +26939,12 @@ int run(Arguments const& supplied)
     check_cancel(args);
     if (!args.save_plan.empty()) group_grow::require_farming_export_path(args.save_plan);
     if (!args.save_profile.empty()) group_grow::require_farming_export_path(args.save_profile);
-    discover_farm_destinations(args);
+    std::map<fs::path, std::string> explicit_mounts;
+    select_positional_farming_mounts(args, explicit_mounts);
+    discover_farm_destinations(args, explicit_mounts);
+    for (auto const& [path, identity] : args.implicit_mount_destinations)
+        require(group_grow::farming_directory_identity(file_io::resolved_path(path)) == identity, "mounted destination changed during selection: " +
+            file_io::path_text(path) + ". Check the original drive and retry");
     if (!args.farm_action.empty() && !args.manifest.empty() &&
         (args.manifest.filename() == "grow-replot.plan" || args.manifest.filename() == "grow-replot.plan.next"))
     {
@@ -26741,6 +26972,7 @@ int run(Arguments const& supplied)
                 // Let the ordinary job identify its remaining replicas before
                 // inspecting bookkeeping at any further mountpoint.
                 if (fs::exists(metadata.path / "grow-farm.plan") || fs::exists(metadata.path / "grow-farm.plan.next")) break;
+                if (metadata.recorded) require_external_replot_review(args, metadata);
                 continue;
             }
             auto inspect = args; inspect.from_plan = path;
@@ -26766,13 +26998,21 @@ int run(Arguments const& supplied)
             }
             require(!args.extend && !args.update && !args.cancel_update && args.relocations.empty() && !args.allow_missing,
                 "migration jobs resume their saved scope; use a reviewed revalidation to change it");
+            for (auto const& directory : args.skipped_farm_config_paths)
+                require(fs::is_directory(directory), "farm directory is unavailable: " + file_io::path_text(directory) +
+                    ". Reconnect the original drive to check the complete configured farm for this migration");
             if (inspect.deferred_reader_selection) pos2gpu::configure_group_reader_options(inspect, true);
             args = std::move(inspect);
             for (auto const& selected : selectors)
-                require(std::any_of(saved.review.farm.directories.begin(), saved.review.farm.directories.end(), [&](auto const& directory)
-                { return file_io::resolved_path(selected) == file_io::native_path(directory.directory) ||
-                    (fs::is_directory(selected) && group_grow::farming_directory_identity(selected) == directory.directory_identity); }),
-                    "supplied directories do not all belong to the saved migration job");
+            {
+                auto const path = file_io::resolved_path(selected);
+                if (std::any_of(saved.review.farm.directories.begin(), saved.review.farm.directories.end(), [&](auto const& directory)
+                { return path == file_io::native_path(directory.directory) ||
+                    (fs::is_directory(selected) && group_grow::farming_directory_identity(selected) == directory.directory_identity); })) continue;
+                require(args.implicit_mount_destinations.contains(path) && !group_grow::FarmingMetadataDirectory(path).recorded,
+                    "supplied directories do not all belong to the saved migration job. Select one job through a member directory or its saved review: " +
+                    file_io::path_text(path));
+            }
             group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
             for (auto const& directory : saved.review.farm.directories)
                 require(!exclusions.contains(file_io::native_path(directory.directory)),
@@ -26870,7 +27110,7 @@ int run(Arguments const& supplied)
     bool const key_options = args.farmer || args.pool_pk || args.pool_ph || args.pool_address || args.seed;
     require(!key_options || (!args.group && !args.memo && args.fixtures.empty()),
             "key-derived identities cannot be combined with --group-id, --memo or fixtures");
-    if (args.directory_farm) return run_farming(args);
+    if (args.directory_farm) return run_farming(args, explicit_mounts);
     std::optional<Keys> keys;
     if (!args.plan_only && (key_options || args.group_members || !args.destinations.empty())) keys.emplace(args);
     if (!args.destinations.empty()) return multiple_destinations(args, &*keys);

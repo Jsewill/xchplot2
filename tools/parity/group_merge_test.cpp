@@ -6969,7 +6969,9 @@ void farming_preview_handoff(fs::path const& root)
     options.k = 18; options.group_members = 1; options.max_groups = options.max_total_members = 1;
     options.farming_max_eligible_groups = 4; options.max_ram = 512 * mib;
     options.capacity = 64 * mib;
-    options.seed = std::string(64, 'a'); options.farmer = std::string(96, 'b'); options.pool_pk = std::string(96, 'c');
+    options.seed = std::string(64, 'a');
+    options.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
+    options.pool_ph = std::string(64, 'c');
     auto job = farming_arguments(options);
     {
         auto reserved = options; reserved.save_plan = a / "grow-farm.plan";
@@ -7142,7 +7144,7 @@ void farming_preview_handoff(fs::path const& root)
     auto const original = contents(path);
     std::string const encoded(original.begin(), original.end());
     require(encoded.find(*options.seed) == std::string::npos && encoded.find(*options.farmer) == std::string::npos &&
-        encoded.find(*options.pool_pk) == std::string::npos, "saved farming preview leaked supplied identity fields");
+        encoded.find(*options.pool_ph) == std::string::npos, "saved farming preview leaked supplied identity fields");
     auto const saved = load_farming_preview(path, options.max_ram);
     require(saved.preview.state.seed == std::string(64, '0') && saved.preview.state.seed_owner.empty() &&
         saved.preview.state.capacity_fill, "saved preview lost its keyless capacity policy");
@@ -7235,8 +7237,11 @@ void farming_preview_handoff(fs::path const& root)
 
     Arguments executing; executing.command = "fill"; executing.directory_farm = true;
     executing.from_plan = path; executing.max_ram = options.max_ram;
+    // Live fill supplies private identity inputs when applying a public preview.
+    executing.seed = options.seed; executing.farmer = options.farmer; executing.pool_ph = options.pool_ph;
     auto admitted = farming_arguments(executing);
-    auto published = farming_run(executing, nullptr, admitted);
+    Keys owner(executing);
+    auto published = farming_run(executing, &owner, admitted);
     require(published->feasible() && fs::exists(farming_metadata_path(a, "grow-farm.plan", false)) && fs::exists(farming_metadata_path(b, "grow-farm.plan", false)),
         "saved-preview execution did not use ordinary replicated publication");
     published.reset();
@@ -7254,11 +7259,11 @@ void farming_preview_handoff(fs::path const& root)
         explicit_policy.save_plan.clear();
         auto source = farming_arguments(explicit_policy);
         require(explicit_policy.destination_temp == "on", "saved job discarded an explicit scratch policy");
-        bool rejected = false;
+        std::string refusal;
         try { (void)farming_run(explicit_policy, nullptr, source); }
-        catch (std::runtime_error const& error)
-        { rejected = std::string(error.what()).find("temporary scratch was not authorized") != std::string::npos; }
-        require(rejected, "explicit scratch bypassed the saved job's existing update requirement");
+        catch (std::runtime_error const& error) { refusal = error.what(); }
+        require(refusal.find("temporary scratch was not authorized") != std::string::npos,
+            "expected the saved-job scratch policy refusal, got: " + refusal);
     }
     auto source_run = farming_run(source_options, nullptr, source_job);
     save_farming_review(source_options, source_job, *source_run);
@@ -8567,11 +8572,16 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
     std::istringstream mounts("1 0 8:1 / /mnt/farm rw - ext4 /dev/a rw\n"
         "2 1 8:2 / /mnt/farm/rack/deep\\040disk rw,nosuid - xfs /dev/b rw\n"
         "3 1 8:3 / /mnt/farm/read-only ro - ext4 /dev/c ro\n");
-    auto const paths = farming_mount_paths(mounts);
+    std::vector<std::pair<fs::path, std::string>> skipped_mounts;
+    auto const paths = farming_mount_paths(mounts, &skipped_mounts);
     require(paths == std::vector<fs::path>{"/mnt/farm", "/mnt/farm/rack/deep disk"} &&
         farming_mount_within(paths[0], "/mnt/farm") && farming_mount_within(paths[1], "/mnt/farm") &&
         !farming_mount_within("/mnt/farm-other/disk", "/mnt/farm") && !farming_mount_within("/mnt", "/mnt/farm"),
         "mount selection lost escaped or nested paths, or crossed a directory boundary");
+    require(!farming_mount_below(paths[0], "/mnt/farm") && farming_mount_below(paths[1], "/mnt/farm") &&
+        !farming_mount_below("/mnt/farm-other/disk", "/mnt/farm") && skipped_mounts.size() == 1 &&
+        skipped_mounts[0].first == "/mnt/farm/read-only" && skipped_mounts[0].second == "read-only mount",
+        "positional discovery lost a skipped drive or treated the parent as its own descendant");
 
     auto const directory = root / "evolving-farm", added = root / "evolving-added";
     fs::create_directory(directory); fs::create_directory(added);

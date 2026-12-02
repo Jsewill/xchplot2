@@ -93,7 +93,8 @@ struct RootHandle
         auto normalized = input;
         if (!input.native().starts_with(L"\\\\?\\")) normalized.make_preferred();
         auto const& name = normalized.native();
-        if (auto const root_length = pos2gpu::windows_share_root_length(name)) {
+        auto const root_length = std::max(pos2gpu::windows_share_root_length(name), pos2gpu::windows_volume_root_length(name));
+        if (root_length) {
             auto const share = fs::path(name.substr(0, root_length));
             auto current = share;
             ancestors.push_back(windows_open(current, true));

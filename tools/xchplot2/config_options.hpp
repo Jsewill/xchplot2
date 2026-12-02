@@ -76,7 +76,7 @@ constexpr Rule rules[] = {
     {"auto-spill cpu shard-plot pipeline-plot", plots, Value::flag},
     {"testnet", "plot bench test", Value::flag}, {"gpu-all profile raw", "test", Value::flag},
     {"full", "verify", Value::flag}, {"keep compute-only", "bench", Value::flag},
-    {"replot discover-farm extend update allow-missing plan-only", farm, Value::flag},
+    {"replot discover-farm directory-only extend update allow-missing plan-only", farm, Value::flag},
     {"metadata-only assess-jobs inventory calibrate revalidate upgrade-job", "plan", Value::flag},
     {"cancel-update", "fill", Value::flag}, {"policy-only", farm_control, Value::flag},
     {"status watch inspect live", "plan fill status", Value::flag},

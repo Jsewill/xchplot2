@@ -60,6 +60,20 @@ inline size_t windows_share_root_length(std::wstring_view path)
     return share == path.npos ? path.size() : share + 1;
 }
 
+inline size_t windows_volume_root_length(std::wstring_view path)
+{
+    constexpr std::wstring_view prefix = LR"(\\?\Volume{)";
+    constexpr size_t length = prefix.size() + 36 + 2;
+    if (!path.starts_with(prefix) || path.size() < length || path.substr(length - 2, 2) != L"}\\") return 0;
+    auto const guid = path.substr(prefix.size(), 36);
+    for (size_t i = 0; i < guid.size(); ++i)
+    {
+        bool const dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? guid[i] != L'-' : std::wstring_view(L"0123456789abcdefABCDEF").find(guid[i]) == guid.npos) return 0;
+    }
+    return length;
+}
+
 inline std::filesystem::path full_windows_path(std::filesystem::path const& path)
 {
     auto const& name = path.native();
@@ -101,10 +115,32 @@ inline std::filesystem::path windows_dos_path(std::filesystem::path const& path)
     return path;
 }
 
+// Without a drive letter, Windows can return a mounted folder as the final
+// DOS name. Its last component is a reparse point. Use the mounted volume's
+// native root for no-follow opens, including for descendants and future files.
+inline std::filesystem::path windows_folder_volume_path(std::filesystem::path const& canonical)
+{
+    auto const dos = windows_dos_path(canonical);
+    auto const& name = dos.native();
+    if (name.size() <= 3 || name[1] != L':' || name[2] != L'\\') return canonical;
+    std::wstring volume(32768, L'\0');
+    if (!::GetVolumePathNameW(private_storage_path(canonical).c_str(), volume.data(), DWORD(volume.size()))) return canonical;
+    auto const mount = windows_dos_path(std::filesystem::path(volume.c_str())).native();
+    if (mount.size() <= 3 || mount.back() != L'\\') return canonical;
+    auto const width = mount.size() - 1;
+    if (name.size() < width || (name.size() > width && name[width] != L'\\') ||
+        ::CompareStringOrdinal(name.c_str(), int(width), mount.c_str(), int(width), TRUE) != CSTR_EQUAL) return canonical;
+    wchar_t guid[64]{};
+    if (!::GetVolumeNameForVolumeMountPointW(volume.c_str(), guid, DWORD(std::size(guid)))) return canonical;
+    std::filesystem::path target(guid);
+    if (name.size() > mount.size()) target /= name.substr(mount.size());
+    return target;
+}
+
 inline std::filesystem::path weakly_canonical_storage_path(std::filesystem::path const& normalized)
 {
     if (!windows_namespace_path(private_storage_path(normalized)))
-        return std::filesystem::weakly_canonical(normalized);
+        return windows_folder_volume_path(std::filesystem::weakly_canonical(normalized));
     // MinGW's weakly_canonical can pass an absent verbatim path to canonical.
     // Resolve its deepest existing ancestor through the native handle, then
     // append the missing components without interpreting the device prefix.
@@ -116,14 +152,15 @@ inline std::filesystem::path weakly_canonical_storage_path(std::filesystem::path
         if (file != INVALID_HANDLE_VALUE) {
             struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } close{file};
             std::wstring name(32768, L'\0');
-            auto const size = ::GetFinalPathNameByHandleW(file, name.data(), DWORD(name.size()), VOLUME_NAME_DOS);
+            auto const volume = windows_volume_root_length(normalized.native()) ? VOLUME_NAME_GUID : VOLUME_NAME_DOS;
+            auto const size = ::GetFinalPathNameByHandleW(file, name.data(), DWORD(name.size()), volume);
             if (!size || size >= name.size()) throw std::filesystem::filesystem_error("resolve storage path", existing,
                 {int(size ? ERROR_FILENAME_EXCED_RANGE : ::GetLastError()), std::system_category()});
             name.resize(size);
             std::filesystem::path result(name);
             if (!normalized.native().starts_with(L"\\\\?\\")) result = windows_dos_path(result);
             for (auto i = missing.rbegin(); i != missing.rend(); ++i) result /= *i;
-            return result;
+            return windows_folder_volume_path(result);
         }
         auto const error = ::GetLastError();
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)

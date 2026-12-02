@@ -1949,7 +1949,74 @@ def check_missing_sealed_groups(run, verify, root):
     print("PASS missing group recovery, foreign and damaged output refusal, held restoration and independent healthy-drive work", flush=True)
 
 
+def check_configured_destinations(run, root):
+    area = root / "configured farm discovery"
+    area.mkdir()
+    healthy, absent = area / "operator's healthy drive", area / "absent drive"
+    healthy.mkdir()
+    config = area / "config.yaml"
+    def configure(paths):
+        config.write_text("harvester:\n  plot_directories:\n" + "".join(
+            "    - " + json.dumps(str(path), ensure_ascii=False) + "\n" for path in paths), encoding="utf-8")
+
+    runtime = ["--devices", "cpu", "--compute", "off", "-M", "512M", "--workers", 1]
+    limits = ["-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+              "--capacity-bytes", "32M", "--leave-free", 0]
+    configured = ["--farm-config", config, *runtime]
+    unchanged = snapshot(healthy)
+    configure([absent, healthy, absent])
+    for extra, reason in (([], "unavailable"), (["--exclude-destination", absent], "excluded")):
+        preview = json.loads(run("plan", *configured, *limits, *extra, "--json").stdout)
+        assert [d["directory"] for d in preview["destinations"]] == [str(healthy)]
+        skipped, = preview["skipped_destinations"]
+        assert skipped["directory"] == str(absent) and reason in skipped["reason"]
+    human = run("plan", *configured, *limits).stdout
+    assert "Skipped " + str(absent) in human and "unavailable" in human
+    for command in ("plan", "fill"):
+        for selection in ((healthy, absent), (absent, "--farm-config", config)):
+            refused = run(command, *selection, *limits, *runtime, "-f", FARMER, "--pool-ph", POOL, code=2)
+            assert str(absent) in refused.stderr and "original path" in refused.stderr
+            if os.name != "nt":
+                next_plan = shlex.split(refused.stderr.split("To preview just the available directories, run ", 1)[1])
+                assert next_plan == ["xchplot2", "plan", "--directory-only", "--", str(healthy)]
+                assert json.loads(run("plan", *limits, *runtime, "--json", *next_plan[2:]).stdout)["required_destinations"] == 1
+    for selection in (["--inventory"], ["--replot", "--exclude-destination", absent]):
+        refused = run("plan", *selection, "--farm-config", config, "--json", code=2)
+        assert str(absent) in refused.stderr and "complete farm workload" in refused.stderr
+    configure([absent])
+    refused = run("plan", *configured, *limits, "--json", code=2)
+    assert "no eligible farm directories" in refused.stderr and str(absent) in refused.stderr
+    assert not absent.exists() and snapshot(healthy) == unchanged
+
+    fresh = area / "available configured destination"
+    fresh.mkdir()
+    configure([absent, fresh])
+    completed = run("fill", *configured, *limits, "-f", FARMER, "--pool-ph", POOL, "-S", SEED)
+    assert "Skipped " + str(absent) in completed.stderr and not absent.exists()
+    plot, = fresh.glob("*.gplot")
+    assert header(plot)[3] == 1
+
+    absent.mkdir()
+    configure([absent, healthy])
+    run("fill", healthy, absent, *runtime, *limits, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="initialized", code=86)
+    parked = area / "disconnected saved member"
+    absent.rename(parked)
+    try:
+        saved = private_record(healthy, "grow-farm.plan").read_bytes()
+        plan = json.loads(run("plan", *configured, "--json", code=2).stdout)
+        assert plan["required_destinations"] == 2 and not plan["skipped_destinations"]
+        assert {d["directory"]: d["available"] for d in plan["destinations"]} == {str(healthy): True, str(absent): False}
+        refused = run("fill", *configured, "--exclude-destination", absent, code=2)
+        assert "excluded destination belongs to the saved farming job" in refused.stderr and str(absent) in refused.stderr
+        assert private_record(healthy, "grow-farm.plan").read_bytes() == saved and not absent.exists()
+    finally:
+        parked.rename(absent)
+    print("PASS configured drive discovery, explicit recovery choices and retained offline reservations", flush=True)
+
+
 def check_farm(run, command, verify, root):
+    check_configured_destinations(run, root)
     check_missing_sealed_groups(run, verify, root)
     check_farm_guided_plans(run, command, verify, root)
     check_farm_membership_lifecycle(run, command, verify, root)
@@ -3608,9 +3675,15 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
 
 def check_replot_offline_source(run, review, source_root, destination):
     parked = source_root.with_name("offline reviewed source")
+    config = parked.with_name("partially available farm.yaml")
+    config.write_text("harvester:\n  plot_directories:\n" + "".join(
+        "    - " + json.dumps(str(path), ensure_ascii=False) + "\n" for path in (destination, source_root)), encoding="utf-8")
     before = snapshot(destination)
     source_root.rename(parked)
     try:
+        refused = run("plan", "--farm-config", config, "--exclude-destination", source_root, code=2)
+        assert str(source_root) in refused.stderr and "complete configured farm" in refused.stderr
+        assert snapshot(destination) == before and not source_root.exists()
         for substituted in (False, True):
             if substituted:
                 source_root.mkdir()
@@ -3697,9 +3770,317 @@ def check_replot_confirmation_wait(run, process, review):
         assert result["active_published"] and not result["active_ready_history"] and result["completed_retirements"] == 0
 
 
+def check_external_review_entry(run, root, destination, review):
+    original = json.loads(run("status", "--from-plan", review, "--json").stdout)
+    initial = snapshot(destination, observations=False)
+    for operation in ("plan", "fill", "status"):
+        refused = run(operation, destination, code=2)
+        assert "This destination has a reviewed migration" in refused.stderr and "--from-plan" in refused.stderr
+        if operation == "plan" and os.name != "nt":
+            shown = shlex.split(refused.stderr.split("Inspect it with ", 1)[1].split(". To resume", 1)[0])
+            assert shown[:3] == ["xchplot2", "status", "--from-plan"] and Path(shown[3]).is_file()
+            actual = json.loads(run(*shown[1:], "--json").stdout)
+            assert actual["origin_review_digest"] == original["origin_review_digest"] and actual["journal_revision"] == original["journal_revision"]
+    assert snapshot(destination, observations=False) == initial
+    copied = root / "copied active migration journal"
+    (copied / ".xchplot2").mkdir(parents=True, mode=0o700)
+    shutil.copy2(private_record(destination, "grow-replot.plan"), private_record(copied, "grow-replot.plan"))
+    refusal = run("plan", copied, code=2)
+    assert "different native destination" in refusal.stderr and "Inspect it with" not in refusal.stderr
+
+
+def check_parent_publication(run, area, limits, keys, bind, unmount):
+    for point in ("farm-parent-selection-staged", "farm-plan-published"):
+        parent = area / point
+        scopes = [parent / "first parent", parent / "second parent"] if point == "farm-parent-selection-staged" else [parent]
+        slots = [scopes[0] / "left", scopes[-1] / "right"]
+        drives = [area / (point + " backing " + name) for name in ("A", "B")]
+        state = area / (point + " account")
+        account = {"XDG_STATE_HOME": str(state)}
+        for slot, drive in zip(slots, drives):
+            slot.mkdir(parents=True)
+            drive.mkdir()
+            bind(drive, slot)
+        run("fill", *scopes, *limits, *keys, code=86, environment={**account, "XCHPLOT2_GROW_FAILPOINT": point})
+        pending = list((state / "xchplot2" / "farm-parents").glob("*/selection.next"))
+        assert len(pending) == len(scopes) and all(not path.with_name("selection").exists() for path in pending)
+        assert all(not list(drive.glob("*.gplot")) for drive in drives)
+        if point == "farm-parent-selection-staged":
+            assert all(not list((drive / ".xchplot2").glob("grow-farm.plan*")) for drive in drives)
+        else:
+            assert any(private_record(drive, "grow-farm.plan").is_file() for drive in drives)
+        for slot in slots:
+            unmount(slot)
+        before = {path: path.read_bytes() for path in pending}
+        unavailable = run("fill", *scopes, *limits, *keys, code=2, environment=account)
+        assert "interrupted" in unavailable.stderr and "--discover-drives" in unavailable.stderr
+        assert "--directory-only" in unavailable.stderr and not list(parent.glob("*.gplot"))
+        assert all(not list(slot.iterdir()) for slot in slots) and {p: p.read_bytes() for p in pending} == before
+        bind(drives[0], slots[0])
+        if point == "farm-parent-selection-staged":
+            # One unclaimed original must never become a new, smaller job.
+            partial = run("plan", *scopes, *limits, "--json", code=2, environment=account)
+            assert "interrupted" in partial.stderr and {p: p.read_bytes() for p in pending} == before
+        bind(drives[1], slots[1])
+        run("fill", *scopes, *limits, *keys, "--quiet", environment=account)
+        assert all(p.with_name("selection").is_file() and not p.exists() for p in pending)
+        assert all(len(list(drive.glob("*.gplot"))) == 1 for drive in drives)
+        for slot in slots:
+            unmount(slot)
+
+    # An existing lock file remains writable on its own bind mount. The
+    # surrounding private directory cannot publish a new selection on disk.
+    parent = area / "account publication failure"
+    slot, drive = parent / "selected drive", area / "publication failure backing"
+    slot.mkdir(parents=True)
+    drive.mkdir()
+    bind(drive, slot)
+    state = area / "publication failure account"
+    record = state / "xchplot2" / "farm-parents" / hashlib.sha256(os.fsencode(parent)).hexdigest()
+    for entry in (state, state / "xchplot2", record.parent, record):
+        entry.mkdir(mode=0o700)
+    original_lock, visible_lock = area / "writable selection lock", record / "lock"
+    original_lock.touch(mode=0o600)
+    visible_lock.touch(mode=0o600)
+    bind(record, record, readonly=True)
+    bind(original_lock, visible_lock)
+    failed = run("fill", parent, *limits, *keys, code=2, environment={"XDG_STATE_HOME": str(state)})
+    assert "Cannot save the mounted-drive selection" in failed.stderr and str(slot) in failed.stderr
+    assert "--directory-only" in failed.stderr and not list((drive / ".xchplot2").glob("grow-farm.plan*"))
+    assert not list(drive.glob("*.gplot")) and not list(parent.glob("*.gplot"))
+    unmount(visible_lock)
+    unmount(record)
+    unmount(slot)
+
+
+def check_saved_parent_selection(run, area, limits, keys):
+    left, right = area / "registered parent", area / "second registered parent"
+    first, second = left / "first mounted drive", right / "second mounted drive"
+    returned = left / "return slot"
+    disk_a, disk_b, replacement = [area / ("registered backing " + name) for name in ("A", "B", "replacement")]
+    state, readonly_state = area / "selection account", area / "read-only account"
+    for path in (first, second, returned, disk_a, disk_b, replacement, readonly_state):
+        path.mkdir(parents=True)
+    account = {"XDG_STATE_HOME": str(state)}
+    records = state / "xchplot2" / "farm-parents"
+    mounted = []
+
+    def bind(source, target, readonly=False):
+        subprocess.run(["mount", "--bind", source, target], check=True)
+        mounted.append(target)
+        if readonly:
+            subprocess.run(["mount", "-o", "remount,bind,ro", target], check=True)
+
+    def unmount(path):
+        subprocess.run(["umount", path], check=True)
+        mounted.remove(path)
+
+    def original_unavailable(parent, directory):
+        for operation, extra in (("plan", []), ("fill", keys)):
+            refused = run(operation, parent, *limits, *extra, code=2, environment=account)
+            assert str(directory) in refused.stderr and "No original mounted member" in refused.stderr
+            assert "--discover-drives" in refused.stderr and "--directory-only" in refused.stderr
+
+    try:
+        bind(left, left, readonly=True)
+        bind(readonly_state, readonly_state, readonly=True)
+        bind(disk_a, first)
+        bind(disk_b, second)
+        run("plan", left, right, *limits, "--json", environment=account)
+        run("fill", left, right, *limits, "--plan-only", "--json", environment=account)
+        assert not records.exists()
+        blocked = run("fill", left, *limits, *keys, code=2, environment={"XDG_STATE_HOME": str(readonly_state)})
+        assert "private account state" in blocked.stderr and "--directory-only" in blocked.stderr
+        assert not list(first.iterdir())
+        # The first mount is also an explicitly named destination.
+        run("fill", left, right, first, *limits, *keys, "--quiet", environment=account)
+        selections = sorted(records.glob("*/selection"))
+        assert len(selections) == 2 and all(record.stat().st_mode & 0o077 == 0 for record in selections)
+        previous = {record: record.read_bytes() for record in selections}
+        assert all(SEED.encode() not in data for data in previous.values())
+
+        # With both original mounts absent, neither the read-only parent nor
+        # the writable, empty mountpoint becomes a fresh destination.
+        unmount(first)
+        unmount(second)
+        original_unavailable(left, first)
+        original_unavailable(right, second)
+        assert not list(first.iterdir()) and not list(second.iterdir())
+        literal = json.loads(run("plan", "--directory-only", right, *limits, "--json", environment=account).stdout)
+        assert {Path(row["directory"]) for row in literal["destinations"]} == {right}
+
+        # A full authentic farm plan on a physically different directory
+        # cannot supply the missing native member. An explicitly supplied
+        # second parent can still supply a genuine member of the same job.
+        private = replacement / ".xchplot2"
+        private.mkdir(mode=0o700)
+        copied = private / "grow-farm.plan"
+        shutil.copy2(private_record(disk_a, "grow-farm.plan"), copied)
+        bind(replacement, first)
+        untouched = snapshot(replacement)
+        original_unavailable(left, first)
+        bind(disk_b, second)
+        restored = json.loads(run("plan", left, right, "--resume", "--compute", "off", "--json",
+                                  code=2, environment=account).stdout)
+        assert {Path(row["directory"]): row["available"] for row in restored["destinations"]} == {first: False, second: True}
+        assert snapshot(replacement) == untouched and {p: p.read_bytes() for p in selections} == previous
+        unmount(second)
+        unmount(first)
+        bind(disk_a, first)
+        bind(disk_b, second)
+        restored = json.loads(run("plan", left, right, "--resume", "--compute", "off", "--json", environment=account).stdout)
+        assert all(row["available"] for row in restored["destinations"]) and restored["required_destinations"] == 2
+        # The peer can identify a genuine remounted member even after loss of
+        # that drive's local policy copy. Preview leaves the missing copy absent.
+        unmount(first)
+        local = private_record(disk_a, "grow-farm.plan")
+        parked = area / "original member policy copy"
+        local.rename(parked)
+        bind(disk_a, returned)
+        try:
+            recovered = json.loads(run("plan", left, right, "--resume", "--compute", "off", "--json", environment=account).stdout)
+            assert recovered["required_destinations"] == 2 and all(d["available"] for d in recovered["destinations"])
+            assert not local.exists() and not list(first.iterdir())
+            run("fill", left, right, "--resume", "--compute", "off", "--quiet", environment=account)
+            assert local.is_file() and len(list(returned.glob("*.gplot"))) == 1
+        finally:
+            unmount(returned)
+            if not local.exists():
+                parked.rename(local)
+        copied.unlink()
+        private.rmdir()
+        bind(replacement, first)
+        run("plan", "--discover-drives", left, *limits, "--json", environment=account)
+        assert {p: p.read_bytes() for p in selections} == previous and not list(replacement.iterdir())
+        run("fill", "--discover-drives", left, *limits, *keys[:-1], "31" * 32, "--quiet", environment=account)
+        current = {p: p.read_bytes() for p in selections}
+        assert sum(data != previous[p] for p, data in current.items()) == 1 and len(list(first.glob("*.gplot"))) == 1
+        refreshed = json.loads(run("plan", left, "--resume", "--compute", "off", "--json", environment=account).stdout)
+        assert {Path(row["directory"]) for row in refreshed["destinations"]} == {first}
+        assert not list(left.glob("*.gplot")) and not list(right.glob("*.gplot"))
+        output, = first.glob("*.gplot")
+        proof = run("verify", output, "--full", "--trials", 100, environment=account)
+        count = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
+        assert count and int(count[1]) > 0
+
+        # A different already-initialized disk mounted over the original parent
+        # cannot impersonate an intentionally created job at that parent itself.
+        unmount(second)
+        bind(replacement, right)
+        original_unavailable(right, second)
+        unmount(right)
+        run("fill", "--directory-only", right, *limits, *keys[:-1], "32" * 32, "--quiet", environment=account)
+        exact = json.loads(run("plan", right, "--resume", "--compute", "off", "--json", environment=account).stdout)
+        assert {Path(row["directory"]) for row in exact["destinations"]} == {right}
+        saved_plot = digest(output)
+        run("retire", first, "--destination", first, "--quiet", environment=account)
+        historical = json.loads(run("plan", left, "--resume", "--compute", "off", "--json", environment=account).stdout)
+        assert historical["required_destinations"] == 0 and historical["destinations"][0]["membership"] == "detached"
+        assert digest(output) == saved_plot and len(list(first.glob("*.gplot"))) == 1
+        check_parent_publication(run, area, limits, keys, bind, unmount)
+    finally:
+        while mounted:
+            unmount(mounted[-1])
+
+
+def check_positional_mounts(binary, directory):
+    # The caller owns a private mount namespace. Bind distinct disk-backed
+    # directories so mount eligibility and saved identities use the real OS.
+    def run(operation, *args, code=0, environment=None):
+        result = subprocess.run(replot_command(binary, operation, *args), capture_output=True, text=True, timeout=60,
+                                env={**os.environ, **(environment or {})})
+        assert result.returncode == code, (operation, args, result.stdout, result.stderr)
+        return result
+
+    area = directory / "positional mounts"
+    parent = area / "farm"
+    plain = parent / "ordinary plots"
+    first, second = parent / "rack" / "drive A", parent / "drive B"
+    offline = area / "ineligible parent"
+    locked = offline / "read-only drive"
+    for path in (plain, first, second, locked):
+        path.mkdir(parents=True)
+    mounted = []
+
+    def bind(target, readonly=False):
+        backing = area / ("backing-" + str(len(mounted)))
+        backing.mkdir()
+        subprocess.run(["mount", "--bind", backing, target], check=True)
+        mounted.append(target)
+        if readonly:
+            subprocess.run(["mount", "-o", "remount,bind,ro", target], check=True)
+
+    limits = ["--compute", "off", "--backend", "cpu", "-k", 18, "-M", "512M", "-j", 1,
+              "--max-total-members", 1, "--capacity-bytes", "128M", "--leave-free", 0]
+    keys = ["-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
+
+    def selected(*args):
+        preview = run("plan", *args, *limits, "--quiet", "--json")
+        assert not preview.stderr, preview.stderr
+        result = json.loads(preview.stdout)
+        assert result["feasible"], result
+        return {Path(row["directory"]) for row in result["destinations"]}
+
+    try:
+        bind(first)
+        bind(second)
+        bind(locked, readonly=True)
+        assert selected(parent) == {first, second}
+        preview = json.loads(run("fill", parent, *limits, "--plan-only", "--json").stdout)
+        assert {Path(row["directory"]) for row in preview["destinations"]} == {first, second}
+        assert selected(plain) == {plain} and selected("--directory-only", parent) == {parent}
+        for option, separator in (("--paths-from", b"\n"), ("--paths0-from", b"\0")):
+            listing = area / option[2:]
+            listing.write_bytes(os.fsencode(parent) + separator)
+            assert selected(option, listing) == {parent}
+        for operation, extra in (("plan", []), ("fill", keys)):
+            failure = run(operation, offline, *limits, *extra, "--verbose", code=2)
+            message = failure.stdout + failure.stderr
+            assert str(locked) in message and "read-only" in message.lower(), message
+            assert list(offline.iterdir()) == [locked]
+
+        # A saved job can be reached through its parent after a new drive
+        # appears. Resuming must preserve its original member set.
+        filled = run("fill", parent, *limits, *keys)
+        assert all(str(drive) in filled.stderr for drive in (first, second)), filled.stderr
+        assert all(len(list(drive.glob("*.gplot"))) == 1 for drive in (first, second))
+        added = parent / "new drive"
+        added.mkdir()
+        bind(added)
+        resumed = json.loads(run("plan", parent, "--resume", "--compute", "off", "--json").stdout)
+        assert {Path(row["directory"]) for row in resumed["destinations"]} == {first, second}
+        assert not list(added.iterdir()) and not list(parent.glob("*.gplot"))
+
+        # A direct member predating its child mount remains directly resumable.
+        original = area / "saved parent"
+        original.mkdir()
+        quiet = run("fill", original, *limits, *keys, "--quiet")
+        assert not quiet.stderr, quiet.stderr
+        later = original / "later drive"
+        later.mkdir()
+        bind(later)
+        old = json.loads(run("plan", original, "--resume", "--compute", "off", "--json").stdout)
+        assert {Path(row["directory"]) for row in old["destinations"]} == {original} and not list(later.iterdir())
+
+        # A remembered parent selects its original job even if a second job
+        # appears. Without an association the operator must choose the job.
+        run("fill", "--directory-only", added, *limits, *keys[:-1], "31" * 32, "--quiet")
+        prior = [snapshot(drive) for drive in (first, second, added)]
+        old = json.loads(run("plan", parent, "--resume", "--compute", "off", "--json").stdout)
+        assert {Path(row["directory"]) for row in old["destinations"]} == {first, second}
+        ambiguous = run("fill", parent, "--resume", "--compute", "off", "--quiet", code=2,
+                        environment={"XDG_STATE_HOME": str(area / "unbound account")})
+        assert "job" in ambiguous.stderr.lower() and [snapshot(drive) for drive in (first, second, added)] == prior
+    finally:
+        for path in reversed(mounted):
+            subprocess.run(["umount", path], check=True)
+    check_saved_parent_selection(run, area, limits, keys)
+
+
 def check_mount_boundaries(binary, directory, options):
     # Called in a private Linux mount namespace. The reviewed source and all
     # mountpoints belong to this test's temporary fixture.
+    check_positional_mounts(binary, directory)
     def run(*args, code=0):
         result = subprocess.run(replot_command(binary, "plan", *args, "--json"),
                                 capture_output=True, text=True, timeout=180)
@@ -4842,6 +5223,7 @@ def check_replot(binary, root, reference=None):
             assert "reserved .xchplot2" in refused.stdout + refused.stderr
             assert migration_snapshot() == guarded, "ordinary fill, plot or raw batch changed reserved migration bookkeeping"
     run(*execute, point="replot-replacement-published", code=86)
+    check_external_review_entry(run, directory, farm, review_file)
     replacement_hash = digest(final)
     if sync_probe:
         for parent, operation in ((staged.parent, "migration staging directory"), (farm, "migration publication directory")):
@@ -4952,6 +5334,9 @@ def check_replot(binary, root, reference=None):
     execute = ["fill", "--from-plan", successor_file, "--harvester", updated_file, *adapter, *options]
     run(*execute, point="replot-policy-durable", code=86)
     activated = migration_snapshot()
+    guidance = run("plan", farm, code=2)
+    assert "saved successor matching active policy " + successor["successor_digest"] in guidance.stderr
+    assert "To resume that reviewed job" not in guidance.stderr and migration_snapshot() == activated
     run("fill", "--from-plan", review_file, *options, code=2)
     assert migration_snapshot() == activated, "original review dropped an active successor policy"
     active_status = json.loads(run("plan", "--status", "--from-plan", successor_file, "--json").stdout)

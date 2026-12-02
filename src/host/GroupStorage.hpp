@@ -759,15 +759,21 @@ struct FarmingDestinationDiscovery
 {
     std::vector<std::filesystem::path> selected;
     std::vector<std::pair<std::filesystem::path, std::string>> skipped;
+    std::map<std::filesystem::path, std::string> identities;
 };
 
 inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& mounts,
-    std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr)
+    std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr,
+    std::map<std::filesystem::path, std::set<uint64_t>>* writable_mounts = nullptr)
 {
     std::vector<std::filesystem::path> paths;
-    visit_farming_mounts(mounts, [&](auto, auto, auto const&, auto const&, auto path, auto const& options)
+    visit_farming_mounts(mounts, [&](auto id, auto, auto const&, auto const&, auto path, auto const& options)
     {
-        if (options == "rw" || options.starts_with("rw,")) paths.push_back(std::move(path));
+        if (options == "rw" || options.starts_with("rw,"))
+        {
+            if (writable_mounts) (*writable_mounts)[path].insert(id);
+            paths.push_back(std::move(path));
+        }
         else if (skipped) skipped->emplace_back(std::move(path), "read-only mount");
     });
     return paths;
@@ -876,35 +882,60 @@ public:
     }
 };
 
-inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem::path const& under = {})
+// Mount tables name visible paths. Trim the trailing separator used by Windows
+// volume enumeration so the root of a mounted folder compares as itself.
+inline std::filesystem::path farming_mount_path(std::filesystem::path path)
+{
+#ifdef _WIN32
+    // Mount Manager lists visible drive letters and mounted folders. The
+    // no-follow I/O path for a folder-only volume can instead use its GUID.
+    if (pos2gpu::windows_volume_root_length(path.native()))
+    {
+        std::error_code error;
+        auto visible = std::filesystem::canonical(path, error);
+        if (!error) path = std::move(visible);
+    }
+#endif
+    path = path.lexically_normal();
+    if (path.has_relative_path() && path.filename().empty()) path = path.parent_path();
+    return path;
+}
+
+inline bool farming_mount_below(std::filesystem::path const& mount, std::filesystem::path const& root)
+{
+    return farming_mount_within(mount, root) && !farming_mount_within(root, mount);
+}
+
+inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::filesystem::path const> scopes,
+    bool descendants_only)
 {
     namespace fs = std::filesystem;
     FarmingDestinationDiscovery result;
     auto& candidates = result.selected;
-    std::optional<fs::path> scope;
-    if (!under.empty())
-    {
-        require(fs::is_directory(under), "--discover-drives requires an existing directory: " + file_io::path_text(under));
-        scope = fs::canonical(under).lexically_normal();
-    }
+    bool const scoped = !scopes.empty();
     auto selected = [&](fs::path const& path) -> std::optional<fs::path>
     {
+        auto const visible = farming_mount_path(path);
+        if (scoped && std::none_of(scopes.begin(), scopes.end(), [&](auto const& root) {
+            return descendants_only ? farming_mount_below(visible, root) : farming_mount_within(visible, root);
+        })) return {};
         std::error_code error;
-        auto const canonical = fs::canonical(path, error);
+        (void)fs::canonical(visible, error);
         if (error)
         {
-            if (!scope || farming_mount_within(path.lexically_normal(), *scope))
-                result.skipped.emplace_back(path, "cannot resolve mount path: " + error.message());
+            result.skipped.emplace_back(visible, "cannot resolve mount path: " + error.message());
             return {};
         }
-        if (scope && !farming_mount_within(canonical, *scope)) return {};
-        return canonical;
+        // A Windows folder mount can resolve to a different drive letter. Keep
+        // its name under the requested parent; the native identity deduplicates it.
+        return visible;
     };
 #ifdef __linux__
     std::ifstream mounts("/proc/self/mountinfo");
     require(mounts.is_open(), "cannot open mounted filesystem list");
     std::vector<std::pair<fs::path, std::string>> skipped;
-    auto const paths = farming_mount_paths(mounts, &skipped);
+    std::map<fs::path, std::set<uint64_t>> writable_mounts;
+    auto const paths = farming_mount_paths(mounts, &skipped, descendants_only ? &writable_mounts : nullptr);
     for (auto const& [path, reason] : skipped)
     {
         if (auto const canonical = selected(path)) result.skipped.emplace_back(*canonical, reason);
@@ -914,7 +945,7 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
         auto const canonical = selected(path); if (!canonical) continue;
         auto skip = [&](std::string reason) { result.skipped.emplace_back(*canonical, std::move(reason)); };
         auto const decoded = file_io::path_text(*canonical);
-        if (!scope && (decoded == "/" || decoded == "/home" || decoded == "/usr" || decoded == "/var" ||
+        if (!scoped && (decoded == "/" || decoded == "/home" || decoded == "/usr" || decoded == "/var" ||
             decoded == "/boot" || decoded.starts_with("/boot/") || decoded == "/efi"))
         { skip("system storage omitted from automatic suggestions"); continue; }
         struct statfs filesystem{};
@@ -933,7 +964,7 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
         bool const local = type == EXT4_SUPER_MAGIC || type == XFS_SUPER_MAGIC || type == BTRFS_SUPER_MAGIC ||
             type == ntfs_magic || type == zfs_magic || type == F2FS_SUPER_MAGIC ||
             type == MSDOS_SUPER_MAGIC || type == file_io::exfat_magic;
-        if (!block && !local && !(scope && filesystem.f_blocks > 0))
+        if (!block && !local && !(scoped && filesystem.f_blocks > 0))
         { skip("storage backing could not be selected automatically. Specify its directory to use it"); continue; }
         if (::access(path.c_str(), W_OK | X_OK)) { skip("mount directory is not writable and searchable"); continue; }
         candidates.push_back(*canonical);
@@ -942,6 +973,7 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
     std::array<wchar_t, 32768> windows{};
     auto const length = ::GetWindowsDirectoryW(windows.data(), DWORD(windows.size()));
     wchar_t const system = length && length < windows.size() ? wchar_t(std::towupper(windows[0])) : L'C';
+    std::map<fs::path, std::wstring> mounted_volumes;
     std::array<wchar_t, 64> volume{};
     HANDLE const volumes = ::FindFirstVolumeW(volume.data(), DWORD(volume.size()));
     require(volumes != INVALID_HANDLE_VALUE, "cannot list mounted volumes");
@@ -963,17 +995,21 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
             fs::path const mounted(path);
             auto const canonical = selected(mounted); if (!canonical) continue;
             std::string reason;
-            if (!scope && std::towupper(path[0]) == system) reason = "system storage omitted from automatic suggestions";
+            if (!scoped && std::towupper(path[0]) == system) reason = "system storage omitted from automatic suggestions";
             else if (kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE) reason = "unsupported drive type for automatic discovery";
             else if (!inspected) reason = "cannot inspect mounted filesystem";
             else if (flags & FILE_READ_ONLY_VOLUME) reason = "read-only volume";
             if (!reason.empty()) result.skipped.emplace_back(*canonical, std::move(reason));
-            else candidates.push_back(*canonical);
+            else
+            {
+                if (scoped) mounted_volumes.emplace(*canonical, volume.data());
+                candidates.push_back(*canonical);
+            }
         }
     } while (::FindNextVolumeW(volumes, volume.data(), DWORD(volume.size())));
     require(::GetLastError() == ERROR_NO_MORE_FILES, "cannot finish listing mounted volumes");
 #else
-    require(!scope, "--discover-drives requires Linux or Windows mount discovery");
+    require(!scoped || descendants_only, "--discover-drives requires Linux or Windows mount discovery");
 #endif
     std::sort(candidates.begin(), candidates.end());
     candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
@@ -983,8 +1019,33 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
     {
         try
         {
-            auto const [previous, inserted] = identities.emplace(farming_directory_identity(path), path);
-            if (inserted) return false;
+            auto const identity = farming_directory_identity(file_io::resolved_path(path));
+            // The mount may disappear between reading the OS table and
+            // opening it. Never admit the directory exposed underneath.
+#ifdef __linux__
+            if (descendants_only)
+            {
+                farm::inventory_detail::RootHandle current(path);
+                auto const id = farming_mount_id(current.handle.fd);
+                auto const at = writable_mounts.find(path);
+                require(id && at != writable_mounts.end() && at->second.contains(*id),
+                    "mount changed during discovery. Check its original drive and retry");
+            }
+#elif defined(_WIN32)
+            if (scoped)
+            {
+                std::array<wchar_t, 64> current{};
+                auto const point = path / L"";
+                require(::GetVolumeNameForVolumeMountPointW(point.c_str(), current.data(), DWORD(current.size())) &&
+                    mounted_volumes.at(path) == current.data(), "volume changed during discovery. Check its original drive and retry");
+            }
+#endif
+            auto const [previous, inserted] = identities.emplace(identity, path);
+            if (inserted)
+            {
+                if (scoped) result.identities.emplace(path, identity);
+                return false;
+            }
             result.skipped.emplace_back(path, "same destination as " + file_io::path_text(previous->second));
         }
         catch (std::runtime_error const& error) { result.skipped.emplace_back(path, error.what()); }
@@ -995,11 +1056,19 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
     return result;
 }
 
+inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem::path const& under = {})
+{
+    if (under.empty()) return farming_destination_discovery({}, false);
+    require(std::filesystem::is_directory(under), "--discover-drives requires an existing directory: " + file_io::path_text(under));
+    std::array const scope{farming_mount_path(file_io::resolved_path(under))};
+    return farming_destination_discovery(scope, false);
+}
+
 inline std::vector<std::filesystem::path> farming_destination_candidates(std::filesystem::path const& under = {})
 {
     auto result = farming_destination_discovery(under);
     require(under.empty() || !result.selected.empty(), "no eligible writable data volume is mounted at or below " +
-        file_io::path_text(under) + ". Supply a destination directory directly or use -v for discovery details");
+        file_io::path_text(under) + ". Use --directory-only DIR to target a directory itself or -v for discovery details");
     return std::move(result.selected);
 }
 
