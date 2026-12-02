@@ -6,23 +6,11 @@
 // ~600 ms). Amortising that across a batch of plots removes the gap
 // between device time (~2.75 s) and producer wall time (~5.1 s).
 //
-// Memory layout with aliasing (k=28 worst-case sizes in parens):
-//   d_storage      (~3.3 GB)  — Xs candidates during Xs phase (2.1 GB),
-//                               then 3×uint32[cap] sort keys_out/vals_in/
-//                               vals_out during sorts. The fourth
-//                               (keys_in) slot the sort API would want
-//                               is ALWAYS the SoA match-info stream
-//                               from d_pair_a (d_t1_mi / d_t2_mi), so
-//                               d_storage doesn't allocate for it —
-//                               saves cap·4 B (1,040 MiB at k=28) vs
-//                               the old 4-slot layout.
-//   d_pair_a       — T1/T2 metadata + match info (12 bytes per row), then T3 fragments.
-//   d_pair_b       — Xs sort workspace, then sorted metadata + unsorted T2 x-bits.
-//                    T2 permutes x-bits into the radix sort's unused key column.
-//   d_sort_scratch (~MB)      — Radix sort scratch. After ping-pong refactor:
-//                               CUB DoubleBuffer mode shrinks this from ~2 GB
-//                               to ~MB; SortSycl already ping-pongs over the
-//                               caller's keys_in/keys_out buffers.
+// The pool has seven cap-wide uint32 columns (1,040 MiB each at k=28).
+//   d_storage      — three columns for packed Xs, match keys, xbits or metadata.
+//   d_pair_a       — two columns for unsorted metadata, then T3 fragments.
+//   d_pair_b       — two columns for radix outputs, sorted T1 metadata or final fragments.
+//   d_sort_scratch — reused for radix workspace and match indices.
 //   d_counter      (8 B)      — reused uint64_t count output
 //   h_pinned_t3[N] (~2.2 GB ea) — rotating final-fragments DMA targets.
 //                                 Producer writes plot K into slot K mod N
@@ -69,13 +57,13 @@ struct GpuBufferPool {
     struct Sizing {
         uint64_t total_xs = 0, cap = 0;
         size_t storage_bytes = 0, pair_a_bytes = 0, pair_b_bytes = 0;
-        size_t xs_temp_bytes = 0, sort_scratch_bytes = 0, pinned_bytes = 0;
+        size_t sort_scratch_bytes = 0, pinned_bytes = 0;
         uint64_t device_bytes() const noexcept
         { return storage_bytes + pair_a_bytes + pair_b_bytes + sort_scratch_bytes + sizeof(uint64_t); }
     };
     // Queries backend sort scratch using the current device queue. This may
     // initialize its runtime/context, but allocates no pool or pinned tables.
-    static Sizing sizing(int k, bool testnet = false);
+    static Sizing sizing(int k, bool testnet = false, int strength = 2);
     // Allocates all buffers sized for (k, strength, testnet). Throws
     // InsufficientVramError when the sized pool will not fit in free
     // device VRAM; throws std::runtime_error on any other CUDA
@@ -95,9 +83,8 @@ struct GpuBufferPool {
     uint64_t total_xs           = 0;
     uint64_t cap                = 0;
     size_t   storage_bytes      = 0;
-    size_t   pair_a_bytes       = 0; // T1/T2 metadata and match info
-    size_t   pair_b_bytes       = 0; // max(metadata + x-bits, xs_temp_bytes)
-    size_t   xs_temp_bytes      = 0; // scratch size the Xs phase asks for
+    size_t   pair_a_bytes       = 0;
+    size_t   pair_b_bytes       = 0;
     size_t   sort_scratch_bytes = 0;
     size_t   pinned_bytes       = 0; // per pinned buffer
 
@@ -142,7 +129,7 @@ struct GpuBufferPool {
     // charged to the owning worker without a second free of the same pointer.
     void release_pinned(int idx);
 
-    // Allocate the match columns after Xs generation has been submitted.
+    // Allocate the match columns when T1 needs them.
     // Both operations serialize access to the allocation with pair_a_mu_.
     void* ensure_pair_a();
 

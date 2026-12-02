@@ -27,8 +27,6 @@
 #include "host/VramBudget.hpp"
 #include "host/VramProbe.hpp"  // validate_sysman_reading — Level Zero probe sanity
 
-#include "gpu/XsKernel.cuh"
-
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -103,40 +101,24 @@ inline void* sycl_alloc_host_or_throw(size_t bytes, sycl::queue& q,
 
 } // namespace
 
-GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
+GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
 {
     if (testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (k < 18 || k > 28 || (k & 1)) throw std::invalid_argument("k must be even in [18, 28]");
+    validate_plot_parameters(k, strength);
     sycl::queue& q = sycl_backend::queue();
     Sizing result;
     int const num_section_bits = (k < 28) ? 2 : (k - 26);
     result.total_xs = 1ULL << k;
     result.cap      = max_pairs_per_section(k, num_section_bits) * (1ULL << num_section_bits);
 
-    // Xs candidates and the three sort columns occupy this buffer in turn.
-    // The match-info column in A supplies the sort's input keys.
-    result.storage_bytes = std::max(
-        static_cast<size_t>(result.total_xs) * sizeof(XsCandidateGpu),
-        static_cast<size_t>(result.cap) * 3 * sizeof(uint32_t));
+    // The entire pool has three radix columns and two pairs of metadata columns.
+    result.storage_bytes = size_t(result.cap) * 3 * sizeof(uint32_t);
+    result.pair_a_bytes = result.pair_b_bytes = size_t(result.cap) * sizeof(uint64_t);
 
-    // T1 and T2 each use a 64-bit metadata column and a 32-bit match-info
-    // column in A. T2 writes x-bits beside the sorted T1 metadata in B.
-    // After the radix sort, its unused key column receives the sorted x-bits.
-    result.pair_a_bytes = size_t(result.cap) * (sizeof(uint64_t) + sizeof(uint32_t));
-
-    uint8_t dummy_plot_id[32] = {};
-    // Non-null sentinel tells launch_construct_xs to report the
-    // split-layout size. The sentinel value is read only in sizing
-    // mode (d_temp_storage == nullptr), where only its non-null-ness
-    // matters.
-    void* const xs_split_sentinel = reinterpret_cast<void*>(uintptr_t{1});
-    launch_construct_xs(dummy_plot_id, k, testnet,
-                                   nullptr, nullptr, &result.xs_temp_bytes, q,
-                                   xs_split_sentinel);
-    // B holds the Xs sort workspace first, then one metadata and one x-bit column.
-    result.pair_b_bytes = std::max(result.xs_temp_bytes, result.pair_a_bytes);
-
-    // Query CUB sort scratch sizes (largest across T1/T2/T3 sorts).
+    // Query the actual sort lengths; backends can change algorithms with size.
+    size_t s_xs = 0;
+    launch_sort_pairs_u32_u32(nullptr, s_xs, nullptr, nullptr, nullptr, nullptr,
+                              result.total_xs, 0, k, q);
     size_t s_pairs = 0;
     launch_sort_pairs_u32_u32(
         nullptr, s_pairs,
@@ -148,7 +130,16 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet)
         nullptr, s_keys,
         static_cast<uint64_t*>(nullptr), static_cast<uint64_t*>(nullptr),
         result.cap, 0, 2 * k, q);
-    result.sort_scratch_bytes = std::max(s_pairs, s_keys);
+    result.sort_scratch_bytes = std::max({s_xs, s_pairs, s_keys});
+
+    // All seven columns are live during T2. A small-scratch radix backend
+    // must still cover the match index that previously borrowed two columns.
+    int const bucket_bits = num_section_bits + strength;
+    uint64_t const buckets = uint64_t{1} << bucket_bits;
+    if (match_index_bytes(buckets, 0) > result.sort_scratch_bytes) {
+        int const bits = pooled_match_index_bits(k - bucket_bits, buckets, result.pair_b_bytes);
+        result.sort_scratch_bytes = match_index_bytes(buckets, bits);
+    }
 
     result.pinned_bytes = result.cap * sizeof(uint64_t);
 
@@ -161,14 +152,13 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     validate_plot_parameters(k, strength);
     if (testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
     sycl::queue& q = sycl_backend::queue();
-    auto const sizes = sizing(k, testnet);
+    auto const sizes = sizing(k, testnet, strength);
 
     total_xs = sizes.total_xs;
     cap = sizes.cap;
     storage_bytes = sizes.storage_bytes;
     pair_a_bytes = sizes.pair_a_bytes;
     pair_b_bytes = sizes.pair_b_bytes;
-    xs_temp_bytes = sizes.xs_temp_bytes;
     sort_scratch_bytes = sizes.sort_scratch_bytes;
     pinned_bytes = sizes.pinned_bytes;
     // Check VRAM before attempting allocation so we can give a useful
@@ -229,9 +219,9 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
             dbg_mem.total_bytes/1e9, dbg_mem.free_bytes/1e9);
         std::fprintf(stderr,
             "[pool] sizes: storage=%.2fGB pair_a=%.2fGB pair_b=%.2fGB "
-            "xs_temp(alias→pair_b)=%.2fGB sort_scratch=%.2fGB pinned=%.2fGB\n",
+            "sort_scratch=%.2fGB pinned=%.2fGB\n",
             storage_bytes/1e9, pair_a_bytes/1e9, pair_b_bytes/1e9,
-            xs_temp_bytes/1e9, sort_scratch_bytes/1e9, pinned_bytes/1e9);
+            sort_scratch_bytes/1e9, pinned_bytes/1e9);
     }
 
     // Streaming can recover a refusal during construction. Attribute the
@@ -243,11 +233,8 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     };
     try {
         d_storage      = allocate(storage_bytes,      "d_storage");
-        // d_pair_a is allocated lazily in ensure_pair_a(), called by
-        // run_gpu_pipeline's pool path right after submitting Xs gen
-        // — the malloc_device then overlaps with Xs GPU execution.
-        // Saves ~400-500 ms on first-plot wall vs eager alloc; batch
-        // plots 2+ are unaffected (fast-path pointer lookup).
+        // Xs only uses storage and B. Allocate A for T1 and release it
+        // after the member's output handoff while its writer drains.
         d_pair_b       = allocate(pair_b_bytes,       "d_pair_b");
         d_sort_scratch = allocate(sort_scratch_bytes, "d_sort_scratch");
         d_counter      = static_cast<uint64_t*>(allocate(sizeof(uint64_t), "d_counter"));
@@ -267,7 +254,7 @@ void* GpuBufferPool::ensure_pair_a()
     std::lock_guard<std::mutex> lk(pair_a_mu_);
     if (d_pair_a) return d_pair_a;
     sycl::queue& q = sycl_backend::queue();
-    // Generation is already in flight. A failure here fences its output.
+    // Fence queued errors before reporting an allocation refusal.
     std::string detail;
     try {
         d_pair_a = sycl_backend::malloc_device(pair_a_bytes, q);

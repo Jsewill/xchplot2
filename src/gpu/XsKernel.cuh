@@ -30,11 +30,7 @@ namespace pos2gpu {
 //                    bytes. When non-null, the sort's keys_a slot is placed
 //                    there instead of inside d_temp_storage, and *temp_bytes
 //                    correspondingly shrinks by total*u32 (plus alignment).
-//                    Intended for the pool path, which aliases keys_a into
-//                    d_storage's tail (idle during Xs gen+sort) to drop
-//                    ~1 GiB off the pair_b xs-scratch region at k=28. The
-//                    non-null-ness is the flag in sizing mode (the actual
-//                    pointer is read only when d_temp_storage != nullptr).
+//                    Only its presence matters when querying the required size.
 //
 // Returns cudaSuccess on launch success. The sort is asynchronous on the
 // stream — synchronize before reading d_out on the host.
@@ -61,5 +57,12 @@ void launch_construct_xs_profiled(
     cudaEvent_t after_sort,   // nullable; recorded after sort queued
     sycl::queue& q,
     void* split_keys_a = nullptr);
+
+// The pool already owns the four radix columns and scratch. Packing may
+// overwrite the input columns after the sort has materialized both outputs.
+void launch_construct_xs_columns(
+    uint8_t const* plot_id, int k, XsCandidateGpu* out,
+    uint32_t* keys_in, uint32_t* keys_out, uint32_t* vals_in, uint32_t* vals_out,
+    void* scratch, size_t scratch_bytes, sycl::queue& q);
 
 } // namespace pos2gpu

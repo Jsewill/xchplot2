@@ -542,7 +542,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     };
     if (options.tier == "auto" || options.tier == "pool")
     {
-        auto const sizing = pos2gpu::GpuBufferPool::sizing(k);
+        auto const sizing = pos2gpu::GpuBufferPool::sizing(k, false, strength);
         append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes);
         if (current && !result.empty()) return result;
     }

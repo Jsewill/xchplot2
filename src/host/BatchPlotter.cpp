@@ -2356,8 +2356,7 @@ BatchResult run_batch_slice(PendingPlots entries,
         double const gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
         std::fprintf(stderr,
             "%s pool: storage=%.2f GiB pair_a=%.2f GiB pair_b=%.2f GiB "
-            "sort_scratch=%.2f GiB %s=%dx%.2f GiB "
-            "(Xs scratch aliased in pair_b)\n",
+            "sort_scratch=%.2f GiB %s=%dx%.2f GiB\n",
             log_prefix.c_str(),
             pool_ptr->storage_bytes * gib,
             pool_ptr->pair_a_bytes  * gib,
@@ -3585,7 +3584,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                     throw std::runtime_error("no dedicated-memory measurement for --check-vram on");
             }
             auto const requested = requested_streaming_tier(opts, id);
-            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k).device_bytes();
+            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k, false, strength).device_bytes();
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
             auto const chosen = requested ? *requested : pool_fits ? StreamingTier::Plain :
                 automatic_streaming_tier(k, strength, mem.free_bytes);

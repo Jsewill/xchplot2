@@ -1,11 +1,13 @@
 // Machine-readable CI inventory and k=28 budgets from the production backend.
 #include "host/GpuBufferPool.hpp"
+#include "host/PoolSizing.hpp"
 #include "gpu/SyclDeviceList.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 int main(int argc, char** argv)
 {
@@ -35,6 +37,21 @@ int main(int argc, char** argv)
         if (!free_bytes || !devices.front().vram_bytes)
             throw std::runtime_error("GPU memory inventory is empty");
         if (group_pool) {
+            // These are sizing queries. Exercise both the compact table budget
+            // and the coarse-index floor without allocating a commercial plot.
+            for (auto const [k, strength] : {std::pair{18, 15}, std::pair{28, 6}, std::pair{28, 17}}) {
+                auto const shape = pos2gpu::GpuBufferPool::sizing(k, false, strength);
+                auto const column = shape.cap * sizeof(uint32_t);
+                auto const buckets = uint64_t{1} << (2 + strength);
+                if (shape.cap < shape.total_xs || shape.cap % 2 != 0 ||
+                    shape.storage_bytes != 3 * column || shape.pair_a_bytes != 2 * column ||
+                    shape.pair_b_bytes != 2 * column ||
+                    shape.sort_scratch_bytes < pos2gpu::match_index_bytes(buckets, 0))
+                    throw std::runtime_error("Invalid pooled workspace for k=" + std::to_string(k) +
+                                             " strength=" + std::to_string(strength));
+                std::fprintf(stderr, "pool_k%ds%d_bytes=%zu scratch_bytes=%zu\n", k, strength,
+                            size_t(shape.device_bytes()), shape.sort_scratch_bytes);
+            }
             auto const pool = pos2gpu::GpuBufferPool::sizing(18);
             std::printf("pool_bytes=%llu free_bytes=%zu host_available_bytes=%llu\n",
                         static_cast<unsigned long long>(pool.device_bytes()), free_bytes,

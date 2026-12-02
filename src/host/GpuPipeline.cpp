@@ -432,64 +432,30 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         return unsigned((n + kThreads - 1) / kThreads);
     };
 
-    // B is Xs workspace until T1 consumes the sorted candidates. T2 then
-    // reads the T1 metadata at its start and writes x-bits immediately after it.
-    auto* d_xs = static_cast<XsCandidateGpu*>(pool.d_storage);
-    auto* d_t1_meta_sorted = static_cast<uint64_t*>(pool.d_pair_b);
-    auto* d_t2_meta_sorted = d_t1_meta_sorted;
-    auto* d_t2_xbits = reinterpret_cast<uint32_t*>(d_t1_meta_sorted + cap);
-    auto* d_frags_out = d_t2_meta_sorted;
+    auto* storage = static_cast<uint32_t*>(pool.d_storage);
+    auto* pair_b = static_cast<uint32_t*>(pool.d_pair_b);
+    auto* d_xs = reinterpret_cast<XsCandidateGpu*>(storage);
+    auto* d_t1_meta_sorted = reinterpret_cast<uint64_t*>(pair_b);
+    auto* d_t1_mi = pair_b;
+    auto* d_t1_mi_sorted = storage + 2 * cap;
+    auto* d_t2_mi = storage;
+    auto* d_t2_xbits = storage + cap;
+    auto* d_t2_mi_sorted = pair_b;
+    auto* d_t2_indices = pair_b + cap;
+    auto* d_t2_meta_sorted = reinterpret_cast<uint64_t*>(storage + cap);
+    auto* d_t2_xbits_sorted = storage;
+    auto* d_frags_out = reinterpret_cast<uint64_t*>(pair_b);
+    auto* d_count = pool.d_counter;
+    auto* d_sort_scratch = pool.d_sort_scratch;
+    auto* h_pinned_t3 = sink || device_output ? nullptr : pool.ensure_pinned(pinned_index);
 
-    uint64_t*       d_count        = pool.d_counter;
-    // Xs phase needs ~3.22 GB scratch at k=28 in split-keys_a mode
-    // (3 × total_xs × u32 + cub); d_pair_b is idle through the whole
-    // Xs phase (not touched until T1 sort permute writes to it), so
-    // we alias it rather than allocating separately.
-    //
-    // Split-keys_a: the Xs sort's keys_a (total_xs · u32 = 1 GiB at
-    // k=28) lives in d_storage's tail — bytes [total_xs·8, storage_bytes)
-    // which is idle during Xs gen+sort. The final pack phase writes
-    // d_storage[0..total_xs·8) only, leaving keys_a's memory region
-    // undisturbed (and its contents unread after the sort anyway, so
-    // the overlap on T1/T2/T3-sort aliases in d_storage after pack is
-    // a pure write-without-read of stale bytes). Saves ~1 GiB off the
-    // pair_b xs-scratch region — see GpuBufferPool.cpp for sizing.
-    void* const d_xs_split_keys_a = static_cast<uint8_t*>(pool.d_storage)
-                                    + pool.total_xs * sizeof(XsCandidateGpu);
-    void*           d_xs_temp      = pool.d_pair_b;
-    void*           d_sort_scratch = pool.d_sort_scratch;
-    // Lazy pinned-host alloc: skips ~600 ms × (kNumPinnedBuffers-1)
-    // on single-plot runs (only slot 0 gets allocated). See
-    // GpuBufferPool::ensure_pinned header comment for rationale.
-    uint64_t*       h_pinned_t3    = sink || device_output ? nullptr : pool.ensure_pinned(pinned_index);
-    // Match preparation uses the idle radix-sort scratch for coarse and fine
-    // offsets. A deeper index shortens scattered searches in the sorted table.
-    void* d_match_temp = pool.d_sort_scratch;
+    // The T2 match fills the last live column. Its index and all radix
+    // working storage are charged to the same separate allocation.
     size_t match_bytes = pool.sort_scratch_bytes;
-    auto index_bits = [&](auto const& params, void* spare, size_t spare_bytes)
-    {
-        uint64_t const buckets = uint64_t(1) << (params.num_section_bits + params.num_match_key_bits);
-        d_match_temp = pool.d_sort_scratch; match_bytes = pool.sort_scratch_bytes;
-        // Some sort backends need little scratch. The Xs sort destination and
-        // the later permutation indices are idle during their respective matches.
-        if (match_index_bytes(buckets, 0) > match_bytes)
-        { d_match_temp = spare; match_bytes = spare_bytes; }
-        int const desired = std::min(params.num_match_target_bits - 1, std::max(8, params.num_match_target_bits - 8));
-        return match_index_bits(buckets, desired, std::min<uint64_t>(match_bytes, match_index_budget));
+    auto index_bits = [&](auto const& params) {
+        auto const buckets = uint64_t{1} << (params.num_section_bits + params.num_match_key_bits);
+        return pooled_match_index_bits(params.num_match_target_bits, buckets, pool.sort_scratch_bytes);
     };
-
-    // Sort key/val arrays alias d_storage. Safe because Xs is fully consumed
-    // by T1 match (stream-synchronised) before we enter T1 sort.
-    //
-    // Only three slots live here — keys_out, vals_in, vals_out. The
-    // sort's keys_input is always the SoA match-info stream from
-    // d_pair_a (d_t1_mi / d_t2_mi), so the fourth slot that would
-    // have hosted "d_keys_in" is neither allocated nor used. See
-    // GpuBufferPool.cpp for the matching storage_bytes shrink.
-    auto     storage_u32 = static_cast<uint32_t*>(pool.d_storage);
-    uint32_t* d_keys_out = storage_u32 + 0 * cap;
-    uint32_t* d_vals_in  = storage_u32 + 1 * cap;
-    uint32_t* d_vals_out = storage_u32 + 2 * cap;
 
     // ---- per-phase wall-time profiling ----
     // Enabled when either cfg.profile is set (xchplot2 -P / --profile) or
@@ -539,76 +505,49 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     };
 
     // ---------- Phase Xs ----------
-    size_t xs_temp_bytes = 0;
-    launch_construct_xs(cfg.plot_id.data(), cfg.k, cfg.testnet,
-                              nullptr, nullptr, &xs_temp_bytes, q,
-                              d_xs_split_keys_a);
     int p_xs = begin_phase("Xs gen+sort");
-    // Xs phase events stubbed in slice 17b — pass nullptr for the (no-op)
-    // profiling event slots. The launch_construct_xs_profiled signature still
-    // accepts cudaEvent_t for API compatibility but ignores the values.
-    launch_construct_xs_profiled(cfg.plot_id.data(), cfg.k, cfg.testnet,
-                                       d_xs, d_xs_temp, &xs_temp_bytes,
-                                       nullptr, nullptr, q,
-                                       d_xs_split_keys_a);
-    // Xs can run while the host allocates the match columns.
-    void* const d_pair_a_raw = pool.ensure_pair_a();
+    // Sort materializes both outputs in B before pack overwrites its input
+    // columns in storage. Xs does not require A.
+    launch_construct_xs_columns(cfg.plot_id.data(), cfg.k, d_xs, storage, pair_b,
+                                storage + cap, pair_b + cap, d_sort_scratch,
+                                pool.sort_scratch_bytes, q);
+    auto* d_meta = static_cast<uint64_t*>(pool.ensure_pair_a());
+    auto* d_t3 = reinterpret_cast<T3PairingGpu*>(d_meta);
     end_phase(p_xs);
-
-    // T1 and T2 successively write the same metadata and match-info columns.
-    auto* d_t1_meta = static_cast<uint64_t*>(d_pair_a_raw);
-    auto* d_t1_mi = reinterpret_cast<uint32_t*>(d_t1_meta + cap);
-    auto* d_t2_meta = d_t1_meta;
-    auto* d_t2_mi = d_t1_mi;
-    // The sort writes the sorted keys to d_keys_out. Its input column can
-    // now receive sorted x-bits and stays above the T3 fragment output.
-    auto* d_t2_xbits_sorted = d_t2_mi;
-    T3PairingGpu* d_t3       = static_cast<T3PairingGpu*>(d_pair_a_raw);
 
     // ---------- Phase T1 ----------
     auto t1p = make_t1_params(cfg.k, cfg.strength);
-    t1p.fine_bits = index_bits(t1p, pool.d_pair_b, pool.pair_b_bytes);
+    t1p.fine_bits = index_bits(t1p);
     int p_t1 = begin_phase("T1 match");
     launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
-                          d_t1_meta, d_t1_mi, d_count, cap,
-                          d_match_temp, &match_bytes, q);
+                          d_meta, d_t1_mi, d_count, cap,
+                          d_sort_scratch, &match_bytes, q);
     end_phase(p_t1);
 
-    // No explicit sync: the next cudaMemcpy (non-async, default stream)
-    // implicitly drains prior stream work before the host reads t1_count.
     uint64_t const t1_count = read_match_count(q, d_count, "T1 match count");
     if (t1_count > cap) throw std::runtime_error("T1 overflow");
     validate_t1_count(t1_count, cfg.k, q);
 
 
-    // Sort T1 by match_info (low k bits). d_storage is now repurposed
-    // as (keys_in, keys_out, vals_in, vals_out), Xs having been fully
-    // consumed by T1 match above. T1 match emits match_info in a SoA
-    // stream (d_t1_mi), so we feed that directly to CUB as the sort key
-    // input rather than extracting from a packed struct.
+    // T1's count read completes its use of packed Xs. Radix writes
+    // sorted keys into the third storage column and indices into the second.
     int p_t1_sort = begin_phase("T1 sort");
     {
-        launch_init_u32_identity(d_vals_in, t1_count, q);
+        launch_init_u32_identity(storage, t1_count, q);
         size_t sort_bytes = pool.sort_scratch_bytes;
-        launch_sort_pairs_u32_u32(
-            d_sort_scratch, sort_bytes,
-            d_t1_mi, d_keys_out, d_vals_in, d_vals_out,
-            t1_count, /*begin_bit=*/0, /*end_bit=*/cfg.k, q);
-
-        launch_gather_u64(d_t1_meta, d_vals_out, d_t1_meta_sorted, t1_count, q);
+        launch_sort_pairs_u32_u32(d_sort_scratch, sort_bytes, d_t1_mi, d_t1_mi_sorted,
+                                  storage, storage + cap, t1_count, 0, cfg.k, q);
+        launch_gather_u64(d_meta, storage + cap, d_t1_meta_sorted, t1_count, q);
     }
     end_phase(p_t1_sort);
 
     // ---------- Phase T2 ----------
-    // Sorted T1 = (d_t1_meta_sorted: uint64 meta, d_keys_out: uint32 match_info).
-    // No AoS struct anymore — saves 33 % of sorted-T1 bandwidth on both the
-    // permute write and the match-kernel hot path.
     auto t2p = make_t2_params(cfg.k, cfg.strength);
-    t2p.fine_bits = index_bits(t2p, d_vals_in, 2 * cap * sizeof(uint32_t));
+    t2p.fine_bits = index_bits(t2p);
     int p_t2 = begin_phase("T2 match");
-    launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_keys_out, t1_count,
-                          d_t2_meta, d_t2_mi, d_t2_xbits, d_count, cap,
-                          d_match_temp, &match_bytes, q);
+    launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count,
+                    d_meta, d_t2_mi, d_t2_xbits, d_count, cap,
+                    d_sort_scratch, &match_bytes, q);
     end_phase(p_t2);
 
     uint64_t const t2_count = read_match_count(q, d_count, "T2 match count");
@@ -616,33 +555,25 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     int p_t2_sort = begin_phase("T2 sort");
     {
-        // T2 match emitted match_info as a SoA stream (d_t2_mi) — feed
-        // it straight into CUB as the sort key input rather than
-        // re-extracting from a packed struct. vals_in just needs a
-        // 0..n-1 identity fill.
-        launch_init_u32_identity(d_vals_in, t2_count, q);
+        // T1 is consumed. Use its keys for the identity input and B for
+        // both radix outputs. Gather xbits first so the metadata can reuse
+        // their old column; both gathers retain the sorted indices in B.
+        launch_init_u32_identity(storage + 2 * cap, t2_count, q);
         size_t sort_bytes = pool.sort_scratch_bytes;
-        launch_sort_pairs_u32_u32(
-            d_sort_scratch, sort_bytes,
-            d_t2_mi, d_keys_out, d_vals_in, d_vals_out,
-            t2_count, 0, cfg.k, q);
-
-        launch_permute_t2(d_t2_meta, d_t2_xbits, d_vals_out,
-                          d_t2_meta_sorted, d_t2_xbits_sorted, t2_count, q);
+        launch_sort_pairs_u32_u32(d_sort_scratch, sort_bytes, d_t2_mi, d_t2_mi_sorted,
+                                  storage + 2 * cap, d_t2_indices, t2_count, 0, cfg.k, q);
+        launch_gather_u32(d_t2_xbits, d_t2_indices, d_t2_xbits_sorted, t2_count, q);
+        launch_gather_u64(d_meta, d_t2_indices, d_t2_meta_sorted, t2_count, q);
     }
     end_phase(p_t2_sort);
 
     // ---------- Phase T3 ----------
-    // d_keys_out now holds the T2 sorted match_info (T1's was overwritten by
-    // the T2 sort above) — pass as the slim stream for binary search in T3.
     auto t3p = make_t3_params(cfg.k, cfg.strength);
-    t3p.fine_bits = index_bits(t3p, d_vals_in, 2 * cap * sizeof(uint32_t));
+    t3p.fine_bits = index_bits(t3p);
     int p_t3 = begin_phase("T3 match + Feistel");
-    launch_t3_match(cfg.plot_id.data(), t3p,
-                          d_t2_meta_sorted, d_t2_xbits_sorted,
-                          d_keys_out, t2_count,
-                          d_t3, d_count, cap,
-                          d_match_temp, &match_bytes, q);
+    launch_t3_match(cfg.plot_id.data(), t3p, d_t2_meta_sorted, d_t2_xbits_sorted,
+                    d_t2_mi_sorted, t2_count, d_t3, d_count, cap,
+                    d_sort_scratch, &match_bytes, q);
     end_phase(p_t3);
 
     uint64_t const t3_count = read_match_count(q, d_count, "T3 match count");
@@ -696,9 +627,6 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         result.external_fragments_ptr   = h_pinned_t3;
         result.external_fragments_count = t3_count;
     }
-
-    // Xs gen / sort per-phase timings stubbed in slice 17b — see profiling
-    // notes above.
 
     // The final sort and handoff have finished using the match columns.
     pool.release_pair_a();

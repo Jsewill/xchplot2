@@ -50,6 +50,13 @@ inline constexpr int match_index_bits(std::uint64_t buckets, int desired, std::u
     return bits;
 }
 
+// The pooled SYCL match can use a deeper index when radix scratch has room.
+inline constexpr int pooled_match_index_bits(int target_bits, std::uint64_t buckets, std::uint64_t bytes)
+{
+    int const desired = std::min(target_bits - 1, std::max(8, target_bits - 8));
+    return match_index_bits(buckets, desired, std::min(bytes, match_index_budget));
+}
+
 // Streaming and sharding own their index. Retain the measured eight-bit
 // layout where it fits and use a shallower search index as bucket count grows.
 inline constexpr int streaming_match_index_bits(int bucket_bits, int target_bits)

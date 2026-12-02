@@ -27,9 +27,6 @@ namespace pos2gpu {
 
 namespace {
 
-// Mirrors pos2-chip/src/pos/ProofConstants.hpp:14
-constexpr uint32_t kTestnetGXorConst = 0xA3B1C4D7u;
-
 // Layout of caller-provided d_temp_storage:
 //   [0                  .. cub_bytes)            CUB sort scratch
 //   [keys_a_off         .. keys_a_off + N*4)     keys_a (uint32)  (*)
@@ -132,8 +129,17 @@ void launch_construct_xs_profiled(
     auto* vals_a = reinterpret_cast<uint32_t*>(base + sl.vals_a_off);
     auto* vals_b = reinterpret_cast<uint32_t*>(base + sl.vals_b_off);
 
-    AesHashKeys keys = make_keys(plot_id_bytes);
-    uint32_t xor_const = testnet ? kTestnetGXorConst : 0u;
+    launch_construct_xs_columns(plot_id_bytes, k, d_out, keys_a, keys_b, vals_a, vals_b,
+                                cub_scratch, cub_bytes, q);
+}
+
+void launch_construct_xs_columns(
+    uint8_t const* plot_id_bytes, int k, XsCandidateGpu* d_out,
+    uint32_t* keys_a, uint32_t* keys_b, uint32_t* vals_a, uint32_t* vals_b,
+    void* cub_scratch, size_t cub_bytes, sycl::queue& q)
+{
+    uint64_t const total = uint64_t{1} << k;
+    AesHashKeys const keys = make_keys(plot_id_bytes);
 
     // Sub-phase wall-time breakdown — useful when GpuPipeline's outer
     // "Xs gen+sort" phase dominates total wall (notably on the SYCL/HIP
@@ -150,7 +156,7 @@ void launch_construct_xs_profiled(
     if (xs_timing) q.wait();
 
     // Phase 1: generate (match_info, x) into keys_a / vals_a
-    launch_xs_gen(keys, keys_a, vals_a, total, k, xor_const, q);
+    launch_xs_gen(keys, keys_a, vals_a, total, k, 0, q);
     double t_gen = 0.0;
     if (xs_timing) { q.wait(); t_gen = xs_elapsed_ms(xs_t0); xs_t0 = xs_now(); }
 
