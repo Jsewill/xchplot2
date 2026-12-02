@@ -576,6 +576,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "broker", error.what()}); }
     }
+    bool found_control_target = false;
     std::set<std::tuple<std::string, std::string, std::string>> seen_workers;
     std::set<std::pair<std::string, std::string>> live_workers; comma = false;
     if (json) std::cout << "],\"workers\":[";
@@ -597,9 +598,19 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
             {
                 if (value.node_id != identity->node_id)
                 { if (explicit_workers) throw std::invalid_argument("this worker belongs to another machine"); continue; }
+                found_control_target = true;
                 auto action = command == "pause" ? group_grow::WorkerControl::Pause : command == "drain" ?
                     group_grow::WorkerControl::Drain : group_grow::WorkerControl::Resume;
-                value = group_grow::WorkerService::remote_control(endpoint, bounded, action, value.identity); ++changed;
+                // An authenticated worker saves the admission change before replying.
+                auto control_tls = bounded; control_tls.timeout_ms = timeout;
+                try { value = group_grow::WorkerService::remote_control(endpoint, control_tls, action, value.identity); }
+                catch (pool::TransientTransport const& error)
+                {
+                    errors.push_back({pool::endpoint_text(endpoint), "worker",
+                        std::string(error.what()) + ". Check compute status for this worker's current admission before retrying."});
+                    continue;
+                }
+                ++changed;
                 if (value.admission != pool::WorkerAdmission::Accepting)
                 {
                     if (action != group_grow::WorkerControl::Resume) value.hold = group_grow::WorkerHold::Operator;
@@ -617,7 +628,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "worker", error.what()}); }
     }
-    if (control && !changed) errors.push_back({"", "worker", "no reachable worker for this machine; supply --worker HOST:PORT when discovery is unavailable"});
+    if (control && !found_control_target) errors.push_back({"", "worker", "no reachable worker for this machine; supply --worker HOST:PORT when discovery is unavailable"});
     if (json)
     {
         std::cout << "],\"discovery\":"; string(discovery_status);

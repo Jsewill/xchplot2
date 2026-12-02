@@ -780,9 +780,36 @@ def check(binary, root, service_manager=False):
         assert "Worker " + worker_address in common and "host bytes" not in common
         assert "host bytes" in detailed and "Brokers:" in detailed
         assert "Worker " + worker_address in quiet and "Machine:" not in quiet
-        run("owner", "pause", "--worker", worker_address, code=1)
+        assert "belongs to another machine" in run("owner", "pause", "--worker", worker_address, code=1).stderr
         paused = json.loads(run("worker", "pause", "--worker", worker_address, "--json").stdout)
         assert paused["changed"] == 1 and paused["workers"][0]["admission"] == "paused"
+        if sys.platform == "linux":
+            # A known worker acknowledges controls after it saves the new intent.
+            with (directories["worker"] / "membership.lock").open("rb") as lock:
+                for action, timeout, code in (("resume", 5000, 0), ("pause", 500, 1)):
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    if not code:
+                        release = threading.Timer(1.5, fcntl.flock, (lock, fcntl.LOCK_UN))
+                        release.start()
+                    try:
+                        result = json.loads(run("worker", action, "--worker", worker_address, "--timeout-ms", timeout,
+                                                "--json", code=code).stdout)
+                    finally:
+                        if code:
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                        else:
+                            release.join()
+                    if code:
+                        error, = result["errors"]
+                        assert not result["changed"] and error["endpoint"] == worker_address, result
+                        assert "timed out" in error["message"] and "Check compute status" in error["message"], result
+                    else:
+                        assert result["changed"] == 1 and not result["errors"], result
+                        check_lending_admission(result["workers"][0])
+            def saved_pause():
+                live = observe_worker(run, "worker", worker_address)
+                return live and live["admission"] == "paused"
+            assert until(saved_pause)
 
         output = root / "plots"
         plot = pool.Process([binary, "plot", "-k", 18, "--group-members", 3, "-f", pool.FARMER,
@@ -1408,6 +1435,7 @@ def check(binary, root, service_manager=False):
                 assert (change["workers"][0]["admission"], change["workers"][0]["hold_reason"]) == (state, "operator-control"), change
         pinned = json.loads(run("capped-fallback", "pause", "--broker", offline, "--json", "--timeout-ms", 100, code=1).stdout)
         assert not pinned["changed"] and not pinned["workers"], pinned
+        assert any("no reachable worker" in error["message"] for error in pinned["errors"]), pinned
         run("capped-fallback", "leave")
         lender.finish()
         assert any(entry["endpoint"] == second_address for entry in status("capped-fallback", "--pool", second_pool)["brokers"])

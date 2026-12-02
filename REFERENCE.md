@@ -2915,7 +2915,9 @@ xchplot2 compute resume
 `pause` stops new tasks while accepted tasks finish. `drain` also
 changes to `drained` after accepted work finishes; `resume` allows new tasks.
 Only the worker's own enrolled identity can control it. Enrolled workers save
-pause/drain/resume intent privately before acknowledging it. Intent survives
+pause/drain/resume intent privately before acknowledging it. If the reply
+times out, use `compute status --worker HOST:PORT` to see whether the change
+took effect. Intent survives
 service restarts, automatic-executor replacement and certificate renewal; a
 restarted draining worker is drained until explicitly resumed. Controls on
 unmanaged workers using explicit TLS files last only for that process. Status
