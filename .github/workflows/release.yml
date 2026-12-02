@@ -51,12 +51,14 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
-      contents: read
+      contents: write  # GitHub lists drafts only for callers with push access.
     outputs:
       retained: ${{ steps.candidate.outputs.retained }}
     steps:
       - uses: actions/checkout@v7
-      - name: Find the full manual build for a published release
+        with:
+          persist-credentials: false
+      - name: Find the full manual build for a previously published release
         id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -64,9 +66,9 @@ jobs:
         run: |
           set -euo pipefail
           tag=${GITHUB_REF_NAME%-cuda-only}
-          published=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' |
-            jq -s --arg tag "$tag" 'any(.[][]; .tag_name == $tag and .draft == false)')
-          if [[ $published != true ]]; then exit 0; fi
+          previously_published=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' |
+            jq -s --arg tag "$tag" 'any(.[][]; .tag_name == $tag and (.draft == false or .published_at != null))')
+          if [[ $previously_published != true ]]; then exit 0; fi
 
           source=$(git rev-parse "$GITHUB_SHA^{commit}")
           version=$(sed -n 's/^project([^ ]* VERSION \([^ ]*\) .*/v\1/p' CMakeLists.txt)
@@ -88,7 +90,7 @@ jobs:
               exit 0
             fi
           done
-          echo "Published release $tag requires a successful full manual Binary release run for $source with all package and qualification artifacts" >&2
+          echo "Previously published release $tag requires a successful full manual Binary release run for $source with all package and qualification artifacts" >&2
           exit 1
 
   changes:
