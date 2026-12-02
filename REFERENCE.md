@@ -2497,8 +2497,8 @@ when their progress matches the observed range. The owner changes format
 only when the faster choice clears the observed variation and the margin
 for its sample count. If the quoted lane becomes busy, the grant or path
 changes, or the disk governor reports new farming pressure before the
-request starts, the owner returns to the ordinary choice. Explicit
-`--compute-output` settings keep their selected format. With
+request starts, the owner returns to the ordinary choice. An explicit
+`--compute-output` preference takes precedence over these timings. With
 `--phase-timing on`, `terminal_publication` shows the ordinary
 choice, the measured ranges and the selected format.
 
@@ -3261,7 +3261,10 @@ For pooled construction, `--compute-output auto|packed|encoded` selects the
 preferred form of worker output. Packed members can stream directly into
 temporary HDD space as bounded tiles. Encoded output carries compressed
 contributions, or a complete fresh group when the worker and destination can
-admit it. Near the destination's space limit the owner can probe with a single
+admit it. With `--compute-local off --compute-output encoded`, a fresh group
+can wait for a worker to join. If the worker can take only one member at a
+time, the owner can assemble the group from those members. Near the
+destination's space limit the owner can probe with a single
 compressed member. Recovery follows the saved construction transaction.
 
 With I/O and generation overlap enabled, an owner with multiple CPU workers

@@ -1360,7 +1360,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     backend.initialize(args, requested, 0, false);
     auto client = backend.acquire_pool_client();
     auto const hint = client->generation_capacity(18, 2);
-    require(hint.slots == 1 && hint.batch >= 2 && !backend.fresh_group_slots(requested, 2),
+    require(hint.slots == 1 && hint.batch >= 2 && !backend.fresh_group_limit(requested, 2, &args),
         "private hints lost a fitting batch, advertised duplicate host capacity or offered a network-only manifest");
     std::array<std::array<uint8_t, 32>, 2> ids;
     for (uint16_t i = 0; i < ids.size(); ++i) ids[i] = requested.params.get_plot_params_for_index(i).get_plot_id().data();
@@ -1508,7 +1508,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
             for (auto value : view.region(chunk)) raw.push_back(value);
         require(raw == reference.front(), "mixed generation changed CPU-reference bytes");
     };
-    require(mixed_client->generation_capacity(18, 2).slots == 1 && !mixed.fresh_group_slots(requested, 1),
+    require(mixed_client->generation_capacity(18, 2).slots == 1 && !mixed.fresh_group_limit(requested, 1, &args),
         "an empty broker lost private capacity or offered a remote-only stream");
     generate();
     verify_private = false;
