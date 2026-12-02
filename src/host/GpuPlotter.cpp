@@ -1,4 +1,5 @@
 #include "host/PlotParameters.hpp"
+#include "host/PlotNames.hpp"
 #include "host/GpuPlotter.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/Cancel.hpp"
@@ -22,29 +23,6 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
     if (!opts.raw && opts.plot_index != 0)
         throw std::invalid_argument("single-plot groups must start at plot index 0; use --raw for group members");
 
-    // Build output filename. Caller may override via opts.out_name (used
-    // by integrations). Default includes the group identity and parameters.
-    std::string filename;
-    if (!opts.out_name.empty()) {
-        filename = opts.out_name;
-    } else {
-        std::string group_id_hex;
-        group_id_hex.reserve(64);
-        static char const hex[] = "0123456789abcdef";
-        for (uint8_t b : opts.group_id) {
-            group_id_hex += hex[b >> 4];
-            group_id_hex += hex[b & 0xF];
-        }
-        filename = "plot_" + std::to_string(opts.k)
-                 + "_" + std::to_string(opts.strength)
-                 + "_" + std::to_string(opts.plot_index)
-                 + "_" + std::to_string(opts.collection)
-                 + "_" + group_id_hex
-                 + (opts.raw ? ".plot2" : ".gplot");
-    }
-
-    auto full_path = std::filesystem::path(output_dir) / filename;
-
     BatchEntry entry;
     entry.k = opts.k;
     entry.strength = opts.strength;
@@ -55,9 +33,15 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
     entry.plot_id = opts.plot_id;
     entry.memo = opts.memo;
     entry.out_dir = output_dir;
-    entry.out_name = filename;
+    entry.out_name = opts.out_name;
+    if (entry.out_name.empty()) {
+        if (entry.raw) entry.out_name = raw_plot_basename(entry.group_id, entry.strength, entry.collection, entry.plot_index);
+        else if (entry.collection) entry.out_name = group_plot_basename(entry.group_id, entry.strength, entry.collection, 1, std::time(nullptr));
+        else entry.out_name = singleton_plot_basename(entry.group_id, entry.k, entry.plot_index);
+    }
+    auto const full_path = group_grow::file_io::native_path(output_dir) / group_grow::file_io::native_path(entry.out_name);
     validate_batch_entry(entry);
-    group_grow::require_unmanaged_group_output(full_path);
+    group_grow::require_unmanaged_group_output(full_path, &entry);
     check_plot_cancelled();
     std::filesystem::create_directories(output_dir);
 
@@ -95,9 +79,9 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
                                               cpu_fragments.size());
     }
 
-    write_plot_file_parallel(full_path.string(), fragments, entry, 0, check_plot_cancelled);
+    write_plot_file_parallel(group_grow::file_io::path_text(full_path), fragments, entry, 0, check_plot_cancelled);
 
-    return full_path.string();
+    return group_grow::file_io::path_text(full_path);
 }
 
 } // namespace pos2gpu

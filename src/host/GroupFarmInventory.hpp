@@ -463,6 +463,13 @@ inline bool matches_inventory_identity(InventoryFileIdentity const& saved, Inven
         saved.allocated_bytes == current.allocated_bytes && saved.links == current.links &&
         saved.header_bytes == current.header_bytes && saved.header_digest == current.header_digest;
 }
+[[noreturn]] inline void replot_source_identity_changed(InventoryRoot const& root, std::string const& relative, char const* reason)
+{
+    auto const path = file_io::path_text(file_io::native_path(root.path) / inventory_detail::relative(relative));
+    throw std::runtime_error(std::string(reason) + " at " + path + ". Preserve this file and the private job records. "
+        "To resume the saved job, recover the reviewed original from a filesystem checkpoint that preserves its file identity and timestamps. "
+        "Otherwise keep this job stopped and start a separate review of the remaining sources for a different destination");
+}
 class InventorySourcePin
 {
     InventoryRoot root_;
@@ -477,8 +484,8 @@ public:
     {
         inventory_detail::validate_limits(limits); root_handle_.matches(root_);
         auto const current = inventory_detail::observe_handle(source_.handle, current_relative.empty() ? plot.relative_path : current_relative, limits);
-        inventory_detail::require(matches_inventory_identity(plot.identity, current.identity, !current_relative.empty()),
-            "farm inventory source changed before retirement pin");
+        if (!matches_inventory_identity(plot.identity, current.identity, !current_relative.empty()))
+            replot_source_identity_changed(root, current.relative_path, "farm inventory source changed before retirement pin");
         recheck_parent(current_relative.empty() ? plot.relative_path : current_relative);
     }
     InventoryFileIdentity identity(std::string const& relative, InventoryLimits const& limits) const
@@ -523,10 +530,15 @@ public:
         return stream_state::same_output(held, claimed.identity.stamp) && matches_inventory_identity(plot_.identity, claimed.identity, true);
     }
 };
-inline InventoryFileIdentity recheck_inventory_source(InventoryRoot const& root, InventoryPlot const& plot, InventoryLimits const& limits = {})
+inline InventoryFileIdentity recheck_inventory_source(InventoryRoot const& root, InventoryPlot const& plot, InventoryLimits const& limits = {}, bool reviewed_source = false)
 {
     auto current = observe_inventory_file(root, plot.relative_path, limits);
-    inventory_detail::require(matches_inventory_identity(plot.identity, current.identity), "farm inventory source identity changed"); return current.identity;
+    if (!matches_inventory_identity(plot.identity, current.identity))
+    {
+        if (reviewed_source) replot_source_identity_changed(root, plot.relative_path, "farm inventory source identity changed");
+        throw std::runtime_error("farm inventory source identity changed");
+    }
+    return current.identity;
 }
 inline uint64_t farm_inventory_memory(FarmInventory const& value) { return inventory_detail::memory(value); }
 

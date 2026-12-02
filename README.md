@@ -158,7 +158,9 @@ Run `xchplot2 status DIR --inspect` from any available member directory to see w
 | A drive went offline | Run `xchplot2 fill HEALTHY_DIR` on a remaining member. It uses its existing reservations and waits for the original drive when needed. Use `xchplot2 fill --resume --allow-missing HEALTHY_DIR` to finish available work and exit with status 4 while a drive is missing. |
 | A drive is permanently lost | `xchplot2 retire HEALTHY_DIR --destination LOST_DIR` detaches it from the job. Its outstanding reservations stay bound to the original drive until it returns. For new work beyond the healthy drives’ remaining reservations, start a separate `fill` in an empty directory. |
 | A completed group is missing from an online drive | Run `xchplot2 fill DIR` to rebuild it. To restore your own copy, use `xchplot2 pause DIR --destination DIR --policy-only`, restore the original file, then run `xchplot2 resume DIR --destination DIR`. Other active drives can keep plotting. |
-| A file is damaged or belongs to another job | `xchplot2 status DIR --inspect` names the file. Stop the writer, preserve that file outside the plot directory, then restore the correct file or let `xchplot2 fill DIR` rebuild the missing group. |
+| You restored a replacement from backup during a replot | Put one intact copy on its reviewed destination and repeat the same `fill` command. For new reviews, it checks the saved SHA-256 and waits for the harvester and farmer to recognize the copy before retiring another source. |
+| A saved group is damaged | `xchplot2 status DIR --inspect` names the affected file. Stop the writer and preserve it outside the plot directory. Restore a good copy or run `xchplot2 fill DIR` to rebuild the missing group. |
+| Another file occupies the exact publication path | `fill` preserves both files and reports the occupied path. Move the existing file to a safe location, then repeat `fill` to publish the completed group. Other plots can share the destination. |
 | Space or RAM is tight | `xchplot2 plan DIR` shows what fits. Check the free space on the named drive, the `--leave-free` reserve and any `--capacity-bytes` limit. For a local CPU memory limit the preview reports the minimum required. |
 | A scratch drive disappeared | Automatic construction can use the destination for fresh work. Reconnect the original scratch drive if a checkpoint still needs its data. |
 | A worker is unavailable | Open Workers in the TUI or run `xchplot2 status DIR --live`. An automatic fill can use local resources when they fit. On a worker, run `xchplot2 compute join` to offer compute again. |
@@ -224,7 +226,8 @@ xchplot2 plot -k 28 -n 10 -f "$FARMER_PK" -c "$POOL_ADDRESS" -o /mnt/plots
 
 Ordinary `plot` without shared compute uses one GPU by default.
 Use `--devices gpu` for all GPUs or `--devices all` to include CPU workers.
-Add `--group-members N` to put several members in each file.
+Add `--group-members N` to put several members in each file. Combined files
+use the CNI group name, which includes the collection and member count.
 Keep the generated `xchplot2-job-*.tsv` manifest private. It contains plot
 keys and lets you [resume an interrupted job](REFERENCE.md#plotting-and-recovery).
 

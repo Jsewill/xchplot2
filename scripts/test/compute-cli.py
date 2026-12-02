@@ -158,14 +158,16 @@ def check_first_fill_plot_routes(binary, root, enrollment, pool_id):
                 group = ["--group-members", 1]
             pool.run([binary, "plot", "-o", directory, "--manifest", manifest, *keys, *group, *settings])
             output, = directory.glob("*.gplot")
-            result = (output.name, pool.digest(output))
+            # Seed/owner attribution comes from the plot bytes. A cpos group
+            # name also contains the UTC minute in which its job was created.
+            result = pool.digest(output)
             if mode == "off":
                 expected = result
                 continue
             assert result == expected, (layout, result, expected)
             output.unlink()
             pool.run([binary, "batch", manifest, *settings])
-            assert pool.digest(output) == expected[1], layout
+            assert pool.digest(output) == expected, layout
     grown = []
     for mode in ("off", "auto"):
         directory = root / f"first-fill-group-{mode}"
@@ -217,10 +219,10 @@ def check_unselected_seed_scopes(binary, root):
     (first, owner), (second, _) = nodes
     for command in ("fill", "plot"):
         scoped = produce(command, "first", first)
-        assert produce(command, "second", second).name != scoped.name
-        assert produce(command, "override", second, "--compute-owner-id", owner).name == scoped.name
+        assert pool.digest(produce(command, "second", second)) != pool.digest(scoped)
+        assert pool.digest(produce(command, "override", second, "--compute-owner-id", owner)) == pool.digest(scoped)
         legacy = produce(command, "legacy", first, "--compute", "off")
-        assert legacy.name != scoped.name
+        assert pool.digest(legacy) != pool.digest(scoped)
         stamp = legacy.stat().st_mtime_ns
         assert produce(command, "legacy", first, "--resume") == legacy and legacy.stat().st_mtime_ns == stamp
         if command == "plot":

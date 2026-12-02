@@ -45,8 +45,7 @@ inline void idle_control_wakeup(fs::path const& parent)
     args.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
     Keys keys(args); auto job = farming_arguments(args); auto planned = farming_run(args, &keys, job);
     check(planned->feasible(), "idle control fixture lacks a feasible saved policy");
-    auto const first_path = planned->path(0, 0, planned->identity(keys, 0, 0));
-    auto const second_path = planned->path(0, 1, planned->identity(keys, 0, 1));
+    auto const first_identity = planned->identity(keys, 0, 0), second_identity = planned->identity(keys, 0, 1);
     save(planned->state); planned.reset(); fs::rename(right, offline); fs::create_directory(right);
     args.plan_only = false; args.destinations.clear();
     auto const child = ::fork(); check(child >= 0, "cannot fork idle control coordinator");
@@ -80,6 +79,8 @@ inline void idle_control_wakeup(fs::path const& parent)
             observe_farming_owner(metadata, state, 0, args.max_ram).status == "stopped";
     };
     wait_for(stopped, "automatic coordinator did not enter its missing-peer idle wait");
+    auto const first_path = group_farm_progress_test::published_group(left, first_identity, args.max_ram);
+    auto const second_path = group_farm_progress_test::published_group(left, second_identity, args.max_ram);
     auto const first = stream_state::stamp(first_path), second = stream_state::stamp(second_path);
     auto const original = bytes(metadata.path / "grow-farm.plan");
     for (auto const* action : {"pause", "resume"})

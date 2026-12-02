@@ -24,7 +24,7 @@ inline unsigned group_option_values(std::string_view option)
         option == "--status" || option == "--no-status" || option == "--revalidate" || option == "--no-revalidate" ||
         option == "--watch" || option == "--no-watch" || option == "--inspect" || option == "--no-inspect" ||
         option == "--live" || option == "--no-live" ||
-        option == "--calibrate" || option == "--no-calibrate" || option == "--calibration-worker" || option == "--replot-proof-worker" || option == "--replot-structure-worker" ||
+        option == "--calibrate" || option == "--no-calibrate" || option == "--calibration-worker" || option == "--replot-proof-worker" || option == "--replot-structure-worker" || option == "--replot-content-digest" ||
         option == "--json" || option == "--no-json" || option == "--quiet" || option == "--no-quiet" ||
         option == "-q" || option == "--verbose" || option == "--no-verbose" || option == "-v" ||
         option == "--tui" || option == "--no-tui" || option == "--progress" || option == "--no-progress" || option == "--help" || option == "--help-all" || option == "-h" ||
@@ -104,7 +104,7 @@ struct FarmOptionScope
         {
             bool const worker_option = key == "--calibration-worker" || key == "--calibration-samples" ||
                 key == "--calibration-timeout-ms" || key == "--calibration-memory-bytes" || key == "--replot-proof-worker" ||
-                key == "--replot-structure-worker" || key == "--replot-proof-cpus" || key == "--replot-proof-solves";
+                key == "--replot-structure-worker" || key == "--replot-content-digest" || key == "--replot-proof-cpus" || key == "--replot-proof-solves";
             bool const calibration_input = !calibration_worker && (key == "--save-profile" || key == "--harvester" ||
                 key == "--chia-root" || key == "--chia-executable" || key.starts_with("--farming-"));
             bool const inventory_input = inventory && (key == "--inventory" || key == "--no-inventory" || key == "--save-plan" ||

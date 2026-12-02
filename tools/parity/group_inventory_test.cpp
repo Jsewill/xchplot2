@@ -915,6 +915,21 @@ void adapters(fs::path const& directory)
     require(!observe_replacement_readiness(options, expected).ready, "public metadata substituted for private first-publication evidence");
     ReplacementPublication publication{expected.path, expected.identity, std::string(64, 'b'), 0};
     require(observe_replacement_readiness(options, expected, publication).ready, "actual native API fields could not attest a sealed first publication");
+    {
+        auto const original = expected.path;
+        expected.path = original.parent_path() / "operator-selected-name";
+        fs::rename(original, expected.path);
+        expected.identity = observe_inventory_file(observed.roots[0], file_io::path_text(expected.path.filename())).identity;
+        loaded(loaded_key);
+        auto const renamed = ReplacementPublication{expected.path, expected.identity, publication.review_digest, publication.batch};
+        require(observe_replacement_readiness(options, expected, renamed).ready,
+            "a registered verified group under a custom name lost its exact reader acknowledgement");
+        require(!observe_replacement_readiness(options, expected, publication).ready,
+            "a receipt for a different location bypassed the current registered object");
+        fs::rename(expected.path, original); expected.path = original;
+        expected.identity = observe_inventory_file(observed.roots[0], file_io::path_text(original.filename())).identity;
+        publication.identity = expected.identity; loaded(loaded_key);
+    }
     auto future = expected; future.strength = 10;
     auto held = observe_replacement_readiness(options, future, publication);
     require(!held.ready && held.reason.find("active maximum 8") != std::string::npos, "replacement retirement skipped the active strength limit");

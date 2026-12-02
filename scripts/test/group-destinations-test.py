@@ -122,7 +122,7 @@ def check(args, root):
         code=86, point="external-run-after-checkpoint")
     before = snapshot([path for path in paths[0].parent.rglob("*") if path.is_file()])
     rejected = run([*common, *options, "--resume", "--construction", "external"], code=1)
-    assert "fresh external construction requires --temp-dir" in rejected.stderr, rejected.stderr
+    assert "fresh external construction requires" in rejected.stderr and "--temp-dir" in rejected.stderr, rejected.stderr
     assert snapshot([path for path in paths[0].parent.rglob("*") if path.is_file()]) == before
     assert not any(path.exists() for path in paths[1:]), "missing temp option created a destination"
     result = report(run([*common, *options, "--resume"], point="external-initialized-after-checkpoint"))
@@ -162,10 +162,12 @@ def check(args, root):
     directory.mkdir(mode=0o700)
     result = report(run([*common, directory, "--max-members", 65535, "--group-members", 3,
                          "--max-total-members", 6, "--destination-temp", "on"]))
-    files = sorted(directory.glob("grow-group-*.gplot"))
+    files = list(directory.glob("*.gplot"))
     assert result["members"] == 6 and result["scratch_peak_bytes"] > 0, result
     assert result["peak_modeled_bytes"] <= args.max_ram and result["peak_file_bytes"] <= result["capacity_bytes"], result
-    assert [digest(path) for path in files] == expected[:2] and set(directory.iterdir()) == set(files)
+    assert sorted(digest(path) for path in files) == sorted(expected[:2])
+    assert set(directory.iterdir()) == {*files, directory / ".xchplot2"}
+    assert (directory / ".xchplot2" / "grow-rollover.extent").is_file()
     results["parity"].append({"case": "rollover destination temporary policy", **result})
 
     paths, options = targets("destination-temp-resume")
@@ -345,7 +347,7 @@ def main():
     parser.add_argument("--scratch", type=Path, required=True, help="existing directory on the test device")
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--backend", choices=("cpu", "gpu", "auto"), default="cpu")
-    parser.add_argument("--max-host-ram", type=int, default=1024 * 1024 * 1024)
+    parser.add_argument("--max-host-ram", dest="max_ram", type=int, default=1024 * 1024 * 1024)
     args = parser.parse_args()
     args.grow = args.grow.resolve()
     with tempfile.TemporaryDirectory(prefix="grow-destinations-", dir=args.scratch) as work:

@@ -45,17 +45,6 @@ inline size_t component_limit(fs::path directory)
 }
 
 struct UnreadableLegacyWork : std::runtime_error { using std::runtime_error::runtime_error; };
-inline fs::path work_directory(fs::path const& target)
-{
-    auto const legacy = target.parent_path() / farm_metadata_detail::group_work_directory / target.filename();
-    file_io::Stat value{};
-    if (!file_io::inspect_link(legacy, &value, file_io::FileUse::ordinary)) return legacy;
-    if (errno == EACCES) throw UnreadableLegacyWork("cannot rule out an older private group checkpoint for " +
-        file_io::path_text(target) + ". Ask its owner to inspect " + file_io::path_text(legacy.parent_path()));
-    require(errno == ENOENT, "cannot rule out an older private group checkpoint for " + file_io::path_text(target) +
-        ". Ask its owner to inspect " + file_io::path_text(legacy.parent_path()));
-    return target.parent_path() / farm_metadata_detail::group_index_name() / target.filename();
-}
 
 inline fs::path destination_path(fs::path const& target)
 {
@@ -73,12 +62,41 @@ inline bool same_entry(fs::path const& left, fs::path const& right)
         file_io::same_file(a, b) && (file_io::is_directory(a.st_mode) ||
             (file_io::is_regular(a.st_mode) && a.st_nlink == 1));
 }
+inline constexpr char literal_partial[] = "literal.partial";
+inline constexpr std::string_view retired_suffix = ".external.retired-";
+inline bool plot_suffix(fs::path const& target)
+{
+    auto const name = writer_filename(target);
+    return name.ends_with(".gplot") || name.ends_with(".plot2");
+}
 
 inline bool traditional_sibling(fs::path const& target, std::string_view suffix)
 {
     auto const parent = target.parent_path();
+    // A fully encoded group can await publication. For arbitrary user names
+    // keep new private payloads in the native filename index, where a suffix
+    // alone can never turn a user's renamed group into a writer checkpoint.
+    if (suffix == ".partial" && !plot_suffix(target)) return false;
     return target.filename().native().size() + suffix.size() <= component_limit(parent) &&
         !farm_metadata_detail::casefold_directory(parent);
+}
+
+// Before the per-account index, all working names stayed beside the plot
+// when even the longest retired-checkpoint name fit the native directory.
+inline bool all_traditional_siblings(fs::path const& target)
+{ return traditional_sibling(target, std::string(retired_suffix) + std::string(64, '0')); }
+
+inline fs::path work_directory(fs::path const& target)
+{
+    auto const legacy = target.parent_path() / farm_metadata_detail::group_work_directory / target.filename();
+    file_io::Stat value{};
+    if (!file_io::inspect_link(legacy, &value, file_io::FileUse::ordinary)) return legacy;
+    int const error = errno;
+    if (error == EACCES && !all_traditional_siblings(target)) throw UnreadableLegacyWork("cannot rule out an older private group checkpoint for " +
+        file_io::path_text(target) + ". Ask its owner to inspect " + file_io::path_text(legacy.parent_path()));
+    require(error == ENOENT || error == EACCES, "cannot rule out an older private group checkpoint for " + file_io::path_text(target) +
+        ". Ask its owner to inspect " + file_io::path_text(legacy.parent_path()));
+    return target.parent_path() / farm_metadata_detail::group_index_name() / target.filename();
 }
 
 // On FAT the mount determines access to plot payloads, including their
@@ -216,7 +234,9 @@ inline void check_other_indexes(fs::path const& target, fs::path const& selected
         if (same_entry(index, selected)) return;
         auto const key = index / target.filename();
         file_io::Stat info{};
-        require(file_io::inspect_link(key, &info, file_io::FileUse::ordinary) && errno == ENOENT,
+        auto const result = file_io::inspect_link(key, &info, file_io::FileUse::ordinary);
+        require(result && (errno == ENOENT || (errno == EACCES && index.filename() == farm_metadata_detail::group_work_directory &&
+            all_traditional_siblings(target))),
             "another group workspace may own this output: " + file_io::path_text(key));
     };
     auto list = [&](auto&& visit) {
@@ -317,9 +337,12 @@ inline void release_empty_key(std::optional<farm::inventory_detail::RootHandle>&
     if (remove_empty_directory(path, true)) file_io::sync_directory(root, "group filename index");
 }
 
-inline void sync_private_parent(fs::path const& target, ManifestIndexes* manifest = nullptr)
+// Return true if the public directory barrier is covered before releasing a private key.
+inline bool sync_private_parent(fs::path const& target, ManifestIndexes* manifest = nullptr, bool public_parent_synced = false)
 {
-    if (traditional_sibling(target, ".partial")) return;
+    if (traditional_sibling(target, ".partial") &&
+        !farm_metadata_detail::present(target.parent_path() / farm_metadata_detail::group_index_name() / target.filename(),
+            file_io::FileUse::ordinary)) return false;
     if (auto pin = pin_work_directory(target, false, manifest))
     {
         auto const held = farm::inventory_detail::stat(pin->handle);
@@ -328,10 +351,18 @@ inline void sync_private_parent(fs::path const& target, ManifestIndexes* manifes
         require(!file_io::inspect_link(pin->path, &current) && file_io::same_file(held, current),
             "private group publication directory changed: " + file_io::path_text(pin->path));
         if (!file_io::inspect_link(target, &current) && file_io::is_regular(current.st_mode)) {
-            file_io::sync_directory(target.has_parent_path() ? target.parent_path() : fs::path("."), "group publication directory");
+            if (!public_parent_synced)
+                file_io::sync_directory(target.has_parent_path() ? target.parent_path() : fs::path("."), "group publication directory");
             release_empty_key(pin, held, true);
+            return true;
         }
     }
+    return false;
+}
+inline void sync_group_parents(fs::path const& target, bool public_parent_synced = false)
+{
+    if (!sync_private_parent(target, nullptr, public_parent_synced) && !public_parent_synced)
+        file_io::sync_directory(target.has_parent_path() ? target.parent_path() : fs::path("."), "group publication directory");
 }
 
 // ASCII characters retain their order under Unicode decomposition and case
@@ -361,6 +392,42 @@ inline bool possible_case_alias(std::string_view a, std::string_view b)
     }
     return !a.empty() || b.empty();
 }
+// A short operator file can share the traditional .partial spelling. Only
+// distinguish it when the other pinned regular file really is a PoS2 group
+// and the short file does not even begin with the group signature. Empty
+// probes and plausible or damaged group headers remain with their writer.
+inline bool unrelated_short_sibling(fs::path const& group, file_io::Stat const& saved_group,
+    fs::path const& sibling, file_io::Stat const& saved_sibling, file_io::FileUse use = file_io::FileUse::group,
+    bool indexed_payload = false)
+{
+    constexpr std::string_view magic = "PoS2";
+    constexpr size_t header_bytes = 51; // Fixed on-disk PoS2 group header.
+    if (!file_io::is_regular(saved_group.st_mode) || (saved_group.st_nlink != 1 && !(indexed_payload && saved_group.st_nlink == 2)) ||
+        saved_group.st_size < file_io::Offset(header_bytes) ||
+        !file_io::is_regular(saved_sibling.st_mode) || saved_sibling.st_nlink != 1 || saved_sibling.st_size <= 0 ||
+        saved_sibling.st_size >= file_io::Offset(header_bytes)) return false;
+    auto signature = [&](fs::path const& path, file_io::Stat const& saved) -> std::optional<bool> {
+        farm::inventory_detail::RootHandle parent(path.has_parent_path() ? path.parent_path() : fs::path("."), use);
+        farm::inventory_detail::SourceHandle file(parent, file_io::path_text(path.filename()), false, false, use);
+        auto const held = farm::inventory_detail::stat(file.handle, use);
+        if (!file_io::same_file(held, saved) || held.st_size != saved.st_size || held.st_nlink != saved.st_nlink) return {};
+        std::array<char, magic.size()> prefix{};
+        auto const size = size_t(std::min<file_io::Offset>(held.st_size, prefix.size()));
+        size_t done = 0;
+        while (done < size)
+        {
+            auto const n = file_io::read_at(file.handle.fd, prefix.data() + done, size - done, done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return {};
+            done += size_t(n);
+        }
+        file_io::Stat current{};
+        if (file_io::inspect_link(path, &current, use) || !file_io::same_file(held, current) ||
+            current.st_size != held.st_size || current.st_nlink != held.st_nlink) return {};
+        return magic.starts_with(std::string_view(prefix.data(), size));
+    };
+    return signature(group, saved_group) == true && signature(sibling, saved_sibling) == false;
+}
 inline std::optional<std::string> existing_sibling(fs::path const& target, std::string_view suffix,
     std::string_view private_name, file_io::Stat& info, file_io::FileUse use = file_io::FileUse::group,
     ManifestIndexes* manifest = nullptr)
@@ -374,6 +441,38 @@ inline std::optional<std::string> existing_sibling(fs::path const& target, std::
     if (old && target.filename().native().size() + suffix.size() > 255) too_long = true;
 #endif
     require(!old || old_error == ENOENT || too_long, "cannot inspect group working file: " + ordinary);
+    if (suffix == ".partial" && plot_suffix(target))
+    {
+        // A public name resembling an automatic publication can have been
+        // chosen by its owner. Its private payload retains that choice across
+        // retries. Probe the exact current-account name before opening any
+        // protected directory, including on filesystems with wide file IDs.
+        for (auto const& index : {farm_metadata_detail::group_index_name(), std::string(farm_metadata_detail::group_work_directory)})
+        {
+            auto const root = target.parent_path() / index, key = root / target.filename();
+            file_io::Stat saved{};
+            if (!file_io::inspect_link(key, &saved, file_io::FileUse::ordinary))
+            {
+                auto const literal = key / literal_partial, automatic = key / "group.partial";
+                bool const keep = farm_metadata_detail::present(literal, file_io::FileUse::ordinary);
+                bool const standard = farm_metadata_detail::present(automatic, file_io::FileUse::ordinary);
+                if (!keep && !standard) continue;
+                auto pin = pin_work_directory(target, false, manifest);
+                require(pin && same_entry(pin->path, key), "group publication belongs to another private name");
+                require(!(keep && standard), "conflicting group working files; preserve both and resolve the conflict before resuming");
+                auto const& payload = keep ? literal : automatic;
+                auto const adjacent = info;
+                require(!file_io::inspect_link(payload, &info, use) && file_io::is_regular(info.st_mode),
+                    "private group publication changed before it could be opened");
+                require(old || unrelated_short_sibling(payload, info, file_io::native_path(ordinary), adjacent, use, true),
+                    "conflicting group working files; preserve both and resolve the conflict before resuming");
+                return file_io::path_text(payload);
+            }
+            if (errno == ENOENT || errno == ENOTDIR) continue;
+            if (errno == EACCES && index == farm_metadata_detail::group_work_directory && all_traditional_siblings(target)) continue;
+            throw UnreadableLegacyWork("cannot inspect private group publication at " + file_io::path_text(key));
+        }
+    }
     // A short sibling on a case-sensitive directory never uses the private
     // namespace, which can belong to another user in a shared destination.
     if (!too_long && traditional_sibling(target, suffix))
@@ -436,7 +535,8 @@ inline std::optional<std::string> existing_sibling(fs::path const& target, std::
             farm::inventory_detail::RootHandle index(key->path.parent_path());
             farm_metadata_detail::private_directory(index, *key);
         }
-        require(old,
+        require(old || (private_name == "group.partial" &&
+            unrelated_short_sibling(work, nested, file_io::native_path(ordinary), info, use, true)),
             "conflicting group working files; preserve both and resolve the conflict before resuming");
         info = nested;
         return file_io::path_text(work);
@@ -476,7 +576,6 @@ template<class Path> std::string partial(Path const& value, bool create = false)
 { return sibling(file_io::native_path(value), ".partial", "group.partial", create); }
 template<class Path> std::string external(Path const& value, bool create = false)
 { return sibling(file_io::native_path(value), ".external", "external", create); }
-inline constexpr std::string_view retired_suffix = ".external.retired-";
 inline std::string retired(fs::path const& target, std::string const& token, bool create = false)
 {
     require(replot_digest(token), "invalid external retirement token");
@@ -546,7 +645,7 @@ template<class Select, class Visit> void for_each_entry(fs::path const& director
                         farm_metadata_detail::private_directory(index, *pin);
                     }
                     auto logical = target;
-                    if (part == "group.partial") logical += ".partial";
+                    if (part == "group.partial" || part == literal_partial) logical += ".partial";
                     else if (part == "external") logical += ".external";
                     else if (part == "retired")
                     {
@@ -572,7 +671,7 @@ template<class Select, class Visit> void for_each_entry(fs::path const& director
             // A short bytewise target cannot have any private working entry.
             // Otherwise ask the filesystem about this exact name, including
             // aliases, without opening another user's workspace.
-            if (traditional_sibling(single, std::string(retired_suffix) + std::string(64, '0'))) return;
+            if (all_traditional_siblings(single)) return;
             if (farm_metadata_detail::present(entry / single.filename(), file_io::FileUse::ordinary)) scan(single.filename());
             return;
         }
@@ -591,7 +690,10 @@ template<class Path> std::string path(Path const& value)
     file_io::Stat staged{}, final{};
     auto const private_name = existing_sibling(target, ".partial", "group.partial", staged);
     if (!private_name) return name;
-    require(file_io::inspect_link(name, &final) && errno == ENOENT,
+    auto const absent = file_io::inspect_link(name, &final);
+    if (!absent && *private_name == name + ".partial" && unrelated_short_sibling(target, final, file_io::native_path(*private_name), staged))
+        return name;
+    require(absent && errno == ENOENT,
         "both the group output and its .partial file exist; resume the original writer to finish an interrupted move, or preserve both files and resolve the conflict");
     return *private_name;
 }
@@ -808,18 +910,25 @@ inline bool marked(fs::path const& path)
     if (size < 0) throw fs::filesystem_error("inspect group publication receipt", path, {errno, std::generic_category()});
     return true;
 }
-inline void recover(fs::path const& requested)
+inline void recover(fs::path const& requested, fs::path const& alternate_public = {})
 {
     auto const target = destination_path(requested);
+    auto const alternate = alternate_public.empty() ? target : destination_path(alternate_public);
+    require(same_entry(target.parent_path(), alternate.parent_path()), "group publication destination directory changed");
     file_io::Stat staged{}, final{};
     auto work = existing_sibling(target, ".partial", "group.partial", staged);
-    bool const published = !file_io::inspect_link(target, &final);
+    bool const published = !file_io::inspect_link(alternate, &final);
     require(published || errno == ENOENT, "cannot inspect the group publication destination");
     if (!work && !published) return;
-    if (work && published && !file_io::same_file(staged, final)) return; // Ordinary collision diagnostics preserve both files.
+    if (work && published && !file_io::same_file(staged, final))
+    {
+        if (*work != file_io::path_text(target) + ".partial" ||
+            !unrelated_short_sibling(alternate, final, file_io::native_path(*work), staged) || !marked(alternate)) return;
+        work.reset(); // The public inode may hold an interrupted move to its separate native key.
+    }
     auto const& observed = work ? staged : final;
     if (!file_io::is_regular(observed.st_mode)) return;
-    auto const opened = work ? file_io::native_path(*work) : target;
+    auto const opened = work ? file_io::native_path(*work) : alternate;
     Handle file(::open(opened.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
     auto const held = farm::inventory_detail::stat(file);
     require(file_io::same_file(observed, held), "group publication changed before recovery");
@@ -836,21 +945,89 @@ inline void recover(fs::path const& requested)
         require(file_io::same_file(held, farm::inventory_detail::stat(file)), "group publication changed before acquiring its NFS recovery lock");
     }
     require(!file_io::lock_file(file.fd, file_io::lock_exclusive | file_io::lock_nonblocking), "group publication is already in use");
-    Entry visible(target), hidden(work ? file_io::native_path(*work) : file_io::native_path(partial(target)));
-    auto const intent = read_receipt(file.fd, size_t(receipt_size)), publish = receipt(hidden, visible, held), hide = receipt(visible, hidden, held);
-    require(intent == publish || intent == hide, "the group publication receipt no longer matches these files and directories; preserve both names, mount the original destination and resume the original command");
-    auto const& from = intent == publish ? hidden : visible;
-    auto const& to = intent == publish ? visible : hidden;
+    Entry visible(alternate);
+    auto const hidden_path = work ? file_io::native_path(*work) : file_io::native_path(partial(target));
+    std::optional<Entry> hidden;
+    file_io::Stat parent{};
+    if (!file_io::inspect_link(hidden_path.parent_path(), &parent)) hidden.emplace(hidden_path);
+    else require(!work && errno == ENOENT, "cannot inspect the previous private publication directory");
+    auto const intent = read_receipt(file.fd, size_t(receipt_size));
+    auto const publish = hidden ? receipt(*hidden, visible, held) : std::string{};
+    auto const hide = hidden ? receipt(visible, *hidden, held) : std::string{};
+    if (intent != publish && intent != hide)
+    {
+        // A named grow can hide the old public name before choosing the
+        // next published member count. Check the original hide pair first.
+        Entry original(target);
+        if (hidden && alternate != target && intent == receipt(original, *hidden, held))
+        { check_owner(original, *hidden, held); finish(original, *hidden, file, held, nullptr); return; }
+        if (!work && published && held.st_nlink == 1)
+            if (auto key = pin_work_directory(target, false))
+            {
+                for (auto const* name : {literal_partial, "group.partial"})
+                {
+                    Entry payload(key->path / name);
+                    if (intent == receipt(visible, payload, held))
+                    { check_owner(visible, payload, held); finish(visible, payload, file, held, nullptr); return; }
+                    if (intent == receipt(payload, visible, held))
+                    { check_owner(payload, visible, held); finish(payload, visible, file, held, nullptr); return; }
+                }
+            }
+        // After the final unlink only the real visible name may survive.
+        // The receipt carries length-prefixed native directory and leaf
+        // identities. Reconstruct only a private sibling under this root,
+        // then require an exact match of the entire pinned move receipt.
+        auto const line = intent.find('\n');
+        auto text = std::string_view(intent);
+        auto field = [&](std::string_view& out)
+        {
+            auto const sep = text.find(':'); size_t length = 0;
+            if (sep == text.npos || !sep) return false;
+            auto const value = std::from_chars(text.data(), text.data() + sep, length);
+            if (value.ec != std::errc{} || value.ptr != text.data() + sep || length > text.size() - sep - 1) return false;
+            text.remove_prefix(sep + 1); out = text.substr(0, length); text.remove_prefix(length); return true;
+        };
+        if (!work && published && held.st_nlink == 1 && line != intent.npos)
+        {
+            text.remove_prefix(line + 1);
+            std::string_view directory_id, leaf;
+            if (field(directory_id) && field(leaf) && text == "\n" + visible.identity() && leaf.ends_with(".partial") &&
+                leaf.find('/') == leaf.npos && leaf.find('\0') == leaf.npos)
+            {
+                bool completed = false;
+                auto candidate = [&](fs::path const& name) {
+                    if (completed) return;
+                    Entry from(name);
+                    if (intent != receipt(from, visible, held)) return;
+                    check_owner(from, visible, held); finish(from, visible, file, held, nullptr); completed = true;
+                };
+                candidate(target.parent_path() / std::string(leaf));
+                if (!completed && (leaf == "group.partial" || leaf == literal_partial))
+                    pos2gpu::for_each_private_entry(target.parent_path(), [&](fs::path const& entry) {
+                        auto const index = target.parent_path() / entry;
+                        if (farm_metadata_detail::group_work_kind(index, true) != farm_metadata_detail::GroupWork::index) return;
+                        pos2gpu::for_each_private_entry(index, [&](fs::path const& key) {
+                            if (auto pin = pin_work_directory(target.parent_path() / key, false))
+                                candidate(pin->path / file_io::native_path(leaf));
+                        });
+                    });
+                if (completed) return;
+            }
+        }
+        throw std::runtime_error("the group publication receipt no longer matches these files and directories; preserve both names, mount the original destination and resume the original command");
+    }
+    auto const& from = intent == publish ? *hidden : visible;
+    auto const& to = intent == publish ? visible : *hidden;
     check_owner(from, to, held); finish(from, to, file, held, nullptr);
 }
 } // namespace linked_move
 #endif
-inline void recover(fs::path const& target)
+inline void recover(fs::path const& target, fs::path const& alternate_public = {})
 {
 #ifdef __linux__
-    linked_move::recover(target);
+    linked_move::recover(target, alternate_public);
 #else
-    (void)target;
+    (void)target; (void)alternate_public;
 #endif
 }
 
@@ -973,19 +1150,39 @@ template<class Path> int open(Path const& value, int flags, bool private_output 
     return fd;
 }
 
-template<class Path> void hide(Path const& value, int* writer = nullptr)
+template<class Path> void hide(Path const& value, int* writer = nullptr, char const* indexed_payload = nullptr)
 {
     auto const target = destination_path(file_io::native_path(value));
     if (pending(target)) return;
-    rename(file_io::path_text(target), partial(target, true), writer);
+    auto const name = file_io::path_text(target);
+    if (!indexed_payload)
+    {
+        auto const destination = partial(target, true);
+        file_io::Stat visible{}, adjacent{};
+        if (destination != name + ".partial" || file_io::inspect_link(destination, &adjacent) ||
+            file_io::inspect_link(target, &visible) || !unrelated_short_sibling(target, visible, file_io::native_path(destination), adjacent))
+        { rename(name, destination, writer); return; }
+        indexed_payload = plot_suffix(target) ? literal_partial : "group.partial";
+    }
+    auto key = pin_work_directory(target, true, nullptr, true);
+    require(key.has_value(), "cannot reserve the original publication name");
+    rename(name, file_io::path_text(key->path / indexed_payload), writer);
 }
-template<class Path> void publish(Path const& value, int* writer = nullptr)
+template<class Path> void publish(Path const& value, int* writer = nullptr, fs::path const& public_name = {})
 {
     auto const target = destination_path(file_io::native_path(value));
     if (!pending(target)) return;
     auto const from = partial(target);
-    rename(from, file_io::path_text(target), writer);
-    if (!traditional_sibling(target, std::string(retired_suffix) + std::string(64, '0')))
+    auto const visible = public_name.empty() ? target : destination_path(public_name);
+    require(same_entry(visible.parent_path(), target.parent_path()), "published group must stay in its owning directory");
+    try { rename(from, file_io::path_text(visible), writer); }
+    catch (fs::filesystem_error const& error)
+    {
+        if (error.code() != std::errc::file_exists) throw;
+        throw fs::filesystem_error("The publication path is occupied. The completed group is still staged. "
+            "Preserve the existing file at another location and resume the same job to publish it", visible, error.code());
+    }
+    if (file_io::native_path(from).parent_path() != target.parent_path() || !all_traditional_siblings(target))
         if (auto pin = pin_work_directory(target, false))
             release_empty_key(pin, farm::inventory_detail::stat(pin->handle), file_io::native_path(from).parent_path() == pin->path);
 }

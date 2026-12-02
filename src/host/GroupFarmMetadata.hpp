@@ -5,12 +5,15 @@
 #include "host/PlotOutputTemp.hpp"
 #include "host/Random.hpp"
 #include "host/WindowsFile.hpp"
+#include <atomic>
 #include <charconv>
 #include <iomanip>
 #include <memory>
 #include <optional>
 #include <span>
 #include <sstream>
+
+namespace pos2gpu { struct BatchEntry; }
 
 namespace group_grow
 {
@@ -1100,33 +1103,74 @@ inline std::optional<std::string> migration_publication_job(std::filesystem::pat
     if (parsed && !parsed->job.empty()) return parsed->job;
     return {};
 }
+// The installed controller supplies the saved key/assignment check. Standalone
+// host-library callers have no controller and retain conservative admission.
+using StandaloneFarmOutputCheck = void (*)(FarmingMetadataDirectory const&, std::filesystem::path const&,
+    pos2gpu::BatchEntry const*);
+inline std::atomic<StandaloneFarmOutputCheck> standalone_farm_output_check{};
 inline bool require_unmanaged_group_directory(std::filesystem::path const& directory, bool farm_name = false,
-    std::filesystem::path const& output = {})
+    std::filesystem::path const& output = {}, pos2gpu::BatchEntry const* requested = nullptr)
 {
     using namespace farm_metadata_detail;
     require(!farming_metadata_namespace(output.empty() ? directory : output, true),
         "standalone group writers cannot change a migration-managed directory or the reserved .xchplot2 metadata or group workspace directories. Use fill with its saved job");
     auto const root = file_io::resolved_path(directory);
-    // Ordinary writers also run on volumes without grouped recovery support.
-    // Apply its stricter filesystem and identity checks when bookkeeping exists.
+    auto const check = standalone_farm_output_check.load(std::memory_order_relaxed);
+    bool recorded = false;
     auto const use = file_io::FileUse::ordinary;
-    if (!present(root / ".xchplot2", use) && !records(root, use)) return false;
-    FarmingMetadataDirectory metadata(root);
-    for (auto const* name : {"grow-replot.plan", "grow-replot.plan.next", "grow-replot.review"})
-        require(!present(metadata.path / name), "standalone group writers cannot change a migration-managed directory; use fill with its saved job");
-    require(!farm_name || !metadata.recorded, "this output belongs to a saved farming job; use fill with its saved job");
-    return metadata.recorded;
+    for (auto current = root;; current = current.parent_path())
+    {
+        auto const marker = current / ".xchplot2";
+        bool managed = records(current, use);
+        if (present(marker, use))
+        {
+            file_io::Stat info{};
+            require(!file_io::inspect_link(marker, &info, use), "farming metadata changed while checking the output");
+            managed = managed || current == root || file_io::is_regular(info.st_mode) ||
+                (file_io::is_directory(info.st_mode) && records(marker, use));
+        }
+        if (managed)
+        {
+            if (current != root)
+            {
+                // The farm's public-file search also stops at child mounts.
+                auto existing = root;
+                while (existing != current && !present(existing, use)) existing = existing.parent_path();
+                farm::inventory_detail::RootHandle child(existing, use), parent(current, use);
+                if (farm::inventory_detail::stat(child.handle, use).st_dev != farm::inventory_detail::stat(parent.handle, use).st_dev) break;
+#ifdef __linux__
+                auto const mount = farming_mount_id(parent.handle.fd);
+                if (mount && farming_mount_id(child.handle.fd) != mount) break;
+#endif
+            }
+            FarmingMetadataDirectory metadata(current);
+            for (auto const* name : {"grow-replot.plan", "grow-replot.plan.next", "grow-replot.review"})
+                require(!present(metadata.path / name), "standalone group writers cannot change a migration-managed directory. "
+                    "Its published migration groups are immutable. Use fill with its saved job");
+            if (current == root) recorded = metadata.recorded;
+            require(!metadata.recorded || !farm_name || !output.empty(),
+                "this directory belongs to a saved farming job; use fill with its saved job");
+            if (metadata.recorded && !output.empty())
+            {
+                if (check) check(metadata, output, requested);
+                else require(!farm_name, "this output belongs to a saved farming job; use fill with its saved job");
+            }
+        }
+        if (!check || (output.empty() && !farm_name) || current == current.parent_path()) break;
+    }
+    return recorded;
 }
-inline bool require_unmanaged_group_output(std::filesystem::path const& path)
+inline bool require_unmanaged_group_output(std::filesystem::path const& path, pos2gpu::BatchEntry const* requested = nullptr)
 {
     auto const name = writer_filename(path);
     farm_metadata_detail::require(!farming_control_filename(name), "output filename is reserved for farming job recovery");
     farm_metadata_detail::require(!name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),
         "group construction files belong to their original output; resume its owning job");
-    farm_metadata_detail::require(!migration_publication_job(file_io::native_path(name)),
-        "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
+    if (!standalone_farm_output_check.load(std::memory_order_relaxed))
+        farm_metadata_detail::require(!migration_publication_job(file_io::native_path(name)),
+            "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
     return require_unmanaged_group_directory(file_io::absolute_path(path).parent_path(),
-        name.starts_with("grow-group-"), path);
+        name.starts_with("grow-group-"), path, requested);
 }
 struct FarmingOutputLock : farm::inventory_detail::Handle
 {
@@ -1207,13 +1251,13 @@ inline int lock_farming_directory(int directory, int flags, file_io::FileUse use
 #endif
     return file_io::lock_file(directory, flags, use);
 }
-inline FarmingOutputLock lock_unmanaged_group_output(std::filesystem::path const& path)
+inline FarmingOutputLock lock_unmanaged_group_output(std::filesystem::path const& path, pos2gpu::BatchEntry const* requested = nullptr)
 {
     using namespace farm_metadata_detail;
     // A saved ordinary farm already reserves its own names. Independent
     // outputs can coexist with its exclusive coordinator. In a fresh directory
     // keep a coordinator from claiming the namespace during the named write.
-    if (require_unmanaged_group_output(path)) return {};
+    if (require_unmanaged_group_output(path, requested)) return {};
     auto const root = file_io::resolved_path(file_io::absolute_path(path).parent_path());
     auto const use = file_io::FileUse::ordinary;
     int const fd = file_io::open_file(root, file_io::read_only | file_io::directory | file_io::no_follow | file_io::close_on_exec, 0600, use);
@@ -1224,7 +1268,7 @@ inline FarmingOutputLock lock_unmanaged_group_output(std::filesystem::path const
     file_io::Stat held{}, current{};
     require(!file_io::inspect_fd(fd, &held, use) && !file_io::inspect_link(root, &current, use) && file_io::same_file(held, current),
         "destination directory changed while acquiring its lock");
-    require_unmanaged_group_output(path);
+    require_unmanaged_group_output(path, requested);
     return pin;
 }
 inline void require_farming_export_path(std::filesystem::path const& output)
@@ -1232,7 +1276,7 @@ inline void require_farming_export_path(std::filesystem::path const& output)
     farm_metadata_detail::require(!farming_metadata_namespace(output, true),
         "save plans and profiles outside the reserved .xchplot2 metadata or group workspace directories");
     auto const name = writer_filename(output);
-    farm_metadata_detail::require(!farming_control_filename(name) && !name.starts_with("grow-group-") &&
+    farm_metadata_detail::require(!farming_control_filename(name) && !farming_publication_name(name) &&
         !name.ends_with(".gplot.partial") && !name.ends_with(".plot2.partial"),
         "export filename is reserved for farming job recovery or outputs");
 }

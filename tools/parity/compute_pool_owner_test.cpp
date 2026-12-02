@@ -96,12 +96,12 @@ void failed_successor_publication(grow_controller_test::Arguments args, fs::path
     args.farming_max_eligible_groups = 16; args.pool_output = "packed"; args.pool_codec_ram = 0;
     args.pool_owner = "failed-successor";
     auto const destination = args.target;
-    auto published = [](fs::path const& directory, uint64_t ordinal) -> fs::path
+    auto published = [&](fs::path const& directory, uint64_t ordinal) -> fs::path
     {
-        for (auto const& file : fs::directory_iterator(directory))
-            if (auto const name = farming_publication_name(file_io::path_text(file.path().filename()));
-                name && name->ordinal == ordinal && !name->member.empty()) return file.path();
-        return {};
+        auto const state = load_farming_state(farming_metadata_path(directory, "grow-farm.plan", false), args.max_ram);
+        auto const identity = farming_identity(saved_farming_keys(state), state, state.directories.front(), ordinal);
+        auto const plot = GroupOutputIndex(directory, args.max_ram / 8).find(initial_identity(identity));
+        return plot ? plot->path : fs::path{};
     };
     auto const worker = original.status().identity;
     std::atomic<unsigned> selected{0}, before_publication{0}, after_publication{0};
@@ -288,14 +288,16 @@ void concurrent_writer_publication(grow_controller_test::Arguments args, fs::pat
     for (auto const& lane : state.directories)
     {
         auto const requested = farming_identity(keys, state, lane, 0);
-        auto const directory = file_io::native_path(lane.directory), actual = member_group_path(directory, 0, requested);
+        auto const directory = file_io::native_path(lane.directory);
+        auto const actual = GroupOutputIndex(directory, args.max_ram / 8).find(initial_identity(requested));
+        require(actual.has_value(), "published group for the assigned lane is missing");
         std::vector<std::vector<uint64_t>> raw;
         for (uint16_t i = 0; i < args.group_members; ++i)
             raw.push_back(worker_original_reference(requested.params.get_k(), requested.params.get_strength(),
                 requested.params.get_plot_params_for_index(i).get_plot_id().data()));
         auto const final = root / (directory.filename().string() + ".canonical");
         Engine reference(final.string(), cfg, false, initial_identity(requested)); reference.confirm_identity();
-        require(reference.append(Members(raw)).accepted && contents(final) == contents(actual), "multi-writer fill changed canonical group bytes");
+        require(reference.append(Members(raw)).accepted && contents(final) == contents(actual->path), "multi-writer fill changed canonical group bytes");
     }
 }
 

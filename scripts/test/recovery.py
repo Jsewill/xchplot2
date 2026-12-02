@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shlex
 import shutil
 import signal
@@ -28,6 +29,99 @@ def output_entries(directory):
         assert not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT, lock
         entries.remove(lock)
     return entries
+
+
+def check_public_plot_names(binary, root, farmer):
+    parent = root / "unrelated parent"
+    parent.mkdir()
+    (parent / ".xchplot2").mkdir()
+    directory = parent / "named plots"
+    directory.mkdir()
+    seed = "a5" * 32
+    config = ["--config", os.devnull]
+    cpu = ["--devices", "cpu", "--compute", "off", "--quiet", *config]
+
+    def run(*args, code=0, error=None):
+        result = subprocess.run([str(binary), *map(str, args)], capture_output=True, text=True,
+                                encoding="utf-8", timeout=90)
+        assert result.returncode == code, (args, result)
+        if error is not None:
+            assert error in result.stderr, result
+        return result.stdout.strip()
+
+    def plot(collection, *args):
+        return run("plot", "-k", 18, "-f", farmer, "-p", farmer, "-S", seed, "-o", directory,
+                   "--collection", collection, *cpu, *args)
+
+    original = Path(plot(0))
+    group = original.read_bytes()[5:37].hex()
+    assert original.name == f"plot-k18-{group}.gplot"
+    other = Path(plot(7))
+    assert re.fullmatch(f"gplot-{group}-s02-m007-x00001-" + r"\d{4}(?:-\d{2}){4}\.gplot", other.name)
+    assert other.read_bytes()[41] == 7 and original.read_bytes()[41] == 0
+    group_file = Path(plot(7, "--group-members", 2, "--workers", 1, "-M", "512M"))
+    assert re.fullmatch(f"gplot-{group}-s02-m007-x00002-" + r"\d{4}(?:-\d{2}){4}\.gplot", group_file.name)
+    assert int.from_bytes(group_file.read_bytes()[39:41], "little") == 2
+
+    # Repeat the seeded job using an earlier recorded publication minute.
+    other_job, = (p for p in directory.glob("xchplot2-job-*.tsv") if other.name in p.read_text(encoding="utf-8"))
+    previous = other.with_name(other.name[:-22] + "2000-01-02-03-04.gplot")
+    previous_saved = other_job.read_bytes().replace(other.name.encode(), previous.name.encode())
+    other_job.write_bytes(previous_saved)
+    other.rename(previous)
+    assert Path(plot(7)) == previous and other_job.read_bytes() == previous_saved
+    other = previous
+
+    # A saved job's basename is a locator. Retain old manifests and recover
+    # its actual public file even when another collection occupies that name.
+    manifest, = (p for p in directory.glob("xchplot2-job-*.tsv") if original.name in p.read_text(encoding="utf-8"))
+    old_name = "plot-k18-" + hashlib.sha256(bytes.fromhex(group) + bytes(3)).hexdigest() + ".gplot"
+    saved = manifest.read_bytes().replace(original.name.encode(), old_name.encode())
+    manifest.write_bytes(saved)
+    renamed = directory / "arbitrary public name"
+    original.rename(renamed)
+    decoy = directory / old_name
+    shutil.copyfile(other, decoy)
+    before = {p: (p.stat().st_ino, p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
+              for p in (renamed, other, decoy)}
+    assert Path(plot(0, "--resume", "--manifest", manifest)) == renamed
+    run("batch", manifest, "--resume", *cpu)
+    assert manifest.read_bytes() == saved and not original.exists()
+    assert all((p.stat().st_ino, p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest()) == held
+               for p, held in before.items())
+    run("verify", renamed, "--full", "--trials", 100, *config)
+    # With the seed the CLI can also reconstruct a missing private manifest.
+    # The newly recorded locator may already have been renamed on disk.
+    backup = manifest.rename(parent / "saved private manifest")
+    assert Path(plot(0, "--resume")) == renamed and not original.exists()
+    assert manifest.exists() and backup.read_bytes() == saved
+    manifest.unlink()
+    backup.rename(manifest)
+    if os.name == "posix" and os.geteuid() != 0:
+        closed = directory / "unreadable folder"
+        closed.mkdir()
+        hidden = renamed.rename(closed / "unknown name")
+        closed.chmod(0)
+        try:
+            run("batch", manifest, "--resume", *cpu, code=2, error="restore read access")
+        finally:
+            closed.chmod(0o700)
+            hidden.rename(renamed)
+    duplicate = directory / "second matching public copy"
+    shutil.copyfile(renamed, duplicate)
+    run("batch", manifest, "--resume", *cpu, code=2)
+    assert duplicate.read_bytes() == renamed.read_bytes() and manifest.read_bytes() == saved
+
+    # Raw members carry their member index on disk, including nonzero
+    # indices. Two names and the explicit caller override can coexist.
+    for index in (0, 1):
+        raw = Path(run("test", 18, group, 2, index, 7, "--raw", "--no-gpu-all", "-o", directory, *config).removeprefix("Wrote: "))
+        assert raw.name == f"plot-{group}-s02-m007-i{index:05d}.plot2"
+        assert int.from_bytes(raw.read_bytes()[39:41], "little") == index
+    custom = Path(run("test", 18, group, 2, 1, 7, "--raw", "--no-gpu-all", "-o", directory,
+                      "--out-name", "caller chosen output", *config).removeprefix("Wrote: "))
+    assert custom.name == "caller chosen output" and custom.read_bytes() == raw.read_bytes()
+    print("PASS official plot names, independent collections, saved and renamed outputs, misleading names and raw member indices")
 
 
 def windows_filesystem(file):
@@ -98,6 +192,11 @@ int flock(int fd, int operation)
     struct stat held, directory;
     if (parent && (operation & LOCK_EX) && !fstat(fd, &held) && S_ISDIR(held.st_mode) &&
         !stat(parent, &directory) && held.st_dev == directory.st_dev && held.st_ino == directory.st_ino) {
+        const char *source = getenv("FARM_OUTPUT_RACE_SOURCE");
+        if (source) {
+            if (renameat(AT_FDCWD, source, fd, "operator archive")) _exit(90);
+            return syscall(SYS_flock, fd, operation);
+        }
         int out = openat(fd, "grow-group-00000000000000000000.gplot", O_CREAT | O_EXCL | O_WRONLY, 0600);
         static const char contents[] = "competing output";
         if (out < 0 || write(out, contents, sizeof(contents) - 1) != sizeof(contents) - 1 || close(out)) _exit(90);
@@ -157,6 +256,26 @@ int syncfs(int fd)
     return syscall(SYS_syncfs, fd);
 }
 
+size_t fwrite(const void *data, size_t size, size_t count, FILE *stream)
+{
+    const char *directory = getenv("BENCH_WRITE_FAULT"), *fault = getenv("BENCH_WRITE_ERRNO");
+    if (directory && fault && size && count) {
+        char fd[64], path[4096];
+        snprintf(fd, sizeof(fd), "/proc/self/fd/%d", fileno(stream));
+        ssize_t length = readlink(fd, path, sizeof(path) - 1);
+        if (length > 0) {
+            path[length] = 0;
+            size_t prefix = strlen(directory);
+            if (!strncmp(path, directory, prefix) && !strncmp(path + prefix, "/.partial.", 10)) {
+                errno = atoi(fault);
+                return 0;
+            }
+        }
+    }
+    size_t (*original)(const void *, size_t, size_t, FILE *) = dlsym(RTLD_NEXT, "fwrite");
+    return original(data, size, count, stream);
+}
+
 int remove(const char *path)
 {
     const char *directory = getenv("BENCH_REMOVE_FAULT");
@@ -214,6 +333,11 @@ def check_publication_sync(binary, out, farmer, probe):
                                 capture_output=True, text=True, timeout=90)
         assert failed.returncode == 2 and not failed.stdout and "plot publication directory" in failed.stderr, failed
         assert list(bench.iterdir()) == [unrelated] and unrelated.read_bytes() == b"preserve"
+    for error in (errno.ENOSPC, errno.EDQUOT):
+        failed = subprocess.run(command, env=dict(probe, BENCH_WRITE_FAULT=str(bench), BENCH_WRITE_ERRNO=str(error)),
+                                capture_output=True, text=True, timeout=90)
+        assert failed.returncode == 2 and not failed.stdout and os.strerror(error) in failed.stderr, failed
+        assert str(bench / ".partial.") in failed.stderr and list(bench.iterdir()) == [unrelated]
     failed = subprocess.run(command, env=dict(probe, BENCH_REMOVE_FAULT=str(bench)), capture_output=True, text=True, timeout=90)
     retained, = bench.glob("bench-*.gplot")
     assert failed.returncode == 2 and not failed.stdout and "cannot remove " + str(retained) in failed.stderr, failed
@@ -359,7 +483,7 @@ def check_publication_sync(binary, out, farmer, probe):
 
 def check_bench_interruption(binary, out, cancel_signal):
     for keep, pass_number, mutation in ((False, 1, None), (True, 1, None), (True, 2, None),
-                                        (False, 1, "replace"), (False, 1, "rewrite")):
+                                        (False, 1, "reuse"), (True, 1, "replace"), (True, 1, "rewrite")):
         destination = out / f"bench é-{keep}-{pass_number}-{mutation}"
         destination.mkdir()
         unrelated = destination / "unrelated.gplot"
@@ -371,7 +495,7 @@ def check_bench_interruption(binary, out, cancel_signal):
                 "-o", str(destination)]
         if keep:
             args.append("--keep")
-        changed_output = bool(mutation)
+        changed_output = mutation in ("replace", "rewrite")
         with path.open("w", encoding="utf-8") as log:
             process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
@@ -385,7 +509,13 @@ def check_bench_interruption(binary, out, cancel_signal):
                                 if " done: bench-" in line)
                     changed = destination / name
                     marker = b"preserve changed file"
-                    before = changed.stat()
+                    if mutation == "reuse":
+                        # The completed temporary name is free before the next file
+                        # finishes. A later occupant belongs to the caller.
+                        with changed.open("xb") as plot:
+                            plot.write(marker)
+                    else:
+                        before = changed.stat()
                     if mutation == "replace":
                         # A replacement may reuse a FAT directory slot as well as its size and write time.
                         changed.rename(out / "saved benchmark plot")
@@ -395,7 +525,7 @@ def check_bench_interruption(binary, out, cancel_signal):
                         os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
                         after = changed.stat()
                         assert after.st_size == before.st_size and after.st_mtime_ns == before.st_mtime_ns
-                    else:
+                    elif mutation == "rewrite":
                         with changed.open("rb") as plot:
                             prefix = plot.read(len(marker))
                             filesystem = windows_filesystem(plot) if os.name == "nt" else ""
@@ -445,10 +575,13 @@ def check_bench_interruption(binary, out, cancel_signal):
         assert (pass_number - 1) * count < len(completed) < pass_number * count, completed
         expected = completed[:count] if pass_number == 2 and "compute+cache uses" not in detail else completed
         kept = [Path(line.removeprefix("[bench] kept ")) for line in detail.splitlines() if line.startswith("[bench] kept ")]
-        assert set(kept) == {destination / name for name in expected if keep}, detail
-        remaining = {unrelated, *kept}
+        expected_kept = {destination / name for name in expected if keep}
         if changed_output:
+            expected_kept.remove(changed)
             assert "[bench] preserving changed output: " + str(changed) in detail, detail
+        assert set(kept) == expected_kept, detail
+        remaining = {unrelated, *kept}
+        if changed_output or mutation == "reuse":
             with changed.open("rb") as plot:
                 assert plot.read(len(marker)) == marker
             remaining.add(changed)
@@ -758,6 +891,7 @@ def main(cancel_signal):
                     job.write_text(original, encoding="utf-8")
                     row = next(line for line in job.read_text(encoding="utf-8").splitlines()
                                if line and not line.startswith("#")).rsplit(' "', 2)[0]
+                    check_public_plot_names(binary, out, farmer)
                     check_publication_paths(binary, out, row, common)
                     preload = publication_sync_environment(out)
                     if preload:

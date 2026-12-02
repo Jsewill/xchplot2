@@ -163,7 +163,7 @@ struct GroupOptions : GroupComputeOptions
     bool resume = false, group_auto = false, plan_only = false, directory_farm = false, metadata_only = false, assess_jobs = false;
     bool resume_set = false;
     bool calibrate = false, calibration_worker = false;
-    bool replot_proof_worker = false, replot_structure_worker = false;
+    bool replot_proof_worker = false, replot_structure_worker = false, replot_content_check = false;
     uint64_t replot_proof_cpus = 0, replot_proof_solves = 1;
     bool protected_resources = false;
     std::shared_ptr<group_grow::DiskIoGovernor> disk_io;

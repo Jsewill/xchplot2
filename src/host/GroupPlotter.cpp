@@ -1,5 +1,6 @@
 // Same-file group growth and bounded rollover. Ordinary upstream group bytes.
 #include "host/PlotParameters.hpp"
+#include "host/PlotNames.hpp"
 #include "host/GroupEngine.hpp"
 #include "host/GroupStaging.hpp"
 #include "host/GroupStorage.hpp"
@@ -24,6 +25,7 @@
 #include "host/GroupFarmProgress.hpp"
 #include "host/GroupFarmMigration.hpp"
 #include "host/GroupFarmInventory.hpp"
+#include "host/GroupOutputIndex.hpp"
 #include "host/GroupFarmResources.hpp"
 #include "host/GroupFarmAdapters.hpp"
 #include "host/GroupFarmRetirement.hpp"
@@ -35,6 +37,7 @@
 #include "host/GroupPlotter.hpp"
 #include "gpu/DeviceIds.hpp"
 #ifdef XCHPLOT2_GROUP_COMMANDS
+#include "host/Cancel.hpp"
 #include "host/ComputeSession.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "host/NumaTopology.hpp"
@@ -3494,6 +3497,7 @@ struct Metrics : group_grow::Stats
     long double farming_response_bound_seconds = 0, farming_dynamic_work_seconds_per_sp = 0;
     uint64_t farming_certified_max_eligible_groups = 0;
     std::string stop_reason, construction_selected;
+    fs::path publication_path;
     std::string stream_input_trial = "not-tried";
     void record_generation(std::string_view mode, uint64_t bytes)
     {
@@ -3536,10 +3540,13 @@ struct Output
     std::array<uint8_t, 32> publication_id{};
     std::optional<uint64_t> publication_batch;
     bool member_named = false, migration_output = false, legacy_plot2 = false;
+    // Relative to the saved destination, which can reappear at another mount.
+    fs::path locator;
+    bool misplaced = false;
+    uint16_t immutable_members = 0;
     uint64_t charge() const { return sum(std::max({bytes, allocated, reservation}), auxiliary); }
 };
-using group_grow::migration_publication_job;
-Output snapshot(fs::path const& path, uint64_t ordinal)
+Output snapshot(fs::path const& path, uint64_t ordinal, fs::path const& root = {}, bool historical_name = true)
 {
     file_io::Stat info{};
     require(publication::inspect(path, &info) == 0 && file_io::is_regular(info.st_mode) && info.st_nlink == 1 &&
@@ -3548,6 +3555,13 @@ Output snapshot(fs::path const& path, uint64_t ordinal)
     Output result{ordinal, uint64_t(info.st_dev), uint64_t(info.st_ino), uint64_t(info.st_size),
             product(uint64_t(info.st_blocks), 512), info.st_mtim.tv_sec, info.st_mtim.tv_nsec,
             info.st_ctim.tv_sec, info.st_ctim.tv_nsec};
+    if (!root.empty())
+    {
+        auto const target = file_io::resolved_path(path.parent_path()) / path.filename();
+        result.locator = target.lexically_relative(file_io::resolved_path(root));
+        require(!result.locator.empty() && *result.locator.begin() != "..", "group output escaped its saved destination");
+    }
+    if (!historical_name) return result;
     auto name = file_io::path_text(path.filename());
     if (name.ends_with(".partial")) name.resize(name.size() - std::string_view(".partial").size());
     if (auto parsed = group_grow::farming_publication_name(name))
@@ -3584,21 +3598,24 @@ struct PublishedRetirements
 std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
     fs::path const& path, Output& output, uint64_t memory_limit, RetiredPublicationResolver const& published = {},
     std::optional<bool> metadata_layout = {}, std::span<group_grow::ConstructionPathBinding const> path_bindings = {},
-    group_grow::FarmingPathExclusions const& exclusions = group_grow::FarmingPathExclusions{})
+    group_grow::FarmingPathExclusions const& exclusions = group_grow::FarmingPathExclusions{},
+    fs::path const& migration_root = {}, std::string_view migration_job = {})
 {
     output.auxiliary = output.auxiliary_allocated = output.retired = output.retired_allocated = output.reservation = 0;
     std::optional<group_grow::ExternalEngine::Inspection> active;
     std::vector<fs::path> directories{path.parent_path()};
     std::unique_ptr<group_grow::FarmingReplotDirectory> metadata;
     uint64_t directory_memory = 0;
-    if (published) if (auto const job = migration_publication_job(path))
+    if (published && !migration_job.empty())
     {
         // Discovery and the controller's exact alias mapping retain separate
         // native directory pins, including Windows ancestor handles.
-        directory_memory = product(group_grow::farming_metadata_memory_bound(path.parent_path(), *job), 2);
+        auto const job = std::string(migration_job);
+        directory_memory = product(group_grow::farming_metadata_memory_bound(migration_root, job), 2);
         require(directory_memory < memory_limit, "published migration metadata directory pins exceed --max-host-ram");
-        metadata = std::make_unique<group_grow::FarmingReplotDirectory>(path.parent_path(), *job, false, metadata_layout);
+        metadata = std::make_unique<group_grow::FarmingReplotDirectory>(migration_root, job, false, metadata_layout);
         if (!metadata->metadata.legacy && metadata->pin) directories.push_back(metadata->path);
+        if (metadata->metadata.legacy && migration_root != path.parent_path()) directories.push_back(migration_root);
     }
     for (auto const& directory : directories) publication::for_each_entry(directory,
         [&](fs::path const& target) { return published && target.extension() == ".building"; },
@@ -3699,19 +3716,14 @@ void preserve_retired(group_grow::ScratchPool& pool, fs::path const& target, uin
         { require(errno == ENOENT, "cannot inspect projected retired construction parent"); return; }
         require(file_io::is_directory(parent.st_mode), "projected retired construction parent is not a directory");
     }
-    publication::for_each_entry(target.parent_path(), [&](fs::path const& candidate) {
-        return rollover && file_io::path_text(candidate.filename()).starts_with("grow-group-");
-    }, [&](fs::path const& logical, fs::path const& physical) {
+    publication::for_each_entry(target.parent_path(), [&](fs::path const&) { return rollover; },
+    [&](fs::path const& logical, fs::path const& physical) {
         auto const name = file_io::path_text(logical.filename());
         auto const position = name.rfind(".external.retired-");
         if (position == std::string::npos) return;
-        auto const base = name.substr(0, position);
-        auto original = target;
-        if (file_io::native_path(base) != target.filename() && !publication::retired_holder(target, physical))
-        {
-            if (!rollover || !base.starts_with("grow-group-")) return;
-            original = target.parent_path() / file_io::native_path(base);
-        }
+        auto const original = logical.parent_path() / file_io::native_path(name.substr(0, position));
+        if ((!rollover && !publication::same_entry(target, original)) ||
+            !publication::retired_holder(original, physical)) return;
         auto const saved = group_grow::ExternalEngine::inspect_retired(
             file_io::path_text(original), file_io::path_text(physical), memory_limit, path_bindings);
         for (size_t i = 0; i < saved.external.scratch.size(); ++i) if (saved.occupied_bytes[i])
@@ -4095,6 +4107,31 @@ void construction_decision(Arguments const& args, fs::path const& target, Identi
 using group_grow::ExternalBatchHistory;
 static_assert(sizeof(ExternalBatchHistory) < mib / 16); // Existing controller reserve.
 
+fs::path automatic_group_publication(fs::path const& target, group_grow::Header const& header, std::time_t changed, uint64_t ordinal)
+{
+    if (file_io::native_path(publication::partial(target)).filename() == publication::literal_partial) return target;
+    auto const name = file_io::path_text(target.filename());
+    auto const final = pos2gpu::group_plot_basename(header.group_id.data(), header.strength,
+        header.meta_group, header.group_size, changed);
+    bool const generated = [&] {
+        if (auto old = group_grow::farming_publication_name(name))
+        {
+            if (!old->job.empty() || old->ordinal != ordinal) return false;
+            auto const params = PlotGroupParams(header.group_id, header.k, header.strength, header.meta_group);
+            return old->member.empty() || old->member == group_tools::hex(params.get_plot_params_for_index(0).get_plot_id().span());
+        }
+        auto const sizes = final.find("-x");
+        if (name.size() != final.size() || name.compare(0, sizes + 2, final, 0, sizes + 2)) return false;
+        for (size_t i = sizes + 2; i < name.size(); ++i)
+        {
+            if (final[i] >= '0' && final[i] <= '9') { if (name[i] < '0' || name[i] > '9') return false; }
+            else if (name[i] != final[i]) return false;
+        }
+        return true;
+    }();
+    return generated ? target.parent_path() / file_io::native_path(final) : target;
+}
+
 // Keep protocol selection and the one-way staging fallback in the controller.
 // Each engine still owns its file lock, admission, checkpoints and publication.
 struct Construction
@@ -4105,7 +4142,7 @@ struct Construction
     std::unique_ptr<group_grow::StagingEngine> staged;
     std::unique_ptr<group_grow::MergeEngine> merged;
     std::unique_ptr<group_grow::ExternalEngine> external;
-    bool external_released = false, scratch_cleanup_complete = true;
+    bool external_released = false, scratch_cleanup_complete = true, directory_publication = false;
     uint64_t peak_scratch_bytes = 0, remaining_metadata_bytes = 0;
     group_grow::Stats completed{};
     group_grow::ConstructionHistory history;
@@ -4516,30 +4553,37 @@ struct Construction
                 unchanged(held, path);
                 pinned = {};
 #endif
-                publication::hide(path, publication_handle()); confirm();
+                auto const target_name = file_io::native_path(path);
+                auto const& header = identity().header;
+                char const* indexed = nullptr;
+                if (directory_publication && header.group_size && publication::plot_suffix(target_name))
+                {
+                    auto const issued = pos2gpu::group_plot_basename(header.group_id.data(), header.strength,
+                        header.meta_group, header.group_size, file_io::modified_time(snapshot(path)).tv_sec);
+                    indexed = file_io::path_text(target_name.filename()) == issued ? "group.partial" : publication::literal_partial;
+                }
+                publication::hide(path, publication_handle(), indexed); confirm();
             }
             else if (confirm_recovered_private_name)
             {
                 // A previous hide may have renamed the reader's file before
                 // its directory sync failed. Finish it before modifying data.
                 auto const target = file_io::native_path(path);
-                publication::sync_private_parent(target);
-                file_io::sync_directory(target.parent_path(), "group publication directory");
+                publication::sync_group_parents(target);
                 confirm();
             }
             confirm_recovered_private_name = false;
             group_grow::grow_failpoint("publication-hidden");
         }
     }
-    bool publish()
+    bool publish(std::optional<uint64_t> automatic_ordinal = {})
     {
         if (!config.private_output || !identity().header.group_size) return false;
         if (!publication::pending(path))
         {
             auto const target = file_io::native_path(path);
             auto const before = snapshot(path);
-            publication::sync_private_parent(target);
-            file_io::sync_directory(target.parent_path(), "group publication directory");
+            publication::sync_group_parents(target);
             unchanged(before, path);
             return false;
         }
@@ -4548,8 +4592,12 @@ struct Construction
             (!external || external_released), "only a finished group with retired checkpoints can be published");
         group_grow::grow_failpoint("publication-ready");
         group_grow::ConstructionTiming timing;
-        publication::publish(path, publication_handle());
         auto const& header = identity().header;
+        auto const original = file_io::native_path(path);
+        auto const visible = automatic_ordinal ? automatic_group_publication(original, header,
+            file_io::modified_time(snapshot(path)).tv_sec, *automatic_ordinal) : original;
+        publication::publish(path, publication_handle(), visible);
+        path = file_io::path_text(visible);
         timing.finish("publish", header.group_id, header.meta_group, path, 0, header.group_size);
         group_grow::grow_failpoint("publication-renamed");
         return true;
@@ -6043,6 +6091,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     config.progress = progress_activity(backend->progress);
     Construction engine(file_io::path_text(target), config, args.resume, std::move(initial), args.construction,
         std::move(scratch), auxiliary.retired, detailed_output(args));
+    engine.directory_publication = args.group_members && !args.migration_stage;
     if (engine.external && !args.checkpoint_set)
         engine.external->tune_packing_checkpoints(group_grow::PackingCheckpointHistory::maximum_bytes);
     engine.attach_history(std::move(source));
@@ -6674,10 +6723,11 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         metrics.record_generation(backend->mode, producer.generation_peak);
     }
     engine.release_external();
-    bool const newly_published = engine.publish();
+    bool const newly_published = engine.publish(args.group_members && !args.migration_stage ? std::optional{auxiliary.ordinal} : std::nullopt);
+    metrics.publication_path = file_io::native_path(engine.path);
     auto const durable_elapsed = group_grow::elapsed_ns(mode_started);
     if (metrics.members && config.private_output) progress.published(metrics.members,
-        newly_published ? inherited_publication : metrics.members, {}, newly_published ? target : fs::path{});
+        newly_published ? inherited_publication : metrics.members, {}, newly_published ? metrics.publication_path : fs::path{});
     if (args.dashboard_job) args.dashboard_job->released(file_io::path_text(target), newly_published);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     if (terminal_wave && newly_published && metrics.members == maximum && !metrics.recovered && !metrics.automatic_fallbacks &&
@@ -6697,7 +6747,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     metrics.scratch_peak_bytes = engine.peak_scratch_bytes;
     static_cast<group_grow::Stats&>(metrics) = engine.stats();
     if (scratch_pool && engine.scratch_cleanup_complete)
-        scratch_pool->release_after_cleanup(0, sum(allocated_bytes(target), engine.remaining_metadata_bytes));
+        scratch_pool->release_after_cleanup(0, sum(allocated_bytes(metrics.publication_path), engine.remaining_metadata_bytes));
     if (newly_published && (mode_history || !cache.key.empty()) && !metrics.recovered && metrics.members == maximum && engine.scratch_cleanup_complete &&
         (engine.mode() == "external") == mode_choice.external &&
         publication_shape == construction_load(args, *backend, identity, maximum, 1))
@@ -7012,7 +7062,7 @@ uint64_t first_migration_batch(group_grow::FarmingState const& state, size_t lan
 }
 void check_farming_publication_assignment(Output const& output, group_grow::FarmingState const& state, uint64_t first_batch)
 {
-    require(!output.migration_output || (state.fixed_extent && !state.capacity_fill &&
+    require(!output.migration_output || output.immutable_members || (state.fixed_extent && !state.capacity_fill &&
         group_tools::hex(output.publication_id) == state.job_id), "migration publication nonce or fixed assignment differs from the saved job");
     require(!output.publication_batch || *output.publication_batch == sum(first_batch, output.ordinal),
         "migration publication batch differs from the fixed assignment");
@@ -7022,11 +7072,13 @@ void check_farming_publication_identity(Output const& output, group_grow::Farmin
 {
     require(!output.member_named || output.publication_id == identity_from(saved).params.get_plot_params_for_index(0).get_plot_id().data(),
         "farming publication name differs from its first plot ID");
-    require(!output.migration_output || (!saved.pending && !staging && saved.header.group_size == directory.layout.file_members(output.ordinal)),
+    require(!output.migration_output || (!saved.pending && !staging && saved.header.group_size ==
+        (output.immutable_members ? output.immutable_members : directory.layout.file_members(output.ordinal))),
         "published migration group must remain complete at its fixed membership");
 }
 fs::path group_output_path(fs::path const& directory, Output const& output)
 {
+    if (!output.locator.empty()) return directory / output.locator;
     auto const id = output.member_named || output.migration_output ? group_tools::hex(output.publication_id) : "";
     return directory / group_grow::FarmingPublicationName{output.ordinal, output.member_named ? id : "",
         output.migration_output ? id : "", output.publication_batch, output.legacy_plot2}.filename();
@@ -7044,6 +7096,7 @@ fs::path migration_group_path(fs::path const& directory, uint64_t ordinal, std::
 }
 fs::path reviewed_group_path(fs::path const& directory, group_grow::ReplotReview const& review, uint64_t batch)
 {
+    require(!review.canonical_publications, "a content-identified publication needs its saved assignment and sealed stage");
     auto const ordinal = review.batches.at(size_t(batch)).ordinal;
     if (review.batch_publications) return group_path(directory, ordinal, review.farm.job_id, false, batch);
     return migration_group_path(directory, ordinal, review.farm.job_id, review.gplot_publications);
@@ -7131,6 +7184,64 @@ template<class Visit> void for_each_rollover_entry(fs::path const& directory, Vi
 }
 fs::path rollover_output(fs::path const& logical)
 { return logical.extension() == ".partial" ? logical.parent_path() / logical.stem() : logical; }
+// The historical work key still locates private construction before a header
+// is durable. A public name can be chosen or changed by an operator.
+bool rollover_work_entry(fs::path const& logical)
+{
+    auto const name = file_io::path_text(logical.filename());
+    auto const ext = name.find('.');
+    return name.starts_with("grow-group-") && ext != name.npos &&
+        group_grow::farming_publication_name(std::string_view(name).substr(0, ext + 6)) &&
+        (name.ends_with(".partial") || name.ends_with(".external") || name.find(".external.retired-") != name.npos);
+}
+Output observed_group(fs::path const& directory, uint64_t ordinal, group_grow::GroupOutputIndex::Observation const& observed)
+{
+    auto output = snapshot(observed.path, ordinal, directory, false);
+    require(output.device == observed.stamp.device && output.inode == observed.stamp.inode &&
+        output.bytes == observed.stamp.bytes && output.modified_seconds == observed.stamp.mtime &&
+        output.modified_nanoseconds == observed.stamp.mtime_ns && output.changed_seconds == observed.stamp.ctime &&
+        output.changed_nanoseconds == observed.stamp.ctime_ns, "public group changed after its saved identity was located");
+    return output;
+}
+uint64_t output_metadata(Output const& output)
+{ return sum(sizeof(Output) * 4, product(output.locator.native().capacity(), sizeof(fs::path::value_type) * 4)); }
+bool bind_private_output(std::vector<Output>& outputs, Output const& owned)
+{
+    // A legacy work locator may already have accounted for these same
+    // bytes. The inspected identity supplies the assignment when available.
+    auto at = std::find_if(outputs.begin(), outputs.end(), [&](Output const& output)
+    { return output.device == owned.device && output.inode == owned.inode && output.locator == owned.locator; });
+    if (at == outputs.end()) return false;
+    require(same_output_stamp(*at, owned), "private group changed during identity discovery");
+    at->ordinal = owned.ordinal; at->member_named = at->migration_output = false; at->publication_batch.reset();
+    return true;
+}
+bool group_move_marker(fs::path const& physical)
+{
+#ifdef __linux__
+    file_io::Stat info{};
+    return !file_io::inspect_link(physical, &info) && file_io::is_regular(info.st_mode) &&
+        publication::linked_move::marked(physical);
+#else
+    (void)physical; return false;
+#endif
+}
+bool recover_owned_group_move(group_grow::GroupOutputIndex const& index, group_grow::Identity const& expected, uint64_t ordinal)
+{
+    if (!index.has_moves()) return false;
+    auto const visible = index.move_entry(expected, false, ordinal), work = index.move_entry(expected, true, ordinal);
+    if ((!visible || !visible->move_pending) && (!work || !work->move_pending)) return false;
+    if (work && visible)
+        require(file_io::same_file(work->file, visible->file), "different files claim the group involved in an interrupted move; preserve both");
+    if (work)
+    {
+        auto header = expected.header; header.group_size = work->members;
+        auto const final = visible ? visible->path : automatic_group_publication(work->path, header, work->stamp.mtime, ordinal);
+        publication::recover(work->path, final);
+    }
+    else publication::recover(visible->path);
+    return true;
+}
 // Complete only this writer's interrupted publication after its directory
 // and owner bindings are locked. Status, plan, and inventory stay read-only.
 void recover_rollover_publications(fs::path const& directory)
@@ -7148,15 +7259,14 @@ void recover_rollover_publications(fs::path const& directory)
 void check_outputs(fs::path const& directory, std::span<Output const> outputs, uint64_t memory_limit,
     std::span<group_grow::ConstructionPathBinding const> path_bindings = {})
 {
-    uint64_t seen = 0;
     for_each_rollover_entry(directory, [&](fs::path const& logical, fs::path const& physical) {
+        if (!rollover_work_entry(logical)) return;
         auto const ordinal = rollover_entry(directory, logical, physical, memory_limit, {}, true, path_bindings);
         if (!ordinal) return;
-        require(*ordinal < outputs.size(),
-                "rollover output appeared during the run");
-        ++seen;
+        auto const target = rollover_output(logical);
+        require(std::any_of(outputs.begin(), outputs.end(), [&](Output const& saved)
+            { return group_output_path(directory, saved) == target; }), "rollover output appeared during the run");
     });
-    require(seen == outputs.size(), "rollover output disappeared during the run");
     for (auto const& saved : outputs)
     {
         auto const now = snapshot(group_output_path(file_io::native_path(directory), saved), saved.ordinal);
@@ -7198,38 +7308,141 @@ struct DirectoryLock : group_grow::FarmingOutputLock
     }
 };
 
+// Unlike a fixed farm plan, standalone rollover can extend after every run.
+// Save the highest assigned ordinal before allowing either writer to start,
+// and the visible prefix after publication. No public filename encodes either.
+struct RolloverExtent
+{
+    group_grow::FarmingMetadataDirectory metadata;
+    std::string fingerprint;
+    std::optional<stream_state::Stamp> stamp;
+    uint64_t assigned = 0, published = 0;
+    static constexpr char name[] = "grow-rollover.extent";
+    RolloverExtent(Arguments const& args, Keys const& keys) : metadata(args.target, false)
+    {
+        auto const first = keys.derive(0);
+        fingerprint = stream_state::digest(group_tools::hex(first.params.get_plot_group_id().span()) + "\n" +
+            group_tools::hex(first.memo) + "\n" + std::to_string(keys.k) + " " + std::to_string(keys.strength) +
+            " " + std::to_string(keys.collection) + " " + std::to_string(args.group_members));
+        auto const path = metadata.path / name;
+        if (!group_grow::farm_metadata_detail::present(path)) return;
+        auto const record = group_grow::read_farming_state(path, args.max_ram / 16);
+        std::istringstream in(record.body);
+        std::string version, key, directory;
+        std::getline(in, version); in >> std::quoted(directory) >> key >> assigned >> published;
+        require(in && version == "ordinary-group-rollover-v1" && directory == metadata.directory_identity() &&
+            key == fingerprint && assigned && published <= assigned,
+            "saved rollover extent differs from this directory, its original keys or --group-members; restore the original settings and resume");
+        in >> std::ws; require(in.eof(), "unexpected data in saved rollover extent");
+        metadata.check(); stamp = record.stamp;
+    }
+    void save(uint64_t next_assigned, uint64_t next_published, uint64_t headroom)
+    {
+        next_assigned = std::max(assigned, next_assigned); next_published = std::max(published, next_published);
+        if (stamp && assigned == next_assigned && published == next_published) return;
+        require(next_assigned && next_published <= next_assigned, "invalid rollover extent");
+        metadata.create();
+        auto const path = metadata.path / name;
+        require(stamp ? stream_state::stamp(path) == *stamp : !group_grow::farm_metadata_detail::present(path),
+            "saved rollover extent changed before publication");
+        std::ostringstream out;
+        out << "ordinary-group-rollover-v1\n" << std::quoted(metadata.directory_identity()) << ' ' << fingerprint << ' '
+            << next_assigned << ' ' << next_published << '\n';
+        auto body = out.str(); body += stream_state::digest(body) + '\n';
+        file_io::Space space{};
+        require(!file_io::space_path(metadata.path, &space) && space.f_frsize, "cannot inspect rollover record storage");
+        auto const unit = std::max(uint64_t(space.f_bsize), uint64_t(space.f_frsize));
+        auto const bytes = product(group_grow::farming_detail::ceiling(body.size(), unit), unit);
+        auto const available = product(space.f_bavail, space.f_frsize);
+        require(bytes <= available && (metadata.separate_record_volume() || headroom <= available - bytes),
+            "the next private rollover extent needs space above the declared destination headroom");
+        stream_state::atomic_save(path, body, stamp.has_value());
+        metadata.check(); stamp = stream_state::stamp(path);
+        assigned = next_assigned; published = next_published;
+    }
+};
+
 int rollover(Arguments const& args, Keys const& keys)
 {
     require(fs::is_directory(file_io::native_path(args.target)), "rollover destination directory must exist");
     DirectoryLock lock(args.target);
     group_grow::require_unmanaged_group_directory(args.target, true);
-    if (args.resume && !args.plan_only) recover_rollover_publications(args.target);
+    RolloverExtent extent(args, keys);
+    require(!extent.stamp || args.resume, "this directory has a saved rollover job; use --resume");
     std::vector<Output> outputs;
+    uint64_t saved_memory = 0;
+    auto retain = [&](Output output, std::optional<size_t> replace = {}) {
+        if (replace) saved_memory -= output_metadata(outputs.at(*replace));
+        saved_memory = sum(saved_memory, output_metadata(output));
+        require(saved_memory < args.max_ram / 16, "rollover output metadata exceeds --max-host-ram");
+        if (replace) outputs[*replace] = std::move(output);
+        else outputs.push_back(std::move(output));
+    };
+    fs::path incomplete_search;
     for_each_rollover_entry(args.target, [&](fs::path const& logical, fs::path const& physical) {
+        if (!rollover_work_entry(logical) || group_move_marker(physical)) return;
         auto const ordinal = rollover_entry(args.target, logical, physical, args.max_ram);
         if (!ordinal) return;
-        require(product(sum(outputs.size(), 1), sizeof(Output) * 4) < args.max_ram / 16,
-                "rollover output metadata exceeds --max-host-ram");
-        auto const output = snapshot(rollover_output(logical), *ordinal);
-        require(!output.migration_output, "standalone rollover cannot grow an immutable migration publication");
-        outputs.push_back(output);
+        retain(snapshot(rollover_output(logical), *ordinal, args.target));
     });
+    std::optional<group_grow::GroupOutputIndex> other;
+    {
+        auto load = [&] { return group_grow::GroupOutputIndex(args.target, args.max_ram / 8, args.cancelled, {}, file_io::FileUse::group, true); };
+        auto index = load();
+        incomplete_search = index.unreadable();
+        auto const finite = std::min(args.max_groups, args.max_total_members == UINT64_MAX ? UINT64_MAX :
+            group_grow::farming_detail::ceiling(args.max_total_members, args.group_members));
+        auto const candidates = sum(index.size(), index.pending_size());
+        auto const limit = extent.stamp ? extent.assigned : args.resume && finite != UINT64_MAX ? finite : sum(candidates, outputs.size());
+        uint64_t matched = 0;
+        for (uint64_t ordinal = 0; ordinal < limit && matched < candidates; ++ordinal)
+        {
+            check_cancel(args);
+            auto expected = initial_identity(keys.derive(ordinal));
+            if (args.resume && !args.plan_only && recover_owned_group_move(index, expected, ordinal))
+                index = load();
+            auto observed = index.find(expected);
+            if (auto pending = index.find_pending(expected, ordinal))
+            {
+                require(!observed, "both a public group and separate private work claim this rollover identity; preserve both");
+                observed = std::move(pending);
+            }
+            if (observed)
+            {
+                ++matched;
+                auto output = observed_group(args.target, ordinal, *observed);
+                if (bind_private_output(outputs, output)) continue;
+                retain(std::move(output));
+            }
+        }
+        require(extent.stamp || !args.resume || finite != UINT64_MAX || matched == candidates,
+            "this older rollover has no saved ordinal extent and some plot identities are unassigned. Restore its original files "
+            "or resume with the original finite --max-groups N or --max-total-members N so every saved assignment can be checked");
+        if (matched < candidates) other = std::move(index);
+    }
+    auto metadata_bytes = [&] { return sum(saved_memory, other ? other->memory_bytes() : 0); };
     std::sort(outputs.begin(), outputs.end(), [](auto const& a, auto const& b) { return a.ordinal < b.ordinal; });
     require(outputs.empty() || args.resume, "rollover outputs exist; use --resume");
-    require(!outputs.empty() || !args.resume, "--resume found no rollover output");
+    if (args.resume && outputs.empty() && !incomplete_search.empty())
+        throw std::runtime_error("cannot establish whether the rollover group is present. Restore read access to " +
+            file_io::path_text(incomplete_search) + " and retry");
+    require(!outputs.empty() || !args.resume || extent.stamp, "--resume found no rollover output for the requested keys");
+    require(outputs.size() >= extent.published, "a previously published rollover group is missing. Restore the original group "
+        "to this directory and resume; its saved ordinal remains reserved");
     require(outputs.size() <= args.max_groups, "existing outputs exceed --max-groups");
     uint64_t allocated = 0, charged = 0, logical = 0, members = 0;
     group_grow::Stats audited{};
     std::optional<uint64_t> first_pending;
-    bool has_published = false;
+    bool has_published = false, root_synced = false;
     for (size_t i = 0; i < outputs.size(); ++i)
     {
-        require(outputs[i].ordinal == i, "rollover output sequence has a hole");
+        require(!outputs[i].migration_output, "standalone rollover cannot grow an immutable migration publication");
+        require(outputs[i].ordinal == i, "rollover output sequence has a hole. Restore the original missing group and resume");
         auto const expected = keys.derive(i);
         auto const path = group_output_path(args.target, outputs[i]);
         require(!outputs[i].member_named || path == member_group_path(args.target, i, expected),
             "rollover publication name differs from its first plot ID");
-        uint64_t const metadata = product(outputs.capacity(), sizeof(Output));
+        uint64_t const metadata = metadata_bytes();
         auto config = configuration(args, uint64_t(INT64_MAX), sum(metadata, mib));
         Construction engine(file_io::path_text(path), config, true);
         auto const saved = engine.identity();
@@ -7252,7 +7465,13 @@ int rollover(Arguments const& args, Keys const& keys)
                 "empty pending output requires room for a member under --max-total-members");
         outputs[i].members = engine.member_count();
         outputs[i].pending = pending;
-        if (!pending && outputs[i].members) { publication::sync_private_parent(path); has_published = true; }
+        if (!pending && outputs[i].members)
+        {
+            bool const at_root = path.parent_path() == args.target;
+            publication::sync_group_parents(path, at_root && root_synced);
+            root_synced = root_synced || at_root;
+            has_published = true;
+        }
         output_auxiliary(group_output_path(args.target, outputs[i]), outputs[i], args.max_ram);
         audited = Construction::add_stats(audited, engine.stats());
         allocated = sum(allocated, sum(outputs[i].allocated, outputs[i].auxiliary_allocated));
@@ -7261,7 +7480,11 @@ int rollover(Arguments const& args, Keys const& keys)
         members = sum(members, outputs[i].members);
     }
     require(members <= args.max_total_members, "existing outputs exceed --max-total-members");
-    if (has_published) file_io::sync_directory(args.target, "group publication directory");
+    require(incomplete_search.empty() || members == args.max_total_members ||
+        (outputs.size() == args.max_groups && !first_pending && outputs.back().members == args.group_members),
+        "cannot establish that the next saved rollover group is absent. Restore read access to " +
+        file_io::path_text(incomplete_search) + " before resuming");
+    if (has_published && !root_synced) file_io::sync_directory(args.target, "group publication directory");
     lock.check();
     check_outputs(args.target, outputs, args.max_ram);
     file_io::Space space{};
@@ -7269,9 +7492,15 @@ int rollover(Arguments const& args, Keys const& keys)
     uint64_t const available = sum(product(space.f_bavail, space.f_frsize), allocated);
     uint64_t const allocation_alignment = std::max(uint64_t(space.f_bsize), uint64_t(space.f_frsize));
     require(allocation_alignment > 0, "cannot determine rollover allocation alignment");
-    uint64_t const filesystem_limit = space_above_reserve(args.target, available, args.headroom);
+    // Reserve the next atomic metadata replacement on its actual filesystem;
+    // --capacity-bytes still caps the public plots and their construction.
+    uint64_t const record_reserve = extent.metadata.separate_record_volume() ? 0 :
+        product(allocation_alignment, extent.metadata.private_pin ? (extent.stamp ? 1 : 2) : 3);
+    uint64_t const filesystem_limit = space_above_reserve(args.target, available, sum(args.headroom, record_reserve));
     uint64_t const capacity = args.capacity ? std::min(args.capacity, filesystem_limit) : filesystem_limit;
     require(charged <= capacity, "existing outputs exceed aggregate destination capacity");
+    uint64_t const visible = first_pending.value_or(outputs.size());
+    if (visible && (!extent.stamp || visible > extent.published)) extent.save(outputs.size(), visible, args.headroom);
 
     Metrics total;
     static_cast<group_grow::Stats&>(total) = audited;
@@ -7298,6 +7527,12 @@ int rollover(Arguments const& args, Keys const& keys)
         check_outputs(args.target, outputs, args.max_ram);
         bool const existing = ordinal < outputs.size();
         auto const requested = keys.derive(ordinal);
+        if (!existing && other)
+        {
+            auto const expected = initial_identity(requested);
+            require(!other->find(expected) && !other->find_pending(expected, ordinal),
+                "an existing plot matches the next rollover assignment. Preserve it and resume with its original finite --max-groups N");
+        }
         auto const path = existing ? group_output_path(args.target, outputs[size_t(ordinal)]) : member_group_path(args.target, ordinal, requested);
         uint64_t const before_charge = existing ? outputs[ordinal].charge() : 0;
         uint64_t const before_bytes = existing ? outputs[ordinal].bytes : 0;
@@ -7316,8 +7551,7 @@ int rollover(Arguments const& args, Keys const& keys)
         require(existing || !publication::exists(path), "new rollover output path appeared during the run");
         // Include both allocations if appending this output grows the snapshot
         // vector, as well as the directory scan's temporary bookkeeping.
-        uint64_t const metadata = sum(sum(product(sum(outputs.capacity(), 2), sizeof(Output) * 4), mib),
-            sizeof(std::recursive_mutex) + 2 * sizeof(void*));
+        uint64_t const metadata = sum(metadata_bytes(), mib + 8 * sizeof(Output) + sizeof(std::recursive_mutex) + 2 * sizeof(void*));
         Arguments current_args = args;
         current_args.resume = existing;
         auto const next_members = args.max_total_members - sum(prior_members, maximum);
@@ -7367,11 +7601,18 @@ int rollover(Arguments const& args, Keys const& keys)
         else if (ordinal + 1 < args.max_groups && next_maximum && maximum == args.group_members)
         {
             auto const next = keys.derive(ordinal + 1);
+            if (other)
+            {
+                auto const expected = initial_identity(next);
+                require(!other->find(expected) && !other->find_pending(expected, ordinal + 1),
+                    "an existing plot matches the next rollover assignment. Preserve it and resume with its original finite --max-groups N");
+            }
             successor = std::make_unique<GroupSuccessor>(member_group_path(args.target, ordinal + 1, next), next, next_maximum, active_capacity);
         }
+        extent.save(sum(ordinal, successor ? 2 : 1), extent.published, args.headroom);
         auto const part = run_group(current_args, path, nullptr, requested, maximum,
                                     active_capacity, sum(metadata, histories.memory_bytes()), backend, &histories,
-                                    {}, existing ? outputs[ordinal] : Output{}, &prefetched, prefetch_next,
+                                    {}, existing ? outputs[ordinal] : Output{ordinal}, &prefetched, prefetch_next,
                                     successor.get(), target_gate, {}, group_grow::remaining_publication_members(
                                         args.max_total_members, prior_members, args.max_groups, ordinal, args.group_members));
         total.members = sum(prior_members, part.members);
@@ -7416,22 +7657,23 @@ int rollover(Arguments const& args, Keys const& keys)
         if (part.members)
         {
             last_members = part.members;
-            auto output = snapshot(path, ordinal);
-            output_auxiliary(path, output, args.max_ram);
+            auto const& visible = part.publication_path.empty() ? path : part.publication_path;
+            auto output = snapshot(visible, ordinal, args.target, false);
+            output_auxiliary(visible, output, args.max_ram);
             output.members = uint16_t(part.members);
             charged = sum(prior_charge, output.charge());
-            if (existing) outputs[ordinal] = output;
-            else outputs.push_back(output);
+            retain(std::move(output), existing ? std::optional{size_t(ordinal)} : std::nullopt);
             require(charged <= capacity, "completed output allocation exceeds aggregate capacity");
+            if (!publication::pending(visible)) extent.save(ordinal + 1, ordinal + 1, args.headroom);
         }
         else charged = prior_charge;
         if (successor && successor->batch_cap)
         {
-            auto output = snapshot(successor->path, ordinal + 1);
+            auto output = snapshot(successor->path, ordinal + 1, args.target);
             output_auxiliary(successor->path, output, args.max_ram - metadata);
             output.members = output.pending_members = uint16_t(successor->metrics.members); output.pending = true;
             require(outputs.size() == ordinal + 1, "successor output ordinal changed during publication");
-            outputs.push_back(output);
+            retain(output);
             charged = sum(charged, output.charge());
             total.members = sum(total.members, output.members);
             total.final_bytes = sum(total.final_bytes, output.bytes);
@@ -7455,7 +7697,7 @@ int rollover(Arguments const& args, Keys const& keys)
         total.stop_reason = total.members >= args.max_total_members ? "total-member-limit" : "group-limit";
     if (!backend)
     {
-        uint64_t const metadata = sum(product(outputs.capacity(), sizeof(Output) * 4), mib);
+        uint64_t const metadata = sum(metadata_bytes(), mib);
         uint64_t const fixed = sum(group_grow::Engine::memory_bytes(keys.k,
             configuration(args, capacity, metadata), 1, 0,
             args.member_storage == "compact" ? 1 : 0), metadata);
@@ -7614,6 +7856,106 @@ Identity farming_identity(Keys const& keys, group_grow::FarmingState const& stat
     assignment.layout = cohort.layout; assignment.identity_resources = cohort.identity_resources;
     assignment.identity_resource = cohort.identity_resource; assignment.identity_epoch = cohort.identity_epoch;
     return farming_identity(scoped, assignment, ordinal - cohort.first_file);
+}
+Keys saved_farming_keys(group_grow::FarmingState const& state)
+{
+    Arguments args; args.seed = state.seed; args.seed_owner = state.seed_owner; args.farmer = state.farmer;
+    if (state.pool_public_key) args.pool_pk = state.pool; else args.pool_ph = state.pool;
+    args.k = state.config.k; args.strength = state.config.strength;
+    return Keys(args);
+}
+
+struct FarmingOutputInspectionError : std::runtime_error
+{
+    std::string reason, action;
+    FarmingOutputInspectionError(std::string why, std::string next)
+        : std::runtime_error(why + "\n" + next), reason(std::move(why)), action(std::move(next)) {}
+};
+struct FarmingPublicOutputs
+{
+    std::vector<std::unique_ptr<group_grow::GroupOutputIndex>> indices;
+    uint64_t memory = 0, files = 0, limit = 0;
+    fs::path unreadable;
+    FarmingPublicOutputs(std::span<fs::path const> directories, std::span<uint8_t const> available,
+        uint64_t budget, std::function<bool()> const& cancelled) : indices(directories.size()), limit(budget)
+    {
+        for (size_t i = 0; i < directories.size(); ++i) if (available[i])
+        {
+            indices[i] = std::make_unique<group_grow::GroupOutputIndex>(directories[i], limit - memory, cancelled, directories,
+                file_io::FileUse::group, true);
+            memory = sum(memory, indices[i]->memory_bytes());
+            files = sum(files, sum(indices[i]->size(), indices[i]->pending_size()));
+            if (unreadable.empty()) unreadable = indices[i]->unreadable();
+        }
+    }
+    fs::path incomplete(size_t lane, group_grow::FarmingDirectory const& d, std::span<Output const> outputs,
+        uint64_t migrated) const
+    {
+        if (unreadable.empty()) return {};
+        auto const sealed = std::max(d.sealed_files, migrated);
+        auto const known = std::count_if(outputs.begin(), outputs.end(), [&](Output const& output)
+        { return output.ordinal < sealed; });
+        if (uint64_t(known) < sealed) return unreadable;
+        if (indices[lane] && !indices[lane]->unreadable().empty() &&
+            outputs.size() < std::max(d.extents.size(), d.grant_extents.size()))
+            return indices[lane]->unreadable();
+        return {};
+    }
+    template<class Visit>
+    void visit(Keys const& keys, group_grow::FarmingState const& state, size_t lane,
+        std::span<fs::path const> directories, size_t private_files, Arguments const& args, Visit result, bool writer = false)
+    {
+        auto const& d = state.directories.at(lane);
+        // A capacity fill records an extent before starting its writer. Older
+        // unsealed rollover jobs have a contiguous prefix of physical files.
+        uint64_t const extent = state.capacity_fill ? d.extents.size() : state.fixed_extent ? d.layout.files :
+            std::min<uint64_t>(d.layout.files, sum(files, private_files));
+        if (!files) return;
+        for (uint64_t ordinal = 0; ordinal < extent; ++ordinal)
+        {
+            check_cancel(args);
+            auto const expected = initial_identity(farming_identity(keys, state, d, ordinal));
+            std::optional<fs::path> found;
+            for (size_t i = 0; i < indices.size(); ++i) if (indices[i])
+            {
+                if (i == lane && writer && recover_owned_group_move(*indices[i], expected, ordinal))
+                {
+                    memory -= indices[i]->memory_bytes(); indices[i].reset();
+                    indices[i] = std::make_unique<group_grow::GroupOutputIndex>(directories[i], limit - memory, args.cancelled,
+                        directories, file_io::FileUse::group, true);
+                    memory = sum(memory, indices[i]->memory_bytes());
+                }
+                auto observed = indices[i]->find(expected);
+                if (auto pending = indices[i]->find_pending(expected, ordinal))
+                {
+                    require(!observed, "separate public and private groups claim the same saved identity; preserve both");
+                    require(i == lane, "private group construction belongs in its original destination at " +
+                        file_io::path_text(directories[lane]) + ". Restore it there before resuming");
+                    observed = std::move(pending);
+                }
+                if (observed)
+                {
+                    if (found) throw std::runtime_error("multiple destinations contain the same saved group at " +
+                        file_io::path_text(*found) + " and " + file_io::path_text(observed->path) +
+                        ". Preserve both files and return the intended original to " + file_io::path_text(directories[lane]));
+                    found = observed->path;
+                    auto output = observed_group(directories[i], ordinal, *observed);
+                    if (i != lane) { output.misplaced = true; output.locator = observed->path; }
+                    result(i, std::move(output));
+                }
+            }
+        }
+    }
+};
+std::string misplaced_group_action(fs::path const& path, fs::path const& directory)
+{
+    return "The saved group at " + file_io::path_text(path) + " belongs to " + file_io::path_text(directory) +
+        ". Stop its writer, move the original into that destination, then resume fill.";
+}
+std::string unreadable_group_action(fs::path const& path)
+{
+    return "Restore read access to " + file_io::path_text(path) +
+        " and retry. Saved group reservations are retained until their files can be located.";
 }
 
 uint64_t farming_update_charge(fs::path const& metadata)
@@ -7795,12 +8137,6 @@ std::string unavailable_farming_drive_action(std::string const& available)
             farming_next_command({"xchplot2", "fill", "--resume", "--allow-missing", available}) + ".";
     return action;
 }
-struct FarmingOutputInspectionError : std::runtime_error
-{
-    std::string reason, action;
-    FarmingOutputInspectionError(std::string why, std::string next)
-        : std::runtime_error(why + "\n" + next), reason(std::move(why)), action(std::move(next)) {}
-};
 Construction::Inspection inspect_sealed_farming_output(fs::path const& path, group_grow::Config const& config,
     group_grow::ConstructionInspectionLimits limits, Identity const& expected,
     group_grow::FarmingDirectory const& directory, Output const& output)
@@ -7888,8 +8224,11 @@ struct FarmingRun
         uint16_t reserved_members = 0, next_reserved_members = 0;
         std::optional<uint64_t> successor_ordinal; // Registered only while its engine owns the next output.
         bool no_capacity = false;
+        bool identity_scan = false;
+        fs::path misplaced_group;
     };
     group_grow::FarmingState state;
+    std::optional<FarmingPublicOutputs> prior_outputs;
     FillPerformance performance;
     std::vector<Lane> lanes;
     std::vector<std::unique_ptr<DirectoryLock>> locks;
@@ -8589,6 +8928,8 @@ struct FarmingRun
         auto const control = job_control();
         if (control != "active") return control == "draining" ? "drained" : control;
         if (!all_replicas) return "pending-replicas";
+        if (std::any_of(lanes.begin(), lanes.end(), [](auto const& lane) { return !lane.misplaced_group.empty(); }))
+            return "misplaced-outputs";
         if (std::all_of(state.directories.begin(), state.directories.end(), [&](auto const& d)
             { return !group_grow::farming_member(d) || effective_control(size_t(&d - state.directories.data())) != "active"; }))
             return "destinations-paused";
@@ -8608,7 +8949,8 @@ struct FarmingRun
         return group_grow::restrictive_farming_control(state.control, state.directories.at(lane).control);
     }
     bool accepts_future(size_t lane) const
-    { return !recovery_only() && group_grow::farming_member(state.directories[lane]) && effective_control(lane) == "active"; }
+    { return lanes[lane].misplaced_group.empty() && !recovery_only() &&
+        group_grow::farming_member(state.directories[lane]) && effective_control(lane) == "active"; }
     long double published_member_bytes(size_t lane, Identity const& identity) const
     {
         auto const& current = lanes[lane];
@@ -8622,8 +8964,20 @@ struct FarmingRun
     fs::path path(size_t lane, uint64_t ordinal, Identity const& requested) const
     {
         auto const& outputs = lanes[lane].outputs; auto const directory = directory_path(lane);
-        return ordinal < outputs.size() && !outputs[size_t(ordinal)].missing ?
-            group_output_path(directory, outputs[size_t(ordinal)]) : member_group_path(directory, ordinal, requested);
+        if (ordinal < outputs.size() && !outputs[size_t(ordinal)].missing)
+            return group_output_path(directory, outputs[size_t(ordinal)]);
+        if (prior_outputs)
+        {
+            auto const expected = initial_identity(requested);
+            for (auto const& index : prior_outputs->indices) if (index)
+            {
+                auto found = index->find(expected);
+                if (!found) found = index->find_pending(expected, ordinal);
+                if (found) throw std::runtime_error("this fresh assignment already has a matching group at " +
+                    file_io::path_text(found->path) + ". Restore the saved farming job or choose a new seed for independent work");
+            }
+        }
+        return member_group_path(directory, ordinal, requested);
     }
     uint16_t file_maximum(size_t lane, uint64_t ordinal) const
     {
@@ -8642,6 +8996,7 @@ struct FarmingRun
     {
         auto const& current = lanes[lane];
         auto const& directory = state.directories[lane];
+        if (!current.misplaced_group.empty()) return 0;
         if (current.ordinal < current.outputs.size() && current.outputs[size_t(current.ordinal)].missing)
             return accepts_future(lane) && !current.no_capacity ? file_maximum(lane, current.ordinal) : 0;
         bool const started = current.ordinal < current.group_count();
@@ -8808,7 +9163,7 @@ struct FarmingRun
                 std::unique_ptr<Construction> audit;
                 Construction::Inspection inspected;
                 auto const& directory = state.directories[i];
-                bool const read_only = args.plan_only || group_grow::farming_reclaimed_tombstone(directory);
+                bool const read_only = args.plan_only || output.misplaced || group_grow::farming_reclaimed_tombstone(directory);
                 bool const sealed_public = keys && state.capacity_fill && !migration_managed && group_grow::farming_member(directory) &&
                     ordinal < directory.sealed_files && !output.auxiliary && !publication::pending(path);
                 if (sealed_public || read_only)
@@ -8960,8 +9315,24 @@ struct FarmingRun
             size_t seen = 0;
             bool auxiliary = false;
             for_each_rollover_entry(directory, [&](fs::path const& logical, fs::path const& physical) {
+                if (lane.identity_scan && !rollover_work_entry(logical)) return;
                 auto owned = writing ? std::optional(lane.ordinal) : std::nullopt;
                 if (successor && file_io::path_text(logical.filename()).starts_with(successor_name)) owned = successor;
+                std::optional<uint64_t> captured;
+                if (lane.identity_scan)
+                {
+                    auto const name = file_io::path_text(logical.filename());
+                    auto const base = name.substr(0, name.find('.') + 6);
+                    auto const target = logical.parent_path() / file_io::native_path(base);
+                    auto const saved = std::find_if(lane.outputs.begin(), lane.outputs.end(), [&](Output const& output)
+                        { return !output.missing && group_output_path(file_io::native_path(directory), output) == target; });
+                    if (saved != lane.outputs.end())
+                    {
+                        captured = saved->ordinal;
+                        if ((writing && *captured == lane.ordinal) || (successor && *captured == *successor))
+                            owned = group_grow::farming_publication_name(base)->ordinal;
+                    }
+                }
                 auto const ordinal = rollover_entry(directory, logical, physical, memory_limit,
                     owned, inspect_metadata, construction_bindings(i));
                 if (!ordinal)
@@ -8970,7 +9341,7 @@ struct FarmingRun
                     return;
                 }
                 if (metadata_only) return;
-                require((*ordinal < lane.outputs.size() && !lane.outputs[size_t(*ordinal)].missing) ||
+                require(captured || (!lane.identity_scan && *ordinal < lane.outputs.size() && !lane.outputs[size_t(*ordinal)].missing) ||
                     (writing && *ordinal == lane.ordinal) || (successor && *ordinal == *successor),
                     "unplanned farming output appeared during the run");
                 ++seen;
@@ -8979,7 +9350,7 @@ struct FarmingRun
             size_t expected = lane.outputs.size() - lane.missing_files;
             if (writing && (lane.ordinal == lane.outputs.size() || lane.outputs[size_t(lane.ordinal)].missing)) ++expected;
             if (successor && *successor >= lane.outputs.size()) ++expected;
-            require(seen == expected, "farming output disappeared during the run");
+            if (!lane.identity_scan) require(seen == expected, "farming output disappeared during the run");
             for (auto const& saved : lane.outputs)
             {
                 if (saved.missing || (writing && saved.ordinal == lane.ordinal) || (successor && saved.ordinal == *successor)) continue;
@@ -9042,7 +9413,7 @@ struct FarmingRun
 };
 
 std::optional<group_grow::ExternalEngine::PublishedTarget> retired_farming_publication(
-    group_grow::FarmingState const& state, fs::path const& original, Keys const* supplied_keys = nullptr,
+    group_grow::FarmingState const& state, fs::path const& original, uint64_t memory_limit, Keys const* supplied_keys = nullptr,
     fs::path const& requested = {}, Identity const* supplied_identity = nullptr, std::optional<bool> metadata_layout = {},
     std::span<fs::path const> runtime_paths = {})
 {
@@ -9061,45 +9432,46 @@ std::optional<group_grow::ExternalEngine::PublishedTarget> retired_farming_publi
             if (!runtime_paths.empty()) require(group_grow::farming_directory_identity(path) == directory.directory_identity,
                 "published migration alias runtime root differs from its saved native identity");
             auto const ordinal = batch - first;
-            auto published = migration_group_path(path, ordinal, state.job_id);
-            auto const batch_path = group_path(path, ordinal, state.job_id, false, batch);
-            file_io::Stat info{};
-            if (!file_io::inspect_link(batch_path, &info))
-            {
-                require(file_io::inspect_link(published, &info) && errno == ENOENT,
-                    "conflicting migration publication names for one reviewed batch");
-                published = batch_path;
-            }
-            else require(errno == ENOENT, "cannot inspect the reviewed migration publication");
-            if (!requested.empty() && requested != published) return {};
             std::optional<Keys> saved_keys;
-            if (!supplied_keys && !supplied_identity)
+            if (!supplied_keys && !supplied_identity) { saved_keys.emplace(saved_farming_keys(state)); supplied_keys = &*saved_keys; }
+            auto identity = initial_identity(supplied_identity ? *supplied_identity : farming_identity(*supplied_keys, state, directory, ordinal));
+            fs::path published = requested;
+            if (published.empty())
             {
-                Arguments saved; saved.seed = state.seed; saved.seed_owner = state.seed_owner; saved.farmer = state.farmer;
-                if (state.pool_public_key) saved.pool_pk = state.pool; else saved.pool_ph = state.pool;
-                saved.k = state.config.k; saved.strength = state.config.strength;
-                saved_keys.emplace(saved); supplied_keys = &*saved_keys;
+                group_grow::GroupOutputIndex index(path, memory_limit, {}, runtime_paths);
+                auto const matched = index.find(identity);
+                if (!matched) return {};
+                published = matched->path;
             }
-            auto identity = initial_identity(supplied_identity ? *supplied_identity : farming_identity(*supplied_keys, directory, ordinal));
+            auto const relative = published.lexically_relative(path);
+            if (relative.empty() || *relative.begin() == ".." || group_grow::farming_metadata_namespace(published) ||
+                !group_grow::GroupOutputIndex::matches_named(published, identity)) return {};
+            group_grow::farm::inventory_detail::RootHandle root(path);
+            group_grow::farm::inventory_detail::SourceHandle object(root, file_io::path_text(relative));
+            auto const object_stamp = group_grow::farm::inventory_detail::stamp(group_grow::farm::inventory_detail::stat(object.handle));
+            require(stream_state::stamp(published) == object_stamp, "the retired replacement moved while locating its verified publication");
             identity.header.version = PlotGroupFile::FORMAT_VERSION;
             identity.header.group_size = directory.layout.file_members(ordinal);
             std::unique_ptr<group_grow::FarmingReplotDirectory> metadata;
             std::optional<group_grow::ExternalEngine::PublicationParent> parent;
-            if (!legacy)
+            if (!legacy || published.parent_path() != path)
             {
-                metadata = std::make_unique<group_grow::FarmingReplotDirectory>(path, state.job_id, false, false);
-                require(metadata->pin && metadata->metadata.root_pin &&
-                    group_grow::farming_directory_identity(path) == directory.directory_identity,
-                    "published migration alias lost its reviewed destination root or private construction parent");
-                auto const info = group_grow::farm::inventory_detail::stat(metadata->metadata.root_pin->handle);
+                if (!legacy)
+                {
+                    metadata = std::make_unique<group_grow::FarmingReplotDirectory>(path, state.job_id, false, false);
+                    require(metadata->pin && metadata->metadata.root_pin, "cannot pin the reviewed private construction directory");
+                }
+                require(group_grow::farming_directory_identity(path) == directory.directory_identity,
+                    "published migration alias lost its reviewed destination root");
+                auto const info = group_grow::farm::inventory_detail::stat(object.parent);
                 auto& owner = parent.emplace(); owner.file = {uint64_t(info.st_dev), uint64_t(info.st_ino)};
-                (void)file_io::capture_durable_identity(metadata->metadata.root_pin->handle.fd, &owner.identity);
+                (void)file_io::capture_durable_identity(object.parent.fd, &owner.identity);
             }
-            auto const output = snapshot(published, ordinal);
             if (metadata) metadata->check();
+            require(stream_state::stamp(published) == object_stamp, "the located migration publication changed while opening its parent");
             return group_grow::ExternalEngine::PublishedTarget{file_io::path_text(published),
-                {{output.device, output.inode}, output.bytes, output.modified_seconds, output.changed_seconds,
-                    uint32_t(output.modified_nanoseconds), uint32_t(output.changed_nanoseconds)}, std::move(identity), std::move(parent)};
+                {{object_stamp.device, object_stamp.inode}, object_stamp.bytes, object_stamp.mtime, object_stamp.ctime,
+                    object_stamp.mtime_ns, object_stamp.ctime_ns}, std::move(identity), std::move(parent)};
         }
         first = end;
     }
@@ -9282,6 +9654,200 @@ struct FarmingJob
         for (auto const& copy : copies) copy.check();
         for (auto const& [path, stamp] : migration_copies)
             require(stream_state::stamp(path) == stamp, "migration journal changed while acquiring its directories");
+    }
+};
+
+class ReplotContentCache
+{
+    struct Entry
+    {
+        stream_state::Stamp stamp;
+        file_io::DurableIdentity owner;
+        std::string digest;
+    };
+    std::map<uint64_t, Entry> files_;
+    size_t limit_ = 0;
+public:
+    uint64_t allowance(uint64_t groups, uint64_t available)
+    {
+        // One map node, two bounded native ID strings and a SHA-256 string.
+        constexpr uint64_t entry_bytes = 1024;
+        limit_ = size_t(std::min({groups, available / entry_bytes, uint64_t(256)}));
+        if (files_.size() > limit_) files_.clear();
+        return limit_ * entry_bytes;
+    }
+    bool contains(uint64_t batch, stream_state::Stamp const& stamp, file_io::DurableIdentity const& owner, std::string_view digest) const
+    {
+        auto const it = files_.find(batch);
+        return it != files_.end() && it->second.stamp == stamp && it->second.owner == owner && it->second.digest == digest;
+    }
+    void remember(uint64_t batch, stream_state::Stamp const& stamp, file_io::DurableIdentity const& owner, std::string_view digest)
+    {
+        if (files_.size() < limit_ || files_.contains(batch))
+            files_.insert_or_assign(batch, Entry{stamp, owner, std::string(digest)});
+    }
+};
+struct ReplotRestoreSite
+{
+    fs::path const& destination;
+    std::string const& job;
+    std::string const& review;
+    uint64_t batch;
+    std::optional<bool> legacy;
+    ReplotContentCache* content_cache = nullptr;
+};
+struct CheckedReplotFile
+{
+    stream_state::Stamp stamp;
+    file_io::DurableIdentity identity;
+    bool restored = false, needs_confirmation = false;
+    std::optional<group_grow::ReplotRestoredBinding> previous;
+};
+CheckedReplotFile check_replot_output_stamp(fs::path const&, stream_state::Stamp const&,
+    file_io::DurableIdentity const&, bool = false, std::string_view = {}, std::function<bool()> const& = {},
+    ReplotRestoreSite const* = nullptr, bool status_only = false);
+// A private job envelope and its embedded public review have separate checksums.
+// The journal always refers to the original review and its assignment, even
+// when a controller or a destination supplies its protected local envelope.
+group_grow::FarmingStateFile read_replot_review_record(fs::path const& path, uint64_t memory_limit,
+    std::optional<group_grow::ReplotJob>& job, fs::path& private_review)
+{
+    auto file = group_grow::read_farming_state(path, memory_limit);
+    if (file.body.starts_with("ordinary-group-replot-job-v1\n"))
+    {
+        group_grow::farm::inventory_detail::RootHandle parent(path.parent_path());
+        private_review = parent.path / path.filename();
+        group_grow::FarmingMetadataDirectory metadata(parent.path.parent_path(), false);
+        require(metadata.path / "grow-replot.review" == private_review && metadata.private_pin,
+            "private migration jobs must be opened through their destination's .xchplot2/grow-replot.review");
+        group_grow::farm::inventory_detail::SourceHandle source(*metadata.private_pin, "grow-replot.review");
+        auto const info = group_grow::farm::inventory_detail::stat(source.handle);
+#ifdef _WIN32
+        pos2gpu::validate_private_file_handle(file_io::handle(source.handle.fd), false);
+#else
+        require(info.st_uid == ::geteuid() && !(info.st_mode & 0077), "private migration job must have owner-only permissions");
+#endif
+        require(info.st_nlink == 1 && group_grow::farm::inventory_detail::stamp(info) == file.stamp,
+            "private migration job changed while loading");
+        job = group_grow::parse_replot_job(file.body, memory_limit);
+        file.body = job->review; file.digest = job->bindings.review_digest;
+        metadata.check();
+    }
+    return file;
+}
+struct FarmingMigrationOutputs
+{
+    struct Completed { group_grow::ReplotReceipt receipt; uint16_t members = 0; };
+    std::map<std::string, std::vector<Completed>> lanes;
+    std::string job_id;
+    std::optional<bool> legacy;
+    ReplotContentCache* content_cache = nullptr;
+    uint64_t memory = 0;
+    FarmingMigrationOutputs(FarmingJob const& job, Arguments const& args, ReplotContentCache* cache = nullptr) : content_cache(cache)
+    {
+        using namespace group_grow;
+        if (job.migration_files.empty()) return;
+        require(job.saved && !job.migration_copies.empty(), "completed migration is missing its saved policy or journal");
+        auto const& [path, stamp] = job.migration_copies.front();
+        auto const file = read_farming_state(path, args.max_ram / 8);
+        require(file.stamp == stamp, "migration journal changed during the ordinary farm audit");
+        auto const journal = parse_replot_journal(file.body, args.max_ram / 8);
+        job_id = journal.farm.job_id; legacy = job.legacy_metadata;
+        auto const review = [&] {
+            std::optional<ReplotJob> embedded;
+            fs::path private_review;
+            auto review_path = path.parent_path() / "grow-replot.review";
+            if (!farm_metadata_detail::present(review_path))
+            {
+                // An older public plan kept its original review at the bound
+                // controller, even after it wrote ordinary destination plans.
+                require(!journal.authority_directory.empty(),
+                    "The completed migration has no saved review at " + file_io::path_text(review_path) +
+                    ". Restore the original reviewed plan there to audit its replacement receipts");
+                auto const authority = replot_authority_directory(journal.review_digest);
+                require_replot_authority(journal, authority);
+                review_path = FarmingMetadataDirectory(authority).path / "grow-replot.review";
+            }
+            auto file = read_replot_review_record(review_path, args.max_ram / 8, embedded, private_review);
+            if (file.body.starts_with("ordinary-group-replot-revalidation-"))
+            {
+                file.body = parse_replot_revalidation(file.body, args.max_ram / 8).origin_review;
+                file.digest = stream_state::digest(file.body);
+            }
+            require(file.digest == journal.review_digest, "migration review differs from the completed journal");
+            return parse_replot_review(file.body, args.max_ram / 8);
+        }();
+        require(journal.phase >= ReplotPhase::handoff && journal.batch == review.batches.size(),
+            "the migration handoff has no complete immutable receipt chain");
+        memory = product(journal.batch, sizeof(Completed) + 512);
+        require(memory < args.max_ram / 8, "migration handoff receipts exceed --max-host-ram");
+        if (review.canonical_publications && content_cache)
+            memory = sum(memory, content_cache->allowance(journal.batch, (args.max_ram / 8 - memory) / 8));
+        auto record_path = [&](group_grow::FarmingDirectory const& d, std::string const& name) {
+            auto const member = std::find_if(job.saved->directories.begin(), job.saved->directories.end(),
+                [&](auto const& saved) { return saved.directory_identity == d.directory_identity; });
+            require(member != job.saved->directories.end(), "saved farm lost a completed migration destination assignment");
+            auto const lane = size_t(member - job.saved->directories.begin());
+            auto const authority = file_io::native_path(journal.authority_directory) / ".xchplot2" / name;
+            return !journal.authority_directory.empty() && farm_metadata_detail::present(authority) ?
+                authority : farming_replot_directory(job.directories.at(lane), journal.farm.job_id, job.legacy_metadata.value_or(false)) / name;
+        };
+        validate_replot_progress(review, journal);
+        std::string previous;
+        uint64_t retired = 0;
+        for (uint64_t batch = 0; batch < journal.batch; ++batch)
+        {
+            check_cancel(args);
+            auto const& plan = review.batches.at(size_t(batch));
+            auto const& d = journal.farm.directories.at(size_t(plan.lane));
+            auto const record = read_farming_state(record_path(d, "receipt-" + std::to_string(batch)), args.max_ram / 8);
+            auto receipt = parse_replot_receipt(record.body);
+            validate_replot_receipt(review, journal.review_digest, batch, previous, receipt);
+            previous = record.digest; retired = sum(retired, receipt.candidates);
+            auto& completed = lanes[d.directory_identity];
+            require(completed.size() == plan.ordinal, "completed migration receipt has a noncontiguous destination ordinal");
+            completed.push_back({std::move(receipt), d.layout.file_members(plan.ordinal)});
+        }
+        require(previous == journal.receipt_digest && retired == journal.retired_prefix,
+            "completed migration receipts differ from the saved journal boundary");
+        uint64_t prefix = 0;
+        for (size_t lane = 0; lane < journal.completed_lanes.size(); ++lane)
+        {
+            auto const& d = journal.farm.directories.at(lane);
+            auto const& progress = journal.completed_lanes[lane];
+            previous = progress.baseline_digest;
+            for (uint64_t ordinal = progress.baseline_files; ordinal < progress.files; ++ordinal)
+            {
+                check_cancel(args);
+                auto const batch = sum(prefix, ordinal);
+                auto const record = read_farming_state(record_path(d, "completion-" + std::to_string(batch)), args.max_ram / 8);
+                auto const receipt = parse_replot_receipt(record.body);
+                validate_replot_completion(review, journal, batch, previous, receipt);
+                auto const& global = lanes.at(d.directory_identity).at(size_t(ordinal)).receipt;
+                require(receipt.replacement == global.replacement && receipt.replacement_identity == global.replacement_identity &&
+                    receipt.full_proof_validated == global.full_proof_validated && receipt.content_digest == global.content_digest,
+                    "completed migration destination receipt differs from its global publication evidence");
+                previous = record.digest;
+            }
+            require(previous == progress.digest, "completed migration destination receipt chain changed");
+            prefix = sum(prefix, d.layout.files);
+        }
+    }
+    void bind(Output& output, std::string const& owner, fs::path const& root, Arguments const& args) const
+    {
+        auto const lane = lanes.find(owner);
+        if (lane == lanes.end() || output.ordinal >= lane->second.size()) return;
+        auto const& completed = lane->second[size_t(output.ordinal)];
+        auto const path = group_output_path(root, output);
+        require(!output.misplaced, misplaced_group_action(path, root));
+        require(!publication::pending(path),
+            "migration replacement is still private; restore its verified original at " +
+            file_io::path_text(root));
+        ReplotRestoreSite site{root, job_id, completed.receipt.review_digest, completed.receipt.batch, legacy, content_cache};
+        // This handoff only credits immutable, already completed work. There are no sources left to retire.
+        (void)check_replot_output_stamp(path, completed.receipt.replacement, completed.receipt.replacement_identity,
+            false, completed.receipt.content_digest, args.cancelled, &site);
+        output.migration_output = true; output.immutable_members = completed.members;
     }
 };
 
@@ -10449,7 +11015,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
     run->migration_managed = job.migration_managed;
     // A read-only plan checks the same saved group identities as a live fill.
     std::optional<Keys> review_keys;
-    if (!keys && job.saved && job.saved->capacity_fill && !job.migration_managed)
+    if (!keys && job.saved && ((job.saved->capacity_fill && !job.migration_managed) || !job.migration_files.empty()))
     { review_keys.emplace(args); keys = &*review_keys; }
     auto const& directories = job.directories;
     run->bound_directories = directories;
@@ -10564,7 +11130,8 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         require(job.native_identity(directories[i]) == identities[i],
             "farming destination changed while acquiring its lock");
     if (job.saved && !args.plan_only) for (size_t i = 0; i < directories.size(); ++i)
-        if (run->available[i]) recover_rollover_publications(directories[i]);
+        if (run->available[i] && job.migration_managed && job.migration_files.empty())
+            recover_rollover_publications(directories[i]);
     auto const* progress_source = job.progress_source ? &*job.progress_source : job.saved ? &*job.saved : nullptr;
     std::vector<std::optional<group_grow::FarmingProgressNativeBinding>> progress_bindings(directories.size());
     std::vector<group_grow::FarmingControlNativeBinding> control_bindings;
@@ -10604,38 +11171,33 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         if (!inserted) where->second = std::min(where->second, bytes);
         alignment = std::max({alignment, uint64_t(space.f_bsize), uint64_t(space.f_frsize)});
     };
+    auto account_output = [&](size_t owner, size_t storage, Output& output)
+    {
+        output_auxiliary(group_output_path(directories[owner], output), output, args.max_ram - run->metadata,
+            [&](fs::path const& original, fs::path const& requested) -> std::optional<group_grow::ExternalEngine::PublishedTarget>
+            { return job.saved ? retired_farming_publication(*job.saved, original, args.max_ram - run->metadata, keys, requested, nullptr, legacy_metadata, directories) : std::nullopt; },
+            legacy_metadata, run->construction_bindings(owner), exclusions, directories[owner],
+            job.saved && (job.migration_managed || job.migration_files.contains(identities[owner])) ? job.saved->job_id : std::string{});
+        auto& occupied = allocated[devices[storage].filesystem];
+        occupied = sum(occupied, sum(output.allocated, output.auxiliary_allocated));
+    };
     for (size_t i = 0; i < directories.size(); ++i)
     {
         if (!run->available[i]) continue;
         auto& lane = run->lanes[i];
+        lane.identity_scan = (!job.migration_managed || !job.migration_files.empty()) && (keys || !job.saved);
         for_each_rollover_entry(directories[i], [&](fs::path const& logical, fs::path const& physical) {
+            if (lane.identity_scan && (!rollover_work_entry(logical) || group_move_marker(physical))) return;
             auto const ordinal = rollover_entry(directories[i], logical, physical, args.max_ram - run->metadata, {}, true,
                 i < previous ? run->construction_bindings(i) : std::vector<group_grow::ConstructionPathBinding>{});
             if (!ordinal) return;
             require(i < previous, "new destination contains rollover outputs without its saved farming job");
-            lane.outputs.push_back(snapshot(rollover_output(logical), *ordinal));
-            run->metadata = sum(run->metadata, sizeof(Output) * 4);
+            lane.outputs.push_back(snapshot(rollover_output(logical), *ordinal, directories[i]));
+            run->metadata = sum(run->metadata, output_metadata(lane.outputs.back()));
             require(run->metadata < args.max_ram / 2, "saved farming output metadata exceeds --max-host-ram");
         });
         std::sort(lane.outputs.begin(), lane.outputs.end(), [](auto const& a, auto const& b) { return a.ordinal < b.ordinal; });
-        if (auto at = job.migration_files.find(identities[i]); at != job.migration_files.end())
-        {
-            // A completed replacement has a receipt on the original migration.
-            // An ordinary member-named group cannot take its place.
-            require(lane.outputs.size() >= at->second, "migration replacement missing; restore its original file and inspect the migration journal");
-            for (size_t file = 0; file < at->second; ++file)
-                require(lane.outputs[file].ordinal == file && lane.outputs[file].migration_output,
-                    "migration replacement missing from its assigned name; restore its original file and inspect the migration journal");
-        }
-        for (auto& output : lane.outputs)
-        {
-            output_auxiliary(group_output_path(directories[i], output), output, args.max_ram - run->metadata,
-                [&](fs::path const& original, fs::path const& requested) -> std::optional<group_grow::ExternalEngine::PublishedTarget>
-                { return job.saved ? retired_farming_publication(*job.saved, original, keys, requested, nullptr, legacy_metadata, directories) : std::nullopt; },
-                legacy_metadata, run->construction_bindings(i), exclusions);
-            allocated[devices[i].filesystem] = sum(allocated[devices[i].filesystem],
-                sum(output.allocated, output.auxiliary_allocated));
-        }
+        for (auto& output : lane.outputs) account_output(i, i, output);
         for (auto const& copy : job.copies) if (copy.stamp && copy.path.parent_path() == run->metadata_directories[i]->path)
         {
             file_io::Stat info{};
@@ -10759,6 +11321,64 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                         (file < current.extents.size() && reviewed.extents[file] <= current.extents[file])),
                     "saved farming preview progress is not covered by the current destination journal");
         }
+    // Local, authenticated progress can reserve more ordinals than the last
+    // replicated policy. Resolve their public files only after that overlay.
+    auto inspect_existing_outputs = [&]
+    {
+        if (job.saved || !keys || job.migration_managed) return;
+        run->prior_outputs.emplace(directories, run->available, (args.max_ram - run->metadata) / 4, args.cancelled);
+        require(run->prior_outputs->unreadable.empty(),
+            "cannot rule out existing groups for this fresh farm. " + unreadable_group_action(run->prior_outputs->unreadable));
+        if (run->prior_outputs->files) run->metadata = sum(run->metadata, run->prior_outputs->memory);
+        else run->prior_outputs.reset();
+    };
+    // A new writer takes the destination locks after provisional admission.
+    // Inspect under those locks so a competing publication cannot slip between
+    // a read-only forecast and the first newly saved farm revision.
+    if (!fresh_writer) inspect_existing_outputs();
+    if (previous && keys && std::any_of(run->lanes.begin(), run->lanes.end(), [](auto const& lane) { return lane.identity_scan; }))
+    {
+        FarmingMigrationOutputs migrated(job, args);
+        run->metadata = sum(run->metadata, migrated.memory);
+        require(run->metadata < args.max_ram, "migration receipt and farm metadata exceed --max-host-ram");
+        FarmingPublicOutputs published(directories, run->available, (args.max_ram - run->metadata) / 4, args.cancelled);
+        for (size_t i = 0; i < previous; ++i) if (run->available[i] && run->lanes[i].identity_scan)
+        {
+            auto& lane = run->lanes[i];
+            published.visit(*keys, run->state, i, directories, lane.outputs.size(), args, [&](size_t storage, Output output)
+            {
+                migrated.bind(output, identities[i], directories[i], args);
+                if (bind_private_output(lane.outputs, output)) return;
+                if (output.misplaced)
+                {
+                    lane.misplaced_group = output.locator;
+                    std::cerr << "[fill] " << misplaced_group_action(output.locator, directories[i]) << '\n';
+                }
+                account_output(i, storage, output);
+                run->metadata = sum(run->metadata, output_metadata(output));
+                require(sum(run->metadata, published.memory) < args.max_ram / 2, "saved farming output metadata exceeds --max-host-ram");
+                lane.outputs.push_back(std::move(output));
+            }, !args.plan_only);
+            std::sort(lane.outputs.begin(), lane.outputs.end(), [](auto const& a, auto const& b) { return a.ordinal < b.ordinal; });
+            auto const at = job.migration_files.find(identities[i]);
+            uint64_t const replacements = at == job.migration_files.end() ? 0 : at->second;
+            if (auto const unreadable = published.incomplete(i, run->state.directories[i], lane.outputs, replacements); !unreadable.empty())
+            {
+                auto const action = unreadable_group_action(unreadable);
+                require(run->state.capacity_fill && run->state.version >= 8 && !job.changed,
+                    "cannot establish which saved groups are present. " + action);
+                std::cerr << "[fill] " << action << '\n';
+                run->available[i] = 0; run->all_replicas = false;
+                require(std::any_of(run->available.begin(), run->available.end(), [](auto available) { return available != 0; }),
+                    "cannot establish which saved groups are present. " + action);
+                continue;
+            }
+            require(lane.outputs.size() >= replacements, "migration replacement missing; restore its verified original and inspect the migration journal");
+            for (uint64_t file = 0; file < replacements; ++file)
+                require(lane.outputs[size_t(file)].ordinal == file && lane.outputs[size_t(file)].immutable_members,
+                    "migration replacement missing from its assigned destination or has no verified receipt");
+        }
+    }
     // Audit every saved output before writing the plan or confirming a group.
     auto audit_args = args;
     if (job.policy_changed)
@@ -10768,16 +11388,21 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         audit_args.headroom = job.saved->headroom;
     }
     run->audit_outputs(audit_args, keys, directories, devices, group_grow::writer_groups(devices), space_available, previous);
-    // The lane audit identified the complete public prefix. One directory
-    // barrier covers all of its names before execution inherits that work.
+    // Sync every directory holding a verified public name before inheriting it.
     if (!args.plan_only) for (size_t i = 0; i < previous; ++i)
         if (run->available[i] && (run->lanes[i].completed_members || run->lanes[i].visible_prefix))
         {
             auto const& lane = run->lanes[i];
+            bool root_synced = false;
             for (auto const& output : lane.outputs)
                 if (output.complete || (output.ordinal == lane.ordinal && lane.visible_prefix))
-                    publication::sync_private_parent(group_output_path(directories[i], output));
-            file_io::sync_directory(directories[i], "group publication directory");
+                {
+                    auto const path = group_output_path(directories[i], output);
+                    bool const at_root = path.parent_path() == directories[i];
+                    publication::sync_group_parents(path, at_root && root_synced);
+                    root_synced = root_synced || at_root;
+                }
+            if (!root_synced) file_io::sync_directory(directories[i], "group publication directory");
             run->locks[i]->check();
         }
     settle_farming_membership(args, job, *run, alignment);
@@ -11126,6 +11751,9 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                 "relocation review omitted committed local farming progress; save a fresh preview");
     if (run->feasible() && (args.plan_only || !job.saved))
     {
+        if (run->prior_outputs) for (size_t i = 0; i < run->lanes.size(); ++i)
+            if (run->available[i] && run->maximum(args, i))
+                (void)run->path(i, 0, run->identity(*keys, i, 0));
         run->construction_ram = run->minimum_construction_ram(args);
         if (run->construction_blocked()) return run;
     }
@@ -11220,6 +11848,14 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                 }
                 run->check();
                 check_record_space();
+                inspect_existing_outputs();
+                if (run->prior_outputs)
+                {
+                    // Include the newly pinned files in the same bounded RAM
+                    // admission as an ordinary read-only or already-held run.
+                    held_locks = std::move(run->locks);
+                    return {};
+                }
                 for (auto const& [filesystem, quota] : quotas)
                 {
                     auto const bytes = sum(space_available.at(filesystem), allocated[filesystem]);
@@ -12334,6 +12970,7 @@ struct ReplotInputs
     std::optional<ReplotMetadataFile> preparation_binding;
     uint64_t memory_bytes = 0;
     bool mapping_search_exhausted = false;
+    mutable ReplotContentCache verified_content;
 };
 using ReplotStorageCapacity = std::function<bool(size_t, std::map<std::string, uint64_t> const&, std::span<uint64_t const>)>;
 ReplotStorageCapacity replot_storage_capacity(Arguments const&, ReplotInputs const&, group_grow::farm::NativeRequest const&);
@@ -12601,31 +13238,14 @@ void replot_input_memory(ReplotInputs& inputs, Arguments const& args)
     if (inputs.job) inputs.memory_bytes = sum(inputs.memory_bytes,
         product(sum(sum(inputs.job->review.capacity(), inputs.job->profile.capacity()), sum(8192, inputs.job->bindings.compute_settings.capacity())), 4));
     require(inputs.memory_bytes < args.max_ram / 2, "retained migration review and planner inputs exceed --max-host-ram");
+    if (inputs.review.canonical_publications)
+        inputs.memory_bytes = sum(inputs.memory_bytes, inputs.verified_content.allowance(inputs.review.batches.size(),
+            (args.max_ram / 2 - inputs.memory_bytes) / 8));
 }
 ReplotInputs load_replot_review(Arguments const& args)
 {
-    ReplotInputs result; auto file = group_grow::read_farming_state(args.from_plan, args.max_ram);
-    fs::path private_review;
-    if (file.body.starts_with("ordinary-group-replot-job-v1\n"))
-    {
-        group_grow::farm::inventory_detail::RootHandle parent(args.from_plan.parent_path());
-        private_review = parent.path / args.from_plan.filename();
-        group_grow::FarmingMetadataDirectory metadata(parent.path.parent_path(), false);
-        require(metadata.path / "grow-replot.review" == private_review && metadata.private_pin,
-            "private migration jobs must be opened through their destination's .xchplot2/grow-replot.review");
-        group_grow::farm::inventory_detail::SourceHandle source(*metadata.private_pin, "grow-replot.review");
-        auto const info = group_grow::farm::inventory_detail::stat(source.handle);
-#ifdef _WIN32
-        pos2gpu::validate_private_file_handle(file_io::handle(source.handle.fd), false);
-#else
-        require(info.st_uid == ::geteuid() && !(info.st_mode & 0077), "private migration job must have owner-only permissions");
-#endif
-        require(info.st_nlink == 1 && group_grow::farm::inventory_detail::stamp(info) == file.stamp,
-            "private migration job changed while loading");
-        result.job = group_grow::parse_replot_job(file.body, args.max_ram);
-        file.body = result.job->review; file.digest = result.job->bindings.review_digest;
-        metadata.check();
-    }
+    ReplotInputs result; fs::path private_review;
+    auto file = read_replot_review_record(args.from_plan, args.max_ram, result.job, private_review);
     if (file.body.starts_with("ordinary-group-replot-revalidation-v1\n") || file.body.starts_with("ordinary-group-replot-revalidation-v2\n") ||
         file.body.starts_with("ordinary-group-replot-revalidation-v3\n"))
     {
@@ -12669,6 +13289,11 @@ uint64_t replot_metadata_allowance(group_grow::FarmingState const& state, uint64
     auto const farm_bytes = group_grow::farming_state_text(state).size();
     auto const auxiliary = sum(group_grow::farming_control_reservation(state, alignment), group_grow::farming_owner_reservation(alignment));
     return sum(sum(product(sum(product(sum(farm_bytes, 512), 2), 16384), 4), product(alignment, 8)), auxiliary);
+}
+std::pair<uint64_t, uint64_t> replot_receipt_allowances(uint64_t unit, bool canonical)
+{
+    auto const restored = canonical ? group_grow::farming_update_aligned(group_grow::replot_restored_binding_bytes, unit) : 0;
+    return {sum(product(unit, 5), restored), sum(unit, restored)};
 }
 void validate_replot_physical_policy(Arguments const& args, ReplotInputs const& inputs)
 {
@@ -12717,8 +13342,9 @@ void validate_replot_physical_policy(Arguments const& args, ReplotInputs const& 
             "reviewed migration understates the canonical replacement bound");
         require(batch.final_bound_bytes <= group_grow::maximum_file_bytes(directory.directory),
             "reviewed replacement exceeds the destination's native file-size limit");
-        require(batch.workspace_bound_bytes >= 16 * mib && batch.receipt_allowance_bytes >= product(units.at(size_t(batch.lane)), 5) &&
-            batch.receipt_staging_bytes >= units.at(size_t(batch.lane)), "reviewed migration understates workspace or receipt allocation allowances");
+        auto const [receipts, staging] = replot_receipt_allowances(units.at(size_t(batch.lane)), inputs.review.canonical_publications);
+        require(batch.workspace_bound_bytes >= 16 * mib && batch.receipt_allowance_bytes >= receipts &&
+            batch.receipt_staging_bytes >= staging, "reviewed migration understates workspace or receipt allocation allowances");
         uint64_t const workspace = (replot_resources(inputs).native.engine == "staged" || replot_resources(inputs).native.engine == "merged") ?
             sum(inputs.review.memory_limit_bytes, batch.final_bound_bytes) : inputs.review.memory_limit_bytes;
         require(batch.workspace_bound_bytes >= workspace, "reviewed migration understates its selected engine workspace requirement");
@@ -12777,7 +13403,8 @@ void recheck_replot_source(Arguments const& args, group_grow::farm::InventoryRoo
     using namespace group_grow::farm;
     auto const limits = replot_inventory_limits(args);
     auto current = observe_inventory_file(root, claim.empty() ? plot.relative_path : claim, limits);
-    require(matches_inventory_identity(plot.identity, current.identity, !claim.empty()), "reviewed retirement source changed");
+    if (!matches_inventory_identity(plot.identity, current.identity, !claim.empty()))
+        replot_source_identity_changed(root, current.relative_path, "reviewed retirement source changed");
     if (plot.header_validated)
         require(current.header_validated && current.algorithm == PlotAlgorithm::pos1 && current.container == plot.container &&
             current.k == plot.k && current.plot_id == plot.plot_id && current.farmer_public_key == plot.farmer_public_key &&
@@ -13072,7 +13699,7 @@ ReplotInputs make_replot_review(Arguments const& args)
         result.resources = apply_resource_settings(std::move(result.resources), args.farming_resource_settings);
     auto& review = result.review; auto& state = review.farm;
     review.verification = requested_replot_verification(args);
-    review.gplot_publications = review.batch_publications = true;
+    review.gplot_publications = review.batch_publications = review.canonical_publications = true;
     review.directory_confirmation = args.replot_confirmation != "file";
     state.config = farming_configuration(args); state.fixed_extent = true; state.capacity_fill = false;
     state.capacity = args.capacity; state.headroom = args.headroom; state.max_groups = args.max_groups; state.max_total_members = args.max_total_members;
@@ -13096,9 +13723,6 @@ ReplotInputs make_replot_review(Arguments const& args)
         FarmingMetadataDirectory(path).require_fresh();
         for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next", "grow-replot.plan", "grow-replot.plan.next"})
             require(!fs::exists(farming_metadata_path(path, name)), "migration review requires destinations without an existing managed job");
-        for_each_rollover_entry(path, [&](fs::path const& logical, fs::path const& physical) {
-            require(!rollover_entry(path, logical, physical, args.max_ram), "migration destination already contains a reserved grouped output");
-        });
         devices.push_back(storage_device(path)); file_io::Space space{};
         require(!file_io::space_fd(root.handle.fd, &space), "cannot inspect actual migration destination space");
         auto const unit = std::max({uint64_t(space.f_bsize), uint64_t(space.f_frsize), uint64_t(file_io::page_size())});
@@ -13167,7 +13791,8 @@ ReplotInputs make_replot_review(Arguments const& args)
         directory.storage = farming_destination_profile(devices[lane]); directory.storage.resource = physical[lane];
         directory.storage.capacity_bytes = quota; directory.storage.max_file_bytes = group_grow::maximum_file_bytes(directory.directory);
         directory.storage.max_groups = args.max_groups;
-        directory.storage.max_total_members = std::min(args.max_total_members, quota / sum(per_member, product(alignment[lane], 5)));
+        directory.storage.max_total_members = std::min(args.max_total_members,
+            quota / sum(per_member, replot_receipt_allowances(alignment[lane], review.canonical_publications).first));
         destinations.push_back(directory.storage);
         review.space[lane] = {free.at(filesystem), reclaimable[filesystem], 0, args.max_ram, metadata_reserve};
     }
@@ -13183,7 +13808,7 @@ ReplotInputs make_replot_review(Arguments const& args)
             if (result.resources.native.engine == "staged" || result.resources.native.engine == "merged")
                 batch.workspace_bound_bytes = sum(batch.workspace_bound_bytes, batch.final_bound_bytes);
             review.space[lane].workspace_bound_bytes = std::max(review.space[lane].workspace_bound_bytes, batch.workspace_bound_bytes);
-            batch.receipt_allowance_bytes = product(alignment[lane], 5); batch.receipt_staging_bytes = alignment[lane];
+            std::tie(batch.receipt_allowance_bytes, batch.receipt_staging_bytes) = replot_receipt_allowances(alignment[lane], review.canonical_publications);
             review.space[lane].final_bound_bytes = sum(review.space[lane].final_bound_bytes, batch.final_bound_bytes);
             review.batches.push_back(batch);
         }
@@ -13891,6 +14516,8 @@ ReplotAssessment assess_replot_review(Arguments const& args, ReplotInputs& input
         auto const original = remaining;
         for (size_t index = 0; index < inputs.review.batches.size(); ++index)
         {
+            if (!recovering) (void)replot_verification_window(inputs.review, result.request, index,
+                group_grow::replot_requires_proof(replot_verification(inputs), index), replot_resources(inputs).adaptive);
             for (bool future : {false, true}) accumulation.add(replot_stage(cache.preparation(), result.request, remaining, ready, false, false, future,
                 "batch-" + std::to_string(index) + "-before-early-retirement"));
             for (auto source : early_retirements[index]) reduce(remaining, inputs.inventory.plots.at(size_t(source)).workload_id);
@@ -14088,7 +14715,9 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
             auto const& directory = state.directories.at(size_t(batch.lane)); uint64_t old_bytes = 0;
             for (uint64_t source = 0; source < batch.sources; ++source)
                 old_bytes = sum(old_bytes, inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source + source)))).identity.allocated_bytes);
-            std::cout << "{\"path\":" << json_string(file_io::path_text(reviewed_group_path(file_io::native_path(directory.directory), review, batch_index)))
+            std::cout << "{\"destination\":" << json_string(directory.directory) << ",\"ordinal\":" << batch.ordinal
+                << ",\"path\":" << (review.canonical_publications ? "null" : json_string(file_io::path_text(
+                    reviewed_group_path(file_io::native_path(directory.directory), review, batch_index))))
                 << ",\"first_source\":" << batch.first_source << ",\"source_count\":" << batch.sources << ",\"old_allocated_bytes\":" << old_bytes
                 << ",\"new_k\":" << unsigned(state.config.k) << ",\"new_members\":" << directory.layout.file_members(batch.ordinal)
                 << ",\"final_bound_bytes\":" << batch.final_bound_bytes << ",\"workspace_bound_bytes\":" << batch.workspace_bound_bytes
@@ -15001,7 +15630,7 @@ void print_status_compute(std::ostream& out, StatusComputeObservation const& val
 #endif
     if (json) out << '}';
 }
-int print_farming_status_once(Arguments args)
+int print_farming_status_once(Arguments args, ReplotContentCache* content_cache = nullptr)
 {
     args.plan_only = args.resume = true;
     auto const observed_at = group_grow::farming_owner_detail::now_ms();
@@ -15091,6 +15720,8 @@ int print_farming_status_once(Arguments args)
         control_bindings.push_back({source.directory_identity, target.directory_identity});
     }
     bool const inspect = args.status_inspect || state.version < 8;
+    std::optional<FarmingPublicOutputs> public_outputs;
+    std::optional<FarmingMigrationOutputs> migration_outputs;
     std::optional<Keys> keys; if (inspect) keys.emplace(args);
     struct Status
     {
@@ -15194,6 +15825,7 @@ int print_farming_status_once(Arguments args)
         auto const& d = state.directories[lane];
         auto const directory = job.directories[lane];
         Status status; status.directory = file_io::path_text(directory); status.control = controls.effective(lane);
+        fs::path misplaced;
         status.owner.status = "unavailable";
         try
         {
@@ -15249,21 +15881,49 @@ int print_farming_status_once(Arguments args)
             }
             if (inspect)
             {
-                std::vector<std::pair<uint64_t, fs::path>> outputs;
+                std::vector<Output> outputs;
                 uint64_t output_memory = 0;
+                bool const ordinary = !job.migration_managed || !job.migration_files.empty();
+                auto retain = [&](Output output)
+                {
+                    output_memory = sum(output_memory, output_metadata(output));
+                    require(output_memory < observation_memory, "status output metadata exceeds --max-host-ram");
+                    if (output.misplaced) misplaced = output.locator;
+                    outputs.push_back(std::move(output));
+                };
                 for_each_rollover_entry(directory, [&](fs::path const& logical, fs::path const& physical) {
+                    if (ordinary && (!rollover_work_entry(logical) || group_move_marker(physical))) return;
                     status.inspected_path = file_io::path_text(logical);
                     if (auto ordinal = rollover_entry(directory, logical, physical, observation_memory, {}, true, cfg.path_bindings))
-                    {
-                        output_memory = sum(output_memory, sum(2 * sizeof(outputs.front()), product(logical.native().size(), 8)));
-                        require(output_memory < observation_memory, "status output metadata exceeds --max-host-ram");
-                        outputs.emplace_back(*ordinal, rollover_output(logical));
-                    }
+                        retain(snapshot(rollover_output(logical), *ordinal, directory));
                 });
-                std::sort(outputs.begin(), outputs.end());
-                auto const first_batch = first_migration_batch(state, lane);
                 auto const migration = job.migration_files.find(d.directory_identity);
                 uint64_t const replacements = migration == job.migration_files.end() ? 0 : migration->second;
+                if (ordinary)
+                {
+                    if (!public_outputs)
+                    {
+                        std::vector<uint8_t> available(job.directories.size());
+                        for (size_t i = 0; i < available.size(); ++i)
+                        {
+                            std::error_code error;
+                            available[i] = fs::is_directory(job.directories[i], error) &&
+                                group_grow::farming_directory_identity(job.directories[i]) == state.directories[i].directory_identity;
+                        }
+                        public_outputs.emplace(job.directories, available, observation_memory / 2, args.cancelled);
+                    }
+                    if (!migration_outputs) migration_outputs.emplace(job, args, content_cache);
+                    public_outputs->visit(*keys, state, lane, job.directories, outputs.size(), args,
+                        [&](size_t, Output output) {
+                            migration_outputs->bind(output, d.directory_identity, directory, args);
+                            if (!bind_private_output(outputs, output)) retain(std::move(output));
+                        });
+                    if (auto const unreadable = public_outputs->incomplete(lane, d, outputs, replacements); !unreadable.empty())
+                        throw FarmingOutputInspectionError("cannot establish which saved groups are present at " + status.directory,
+                            unreadable_group_action(unreadable));
+                }
+                std::sort(outputs.begin(), outputs.end(), [](Output const& a, Output const& b) { return a.ordinal < b.ordinal; });
+                auto const first_batch = first_migration_batch(state, lane);
                 status.inspected_path = file_io::path_text(directory);
                 require(outputs.size() >= replacements, "migration replacement missing; restore its original file and inspect the migration journal");
                 auto missing = [&](uint64_t first, uint64_t end)
@@ -15274,20 +15934,22 @@ int print_farming_status_once(Arguments args)
                     for (auto file = first; file < end; ++file) status.missing_members = sum(status.missing_members, d.extents[file]);
                 };
                 uint64_t next_file = 0;
-                for (auto const& [file, path] : outputs)
+                for (auto& output : outputs)
                 {
                     check_cancel(args);
+                    auto const file = output.ordinal;
+                    auto const path = group_output_path(directory, output);
                     status.inspected_path = file_io::path_text(path);
-                    auto output = snapshot(path, file);
                     require(next_file >= replacements || (file == next_file && output.migration_output),
-                        "migration replacement missing from its assigned name; restore its original file and inspect the migration journal");
+                        "migration replacement missing from its assigned destination; restore its original file and inspect the migration journal");
                     if (file != next_file) missing(next_file, file);
                     next_file = sum(file, 1);
                     check_farming_publication_assignment(output, state, first_batch);
                     output_auxiliary(path, output, observation_memory,
                         [&](fs::path const& original, fs::path const& requested)
-                        { return retired_farming_publication(state, original, &*keys, requested, nullptr, job.legacy_metadata, job.directories); },
-                        job.legacy_metadata, cfg.path_bindings);
+                        { return retired_farming_publication(state, original, observation_memory, &*keys, requested, nullptr, job.legacy_metadata, job.directories); },
+                        job.legacy_metadata, cfg.path_bindings, group_grow::FarmingPathExclusions{}, directory,
+                        job.migration_managed || job.migration_files.contains(d.directory_identity) ? state.job_id : std::string{});
                     group_grow::ConstructionInspectionLimits limits{observation_memory,
                         std::chrono::steady_clock::now() + std::chrono::seconds(30), args.cancelled};
                     auto const expected = farming_identity(*keys, state, d, file);
@@ -15405,6 +16067,12 @@ int print_farming_status_once(Arguments args)
             }
             if (job.pending && group_grow::farming_member(d))
             { status.reason = "replicated revision needs recovery"; status.next = "resume with fill -r DIR"; }
+            if (!misplaced.empty())
+            {
+                status.state = "misplaced-outputs";
+                status.reason = "A saved plot is present on another destination at " + file_io::path_text(misplaced);
+                status.next = misplaced_group_action(misplaced, directory);
+            }
             metadata.check();
         }
         catch (Interrupted const&) { throw; }
@@ -15703,7 +16371,8 @@ template <typename Observe> int print_watched_status(Arguments const& args, Obse
 }
 int print_farming_status(Arguments args)
 {
-    try { return print_watched_status(args, [&] { return print_farming_status_once(args); }); }
+    ReplotContentCache verified;
+    try { return print_watched_status(args, [&] { return print_farming_status_once(args, &verified); }); }
     catch (group_grow::LegacyFarmingPlanBuildError const&) { return print_legacy_farming_plan(std::move(args)); }
 }
 
@@ -16494,6 +17163,7 @@ public:
     ~CalibrationInput() { if (fd_ >= 0) file_io::close_file(fd_); }
     CalibrationInput(CalibrationInput const&) = delete;
     CalibrationInput& operator=(CalibrationInput const&) = delete;
+    int descriptor() const { return fd_; }
     std::string const& reader_path() const { return reader_path_; }
     stream_state::Stamp const& saved() const { return saved_; }
     void check() const
@@ -16530,11 +17200,14 @@ int reader_calibration_worker(Arguments const& args)
     auto const priority = migration ? group_grow::calibration_process::install_background_priority() : group_grow::calibration_process::BackgroundPriority{};
     group_grow::calibration_process::Deadline deadline(args.calibration_timeout_ms, args.cancelled);
     CalibrationInput input(fs::absolute(file_io::native_path(args.calibration_plots.front())));
+    auto const digest = args.replot_content_check ?
+        group_grow::replot_content_digest(input.descriptor(), input.saved().bytes, args.cancelled) : std::string{};
     if (args.replot_structure_worker)
     {
         pos2gpu::check_plot_file_structure_bounded(input.reader_path(), cap.enforced_bytes, [&] { check_cancel(args); });
         input.check();
-        std::cout << "{\"replot_structure_worker\":1,\"structural_checks_validated\":1,\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
+        std::cout << "{\"replot_structure_worker\":1,\"structural_checks_validated\":1"
+            << (digest.empty() ? std::string{} : ",\"content_digest\":" + json_string(digest)) << ",\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
             << ",\"cpu_affinity_lanes\":" << proof_cpus
             << ",\"background_cpu_applied\":" << (priority.cpu_applied ? "true" : "false")
             << ",\"background_io_applied\":" << (priority.io_applied ? "true" : "false")
@@ -16547,7 +17220,8 @@ int reader_calibration_worker(Arguments const& args)
             {size_t(args.calibration_samples), size_t(args.replot_proof_solves)}, cap.enforced_bytes, [&] { check_cancel(args); }, unsigned(proof_cpus));
         input.check();
         require(result.full_proofs_validated == args.replot_proof_solves && result.proofs_found, "replacement verification did not satisfy its bounded full-proof policy");
-        std::cout << "{\"replot_proof_worker\":1,\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
+        std::cout << "{\"replot_proof_worker\":1" << (digest.empty() ? std::string{} : ",\"content_digest\":" + json_string(digest))
+            << ",\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
             << ",\"trials\":" << result.trials << ",\"proofs_found\":" << result.proofs_found
             << ",\"full_proofs_validated\":" << result.full_proofs_validated
             << ",\"cpu_affinity_lanes\":" << proof_cpus
@@ -16918,7 +17592,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     {
         for (size_t lane = 0; lane < farm->lanes.size(); ++lane) publication_directories.push_back(farm->directory_path(lane));
         published_retirements = {publication_directories, [&](fs::path const& original, fs::path const& requested)
-            { return retired_farming_publication(farm->state, original, keys, requested, nullptr,
+            { return retired_farming_publication(farm->state, original, args.max_ram, keys, requested, nullptr,
                 farm->metadata_directories.empty() ? std::optional<bool>{} : farm->metadata_directories.front()->legacy,
                 publication_directories); }, farm->state.job_id,
             farm->metadata_directories.empty() ? std::optional<bool>{} : farm->metadata_directories.front()->legacy};
@@ -16993,7 +17667,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     {
         Output absent;
         auto& output = guards[i] ? *guards[i] : absent;
-        inspections[i] = output_auxiliary(paths[i], output, args.max_ram - metadata, published_retirements.resolve, published_retirements.legacy, path_bindings);
+        inspections[i] = output_auxiliary(paths[i], output, args.max_ram - metadata, published_retirements.resolve,
+            published_retirements.legacy, path_bindings, group_grow::FarmingPathExclusions{},
+            farm ? farm->directory_path(i) : fs::path{}, published_retirements.job);
         spaces[devices[i].filesystem].allocated = sum(spaces[devices[i].filesystem].allocated,
             output.auxiliary_allocated);
         if (inspections[i])
@@ -17426,9 +18102,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         std::set<fs::path> synced;
         for (auto const& d : destinations) if (d->complete && d->metrics.members)
         {
-            publication::sync_private_parent(d->path);
             auto const parent = file_io::resolved_path(d->path.parent_path());
-            if (synced.insert(parent).second) file_io::sync_directory(parent, "group publication directory");
+            publication::sync_group_parents(d->path, !synced.insert(parent).second);
         }
     }
     check_farm();
@@ -18904,6 +19579,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         cfg.progress = progress_activity(backend->progress);
         auto engine = std::make_unique<Construction>(file_io::path_text(d.path), cfg, bool(d.guard),
             initial_identity(d.requested), args.construction, d.scratch, d.guard ? d.guard->retired : 0, detailed_output(args));
+        engine->directory_publication = farm && farm->lanes[d.owner].identity_scan;
         if (engine->external && !args.checkpoint_set)
             engine->external->tune_packing_checkpoints(group_grow::PackingCheckpointHistory::maximum_bytes);
         d.mode_history = compare_modes && !owns_prefetch ? source : nullptr;
@@ -18922,7 +19598,10 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         require(peak <= args.max_ram,
             "active destination workspace exceeds --max-host-ram");
         require(fits_fallback(actual), "active destination consumed compact-input fallback headroom");
-        engine->confirm_identity(true);
+        // A published prefix can already fill its grant while the farm still
+        // needs to record its seal. Keep it visible until an append is admitted.
+        engine->confirm_identity(d.saved.pending || engine->is_staging() ||
+            engine->member_count() < d.maximum || publication::pending(d.path));
         if (d.guard) mode_choice.reason = group_grow::ConstructionModeReason::recovery;
         else if (args.construction != "auto" || input_required) mode_choice.reason = group_grow::ConstructionModeReason::required;
         else if (mode_choice.external && !engine->external) mode_choice.reason = group_grow::ConstructionModeReason::fallback;
@@ -18994,7 +19673,10 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         d.metrics.selected_checkpoint_bytes = engine.selected_checkpoint_bytes();
         d.metrics.construction_selected = engine.mode();
         engine.confirm_identity(); engine.release_external();
-        bool const newly_published = engine.publish();
+        bool const newly_published = engine.publish(farm && farm->lanes[d.owner].identity_scan ?
+            std::optional{farm->lanes[d.owner].ordinal} : std::nullopt);
+        if (args.dashboard_job) args.dashboard_job->released(file_io::path_text(d.path), newly_published);
+        d.path = file_io::native_path(engine.path);
         auto const durable_at = execution_now();
         if (farm && newly_published) farm->performance.published(engine.mode());
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -19026,7 +19708,6 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             progress_reporter.published(d.metrics.members, newly_published ? d.inherited_members : d.metrics.members,
                 file, newly_published ? d.path : fs::path{}, std::move(restored_state));
         }
-        if (args.dashboard_job) args.dashboard_job->released(file_io::path_text(d.path), newly_published);
         d.guard = snapshot(d.path, 0);
         d.metrics.scratch_peak_bytes = engine.peak_scratch_bytes;
         d.metrics.scratch_released = engine.scratch_cleanup_complete;
@@ -19165,7 +19846,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         { discard_farm_future(d); return false; }
         if (!d.metrics.members) check_guard(d);
         farm_peak();
-        auto output = snapshot(d.path, lane.ordinal);
+        auto output = snapshot(d.path, lane.ordinal, farm->directory_path(d.owner), false);
         output_auxiliary(d.path, output, args.max_ram - metadata, {}, {}, path_bindings);
         output.members = output.pending_members = uint16_t(d.metrics.members);
         output.empty_capacity_probe = !d.metrics.members;
@@ -19343,13 +20024,13 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             auto& lane = farm->lanes[d.owner]; lane.successor_ordinal = lane.ordinal + 1;
             if (lane.outputs.size() == lane.ordinal)
             {
-                auto output = snapshot(d.path, lane.ordinal);
+                auto output = snapshot(d.path, lane.ordinal, farm->directory_path(d.owner), false);
                 output_auxiliary(d.path, output, args.max_ram - metadata, {}, {}, path_bindings);
                 output.members = output.pending_members = uint16_t(d.metrics.members); output.pending = true;
                 require(d.prefunded_rows, "successor lost its prefunded output metadata");
                 --d.prefunded_rows; lane.outputs.push_back(output);
             }
-            auto output = snapshot(d.successor->path, lane.ordinal + 1);
+            auto output = snapshot(d.successor->path, lane.ordinal + 1, farm->directory_path(d.owner), false);
             output_auxiliary(d.successor->path, output, args.max_ram - metadata, {}, {}, path_bindings); output.pending = true;
             d.successor->guard = output;
             require(d.prefunded_rows, "successor lost its prefunded output metadata");
@@ -19969,6 +20650,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 ++d.maximum;
                 auto const room = d.farm_capacity - lane.completed_charge;
                 d.capacity_limit = scratch_pool ? temporary_output_capacity(args, d.requested, d.maximum, room) : room;
+                // Prepared and compressed inputs can write directly through
+                // the external engine after a new member grant is durable.
+                if (d.engine && !publication::pending(d.path)) d.engine->confirm_identity(true);
             }
             else
             {
@@ -20154,7 +20838,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     if (farm)
                     {
                         auto& lane = farm->lanes[d.owner];
-                        auto output = snapshot(successor.path, lane.ordinal + 1);
+                        auto output = snapshot(successor.path, lane.ordinal + 1, farm->directory_path(d.owner), false);
                         output_auxiliary(successor.path, output, args.max_ram - metadata, {}, {}, path_bindings);
                         output.members = output.pending_members = uint16_t(successor.metrics.members); output.pending = true;
                         successor.guard = output; lane.outputs[lane.ordinal + 1] = output;
@@ -20570,7 +21254,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                         // Keep the ordinary file or durable construction checkpoint
                         // private until its final extent can be replicated.
                         static_cast<group_grow::Stats&>(d.metrics) = Construction::add_stats(d.metrics, d.engine->stats());
-                        auto output = snapshot(d.path, lane.ordinal);
+                        auto output = snapshot(d.path, lane.ordinal, farm->directory_path(d.owner), false);
                         output_auxiliary(d.path, output, args.max_ram - metadata, {}, {}, path_bindings);
                         output.members = uint16_t(d.metrics.members); output.pending = true;
                         output.pending_members = d.maximum;
@@ -21176,10 +21860,173 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     print_metrics(args, total, *backend, output_count, last_members, accounted);
     return total.stop_reason == "pending-replicas" ? 4 : total.members ? 0 : 2;
 }
-stream_state::Stamp check_replot_output_stamp(fs::path const& path, stream_state::Stamp const& saved,
-    group_grow::file_io::DurableIdentity const& identity, bool renamed = false)
+// Public names can change between verification, farmer acknowledgement and a
+// restart. Only the private fixed assignment describes which group to locate.
+class ReplotPublications
+{
+    using Index = group_grow::GroupOutputIndex;
+    group_grow::ReplotReview const& review_;
+    std::function<Keys const&()> keys_;
+    std::vector<fs::path> roots_;
+    std::vector<std::unique_ptr<Index>> indices_;
+    struct Location
+    {
+        fs::path path;
+        std::optional<stream_state::Stamp> witnessed;
+    };
+    std::map<uint64_t, Location> locations_;
+    std::map<fs::path, uint64_t> assignments_;
+    std::function<bool(size_t)> available_;
+    std::function<bool()> cancelled_;
+    uint64_t limit_, index_bytes_ = 0, locator_bytes_ = 0;
+    std::optional<std::pair<uint64_t, group_grow::Identity>> last_identity_;
+    group_grow::Identity const& identity(uint64_t batch)
+    {
+        if (!last_identity_ || last_identity_->first != batch)
+        {
+            auto const& plan = review_.batches.at(size_t(batch));
+            auto const& directory = review_.farm.directories.at(size_t(plan.lane));
+            last_identity_.emplace(batch, initial_identity(farming_identity(keys_(), review_.farm, directory, plan.ordinal)));
+        }
+        return last_identity_->second;
+    }
+
+    Index const& index(size_t lane)
+    {
+        auto& value = indices_.at(lane);
+        if (!value)
+        {
+            value = std::make_unique<Index>(roots_[lane], limit_ - index_bytes_ - locator_bytes_, cancelled_, roots_);
+            index_bytes_ = sum(index_bytes_, value->memory_bytes());
+        }
+        return *value;
+    }
+    void forget_index(size_t lane)
+    {
+        if (auto& value = indices_.at(lane)) { index_bytes_ -= value->memory_bytes(); value.reset(); }
+    }
+    static uint64_t locator_memory(fs::path const& path)
+    { return sum(256 + sizeof(Location::witnessed), product(path.native().size() + 1, 4 * sizeof(fs::path::value_type))); }
+public:
+    ReplotPublications(group_grow::ReplotReview const& review, std::function<Keys const&()> keys, uint64_t memory_limit,
+        std::function<bool(size_t)> available, std::function<bool()> cancelled) :
+        review_(review), keys_(std::move(keys)), indices_(review.farm.directories.size()), available_(std::move(available)),
+        cancelled_(std::move(cancelled)), limit_(memory_limit)
+    {
+        for (auto const& directory : review.farm.directories) roots_.push_back(file_io::native_path(directory.directory));
+        locator_bytes_ = sum(path_metadata(roots_), sum(product(indices_.size(), sizeof(std::unique_ptr<Index>)), sizeof(*this) + 255));
+        require(locator_bytes_ < limit_, "migration publication directories exceed --max-host-ram");
+    }
+    fs::path const& root(uint64_t batch) const { return roots_.at(size_t(review_.batches.at(size_t(batch)).lane)); }
+    void remember(uint64_t batch, fs::path const& path)
+    {
+        auto const old = locations_.find(batch);
+        if (old != locations_.end())
+        {
+            if (old->second.path == path) return;
+            locator_bytes_ -= locator_memory(old->second.path); assignments_.erase(old->second.path); locations_.erase(old);
+        }
+        auto const charge = locator_memory(path);
+        require(charge <= limit_ - locator_bytes_ - index_bytes_, "migration publication locations exceed --max-host-ram");
+        require(assignments_.emplace(path, batch).second, "one published file was attributed to different reviewed assignments");
+        locations_.emplace(batch, Location{path, {}}); locator_bytes_ += charge;
+    }
+    // A scan can locate an assignment. Only our own publication or live reader
+    // confirmation can establish the path and object used at a retirement boundary.
+    void witness(uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp)
+    {
+        remember(batch, path);
+        locations_.at(batch).witnessed = stamp;
+    }
+    bool witnessed(uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp) const
+    {
+        auto const at = locations_.find(batch);
+        return at != locations_.end() && at->second.path == path && at->second.witnessed == stamp;
+    }
+    std::optional<uint64_t> assignment(fs::path const& path) const
+    {
+        auto const at = assignments_.find(path);
+        if (at == assignments_.end()) return {};
+        return at->second;
+    }
+    // Refresh once at a discovery boundary. Individually known paths still
+    // undergo their own native/content checks before authorizing any action.
+    void refresh() { for (size_t lane = 0; lane < indices_.size(); ++lane) forget_index(lane); }
+    fs::path locate(uint64_t batch, std::optional<stream_state::Stamp> const& seal = {})
+    {
+        auto const& plan = review_.batches.at(size_t(batch)); auto const lane = size_t(plan.lane);
+        auto const& directory = review_.farm.directories.at(lane); auto const& root_path = roots_[lane];
+        bool const available = available_(lane);
+        fs::path historical;
+        // Older reviews permit either publication name. Refuse a conflict
+        // before the content index or its cache selects just one of them.
+        if (available && !review_.gplot_publications) historical = reviewed_group_path(root_path, review_, batch);
+        if (!available)
+        {
+            if (auto it = locations_.find(batch); it != locations_.end()) return it->second.path;
+        }
+        else
+        {
+            if (auto old = locations_.find(batch); old != locations_.end() && indices_[lane])
+            {
+                if (Index::matches_named(old->second.path, identity(batch))) return old->second.path;
+                assignments_.erase(old->second.path); locator_bytes_ -= locator_memory(old->second.path); locations_.erase(old); forget_index(lane);
+            }
+            auto const& local = index(lane);
+            auto plot = local.size() ? local.find(identity(batch)) : std::nullopt;
+            auto unreadable = local.unreadable();
+            for (size_t other = 0; other < roots_.size(); ++other) if (other != lane && available_(other))
+            {
+                auto const& elsewhere = index(other);
+                if (unreadable.empty()) unreadable = elsewhere.unreadable();
+                if (!elsewhere.size()) continue;
+                if (auto duplicate = elsewhere.find(identity(batch)))
+                {
+                    if (plot) throw std::runtime_error("Two drives contain the reviewed replacement, at " + file_io::path_text(plot->path) +
+                        " and " + file_io::path_text(duplicate->path) + ". Preserve both files and keep the verified original in its assigned destination");
+                    throw std::runtime_error("Replacement found on another selected drive at " + file_io::path_text(duplicate->path) +
+                        ". Return the original file to " + file_io::path_text(root_path) + " and resume the saved job");
+                }
+            }
+            if (plot)
+            {
+                require(plot->members == directory.layout.file_members(plan.ordinal),
+                    "a group with the reviewed identity has the wrong member count at " + file_io::path_text(plot->path));
+                remember(batch, plot->path); return plot->path;
+            }
+            require(unreadable.empty(), "Cannot determine whether the replacement is already present. Restore read access to " +
+                file_io::path_text(unreadable) + " and resume the saved job");
+        }
+        if (!review_.canonical_publications)
+        {
+            if (!historical.empty()) return historical;
+            if (review_.gplot_publications) return reviewed_group_path(root_path, review_, batch);
+            auto old = group_path(root_path, plan.ordinal, review_.farm.job_id); old.replace_extension(".plot2"); return old;
+        }
+        if (!seal) return {};
+        auto const& expected = identity(batch);
+        return root_path / pos2gpu::group_plot_basename(expected.header.group_id.data(), expected.header.strength,
+            expected.header.meta_group, directory.layout.file_members(plan.ordinal), std::time_t(seal->mtime));
+    }
+};
+
+std::optional<stream_state::Stamp> replot_pending_seal(group_grow::ReplotJournal const& journal, uint64_t batch)
+{
+    if (journal.batch == batch) return journal.verified_stage;
+    for (auto const& output : journal.queued) if (output.batch == batch) return output.verified_stage;
+    return {};
+}
+
+CheckedReplotFile check_replot_output_stamp(fs::path const& path, stream_state::Stamp const& saved,
+    group_grow::file_io::DurableIdentity const& identity, bool staged_rename, std::string_view content_digest,
+    std::function<bool()> const& cancelled, ReplotRestoreSite const* site, bool status_only)
 {
     using namespace group_grow; using namespace group_grow::farm;
+    file_io::Stat named{};
+    if (file_io::inspect_link(path, &named) && errno == ENOENT)
+        throw std::runtime_error("Cannot find the verified replacement at " + file_io::path_text(path) +
+            (site && !content_digest.empty() ? ". Reconnect the reviewed drive or return the original or a byte-identical backup to its destination and resume fill" :
+                ". Reconnect the reviewed drive or return the original verified file and resume the saved job"));
 #ifdef _WIN32
     // RootHandle pins every ancestor; share deletion on the immutable output
     // so a status query cannot prevent the coordinator's publication rename.
@@ -21192,19 +22039,64 @@ stream_state::Stamp check_replot_output_stamp(fs::path const& path, stream_state
 #endif
     auto const info = inventory_detail::stat(source);
     require(file_io::is_regular(info.st_mode) && info.st_nlink == 1, "migration replacement is shared or not a regular file");
-    auto const current = inventory_detail::stamp(info); file_io::DurableIdentity native;
-    if (file_io::has_durable_identity(identity)) (void)file_io::capture_durable_identity(source.fd, &native);
-    require(replot_output_matches(saved, identity, current, native, renamed) && stream_state::stamp(path) == current &&
+    CheckedReplotFile result{}; result.stamp = inventory_detail::stamp(info);
+    auto const& current = result.stamp;
+    ReplotContentCache* record_hash = nullptr;
+    if (file_io::has_durable_identity(identity) || (site && !content_digest.empty()))
+        (void)file_io::capture_durable_identity(source.fd, &result.identity);
+    if (!replot_output_matches(saved, identity, current, result.identity))
+    {
+        bool const same_object = replot_output_matches(saved, identity, current, result.identity, true);
+        bool hash = !content_digest.empty();
+        if (!same_object)
+        {
+            require(site && hash && current.bytes == saved.bytes,
+                "The verified replacement has been replaced or modified at " + file_io::path_text(path) +
+                (site && hash ? ". Return an intact copy of the verified file to its reviewed destination and resume fill" :
+                    ". Resume with the original verified file. Keep the existing sources and job records if it is unavailable"));
+            auto const relative = path.lexically_relative(site->destination);
+            require(!relative.empty() && *relative.begin() != ".." && !farming_metadata_namespace(path),
+                "a restored replacement must be a public file inside its reviewed destination");
+            FarmingReplotDirectory directory(site->destination, site->job, false, site->legacy);
+            result.previous = load_replot_restored_binding(directory, site->review, site->job, site->batch, std::string(content_digest));
+            result.restored = true;
+            result.needs_confirmation = !result.previous || !replot_output_matches(result.previous->replacement,
+                result.previous->replacement_identity, current, result.identity);
+            hash = result.needs_confirmation && !status_only;
+        }
+        if (hash)
+        {
+            // A removable volume or a recycled inode must not inherit a checksum.
+            // Providers without a persistent native object generation always reread the file.
+            auto* cache = site && file_io::has_durable_identity(result.identity) ? site->content_cache : nullptr;
+            if (!cache || !cache->contains(site->batch, current, result.identity, content_digest))
+            {
+                require(replot_content_digest(source.fd, current.bytes, cancelled) == content_digest,
+                    "The replacement bytes have changed at " + file_io::path_text(path) +
+                    ". Return the verified original or a byte-identical backup to the reviewed destination and resume fill");
+                record_hash = cache;
+            }
+            else if (cancelled && cancelled()) throw ConstructionInterrupted{};
+        }
+        else if (same_object) require(staged_rename, "The original file's metadata changed at " + file_io::path_text(path) +
+            ". This older migration has no content fingerprint. Recover from a filesystem checkpoint that preserves the recorded file identity and timestamps, "
+            "or keep the file and job records and review the remaining sources for a different destination");
+    }
+    require(stream_state::stamp(path) == current &&
         inventory_detail::stamp(inventory_detail::stat(source)) == current && inventory_detail::stat(source).st_nlink == 1,
-        "migration replacement native owner or immutable metadata changed"); return current;
+        "migration replacement native owner or immutable metadata changed");
+    if (record_hash) record_hash->remember(site->batch, current, result.identity, content_digest);
+    return result;
 }
-group_grow::file_io::DurableIdentity audit_replot_replacement(group_grow::ReplotReview const& review, group_grow::FarmingState const& farm,
+CheckedReplotFile audit_replot_replacement(group_grow::ReplotReview const& review, group_grow::FarmingState const& farm,
     Identity const& identity, uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp, bool rename_allowed,
-    group_grow::file_io::DurableIdentity const& saved_identity = {}, bool capture_identity = false, std::optional<bool> metadata_layout = {})
+    group_grow::file_io::DurableIdentity const& saved_identity = {}, bool capture_identity = false, std::optional<bool> metadata_layout = {},
+    std::string_view content_digest = {}, std::function<bool()> const& cancelled = {}, ReplotRestoreSite const* restore = nullptr)
 {
     using namespace group_grow; using namespace group_grow::farm;
-    auto const now = stream_state::stamp(path); auto const& plan = review.batches.at(size_t(batch));
-    auto const output = snapshot(path, plan.ordinal);
+    auto checked = check_replot_output_stamp(path, stamp, saved_identity, rename_allowed, content_digest, cancelled, restore);
+    auto const& now = checked.stamp;
+    auto const& plan = review.batches.at(size_t(batch));
     auto const expected = initial_identity(identity);
     auto const destination = file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory);
     inventory_detail::RootHandle root(destination);
@@ -21212,16 +22104,17 @@ group_grow::file_io::DurableIdentity audit_replot_replacement(group_grow::Replot
     else require(farming_directory_identity(destination) == review.farm.directories.at(size_t(plan.lane)).directory_identity,
         "migration replacement destination changed");
     auto const relative = path.lexically_relative(destination);
-    require(!relative.empty() && (path.parent_path() == destination ||
-        path == migration_stage_path(destination, review.farm.job_id, batch, metadata_layout)), "migration replacement escaped its reviewed destination");
+    bool const staged = path == migration_stage_path(destination, review.farm.job_id, batch, metadata_layout);
+    require(!relative.empty() && *relative.begin() != ".." && (staged || !farming_metadata_namespace(path)),
+        "migration replacement escaped its reviewed public destination");
     std::unique_ptr<FarmingReplotDirectory> metadata;
-    if (path.parent_path() != destination) metadata = std::make_unique<FarmingReplotDirectory>(destination, review.farm.job_id, false, false);
+    if (staged && path.parent_path() != destination) metadata = std::make_unique<FarmingReplotDirectory>(destination, review.farm.job_id, false, false);
     inventory_detail::SourceHandle source(root, file_io::path_text(relative));
     file_io::DurableIdentity native;
-    if (capture_identity || file_io::has_durable_identity(saved_identity)) (void)file_io::capture_durable_identity(source.handle.fd, &native);
-    require(file_io::valid_durable_identity(saved_identity) && (!file_io::has_durable_identity(saved_identity) || native == saved_identity),
+    if (capture_identity || file_io::has_durable_identity(checked.identity)) (void)file_io::capture_durable_identity(source.handle.fd, &native);
+    require(file_io::valid_durable_identity(saved_identity) && (!file_io::has_durable_identity(checked.identity) || native == checked.identity),
         "sealed migration replacement native generation changed");
-    require(replot_output_matches(stamp, saved_identity, now, native, rename_allowed), "sealed migration replacement changed");
+    require(inventory_detail::stamp(inventory_detail::stat(source.handle)) == now, "sealed migration replacement changed while opening it");
     std::array<uint8_t, sizeof(group_grow::Header) + 255> bytes{}; size_t read = 0;
     size_t const wanted = sizeof(group_grow::Header) + expected.memo.size();
     while (read < wanted)
@@ -21234,14 +22127,15 @@ group_grow::file_io::DurableIdentity audit_replot_replacement(group_grow::Replot
         header.group_id == expected.header.group_id && header.k == expected.header.k && header.strength == expected.header.strength &&
         header.meta_group == expected.header.meta_group && header.memo_length == expected.memo.size() &&
         header.group_size == farm.directories[size_t(plan.lane)].layout.file_members(plan.ordinal) &&
-        header.chunk_index_offset >= wanted && header.chunk_index_offset < stamp.bytes && output.bytes <= plan.final_bound_bytes &&
+        header.chunk_index_offset >= wanted && header.chunk_index_offset < now.bytes && now.bytes <= plan.final_bound_bytes &&
         std::equal(expected.memo.begin(), expected.memo.end(), bytes.begin() + sizeof(header)),
         "replacement is not sealed at its exact reviewed identity and membership");
     require(inventory_detail::stamp(inventory_detail::stat(source.handle)) == now && stream_state::stamp(path) == now,
         "replacement changed during its bounded seal audit");
     if (!review.owned_roots.empty()) root.matches(review.owned_roots.at(size_t(plan.lane)));
     if (metadata) metadata->check();
-    return capture_identity ? native : file_io::DurableIdentity{};
+    if (capture_identity) checked.identity = std::move(native);
+    return checked;
 }
 #if defined(__linux__) || defined(_WIN32)
 struct StatusServiceObservation
@@ -21319,6 +22213,9 @@ group_grow::FarmingState replot_authority_owner_policy(group_grow::FarmingState 
 }
 std::pair<std::string_view, std::string_view> replot_wait_guidance(std::string_view activity)
 {
+    if (activity == "waiting-restored-publication")
+        return {"The restored replacement matches its saved SHA-256. Its farming confirmation is pending.",
+            "Check that the harvester includes the restored file at its current path and let the connected farmer finish plot synchronization. Fill retries automatically."};
     if (activity == "waiting-farming-confirmation" || activity == "waiting-independent-farming" || activity == "waiting-periodic-farming")
         return {"The running coordinator is waiting for the reviewed farming confirmation.",
             "Check that the target harvester loads the reviewed plot directory and that the connected farmer completes plot synchronization. Leave the reviewed files in place while the coordinator retries."};
@@ -21388,21 +22285,41 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             catch (std::runtime_error const&) { if (attempt < 2) return false; throw; }
         };
         if (saved.present) validate_replot_progress(review, saved.state);
-        auto output_path = [&](uint64_t batch)
+        std::optional<Keys> keys;
+        std::optional<ReplotPublications> publications;
+        if (saved.present)
         {
-            auto const& plan = review.batches.at(size_t(batch)); auto const& root = destinations.at(size_t(plan.lane));
-            if (review.batch_publications || saved.replicas.at(size_t(plan.lane)).available) return reviewed_group_path(root, review, batch);
-            auto path = group_path(root, plan.ordinal, review.farm.job_id);
-            if (!review.gplot_publications) path.replace_extension(".plot2");
-            return path;
-        };
+            publications.emplace(review, [&]() -> Keys const& {
+                if (!keys) keys.emplace(saved_farming_keys(saved.state.farm));
+                return *keys;
+            }, (args.max_ram - inputs.memory_bytes) / 8,
+                [&](size_t lane) { return saved.replicas.at(lane).available; }, args.cancelled);
+        }
+        auto path_json = [](fs::path const& path) { return path.empty() ? "null" : json_string(file_io::path_text(path)); };
         bool available = true, reconcile = false, observations_ok = true, source_roots_available = true;
+        bool restoration_pending = false;
+        auto inspect_output = [&](uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp,
+            file_io::DurableIdentity const& owner, bool moved, std::string const& digest, bool public_file)
+        {
+            auto const lane = size_t(review.batches.at(size_t(batch)).lane);
+            ReplotRestoreSite site{publications->root(batch), review.farm.job_id, inputs.digest, batch,
+                saved.replicas.at(lane).metadata->legacy, &inputs.verified_content};
+            auto const file = check_replot_output_stamp(path, stamp, owner, moved, digest, args.cancelled, public_file ? &site : nullptr, true);
+            if (file.needs_confirmation)
+            {
+                restoration_pending = true;
+                throw std::runtime_error("A possible restored replacement is at " + file_io::path_text(path) +
+                    ". Resume fill to verify its complete SHA-256 and confirm it with the harvester and farmer before retiring sources");
+            }
+            return file.restored;
+        };
         std::ostringstream replicas, replacements, sources, active_output, roots, space, details, queued_outputs, owners, destination_completions;
         struct CompletedOutput
         {
             std::optional<stream_state::Stamp> replacement;
             std::optional<bool> full_proof_validated;
             std::string observation, issue;
+            fs::path path;
         };
         std::vector<CompletedOutput> completed_outputs;
         if (saved.present)
@@ -21439,7 +22356,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         bool receipt_chain_complete = true;
         if (saved.present) for (uint64_t batch = 0; batch < saved.state.batch; ++batch)
         {
-            check_cancel(args); auto const path = output_path(batch);
+            check_cancel(args); fs::path path;
             auto const receipt_path = receipt_path_for(batch);
             std::string observed = "matching-saved-native-stamp", issue;
             std::optional<ReplotReceipt> receipt;
@@ -21453,14 +22370,17 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 previous = std::move(file.digest); completed_sources = sum(completed_sources, receipt->candidates);
                 receipt_verified = true;
                 require(present, "reviewed migration destination is unavailable");
-                (void)check_replot_output_stamp(path, receipt->replacement, receipt->replacement_identity);
-                if (file_io::has_durable_identity(receipt->replacement_identity)) observed = "matching-saved-native-owner";
+                path = publications->locate(batch, receipt->replacement);
+                if (inspect_output(batch, path, receipt->replacement, receipt->replacement_identity, false, receipt->content_digest, true))
+                    observed = "matching-confirmed-restore";
+                else if (file_io::has_durable_identity(receipt->replacement_identity)) observed = "matching-saved-native-owner";
             }
             catch (std::exception const& error) { observed = "unavailable-or-changed"; issue = error.what(); observations_ok = false; }
             receipt_chain_complete = receipt_chain_complete && receipt_verified;
             completed_outputs.push_back({receipt ? std::optional{receipt->replacement} : std::nullopt,
-                receipt_verified ? std::optional{receipt->full_proof_validated.value_or(true)} : std::nullopt, observed, issue});
-            completed_output_memory = sum(completed_output_memory, sum(completed_outputs.back().observation.capacity(), completed_outputs.back().issue.capacity()));
+                receipt_verified ? std::optional{receipt->full_proof_validated.value_or(true)} : std::nullopt, observed, issue, path});
+            completed_output_memory = sum(completed_output_memory, sum(sum(completed_outputs.back().observation.capacity(),
+                completed_outputs.back().issue.capacity()), product(path.native().size() + 1, 2 * sizeof(fs::path::value_type))));
             details << "  completed replacement " << path << ": " << observed << (issue.empty() ? "" : "; " + issue) << '\n'; bounded();
         }
         bool const receipts_verified = saved.present && receipt_chain_complete && completed_sources == saved.state.retired_prefix && previous == saved.state.receipt_digest;
@@ -21468,10 +22388,10 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         comma = false;
         for (uint64_t batch = 0; batch < completed_outputs.size(); ++batch)
         {
-            auto const& output = completed_outputs[size_t(batch)]; auto const path = output_path(batch);
+            auto const& output = completed_outputs[size_t(batch)];
             auto const receipt_path = receipt_path_for(batch);
             if (comma) replacements << ','; comma = true;
-            replacements << "{\"batch\":" << batch << ",\"path\":" << json_string(file_io::path_text(path)) << ",\"receipt_path\":" << json_string(file_io::path_text(receipt_path))
+            replacements << "{\"batch\":" << batch << ",\"path\":" << path_json(output.path) << ",\"receipt_path\":" << json_string(file_io::path_text(receipt_path))
                 << ",\"current_native_observation\":" << json_string(output.observation) << ",\"issue\":" << json_string(output.issue);
             if (output.replacement) { replacements << ",\"saved_replacement_stamp\":"; stamp_json(replacements, *output.replacement); }
             auto const proof = receipts_verified ? output.full_proof_validated : std::nullopt;
@@ -21501,7 +22421,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                     claim = file_io::native_path(root.path) / file_io::native_path(location.relative);
                     bool const original_present = retirement_detail::exists(pin.handle.fd, plot.relative_path);
                     bool const claim_present = retirement_detail::exists(pin.handle.fd, location.relative);
-                    if (original_present && claim_present) throw std::runtime_error("original source and private claim both exist; preserve both objects");
+                    if (original_present && claim_present) replot_source_conflict(root, plot, location.relative, true);
                     if (claim_present)
                     {
                         auto directory = retirement_detail::private_directory(pin.handle.fd, replot_claim_directory(review.farm.job_id), false);
@@ -21513,6 +22433,8 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                         InventorySourcePin object(root, plot, replot_inventory_limits(args),
                             progress.state == ReplotRetirement::claimed && !progress.directory_binding.empty() ? plot.relative_path : ""); observed = "exact-original-object-present";
                     }
+                    else if (progress.state == ReplotRetirement::active || progress.state == ReplotRetirement::claim_intent)
+                        replot_source_conflict(root, plot, location.relative, false);
                     else observed = "original-and-claim-absent";
                     if ((progress.state == ReplotRetirement::active && observed != "exact-original-object-present") ||
                         (progress.state == ReplotRetirement::claim_intent && observed == "original-and-claim-absent") ||
@@ -21529,27 +22451,29 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 details << "  source " << original << ": saved " << replot_retirement_name(progress.state) << "; observed " << observed
                     << "; claim " << claim << (issue.empty() ? "" : "; " + issue) << '\n'; bounded();
             }
-            auto const final = output_path(saved.state.batch);
+            fs::path final;
             auto const stage = migration_stage_path(*saved.replicas.at(size_t(batch.lane)).metadata, review.farm.job_id, saved.state.batch);
             std::string observed, issue;
             try
             {
                 require(saved.replicas.at(size_t(batch.lane)).available, "reviewed migration destination is unavailable");
+                final = publications->locate(saved.state.batch, saved.state.verified_stage);
                 file_io::Stat info{};
                 bool const staged = !file_io::inspect_link(stage, &info);
                 if (!staged) require(errno == ENOENT, "cannot inspect active migration stage");
-                bool const published = !file_io::inspect_link(final, &info);
-                if (!published) require(errno == ENOENT, "cannot inspect active migration publication");
+                bool const published = !final.empty() && !file_io::inspect_link(final, &info);
+                if (!published && !final.empty()) require(errno == ENOENT, "cannot inspect active migration publication");
                 require(!staged || !published, "active migration stage and publication both exist; preserve both objects");
                 if (saved.state.published)
                 { require(published, "active published replacement is missing");
-                  (void)check_replot_output_stamp(final, *saved.state.published, saved.state.published_identity);
-                  observed = file_io::has_durable_identity(saved.state.published_identity) ? "matching-published-native-owner" : "matching-published-native-stamp"; }
+                  bool restored = inspect_output(saved.state.batch, final, *saved.state.published, saved.state.published_identity, false, saved.state.content_digest, true);
+                  observed = restored ? "matching-confirmed-restore" : file_io::has_durable_identity(saved.state.published_identity) ? "matching-published-native-owner" : "matching-published-native-stamp"; }
                 else if (saved.state.verified_stage)
                 {
                     require(staged || published, "verified replacement stage and publication are both missing");
-                    (void)check_replot_output_stamp(published ? final : stage, *saved.state.verified_stage, saved.state.verified_stage_identity, published);
-                    observed = published ? "verified-object-renamed-publication-pending" :
+                    bool restored = inspect_output(saved.state.batch, published ? final : stage, *saved.state.verified_stage, saved.state.verified_stage_identity,
+                        published, saved.state.content_digest, published);
+                    observed = restored ? "matching-confirmed-restore" : published ? "verified-object-renamed-publication-pending" :
                         file_io::has_durable_identity(saved.state.verified_stage_identity) ? "matching-verified-stage-native-owner" : "matching-verified-stage-native-stamp";
                 }
                 else
@@ -21561,7 +22485,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             }
             catch (std::exception const& error) { observed = "unavailable-or-changed"; issue = error.what(); observations_ok = false; }
             active_output << "{\"batch\":" << saved.state.batch << ",\"stage_path\":" << json_string(file_io::path_text(stage))
-                << ",\"publication_path\":" << json_string(file_io::path_text(final)) << ",\"current_native_observation\":" << json_string(observed) << ",\"issue\":" << json_string(issue);
+                << ",\"publication_path\":" << path_json(final) << ",\"current_native_observation\":" << json_string(observed) << ",\"issue\":" << json_string(issue);
             for (auto const& [name, value] : {std::pair{"saved_verified_stage_stamp", &saved.state.verified_stage},
                 std::pair{"saved_publication_stamp", &saved.state.published}, std::pair{"saved_ready_stamp", &saved.state.ready}})
             { active_output << ',' << json_string(name) << ':'; if (*value) stamp_json(active_output, **value); else active_output << "null"; }
@@ -21573,20 +22497,23 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         {
             if (queued_outputs.tellp()) queued_outputs << ',';
             auto const& plan = review.batches.at(size_t(output.batch));
-            auto const path = output_path(output.batch);
+            fs::path path;
             auto const stage = migration_stage_path(*saved.replicas.at(size_t(plan.lane)).metadata, review.farm.job_id, output.batch);
             std::string observed = "construction-reserved", issue;
             try
             {
                 require(saved.replicas.at(size_t(plan.lane)).available, "reviewed migration destination is unavailable");
-                if (output.published) { (void)check_replot_output_stamp(path, *output.published, output.published_identity); observed = "matching-published-native-object"; }
+                path = publications->locate(output.batch, output.verified_stage);
+                if (output.published) { bool restored = inspect_output(output.batch, path, *output.published, output.published_identity, false,
+                    output.content_digest, true); observed = restored ? "matching-confirmed-restore" : "matching-published-native-object"; }
                 else if (output.verified_stage)
-                { bool const renamed = fs::exists(path); (void)check_replot_output_stamp(renamed ? path : stage, *output.verified_stage, output.verified_stage_identity, renamed);
-                  observed = renamed ? "verified-object-renamed-publication-pending" : "matching-verified-stage-native-object"; }
+                { bool const renamed = fs::exists(path); bool restored = inspect_output(output.batch, renamed ? path : stage, *output.verified_stage,
+                      output.verified_stage_identity, renamed, output.content_digest, renamed);
+                  observed = restored ? "matching-confirmed-restore" : renamed ? "verified-object-renamed-publication-pending" : "matching-verified-stage-native-object"; }
                 else require(!fs::exists(path), "queued publication lacks its verified authority");
             }
             catch (std::exception const& error) { observed = "unavailable-or-changed"; issue = error.what(); observations_ok = false; }
-            queued_outputs << "{\"batch\":" << output.batch << ",\"path\":" << json_string(file_io::path_text(path))
+            queued_outputs << "{\"batch\":" << output.batch << ",\"path\":" << path_json(path)
                 << ",\"verified\":" << (output.verified_stage ? "true" : "false") << ",\"published\":" << (output.published ? "true" : "false")
                 << ",\"ready\":" << (output.ready ? "true" : "false")
                 << ",\"full_proof_validated\":" << (output.full_proof_validated ? *output.full_proof_validated ? "true" : "false" : "null")
@@ -21601,11 +22528,11 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                     inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
                     claim = check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress).relative;
                     bool const original = retirement_detail::exists(pin.handle.fd, plot.relative_path), claimed = retirement_detail::exists(pin.handle.fd, claim);
-                    require(!original || !claimed, "queued source and claim both exist");
+                    if (original && claimed) replot_source_conflict(root, plot, claim, true);
                     if (progress.state == ReplotRetirement::retired) require(!original && !claimed, "queued retired source or claim reappeared");
                     else if (claimed) { InventorySourcePin object(root, plot, replot_inventory_limits(args), claim); }
                     else if (original) { InventorySourcePin object(root, plot, replot_inventory_limits(args), progress.state == ReplotRetirement::claimed && !progress.directory_binding.empty() ? plot.relative_path : ""); }
-                    else require(progress.state == ReplotRetirement::claimed, "queued source disappeared before durable claimed authority");
+                    else if (progress.state != ReplotRetirement::claimed) replot_source_conflict(root, plot, claim, false);
                 }
                 catch (std::exception const& error)
                 {
@@ -21641,7 +22568,8 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                         {
                             retired = sum(retired, receipt.candidates);
                             if (receipt.full_proof_validated.value_or(true)) completed_proof_groups = sum(completed_proof_groups, 1);
-                            if (saved.replicas[lane].available) (void)check_replot_output_stamp(output_path(batch), receipt.replacement, receipt.replacement_identity);
+                            if (saved.replicas[lane].available) (void)inspect_output(batch, publications->locate(batch, receipt.replacement),
+                                receipt.replacement, receipt.replacement_identity, false, receipt.content_digest, true);
                         }
                     }
                     catch (std::exception const& error) { issue = error.what(); completion_chains_verified = observations_ok = false; break; }
@@ -21732,7 +22660,8 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         else if (!available) next = saved.authority ? "The coordinator can continue independent admitted work on available drives. Restore missing drives to resume their retained assignments and finish handoff." :
             "Restore every reviewed destination before resuming; unavailable replicas may contain newer durable progress.";
         else if (!source_roots_available) next = "Reconnect the original source volume at the reported path and check its native identity with status. Keep its reserved work and private claims in place.";
-        else if (!observations_ok) next = "Check the reported original, claim, replacement and receipt paths against the saved journal. Keep each object in place. If the original reviewed object or receipt cannot be recovered, leave the migration stopped.";
+        else if (restoration_pending) next = "Resume fill with the saved job to verify the restored file and register its current identity after farming confirmation.";
+        else if (!observations_ok) next = "Check the issue reported for each source, claim or replacement. Keep the originals and private job records. Return a missing drive or verified replacement to its reviewed destination, then resume the saved job.";
         else if (!saved.present) next = "No private journal was found. Preserve any existing migration artifacts and restore the journal before recovery; start xchplot2 fill --from-plan with explicit local settings and keys only if this reviewed job has never run.";
         else if (saved.state.phase == ReplotPhase::complete) next = "Use the ordinary grow-farm.plan for future farm operations; migration completion is saved history, and current service health has not been queried.";
         else if (policy_binding == "origin-with-active-successor" || policy_binding == "different-active-policy") next = saved.state.policy_digest.empty() ?
@@ -21752,6 +22681,8 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         { diagnosis.status = "destinations-unavailable"; diagnosis.blocking = true;
           diagnosis.condition = saved.authority ? "a destination is unavailable; its complete grants remain retained while controller authority permits independent work" :
               "a reviewed destination replica is unavailable and may contain newer durable progress"; }
+        else if (restoration_pending)
+        { diagnosis.status = "restore-confirmation-pending"; diagnosis.blocking = true; diagnosis.condition = "a replacement at the reviewed destination has a new filesystem identity"; }
         else if (!observations_ok)
         { diagnosis.status = "native-observation-blocked"; diagnosis.blocking = true; diagnosis.condition = "a current native object, source root or receipt chain is unavailable or differs from its saved identity"; }
         else if (!saved.present)
@@ -22139,6 +23070,7 @@ struct ReplotAuditedOutput
     uint64_t batch = 0;
     stream_state::Stamp stamp;
     std::string group_id;
+    fs::path path;
 };
 struct ReplotObjectAudit
 {
@@ -22407,7 +23339,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
         auto const relative = check_replot_retirement_directories(root, plot, review.farm.job_id, index, progress).relative;
         bool const original = retirement_detail::exists(pin.handle.fd, plot.relative_path), claimed = retirement_detail::exists(pin.handle.fd, relative);
-        require(!original || !claimed, "source and claim both exist; preserve both objects before revalidation");
+        if (original && claimed) replot_source_conflict(root, plot, relative, true);
         if (progress.state == ReplotRetirement::retired)
             require(!original && !claimed, "retired source or claim reappeared; preserve the new object before revalidation");
         else if (claimed)
@@ -22417,7 +23349,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         }
         else if (original)
         { InventorySourcePin object(root, plot, replot_inventory_limits(args), progress.state == ReplotRetirement::claimed && !progress.directory_binding.empty() ? plot.relative_path : ""); }
-        else require(progress.state == ReplotRetirement::claimed, "source and claim are missing before durable claimed progress; preserve the journal and inspect the migration");
+        else if (progress.state != ReplotRetirement::claimed) replot_source_conflict(root, plot, relative, false);
     }
     if (!journal.ready && journal.batch < review.batches.size())
     {
@@ -22433,20 +23365,23 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         require(debt <= review.reclaim_before_bytes, "revalidation cannot reset the global early-deletion allowance already used by pending or completed removals");
     }
     FarmingRun identities; identities.state = journal.farm; std::string previous; uint64_t retired = 0;
-    auto output_path = [&](uint64_t batch)
-    { auto const& plan = review.batches.at(size_t(batch)); return reviewed_group_path(file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory), review, batch); };
+    ReplotPublications publications(review, [&]() -> Keys const& { return keys; }, (args.max_ram - inputs.memory_bytes) / 8,
+        [&](size_t lane) { return !defer_lane(lane); }, args.cancelled);
+    auto output_path = [&](uint64_t batch) { return publications.locate(batch, replot_pending_seal(journal, batch)); };
     auto audit_output = [&](uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp, bool renamed, bool published,
-        file_io::DurableIdentity const& owner)
+        file_io::DurableIdentity const& owner, std::string const& digest)
     {
         auto const& plan = review.batches.at(size_t(batch)); auto identity = identities.identity(keys, size_t(plan.lane), plan.ordinal);
         if (defer_lane(size_t(plan.lane)))
         {
-            if (published) result.publications.push_back({batch, stamp, group_tools::hex(identity.params.get_plot_group_id().span())});
+            if (published) result.publications.push_back({batch, stamp, group_tools::hex(identity.params.get_plot_group_id().span()), path});
             return;
         }
-        audit_replot_replacement(review, journal.farm, identity, batch, path, stamp, renamed, owner, false, legacy);
         auto const destination = file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory);
         auto const original = migration_stage_path(destination, review.farm.job_id, batch, legacy);
+        ReplotRestoreSite site{destination, review.farm.job_id, inputs.digest, batch, legacy, &inputs.verified_content};
+        audit_replot_replacement(review, journal.farm, identity, batch, path, stamp, renamed, owner, false, legacy,
+            digest, args.cancelled, path != original ? &site : nullptr);
         auto const original_text = file_io::path_text(original);
         require(!ExternalEngine::pending(original_text), "saved external construction must finish through its recorded checkpoint before revalidation");
         if (!published) require(!Engine::pending(original_text) && !StagingEngine::pending(original_text) && !MergeEngine::pending(original_text),
@@ -22458,7 +23393,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
             ExternalEngine::Inspection saved;
             if (published)
             {
-                auto alias = retired_farming_publication(journal.farm, original, &keys, path, &identity, legacy);
+                auto alias = retired_farming_publication(journal.farm, original, args.max_ram / 8, &keys, path, &identity, legacy);
                 require(alias.has_value(), "retired construction metadata lacks its exact published replacement");
                 saved = ExternalEngine::inspect_retired_published(original_text, file_io::path_text(physical), *alias, args.max_ram / 8);
             }
@@ -22467,16 +23402,17 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
             require(saved.complete && saved.members == review.farm.directories[size_t(plan.lane)].layout.file_members(plan.ordinal),
                 "retired construction metadata is not terminal at the fixed replacement identity");
         }, original);
-        if (published) result.publications.push_back({batch, stream_state::stamp(path), group_tools::hex(identity.params.get_plot_group_id().span())});
+        if (published) result.publications.push_back({batch, stream_state::stamp(path), group_tools::hex(identity.params.get_plot_group_id().span()), path});
     };
     for (uint64_t batch = 0; batch < journal.batch; ++batch)
     {
-        check_cancel(args); auto const path = output_path(batch);
-        auto const saved_receipt_path = journal.authority_directory.empty() ? farming_replot_directory(path.parent_path(), review.farm.job_id, legacy) / ("receipt-" + std::to_string(batch)) :
+        check_cancel(args);
+        auto const saved_receipt_path = journal.authority_directory.empty() ? farming_replot_directory(publications.root(batch), review.farm.job_id, legacy) / ("receipt-" + std::to_string(batch)) :
             file_io::native_path(journal.authority_directory) / ".xchplot2" / ("receipt-" + std::to_string(batch));
         auto const file = read_farming_state(saved_receipt_path, args.max_ram / 8);
         auto const receipt = parse_replot_receipt(file.body); validate_replot_receipt(review, inputs.digest, batch, previous, receipt);
-        previous = file.digest; retired = sum(retired, receipt.candidates); audit_output(batch, path, receipt.replacement, false, true, receipt.replacement_identity);
+        previous = file.digest; retired = sum(retired, receipt.candidates);
+        audit_output(batch, publications.locate(batch, receipt.replacement), receipt.replacement, false, true, receipt.replacement_identity, receipt.content_digest);
     }
     require(retired == journal.retired_prefix && previous == journal.receipt_digest, "revalidation completed prefix lost its original receipt chain");
     bool const active_deferred = journal.batch < review.batches.size() && !replot_lane_completed(journal, journal.batch) &&
@@ -22484,16 +23420,17 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
     if (journal.batch < review.batches.size() && !replot_lane_completed(journal, journal.batch) && !active_deferred)
     {
         auto const& plan = review.batches[size_t(journal.batch)];
-        auto const final = output_path(journal.batch); auto const stage = migration_stage_path(final.parent_path(), review.farm.job_id, journal.batch, legacy);
-        FarmingReplotDirectory metadata(final.parent_path(), review.farm.job_id, false, legacy);
+        auto const final = output_path(journal.batch); auto const& directory = publications.root(journal.batch);
+        auto const stage = migration_stage_path(directory, review.farm.job_id, journal.batch, legacy);
+        FarmingReplotDirectory metadata(directory, review.farm.job_id, false, legacy);
         require(bool(metadata.metadata.root_pin), "revalidation destination is unavailable before construction");
         if (!review.owned_roots.empty()) metadata.metadata.root_pin->matches(review.owned_roots.at(size_t(plan.lane)));
-        else require(farming_directory_identity(final.parent_path()) == review.farm.directories[size_t(plan.lane)].directory_identity,
+        else require(farming_directory_identity(directory) == review.farm.directories[size_t(plan.lane)].directory_identity,
             "revalidation destination changed before construction");
         file_io::Stat info{}; bool const staged = !file_io::inspect_link(stage, &info);
         if (!staged) require(errno == ENOENT, "cannot inspect revalidation stage");
-        bool const published = !file_io::inspect_link(final, &info);
-        if (!published) require(errno == ENOENT, "cannot inspect revalidation publication");
+        bool const published = !final.empty() && !file_io::inspect_link(final, &info);
+        if (!published && !final.empty()) require(errno == ENOENT, "cannot inspect revalidation publication");
         require(!staged || !published, "stage and publication both exist; preserve both before revalidation");
         // Incremental, staged and merge recovery locators live inside their
         // target file. External construction also owns an independent work
@@ -22521,27 +23458,27 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         if (!journal.verified_stage && inputs.revalidation && inputs.revalidation->construction &&
             inputs.revalidation->construction->batch == journal.batch)
             require(result.construction.has_value() || construction_deferred, "reviewed construction target/checkpoint disappeared; preserve its remaining artifacts and resume the active review");
-        if (journal.published) audit_output(journal.batch, final, *journal.published, false, true, journal.published_identity);
+        if (journal.published) audit_output(journal.batch, final, *journal.published, false, true, journal.published_identity, journal.content_digest);
         else if (journal.verified_stage)
-        { require(staged || published, "verified replacement is missing before revalidation"); audit_output(journal.batch, published ? final : stage, *journal.verified_stage, published, published, journal.verified_stage_identity); }
+        { require(staged || published, "verified replacement is missing before revalidation"); audit_output(journal.batch, published ? final : stage, *journal.verified_stage, published, published, journal.verified_stage_identity, journal.content_digest); }
         metadata.check();
     }
     if (active_deferred && journal.verified_stage)
         audit_output(journal.batch, output_path(journal.batch), journal.published ? *journal.published : *journal.verified_stage,
-            !journal.published, true, journal.published ? journal.published_identity : journal.verified_stage_identity);
+            !journal.published, true, journal.published ? journal.published_identity : journal.verified_stage_identity, journal.content_digest);
     for (auto const& output : journal.queued)
     {
         auto const& plan = review.batches.at(size_t(output.batch));
         if (defer_lane(size_t(plan.lane)))
         {
             if (output.verified_stage) audit_output(output.batch, output_path(output.batch), output.published ? *output.published : *output.verified_stage,
-                !output.published, true, output.published ? output.published_identity : output.verified_stage_identity);
+                !output.published, true, output.published ? output.published_identity : output.verified_stage_identity, output.content_digest);
             continue;
         }
         if (active_policy && !output.verified_stage)
         {
             require(!fs::exists(output_path(output.batch)), "unverified queued replacement publication cannot authorize recovery");
-            auto const stage = migration_stage_path(output_path(output.batch).parent_path(), review.farm.job_id, output.batch, legacy);
+            auto const stage = migration_stage_path(publications.root(output.batch), review.farm.job_id, output.batch, legacy);
             if (fs::exists(stage))
             {
                 auto current = journal; current.batch = output.batch;
@@ -22556,11 +23493,12 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         }
         require(output.verified_stage.has_value(), "queued construction must finish its recorded checkpoint before saving a revalidation");
         bool const renamed = fs::exists(output_path(output.batch));
-        require(output.published || renamed || fs::exists(migration_stage_path(output_path(output.batch).parent_path(), review.farm.job_id, output.batch, legacy)),
+        auto const stage = migration_stage_path(publications.root(output.batch), review.farm.job_id, output.batch, legacy);
+        require(output.published || renamed || fs::exists(stage),
             "queued replacement disappeared before revalidation");
-        auto const path = output.published || renamed ? output_path(output.batch) : migration_stage_path(output_path(output.batch).parent_path(), review.farm.job_id, output.batch, legacy);
+        auto const path = output.published || renamed ? output_path(output.batch) : stage;
         audit_output(output.batch, path, output.published ? *output.published : *output.verified_stage, !output.published && renamed,
-            output.published.has_value() || renamed, output.published ? output.published_identity : output.verified_stage_identity);
+            output.published.has_value() || renamed, output.published ? output.published_identity : output.verified_stage_identity, output.content_digest);
     }
     uint64_t lane_prefix = 0;
     for (size_t lane = 0; lane < journal.completed_lanes.size(); ++lane)
@@ -22571,13 +23509,16 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
             auto const batch = sum(lane_prefix, ordinal);
             auto const file = read_farming_state(file_io::native_path(journal.authority_directory) / ".xchplot2" / ("completion-" + std::to_string(batch)), args.max_ram / 8);
             auto const receipt = parse_replot_receipt(file.body); validate_replot_completion(review, journal, batch, previous, receipt); previous = file.digest;
-            if (batch >= journal.batch) audit_output(batch, output_path(batch), receipt.replacement, false, true, receipt.replacement_identity);
+            if (batch >= journal.batch) audit_output(batch, publications.locate(batch, receipt.replacement), receipt.replacement,
+                false, true, receipt.replacement_identity, receipt.content_digest);
         }
         require(previous == progress.digest, "revalidation lost a destination's exact immutable completion boundary");
         lane_prefix = sum(lane_prefix, review.farm.directories[lane].layout.files);
     }
+    std::sort(result.publications.begin(), result.publications.end(), [](auto const& a, auto const& b) { return a.path < b.path; });
     auto retained = sum(product(positions.capacity(), sizeof(positions.front())), sum(product(result.nonactive.capacity(), sizeof(uint64_t)),
         product(result.publications.capacity(), sizeof(ReplotAuditedOutput) + 128)));
+    for (auto const& output : result.publications) retained = sum(retained, product(output.path.native().size() + 1, 2 * sizeof(fs::path::value_type)));
     if (result.construction) retained = sum(retained, sum(sizeof(ReplotConstructionAudit) + 2048,
         result.construction->external ? external_metadata(*result.construction->external) : 0));
     retained = sum(retained, product(result.deferred_roots.size(), 128));
@@ -22656,10 +23597,9 @@ void admit_replot_retained_construction(Arguments const& args, ReplotInputs cons
         auto const index = *parsed;
         auto const found = std::find_if(audit.publications.begin(), audit.publications.end(), [&](auto const& output) { return output.batch == index; });
         if (found == audit.publications.end()) return std::optional<ExternalEngine::PublishedTarget>{};
-        auto alias = retired_farming_publication(journal.farm, original, &keys, requested, nullptr, legacy); if (!alias) return alias;
+        auto alias = retired_farming_publication(journal.farm, original, args.max_ram / 8, &keys, requested, nullptr, legacy); if (!alias) return alias;
         auto const path = file_io::native_path(alias->path); auto const& output = *found;
-        auto const& plan = review.batches.at(size_t(index));
-        require(output.batch == index && path == reviewed_group_path(file_io::native_path(review.farm.directories.at(size_t(plan.lane)).directory), review, index) &&
+        require(output.batch == index && path == output.path &&
             stream_state::stamp(path) == output.stamp, "retained scratch alias has no audited completed replacement"); return alias;
     }, review.farm.job_id, legacy};
     preserve_retired(pool, stage, inspection_grant, false, project);
@@ -22682,27 +23622,16 @@ group_grow::farm::PublishedPlotAllowance replot_audited_publications(ReplotInput
 {
     return [&](std::string_view filename, std::string_view plot_id)
     {
-        auto const path = file_io::native_path(std::string(filename)); uint64_t prefix = 0;
-        auto const job = migration_publication_job(path); if (!job || *job != inputs.review.farm.job_id) return false;
-        auto const ordinal = number(file_io::path_text(path.filename()).substr(std::string_view("grow-group-").size(), 20).c_str());
-        for (size_t lane = 0; lane < inputs.review.farm.directories.size(); ++lane)
-        {
-            auto const& directory = inputs.review.farm.directories[lane];
-            if (path.parent_path() == file_io::native_path(directory.directory) && ordinal < directory.layout.files)
-            {
-                auto const batch = sum(prefix, ordinal);
-                auto const found = std::find_if(audit.publications.begin(), audit.publications.end(), [&](auto const& output) { return output.batch == batch; });
-                if (found == audit.publications.end()) return false;
-                auto const& output = *found;
-                if (audit.deferred_roots.contains(directory.directory_identity) && replot_destination_available(inputs.review, lane))
-                    throw group_grow::farm::FarmServiceUnavailable("returning migration destination requires its native audit");
-                return output.batch == batch && path == reviewed_group_path(path.parent_path(), inputs.review, batch) &&
-                    output.group_id == plot_id && ((audit.allow_missing_roots && !replot_destination_available(inputs.review, lane)) ||
-                        stream_state::stamp(path) == output.stamp);
-            }
-            prefix = sum(prefix, directory.layout.files);
-        }
-        return false;
+        auto const path = file_io::native_path(std::string(filename));
+        auto const it = std::lower_bound(audit.publications.begin(), audit.publications.end(), path,
+            [](auto const& output, fs::path const& candidate) { return output.path < candidate; });
+        if (it == audit.publications.end() || it->path != path || it->group_id != plot_id) return false;
+        auto const lane = size_t(inputs.review.batches.at(size_t(it->batch)).lane);
+        auto const& directory = inputs.review.farm.directories.at(lane);
+        bool const deferred = audit.deferred_roots.contains(directory.directory_identity);
+        if (deferred && replot_destination_available(inputs.review, lane))
+            throw group_grow::farm::FarmServiceUnavailable("returning migration destination requires its native audit");
+        return deferred ? audit.allow_missing_roots : stream_state::stamp(path) == it->stamp;
     };
 }
 struct ReplotCurrentCounts
@@ -22793,10 +23722,10 @@ void replot_revalidate_target(Arguments const& args, ReplotInputs const& inputs,
         if (inputs.review.directory_confirmation && plan.ordinal) continue;
         if (audit.allow_missing_roots && !replot_destination_available(inputs.review, size_t(plan.lane))) continue;
         require_service_available(!audit.deferred_roots.contains(directory.directory_identity), "returning migration destination requires its native audit");
-        auto const path = reviewed_group_path(file_io::native_path(directory.directory), inputs.review, output.batch);
-        inventory_detail::RootHandle pin(path.parent_path()); auto const native = inventory_detail::stat(pin.handle);
-        InventoryRoot root{directory.directory, directory.directory_identity, storage_device(path.parent_path()), uint64_t(native.st_dev), uint64_t(native.st_ino)};
-        auto const file = observe_inventory_file(root, file_io::path_text(path.filename()), replot_inventory_limits(args));
+        auto const& path = output.path; auto const destination = file_io::native_path(directory.directory);
+        inventory_detail::RootHandle pin(destination); auto const native = inventory_detail::stat(pin.handle);
+        InventoryRoot root{directory.directory, directory.directory_identity, storage_device(destination), uint64_t(native.st_dev), uint64_t(native.st_ino)};
+        auto const file = observe_inventory_file(root, file_io::path_text(path.lexically_relative(destination)), replot_inventory_limits(args));
         require(file.identity.stamp == output.stamp, "revalidation publication changed before live target acknowledgement");
         auto identity = identities.identity(keys, size_t(plan.lane), plan.ordinal); ReplacementExpectation expected;
         expected.path = path; expected.identity = file.identity; expected.group_id = output.group_id;
@@ -23342,6 +24271,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             "migration staging directory");
         file_io::sync_directory(destination, "migration publication directory");
     };
+    std::optional<ReplotPublications> live_publications;
     std::vector<uint8_t> inherited_publications(destinations.size());
     journal_check = [&]
     {
@@ -23350,12 +24280,18 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         {
             auto& replica = journal.replicas[lane];
             bool const available = exact_root(review.farm.directories[lane].directory_identity, destinations[lane]);
-            if (!available) { require(journal.authority.has_value(), "migration replica disappeared before controller authority"); replica.available = false; continue; }
+            if (!available)
+            {
+                require(journal.authority.has_value(), "migration replica disappeared before controller authority");
+                if (replica.available && live_publications) live_publications->refresh();
+                replica.available = false; continue;
+            }
             if (!replica.available)
             {
                 auto current = load_replot_journals(inputs.review, inputs.digest, args.max_ram - inputs.memory_bytes, true);
                 require(replot_authority_matches(journal, current), "returning migration drive changed controller authority");
                 replica = std::move(current.replicas[lane]);
+                if (live_publications) live_publications->refresh();
                 if (lane < bookkeeping.size() && !bookkeeping[lane]) bookkeeping[lane] = std::make_unique<FarmingReplotDirectory>(destinations[lane], review.farm.job_id, true, legacy_metadata);
             }
             replica.metadata->check();
@@ -23521,12 +24457,13 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         }
     };
     require_historical_destinations();
-    auto final_path = [&](uint64_t batch)
-    { auto const& plan = review.batches.at(size_t(batch)); return reviewed_group_path(destinations.at(size_t(plan.lane)), review, batch); };
+    auto& publications = live_publications.emplace(review, [&]() -> Keys const& { return keys; }, (args.max_ram - inputs.memory_bytes) / 8,
+        [&](size_t lane) { return journal.replicas.at(lane).available; }, args.cancelled);
+    auto final_path = [&](uint64_t batch) { return publications.locate(batch, replot_pending_seal(journal.state, batch)); };
     auto stage_path = [&](uint64_t batch)
     { auto const& plan = review.batches.at(size_t(batch)); return migration_stage_path(destinations.at(size_t(plan.lane)), review.farm.job_id, batch, legacy_metadata); };
     auto destination_receipt_path = [&](uint64_t batch)
-    { return farming_replot_directory(final_path(batch).parent_path(), review.farm.job_id, legacy_metadata) / ("receipt-" + std::to_string(batch)); };
+    { return farming_replot_directory(publications.root(batch), review.farm.job_id, legacy_metadata) / ("receipt-" + std::to_string(batch)); };
     auto receipt_path = [&](uint64_t batch)
     {
         if (journal.authority)
@@ -23738,9 +24675,6 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 require(file_io::inspect_link(journal.replicas[lane].metadata->path / name, &info) && errno == ENOENT,
                     "an ordinary farming job appeared after migration review");
             }
-            for_each_rollover_entry(destinations[lane], [&](fs::path const& logical, fs::path const& physical) {
-                require(!rollover_entry(destinations[lane], logical, physical, args.max_ram), "a grouped output appeared after migration review");
-            });
             auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane].filesystem);
             if (checked_space.insert(filesystem).second)
             {
@@ -23752,14 +24686,22 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         for (uint64_t batch = 0; batch < review.batches.size(); ++batch)
             for (auto const& path : {final_path(batch), stage_path(batch)})
             {
+                if (path.empty()) continue;
                 file_io::Stat info{}; require(file_io::inspect_link(path, &info) && errno == ENOENT,
-                    "migration publication or staging path already exists");
+                    "A file already occupies this migration assignment or its private stage at " + file_io::path_text(path) +
+                    ". Preserve it and check the existing job before starting a replacement");
             }
         service_retry("waiting-farming-prerequisites", [&] { prepare_services(true); });
         ReplotJournal initial; initial.review_digest = inputs.digest; initial.farm = review.farm;
         initial.farm.seed = *args.seed; initial.farm.seed_owner = args.seed_owner.value_or(args.pool_broker.empty() ? "" : args.pool_owner);
         initial.farm.farmer = group_tools::hex(keys.farmer); initial.farm.pool = group_tools::hex(keys.pool);
         initial.farm.pool_public_key = keys.pool_kind == POS2_POOL_PK; initial.farm.fingerprint = farming_fingerprint(keys);
+        if (review.canonical_publications)
+        {
+            initial.canonical_publications = initial.queued_publications = initial.bound_retirements = true;
+            initial.unlink_protocol = ReplotUnlink::last_link;
+            initial.completed_lanes.resize(initial.farm.directories.size());
+        }
         initial.retirements.resize(size_t(review.batches.front().sources));
         journal_allocation(initial);
         require(local_bindings_fit, "private migration settings exceed the reviewed metadata allowance; save a new review before starting");
@@ -23952,31 +24894,145 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         }
         return current_identity->second;
     };
-    auto audit_file = [&](uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp, bool rename_allowed,
-        file_io::DurableIdentity const& owner = file_io::DurableIdentity{}, bool capture = false)
+    auto content_for = [&](uint64_t batch) -> std::string
     {
-        return audit_replot_replacement(review, identity_run.state, identity_for(batch), batch, path, stamp, rename_allowed, owner, capture, legacy_metadata);
+        if (!review.canonical_publications) return {};
+        if (batch < receipts.size())
+        {
+            auto const file = read_farming_state(receipt_path(batch), args.max_ram / 8);
+            require(file.digest == receipts.at(size_t(batch)).digest, "completed migration receipt changed");
+            return parse_replot_receipt(file.body).content_digest;
+        }
+        if (journal.state.batch == batch && journal.state.verified_stage) return journal.state.content_digest;
+        for (auto const& output : journal.state.queued) if (output.batch == batch && output.verified_stage) return output.content_digest;
+        if (replot_lane_completed(journal.state, batch))
+        {
+            auto receipt = parse_replot_receipt(read_farming_state(completion_path(batch), args.max_ram / 8).body);
+            require(receipt.lane_chain && receipt.batch == batch && receipt.review_digest == inputs.digest,
+                "migration completion differs from the reviewed assignment");
+            return receipt.content_digest;
+        }
+        return {};
+    };
+    auto target_expectation = [&](uint64_t batch, fs::path const& path)
+    {
+        auto const& plan = review.batches.at(size_t(batch)); auto const& directory = review.farm.directories.at(size_t(plan.lane));
+        auto const& destination = publications.root(batch);
+        inventory_detail::RootHandle pin(destination); auto const native = inventory_detail::stat(pin.handle);
+        InventoryRoot root{directory.directory, directory.directory_identity, storage_device(destination), uint64_t(native.st_dev), uint64_t(native.st_ino)};
+        auto const plot = observe_inventory_file(root, file_io::path_text(path.lexically_relative(destination)), replot_inventory_limits(args));
+        auto const& identity = identity_for(batch);
+        ReplacementExpectation result; result.path = path; result.identity = plot.identity;
+        result.group_id = group_tools::hex(identity.params.get_plot_group_id().span()); result.farmer_public_key = service.farmer_public_key;
+        result.pool_public_key = service.pool_public_key; result.pool_contract_puzzle_hash = service.pool_contract_puzzle_hash;
+        result.k = keys.k; result.strength = keys.strength; result.collection = identity.params.get_meta_group();
+        result.members = directory.layout.file_members(plan.ordinal); result.network = inventory.network.network; result.genesis_challenge = inventory.network.genesis_challenge;
+        result.target_route = inventory.network.target_route; result.reader_version = inventory.network.reader_version; result.reader_identity = inventory.network.reader_identity;
+        result.network_version = inventory.network.version; result.farmer_version = inventory.network.farmer_version;
+        result.solver_version = inventory.network.solver_version;
+        return result;
+    };
+    auto audit_file = [&](uint64_t batch, fs::path const& path, stream_state::Stamp const& stamp, bool rename_allowed,
+        file_io::DurableIdentity const& owner = file_io::DurableIdentity{}, bool capture = false, std::string_view known_digest = {})
+    {
+        std::string digest;
+        if (review.canonical_publications && known_digest.empty() && stream_state::stamp(path) != stamp)
+        {
+            digest = content_for(batch);
+            require(!digest.empty(), "the verified replacement has no saved content fingerprint");
+            known_digest = digest;
+        }
+        ReplotRestoreSite site{publications.root(batch), review.farm.job_id, inputs.digest, batch, legacy_metadata, &inputs.verified_content};
+        bool const published = review.canonical_publications && !known_digest.empty() && path != stage_path(batch);
+        auto checked = audit_replot_replacement(review, identity_run.state, identity_for(batch), batch, path, stamp, rename_allowed,
+            owner, capture, legacy_metadata, known_digest, args.cancelled, published ? &site : nullptr);
+        if (checked.needs_confirmation)
+        {
+            // A new filesystem object can stand for this sealed assignment only after both readers
+            // acknowledge the exact bytes at their actual public path. Hold it through the durable save.
+            inventory_detail::RootHandle root(site.destination);
+            inventory_detail::SourceHandle held(root, file_io::path_text(path.lexically_relative(site.destination)), false, true);
+            auto unchanged = [&]
+            {
+                check();
+                if (!review.owned_roots.empty()) root.matches(review.owned_roots.at(size_t(review.batches.at(size_t(batch)).lane)));
+                auto const info = inventory_detail::stat(held.handle);
+                file_io::DurableIdentity current; (void)file_io::capture_durable_identity(held.handle.fd, &current);
+                file_io::Stat named{};
+                require(info.st_nlink == 1 && inventory_detail::stamp(info) == checked.stamp &&
+                    !file_io::inspect_link(path, &named) && file_io::is_regular(named.st_mode) &&
+                    stream_state::stamp(named) == checked.stamp && current == checked.identity,
+                    "The restored replacement moved or changed while waiting for farming confirmation at " + file_io::path_text(path) +
+                    ". Keep one intact copy in its reviewed destination and resume fill to confirm its current path");
+            };
+            auto unique = [&] {
+                unchanged(); publications.refresh();
+                require(publications.locate(batch, stamp) == path,
+                    "the restored replacement moved or another copy appeared during confirmation");
+            };
+            unique();
+            auto expectation = target_expectation(batch, path); expectation.restored = true;
+            require(expectation.identity.stamp == checked.stamp, "restored replacement changed before reader confirmation");
+            service_retry("waiting-restored-publication", [&] {
+                unchanged();
+                auto const observed = observe_replacement_readiness(bounded_adapter(target_options,
+                    replot_operation_deadline(request.adapter_timeout_us)), expectation, ReplacementPublication{path, expectation.identity, inputs.digest, batch});
+                if (!observed.ready && observed.retryable) throw FarmServiceUnavailable(observed.reason);
+                require(observed.ready, "Cannot confirm restored replacement at " + file_io::path_text(path) + ". " + observed.reason);
+            });
+            unique();
+            FarmingReplotDirectory directory(site.destination, site.job, false, site.legacy);
+            ReplotRestoredBinding binding{site.review, site.job, std::string(known_digest), batch, checked.stamp, checked.identity};
+            save_replot_restored_binding(directory, binding, checked.previous);
+            unchanged();
+            publications.witness(batch, path, checked.stamp);
+            if (!args.quiet) std::cerr << "[fill] Confirmed restored replacement " << path << " with the harvester and farmer.\n";
+            grow_failpoint("replot-restored-binding-durable");
+        }
+        return capture ? checked.identity : file_io::DurableIdentity{};
     };
     auto publish_verified = [&](uint64_t batch, auto const& verified, char const* failpoint)
     {
-        auto const stage = stage_path(batch), final = final_path(batch);
+        auto const stage = stage_path(batch), final = publications.locate(batch, verified.verified_stage);
+        require(!final.empty(), "the verified replacement has no publication destination");
         bool const staged = fs::exists(stage);
+        std::optional<inventory_detail::SourceHandle> held;
+        stream_state::Stamp before_move{};
+        auto const& sealed = *verified.verified_stage;
         if (staged)
         {
-            audit_file(batch, stage, *verified.verified_stage, false, verified.verified_stage_identity);
+            inventory_detail::RootHandle parent(stage.parent_path());
+            held.emplace(parent, file_io::path_text(stage.filename()), false, true);
+            before_move = inventory_detail::stamp(inventory_detail::stat(held->handle));
+            audit_file(batch, stage, sealed, false, verified.verified_stage_identity);
+            require(before_move == stream_state::stamp(stage),
+                "verified migration stage moved while preparing publication");
             if (file_io::rename_file(stage, final, false))
-                throw fs::filesystem_error("publish migration replacement without replacing a file", stage, final, {errno, std::generic_category()});
+                throw fs::filesystem_error("cannot publish the verified replacement; preserve the existing file and resume after resolving the conflict",
+                    stage, final, {errno, std::generic_category()});
         }
         // The rename may have succeeded before either parent was synced.
         // Retry both barriers before saving the publication or retiring sources.
-        sync_publication_directories(final.parent_path());
-        audit_file(batch, final, *verified.verified_stage, true, verified.verified_stage_identity);
+        sync_publication_directories(publications.root(batch));
+        if (final.parent_path() != publications.root(batch)) file_io::sync_directory(final.parent_path(), "located publication directory");
+        if (held)
+        {
+            auto const moved = inventory_detail::stamp(inventory_detail::stat(held->handle));
+            require(stream_state::same_output(before_move, moved) && stream_state::stamp(final) == moved,
+                "the published file differs from the pinned verified replacement");
+            audit_file(batch, final, moved, false, verified.verified_stage_identity);
+            publications.witness(batch, final, moved);
+        }
+        else audit_file(batch, final, sealed, true, verified.verified_stage_identity, false, verified.content_digest);
+        publications.remember(batch, final);
         auto const& plan = review.batches.at(size_t(batch));
         auto const members = review.farm.directories.at(size_t(plan.lane)).layout.file_members(plan.ordinal);
         migration_progress.published(members, staged ? 0 : members, group_grow::DashboardJob::LaneFile{size_t(plan.lane), plan.ordinal},
             staged ? final : fs::path{});
         if (staged) grow_failpoint(failpoint);
-        return stream_state::stamp(final);
+        auto const published = stream_state::stamp(final);
+        // Keep the original journal and receipt chain intact if the move completed before a restore.
+        return stream_state::same_output(sealed, published) ? published : sealed;
     };
     uint64_t receipt_sources = 0;
     auto append_receipt = [&](uint64_t batch)
@@ -23986,7 +25042,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         validate_replot_receipt(review, inputs.digest, batch, receipts.empty() ? std::string{} : receipts.back().digest, receipt);
         auto const lane = size_t(review.batches.at(size_t(batch)).lane);
         (void)identity_for(batch);
-        if (journal.replicas[lane].available) audit_file(batch, final_path(batch), receipt.replacement, false, receipt.replacement_identity);
+        auto const path = publications.locate(batch, receipt.replacement);
+        if (journal.replicas[lane].available) audit_file(batch, path, receipt.replacement, false, receipt.replacement_identity, false, receipt.content_digest);
+        if (!path.empty()) publications.remember(batch, path);
         if (journal.authority)
         {
             auto const local = journal.authority->metadata->path / ("receipt-" + std::to_string(batch));
@@ -24043,20 +25101,25 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             {
                 check_cancel(args); auto const batch = sum(prefix, ordinal); auto [receipt, digest] = read_completion(batch);
                 validate_replot_completion(review, journal.state, batch, previous, receipt); previous = std::move(digest);
-                if (native && journal.replicas[lane].available) audit_file(batch, final_path(batch), receipt.replacement, false, receipt.replacement_identity);
+                if (native)
+                {
+                    auto const path = publications.locate(batch, receipt.replacement);
+                    if (journal.replicas[lane].available) audit_file(batch, path, receipt.replacement, false, receipt.replacement_identity, false, receipt.content_digest);
+                    if (!path.empty()) publications.remember(batch, path);
+                }
             }
             require(previous == progress.digest, "migration destination completion chain lost its durable head");
             prefix = sum(prefix, review.farm.directories[lane].layout.files);
         }
     };
     audit_completion_chains(true);
-    auto save_completion = [&](uint64_t batch, stream_state::Stamp const& ready, file_io::DurableIdentity const& owner, std::optional<bool> proof, bool queued)
+    auto save_completion = [&](uint64_t batch, stream_state::Stamp const& ready, file_io::DurableIdentity const& owner, std::optional<bool> proof, std::string const& content_digest, bool queued)
     {
         auto const& plan = review.batches.at(size_t(batch)); auto const lane = size_t(plan.lane);
         auto const& progress = journal.state.completed_lanes.at(lane);
         if (plan.ordinal < progress.files) return;
         require(plan.ordinal == progress.files, "independent migration completion skips a destination ordinal");
-        ReplotReceipt receipt{inputs.digest, progress.digest, batch, plan.first_source, plan.sources, ready, owner, proof.value_or(true), true};
+        ReplotReceipt receipt{inputs.digest, progress.digest, batch, plan.first_source, plan.sources, ready, owner, proof.value_or(true), true, content_digest};
         validate_replot_completion(review, journal.state, batch, progress.digest, receipt);
         auto const body = replot_receipt_text(receipt), digest = stream_state::digest(body);
         auto save = [&](fs::path const& path)
@@ -24110,8 +25173,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             else { authorized = *at->verified_stage; owner = &at->verified_stage_identity; rename_allowed = true; }
         }
         audit_file(batch, final_path(batch), authorized, rename_allowed, *owner);
-        auto alias = retired_farming_publication(journal.state.farm, original, &keys, requested, &identity_for(batch), legacy_metadata);
-        auto const current = check_replot_output_stamp(final_path(batch), authorized, *owner, rename_allowed);
+        auto alias = retired_farming_publication(journal.state.farm, original, args.max_ram / 8, &keys, requested, &identity_for(batch), legacy_metadata);
+        auto const current = stream_state::stamp(final_path(batch));
         require(alias &&
             alias->stamp == ExternalEngine::Stamp{{current.device, current.inode}, current.bytes, current.mtime, current.ctime,
                 current.mtime_ns, current.ctime_ns}, "retired publication changed after its private journal/receipt audit");
@@ -24166,7 +25229,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             {
             auto output = snapshot(stage, plan.ordinal);
             auto recovery = output_auxiliary(stage, output, replot_inventory_limits(args).memory_bytes / 2);
-            auto state = journal.state; state.batch = batch; state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.full_proof_validated.reset();
+            auto state = journal.state; state.batch = batch; state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.full_proof_validated.reset(); state.content_digest.clear();
             state.verified_stage_identity = {}; state.published_identity = {}; state.ready_identity = {}; state.queued.clear();
             auto const& identity = identity_for(batch);
             auto audit = inspect_replot_construction(args, inputs, state, identity, &request, false, legacy_metadata);
@@ -24203,64 +25266,57 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     };
     auto expected = [&](uint64_t batch, stream_state::Stamp const& authorized, file_io::DurableIdentity const* receipt_identity = nullptr)
     {
-        auto const& plan = review.batches.at(size_t(batch)); auto const& directory = review.farm.directories.at(size_t(plan.lane));
-        auto const path = final_path(batch); inventory_detail::RootHandle pin(path.parent_path()); auto const native = inventory_detail::stat(pin.handle);
-        InventoryRoot root{directory.directory, directory.directory_identity, storage_device(path.parent_path()), uint64_t(native.st_dev), uint64_t(native.st_ino)};
-        auto const plot = observe_inventory_file(root, file_io::path_text(path.filename()), replot_inventory_limits(args));
+        auto const path = publications.locate(batch, authorized);
+        auto result = target_expectation(batch, path);
         auto const queued = std::find_if(journal.state.queued.begin(), journal.state.queued.end(), [&](auto const& output) { return output.batch == batch; });
         auto const& owner = receipt_identity ? *receipt_identity : batch < receipts.size() ? receipt_owner(batch) :
             queued != journal.state.queued.end() ? queued->published_identity : journal.state.published_identity;
-        require(replot_output_matches(authorized, owner, plot.identity.stamp, plot.identity.durable),
+        if (!replot_output_matches(authorized, owner, result.identity.stamp, result.identity.durable))
+            audit_file(batch, path, authorized, false, owner);
+        require(stream_state::stamp(path) == result.identity.stamp,
             "replacement changed between its private receipt and live readiness observation");
-        auto const& identity = identity_for(batch);
-        ReplacementExpectation result; result.path = path; result.identity = plot.identity;
-        result.group_id = group_tools::hex(identity.params.get_plot_group_id().span()); result.farmer_public_key = service.farmer_public_key;
-        result.pool_public_key = service.pool_public_key; result.pool_contract_puzzle_hash = service.pool_contract_puzzle_hash;
-        result.k = keys.k; result.strength = keys.strength; result.collection = identity.params.get_meta_group();
-        result.members = directory.layout.file_members(plan.ordinal); result.network = inventory.network.network; result.genesis_challenge = inventory.network.genesis_challenge;
-        result.target_route = inventory.network.target_route; result.reader_version = inventory.network.reader_version; result.reader_identity = inventory.network.reader_identity;
-        result.network_version = inventory.network.version; result.farmer_version = inventory.network.farmer_version;
-        result.solver_version = inventory.network.solver_version;
         return result;
     };
     PublishedPlotAllowance published_allowance = [&](std::string_view filename, std::string_view plot_id)
     {
-        auto const path = file_io::native_path(std::string(filename)); auto const job = migration_publication_job(path);
-        if (!job || *job != review.farm.job_id) return false;
-        uint64_t const ordinal = number(file_io::path_text(path.filename()).substr(std::string_view("grow-group-").size(), 20).c_str());
-        uint64_t prefix = 0;
-        for (size_t lane = 0; lane < destinations.size(); ++lane)
+        auto const path = file_io::native_path(std::string(filename)); auto assignment = publications.assignment(path);
+        if (!assignment)
         {
-            auto const files = review.farm.directories[lane].layout.files;
-            if (path.parent_path() == destinations[lane] && ordinal < files)
+            // A user can rename a verified group while the live reader is
+            // running. Resolve only the assignments it has authority to serve.
+            auto match = [&](uint64_t batch, stream_state::Stamp const& stamp)
             {
-                uint64_t const batch = sum(prefix, ordinal); stream_state::Stamp authorized; auto const* owner = &no_native_owner; bool renamed = false;
-                if (batch < journal.state.batch) { authorized = receipts.at(size_t(batch)).replacement; owner = &receipt_owner(batch); }
-                else if (batch == journal.state.batch && journal.state.published) { authorized = *journal.state.published; owner = &journal.state.published_identity; }
-                else if (batch == journal.state.batch && journal.state.verified_stage)
-                {
-                    authorized = *journal.state.verified_stage; owner = &journal.state.verified_stage_identity; renamed = true;
-                }
-                else if (replot_lane_completed(journal.state, batch))
-                {
-                    auto completed = read_completion(batch);
-                    if (journal.replicas[lane].available) (void)check_replot_output_stamp(path, completed.first.replacement, completed.first.replacement_identity);
-                    auto const& identity = identity_for(batch);
-                    return path == final_path(batch) && plot_id == group_tools::hex(identity.params.get_plot_group_id().span());
-                }
-                else
-                {
-                    auto const at = std::find_if(journal.state.queued.begin(), journal.state.queued.end(), [&](auto const& output) { return output.batch == batch; });
-                    if (at == journal.state.queued.end() || !at->verified_stage) return false;
-                    if (at->published) { authorized = *at->published; owner = &at->published_identity; }
-                    else { authorized = *at->verified_stage; owner = &at->verified_stage_identity; renamed = true; }
-                }
-                if (journal.replicas[lane].available) (void)check_replot_output_stamp(path, authorized, *owner, renamed);
-                auto const& identity = identity_for(batch);
-                return path == final_path(batch) && plot_id == group_tools::hex(identity.params.get_plot_group_id().span());
-            }
-            prefix = sum(prefix, files);
+                if (group_tools::hex(identity_for(batch).params.get_plot_group_id().span()) != plot_id) return false;
+                if (publications.locate(batch, stamp) != path) return false;
+                assignment = batch; return true;
+            };
+            for (size_t batch = 0; !assignment && batch < receipts.size(); ++batch) match(batch, receipts[batch].replacement);
+            if (!assignment && journal.state.verified_stage) match(journal.state.batch, *journal.state.verified_stage);
+            for (auto const& output : journal.state.queued) if (!assignment && output.verified_stage) match(output.batch, *output.verified_stage);
+            if (!assignment) return false;
         }
+        auto const batch = *assignment;
+        if (group_tools::hex(identity_for(batch).params.get_plot_group_id().span()) != plot_id) return false;
+        auto accepted = [&](stream_state::Stamp const& stamp, file_io::DurableIdentity const& owner, bool staged, std::string_view digest)
+        {
+            if (publications.locate(batch, stamp) != path) return false;
+            if (journal.replicas.at(size_t(review.batches.at(size_t(batch)).lane)).available)
+                audit_file(batch, path, stamp, staged, owner, false, digest);
+            return true;
+        };
+        if (batch < receipts.size()) return accepted(receipts[batch].replacement, receipt_owner(batch), false, {});
+        if (replot_lane_completed(journal.state, batch))
+        {
+            auto const completed = read_completion(batch).first;
+            return accepted(completed.replacement, completed.replacement_identity, false, completed.content_digest);
+        }
+        auto pending = [&](auto const& output)
+        {
+            if (output.published) return accepted(*output.published, output.published_identity, false, output.content_digest);
+            return output.verified_stage && accepted(*output.verified_stage, output.verified_stage_identity, true, output.content_digest);
+        };
+        if (batch == journal.state.batch) return pending(journal.state);
+        for (auto const& output : journal.state.queued) if (output.batch == batch) return pending(output);
         return false;
     };
     auto const original_counts = replot_inventory_counts(inventory);
@@ -24415,7 +25471,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     uint64_t snapshot_count = 0;
     std::vector<std::chrono::steady_clock::time_point> lane_reconciled_at(review.farm.directories.size());
     bool periodic_reconciliation_wait = false;
-    auto fresh_target = [&](bool predelete)
+    auto fresh_target = [&](bool predelete, bool require_exact_path = false)
     {
         auto options = target_options;
         auto const until = replot_operation_deadline(request.adapter_timeout_us);
@@ -24426,7 +25482,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         remaining_time();
         bool const directory_confirmed = journal.state.batch == review.batches.size() ||
             review.batches[size_t(journal.state.batch)].ordinal > 0 || journal.state.ready.has_value();
-        if (!count || (review.directory_confirmation && (predelete || directory_confirmed)))
+        if (!count || (!require_exact_path && review.directory_confirmation && (predelete || directory_confirmed)))
         {
             target_snapshot.reset();
             auto const prerequisites = observe_target_prerequisites(options, inventory.network, keys.k, keys.strength, service);
@@ -24450,14 +25506,16 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                         periodic_reconciliation_wait = true; publish_activity("waiting-periodic-farming");
                         throw FarmServiceUnavailable(observed.reason);
                     }
-                    snapshot.finish(); periodic_reconciliation_wait = false; lane_reconciled_at[size_t(review.batches.at(size_t(journal.state.batch)).lane)] = std::chrono::steady_clock::now();
+                    snapshot.finish();
+                    publications.witness(journal.state.batch, expectation.path, expectation.identity.stamp);
+                    periodic_reconciliation_wait = false; lane_reconciled_at[size_t(review.batches.at(size_t(journal.state.batch)).lane)] = std::chrono::steady_clock::now();
                 }
                 catch (FarmServiceUnavailable const&)
                 { periodic_reconciliation_wait = true; publish_activity("waiting-periodic-farming"); throw; }
             }
             return;
         }
-        if (target_snapshot && snapshot_count == count)
+        if (!require_exact_path && target_snapshot && snapshot_count == count)
         {
             try
             {
@@ -24476,6 +25534,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         }
         target_snapshot = std::make_unique<TargetReadinessSnapshot>(options, inventory.network, keys.k, keys.strength, service, &inventory, published_allowance, &registry_index);
         snapshot_count = count;
+        std::optional<ReplacementPublication> checked_current;
         for (uint64_t batch = 0; batch < count; ++batch)
         {
             if (review.directory_confirmation && batch + 1 != count) continue;
@@ -24485,8 +25544,10 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             auto observed = target_snapshot->check(expectation, publication);
             if (!observed.ready && observed.retryable) throw FarmServiceUnavailable(observed.reason);
             require(observed.ready, "ready replacement prefix is not currently available: " + observed.reason);
+            if (batch == journal.state.batch) checked_current = std::move(publication);
         }
         target_snapshot->finish();
+        if (checked_current) publications.witness(checked_current->batch, checked_current->path, checked_current->identity.stamp);
         auto const reconciled_at = std::chrono::steady_clock::now();
         if (journal.state.batch < review.batches.size()) lane_reconciled_at[size_t(review.batches.at(size_t(journal.state.batch)).lane)] = reconciled_at;
         else std::fill(lane_reconciled_at.begin(), lane_reconciled_at.end(), reconciled_at);
@@ -24571,23 +25632,21 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             auto observed = legacy_reader->check(expectation, {path, expectation.identity, inputs.digest, batch});
             require(observed.ready, "source retirement is fenced by the historical migration publication: " + observed.reason);
         };
-        uint64_t prefix = 0;
-        if (complete) for (size_t lane = 0; lane < destinations.size(); ++lane)
+        if (complete)
         {
-            if (!journal.replicas[lane].available) { prefix = sum(prefix, review.farm.directories[lane].layout.files); continue; }
-            for_each_rollover_entry(destinations[lane], [&](fs::path const& logical, fs::path const& physical) {
-                if (auto ordinal = rollover_entry(destinations[lane], logical, physical, args.max_ram))
-                {
-                    auto const batch = sum(prefix, *ordinal);
-                    require(*ordinal < review.farm.directories[lane].layout.files && batch < review.batches.size() &&
-                        logical == final_path(batch) && (batch < journal.state.batch || (batch == journal.state.batch &&
-                            (journal.state.published || journal.state.verified_stage)) || replot_lane_completed(journal.state, batch) || std::any_of(journal.state.queued.begin(), journal.state.queued.end(),
-                                [&](auto const& output) { return output.batch == batch && output.verified_stage.has_value(); })),
-                        "unplanned or unpublished grouped output appeared during migration");
-                    if (logical.extension() == ".plot2") historical(batch, logical);
-                }
-            });
-            prefix = sum(prefix, review.farm.directories[lane].layout.files);
+            publications.refresh();
+            for (size_t batch = 0; batch < review.batches.size(); ++batch)
+            {
+                auto const lane = size_t(review.batches[batch].lane);
+                if (!journal.replicas[lane].available) continue;
+                auto const path = final_path(batch);
+                if (path.empty() || !fs::exists(path)) continue;
+                require(batch < journal.state.batch || replot_lane_completed(journal.state, batch) ||
+                    replot_pending_seal(journal.state, batch).has_value(),
+                    "A group with the assigned identity already exists without a verified publication at " + file_io::path_text(path) +
+                    ". Preserve it and restore the matching job state before continuing");
+                if (!review.gplot_publications && path.extension() == ".plot2") historical(batch, path);
+            }
         }
         if (legacy_reader) legacy_reader->finish();
         for (auto const& replica : journal.replicas) if (replica.available) for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"})
@@ -24630,16 +25689,44 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             require_historical_destinations();
             if (legacy_receipts) preflight(true);
         };
+        fs::path ready_path;
+        stream_state::Stamp ready_stamp{};
+        auto check_ready_path = [&]
+        {
+            file_io::Stat current{};
+            require(!ready_path.empty() && !file_io::inspect_link(ready_path, &current) &&
+                file_io::is_regular(current.st_mode) && current.st_nlink == 1 && stream_state::stamp(current) == ready_stamp,
+                "The replacement moved or changed while checking farming at " + file_io::path_text(ready_path) +
+                ". Leave any private claim in place. Let the harvester and farmer recognize the replacement at its current path, then resume fill");
+        };
         auto authorize = [&]
         {
             retirement_preflight();
-            if (progress_for().predelete) early_check();
+            bool const early = progress_for().predelete;
+            bool require_exact_path = false;
+            if (early) early_check();
+            else
+            {
+                auto const& output = output_for();
+                require(output.ready && journal.replicas.at(size_t(plan.lane)).available,
+                    "mapped replacement is unavailable for source retirement");
+                ready_path = final_path(batch);
+                audit_file(batch, ready_path, *output.ready, false, output.ready_identity);
+                ready_stamp = stream_state::stamp(ready_path);
+                require_exact_path = !publications.witnessed(batch, ready_path, ready_stamp);
+            }
             control_boundary(size_t(plan.lane), true);
-            target_check(progress_for().predelete);
+            target_check(early, require_exact_path);
             registry_scope(published_allowance);
             refresh_controls();
             if (controls.effective(size_t(plan.lane)) == "paused") throw ReplotWorkParked{};
             control_boundary(size_t(plan.lane), true); check();
+            if (!early)
+            {
+                check_ready_path();
+                require(publications.witnessed(batch, ready_path, ready_stamp),
+                    "The confirmed farming path changed. Let the harvester and farmer synchronize the replacement at its current path and resume fill");
+            }
         };
         auto check_replacement = [&]
         {
@@ -24649,7 +25736,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             auto const& output = output_for();
             require(output.ready && journal.replicas.at(size_t(plan.lane)).available,
                 "mapped replacement is unavailable for source retirement");
-            audit_file(batch, final_path(batch), *output.ready, false, output.ready_identity);
+            check_ready_path();
+            audit_file(batch, ready_path, *output.ready, false, output.ready_identity);
+            check_ready_path();
         };
         retirement_preflight();
         auto progress = progress_for();
@@ -24828,7 +25917,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require(result.members == identity_run.state.directories[size_t(plan.lane)].layout.file_members(plan.ordinal), "migration replacement did not reach its exact planned membership");
         auto const stamp = stream_state::stamp(stage_path(index)); audit_file(index, stage_path(index), stamp, false);
         target_snapshot.reset();
-        uint64_t verification_remaining_us = proof_required ? request.verification_us : request.adapter_timeout_us;
+        std::string content_digest;
+        uint64_t verification_remaining_us = replot_verification_window(review, request, size_t(index), proof_required,
+            replot_resources(inputs).adaptive);
         uint64_t retry_ms = 0;
         for (;;)
         {
@@ -24864,7 +25955,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                         if (admission.allowed) admission = proof_required ? gate.poll_verification(future, worker, worker_ram) : gate.poll_structure(future, worker, worker_ram);
                         if (!admission.allowed) pause_reason = replot_pause_reason(admission);
                         return admission.allowed;
-                    });
+                    }, review.canonical_publications);
                 auto proof = group_grow::profile_detail::JsonReader(raw, 8 * limits.output_bytes).read();
                 require((proof_required ? inventory_detail::integer(proof, "replot_proof_worker") == 1 &&
                     inventory_detail::integer(proof, "full_proofs_validated") == 1 && inventory_detail::integer(proof, "trials") <= 100 :
@@ -24872,6 +25963,11 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     inventory_detail::integer(proof, "cpu_affinity_lanes") == (proof_required ? request.verification_cpu_threads : 1) &&
                     inventory_detail::string(proof, "source_stamp") == calibration_stamp(stamp) && stream_state::stamp(stage_path(index)) == stamp,
                     "bounded worker did not verify this exact sealed replacement under its selected policy");
+                if (review.canonical_publications)
+                {
+                    content_digest = inventory_detail::string(proof, "content_digest");
+                    require(replot_digest(content_digest), "bounded verification omitted its sealed replacement content digest");
+                }
                 break;
             }
             catch (calibration_process::WorkerPaused const&)
@@ -24887,7 +25983,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         }
         bool const capture_owner = !review.owned_roots.empty() && file_io::has_durable_identity(review.owned_roots.at(size_t(plan.lane)).durable);
         auto owner = audit_file(index, stage_path(index), stamp, false, {}, capture_owner);
-        save_verified(stamp, owner, proof_required); grow_failpoint("replot-replacement-verified");
+        save_verified(stamp, owner, proof_required, content_digest); grow_failpoint("replot-replacement-verified");
     };
     auto batch_available = [&](uint64_t batch)
     {
@@ -24980,7 +26076,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             Output auxiliary;
             if (fs::exists(stage_path(batch)))
             {
-                auto state = journal.state; state.batch = batch; state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.full_proof_validated.reset();
+                auto state = journal.state; state.batch = batch; state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.full_proof_validated.reset(); state.content_digest.clear();
                 state.verified_stage_identity = {}; state.published_identity = {}; state.ready_identity = {}; state.queued.clear(); state.retirements = progress;
                 auto audit = inspect_replot_construction(args, inputs, state, identity, &request, false, legacy_metadata);
                 auto const current = stream_state::stamp(stage_path(batch)); require(current == audit.evidence.stage, "queued stage changed after its construction audit");
@@ -25036,7 +26132,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             throw;
         }
     };
-    auto queue_target = [&](uint64_t batch, bool confirming)
+    auto queue_target = [&](uint64_t batch, bool confirming, bool require_exact_path = false)
     {
         auto const& plan = review.batches.at(size_t(batch)); auto const lane = size_t(plan.lane);
         auto const at = std::find_if(journal.state.queued.begin(), journal.state.queued.end(), [&](auto const& output) { return output.batch == batch; });
@@ -25047,13 +26143,14 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require(prerequisites.ready, "queued farming prerequisites changed: " + prerequisites.reason);
         require_target_pool_difficulty(replot_resources(inputs), prerequisites.pool.difficulty, prerequisites.pool.external ? prerequisites.pool.protocol_version : 0);
         require_target_service_scope(replot_resources(inputs), target_service_hosts(options), prerequisites.other_harvesters);
-        bool const exact = !review.directory_confirmation || (confirming && plan.ordinal == 0) ||
+        bool const exact = require_exact_path || !review.directory_confirmation || (confirming && plan.ordinal == 0) ||
             std::chrono::steady_clock::now() - lane_reconciled_at[lane] >= std::chrono::minutes(1);
         if (!exact) return;
         TargetReadinessSnapshot snapshot(options, inventory.network, keys.k, keys.strength, service, &inventory, published_allowance, &registry_index);
         auto expectation = expected(batch, *at->published); auto observed = snapshot.check(expectation, {expectation.path, expectation.identity, inputs.digest, batch});
         if (!observed.ready && observed.retryable) throw FarmServiceUnavailable(observed.reason);
         require(observed.ready, "queued replacement changed its farming identity: " + observed.reason); snapshot.finish();
+        publications.witness(batch, expectation.path, expectation.identity.stamp);
         lane_reconciled_at[lane] = std::chrono::steady_clock::now();
     };
     auto reconcile_ahead = [&]() -> bool
@@ -25069,7 +26166,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
               require(at != journal.state.queued.end(), "queued completion lost its durable authority"); return *at; };
             if (!queued().published) continue;
             if (queued().ready && std::all_of(queued().retirements.begin(), queued().retirements.end(), [](auto const& progress) { return progress.state == ReplotRetirement::retired; }))
-            { auto const output = queued(); save_completion(batch, *output.ready, output.ready_identity, output.full_proof_validated, true); progressed = true; continue; }
+            { auto const output = queued(); save_completion(batch, *output.ready, output.ready_identity, output.full_proof_validated, output.content_digest, true); progressed = true; continue; }
             if (!batch_available(batch)) continue;
             try
             {
@@ -25091,8 +26188,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 for (size_t source = 0; source < queued().retirements.size(); ++source)
                     retire_output_source(batch, source, false, queued,
                         [&](auto progress) { persist([&](auto& state) { auto& output = *std::find_if(state.queued.begin(), state.queued.end(), [&](auto const& value) { return value.batch == batch; }); output.retirements[source] = progress; }); },
-                        [] {}, [&](bool) { queue_target(batch, false); });
-                auto const output = queued(); save_completion(batch, *output.ready, output.ready_identity, output.full_proof_validated, true);
+                        [] {}, [&](bool, bool require_exact_path) { queue_target(batch, false, require_exact_path); });
+                auto const output = queued(); save_completion(batch, *output.ready, output.ready_identity, output.full_proof_validated, output.content_digest, true);
                 report_output(args, final_path(batch), review.farm.directories[lane].layout.file_members(plan.ordinal), output.ready->bytes); progressed = true;
             }
             catch (FarmServiceUnavailable const& error)
@@ -25161,15 +26258,15 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     });
                 retire_output_source(batch, source, true, queued,
                     [&](auto progress) { persist([&](auto& state) { auto& output = *std::find_if(state.queued.begin(), state.queued.end(),
-                        [&](auto const& value) { return value.batch == batch; }); output.retirements[source] = progress; }); }, early_admit, [&](bool predelete) { fresh_target(predelete); });
+                        [&](auto const& value) { return value.batch == batch; }); output.retirements[source] = progress; }); }, early_admit, fresh_target);
             }
         }
         auto const scratch = replot_temporary(effective, review, destinations[size_t(plan.lane)], inputs.allow_missing_roots);
         if (!queued().verified_stage)
         {
-            construct_output(batch, scratch, [&](auto const& stamp, auto const& owner, bool proof)
+            construct_output(batch, scratch, [&](auto const& stamp, auto const& owner, bool proof, std::string const& digest)
             { persist([&](auto& state) { auto& output = *std::find_if(state.queued.begin(), state.queued.end(), [&](auto const& value) { return value.batch == batch; });
-                output.verified_stage = stamp; output.verified_stage_identity = owner; output.full_proof_validated = proof; }); });
+                output.verified_stage = stamp; output.verified_stage_identity = owner; output.full_proof_validated = proof; output.content_digest = digest; }); });
             grow_failpoint("replot-queue-verified");
         }
         if (!queued().published)
@@ -25226,7 +26323,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 auto const output = journal.state.queued.front();
                 persist([&](auto& state) { state.verified_stage = output.verified_stage; state.published = output.published;
                     state.verified_stage_identity = output.verified_stage_identity; state.published_identity = output.published_identity;
-                    state.full_proof_validated = output.full_proof_validated; state.ready = output.ready; state.ready_identity = output.ready_identity;
+                    state.full_proof_validated = output.full_proof_validated; state.content_digest = output.content_digest; state.ready = output.ready; state.ready_identity = output.ready_identity;
                     state.retirements = output.retirements; state.queued.erase(state.queued.begin()); });
                 grow_failpoint("replot-queue-adopted");
             }
@@ -25276,8 +26373,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             auto retire = [&](size_t source, bool predelete)
             {
                 retire_output_source(index, source, predelete, [&]() -> ReplotJournal const& { return journal.state; },
-                    [&](auto progress) { persist([&](auto& state) { state.retirements[source] = progress; }); }, [&] { early_admission(); }, [&](bool early)
-                    { service_retry("waiting-farming-confirmation", [&] { fresh_target(early); }); });
+                    [&](auto progress) { persist([&](auto& state) { state.retirements[source] = progress; }); }, [&] { early_admission(); }, [&](bool early, bool require_exact_path)
+                    { service_retry("waiting-farming-confirmation", [&] { fresh_target(early, require_exact_path); }); });
             };
             std::optional<stream_state::Stamp> reusable_stage;
             if (!journal.state.verified_stage && fs::exists(stage_path(index)))
@@ -25441,8 +26538,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     auto const next = viable_predelete(); require(next.has_value(), "actual space release is still below the reviewed batch requirement");
                     retire(*next, true);
                 }
-                construct_output(index, scratch_paths, [&](auto const& stamp, auto const& owner, bool proof)
-                { persist([&](auto& state) { state.verified_stage = stamp; state.verified_stage_identity = owner; state.full_proof_validated = proof; }); });
+                construct_output(index, scratch_paths, [&](auto const& stamp, auto const& owner, bool proof, std::string const& digest)
+                { persist([&](auto& state) { state.verified_stage = stamp; state.verified_stage_identity = owner; state.full_proof_validated = proof; state.content_digest = digest; }); });
             }
             if (!journal.state.published)
             {
@@ -25488,9 +26585,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             }
             refresh_batch_sources();
             for (size_t source = 0; source < journal.state.retirements.size(); ++source) retire(source, false);
-            save_completion(index, *journal.state.ready, journal.state.ready_identity, journal.state.full_proof_validated, false);
+            save_completion(index, *journal.state.ready, journal.state.ready_identity, journal.state.full_proof_validated, journal.state.content_digest, false);
             supervised_preflight(); auto receipt = ReplotReceipt{inputs.digest, journal.state.receipt_digest, index, plan.first_source, plan.sources,
-                *journal.state.ready, journal.state.ready_identity, journal.state.full_proof_validated};
+                *journal.state.ready, journal.state.ready_identity, journal.state.full_proof_validated, false, journal.state.content_digest};
             auto body = replot_receipt_text(receipt); auto const digest = stream_state::digest(body); body += digest + '\n';
             bookkeeping.at(size_t(plan.lane))->check();
             auto const destination_receipt = destination_receipt_path(index);
@@ -27353,11 +28450,115 @@ int pos2gpu::run_group(GroupOptions const& options)
 #endif
 
 #ifdef XCHPLOT2_GROUP_COMMANDS
+void pos2gpu::install_farm_output_checks()
+{
+    group_grow::standalone_farm_output_check.store(+[](group_grow::FarmingMetadataDirectory const& metadata,
+        fs::path const& target, BatchEntry const* requested)
+    {
+        using Index = group_grow::GroupOutputIndex;
+        auto existing = Index::named_identity(target);
+        if (!existing && !requested) {
+            file_io::Stat info{};
+            if (auto const pending = publication::existing_sibling(target, ".partial", "group.partial", info,
+                    file_io::FileUse::ordinary))
+                existing = Index::named_identity(file_io::native_path(*pending));
+        }
+        if (!existing && (!requested || requested->raw)) return;
+        uint64_t const memory = group_grow::profile_detail::available_memory();
+        for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"}) {
+            auto const path = metadata.path / name;
+            if (!group_grow::farm_metadata_detail::present(path)) continue;
+            auto state = group_grow::load_farming_state(path, memory);
+            auto const farmer = group_tools::hex(state.farmer), pool = group_tools::hex(state.pool);
+            auto possible = [&](std::vector<uint8_t> const& memo) {
+                return memo.size() == pool.size() + farmer.size() + 32 &&
+                    std::equal(pool.begin(), pool.end(), memo.begin()) &&
+                    std::equal(farmer.begin(), farmer.end(), memo.begin() + pool.size());
+            };
+            bool const named = existing && possible(existing->memo);
+            bool const writing = requested && !requested->raw && possible(requested->memo);
+            if (!named && !writing) continue;
+            auto const keys = saved_farming_keys(state);
+            auto const progress = group_grow::load_farming_progress(metadata, memory);
+            for (size_t lane = 0; lane < state.directories.size(); ++lane) {
+                auto const& d = state.directories[lane];
+                uint64_t files = state.capacity_fill ? std::max(d.extents.size(), d.grant_extents.size()) :
+                    group_grow::farming_layout_files(d);
+                if (progress && progress->progress.directory_identity == d.directory_identity) {
+                    group_grow::validate_farming_progress(state, lane, progress->progress);
+                    files = std::max<uint64_t>(files, progress->progress.extents.size());
+                }
+                for (uint64_t ordinal = 0; ordinal < files; ++ordinal) {
+                    check_plot_cancelled();
+                    auto const cohort = group_grow::farming_cohort(state, d, ordinal);
+                    auto const collection = cohort.layout.collection(ordinal - cohort.first_file);
+                    if ((!writing || requested->collection != collection) &&
+                        (!named || existing->header.meta_group != collection)) continue;
+                    auto const plot = farming_identity(keys, state, d, ordinal);
+                    auto const& group = plot.params.get_plot_group_id();
+                    bool const occupied = named && existing->header.group_id == group && existing->header.meta_group == collection &&
+                        existing->header.k == plot.params.get_k() && existing->header.strength == plot.params.get_strength() &&
+                        existing->memo == plot.memo;
+                    bool const assigned = writing && requested->group_id == group.data() && requested->collection == collection &&
+                        requested->k == plot.params.get_k() && requested->strength == plot.params.get_strength() &&
+                        requested->memo == plot.memo;
+                    require(!occupied && !assigned, "this output belongs to a saved farming job. Use fill with its saved job: " +
+                        file_io::path_text(target));
+                }
+            }
+        }
+    }, std::memory_order_relaxed);
+}
+
 void pos2gpu::check_group_output_directory(std::filesystem::path const& directory)
 { group_grow::require_unmanaged_group_directory(directory); }
 
 void pos2gpu::check_group_output_path(std::filesystem::path const& path)
 { group_grow::require_unmanaged_group_output(path); }
+
+// The caller retains the original manifest. Only a finished file that matches
+// its saved keys and parameters can supply a different public locator.
+void pos2gpu::locate_saved_plot_outputs(std::vector<BatchEntry>& entries, BatchOptions const& options)
+{
+    if (!options.skip_existing) return;
+    std::map<fs::path, std::vector<BatchEntry*>> directories;
+    for (auto& entry : entries) directories[file_io::native_path(entry.out_dir)].push_back(&entry);
+    auto const budget = options.has_max_host_ram && options.max_host_ram
+        ? options.max_host_ram : group_grow::profile_detail::available_memory();
+    for (auto& [directory, rows] : directories) {
+        std::optional<group_grow::GroupOutputIndex> index;
+        for (auto* entry : rows) {
+            check_plot_cancelled();
+            auto const path = directory / file_io::native_path(entry->out_name);
+            auto const use = entry->grouped ? file_io::FileUse::group : file_io::FileUse::ordinary;
+            auto const expected = initial_identity({PlotGroupParams(PlotGroupId(entry->group_id), uint8_t(entry->k),
+                uint8_t(entry->strength), uint8_t(entry->collection)), entry->memo});
+            if (group_grow::GroupOutputIndex::matches_named(path, expected)) continue;
+            // The original writer owns any unfinished work at its saved path.
+            file_io::Stat work{};
+            if (publication::existing_sibling(path, ".partial", "group.partial", work, use) ||
+                (entry->grouped && publication::existing_sibling(path, ".external", "external", work, use))) continue;
+            if (!fs::is_directory(pos2gpu::private_storage_path(directory))) continue;
+            if (!index) index.emplace(directory, budget, [] { check_plot_cancelled(); return false; },
+                std::span<fs::path const>{}, use);
+            auto const match = index->find(expected);
+            if (!match)
+            {
+                require(index->unreadable().empty(), "cannot locate the saved plot while " +
+                    file_io::path_text(index->unreadable()) + " is unreadable; restore read access and retry");
+                continue;
+            }
+            auto const found = file_io::path_text(match->path);
+            file_io::Stat observed{};
+            require(match->members >= entry->group_members && plot_file_matches(found, *entry, &observed) &&
+                file_io::same_file(match->file, observed) && stream_state::stamp(observed) == stream_state::stamp(match->file),
+                "a renamed group matches the saved keys but its membership or public structure could not be confirmed at " + found +
+                ". Preserve it and restore the original name before attempting repair");
+            entry->out_dir = file_io::path_text(match->path.parent_path());
+            entry->out_name = file_io::path_text(match->path.filename());
+        }
+    }
+}
 
 pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& entries,
     BatchOptions const& options, GroupOptions args)
@@ -27384,7 +28585,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
 #ifdef _WIN32
         file_io::check_group_destination(path);
 #endif
-        group_grow::require_unmanaged_group_output(path);
+        group_grow::require_unmanaged_group_output(path, &entry);
         outputs.emplace(path, &entry);
         if (named.empty()) args.target = path;
         else args.destinations.push_back(path);

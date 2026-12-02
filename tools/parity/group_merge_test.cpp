@@ -1212,20 +1212,21 @@ void replot_output_native_owners(fs::path const& root, Members input, Config cfg
     auto const directory = root / "replot-output-owners"; fs::create_directory(directory);
     auto const path = directory / "replacement.gplot"; input = input.subspan(0, 2); direct(path, input, cfg);
     auto const bytes = contents(path); auto const original = stream_state::stamp(path);
-    ReplotReview review; auto& lane = review.farm.directories.emplace_back();
+    ReplotReview review; review.farm.job_id = stream_state::digest("replot-output-owners");
+    auto& lane = review.farm.directories.emplace_back();
     lane.directory = file_io::path_text(directory); lane.directory_identity = farming_directory_identity(directory);
     lane.layout.files = 1; lane.layout.total_members = lane.layout.group_members = input.size(); lane.layout.fixed_members = true;
     review.batches.push_back({0, 0, 0, 0, cfg.capacity_bytes, 0, 0, 0});
     auto const fixed = identity_from(identity());
-    auto const owner = audit_replot_replacement(review, review.farm, fixed, 0, path, original, false, {}, true);
+    auto const owner = audit_replot_replacement(review, review.farm, fixed, 0, path, original, false, {}, true).identity;
     auto reject = [](auto operation, char const* message)
     { bool refused = false; try { operation(); } catch (std::exception const&) { refused = true; } require(refused, message); };
-    require(check_replot_output_stamp(path, original, {}) == original, "legacy output rejected unchanged exact native metadata");
+    require(check_replot_output_stamp(path, original, {}).stamp == original, "legacy output rejected unchanged exact native metadata");
     auto prior_device = original; prior_device.device ^= UINT64_C(0x40000000);
     reject([&] { (void)check_replot_output_stamp(path, prior_device, {}); }, "legacy output inferred unrecorded remount authority");
     if (file_io::has_durable_identity(owner))
     {
-        require(check_replot_output_stamp(path, prior_device, owner) == original,
+        require(check_replot_output_stamp(path, prior_device, owner).stamp == original,
             "prospective output owner rejected its exact current object after device renumbering");
         (void)audit_replot_replacement(review, review.farm, fixed, 0, path, prior_device, false, owner);
         auto substituted = owner; substituted.object.back() = substituted.object.back() == '0' ? '1' : '0';
@@ -1234,10 +1235,58 @@ void replot_output_native_owners(fs::path const& root, Members input, Config cfg
         reject([&] { (void)check_replot_output_stamp(path, changed, owner); }, "output generation bypassed immutable length");
         auto const renamed = directory / "published.gplot"; fs::rename(path, renamed);
         (void)audit_replot_replacement(review, review.farm, fixed, 0, renamed, prior_device, true, owner);
-        require(check_replot_output_stamp(renamed, prior_device, owner, true) == stream_state::stamp(renamed) && contents(renamed) == bytes,
+        require(check_replot_output_stamp(renamed, prior_device, owner, true).stamp == stream_state::stamp(renamed) && contents(renamed) == bytes,
             "publication lost prospective exact output ownership or changed sealed bytes");
     }
     else std::cout << "native output generation capture unavailable; strict legacy output checks passed\n";
+
+    auto const published = fs::exists(path) ? path : directory / "published.gplot";
+    auto const digest = group_tools::hex(grow_digest(bytes));
+    auto prior = stream_state::stamp(published);
+    auto const time = fs::last_write_time(published);
+    auto const renamed = directory / "arbitrary operator name";
+    fs::rename(published, renamed);
+    // Some platforms can observe the same change timestamp across a quick
+    // rename. Force an earlier, otherwise exact saved stamp to exercise the scan.
+    --prior.ctime;
+    auto const reviewed = stream_state::digest("original review");
+    ReplotContentCache cache; cache.allowance(1, 4096);
+    ReplotRestoreSite site{directory, review.farm.job_id, reviewed, 0, false};
+    auto check_content = [&] { return check_replot_output_stamp(renamed, prior, owner, false, digest, {}, &site); };
+#ifdef GROW_TEST_WRAP_PWRITE
+    uint64_t scanned = 0;
+    construction_read_observer = [&](int, size_t count, off_t) { scanned += count; };
+    check_content(); check_content();
+    require(scanned == 2 * bytes.size(), "uncached receipt audit did not read both complete files");
+    scanned = 0;
+#endif
+    site.content_cache = &cache;
+    auto const checked = check_content();
+    require(checked.stamp == stream_state::stamp(renamed) &&
+        cache.contains(site.batch, checked.stamp, checked.identity, digest) == file_io::has_durable_identity(checked.identity),
+        "renamed verified replacement lost its checked content");
+    check_content();
+#ifdef GROW_TEST_WRAP_PWRITE
+    construction_read_observer = {};
+    require(scanned == (file_io::has_durable_identity(owner) ? 1 : 2) * bytes.size(),
+        "repeated audit reread a stable generation or cached bytes without that generation");
+#endif
+    reject([&] { (void)check_replot_output_stamp(renamed, prior, owner, false, std::string(64, '0'), {}, &site); },
+        "cached native object authorized another reviewed content digest");
+    auto const preserved = root / "previous replacement"; fs::rename(renamed, preserved);
+    fs::copy_file(preserved, renamed); fs::last_write_time(renamed, time);
+    require(check_content().needs_confirmation && check_content().needs_confirmation,
+        "reused content verification acknowledged a restored file on behalf of the farmer");
+    fs::remove(renamed); fs::rename(preserved, renamed);
+    check_content();
+    {
+        std::fstream file(renamed, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekp(-1, std::ios::end); file.put(char(bytes.back() ^ 1));
+        require(bool(file), "cannot alter the disposable replacement payload");
+    }
+    fs::last_write_time(renamed, time);
+    reject([&] { (void)check_content(); },
+        "unchanged native object, size and write time authorized changed replacement bytes");
 }
 void replot_bootstrap_inspection(fs::path const& root, Members input, Config cfg)
 {
@@ -6545,9 +6594,13 @@ void replot_publication_names(fs::path const& root, Members input)
     try { wrong.audit_outputs(args, nullptr, directories, devices, physical, spaces, 1); }
     catch (std::runtime_error const&) { rejected = true; }
     require(rejected && contents(published) == before, "wrong migration output nonce was accepted or changed");
+    auto const identity = GroupOutputIndex::named_identity(published);
+    require(identity.has_value(), "migration publication lost its readable group header");
     fs::copy_file(published, ordinary); rejected = false;
-    try { check_outputs(directory, std::span(&saved, 1), args.max_ram); } catch (std::runtime_error const&) { rejected = true; }
-    require(rejected, "ordinary and published aliases for one ordinal were accepted");
+    try { (void)GroupOutputIndex(directory, args.max_ram).find(*identity); }
+    catch (std::runtime_error const& error) { rejected = std::string_view(error.what()).find("multiple public groups") != std::string_view::npos; }
+    require(rejected && contents(ordinary) == before && contents(published) == before,
+        "two public copies of the same saved group were accepted or changed");
     auto const legacy = group_path(directory, 0, job, true); fs::rename(published, legacy);
     auto const previous = snapshot(legacy, 0);
     require(previous.migration_output && previous.legacy_plot2 && legacy.extension() == ".plot2" &&
@@ -8086,14 +8139,14 @@ void published_retired_external_layout(fs::path const& root, Members input, Conf
         else require(fs::exists(holders.back() / "checkpoint"), "checkpoint publication fixture lost its terminal checkpoint");
         auto const published = group_path(directory, 0, state.job_id);
         require(!file_io::rename_file(target, published, false), "cannot publish external alias fixture");
-        auto alias = retired_farming_publication(state, target, &keys, {}, nullptr, legacy);
+        auto alias = retired_farming_publication(state, target, cfg.memory_limit_bytes, &keys, {}, nullptr, legacy);
         require(alias.has_value(), "fixed saved assignment lost its terminal publication alias");
         auto inspected = ExternalEngine::inspect_retired_published(target.string(), holders.back().string(), *alias, cfg.memory_limit_bytes);
         require(inspected.complete && inspected.members == 1 && (lane == 2 || inspected.metadata_occupied_bytes),
             "published terminal ownership lost its metadata allocation");
         auto output = snapshot(published, 0);
-        auto resolve = [&](fs::path const& original, fs::path const& requested) { return retired_farming_publication(state, original, &keys, requested, nullptr, legacy); };
-        require(!output_auxiliary(published, output, cfg.memory_limit_bytes, resolve, legacy) &&
+        auto resolve = [&](fs::path const& original, fs::path const& requested) { return retired_farming_publication(state, original, cfg.memory_limit_bytes, &keys, requested, nullptr, legacy); };
+        require(!output_auxiliary(published, output, cfg.memory_limit_bytes, resolve, legacy, {}, FarmingPathExclusions{}, directory, state.job_id) &&
             output.retired == inspected.metadata_occupied_bytes && output.auxiliary_allocated == inspected.metadata_occupied_bytes,
             "ordinary fixed-farm accounting omitted published stage metadata");
         auto rejects = [&](auto operation)
@@ -8112,7 +8165,7 @@ void published_retired_external_layout(fs::path const& root, Members input, Conf
             wrong = *alias; wrong.path = file_io::path_text(scratch / "unreviewed.plot2");
             rejects([&] { (void)ExternalEngine::inspect_retired_published(target.string(), holders.back().string(), wrong); });
             auto const expected_root = saved.directory_identity; saved.directory_identity = "unreviewed destination";
-            rejects([&] { (void)retired_farming_publication(state, target, &keys, {}, nullptr, legacy); });
+            rejects([&] { (void)retired_farming_publication(state, target, cfg.memory_limit_bytes, &keys, {}, nullptr, legacy); });
             saved.directory_identity = expected_root;
             auto const original_parent = target.parent_path(), retained_parent = original_parent.parent_path() / "retained-stage-parent";
             fs::rename(original_parent, retained_parent); fs::create_directory(original_parent);
@@ -8131,8 +8184,10 @@ void published_retired_external_layout(fs::path const& root, Members input, Conf
         fs::remove(target);
         auto const retained = directory / "original-publication"; fs::rename(published, retained);
         fs::copy_file(retained, published);
-        auto substitute = retired_farming_publication(state, target, &keys, {}, nullptr, legacy);
-        rejects([&] { (void)ExternalEngine::inspect_retired_published(target.string(), holders.back().string(), *substitute); });
+        rejects([&] { (void)retired_farming_publication(state, target, cfg.memory_limit_bytes, &keys, {}, nullptr, legacy); });
+        auto const substituted = retired_farming_publication(state, target, cfg.memory_limit_bytes, &keys, published, nullptr, legacy);
+        require(substituted.has_value(), "a copied header could not be examined against its terminal record");
+        rejects([&] { (void)ExternalEngine::inspect_retired_published(target.string(), holders.back().string(), *substituted); });
         fs::remove(published); fs::rename(retained, published);
         auto const current = root / ("published-retired-current-" + std::to_string(lane));
         auto const relative_holder = holders.back().lexically_relative(directory);
@@ -8141,22 +8196,22 @@ void published_retired_external_layout(fs::path const& root, Members input, Conf
         root_bindings.push_back({directory.string(), current.string(), saved.directory_identity});
         auto const current_stage = migration_stage_path(current, state.job_id, lane, legacy);
         auto const current_published = group_path(current, 0, state.job_id);
-        auto rebound = retired_farming_publication(state, current_stage, &keys, {}, nullptr, legacy, runtime_roots);
+        auto rebound = retired_farming_publication(state, current_stage, cfg.memory_limit_bytes, &keys, {}, nullptr, legacy, runtime_roots);
         require(rebound && saved.directory == directory.string(), "retired migration runtime alias changed its immutable saved assignment");
         auto rebound_inspection = ExternalEngine::inspect_retired_published(current_stage.string(), holders.back().string(), *rebound,
             cfg.memory_limit_bytes, root_bindings);
         auto current_output = snapshot(current_published, 0);
         auto current_resolve = [&](fs::path const& original, fs::path const& requested)
-        { return retired_farming_publication(state, original, &keys, requested, nullptr, legacy, runtime_roots); };
-        require(!output_auxiliary(current_published, current_output, cfg.memory_limit_bytes, current_resolve, legacy, root_bindings) &&
+        { return retired_farming_publication(state, original, cfg.memory_limit_bytes, &keys, requested, nullptr, legacy, runtime_roots); };
+        require(!output_auxiliary(current_published, current_output, cfg.memory_limit_bytes, current_resolve, legacy, root_bindings, FarmingPathExclusions{}, current, state.job_id) &&
             current_output.retired == rebound_inspection.metadata_occupied_bytes,
             "moved retired migration alias lost its checked native metadata reservation");
         auto wrong_roots = runtime_roots; wrong_roots[lane] = scratch;
         rejects([&] { (void)retired_farming_publication(state, migration_stage_path(scratch, state.job_id, lane, legacy),
-            &keys, {}, nullptr, legacy, wrong_roots); });
+            cfg.memory_limit_bytes, &keys, {}, nullptr, legacy, wrong_roots); });
     }
     PublishedRetirements publications{directories, [&](fs::path const& original, fs::path const& requested)
-        { return retired_farming_publication(state, original, &keys, requested, nullptr, legacy, runtime_roots); }, state.job_id, legacy};
+        { return retired_farming_publication(state, original, cfg.memory_limit_bytes, &keys, requested, nullptr, legacy, runtime_roots); }, state.job_id, legacy};
     ScratchPool pool(std::vector<fs::path>{scratch}, 0, 1);
     preserve_published_retired(pool, publications, cfg.memory_limit_bytes, {}, root_bindings);
     bool rejected = false; try { pool.seal_recovery(); } catch (std::runtime_error const&) { rejected = true; }
@@ -8629,7 +8684,9 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
     require(initial->feasible(), "evolving farm fixture was infeasible");
     farming_update_protocol(root, initial->state, args.max_ram);
     cfg.capacity_bytes = 64 * mib; cfg.memory_limit_bytes = args.max_ram;
-    auto const empty = group_path(directory, 0);
+    std::array<fs::path, 2> prefix_paths{initial->path(0, 0, initial->identity(keys, 0, 0)),
+        initial->path(0, 1, initial->identity(keys, 0, 1))};
+    auto const empty = file_io::native_path(publication::partial(prefix_paths.front(), true));
     { std::ofstream placeholder(empty); }
     auto const empty_stamp = stream_state::stamp(empty);
     initial->observe_progress(0, "ready");
@@ -8638,23 +8695,31 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
     auto recover = args; recover.resume = true;
     auto saved_job = farming_arguments(recover);
     auto read_only = recover; read_only.plan_only = true; read_only.command = "plan";
-    require(farming_run(read_only, nullptr, saved_job)->lanes.front().outputs.front().members == 0 &&
-        stream_state::stamp(empty) == empty_stamp, "read-only preview changed an empty reserved output");
+    auto const unchanged_probe = [&](FarmingRun const& farm)
+    {
+        auto const& outputs = farm.lanes.at(0).outputs;
+        return outputs.size() == 1 && !outputs.front().members && group_output_path(directory, outputs.front()) == prefix_paths.front() &&
+            stream_state::stamp(empty) == empty_stamp && !fs::exists(prefix_paths.front());
+    };
+    require(unchanged_probe(*farming_run(read_only, nullptr, saved_job)), "read-only preview changed an empty reserved output");
     initial = farming_run(recover, &keys, saved_job);
-    require(initial->lanes.front().outputs.front().members == 0 && stream_state::stamp(empty) == empty_stamp,
-        "saved job could not audit its pre-header output without changing it");
+    require(unchanged_probe(*initial), "saved job could not audit its pre-header output without changing it");
     require(initial->progress.front()->progress.sequence > observation,
         "unchanged global grant rewound its local observation sequence");
-    for (size_t file = 0; file < 2; ++file)
+    auto private_cfg = cfg; private_cfg.private_output = true;
+    for (size_t file = 0; file < prefix_paths.size(); ++file)
     {
-        Construction output(group_path(directory, file).string(), cfg, !file, initial_identity(initial->identity(keys, 0, file)), "incremental");
+        Construction output(prefix_paths[file].string(), private_cfg, !file, initial_identity(initial->identity(keys, 0, file)), "incremental");
         output.confirm_identity();
         require(output.append(input.subspan(0, file ? 1 : 2)).accepted, "evolving farm prefix did not fit");
+        output.finish();
+        require(output.publish(file), "evolving farm prefix was not published");
+        prefix_paths[file] = file_io::native_path(output.path);
     }
     initial->seal_extent(0, 0, 2, "", initial->metadata);
     auto const before = initial->state; initial.reset();
     auto const manifest = farming_metadata_path(directory, "grow-farm.plan", false);
-    auto const original = contents(manifest), first_bytes = contents(group_path(directory, 0)), second_bytes = contents(group_path(directory, 1));
+    auto const original = contents(manifest), first_bytes = contents(prefix_paths[0]), second_bytes = contents(prefix_paths[1]);
     auto inspect = [&](Arguments proposed)
     {
         proposed.command = "plan"; proposed.plan_only = true;
@@ -8740,7 +8805,7 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
     std::unique_ptr<FarmingRun> revised;
     {
         DirectoryLock writer(directory);
-        Construction held(group_path(directory, 0).string(), cfg, true);
+        Construction held(prefix_paths[0].string(), cfg, true);
         revised = inspect(proposed);
     }
     auto const& after = revised->state; auto const& d = after.directories.front();
@@ -8782,8 +8847,8 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
         catch (std::runtime_error const&) { refused = true; }
         require(refused == !limit, "future targets and hard storage limits were not handled separately");
     }
-    require(contents(manifest) == original && contents(group_path(directory, 0)) == first_bytes &&
-        contents(group_path(directory, 1)) == second_bytes, "read-only policy review changed durable work");
+    require(contents(manifest) == original && contents(prefix_paths[0]) == first_bytes &&
+        contents(prefix_paths[1]) == second_bytes, "read-only policy review changed durable work");
 
     proposed.destinations = {added};
     auto pending_job = farming_arguments(proposed);

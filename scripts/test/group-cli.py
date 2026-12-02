@@ -60,7 +60,8 @@ def replot_rpc_fixture(args):
                 rows = farming_plan_rows(journal.read_bytes())
                 state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
                 # Version 7 binds both pending states to the original directories.
-                recorded = rows[0] in (b"ordinary-group-replot-journal-v8\n", b"ordinary-group-replot-journal-v9\n")
+                recorded = rows[0] in (b"ordinary-group-replot-journal-v8\n", b"ordinary-group-replot-journal-v9\n",
+                                       b"ordinary-group-replot-journal-v10\n")
                 binding = rb' "[0-9a-f]{64}"' if recorded or rows[0] == b"ordinary-group-replot-journal-v7\n" else b""
                 if recorded and mutation["when"] == "claimed":
                     binding += b" 0"
@@ -158,11 +159,14 @@ def replot_rpc_fixture(args):
                               "file_size": stat.st_size, "time_modified": int(stat.st_mtime),
                               "pool_contract_puzzle_hash": POOL, "pool_public_key": None,
                               "plot_public_key": fixture.get("legacy_plot_public_keys", {}).get(str(path), FARMER)})
-            if fixture.get("unloaded") or fixture.get("source_only"):
+            if fixture.get("unloaded") or fixture.get("source_only") or (endpoint == "get_plots" and fixture.get("harvester_unloaded")):
                 continue
             replacements = sorted(directory.glob("*.gplot"))
             if fixture.get("historical_discovery"):
                 replacements.extend(sorted(directory.glob("*.plot2")))
+            # A reader may explicitly register an operator-chosen filename.
+            replacements.extend(path for path in map(Path, fixture.get("registered_replacements", []))
+                                if path.parent == directory and path.is_file())
             for path in replacements[:1] if fixture.get("first_replacement_only") else replacements:
                 group, _, strength, members, meta, memo = header(path)
                 pooled = len(memo) == 224
@@ -942,8 +946,8 @@ def check_farm_guided_plans(run, command, verify, root):
     run("fill", review, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, *runtime, "--quiet")
     reviewed_status = json.loads(run("status", review, "--inspect", "--json").stdout)
     assert reviewed_status["inspection_complete"] and reviewed_status["destinations"][0]["completed_members"] == 3
-    paths = sorted(directory.glob("*.gplot"))
-    assert [header(path)[3] for path in paths] == [2, 1]
+    paths = list(directory.glob("*.gplot"))
+    assert sorted(header(path)[3] for path in paths) == [1, 2]
     hashes = {path: digest(path) for path in paths}
     for path in paths:
         verify(path)
@@ -1083,8 +1087,10 @@ def check_farm_guided_plans(run, command, verify, root):
     refused = json.loads(run("plan", legacy_dir, "--upgrade-job", "--save-plan", blocked_review, "--json", code=2).stdout)
     assert refused["farming_status"] and not blocked_review.exists() and snapshot(legacy_dir) == before
     partial.write_bytes(original)
-    run("fill", legacy_dir, "--resume", *runtime, "--quiet")
-    verify(target)
+    resumed = run("fill", legacy_dir, "--resume", *runtime, "--quiet")
+    published, = [Path(line) for line in resumed.stdout.splitlines()]
+    assert published.parent == legacy_dir and header(published)[3] == 1 and not partial.exists()
+    verify(published)
     print("PASS selectable resource/capacity previews, native bindings, fenced metadata upgrade and stale-policy refusal", flush=True)
 
 
@@ -1449,8 +1455,9 @@ def check_farm_updates(run, command, verify, root):
     run("fill", review, *runtime, "--quiet", point="farm-plan-all-staged", code=86)
     assert digest(original) == original_hash and private_record(directory, "grow-farm.plan.next").is_file()
     run("fill", "-r", directory, *runtime, "--quiet")
-    paths = sorted(directory.glob("*.gplot"))
-    assert len(paths) == 2 and [header(path)[2:4] for path in paths] == [(2, 2), (3, 3)]
+    added_plot, = set(directory.glob("*.gplot")) - {original}
+    paths = [original, added_plot]
+    assert [header(path)[2:4] for path in paths] == [(2, 2), (3, 3)]
     assert digest(original) == original_hash
     verify(paths[1])
     status = json.loads(run("fill", "--status", directory, "--json").stdout)
@@ -1495,8 +1502,8 @@ def check_farm_updates(run, command, verify, root):
     applied = json.loads(run("status", added, "--json").stdout)
     assert applied["update_status"] == "applied" and any(record["status"] == "applied" for record in applied["updates"])
     assert [digest(path) for path in paths] == saved_hashes
-    additions = sorted(added.glob("*.gplot"))
-    assert [header(path)[2:4] for path in additions] == [(3, 3), (3, 2)]
+    additions = list(added.glob("*.gplot"))
+    assert sorted(header(path)[2:4] for path in additions) == [(3, 2), (3, 3)]
     assert digest(private_record(directory, "grow-farm.plan")) == digest(private_record(added, "grow-farm.plan"))
     verify(additions[0])
     status_review = root / "expanded status.plan"
@@ -1556,8 +1563,9 @@ def check_farm_updates(run, command, verify, root):
     assert private_forecast["remaining_members"] == 3
     assert 0 < header(active)[3] <= private_forecast["committed_remaining_members"] <= 3
     assert progress_review.read_text(encoding="utf-8").startswith("ordinary-group-farming-preview-v2\n")
-    run("fill", "-r", progressing, *runtime, "--quiet")
-    active = active.with_suffix("")
+    continued = run("fill", "-r", progressing, *runtime, "--quiet")
+    active, = [Path(line) for line in continued.stdout.splitlines()]
+    assert active.parent == progressing
     completed_hash = digest(active)
     assert header(active)[3] == 3
     run("fill", progress_review, *runtime, "--quiet")
@@ -1635,17 +1643,17 @@ def check_farm_updates(run, command, verify, root):
                 if process.poll() is None:
                     process.terminate()
                     process.wait(timeout=30)
-        paths = sorted(live.glob("*.gplot"))
+        paths = list(live.glob("*.gplot"))
         expected = [(2, 8), (2, 3)] if refused_update else [(2, 8), (3, 3), (3, 3)]
-        assert [header(path)[2:4] for path in paths] == expected, live_log.read_text(encoding="utf-8")
+        assert sorted(header(path)[2:4] for path in paths) == sorted(expected), live_log.read_text(encoding="utf-8")
         status = json.loads(run("fill", "--status", live, "--json").stdout)
         assert status["update_status"] == ("refused" if refused_update else "applied")
         assert status["destinations"][0]["completed_members"] == (11 if refused_update else 14)
         assert any(record["status"] == ("refused" if refused_update else "applied") for record in status["updates"])
         if refused_update:
             assert status["update_reason"]
-        verify(paths[0])
-        verify(paths[-1])
+        for path in paths:
+            verify(path)
     print("PASS resizing, future parameter cohorts, live updates, refusal/cancellation, read-only status and revision recovery", flush=True)
 
 
@@ -1723,22 +1731,130 @@ def check_farm_returning_drives(run, command, verify, root):
     names = set()
     for destination in [*members, separate]:
         plot, = destination.glob("*.gplot")
-        group, _, _, count, collection, _ = header(plot)
-        first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, collection))).hexdigest()
-        assert count == 1 and plot.name == f"grow-group-{0:020d}-p{first}.gplot"
+        group, _, strength, count, collection, _ = header(plot)
+        assert count == 1 and re.fullmatch(
+            rf"gplot-{group}-s{strength:02d}-m{collection:03d}-x{count:05d}-\d{{4}}-\d{{2}}-\d{{2}}-\d{{2}}-\d{{2}}\.gplot", plot.name)
         names.add(plot.name)
     assert len(names) == 3
     plot, = separate.glob("*.gplot")
-    for suffix, message in (("p" + "0" * 64, "first plot ID"), ("0" * 64, "migration publication nonce")):
-        mislabeled = separate / f"grow-group-{0:020d}-{suffix}.gplot"
-        assert plot != mislabeled
-        plot.rename(mislabeled)
+    nested = separate / "reader subdirectory"
+    nested.mkdir()
+    unrelated = nested / "independent.gplot"
+    shutil.copyfile(next(members[0].glob("*.gplot")), unrelated)
+    archive = nested / "family.external"
+    archive.mkdir()
+    (archive / "checkpoint").write_bytes(b"an unrelated checkpoint")
+    for renamed in (nested / "reader label", archive / "family archive", separate / f"grow-group-{2:020d}-{'0' * 64}.gplot"):
+        plot.rename(renamed)
         try:
-            status = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)["destinations"][0]
-            assert status["status"] == "inspection-incomplete" and message in status["reason"]
-            assert status["completed_files"] == status["completed_members"] == 0
+            report = json.loads(run("status", separate, "--inspect", "--json").stdout)
+            lane, = report["destinations"]
+            assert report["inspection_complete"] and lane["completed_files"] == lane["completed_members"] == 1
+            assert lane["missing_files"] == 0
+            assert run("fill", separate, *runtime, "--quiet").stdout.splitlines() == [str(renamed)]
+            duplicate = separate / "second copy"
+            shutil.copyfile(renamed, duplicate)
+            try:
+                blocked = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)["destinations"][0]
+                assert "multiple public groups" in blocked["reason"]
+                assert str(duplicate) in blocked["reason"] and str(renamed) in blocked["reason"]
+                assert "multiple public groups" in run("fill", separate, *runtime, "--quiet", code=2).stderr
+            finally:
+                duplicate.unlink()
+            verify(renamed)
         finally:
-            mislabeled.rename(plot)
+            renamed.rename(plot)
+    manual = root / "manual renamed publication"
+    manual.mkdir()
+    manual_child = manual / "saved elsewhere"
+    manual_child.mkdir()
+    manifest = root / "manual renamed publication.tsv"
+    group, k, strength, count, collection, memo = header(plot)
+    assert count == 1
+    manifest.write_text(f"{k} {strength} 0 {collection} gplot-v2 {group} {memo} "
+                        f"{json.dumps(str(manual), ensure_ascii=False)} saved.gplot\n", encoding="utf-8")
+    expected = digest(plot)
+    for label in ("plot.partial.ABC123", ".partial.aB12X9", "grow-farm.notes", ".xchplot2-stage-seaside.building"):
+        renamed = plot.rename(nested / label)
+        manual_copy = manual_child / label
+        shutil.copyfile(renamed, manual_copy)
+        try:
+            status = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)
+            reason = status["destinations"][0]["reason"]
+            assert not status["inspection_complete"] and str(renamed) in reason and "unused .gplot name" in reason
+            assert str(renamed) in run("fill", separate, *runtime, "--quiet", code=2).stderr
+            refusal = run("batch", manifest, "--resume", "--compute", "off", "--devices", "cpu", "-M", "512M", code=2)
+            assert str(manual_copy) in refusal.stderr and "resume its original job" in refusal.stderr
+            assert not plot.exists() and not (manual / "saved.gplot").exists() and digest(renamed) == digest(manual_copy) == expected
+        finally:
+            renamed.rename(plot)
+            manual_copy.unlink()
+    orphan = nested / "plot.partial.ABC123"
+    for source in (unrelated, plot):
+        shutil.copyfile(source, orphan)
+        try:
+            status = json.loads(run("status", separate, "--inspect", "--json").stdout)
+            assert status["inspection_complete"] and status["destinations"][0]["completed_files"] == 1
+            assert run("fill", separate, *runtime, "--quiet").stdout.splitlines() == [str(plot)]
+            assert digest(orphan) == digest(source)
+        finally:
+            orphan.unlink()
+    # A sealed older sibling checkpoint and a user rename can have identical
+    # bytes. Preserve the ambiguous file and let its owner resolve the name.
+    for ambiguous in (nested / "family.partial", nested / "archive.gplot.partial", nested / "archive.plot2.partial"):
+        plot.rename(ambiguous)
+        try:
+            before = snapshot(nested)
+            report = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)
+            lane, = report["destinations"]
+            assert "unused .gplot name" in lane["reason"] and str(ambiguous) in lane["reason"]
+            refused = run("fill", separate, *runtime, "--quiet", code=2)
+            assert "resume the original writer" in refused.stderr and str(ambiguous) in refused.stderr
+            assert snapshot(nested) == before and not plot.exists() and not ambiguous.with_suffix("").exists()
+        finally:
+            ambiguous.rename(plot)
+    sibling = plot.with_name(plot.name + ".partial")
+    original = digest(plot)
+    try:
+        sibling.write_bytes(b"unrelated notes")
+        report = json.loads(run("status", separate, "--inspect", "--json").stdout)
+        lane, = report["destinations"]
+        assert report["inspection_complete"] and lane["completed_files"] == lane["completed_members"] == 1
+        assert run("fill", separate, *runtime, "--quiet").stdout.splitlines() == [str(plot)]
+        assert sibling.read_bytes() == b"unrelated notes" and digest(plot) == original
+        sibling.write_bytes(b"Po")
+        run("status", separate, "--inspect", "--json", code=2)
+        run("fill", separate, *runtime, "--quiet", code=2)
+        assert sibling.read_bytes() == b"Po" and digest(plot) == original
+    finally:
+        sibling.unlink()
+    if os.name == "posix" and os.geteuid() != 0:
+        hidden = nested / "plot under temporarily unreadable directory"
+        plot.rename(hidden)
+        nested.chmod(0)
+        try:
+            report = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)
+            lane, = report["destinations"]
+            assert not report["inspection_complete"] and lane["status"] == "inspection-incomplete"
+            assert str(nested) in lane["next_action"] and not plot.exists()
+            refused = run("fill", separate, *runtime, "--quiet", code=2)
+            assert str(nested) in refused.stderr and not plot.exists()
+        finally:
+            nested.chmod(0o700)
+            hidden.rename(plot)
+    moved, = members[1].glob("*.gplot")
+    elsewhere = members[0] / "from the second destination"
+    moved.rename(elsewhere)
+    try:
+        report = json.loads(run("status", members[0], "--inspect", "--json").stdout)
+        owner = next(row for row in report["destinations"] if Path(row["directory"]) == members[1])
+        assert owner["status"] == "misplaced-outputs" and owner["completed_members"] == 1
+        assert owner["missing_files"] == 0 and str(elsewhere) in owner["reason"] and str(members[1]) in owner["next_action"]
+        resumed = run("fill", members[0], *runtime, "--quiet")
+        assert str(elsewhere) in resumed.stderr and not moved.exists()
+        verify(elsewhere)
+    finally:
+        elsewhere.rename(moved)
 
     external, scratch = (root / name for name in ("excluded scratch owner", "excluded scratch"))
     external.mkdir()
@@ -1753,6 +1869,25 @@ def check_farm_returning_drives(run, command, verify, root):
         refused = run(operation, external, "--exclude-destination", scratch, "--json", code=2)
         assert "excluded destination owns scratch" in refused.stderr
         assert [snapshot(external), snapshot(scratch)] == original
+
+    # A copied external checkpoint does not authorize removal or regeneration
+    # of a sealed group stored alongside it by the operator.
+    checkpoint, = external.rglob("checkpoint")
+    marker = archive / "checkpoint"
+    previous = marker.read_bytes()
+    stored = archive / "finished group"
+    shutil.copyfile(checkpoint, marker)
+    plot.rename(stored)
+    try:
+        before = snapshot(archive)
+        report = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)
+        lane, = report["destinations"]
+        assert "inside an external checkpoint" in lane["reason"] and str(stored) in lane["reason"]
+        refused = run("fill", separate, *runtime, "--quiet", code=2)
+        assert "return it to a public path" in refused.stderr and snapshot(archive) == before and not plot.exists()
+    finally:
+        stored.rename(plot)
+        marker.write_bytes(previous)
 
     def wait_for(test, process, log):
         deadline = time.monotonic() + 90
@@ -1901,9 +2036,9 @@ def check_missing_sealed_groups(run, verify, root):
     fill = ["fill", directory, *runtime]
     run(*fill, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 2,
         "--max-groups", 3, "--max-total-members", 5, "--capacity-bytes", "64M", "--leave-free", 0, "--destination-temp", "off", "--quiet")
-    plots = sorted(directory.glob("*.gplot"))
+    plots = sorted(directory.glob("*.gplot"), key=lambda path: (-header(path)[3], header(path)[0:2]))
     assert len(plots) == 3
-    expected = {path: digest(path) for path in plots}
+    expected = sorted(digest(path) for path in plots)
     plan = private_record(directory, "grow-farm.plan")
     identity = plan.read_bytes()
     job = json.loads(run("status", directory, "--json").stdout)["job_id"]
@@ -1949,10 +2084,9 @@ def check_missing_sealed_groups(run, verify, root):
     assert status["destinations"][0]["inspection_path"] == str(plots[1])
     assert "move it outside the destination" in status["destinations"][0]["next_action"]
 
-    # A different group's valid contents and matching first-ID suffix still
-    # belong to the wrong ordinal in this saved farm. Review must catch it too.
+    # A second valid copy cannot fill the missing ordinal, regardless of its name.
     plots[1].unlink()
-    foreign = directory / (plots[1].name.split("-p")[0] + "-p" + plots[0].name.split("-p")[1])
+    foreign = directory / "copy for another ordinal.gplot"
     shutil.copyfile(plots[0], foreign)
     verify(foreign)
     before = snapshot(directory)
@@ -1961,14 +2095,26 @@ def check_missing_sealed_groups(run, verify, root):
         assert "identity" in refusal and str(foreign) in refusal
     assert snapshot(directory) == before
     foreign.rename(root / "preserved foreign.gplot")
-    plots[1].write_bytes(b"damaged public header")
+    damaged = directory / "truncated backup"
+    with shorter.open("rb") as stream:
+        damaged.write_bytes(stream.read(HEADER.size + 1))
     before = snapshot(directory, observations=False)
     for command in (["plan", directory], ["fill", directory]):
         refusal = run(*command, *runtime, "--quiet", code=2).stderr
-        assert "truncated group header" in refusal and str(plots[1]) in refusal and "from backup" in refusal
+        assert "truncated group memo" in refusal and str(damaged) in refusal and "from backup" in refusal
     assert snapshot(directory, observations=False) == before
-    plots[1].rename(root / "preserved damaged.gplot")
+    damaged.rename(root / "preserved damaged.gplot")
+    plots[1].write_bytes(b"unrelated file with the old plot name")
     inspect(1, 2)
+    archive = directory / "operator archive"
+    archive.mkdir()
+    lookalike = plots[1].rename(archive / plots[1].name)
+    inspect(1, 2)
+    # A surviving group can carry the missing group's old filename. Count its
+    # own verified assignment and keep the missing job available for recovery.
+    plots[0].rename(plots[1])
+    inspect(1, 2)
+    plots[1].rename(plots[0])
     survivors = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in (plots[0], plots[2])}
     # Never accept another valid group's bytes under the missing group's name.
     shutil.copyfile(plots[0], plots[1])
@@ -1978,16 +2124,18 @@ def check_missing_sealed_groups(run, verify, root):
     plots[1].unlink()
     run(*fill, "--quiet", point="initialized", code=86)
     run(*fill, "--quiet")
+    assert lookalike.read_bytes() == b"unrelated file with the old plot name"
     assert {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in survivors} == survivors
-    assert {p: digest(p) for p in plots} == expected
+    plots = list(directory.glob("*.gplot"))
+    assert sorted(digest(p) for p in plots) == expected
 
     for path in plots:
         path.unlink()
     inspect(3, 5)
     run(*fill, "--quiet")
     inspect(0, 0)
-    assert {p: digest(p) for p in directory.glob("*.gplot")} == expected
-    for path in plots:
+    assert sorted(digest(p) for p in directory.glob("*.gplot")) == expected
+    for path in directory.glob("*.gplot"):
         verify(path)
     first, second = root / "held drive", root / "healthy drive"
     first.mkdir()
@@ -2003,6 +2151,7 @@ def check_missing_sealed_groups(run, verify, root):
     rebuilt.unlink()
     run("pause", first, "--destination", first, "--policy-only", "--quiet")
     run("fill", second, *runtime, "--quiet")
+    rebuilt, = second.glob("*.gplot")
     assert not held.exists() and digest(rebuilt) == healthy_digest
     state = json.loads(run("status", second, "--inspect", "--json").stdout)
     held_status = next(item for item in state["destinations"] if item["directory"] == str(first))
@@ -2646,10 +2795,19 @@ def check(binary, root, reference=None, suite="all"):
             racing = root / "fresh fill race"
             racing.mkdir()
             occupied = racing / "grow-group-00000000000000000000.gplot"
-            refused = run("fill", racing, *review_options[2:], *keys, "--compute", "off", code=2,
+            changed = run("fill", racing, *review_options[2:], *keys, "--seed", SEED, "--compute", "off", "--quiet",
                           environment=dict(probe, FARM_OUTPUT_RACE=str(racing)))
-            assert "unplanned farming output appeared" in refused.stderr
-            assert list(racing.iterdir()) == [occupied] and occupied.read_bytes() == b"competing output"
+            assert occupied.read_bytes() == b"competing output"
+            first, = (Path(line) for line in changed.stdout.splitlines() if header(Path(line))[3] == 2)
+            second = root / "fresh identity race"
+            second.mkdir()
+            incoming = root / "incoming completed group"
+            shutil.copyfile(first, incoming)
+            refused = run("fill", second, *review_options[2:], *keys, "--seed", SEED, "--compute", "off", code=2,
+                          environment=dict(probe, FARM_OUTPUT_RACE=str(second), FARM_OUTPUT_RACE_SOURCE=str(incoming)))
+            saved = second / "operator archive"
+            assert "already has a matching group" in refused.stderr and str(saved) in refused.stderr
+            assert list(second.iterdir()) == [saved] and digest(saved) == digest(first)
     assert (snapshot(review_a), snapshot(review_b)) == review_before
     reviewed = json.loads(run("plan", *review_options, "--harvester", profile_file, "--save-plan", review, "--json").stdout)
     assert reviewed["farming_profile"] == reviewed_profile
@@ -2868,7 +3026,8 @@ def check(binary, root, reference=None, suite="all"):
                                     json.dumps(requested.name), rows[0][9]]) + "\n", encoding="utf-8")
     custom = ["batch", custom_job, "--construction", "staged", "--batch-members", 2, *construction, "--quiet"]
     run(*custom, point="stage-run-committed", code=86)
-    partial = output / (requested.name + ".partial")
+    index, = output.glob(".xchplot2-work-*")
+    partial = inspection_path(index / requested.name / "group.partial")
     assert partial.is_file() and not requested.exists()
     # Earlier versions kept this same unfinished checkpoint under the final name.
     inode = partial.stat().st_ino
@@ -2890,7 +3049,14 @@ def check(binary, root, reference=None, suite="all"):
     grown = digest(paths[1]), paths[1].stat().st_ctime_ns
     for recovery in ((*plot, "--resume"), ("batch", job, "--resume", *construction, "--quiet")):
         paths[0].unlink()
-        run(*recovery)
+        repeated = run(*recovery)
+        if requested.exists():
+            # This earlier custom manifest intentionally wrote the same group.
+            # With the saved locator gone, the one matching file is still usable.
+            assert str(requested) in repeated.stdout.splitlines() and not paths[0].exists()
+            assert digest(requested) == before[paths[0]]
+            requested.rename(root / "completed custom group")
+            run(*recovery)
         assert header(paths[1])[3] == 4 and (digest(paths[1]), paths[1].stat().st_ctime_ns) == grown
         assert digest(paths[0]) == before[paths[0]] and job.read_bytes() == saved
     fresh = run(*plot)
@@ -3070,6 +3236,17 @@ def check(binary, root, reference=None, suite="all"):
     run("fill", fixed, "--resume", *fixed_options, "--quiet")
     recovered, = fixed.glob("*.gplot")
     assert header(recovered)[3] == 3
+    # A new basename or a child directory must not release a farm's
+    # published group for standalone mutation.
+    shelf = fixed / "selected shelf"
+    shelf.mkdir()
+    moved = shelf / "user-selected basename"
+    recovered.rename(moved)
+    held = digest(moved), moved.stat().st_mtime_ns
+    refused = run("grow", moved, "--max-members", 4, *construction, code=2)
+    assert "saved farming job" in refused.stderr and (digest(moved), moved.stat().st_mtime_ns) == held
+    moved.rename(recovered)
+    shelf.rmdir()
     owned = snapshot(fixed)
     refused = run("grow", recovered, "--max-members", 4, *construction, code=2)
     assert "saved farming job" in refused.stderr
@@ -3082,8 +3259,20 @@ def check(binary, root, reference=None, suite="all"):
         assert "saved farming job" in refused.stderr
     assert snapshot(fixed) == owned
     independent = Path(run("plot", "-k", 18, *keys, "-o", fixed, *ordinary).stdout.strip())
-    run("grow", independent, "--max-members", 2, *construction)
-    assert header(independent)[3] == 2
+    # A legacy-looking spelling alone does not make an independent file a
+    # farm publication. Its header and the saved assignments decide that.
+    renamed_independent = fixed / ("grow-group-" + "0" * 20 + "-" + "ef" * 32 + ".gplot")
+    independent.rename(renamed_independent)
+    sibling = renamed_independent.with_name(renamed_independent.name + ".partial")
+    sibling.write_bytes(b"operator notes")
+    try:
+        run("grow", renamed_independent, "--max-members", 2, *construction, point="publication-ready", code=86)
+        assert not renamed_independent.exists() and sibling.read_bytes() == b"operator notes"
+        run("grow", renamed_independent, "--max-members", 2, *construction)
+        assert header(renamed_independent)[3] == 2 and sibling.read_bytes() == b"operator notes"
+    finally:
+        sibling.unlink()
+    renamed_independent.rename(independent)
     run("status", fixed, "--json")
     run("fill", fixed, "--resume", *fixed_options, "--quiet")
     assert digest(recovered) == owned[recovered.name][-1]
@@ -3628,7 +3817,7 @@ def check(binary, root, reference=None, suite="all"):
             assert (snapshot(left), snapshot(right)) == mixed, "mixed layouts changed a completed job"
             private_record(right, "grow-farm.plan").rename(right / "grow-farm.plan")
             legacy_before = snapshot(left, observations=False), snapshot(right, observations=False)
-            assert set(run(*resume, right).stdout.splitlines()) == set(map(str, paths))
+            assert set(run(*resume, right, point="publication-hidden").stdout.splitlines()) == set(map(str, paths))
             assert (snapshot(left, observations=False), snapshot(right, observations=False)) == legacy_before, "legacy completed recovery moved or rewrote records"
             private_record(left, "grow-farm.plan").write_bytes((left / "grow-farm.plan").read_bytes())
             conflict = snapshot(left), snapshot(right)
@@ -3822,8 +4011,15 @@ def check_replot_changed_source(run, review, source, destination):
             unchanged = snapshot(source.parent)
             status = json.loads(run("status", "--from-plan", review, "--json", code=2).stdout)
             record = next(row for row in status["active_sources"] if Path(row["original_path"]) == source)
-            assert record["current_native_observation"] == "unavailable-or-changed" and record["issue"]
-            assert status["diagnosis"]["blocking"] and "leave the migration stopped" in status["next_safe_action"]
+            issue = record["issue"]
+            assert record["current_native_observation"] == "unavailable-or-changed" and str(source) in issue, record
+            diagnosis = status["diagnosis"]
+            assert not status["inspection_complete"] and diagnosis["status"] == "native-observation-blocked" and diagnosis["blocking"]
+            assert "private job records" in status["next_safe_action"] and diagnosis["next_safe_action"] == status["next_safe_action"]
+            if substituted:
+                assert "file identity and timestamps" in issue and "separate review of the remaining sources" in issue, issue
+            else:
+                assert record["claim_path"] in issue and "return the original file" in issue and "separate review of the remaining sources" in issue, issue
             assert record["durable_state"] == "active" and status["completed_retirements"] == before["completed_retirements"] == 0
             assert digest(parked) == original and snapshot(source.parent) == unchanged
             refused = run("fill", "--from-plan", review, "--compute", "off", code=2)
@@ -3832,7 +4028,8 @@ def check_replot_changed_source(run, review, source, destination):
             assert shlex.split(hint[len(prefix):]) == ["xchplot2", "status", "--from-plan", str(review), "--live"]
             assert "[fill] FAILED:" in refused.stderr
             if substituted:
-                assert "differs" in refused.stderr or "changed" in refused.stderr
+                assert str(source) in refused.stderr and "file identity and timestamps" in refused.stderr, refused.stderr
+                assert "separate review of the remaining sources" in refused.stderr, refused.stderr
             else:
                 assert "cannot open farm inventory source" in refused.stderr
             assert digest(parked) == original and {path: digest(path) for path in destination.glob("*.gplot")} == published
@@ -4510,6 +4707,32 @@ def check_replot(binary, root, reference=None):
     assert saved_bytes > 16 * 1024 * 1024, saved_bytes
     assert snapshot(large_root) == large_before, "large inventory serialization changed its source entries"
 
+    def published_output(review_file, reviewed, index=0, status=None):
+        # Only live status can name a sealed replacement. Check the result against the approved lane and extent.
+        if status is None:
+            status = json.loads(run("plan", "--status", "--from-plan", review_file, "--json").stdout)
+        if index < len(status["completed_outputs"]):
+            output = status["completed_outputs"][index]
+            name = output["path"]
+        else:
+            output = status["active_replacement"]
+            name = output["publication_path"]
+        assert output["batch"] == index and name and not output["issue"], (index, output)
+        path = Path(name)
+        lane = reviewed["batches"][index]
+        assert path.parent == Path(lane["destination"]) and header(path)[3] == lane["new_members"], path
+        return path
+
+    def verified_record_rows(path):
+        raw = path.read_bytes()
+        assert raw[-65:] == hashlib.sha256(raw[:-65]).hexdigest().encode() + b"\n"
+        return farming_plan_rows(raw[:-65])
+
+    def check_receipt_fingerprint(path, output, lane):
+        rows = verified_record_rows(path)
+        assert rows[0] == b"ordinary-group-replot-receipt-v5\n"
+        assert shlex.split(rows[-1].decode()) == [str(int(lane)), digest(output)]
+
     def private_replot_farm(path):
         return shlex.split(path.read_bytes()[:-65].decode("utf-8"))[8].encode("utf-8")
 
@@ -4523,14 +4746,15 @@ def check_replot(binary, root, reference=None):
                                b"ordinary-group-replot-journal-v3\n", b"ordinary-group-replot-journal-v4\n",
                                b"ordinary-group-replot-journal-v5\n", b"ordinary-group-replot-journal-v6\n",
                                b"ordinary-group-replot-journal-v7\n", b"ordinary-group-replot-journal-v8\n",
-                               b"ordinary-group-replot-journal-v9\n")
+                               b"ordinary-group-replot-journal-v9\n", b"ordinary-group-replot-journal-v10\n")
             if rows[0] in (b"ordinary-group-replot-journal-v1\n", b"ordinary-group-replot-journal-v2\n"):
                 return "stamp"
             identities = dict(zip(("verified_stage", "published", "ready"), rows[8:11]))
             identity = identities[phase]
         else:
             assert rows[0] in (b"ordinary-group-replot-receipt-v1\n", b"ordinary-group-replot-receipt-v2\n",
-                               b"ordinary-group-replot-receipt-v3\n", b"ordinary-group-replot-receipt-v4\n")
+                               b"ordinary-group-replot-receipt-v3\n", b"ordinary-group-replot-receipt-v4\n",
+                               b"ordinary-group-replot-receipt-v5\n")
             if rows[0] == b"ordinary-group-replot-receipt-v1\n":
                 return "stamp"
             identity = rows[3]
@@ -4855,13 +5079,21 @@ def check_replot(binary, root, reference=None):
     assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
     run(*queue_execute, point="replot-queue-admitted", code=86)
     admitted, = json.loads(run("status", queue_review, "--json", code=2).stdout)["queued_outputs"]
-    assert Path(admitted["path"]).parent == queue_dirs[1] and admitted["current_native_observation"] == "construction-reserved"
+    assert admitted["path"] is None and admitted["current_native_observation"] == "construction-reserved"
+    assert Path(queue_plan["batches"][admitted["batch"]]["destination"]) == queue_dirs[1]
     assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
     foreign.unlink()
     queue_dirs[0].rmdir()
     for point in ("replot-queue-verified", "replot-queue-publication-renamed", "replot-queue-published"):
         run(*queue_execute, point=point, code=86)
         assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
+        if point == "replot-queue-verified":
+            artifacts = replot_artifacts(queue_dirs[1], queue_plan["job_id"])
+            stage = artifacts / f"stage-{admitted['batch']}.building"
+            queued_rows = verified_record_rows(private_record(queue_dirs[1], "grow-replot.plan"))
+            assert queued_rows[0] == b"ordinary-group-replot-journal-v10\n"
+            assert shlex.split(queued_rows[-2].decode()) == [""]
+            assert shlex.split(queued_rows[-1].decode()) == [digest(stage)]
         if sync_probe and point == "replot-queue-publication-renamed":
             queued_file, = queue_dirs[1].glob("*.gplot")
             before = json.loads(run("status", queue_review, "--json", code=2).stdout)
@@ -4931,6 +5163,10 @@ def check_replot(binary, root, reference=None):
         run(*queue_execute, point=point, code=86)
         assert not queue_dirs[0].exists() and digest(parked / "legacy.plot") == source_hash
         assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
+        if point == "replot-independent-receipt-synced":
+            queued = next(item for item in queue_status()["queued_outputs"] if item["ready"])
+            lane_receipt = replot_artifacts(queue_dirs[1], queue_plan["job_id"]) / f"completion-{queued['batch']}"
+            check_receipt_fingerprint(lane_receipt, Path(queued["path"]), lane=True)
     with queue_log.open("a", encoding="utf-8") as output:
         process = subprocess.Popen(command(*queue_execute), stdout=output, stderr=output,
                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
@@ -5246,7 +5482,7 @@ def check_replot(binary, root, reference=None):
     assert review["verification_policy"]["mode"] == "strict" and review["batches"][0]["full_proof_required"]
     legacy_review = directory / "legacy strict migration.plan"
     legacy_rows = farming_plan_rows(review_file.read_bytes()[:-65])
-    assert legacy_rows[0] == b"ordinary-group-replot-review-v6\n" and legacy_rows.pop() == b"0\n"
+    assert legacy_rows[0] == b"ordinary-group-replot-review-v7\n" and legacy_rows.pop() == b"0\n"
     # Exercise the current reader against an original review that allowed the
     # historical publication name, including its interruption before receipt.
     legacy_rows[0] = b"ordinary-group-replot-review-v3\n"
@@ -5275,7 +5511,10 @@ def check_replot(binary, root, reference=None):
                                 "--compute-broker", "auto", "--json", code=2).stdout)
     assert "selected compute worker has no reviewed physical service reservation" in unreserved["infeasibility_reasons"]
     final = Path(legacy_metadata["batches"][0]["path"])
-    assert final.name != Path(review["batches"][0]["path"]).name
+    assignment, = review["batches"]
+    assert assignment["path"] is None and Path(assignment["destination"]) == farm
+    assert assignment["ordinal"] == 0 and assignment["new_members"] == 1
+    assert Path(legacy_metadata["batches"][0]["destination"]) == final.parent == farm
     assert final.suffix == ".gplot" and review["job_id"] in final.name
     assert SEED not in review_file.read_text(encoding="utf-8")
     # Compatible old records may contain trailing whitespace. A successor must
@@ -5392,11 +5631,17 @@ def check_replot(binary, root, reference=None):
         assert "migration-managed directory" in batched.stderr
         guarded_job = ordinary_job.read_text(encoding="utf-8").replace(json.dumps(str(farm), ensure_ascii=False),
                                                                      json.dumps(str(directory), ensure_ascii=False))
+        # A historical spelling outside the managed directory is available to an ordinary batch.
+        ordinary_hash = None
         for suffix in (".gplot", ".plot2"):
             orphan = (directory / final.name).with_suffix(suffix)
+            assert not orphan.exists()
             ordinary_job.write_text(guarded_job.replace("ordinary.gplot", orphan.name), encoding="utf-8")
-            batched = run("batch", ordinary_job, "--devices", "cpu", "--compute", "off", code=2)
-            assert "migration groups are immutable" in batched.stderr and not orphan.exists()
+            run("batch", ordinary_job, "--devices", "cpu", "--compute", "off")
+            produced = digest(orphan)
+            assert orphan.stat().st_size > 0 and (ordinary_hash is None or produced == ordinary_hash)
+            ordinary_hash = produced
+            orphan.unlink()
     rollover_reference = reference.with_name("pos2_pr118_grow") if reference else None
     if rollover_reference and rollover_reference.is_file():
         rolled = subprocess.run([str(rollover_reference), str(farm), "--resume", "-k", "18", *keys,
@@ -5543,6 +5788,10 @@ def check_replot(binary, root, reference=None):
     final.rename(legacy_final)
     old_inode = legacy_final.stat().st_ino
     final.write_bytes(b"occupied")
+    before_conflict = migration_snapshot()
+    observation = json.loads(run("plan", "--status", "--from-plan", review_file, "--json", code=2).stdout)
+    assert not observation["inspection_complete"] and "both migration publication names" in observation["active_replacement"]["issue"]
+    assert migration_snapshot() == before_conflict
     conflict = run(*execute, code=2)
     assert "both migration publication names" in conflict.stderr
     assert final.read_bytes() == b"occupied" and digest(legacy_final) == replacement_hash and digest(source) == source_hash
@@ -5700,30 +5949,45 @@ def check_replot(binary, root, reference=None):
     assert count == 1
     run("fill", farm, "--resume", "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet")
     assert digest(final) == replacement_hash and list(farm.glob("*.gplot")) == [final]
-    held = directory / "held migration replacement"
-    final.rename(held)
-    # Even the correct ordinary member ID cannot replace the migration's assigned name.
+    # Old receipts bind the original native stamp. A basename cannot recover
+    # a changed stamp without the whole-file fingerprint saved by newer reviews.
+    handoff_status = ["status", "--manifest", private_record(farm, "grow-farm.plan"), "--inspect"]
+    assert json.loads(run(*handoff_status, "--json").stdout)["inspection_complete"]
+    completed = json.loads(run("status", review_file, "--json").stdout)["completed_outputs"][0]
+    saved_stamp = completed["saved_replacement_stamp"]
     first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, meta))).hexdigest()
     foreign = farm / f"grow-group-{0:020d}-p{first}.gplot"
-    handoff_status = ["status", "--manifest", private_record(farm, "grow-farm.plan"), "--inspect"]
+    held = directory / "held migration replacement"
+    final.rename(held)
     try:
-        for renamed in (False, True):
-            if renamed:
-                held.rename(foreign)
+        for path in (None, foreign, final):
+            if path == foreign:
+                held.rename(path)
+            elif path == final:
+                foreign.rename(path)
             surviving = snapshot(farm)
-            check = json.loads(run(*handoff_status, "--json", code=2).stdout)
-            lane, = check["destinations"]
-            assert not check["inspection_complete"] and "migration replacement missing" in lane["reason"]
-            assert Path(lane["inspection_path"]) == (foreign if renamed else farm)
-            assert "migration replacement missing" in run(*handoff_status, code=2).stdout
-            for action in ("plan", "fill"):
-                refused = run(action, farm, "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet", code=2)
-                assert "migration replacement missing" in refused.stderr
-            assert snapshot(farm) == surviving and digest(foreign if renamed else held) == replacement_hash
+            reason = "migration replacement missing"
+            if path:
+                entries = json.loads(run("plan", "--inventory", farm, "--json").stdout)["plots"]
+                native, = [entry["identity"] for entry in entries if entry["relative_path"] == path.name]
+                assert all(native[key] == value for key, value in saved_stamp.items() if key not in ("ctime", "ctime_ns"))
+                reason = "older migration has no content fingerprint" if any(native[key] != saved_stamp[key] for key in ("ctime", "ctime_ns")) else ""
+            check = json.loads(run(*handoff_status, "--json", code=2 if reason else 0).stdout)
+            assert check["inspection_complete"] == (not reason)
+            if reason:
+                lane, = check["destinations"]
+                assert reason in lane["reason"] and (str(path) in lane["reason"] if path else Path(lane["inspection_path"]) == farm)
+                if path:
+                    assert "filesystem checkpoint" in lane["reason"] and "different destination" in lane["reason"]
+                assert reason in run(*handoff_status, code=2).stdout
+                for action in ("plan", "fill"):
+                    refused = run(action, farm, "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet", code=2)
+                    assert reason in refused.stderr, refused
+            assert snapshot(farm) == surviving and digest(path or held) == replacement_hash
             assert not source.exists()
     finally:
-        (foreign if foreign.exists() else held).rename(final)
-    assert json.loads(run(*handoff_status, "--json").stdout)["inspection_complete"]
+        if not final.exists():
+            (foreign if foreign.exists() else held).rename(final)
     if reference:
         fragments = directory / "reference fragments"
         fragments.mkdir()
@@ -5781,8 +6045,9 @@ def check_replot(binary, root, reference=None):
     assert [batch["full_proof_required"] for batch in chain_review["batches"]] == [False, True]
     assert tuple(snapshot(path) for path in [chain_old, *chain_destinations]) == chain_before
     assert [batch["source_count"] for batch in chain_review["batches"]] == [2, 0]
-    assert {Path(batch["path"]).parent for batch in chain_review["batches"]} == set(chain_destinations)
-    assert len({Path(batch["path"]).name for batch in chain_review["batches"]}) == len(chain_destinations)
+    assert {Path(batch["destination"]) for batch in chain_review["batches"]} == set(chain_destinations)
+    assert all(batch["path"] is None and batch["ordinal"] == 0 and batch["new_members"] > 0
+               for batch in chain_review["batches"])
     replicas = [private_record(Path(item["directory"]), "grow-replot.plan") for item in chain_review["space"]]
     run("fill", "--from-plan", chain_review_file, "--harvester", chain_profile_file, *chain_adapter, *chain_options, *keys,
         point=f"replot-journal-one-published:{len(replicas)}", code=86)
@@ -5805,9 +6070,10 @@ def check_replot(binary, root, reference=None):
     run("fill", "--from-plan", chain_first_file, "--harvester", chain_first_profile, *chain_adapter, *chain_options,
         point="replot-policy-activated", code=86)
     run("fill", "--from-plan", chain_first_file, *chain_options, point="replot-receipt-synced", code=86)
-    chain_outputs = [Path(batch["path"]) for batch in chain_review["batches"]]
-    receipt = replot_artifacts(chain_outputs[0].parent, chain_review["job_id"]) / "receipt-0"
-    receipt_bytes, prefix_hash = receipt.read_bytes(), digest(chain_outputs[0])
+    first_published = published_output(chain_first_file, chain_review)
+    receipt = replot_artifacts(first_published.parent, chain_review["job_id"]) / "receipt-0"
+    receipt_bytes, prefix_hash = receipt.read_bytes(), digest(first_published)
+    check_receipt_fingerprint(receipt, first_published, lane=False)
     # Receipt publication precedes prefix advancement. Here the next journal
     # update is exactly complete_replot_batch; stop after the controller and
     # every destination replica commit.
@@ -5819,8 +6085,9 @@ def check_replot(binary, root, reference=None):
     completed_output, = prefix["completed_outputs"]
     assert not completed_output["full_proof_validated"] and prefix["completed_full_proof_validated_groups"] == 0
     assert completed_output["current_native_observation"] == f"matching-saved-native-{saved_replacement_authority(receipt)}"
-    assert not list(chain_outputs[1].parent.glob(".xchplot2/replot-*/stage-*.building"))
-    assert receipt.read_bytes() == receipt_bytes and digest(chain_outputs[0]) == prefix_hash
+    next_destination = Path(chain_review["batches"][1]["destination"])
+    assert not list(next_destination.glob(".xchplot2/replot-*/stage-*.building"))
+    assert receipt.read_bytes() == receipt_bytes and digest(first_published) == prefix_hash
     assert all(body == private_farm for body in chain_private_farms()), "completed prefix changed private farm identity"
 
     chain_threads(3)
@@ -5858,16 +6125,17 @@ def check_replot(binary, root, reference=None):
         point="replot-journal-one-published", code=86)
     reconciled = json.loads(run("plan", "--status", "--from-plan", chain_second_file, "--json").stdout)
     assert not reconciled["replica_publication_pending"] and reconciled["active_policy_digest"] == chain_second["successor_digest"]
-    assert receipt.read_bytes() == receipt_bytes and digest(chain_outputs[0]) == prefix_hash
+    assert receipt.read_bytes() == receipt_bytes and digest(first_published) == prefix_hash
     assert all(body == private_farm for body in chain_private_farms()), "successor policy changed saved keys or fixed assignments"
     run("fill", "--from-plan", chain_second_file, "--harvester", chain_second_profile, *chain_adapter, *chain_options)
     chain_complete = json.loads(run("plan", "--status", "--from-plan", chain_second_file, "--json").stdout)
     assert [output["full_proof_validated"] for output in chain_complete["completed_outputs"]] == [False, True]
     assert chain_complete["completed_full_proof_validated_groups"] == 1
     assert not any(path.exists() for path in chain_sources)
-    assert receipt.read_bytes() == receipt_bytes and digest(chain_outputs[0]) == prefix_hash
+    assert receipt.read_bytes() == receipt_bytes and digest(first_published) == prefix_hash
     assert all(body == private_farm for body in chain_private_farms())
-    for output in chain_outputs:
+    for index in range(len(chain_review["batches"])):
+        output = published_output(chain_second_file, chain_review, index, chain_complete)
         proof = run("verify", output, "--full", "--trials", 100)
         found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
         assert found and int(found[1]) > 0
@@ -5955,7 +6223,7 @@ def check_replot(binary, root, reference=None):
         assert progressing["active_policy_digest"] == current["successor_digest"] and private_replot_farm(private_path) == partial_private_farm
         run("fill", "--from-plan", current_successor, *partial_options)
         assert not partial_source.exists() and private_replot_farm(private_path) == partial_private_farm
-        output = Path(partial_review["batches"][0]["path"])
+        output = published_output(current_successor, partial_review)
         proof = run("verify", output, "--full", "--trials", 100)
         found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
         assert found and int(found[1]) > 0
@@ -6013,23 +6281,180 @@ def check_replot(binary, root, reference=None):
     wrong_route.write_text(json.dumps(uncovered), encoding="utf-8")
     run("fill", routed_review, *keys, "--harvester", wrong_route, *external_options, code=2)
     assert snapshot(routed_farm) == before, "missing source route wrote before rejection"
+    donor = directory / "independent output"
+    donor.mkdir()
+    run("plot", "-k", 18, "-n", 1, "--group-members", 1, "-f", FARMER, "--pool-ph", POOL, "-S", "cd" * 32,
+        "-o", donor, "--devices", "cpu", "--compute", "off", "-M", ram)
+    unrelated_output, = donor.glob("*.gplot")
+    unrelated_hash = digest(unrelated_output)
     run("fill", routed_review, *keys, "--harvester", routed_file, *external_options,
+        point="replot-replacement-verified", code=86)
+    sealed = json.loads(run("status", routed_review, "--json").stdout)["active_replacement"]
+    stage, publication = Path(sealed["stage_path"]), Path(sealed["publication_path"])
+    assert stage.is_file() and not publication.exists() and publication.parent == routed_farm
+    journal = verified_record_rows(private_record(routed_farm, "grow-replot.plan"))
+    assert journal[0] == b"ordinary-group-replot-journal-v10\n"
+    assert shlex.split(journal[-1].decode()) == [digest(stage)] and digest(stage) != unrelated_hash
+    shutil.copy2(unrelated_output, publication)
+    collision = json.loads(run("status", routed_review, "--json", code=2).stdout)
+    assert "stage and publication both exist" in collision["active_replacement"]["issue"]
+    assert digest(publication) == unrelated_hash and digest(stage) != unrelated_hash and digest(routed_source) == source_hash
+    publication.unlink()
+    run("fill", routed_review, "--harvester", routed_file, *external_options,
         point="replot-replacement-published", code=86)
-    routed_final = Path(reviewed["batches"][0]["path"])
+    routed_final = published_output(routed_review, reviewed)
     routed_hash = digest(routed_final)
+    group_id, _, strength, members, collection, _ = header(routed_final)
+    prefix = f"gplot-{group_id}-s{strength:02d}-m{collection:03d}-x{members:05d}-"
+    assert re.fullmatch(re.escape(prefix) + r"\d{4}(?:-\d{2}){4}\.gplot", routed_final.name)
+    canonical_name = routed_final
+    routed_final = routed_final.rename(routed_farm / "operator kept this replacement")
+    assert published_output(routed_review, reviewed) == routed_final
+    # A second copy matches the entire header and bytes, but cannot choose which
+    # physical object is the one whose verified identity authorizes retirement.
+    duplicate = routed_farm / "duplicate copy.gplot"
+    shutil.copy2(routed_final, duplicate)
+    duplicated = json.loads(run("status", routed_review, "--json", code=2).stdout)
+    assert "multiple public groups match" in duplicated["active_replacement"]["issue"]
+    assert digest(duplicate) == digest(routed_final) == routed_hash and digest(routed_source) == source_hash
+    duplicate.unlink()
+    # Keep the size, header and exact mtime. Only the stored content fingerprint
+    # distinguishes this mutation from the authorized object's metadata change.
+    times = routed_final.stat()
+    with routed_final.open("r+b") as output:
+        output.seek(-1, os.SEEK_END)
+        tail = output.read(1)
+        output.seek(-1, os.SEEK_END)
+        output.write(bytes([tail[0] ^ 1]))
+    os.utime(routed_final, ns=(times.st_atime_ns, times.st_mtime_ns))
+    changed = json.loads(run("status", routed_review, "--json", code=2).stdout)
+    assert "replacement bytes have changed" in changed["active_replacement"]["issue"]
+    assert digest(routed_source) == source_hash and digest(routed_final) != routed_hash
+    with routed_final.open("r+b") as output:
+        output.seek(-1, os.SEEK_END)
+        output.write(tail)
+    os.utime(routed_final, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert published_output(routed_review, reviewed) == routed_final
+    # A different real group's bytes at the canonical name never satisfy the
+    # assignment. Keep it outside the emulated farmer's catalog during resume.
+    shutil.copy2(unrelated_output, canonical_name)
+    assert published_output(routed_review, reviewed) == routed_final
+    assert digest(canonical_name) == unrelated_hash and digest(routed_source) == source_hash
+    canonical_name.unlink()
+    registered = {"registered_replacements": [str(routed_final)]}
+    target_fixture.write_text(json.dumps({**json.loads(target_original), **registered}), encoding="utf-8")
     old_fixture = Path(route_specs[0]["root"]) / "fixture.json"
     original_fixture = old_fixture.read_bytes()
     try:
-        old_fixture.write_text(json.dumps({"roots": [str(routed_farm)], "version": "fixture-gh-v1"}), encoding="utf-8")
+        old_fixture.write_text(json.dumps({"roots": [str(routed_farm)], "version": "fixture-gh-v1", **registered}), encoding="utf-8")
         doubled = run("fill", routed_review, "--harvester", routed_file, *external_options, code=2)
         assert "outside the reviewed reader/catalog scope" in doubled.stdout + doubled.stderr
         assert routed_source.exists() and digest(routed_final) == routed_hash
     finally:
         old_fixture.write_bytes(original_fixture)
+    execute_routed = ["fill", routed_review, "--harvester", routed_file, *external_options]
+    run(*execute_routed, point="replot-replacement-ready", code=86)
+    ready = json.loads(run("status", routed_review, "--json").stdout)
+    assert ready["active_ready_history"] and ready["completed_retirements"] == 0 and digest(routed_source) == source_hash
+    restored = replot_artifacts(routed_farm, reviewed["job_id"]) / "restored-0"
+    assert not restored.exists()
+    prior_binding = None
+    for attempt in (1, 2):
+        retained = routed_final.rename(directory / f"retained verified object {attempt}")
+        routed_final = routed_farm / f"operator restored this copy {attempt}"
+        shutil.copy2(retained, routed_final)
+        times = retained.stat()
+        os.utime(routed_final, ns=(times.st_atime_ns, times.st_mtime_ns + attempt * 3_000_000_000))
+        assert not retained.samefile(routed_final) and digest(routed_final) == routed_hash
+        acknowledged = {**json.loads(target_original), "registered_replacements": [str(routed_final)]}
+        target_fixture.write_text(json.dumps(acknowledged), encoding="utf-8")
+        pending = json.loads(run("status", routed_review, "--json", code=2).stdout)
+        issue = pending["active_replacement"]["issue"]
+        assert pending["diagnosis"]["status"] == "restore-confirmation-pending" and pending["completed_retirements"] == 0
+        assert str(routed_final) in issue and "Resume fill" in issue
+        assert (b"".join(verified_record_rows(restored)) if restored.exists() else None) == prior_binding
+        if attempt == 1:
+            with routed_final.open("r+b") as output:
+                output.seek(-1, os.SEEK_END)
+                tail = output.read(1)
+                output.seek(-1, os.SEEK_END)
+                output.write(bytes([tail[0] ^ 1]))
+            refused = run(*execute_routed, code=2)
+            assert "replacement bytes have changed" in refused.stderr and str(routed_final) in refused.stderr, refused
+            assert not restored.exists() and digest(routed_source) == source_hash
+            with routed_final.open("r+b") as output:
+                output.seek(-1, os.SEEK_END)
+                output.write(tail)
+            for missing in ("harvester_unloaded", "farmer_unloaded"):
+                target_fixture.write_text(json.dumps({**acknowledged, missing: True}), encoding="utf-8")
+                wait_for_service(*execute_routed)
+                assert not restored.exists() and digest(routed_source) == source_hash
+            target_fixture.write_text(json.dumps(acknowledged), encoding="utf-8")
+        run(*execute_routed, point="replot-restored-binding-durable", code=86)
+        rows = verified_record_rows(restored)
+        assert rows[0] == b"ordinary-group-replot-restored-v1\n"
+        assert shlex.split(rows[1].decode()) == [ready["origin_review_digest"], reviewed["job_id"], "0", routed_hash]
+        stamp = list(map(int, rows[2].split()))
+        assert stamp[2] == routed_final.stat().st_size
+        if os.name != "nt":
+            assert stamp[1] == routed_final.stat().st_ino and restored.stat().st_mode & 0o777 == 0o600
+        body = b"".join(rows)
+        accepted = json.loads(run("status", routed_review, "--json").stdout)
+        assert accepted["active_replacement"]["current_native_observation"] == "matching-confirmed-restore"
+        assert body != prior_binding and published_output(routed_review, reviewed, status=accepted) == routed_final
+        assert digest(routed_source) == source_hash and digest(routed_final) == digest(retained) == routed_hash
+        if attempt == 1:
+            run(*execute_routed, point="replot-retirement-intent", code=86)
+            assert b"".join(verified_record_rows(restored)) == body and digest(routed_source) == source_hash
+        prior_binding = body
+    run(*execute_routed, point="replot-receipt-synced", code=86)
+    verified = replot_artifacts(routed_farm, reviewed["job_id"]) / "receipt-0"
+    check_receipt_fingerprint(verified, routed_final, lane=False)
     run("fill", routed_review, "--harvester", routed_file, *external_options)
-    routed_final = Path(reviewed["batches"][0]["path"])
+    assert published_output(routed_review, reviewed) == routed_final
     assert not routed_source.exists() and digest(routed_final) == replacement_hash
     assert private_record(routed_farm, "grow-farm.plan").is_file()
+    output_stamp = routed_final.stat()
+    ordinary = json.loads(run("status", routed_farm, "--inspect", "--json").stdout)
+    assert ordinary["inspection_complete"] and len(ordinary["destinations"]) == 1
+    run("fill", routed_farm, "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet")
+    assert os.path.samestat(output_stamp, routed_final.stat()) and digest(routed_final) == replacement_hash
+    assert not canonical_name.exists()
+    shelf = routed_farm / "operator archive"
+    shelf.mkdir()
+    ambiguous = shelf / "archive.gplot.partial"
+    routed_final.rename(ambiguous)
+    try:
+        reviewed_status = json.loads(run("status", routed_review, "--json", code=2).stdout)
+        completed, = reviewed_status["completed_outputs"]
+        saved = private_record(routed_farm, "grow-farm.plan")
+        ordinary_status = json.loads(run("status", "--manifest", saved, "--inspect", "--json", code=2).stdout)
+        lane, = ordinary_status["destinations"]
+        for reason in (completed["issue"], lane["reason"]):
+            assert str(ambiguous) in reason and "unused .gplot name" in reason and "original writer" in reason
+        assert digest(ambiguous) == replacement_hash and not ambiguous.with_suffix("").exists()
+    finally:
+        ambiguous.rename(routed_final)
+        shelf.rmdir()
+    if os.name == "posix" and os.geteuid() != 0:
+        denied = routed_farm / "temporarily unreadable replacement directory"
+        denied.mkdir()
+        held = denied / "operator group"
+        routed_final.rename(held)
+        denied.chmod(0)
+        try:
+            saved = private_record(routed_farm, "grow-farm.plan")
+            report = json.loads(run("status", "--manifest", saved, "--inspect", "--json", code=2).stdout)
+            lane, = report["destinations"]
+            assert not report["inspection_complete"] and "cannot establish" in lane["reason"]
+            assert str(denied) in lane["next_action"]
+            refused = run("fill", routed_farm, "--resume", "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet", code=2)
+            assert str(denied) in refused.stderr and not canonical_name.exists()
+        finally:
+            denied.chmod(0o700)
+            held.rename(routed_final)
+            denied.rmdir()
+        assert digest(routed_final) == replacement_hash
     print("PASS distinct source/target adapters, initialized RewardPuzzle v2 pooling, external positive credit and reviewed difficulty/protocol gates", flush=True)
 
     # Mutate only the old reader while this invocation constructs its real
@@ -6073,11 +6498,15 @@ def check_replot(binary, root, reference=None):
             assert (target / "source-mutated").read_text(encoding="utf-8") == change
             failure = (refused.stdout + refused.stderr).lower()
             if change == "replacement":
-                replacement = Path(planned["batches"][0]["path"])
-                assert replacement.with_suffix(".saved").is_file() and not list(guarded_farm.glob("*.gplot")), failure
-                assert f"expected regular file: {replacement}" in refused.stderr, failure
-                status = json.loads(run("plan", "--status", "--from-plan", guarded_review, "--json", code=2).stdout)
-                assert status["completed_retirements"] == 0, status
+                preserved, = guarded_farm.glob("*.saved")
+                replacement = preserved.with_suffix(".gplot")
+                saved_digest = digest(preserved)
+                assert planned["batches"][0]["path"] is None and not list(guarded_farm.glob("*.gplot")), failure
+                assert str(replacement) in refused.stderr or str(preserved) in refused.stderr, failure
+                assert any(text in failure for text in ("moved or changed while checking farming", "has not loaded",
+                                                        "cannot find the verified replacement", "expected regular file")), failure
+                status = json.loads(run("plan", "--status", "--from-plan", guarded_review, "--json").stdout)
+                assert status["completed_retirements"] == 0 and published_output(guarded_review, planned, status=status) == preserved
             else:
                 assert "reader" in failure or "scope" in failure, failure
             claims = list(guarded_farm.glob(".xchplot2-retire-*/source-*"))
@@ -6095,6 +6524,38 @@ def check_replot(binary, root, reference=None):
                     assert "manifest line 1: output directory is in the reserved .xchplot2 metadata or group workspace directories" in refusal.stderr, refusal.stderr
                     assert digest(claim) == guarded_hash and snapshot(claim.parent) == before, "raw batch changed a private retirement claim"
             assert not private_record(guarded_farm, "grow-farm.plan").exists()
+            if change == "replacement":
+                # Restart must check the new name with the live reader before releasing this specific source.
+                resume = ["fill", guarded_review, "--harvester", guarded_file, *options]
+                held_source = guarded_source if when == "published" else claims[0]
+                unregistered = run(*resume, code=2)
+                assert str(preserved) in unregistered.stderr and "unused .gplot name" in unregistered.stderr, unregistered
+                assert digest(held_source) == guarded_hash and digest(preserved) == saved_digest
+                settings["registered_replacements"] = [str(preserved)]
+                if when == "published":
+                    (target / "fixture.json").write_text(json.dumps({**settings, "farmer_unloaded": True}), encoding="utf-8")
+                    wait_for_service(*resume)
+                    assert digest(held_source) == guarded_hash and digest(preserved) == saved_digest
+                (target / "fixture.json").write_text(json.dumps(settings), encoding="utf-8")
+                partial = preserved.with_name(preserved.name + ".partial")
+                partial_bytes = b"unrelated operator file\n"
+                with partial.open("xb") as stream:
+                    stream.write(partial_bytes)
+                partial_stamp = partial.stat()
+                pending = json.loads(run("status", guarded_review, "--json").stdout)
+                assert pending["inspection_complete"] and pending["completed_retirements"] == 0
+                assert published_output(guarded_review, planned, status=pending) == preserved
+                assert partial.read_bytes() == partial_bytes and digest(held_source) == guarded_hash
+                run(*resume)
+                complete = json.loads(run("status", guarded_review, "--json").stdout)
+                assert complete["inspection_complete"] and complete["completed_retirements"] == 1
+                assert published_output(guarded_review, planned, status=complete) == preserved
+                assert not guarded_source.exists() and not list(guarded_farm.glob(".xchplot2-retire-*/source-*"))
+                assert digest(preserved) == saved_digest
+                proofs = run("verify", preserved, "--full", "--trials", 100)
+                assert re.search(r"[1-9]\d* full proofs validated", proofs.stdout + proofs.stderr)
+                assert os.path.samestat(partial_stamp, partial.stat()) and partial.read_bytes() == partial_bytes
+                partial.unlink()
             if when == "published" and change == "version":
                 old_fixture = Path(guarded_routes[0]["root"]) / "fixture.json"
                 restored_reader = json.loads(old_fixture.read_text(encoding="utf-8"))
@@ -6163,7 +6624,7 @@ def check_replot(binary, root, reference=None):
         (old_reader / "config" / "config.yaml").write_text(after, encoding="utf-8")
         (old_reader / "fixture.json").write_text(json.dumps({**old_settings, "roots": [str(destination)] if shared else []}), encoding="utf-8")
         run("fill", unload_review, "--harvester", unload_file, *options)
-        final_unload = Path(planned["batches"][0]["path"])
+        final_unload = published_output(unload_review, planned)
         assert not old_source.exists() and digest(final_unload) == replacement_hash and private_record(destination, "grow-farm.plan").is_file()
     print("PASS durable reviewed source-directory removal with distinct and shared target configurations", flush=True)
 
@@ -6209,10 +6670,10 @@ def check_replot(binary, root, reference=None):
                                       "--replot-verification", "strict", "--save-plan", resource_review, "--json").stdout)
     assert reviewed_resource["feasible"] and reviewed_resource["reclaim_before_bytes"] == resource_credit and snapshot(resource_farm) == before
     assert shutil.disk_usage(resource_farm).free > ram + 256 * mib, "resource-only fixture unexpectedly depends on disk pressure"
-    resource_final = Path(reviewed_resource["batches"][0]["path"])
+    assert reviewed_resource["batches"][0]["path"] is None
     run("fill", resource_review, "--harvester", resource_file, *resource_adapter, *options, *keys,
         point="replot-source-unlinked", code=86)
-    assert not resource_source.exists() and not resource_final.exists()
+    assert not resource_source.exists() and not list(resource_farm.glob("*.gplot"))
     assert not list(resource_farm.glob(".xchplot2/replot-*/stage-*.building")), "resource-only predelete followed construction instead of enabling it"
     unlinked = json.loads(run("plan", "--status", "--from-plan", resource_review, "--json").stdout)
     assert unlinked["active_sources"][0]["durable_state"] == "claimed"
@@ -6245,8 +6706,9 @@ def check_replot(binary, root, reference=None):
     run("fill", "--from-plan", resource_review, *options, code=2)
     assert snapshot(resource_farm) == before, "original review changed an activated unlink-before-retirement successor"
     run("fill", "--from-plan", unlinked_successor_file, *options)
-    assert digest(resource_final) == replacement_hash and private_record(resource_farm, "grow-farm.plan").is_file()
     complete = json.loads(run("plan", "--status", "--from-plan", unlinked_successor_file, "--json").stdout)
+    resource_final = published_output(unlinked_successor_file, reviewed_resource, status=complete)
+    assert digest(resource_final) == replacement_hash and private_record(resource_farm, "grow-farm.plan").is_file()
     assert complete["outstanding_predelete_bytes"] == 0 and complete["completed_receipt_chain_verified"]
     assert private_replot_farm(private_record(resource_farm, "grow-replot.plan")) == resource_private_farm
     resource_receipt = replot_artifacts(resource_final.parent, reviewed_resource["job_id"]) / "receipt-0"
@@ -6295,8 +6757,8 @@ def check_replot(binary, root, reference=None):
     assert not strict_without_grant["feasible"] and snapshot(structural_farm) == before
     run("fill", structural_review, "--harvester", structural_profile_file, *structural_adapter, *options, *keys,
         point="replot-source-unlinked", code=86)
-    structural_final = Path(planned["batches"][0]["path"])
-    assert not structural_source.exists() and not structural_final.exists()
+    assert planned["batches"][0]["path"] is None
+    assert not structural_source.exists() and not list(structural_farm.glob("*.gplot"))
     assert not list(replot_artifacts(structural_farm, planned["job_id"]).glob("stage-*.building"))
     debt_before = snapshot(structural_farm)
     debt_status = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
@@ -6307,7 +6769,7 @@ def check_replot(binary, root, reference=None):
     private_dir.rename(parked)
     try:
         refused = run("fill", structural_review, *options, code=2)
-        assert not structural_final.exists(), refused
+        assert not list(structural_farm.glob("*.gplot")), refused
         status = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json", code=2).stdout)
         assert status["journal_digest"] == debt_status["journal_digest"] and status["completed_retirements"] == 0
         assert status["outstanding_predelete_bytes"] == structural_credit
@@ -6322,6 +6784,7 @@ def check_replot(binary, root, reference=None):
     assert structural_complete["completed_receipt_chain_verified"] and structural_complete["outstanding_predelete_bytes"] == 0
     assert structural_complete["completed_full_proof_validated_groups"] == 0
     assert structural_complete["completed_outputs"][0]["full_proof_validated"] is False
+    structural_final = published_output(structural_review, planned, status=structural_complete)
     assert digest(structural_final) == replacement_hash and private_record(structural_farm, "grow-farm.plan").is_file()
     assert not (structural_farm / "grow-replot.plan").exists() and not (structural_farm / "grow-farm.plan").exists()
     print("PASS default structural migration without a proof grant, explicit predelete interruption/resume and truthful saved evidence", flush=True)
@@ -6344,7 +6807,7 @@ def check_replot(binary, root, reference=None):
                                 *og_adapter, *options, "--save-plan", og_review, "--json").stdout)
     run("fill", og_review, "--harvester", profile_file, *og_adapter, *options,
         "-f", FARMER, "--pool-pk", FARMER, "-S", SEED)
-    og_final = Path(reviewed_og["batches"][0]["path"])
+    og_final = published_output(og_review, reviewed_og)
     assert not og_source.exists() and len(header(og_final)[5]) == 256
     proof = run("verify", og_final, "--full", "--trials", 100)
     found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
@@ -6502,7 +6965,7 @@ def check_replot(binary, root, reference=None):
     # nor any compute flags, even though enrollment is outside the default path.
     run(*resume_compute, "--devices", cpu_node, point="replot-replacement-verified", code=86)
     run(*resume_compute)
-    compute_final = Path(reviewed_compute["batches"][0]["path"])
+    compute_final = published_output(compute_review, reviewed_compute)
     assert not compute_source.exists() and header(compute_final)[3] == 2
     proof = run("verify", compute_final, "--full", "--trials", 100)
     found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
@@ -6651,9 +7114,9 @@ def check_compute(binary, root):
             log = process.finish()
             report = json.loads(log.splitlines()[-1])
             assert report["members"] == report["generated_members"] == report["pool_packed_members"] == 3
-            paths = sorted(target.rglob("*.gplot"))
+            paths = list(target.rglob("*.gplot"))
             assert len(paths) == 3
-            hashes.append([digest(path) for path in paths])
+            hashes.append({header(path)[0]: digest(path) for path in paths})
             writes, publications, receives = (intervals(log, phase) for phase in ("fresh_payload", "publish", "ram_successor_receive"))
             assert len(writes) == len(publications) == 3
             assert all(writes[i][1] <= publications[i][0] <= publications[i][1] <= writes[i + 1][0] for i in range(2))
@@ -6693,7 +7156,8 @@ def check_compute(binary, root):
             assert len(writes[-1]) == len(publications[-1]) == 3
             assert all(writes[-1][i][1] <= publications[-1][i][0] <= publications[-1][i][1] <= writes[-1][i + 1][0]
                        for i in range(2))
-            outputs, ordinary = sorted(peer.glob("*.gplot")), sorted(reference_peer.glob("*.gplot"))
+            outputs = sorted(peer.glob("*.gplot"), key=lambda path: header(path)[0])
+            ordinary = sorted(reference_peer.glob("*.gplot"), key=lambda path: header(path)[0])
             assert len(outputs) == len(ordinary) == 3
             for path, reference_path in zip(outputs, ordinary):
                 assert digest(path) == digest(reference_path)

@@ -3,9 +3,11 @@
 
 import argparse
 import fcntl
+from functools import cache
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import struct
@@ -42,18 +44,32 @@ def report(result):
     return json.loads(result.stdout.splitlines()[-1])
 
 
-def outputs(directory):
-    return sorted(directory.glob("grow-group-*.gplot"))
+@cache
+def expected_group(reference, ordinal):
+    subseed = hashlib.sha256(bytes.fromhex(SEED) + ordinal.to_bytes(8, "little")).hexdigest()
+    rows = run([reference, "prepare", 18, 2, 7, 1], input=f"{subseed} {FARMER} {POOL}\n").stdout.splitlines()
+    return tuple(rows[0].split()), rows[1]
+
+
+def outputs(args, directory):
+    files = list(directory.glob("*.gplot"))
+    # The normal prefix and the missing-interior control can differ by one
+    # ordinal. Read the actual identities before assigning their test order.
+    order = {expected_group(args.reference, i)[0][0]: i for i in range(len(files) + 1)}
+    def ordinal(path):
+        with path.open("rb") as file:
+            return order[HEADER.unpack(file.read(HEADER.size))[2].hex()]
+    return sorted(files, key=ordinal)
 
 
 def snapshot(directory):
     return {path.name: (digest(path), path.stat().st_size, path.stat().st_mtime_ns,
-                        path.stat().st_ino) for path in outputs(directory)}
+                        path.stat().st_ino) for path in directory.glob("*.gplot")}
 
 
 def clone(source, target):
     target.mkdir(mode=0o700)
-    for path in outputs(source):
+    for path in source.glob("*.gplot"):
         # Reflinks would exercise the shared-extent guard rather than rollover.
         copy = target / path.name
         with path.open("rb") as old, copy.open("xb") as new:
@@ -67,7 +83,7 @@ def clone(source, target):
 def check_memberships(args, directory, historical=False):
     counts = []
     ids = []
-    for ordinal, path in enumerate(outputs(directory)):
+    for ordinal, path in enumerate(outputs(args, directory)):
         with path.open("rb") as file:
             magic, version, group, k, strength, count, meta, index, memo_size = HEADER.unpack(
                 file.read(HEADER.size))
@@ -76,18 +92,28 @@ def check_memberships(args, directory, historical=False):
         assert 0 < count <= 2 and HEADER.size + memo_size < index < path.stat().st_size
         # Match the production C ABI's documented base_seed || idx_le_u64
         # derivation, then ask its existing group tool for the identity.
-        subseed = hashlib.sha256(bytes.fromhex(SEED) + ordinal.to_bytes(8, "little")).hexdigest()
-        expected = run([args.reference, "prepare", 18, 2, 7, count],
-                       input=f"{subseed} {FARMER} {POOL}\n").stdout.splitlines()
-        assert [group.hex(), memo.hex()] == expected[0].split(), "rollover identity differs from key derivation"
-        assert path.name == f"grow-group-{ordinal:020d}-p{expected[1]}.gplot" or (
-            historical and path.name == f"grow-group-{ordinal:020d}.gplot"), path
+        expected, first = expected_group(args.reference, ordinal)
+        assert (group.hex(), memo.hex()) == expected, "rollover identity differs from key derivation"
+        cni = rf"gplot-{group.hex()}-s02-m007-x{count:05d}-\d{{4}}-\d{{2}}-\d{{2}}-\d{{2}}-\d{{2}}\.gplot"
+        assert re.fullmatch(cni, path.name) or (historical and path.name in (
+            f"grow-group-{ordinal:020d}.gplot", f"grow-group-{ordinal:020d}-p{first}.gplot")), path
         assert path.stat().st_mode & 0o777 == 0o600
         assert path.stat().st_nlink == 1
         ids.append(group)
         counts.append(count)
     assert len(set(ids)) == len(ids), "rollover duplicated a group identity"
-    assert set(directory.iterdir()) == set(outputs(directory)), "rollover created external state"
+    metadata = directory / ".xchplot2"
+    expected = {*outputs(args, directory), metadata}
+    index = directory / f".xchplot2-work-{os.geteuid()}"
+    if index.is_dir():
+        assert not any(index.iterdir()), "completed rollover still has a pending filename claim"
+        expected.add(index)
+    assert set(directory.iterdir()) == expected
+    extent = metadata / "grow-rollover.extent"
+    assert extent.is_file() and extent.stat().st_mode & 0o777 == 0o600
+    record = extent.read_bytes()
+    assert hashlib.sha256(record[:-65]).hexdigest().encode() == record[-65:-1]
+    assert SEED.encode() not in record
     return counts
 
 
@@ -173,7 +199,7 @@ def check_pending_pairs(args, root):
     reference = root / "reference"
     reference.mkdir(mode=0o700)
     run([*common, reference, "--max-total-members", 4, "--construction", "incremental"])
-    expected = [digest(path) for path in outputs(reference)]
+    expected = [digest(path) for path in outputs(args, reference)]
     checked = []
     for case, next_point, acknowledged in (
             ("partial", "external-run-after-checkpoint", 1),
@@ -186,7 +212,7 @@ def check_pending_pairs(args, root):
         assert result["peak_modeled_bytes"] <= args.max_ram, result
         assert result["accounted_file_bytes"] <= result["capacity_bytes"], result
         assert check_memberships(args, directory, historical=True) == [2, 2]
-        assert [digest(path) for path in outputs(directory)] == expected
+        assert [digest(path) for path in outputs(args, directory)] == expected
         checked.append(case + " adjacent durable successor resumes after full pending prefix")
     for case, options in (
             ("incomplete-prior", {"members": 1}),
@@ -225,7 +251,7 @@ def check(args, root):
     resumed = report(run([*common, main, "--max-total-members", 5, "--resume"]))
     bounded(resumed)
     assert memberships(main) == [2, 2, 1]
-    assert snapshot(main)[outputs(main)[0].name] == preserved[outputs(main)[0].name]
+    assert snapshot(main)[outputs(args, main)[0].name] == preserved[outputs(args, main)[0].name]
     before = snapshot(main)
     repeat = report(run([*common, main, "--max-total-members", 5, "--resume"]))
     bounded(repeat)
@@ -242,7 +268,7 @@ def check(args, root):
     # and direct assembler, then exercise the unmodified reader with full proofs.
     references = root / "references"
     references.mkdir(mode=0o700)
-    for ordinal, path in enumerate(outputs(main)):
+    for ordinal, path in enumerate(outputs(args, main)):
         count, sha256 = check_canonical(args, path, references / str(ordinal))
         results["parity"].append({"group": ordinal, "members": count, "sha256": sha256})
     print("PASS rollover key derivation, byte parity and full proofs", flush=True)
@@ -250,7 +276,7 @@ def check(args, root):
     # Exact aggregate capacity cannot admit another member and must preserve
     # already completed output, including a partial final file.
     limited = clone(main, root / "capacity")
-    cap = sum(max(p.stat().st_size, p.stat().st_blocks * 512) for p in outputs(limited))
+    cap = sum(max(p.stat().st_size, p.stat().st_blocks * 512) for p in outputs(args, limited))
     before = snapshot(limited)
     stopped = report(run([*common, limited, "--resume", "--max-total-members", 6,
                           "--capacity-bytes", cap]))
@@ -278,16 +304,63 @@ def check(args, root):
     results["rejections"].extend(["wrong identity", "RAM", "member limit", "occupied output", "directory lock"])
 
     hole = clone(main, root / "hole")
-    outputs(hole)[1].unlink()
+    outputs(args, hole)[1].unlink()
     before = snapshot(hole)
     run([*common, hole, "--resume", "--max-total-members", 6], 1)
     assert snapshot(hole) == before
     results["rejections"].append("missing group ordinal")
 
+    # The last known assignment stays reserved even if no later file survives
+    # to expose the gap. Its original can be restored under any public name.
+    last = outputs(args, main)[-1]
+    held = root / "temporarily unavailable group"
+    last.rename(held)
+    try:
+        denied = run([*common, main, "--resume", "--max-total-members", 6], 1)
+        assert "previously published rollover group is missing" in denied.stderr and not last.exists()
+    finally:
+        held.rename(last)
+    # A legacy checkpoint's embedded member ID identifies the group, but the
+    # claimed ordinal must also agree with the key-derived saved assignment.
+    _, first_member = expected_group(args.reference, 2)
+    wrong_slot = main / f"grow-group-{17:020d}-p{first_member}.gplot.partial"
+    last.rename(wrong_slot)
+    try:
+        intact = digest(wrong_slot)
+        refused = run([*common, main, "--resume", "--max-total-members", 6], 1)
+        assert str(wrong_slot) in refused.stderr and "different ordinal" in refused.stderr
+        assert digest(wrong_slot) == intact and not wrong_slot.with_suffix("").exists()
+    finally:
+        wrong_slot.rename(last)
+    for i, label in enumerate((f"grow-group-{17:020d}-p{'00' * 32}.gplot",
+                               last.name.split("-x")[0] + "-x00001-2010-02-03-04-05.gplot")):
+        renamed_dir = clone(main, root / f"renamed rollover {i}")
+        previous = outputs(args, renamed_dir)[-1]
+        renamed = renamed_dir / label
+        previous.rename(renamed)
+        interrupted = [*common, renamed_dir, "--resume", "--max-total-members", 6]
+        run(interrupted, 86, "publication-ready")
+        recovered = report(run(interrupted))
+        assert recovered["members"] == 6 and recovered["generated_members"] == 0 and not previous.exists()
+        assert check_canonical(args, renamed, references / f"renamed-last-{i}")[0] == 2
+
+    # An older directory can be reconstructed from a finite key range even
+    # when all surviving names are arbitrary. A lone high ordinal establishes
+    # neither absence of the earlier assignments nor permission to replace them.
+    sparse = root / "legacy unresolved range"
+    sparse.mkdir(mode=0o700)
+    survivor = sparse / "operator label"
+    shutil.copyfile(last, survivor)
+    before = digest(survivor)
+    assert "--max-groups" in run([*common, sparse, "--resume"], 1).stderr
+    assert "sequence has a hole" in run([*common, sparse, "--resume", "--max-groups", 3], 1).stderr
+    assert set(sparse.iterdir()) == {survivor} and digest(survivor) == before
+    results["recovery"].extend(["saved terminal assignment stays reserved", "renamed partial resumes", "legacy finite-range recovery"])
+
     linked = clone(main, root / "symlink")
-    first_path = outputs(linked)[0]
+    first_path = outputs(args, linked)[0]
     first_path.unlink()
-    first_path.symlink_to(outputs(main)[0])
+    first_path.symlink_to(outputs(args, main)[0])
     before = snapshot(main)
     run([*common, linked, "--resume", "--max-total-members", 6], 1)
     assert first_path.is_symlink() and snapshot(main) == before
@@ -300,7 +373,7 @@ def check(args, root):
     bounded(limited_groups)
     assert limited_groups["groups"] == 1 and limited_groups["members"] == 2
     assert memberships(group_limit) == [2]
-    completed = outputs(group_limit)[0]
+    completed = outputs(args, group_limit)[0]
     before = digest(completed), completed.stat().st_mtime_ns
     pending_command = [*common, group_limit, "--resume", "--max-groups", 2,
                        "--max-total-members", 4]
@@ -310,26 +383,27 @@ def check(args, root):
     bounded(resumed_group)
     assert memberships(group_limit) == [2, 2]
     assert (digest(completed), completed.stat().st_mtime_ns) == before
-    assert all(digest(left) == digest(right) for left, right in zip(outputs(group_limit), outputs(main)))
+    assert all(digest(left) == digest(right) for left, right in zip(outputs(args, group_limit), outputs(args, main)))
     results["recovery"].append("pending later group resumes after file limit is raised")
 
     interrupted = root / "interrupted"
     interrupted.mkdir(mode=0o700)
     command = [*common, interrupted, "--max-groups", 2, "--max-total-members", 4]
-    run(command, 86, "published:2")
-    completed = outputs(interrupted)[0]
+    run(command, 86, "publication-ready:2")
+    completed = outputs(args, interrupted)[0]
     before = digest(completed), completed.stat().st_mtime_ns
     recovered = report(run([*command, "--resume"]))
     bounded(recovered)
     assert memberships(interrupted) == [2, 2]
     assert (digest(completed), completed.stat().st_mtime_ns) == before
-    assert all(digest(left) == digest(right) for left, right in zip(outputs(interrupted), outputs(main)))
+    assert all(digest(left) == digest(right) for left, right in zip(outputs(args, interrupted), outputs(args, main)))
     results["recovery"].append("interruption during later group publication")
 
     # Finishing an already encoded payload must not initialize a producer.
     finalizing = root / "payload-complete"
     finalizing.mkdir(mode=0o700)
-    command = [*common, finalizing, "--max-groups", 1, "--max-total-members", 2]
+    command = [*common, finalizing, "--max-groups", 1, "--max-total-members", 2,
+               "--construction", "incremental"]
     run(command, 86, "payload")
     finalized = report(run([*command, "--resume", "--backend", "gpu",
                             "--device", 2147483647]))
@@ -337,7 +411,7 @@ def check(args, root):
     assert finalized["mode"] == "idle" and finalized["generated_members"] == 0, finalized
     assert finalized["encode_chunks"] == 0, finalized
     assert memberships(finalizing) == [2]
-    assert digest(outputs(finalizing)[0]) == digest(outputs(main)[0])
+    assert digest(outputs(args, finalizing)[0]) == digest(outputs(args, main)[0])
     results["recovery"].append("payload-complete recovery needs no GPU")
     results["recovery"].extend(check_pending_pairs(args, root / "pending-pairs"))
     print("PASS rollover limits, rejection preservation and interrupted resume", flush=True)
@@ -362,10 +436,10 @@ def check_mode(args, root, mode):
     assert complete["staged_batches"] > 0 and complete["staging_fallbacks"] == 0, complete
     assert complete["member_storage"] == storage and complete["construction_requested"] == construction, complete
     assert check_memberships(args, main) == [2, 2]
-    expected = {path.name: digest(path) for path in outputs(main)}
+    expected = [digest(path) for path in outputs(args, main)]
     references = root / "references"
     references.mkdir(mode=0o700)
-    for ordinal, path in enumerate(outputs(main)):
+    for ordinal, path in enumerate(outputs(args, main)):
         count, sha256 = check_canonical(args, path, references / str(ordinal))
         results["parity"].append({"group": ordinal, "members": count, "sha256": sha256})
 
@@ -374,7 +448,7 @@ def check_mode(args, root, mode):
     # publication must still run, without creating or regenerating any member.
     prior = root / "prior"
     clone(main, prior)
-    outputs(prior)[1].unlink()
+    outputs(args, prior)[1].unlink()
     points = [("stage-run-flushed:2", 1), ("stage-run-committed:2", 0),
               ("stage-pack-committed", 0), ("stage-compact-partial", 0),
               ("stage-final-header-partial", 0), ("stage-retired", 0),
@@ -389,7 +463,7 @@ def check_mode(args, root, mode):
         preserved = snapshot(directory)
         command = [*common, directory, "--resume", "--max-total-members", 4]
         run(command, 86, point)
-        assert snapshot(directory)[outputs(directory)[0].name] == preserved[outputs(directory)[0].name]
+        assert snapshot(directory)[outputs(args, directory)[0].name] == preserved[outputs(args, directory)[0].name]
         resume = [*command, "--construction", "incremental"]
         if not generated:
             resume += ["--backend", "gpu", "--device", 2147483647]
@@ -399,8 +473,8 @@ def check_mode(args, root, mode):
         if not generated:
             assert recovered["mode"] == "idle", recovered
         assert check_memberships(args, directory) == [2, 2]
-        assert snapshot(directory)[outputs(directory)[0].name] == preserved[outputs(directory)[0].name]
-        assert {path.name: digest(path) for path in outputs(directory)} == expected, point
+        assert snapshot(directory)[outputs(args, directory)[0].name] == preserved[outputs(args, directory)[0].name]
+        assert [digest(path) for path in outputs(args, directory)] == expected, point
         before = snapshot(directory)
         repeated = report(run(resume))
         assert repeated["generated_members"] == 0 and snapshot(directory) == before, repeated
@@ -412,7 +486,7 @@ def check_mode(args, root, mode):
     report(run([*common, partial, "--resume", "--max-total-members", 3,
                 "--construction", "incremental"]))
     preserved = snapshot(partial)
-    cap = sum(max(path.stat().st_size, path.stat().st_blocks * 512) for path in outputs(main)) + 1048576
+    cap = sum(max(path.stat().st_size, path.stat().st_blocks * 512) for path in outputs(args, main)) + 1048576
     fallback = report(run([*common, partial, "--resume", "--max-total-members", 4,
                            "--capacity-bytes", cap]))
     check_bounded(args, fallback)
@@ -426,10 +500,10 @@ def check_mode(args, root, mode):
         assert restored["members"] == 4, restored
         results["recovery"].append("merged aggregate capacity preserves prefix; larger cap extends it")
     assert check_memberships(args, partial) == [2, 2]
-    assert snapshot(partial)[outputs(partial)[0].name] == preserved[outputs(partial)[0].name]
-    assert {path.name: digest(path) for path in outputs(partial)} == expected
+    assert snapshot(partial)[outputs(args, partial)[0].name] == preserved[outputs(args, partial)[0].name]
+    assert [digest(path) for path in outputs(args, partial)] == expected
 
-    cap = sum(max(path.stat().st_size, path.stat().st_blocks * 512) for path in outputs(partial))
+    cap = sum(max(path.stat().st_size, path.stat().st_blocks * 512) for path in outputs(args, partial))
     before = snapshot(partial)
     stopped = report(run([*common, partial, "--resume", "--max-total-members", 5,
                           "--capacity-bytes", cap]))
