@@ -594,9 +594,9 @@ def check_publication_paths(binary, out, row, common):
     manifest = work / ("m" * 250)
     batch = [binary, "batch", str(manifest), *common]
 
-    def write_rows(fmt, outputs):
+    def write_rows(fmt, outputs, members=1):
         form = row.replace("gplot-v2", fmt)
-        tail = " 1" if fmt == "gplot-v2-grouped" else ""
+        tail = f" {members}" if fmt == "gplot-v2-grouped" else ""
         manifest.write_text("".join(f"{form} {json.dumps(str(p.parent), ensure_ascii=False)} "
                                     f"{json.dumps(p.name, ensure_ascii=False)}{tail}\n" for p in outputs), encoding="utf-8")
 
@@ -631,7 +631,7 @@ def check_publication_paths(binary, out, row, common):
     workers = grouped_batch.index("--cpu-workers")
     del grouped_batch[workers:workers + 2]
     first, long_ascii = work / "first.gplot", work / ("g" * 244 + ".gplot")
-    write_rows(group, [first, long_ascii])
+    write_rows(group, [first, long_ascii], members=2)
     subprocess.run(grouped_batch, check=True, capture_output=True, timeout=90)
     assert first.read_bytes() == long_ascii.read_bytes()
     expected = hashlib.sha256(first.read_bytes()).digest()
@@ -639,13 +639,49 @@ def check_publication_paths(binary, out, row, common):
     subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=60)
     assert stamps == [p.stat().st_mtime_ns for p in (first, long_ascii)]
     first.unlink()
-    long_ascii.unlink()
+    subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=90)
+    assert hashlib.sha256(first.read_bytes()).digest() == expected and long_ascii.stat().st_mtime_ns == stamps[1]
+    first.unlink()
+
+    nested = work / "renamed plots"
+    nested.mkdir()
+    renamed = long_ascii.rename(nested / "operator label")
+    write_rows(group, [long_ascii], members=2)
+    subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=60)
+    assert not long_ascii.exists() and renamed.stat().st_mtime_ns == stamps[1]
+    reserved = work / "grow-farm.notes"
+    write_rows(group, [reserved], members=2)
+    protected = subprocess.run([*grouped_batch, "--resume"], capture_output=True, timeout=60)
+    assert protected.returncode == 2 and b"reserved for farming job recovery" in protected.stderr and not reserved.exists()
+
+    # This manual manifest requests both a farmable group and its raw member.
+    # Only the farmable row can follow the completed group's new locator.
+    raw = work / "assembly input"
+    write_rows("gplot-v2", [first])
+    farmable = manifest.read_text(encoding="utf-8")
+    write_rows("raw-v2", [raw])
+    mixed = farmable + manifest.read_text(encoding="utf-8")
+    manifest.write_text(mixed, encoding="utf-8")
+    subprocess.run([*batch, "--resume"], check=True, capture_output=True, timeout=90)
+    raw_bytes = raw.read_bytes()
+    assert raw_bytes.startswith(b"pos2") and not first.exists() and hashlib.sha256(renamed.read_bytes()).digest() == expected
+    moved_raw = raw.rename(nested / "spare assembly input")
+    subprocess.run([*batch, "--resume"], check=True, capture_output=True, timeout=90)
+    assert raw.read_bytes() == moved_raw.read_bytes() == raw_bytes and not first.exists()
+    # Reject a collision in the original rows even though the first group
+    # could otherwise be located elsewhere.
+    manifest.write_text(mixed.replace(f'"{raw.name}"', f'"{first.name}.partial"'), encoding="utf-8")
+    conflict = subprocess.run([*batch, "--resume"], capture_output=True, timeout=60)
+    assert conflict.returncode == 2 and not first.exists() and not first.with_name(first.name + ".partial").exists()
+    assert renamed.stat().st_mtime_ns == stamps[1] and raw.read_bytes() == raw_bytes
+    raw.unlink()
+    shutil.rmtree(nested)
 
     limit = 255 if os.name == "nt" else os.pathconf(work, "PC_NAME_MAX")
     unit = 1 if os.name == "nt" else len("é".encode())
     count, extra = divmod(limit - len(".gplot"), unit)
     target = work / ("é" * count + "x" * extra + ".gplot")
-    write_rows(group, [target])
+    write_rows(group, [target], members=2)
     stopped = subprocess.run(grouped_batch, capture_output=True, timeout=90,
                              env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="publication-ready"))
     assert stopped.returncode == 86 and not target.exists(), stopped
@@ -663,7 +699,7 @@ def check_publication_paths(binary, out, row, common):
         write_rows(fmt, [target.with_name(target.name.upper()) if os.name == "nt" else target])
         refused = subprocess.run(batch, capture_output=True, timeout=90)
         assert refused.returncode == 3 and b"Group construction is pending" in refused.stderr, refused
-    write_rows(group, [target])
+    write_rows(group, [target], members=2)
     subprocess.run([*grouped_batch, "--resume"], check=True, capture_output=True, timeout=90)
     assert output_entries(work) == {manifest, private, target} and not checkpoint.parent.exists()
     assert (target.stat().st_ino, target.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)

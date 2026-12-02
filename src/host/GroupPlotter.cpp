@@ -28520,9 +28520,26 @@ void pos2gpu::check_group_output_path(std::filesystem::path const& path)
 // its saved keys and parameters can supply a different public locator.
 void pos2gpu::locate_saved_plot_outputs(std::vector<BatchEntry>& entries, BatchOptions const& options)
 {
-    if (!options.skip_existing) return;
+    if (!options.skip_existing || entries.empty()) return;
+    // Raw rows describe indexed assembly inputs. Multiple farmable rows with
+    // the same identity explicitly request separate copies at their own paths.
     std::map<fs::path, std::vector<BatchEntry*>> directories;
-    for (auto& entry : entries) directories[file_io::native_path(entry.out_dir)].push_back(&entry);
+    {
+        std::vector<BatchEntry*> groups;
+        groups.reserve(entries.size());
+        for (auto& entry : entries) if (!entry.raw) groups.push_back(&entry);
+        auto const identity = [](BatchEntry const* row) {
+            return std::tie(row->group_id, row->collection, row->k, row->strength, row->memo);
+        };
+        std::sort(groups.begin(), groups.end(), [&](auto a, auto b) { return identity(a) < identity(b); });
+        for (size_t first = 0; first < groups.size();) {
+            auto* entry = groups[first];
+            auto end = first + 1;
+            while (end < groups.size() && identity(groups[end]) == identity(entry)) ++end;
+            if (end == first + 1) directories[file_io::native_path(entry->out_dir)].push_back(entry);
+            first = end;
+        }
+    }
     auto const budget = options.has_max_host_ram && options.max_host_ram
         ? options.max_host_ram : group_grow::profile_detail::available_memory();
     for (auto& [directory, rows] : directories) {
@@ -28548,6 +28565,9 @@ void pos2gpu::locate_saved_plot_outputs(std::vector<BatchEntry>& entries, BatchO
                     file_io::path_text(index->unreadable()) + " is unreadable; restore read access and retry");
                 continue;
             }
+            // The alternate locator does not release the original assignment's
+            // farm, migration or private-workspace protection.
+            group_grow::require_unmanaged_group_output(path, entry);
             auto const found = file_io::path_text(match->path);
             file_io::Stat observed{};
             require(match->members >= entry->group_members && plot_file_matches(found, *entry, &observed) &&

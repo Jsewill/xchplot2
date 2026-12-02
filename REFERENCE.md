@@ -315,6 +315,17 @@ rows start at index zero; `batch` selects grouped construction for that format.
 Use a separate manifest for grouped rows when also plotting ordinary
 single-member or raw rows. A manifest can use different supported k-sizes
 and strengths.
+
+On a fresh `batch`, each row writes its requested filename. With
+`--resume`, a unique farmable group can be located under another name
+on the same destination, including in a subdirectory. The reader checks the
+group ID, collection, k, strength, memo and file structure and verifies the
+group contains at least the requested number of members.
+This applies to both generated and handwritten manifests. If several rows
+request the same group identity, their distinct filenames select the intended
+copies. Raw assembly members resume at their requested paths, where the
+writer also checks the member index.
+
 The Chia PoS 2.0 network uses k=28.
 Legacy manifests with a testnet boolean and per-plot ID are rejected.
 Memo and path fields accept double quotes, with backslash escapes
@@ -1042,10 +1053,10 @@ count, and a restart can reload the same prover from disk.
 
 For a completed group, stop the writer before giving the file a previously
 unused `.gplot` name in the same destination. Then run
-`chia rpc harvester refresh_plots`. Saved fills and generated plot manifests
-can locate a renamed group by its contents. Keep the destination and filename
-you requested explicitly in a handwritten manifest if you intend to write
-to that exact path. If the harvester continues to report the old size, stop
+`chia rpc harvester refresh_plots`. Saved fills and `batch --resume` can
+locate a uniquely assigned group by its contents. A fresh `batch` writes
+the filename requested in each row. If the harvester continues to report
+the old size, stop
 the harvester, move `cache/plot_manager_v2.dat` aside under its Chia root
 if present, and restart it. Allow time for it to reopen the plots.
 
