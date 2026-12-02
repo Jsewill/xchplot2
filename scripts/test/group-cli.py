@@ -6714,8 +6714,7 @@ def check_automatic_compute(binary, root):
         with socket.socket() as port_socket:
             port_socket.bind(("127.0.0.1", 0))
             port = port_socket.getsockname()[1]
-        broker, broker_log = start("first", "dedicated-broker", "compute", "broker", "--listen", f"127.0.0.1:{port}",
-                                   "--worker-ms", 3000, "--lease-ms", 3000)
+        broker, broker_log = start("first", "dedicated-broker", "compute", "broker", "--listen", f"127.0.0.1:{port}")
         # A remote-only owner with a dedicated broker needs no LAN discovery.
         run("second", "compute", "configure", "--broker", f"127.0.0.1:{port}",
             "--interface", f"xch-no-if-{port}")
