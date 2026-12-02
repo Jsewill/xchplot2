@@ -3,6 +3,7 @@
 # Run the normal CLI with docker compose run --rm cuda plot ... -o /out.
 services:
   cuda:
+    hostname: "${HOSTNAME:-${COMPUTERNAME:-}}"
     build:
       context: .
       dockerfile: Containerfile

@@ -188,6 +188,17 @@ It mounts `./plots/` at `/out` and persists settings and state in named
 volumes. With Docker, use `docker compose run --rm cuda` with the same CLI
 arguments.
 
+For farm migrations, Compose uses the host's exported `HOSTNAME` or the
+Windows `COMPUTERNAME` so a fresh container can resume the job. If your
+shell supplies neither, run `export HOSTNAME="$(hostname)"` before using
+Compose, or set the service's `hostname` in `compose.override.yaml`.
+With a direct `podman run` or `docker run`, use `--hostname "$(hostname)"`
+from the first run and mount the controller's state at `/root/.local/state/xchplot2`.
+Keep the same user, state volume and destination mounts. To resume a job
+from a container that used a generated name, use the hostname printed in
+the recovery message as the service's `hostname` or the value of `--hostname`.
+See [replacing an existing farm](REFERENCE.md#replacing-an-existing-farm).
+
 ## Windows
 
 Native Windows uses the standalone CMake executable. The release ZIP targets

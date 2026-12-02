@@ -1403,6 +1403,24 @@ inline std::string replot_authority_user()
     return std::to_string(::geteuid());
 #endif
 }
+inline std::string replot_authority_recovery(ReplotJournal const& state)
+{
+    std::ostringstream out;
+    out << "Use the original controller state directory "; profile_detail::quote(out, state.authority_directory);
+    out << " on host "; profile_detail::quote(out, state.authority_host);
+    out << " as account ID "; profile_detail::quote(out, state.authority_user);
+    out << ". For a recreated container on the same machine, mount that directory at its saved path and reuse the saved hostname.";
+    return out.str();
+}
+inline void require_replot_authority(ReplotJournal const& state, std::filesystem::path const& root)
+{
+    require(!state.authority_directory.empty(),
+        "The journal in the controller directory has no saved controller binding. Restore the original controller state directory.");
+    if (state.authority_directory == file_io::path_text(root) && std::filesystem::is_directory(root) &&
+        state.authority_identity == farming_directory_identity(root) && state.authority_host == profile_detail::host_name() &&
+        state.authority_user == replot_authority_user()) return;
+    throw std::runtime_error("Migration controller identity differs from the saved binding. " + replot_authority_recovery(state));
+}
 struct ReplotJournalReplica
 {
     std::filesystem::path path;
@@ -1469,9 +1487,8 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
             auto const path = pending ? file_io::native_path(file_io::path_text(replica.path) + ".next") : replica.path;
             if (!present_file(path)) continue;
             auto const file = read_farming_state(path, memory_limit / 4); auto state = parse_replot_journal(file.body, memory_limit / 4);
-            require(state.review_digest == review_digest && state.authority_directory == file_io::path_text(authority_root) &&
-                state.authority_identity == farming_directory_identity(authority_root) && state.authority_host == profile_detail::host_name() &&
-                state.authority_user == replot_authority_user(), "migration controller authority changed its native directory, host or user");
+            require(state.review_digest == review_digest, "migration controller journal belongs to another reviewed migration");
+            require_replot_authority(state, authority_root);
             if (result.present)
                 require(state.revision == result.state.revision ? file.digest == result.digest : valid_replot_revision(result.state, state),
                     "migration controller journal has conflicting or rolled-back revisions");
@@ -1548,7 +1565,8 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
     }
     if (previous) require(valid_replot_revision(*previous, result.state), "invalid replot journal parent transition");
     result.authority_missing = result.present && !result.state.authority_directory.empty() && !result.authority;
-    require(!result.authority_missing || allow_missing, "migration controller authority is unavailable; restore its saved native state directory before recovery");
+    if (result.authority_missing && !allow_missing)
+        throw std::runtime_error("Migration controller authority is unavailable. " + replot_authority_recovery(result.state));
     return result;
 }
 inline bool replot_authority_matches(ReplotJournalSet const& saved, ReplotJournalSet const& current)
