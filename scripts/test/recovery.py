@@ -414,7 +414,8 @@ def check_publication_sync(binary, out, farmer, probe):
         siblings[-1].rename(arrival)
         failed = run(dict(faulty, SYNC_ARRIVAL=str(arrival), SYNC_NEW_PLOT=str(siblings[-1])))
         if fmt == "gplot-v2-grouped":
-            assert failed.returncode == 2 and "inactive destination appeared" in failed.stderr and not failed.stdout, failed
+            assert failed.returncode == 2 and not failed.stdout, failed
+            assert str(siblings[-1]) in failed.stderr and "move any unrelated file aside" in failed.stderr, failed
         else:
             assert failed.returncode == 3 and failed.stderr.count(marker) == 2 and "skipped 4" in failed.stderr, failed
         assert stamp(siblings[-1]) == before[-1]
