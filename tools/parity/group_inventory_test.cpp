@@ -5,8 +5,8 @@
 using namespace group_grow;
 using namespace group_grow::farm;
 namespace fs = std::filesystem;
-template<class F> void rejects(F operation, char const* message)
-{ bool failed = false; try { operation(); } catch (std::exception const&) { failed = true; } require(failed, message); }
+template<class Error = std::exception, class F> void rejects(F operation, char const* message)
+{ bool failed = false; try { operation(); } catch (Error const&) { failed = true; } require(failed, message); }
 void append(std::vector<uint8_t>& out, uint64_t value, size_t bytes, bool little = false)
 { for (size_t i = 0; i < bytes; ++i) out.push_back(uint8_t(value >> (8 * (little ? i : bytes - i - 1)))); }
 std::vector<uint8_t> legacy(bool compressed)
@@ -516,13 +516,12 @@ void target_prefix_snapshot(HarvesterAdapterOptions const& options, NetworkProje
 #endif
     }
     {
-        auto short_options = options; short_options.limits.timeout_ms = 3000;
-        TargetReadinessSnapshot expired(short_options, projection, prototype.k, prototype.strength, service);
-        // The constructor has completed all RPC work. Waiting its full grant
-        // from here deterministically exceeds the original shared deadline.
-        std::this_thread::sleep_for(std::chrono::milliseconds(short_options.limits.timeout_ms + 1));
+        TargetReadinessSnapshot expired(options, projection, prototype.k, prototype.strength, service);
         auto expected = expectation(0);
-        require(!expired.check(expected, publication(expected, 0)).ready, "prefix audit silently reset its deadline for the next file");
+        auto const late = calibration_process::deadline(options.limits.timeout_ms);
+        auto result = expired.check(expected, publication(expected, 0), late);
+        require(!result.ready && result.retryable && result.reason.find("deadline") != std::string::npos,
+            "prefix audit silently reset its deadline for the next file");
         rejects([&] { expired.finish(); }, "expired target snapshot remained usable");
     }
     { std::ofstream absent(options.root / "plots.json"); absent << "{\"success\":true,\"plots\":[]}"; }
@@ -671,28 +670,32 @@ void adapters(fs::path const& directory)
     { std::ofstream config(root / "config" / "config.yaml"); config << "self_hostname: localhost\nharvester:\n  num_threads: 2\n"; }
     HarvesterAdapterOptions options; options.executable = self; options.root = root;
     {
-        auto bounded = options; bounded.limits.timeout_ms = 1000;
+        using std::chrono::microseconds;
+        require(adapter_detail::remaining_timeout_ms(microseconds(2500), 7) == 2 &&
+            adapter_detail::remaining_timeout_ms(microseconds(9500), 7) == 7,
+            "native RPC exceeded its remaining whole milliseconds or its per-operation cap");
+        bool retryable = false;
+        try { (void)adapter_detail::remaining_timeout_ms(microseconds(500), 7); }
+        catch (FarmServiceUnavailable const& error)
+        { retryable = std::string_view(error.what()).find("--farm-adapter-timeout-ms") != std::string_view::npos; }
+        require(retryable, "sub-millisecond native RPC expiry lacked its retryable classification or timeout option");
+    }
+    {
         auto const config_before = stream_state::stamp(root / "config" / "config.yaml");
         { std::ofstream flag(root / "version-delay"); flag << '1'; }
+        adapter_detail::Session aggregate(options);
+        auto remaining = aggregate.remaining_limits().timeout_ms;
+        for (unsigned i = 0; i < 2; ++i)
         {
-            adapter_detail::Session individual(bounded);
-            require(adapter_detail::version(individual.rpc(AdapterOperation::harvester_version)) == "fixture-native-1",
-                "individual delayed RPC did not fit the adapter grant");
+            require(adapter_detail::version(aggregate.rpc(AdapterOperation::harvester_version)) == "fixture-native-1",
+                "delayed RPC returned an unexpected version");
+            auto const left = aggregate.remaining_limits().timeout_ms;
+            require(left < remaining, "successful RPCs each received a fresh budget instead of sharing the adapter phase deadline");
+            remaining = left;
         }
-        unsigned completed = 0; bool deadline = false;
-        try
-        {
-            adapter_detail::Session aggregate(bounded);
-            for (unsigned i = 0; i < 64; ++i)
-            {
-                require(adapter_detail::version(aggregate.rpc(AdapterOperation::harvester_version)) == "fixture-native-1",
-                    "delayed RPC returned an unexpected version");
-                ++completed;
-            }
-        }
-        catch (std::exception const& error) { deadline = std::string_view(error.what()).find("deadline") != std::string_view::npos; }
         fs::remove(root / "version-delay");
-        require(completed >= 2 && deadline, "successful RPCs each received a fresh budget instead of sharing the adapter phase deadline");
+        rejects<FarmServiceUnavailable>([&] { aggregate.running(calibration_process::deadline(options.limits.timeout_ms)); },
+            "the adapter phase outlived its shared deadline");
         require(stream_state::stamp(root / "config" / "config.yaml") == config_before,
             "expired aggregate adapter phase changed its configuration");
     }
@@ -941,11 +944,11 @@ void adapters(fs::path const& directory)
         expected.identity = observe_inventory_file(observed.roots[0], "published.gplot").identity; publication.identity = expected.identity; loaded(loaded_key);
     }
     {
-        auto short_options = options; short_options.limits.timeout_ms = 1000;
-        TargetReadinessSnapshot snapshot(short_options, projection, expected.k, expected.strength, service);
+        TargetReadinessSnapshot snapshot(options, projection, expected.k, expected.strength, service);
         require(snapshot.check(expected, publication).ready, "expiry fixture did not begin ready");
-        snapshot.finish(); std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-        rejects([&] { snapshot.finish(); }, "expired readiness phase lease authorized another retirement action");
+        snapshot.finish();
+        rejects<FarmServiceUnavailable>([&] { snapshot.finish(calibration_process::deadline(options.limits.timeout_ms)); },
+            "expired readiness phase lease authorized another retirement action");
     }
     auto farmer_override = [&](bool empty, bool group)
     {
@@ -1144,7 +1147,7 @@ void adapters(fs::path const& directory)
     calibration_process::Limits limits{64 * 1024 * 1024, 2000, 4096, {}};
     rejects([&] { (void)run_farm_adapter(command, limits); }, "native output bound ignored");
     command.root = directory / "timeout"; limits.timeout_ms = 50;
-    rejects([&] { (void)run_farm_adapter(command, limits); }, "native adapter deadline ignored");
+    rejects<calibration_process::DeadlineExpired>([&] { (void)run_farm_adapter(command, limits); }, "native adapter deadline ignored");
     command.root = root; limits.timeout_ms = 2000; limits.cancelled = [] { return true; };
     rejects([&] { (void)run_farm_adapter(command, limits); }, "native adapter cancellation ignored");
     { std::ofstream config(root / "config" / "config.yaml"); config << "self_hostname: farm.example.com\nharvester:\n  num_threads: 2\n"; }
