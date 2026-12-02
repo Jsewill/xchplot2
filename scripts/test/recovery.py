@@ -97,6 +97,24 @@ def check_public_plot_names(binary, root, farmer):
     assert manifest.exists() and backup.read_bytes() == saved
     manifest.unlink()
     backup.rename(manifest)
+    if os.name == "nt":
+        # A writable handle on an actual group must still inhibit discovery.
+        with renamed.open("r+b"):
+            run("batch", manifest, "--resume", *cpu, code=2, error=str(renamed))
+            assert not original.exists() and hashlib.sha256(renamed.read_bytes()).digest() == before[renamed][2]
+            # An independent missing row can proceed alongside the open group
+            # and a redirected diagnostic whose opening text resembles the magic.
+            independent = directory / "independent group"
+            single = parent / "independent.tsv"
+            single.write_text(f'18 2 0 0 gplot-v2 {"db" * 32} {"00" * 112} '
+                              f'{json.dumps(str(directory), ensure_ascii=False)} "{independent.name}"\n', encoding="utf-8")
+            with (directory / "active.log").open("w", encoding="utf-8") as log:
+                log.write("PoS2 diagnostic output\n" * 4)
+                log.flush()
+                run("batch", single, "--resume", *cpu)
+            assert independent.read_bytes()[5:37].hex() == "db" * 32
+            run("verify", independent, "--full", "--trials", 100, *config)
+        run("batch", manifest, "--resume", *cpu)
     if os.name == "posix" and os.geteuid() != 0:
         closed = directory / "unreadable folder"
         closed.mkdir()

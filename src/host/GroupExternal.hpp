@@ -185,8 +185,12 @@ public:
         std::span<ConstructionPathBinding const> path_bindings = {});
     static Inspection inspect_construction(std::string const& path, uint64_t loader_memory_bytes,
         ConstructionInspectionLimits const& limits, std::span<ConstructionPathBinding const> path_bindings = {});
+    // A directory writer audits its public groups by assignment. A terminal
+    // holder still owns its metadata and residual scratch after that group
+    // is renamed, removed, or recreated under the original work key.
+    using RetiredOwner = std::function<bool(std::string const&, Identity const&)>;
     static Inspection inspect_retired(std::string const& path, std::string const& directory, uint64_t memory_limit_bytes = UINT64_MAX,
-        std::span<ConstructionPathBinding const> path_bindings = {});
+        std::span<ConstructionPathBinding const> path_bindings = {}, RetiredOwner const& owner = {});
     static Inspection inspect_retired_published(std::string const& path, std::string const& directory,
         PublishedTarget const& published, uint64_t memory_limit_bytes = UINT64_MAX,
         std::span<ConstructionPathBinding const> path_bindings = {});
@@ -427,12 +431,13 @@ private:
     { return std::clamp<uint64_t>(config.window_bytes, 65536, 1024 * 1024); }
     static Inspection inspect_at(std::string const& path, std::string const& work, uint64_t memory_limit_bytes, bool retired,
                                  PublishedTarget const* published = nullptr, ConstructionInspectionLimits const* inspection = nullptr,
-                                 std::span<ConstructionPathBinding const> path_bindings = {});
+                                 std::span<ConstructionPathBinding const> path_bindings = {}, RetiredOwner const& owner = {});
     static std::string bound_path(std::string const& saved, std::span<ConstructionPathBinding const> path_bindings, bool storing = false);
     static bool checkpoint_destination(std::string const& saved, std::string const& target,
         std::span<ConstructionPathBinding const> bindings, std::string const& retired_token = {});
     static Inspection inspect_receipt(std::string const& path, std::string const& holder, uint64_t memory_limit_bytes,
-        PublishedTarget const* published = nullptr, std::span<ConstructionPathBinding const> path_bindings = {});
+        PublishedTarget const* published = nullptr, std::span<ConstructionPathBinding const> path_bindings = {},
+        RetiredOwner const& owner = {});
     static void validate_publication(PublishedTarget const& published, Inspection const& retired);
     bool save_retired_receipt(std::string const& holder, FileIdentity holder_identity);
     void measure_remaining_metadata(std::string const& holder, FileIdentity holder_identity);
@@ -4153,12 +4158,14 @@ public:
 }
 inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& path, std::string const& work, uint64_t memory_limit_bytes, bool retired,
                                                             PublishedTarget const* published, ConstructionInspectionLimits const* inspection,
-                                                            std::span<ConstructionPathBinding const> path_bindings)
+                                                            std::span<ConstructionPathBinding const> path_bindings, RetiredOwner const& ordinary_owner)
 {
     using namespace external_detail;
     std::string const target = file_io::path_text(publication::destination_path(file_io::native_path(path)));
     require(!published || retired, "published aliases cannot recover active external construction");
-    auto const current = published ? published->path : publication::path(target);
+    require(!ordinary_owner || (retired && !published && !inspection), "only retired ordinary storage has a separate output owner");
+    std::string current;
+    if (!ordinary_owner) current = published ? published->path : publication::path(target);
     std::optional<InspectionBinding> binding;
     std::optional<Descriptor> target_pin;
     ConstructionStamp target_stamp;
@@ -4192,7 +4199,8 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
         "retired external directory name does not match its ownership record");
     require(checkpoint_destination(recorded_target, target, path_bindings, retired ? token : std::string{}), "external checkpoint destination mismatch");
     auto const target_owner = get<FileIdentity>(in); auto const target_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
-    (void)bind_identity(current, false, target_owner, target_native);
+    require(target_owner.inode && file_io::valid_durable_identity(target_native), "invalid external checkpoint target owner");
+    if (!ordinary_owner) (void)bind_identity(current, false, target_owner, target_native);
     auto const work_owner = get<FileIdentity>(in); auto const work_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
     (void)bind_identity(work, true, work_owner, work_native);
     auto const parent_owner = get<FileIdentity>(in); auto const parent_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
@@ -4217,6 +4225,12 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
     auto const roots = get<uint64_t>(in); require(roots && roots <= max_roots, "invalid external scratch root count");
     std::vector<Root> saved_roots; saved_roots.reserve(size_t(roots));
     Inspection result; result.identity.header = header; result.identity.memo.assign(memo.begin(), memo.end());
+    bool const inspect_target = !ordinary_owner || !ordinary_owner(target, result.identity);
+    if (ordinary_owner && inspect_target)
+    {
+        current = publication::path(target);
+        (void)bind_identity(current, false, target_owner, target_native);
+    }
     result.construction.checkpoint_identity = checkpoint_header.identity;
     for (uint64_t i = 0; i < roots; ++i)
     {
@@ -4258,10 +4272,14 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
     result.finishing = phase != Phase::stage; result.complete = retired || phase == Phase::done; result.external = external;
     result.identity.pending = !result.complete && result.members; result.identity.target_members = result.members;
     if (result.complete) { result.identity.bytes = committed; result.identity.header.group_size = result.members; }
-    file_io::Stat target_info{}; require(!file_io::inspect_link(current.c_str(), &target_info) && file_io::is_regular(target_info.st_mode) && target_info.st_nlink == 1 &&
-        (retired || uint64_t(target_info.st_size) >= committed), "external destination is truncated or shared");
-    result.target_allocated_bytes = multiply(uint64_t(target_info.st_blocks), 512);
-    result.target_bytes = std::max(uint64_t(target_info.st_size), result.target_allocated_bytes);
+    file_io::Stat target_info{};
+    if (inspect_target)
+    {
+        require(!file_io::inspect_link(current.c_str(), &target_info) && file_io::is_regular(target_info.st_mode) && target_info.st_nlink == 1 &&
+            (retired || uint64_t(target_info.st_size) >= committed), "external destination is truncated or shared");
+        result.target_allocated_bytes = multiply(uint64_t(target_info.st_blocks), 512);
+        result.target_bytes = std::max(uint64_t(target_info.st_size), result.target_allocated_bytes);
+    }
     auto const chunk = get<uint64_t>(in); (void)get<Stats>(in);
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(header.k);
     require(chunk <= chunks && next_id <= UINT32_MAX, "invalid external checkpoint progress");
@@ -4552,8 +4570,7 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_construction(std::stri
     return inspect_at(target, publication::external(target), loader_memory_bytes, false, nullptr, &limits, path_bindings);
 }
 inline ExternalEngine::Inspection ExternalEngine::inspect_retired(std::string const& path, std::string const& directory,
-                                                                 uint64_t memory_limit_bytes,
-                                                                 std::span<ConstructionPathBinding const> path_bindings)
+    uint64_t memory_limit_bytes, std::span<ConstructionPathBinding const> path_bindings, RetiredOwner const& ordinary_owner)
 {
     std::string const target = file_io::path_text(file_io::normalized_absolute(file_io::native_path(path)));
     std::string const holder = file_io::path_text(file_io::normalized_absolute(file_io::native_path(directory)));
@@ -4563,9 +4580,9 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_retired(std::string co
     if (file_io::inspect_link((holder + "/checkpoint").c_str(), &checkpoint))
     {
         require(errno == ENOENT, "cannot inspect retired external checkpoint");
-        return inspect_receipt(target, holder, memory_limit_bytes, nullptr, path_bindings);
+        return inspect_receipt(target, holder, memory_limit_bytes, nullptr, path_bindings, ordinary_owner);
     }
-    return inspect_at(target, holder, memory_limit_bytes, true, nullptr, nullptr, path_bindings);
+    return inspect_at(target, holder, memory_limit_bytes, true, nullptr, nullptr, path_bindings, ordinary_owner);
 }
 inline void ExternalEngine::validate_publication(PublishedTarget const& published, Inspection const& retired)
 {
@@ -4694,7 +4711,7 @@ inline bool ExternalEngine::save_retired_receipt(std::string const& holder, File
 }
 inline ExternalEngine::Inspection ExternalEngine::inspect_receipt(std::string const& path, std::string const& holder,
                                                                  uint64_t memory_limit_bytes, PublishedTarget const* published,
-                                                                 std::span<ConstructionPathBinding const> path_bindings)
+                                                                 std::span<ConstructionPathBinding const> path_bindings, RetiredOwner const& ordinary_owner)
 {
 #ifdef __linux__
     using namespace external_detail;
@@ -4719,7 +4736,7 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_receipt(std::string co
         "external native retired schema has no object evidence");
     require(checkpoint_directory == saved_owner && checkpoint_native == owner_native, "retired receipt checkpoint directory differs from its holder");
     auto const owner = bind_identity(holder, true, saved_owner, owner_native);
-    (void)bind_identity(published ? published->path : publication::path(path), false, saved_target, target_native);
+    require(saved_target.inode && file_io::valid_durable_identity(target_native), "invalid external receipt target owner");
     (void)bind_identity(file_io::path_text(file_io::native_path(path).parent_path()), true, saved_parent, parent_native);
     file_io::Stat value{}; require(!file_io::inspect_fd(directory.fd, &value) && file_io::is_directory(value.st_mode) &&
         FileIdentity{uint64_t(value.st_dev), uint64_t(value.st_ino)} == owner && file_identity(holder, true) == owner &&
@@ -4736,14 +4753,19 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_receipt(std::string co
     result.complete = result.finishing = true;
     result.metadata_occupied_bytes = multiply(uint64_t(value.st_blocks), 512);
     require(pos2gpu::private_directory_empty(file_io::native_path(holder)), "unrecognized contents in retired external holder");
-    auto const current = published ? published->path : publication::path(path);
-    auto const output = stamp(current); file_io::Stat allocation{}; require(!file_io::inspect_link(current.c_str(), &allocation), "cannot inspect retired target allocation");
-    result.target_allocated_bytes = multiply(uint64_t(allocation.st_blocks), 512);
-    result.target_bytes = std::max(output.bytes, result.target_allocated_bytes);
+    if (!ordinary_owner || !ordinary_owner(path, result.identity))
+    {
+        auto const current = published ? published->path : publication::path(path);
+        (void)bind_identity(current, false, saved_target, target_native);
+        auto const output = stamp(current); file_io::Stat allocation{};
+        require(!file_io::inspect_link(current.c_str(), &allocation), "cannot inspect retired target allocation");
+        result.target_allocated_bytes = multiply(uint64_t(allocation.st_blocks), 512);
+        result.target_bytes = std::max(output.bytes, result.target_allocated_bytes);
+    }
     result.metadata_reserved_bytes = result.metadata_occupied_bytes;
     result.peak_bytes = grow_add(result.target_bytes, result.metadata_reserved_bytes); return result;
 #else
-    (void)path; (void)holder; (void)memory_limit_bytes; (void)published;
+    (void)path; (void)holder; (void)memory_limit_bytes; (void)published; (void)path_bindings; (void)ordinary_owner;
     throw std::runtime_error("retired external checkpoint is missing its ownership proof");
 #endif
 }

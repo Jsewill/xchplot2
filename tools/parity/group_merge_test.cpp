@@ -8146,7 +8146,7 @@ void published_retired_external_layout(fs::path const& root, Members input, Conf
             "published terminal ownership lost its metadata allocation");
         auto output = snapshot(published, 0);
         auto resolve = [&](fs::path const& original, fs::path const& requested) { return retired_farming_publication(state, original, cfg.memory_limit_bytes, &keys, requested, nullptr, legacy); };
-        require(!output_auxiliary(published, output, cfg.memory_limit_bytes, resolve, legacy, {}, FarmingPathExclusions{}, directory, state.job_id) &&
+        require(!output_auxiliary(published, output, cfg.memory_limit_bytes, {}, resolve, legacy, {}, FarmingPathExclusions{}, directory, state.job_id) &&
             output.retired == inspected.metadata_occupied_bytes && output.auxiliary_allocated == inspected.metadata_occupied_bytes,
             "ordinary fixed-farm accounting omitted published stage metadata");
         auto rejects = [&](auto operation)
@@ -8203,7 +8203,7 @@ void published_retired_external_layout(fs::path const& root, Members input, Conf
         auto current_output = snapshot(current_published, 0);
         auto current_resolve = [&](fs::path const& original, fs::path const& requested)
         { return retired_farming_publication(state, original, cfg.memory_limit_bytes, &keys, requested, nullptr, legacy, runtime_roots); };
-        require(!output_auxiliary(current_published, current_output, cfg.memory_limit_bytes, current_resolve, legacy, root_bindings, FarmingPathExclusions{}, current, state.job_id) &&
+        require(!output_auxiliary(current_published, current_output, cfg.memory_limit_bytes, {}, current_resolve, legacy, root_bindings, FarmingPathExclusions{}, current, state.job_id) &&
             current_output.retired == rebound_inspection.metadata_occupied_bytes,
             "moved retired migration alias lost its checked native metadata reservation");
         auto wrong_roots = runtime_roots; wrong_roots[lane] = scratch;

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import socket
 import socketserver
@@ -1739,15 +1740,24 @@ def check(binary, root, service_manager=False):
                 return worker
         replacement = until(replacement_offer)
         delivery = f"[grow-pool-task] worker={fitted['identity']} instance={replacement['instance']} "
-        member_ids = re.compile(re.escape(delivery) + r"[^\n]* member_ids=([0-9a-f]{64})\b")
+        member_ids = re.compile(re.escape(delivery) + r"[^\n]* member_ids=([0-9a-f]{64}(?:,[0-9a-f]{64})*)\b")
+        read_header = runpy.run_path(str(Path(__file__).with_name("group-cli.py")))["header"]
 
         def published_remote_group():
-            log = first.log.read_text()
-            # The public rollover filename includes the first member's plot ID.
-            for member in member_ids.findall(log):
-                path = next(target.glob(f"*-p{member}.gplot"), None)
-                if path:
-                    return path
+            log = first.log.read_text(encoding="utf-8", errors="replace")
+            delivered = {member for batch in member_ids.findall(log) for member in batch.split(",")}
+            if delivered:
+                # fill prints each public path on its own line after publication.
+                for line in log.splitlines():
+                    path = Path(line)
+                    if path.parent != target:
+                        continue
+                    group, _, _, count, collection, _ = read_header(path)
+                    group_id = bytes.fromhex(group)
+                    for index in range(count):
+                        identity = group_id + index.to_bytes(2, "big") + bytes([collection])
+                        if hashlib.sha256(identity).hexdigest() in delivered:
+                            return path
             assert first.process.poll() is None, log[-6000:]
 
         path = until(published_remote_group, timeout=60)

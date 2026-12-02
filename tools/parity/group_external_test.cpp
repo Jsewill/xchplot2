@@ -1840,9 +1840,14 @@ void retirement(fs::path const& root, Members input, ExternalConfig const& ext, 
                 !::setxattr(forged.c_str(), "user.xchplot2.external-retired", receipt.data(), receipt.size(), XATTR_CREATE), "cannot copy test receipt");
         }
 #endif
-        bool rejected = false;
-        try { (void)ExternalEngine::inspect_retired(path.string(), forged.string()); } catch (std::exception const&) { rejected = true; }
-        require(rejected && fs::exists(forged), "retired inspection trusted a copied prefixed directory");
+        for (ExternalEngine::RetiredOwner const& owner : {ExternalEngine::RetiredOwner{},
+                ExternalEngine::RetiredOwner{[](auto const&, auto const&) { return true; }}})
+        {
+            bool rejected = false;
+            try { (void)ExternalEngine::inspect_retired(path.string(), forged.string(), UINT64_MAX, {}, owner); }
+            catch (std::exception const&) { rejected = true; }
+            require(rejected && fs::exists(forged), "retired inspection trusted a copied prefixed directory");
+        }
     }
 #ifdef GROW_TEST_WRAP_PWRITE
     {
@@ -1859,6 +1864,24 @@ void retirement(fs::path const& root, Members input, ExternalConfig const& ext, 
             inspection.metadata_reserved_bytes == inspection.metadata_occupied_bytes &&
             inspection.peak_bytes == inspection.target_bytes + inspection.metadata_occupied_bytes,
             "retired metadata was credited as reclaimed or charged as future construction workspace");
+        auto const published = root / "operator-renamed-group";
+        fs::rename(path, published);
+        ExternalEngine::RetiredOwner owner = [&](auto const&, auto const& saved) {
+            return saved.header.group_id == inspection.identity.header.group_id && saved.memo == inspection.identity.memo;
+        };
+        auto const storage = ExternalEngine::inspect_retired(path.string(), retired.string(), UINT64_MAX, {}, owner);
+        require(!storage.target_bytes && !storage.target_allocated_bytes && storage.metadata_occupied_bytes == retained_metadata &&
+            storage.peak_bytes == retained_metadata && contents(published) == reference,
+            "retired storage charged its renamed public file or lost the remaining checkpoint");
+        fs::copy_file(published, path);
+        for (ExternalEngine::RetiredOwner const& other : {ExternalEngine::RetiredOwner{},
+                ExternalEngine::RetiredOwner{[](auto const&, auto const&) { return false; }}})
+        {
+            bool rejected = false;
+            try { (void)ExternalEngine::inspect_retired(path.string(), retired.string(), UINT64_MAX, {}, other); }
+            catch (std::exception const&) { rejected = true; }
+            require(rejected && contents(path) == reference, "an explicit or unassigned target accepted a different native object");
+        }
     }
 #endif
 }
