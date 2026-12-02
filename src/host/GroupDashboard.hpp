@@ -267,6 +267,11 @@ class DashboardJob
         uint64_t first_fresh, delivery_routes;
     };
     using LaneFile = std::pair<size_t, uint64_t>;
+    void rebind_output(std::string const& previous, std::string const& current)
+    {
+        std::lock_guard lock(mutex_);
+        if (latest_output_ == previous) latest_output_ = current;
+    }
     void plan_fill(FillCompletionForecast forecast) { plan_fill(std::move(forecast), {}); }
     void plan_fill(FillCompletionForecast forecast, Farm farm)
     {
@@ -306,10 +311,12 @@ class DashboardJob
         if (fill_forecast_) return remaining_fill(Clock::now());
         return {};
     }
-    void published(uint64_t members, uint64_t inherited, std::optional<LaneFile> file = {},
+    // A coordinator can audit the same sealed group again after an internal reload.
+    // Return whether the command has learned of a new file or a longer membership.
+    bool published(uint64_t members, uint64_t inherited, std::optional<LaneFile> file = {},
                    std::string path = {}, std::optional<std::string> restored_state = {})
     {
-        if (!members) return;
+        if (!members) return false;
         std::lock_guard lock(mutex_);
         inherited = std::min(members, inherited);
         bool new_file = true;
@@ -322,7 +329,7 @@ class DashboardJob
             if (previous != ranges.end() && ordinal <= previous->second.last)
             {
                 auto& range = previous->second;
-                if (ordinal != range.last || members <= range.members_in_last) return;
+                if (ordinal != range.last || members <= range.members_in_last) return false;
                 new_file = false;
                 auto const credited = range.members_in_last;
                 range.members_in_last = members;
@@ -360,12 +367,13 @@ class DashboardJob
         }
         if (new_file) ++files_;
         inherited_ += inherited;
-        if (members == inherited) return;
+        if (members == inherited) return true;
         fresh_ += members - inherited;
         last_publication_ = Clock::now();
         if (first_publication_ == Clock::time_point{}) { first_publication_ = last_publication_; first_fresh_ = fresh_; }
         publications_.emplace_back(last_publication_, fresh_);
         if (publications_.size() > 32) publications_.pop_front();
+        return true;
     }
     Progress progress() const
     {
@@ -1033,11 +1041,11 @@ class DashboardTerminal
         leave();
         print();
     }
-    void output_path(std::string const& path, bool existing = false)
+    void output_path(std::string const& path, bool existing = false, std::string_view previous = {})
     {
         std::lock_guard lock(mutex_);
         if (!enabled_ || !stdout_on_screen_) std::cout << path << '\n' << std::flush;
-        else if (!existing) last_path_ = path;
+        else if (!existing || (!previous.empty() && last_path_ == previous)) last_path_ = path;
     }
     bool keys()
     {

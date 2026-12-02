@@ -1290,6 +1290,9 @@ do not move or edit them during recovery. The completed output name appears only
 after finalization. Press Ctrl-C and wait for the command to exit, then repeat the
 owning command with `--resume` (`grow` resumes implicitly). Completed output
 paths appear on stdout after publication or a successful resume audit.
+A running `fill` can reload its job when a drive returns or its policy
+changes. It reports an unchanged group once per invocation. If the drive
+returns at a different mount path, it reports the group's new path.
 `--json` replaces human output with the plan or construction metrics;
 `--quiet` suppresses informational stderr and `--verbose` adds construction
 details and final metrics. `--progress` reports assembled members separately

@@ -1584,7 +1584,7 @@ def check_farm_updates(run, command, verify, root):
     print("PASS resizing, future parameter cohorts, live updates, refusal/cancellation, read-only status and revision recovery", flush=True)
 
 
-def check_unavailable_partial(run, root):
+def check_unavailable_partial(run, verify, root):
     directory = root / "unavailable first partial"
     members = [directory / name for name in ("left", "right")]
     for lane in members:
@@ -1610,9 +1610,29 @@ def check_unavailable_partial(run, root):
     run("fill", "-r", available, *runtime, "--quiet")
     assert all(header(next(member.glob("*.gplot")))[3] == 2 for member in members)
 
+    paused = root / "paused partial publication"
+    paused.mkdir()
+    run("fill", paused, *runtime, "-k", 18, "--group-members", 3, "--max-total-members", 3, "--max-groups", 1,
+        "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="published", code=86)
+    private, = paused.glob("*.gplot.partial")
+    public = private.with_suffix("")
+    assert not public.exists() and header(private)[3] == 1
+    run("pause", paused, "--policy-only")
+    for published in (False, True):
+        if published:
+            # Older writers could leave a readable prefix under its final name before its extent was sealed.
+            private.rename(public)
+        audit = ["fill", paused, "--resume", *runtime]
+        assert run(*audit, "--quiet").stdout.splitlines() == ([str(public)] if published else [])
+        report = json.loads(run(*audit, "--json").stdout.splitlines()[-1])
+        assert report["new_durable_members"] == 0 and report["inherited_members"] == int(published), report
+        assert public.exists() == published and private.exists() != published
+    verify(public)
+
 
 def check_farm_returning_drives(run, command, verify, root):
-    check_unavailable_partial(run, root)
+    check_unavailable_partial(run, verify, root)
     # Independent offline grants require a policy without shared scratch.
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 2,
                "--construction", "incremental", "--batch-members", 1,
@@ -1700,8 +1720,9 @@ def check_farm_returning_drives(run, command, verify, root):
                 foreign.write_bytes(foreign_plan)
             create = ["fill", second, *runtime, *logs]
         log = directory / "coordinator.log"
-        with log.open("w", encoding="utf-8") as output:
-            process = subprocess.Popen(command(*create), stdout=output, stderr=subprocess.STDOUT)
+        reported = directory / "coordinator-paths.log"
+        with log.open("w", encoding="utf-8") as errors, reported.open("w", encoding="utf-8") as output:
+            process = subprocess.Popen(command(*create, "--quiet"), stdout=output, stderr=errors)
             stopped = False
             try:
                 if dynamic:
@@ -1752,7 +1773,10 @@ def check_farm_returning_drives(run, command, verify, root):
         status = json.loads(run("status", second, "--inspect", "--max-host-ram", "64M", "--json").stdout)
         assert status["inspection_complete"] and [item["completed_members"] for item in status["destinations"]] == [8, 8]
         assert private_record(first, "grow-farm.plan").read_bytes() == private_record(second, "grow-farm.plan").read_bytes()
-        for path in [*first.glob("*.gplot"), *second.glob("*.gplot")]:
+        paths = sorted([*first.glob("*.gplot"), *second.glob("*.gplot")])
+        returned = [Path(line) for line in reported.read_text(encoding="utf-8").splitlines()]
+        assert sorted(returned) == paths, (returned, paths)
+        for path in paths:
             verify(path)
     print("PASS missing and returning destinations preserve policy, healthy progress, identity and full proofs", flush=True)
 
@@ -3158,11 +3182,15 @@ def check(binary, root, reference=None, suite="all"):
     fill = ["fill", *options, *keys, "--seed", SEED, "--quiet"]
     produced = run(*fill)
     farm_outputs = [Path(line) for line in produced.stdout.splitlines()]
-    assert sorted(header(p)[3] for p in farm_outputs) == [1, 1, 2, 2]
-    assert {p.parent for p in farm_outputs} == {preview, preview_peer}
+    actual = sorted([*preview.glob("*.gplot"), *preview_peer.glob("*.gplot")])
+    assert sorted(farm_outputs) == actual, (farm_outputs, actual)
+    for directory in (preview, preview_peer):
+        members = [header(p)[3] for p in actual if p.parent == directory]
+        assert sorted(members) == [1, 2], (directory, members, run("status", directory, "--inspect", "--json").stdout)
     assert private_record(preview, "grow-farm.plan").is_file()
     farm_hashes = {p: digest(p) for p in farm_outputs}
-    assert set(run(*fill, "-r").stdout.splitlines()) == set(map(str, farm_outputs))
+    resumed_paths = [Path(line) for line in run(*fill, "-r").stdout.splitlines()]
+    assert sorted(resumed_paths) == actual, (resumed_paths, actual)
     assert all(digest(p) == value for p, value in farm_hashes.items())
     for path in farm_outputs:
         verify(path)
@@ -3969,9 +3997,10 @@ def check_saved_parent_selection(binary, run, area, limits, keys):
     left, right = area / "registered parent", area / "second registered parent"
     first, second = left / "first mounted drive", right / "second mounted drive"
     returned = left / "return slot"
+    away = area / "offline mount"
     disk_a, disk_b, replacement = [area / ("registered backing " + name) for name in ("A", "B", "replacement")]
     state, readonly_state = area / "selection account", area / "read-only account"
-    for path in (first, second, returned, disk_a, disk_b, replacement, readonly_state):
+    for path in (first, second, returned, away, disk_a, disk_b, replacement, readonly_state):
         path.mkdir(parents=True)
     account = {"XDG_STATE_HOME": str(state)}
     records = state / "xchplot2" / "farm-parents"
@@ -3986,6 +4015,11 @@ def check_saved_parent_selection(binary, run, area, limits, keys):
     def unmount(path):
         subprocess.run(["umount", path], check=True)
         mounted.remove(path)
+
+    def move(source, target):
+        subprocess.run(["mount", "--move", source, target], check=True)
+        mounted.remove(source)
+        mounted.append(target)
 
     def original_unavailable(parent, directory):
         for operation, extra in (("plan", []), ("fill", keys)):
@@ -4042,9 +4076,46 @@ def check_saved_parent_selection(binary, run, area, limits, keys):
         bind(disk_b, second)
         restored = json.loads(run("plan", left, right, "--resume", "--compute", "off", "--json", environment=account).stdout)
         assert all(row["available"] for row in restored["destinations"]) and restored["required_destinations"] == 2
+
+        # The running owner announces an inherited file again at its new,
+        # usable mountpoint without crediting its members a second time.
+        first_plot, = first.glob("*.gplot")
+        second_plot, = second.glob("*.gplot")
+        signatures = digest(first_plot), digest(second_plot)
+        unmount(second)
+        paths, errors = area / "returning paths", area / "returning diagnostics"
+        with paths.open("w") as output, errors.open("w") as diagnostics:
+            owner = subprocess.Popen(replot_command(binary, "fill", left, "--compute", "off", "-d", "cpu", "-M", "512M"),
+                                     stdout=output, stderr=diagnostics, env={**os.environ, **account})
+            def wait_for(record, line):
+                deadline = time.monotonic() + 30
+                while line not in record.read_text():
+                    assert owner.poll() is None and time.monotonic() < deadline, (paths.read_text(), errors.read_text())
+                    time.sleep(0.02)
+            try:
+                wait_for(paths, str(first_plot) + "\n")
+                wait_for(errors, "available reservations are complete; waiting for saved drives")
+                move(first, away)
+                wait_for(errors, "waiting for a saved drive to return")
+                bind(replacement, first)
+                bind(disk_b, second)
+                wait_for(paths, str(second_plot) + "\n")
+                assert owner.poll() is None and snapshot(replacement) == untouched
+                move(away, returned)
+                assert owner.wait(timeout=60) == 0, errors.read_text()
+            finally:
+                if owner.poll() is None:
+                    owner.terminate()
+                    owner.wait(timeout=15)
+        moved = returned / first_plot.name
+        assert sorted(paths.read_text().splitlines()) == sorted(map(str, (first_plot, moved, second_plot))), paths.read_text()
+        assert "2 inherited members, no new publication" in errors.read_text(), errors.read_text()
+        assert (digest(moved), digest(second_plot)) == signatures and snapshot(replacement) == untouched
+        unmount(first)
+
         # The peer can identify a genuine remounted member even after loss of
         # that drive's local policy copy. Preview leaves the missing copy absent.
-        unmount(first)
+        unmount(returned)
         local = private_record(disk_a, "grow-farm.plan")
         parked = area / "original member policy copy"
         local.rename(parked)
