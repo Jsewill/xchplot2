@@ -28,6 +28,14 @@ radix-sort key column saves 1,040 MiB in the GPU pool. See the
 [Linux Radeon k28 measurements](https://github.com/Jsewill/xchplot2/blob/v0.15.0/BENCHMARKS.md#gpu-matching-with-limited-vram)
 for the SYCL backend.
 
+A further change reuses table buffers after their final GPU reader. On the
+RTX 4090 it reduced the modeled native k28 persistent pool by another
+3,096 MiB before the configured VRAM margin. At k26, the measured peak
+process VRAM fell by 772 MiB for both the two-member strength-2 group and
+the one-member strength-6 group. The shared card had 6,347 MiB available
+at k28. Both builds automatically selected Minimal, produced the independent
+CPU reference bytes and passed full proof verification at both strengths.
+
 ## Native CPU plotting
 
 ### Batched CPU matching

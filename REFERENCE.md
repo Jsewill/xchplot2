@@ -3715,6 +3715,11 @@ Minimal, and Tiny. Native CUDA has no separate Pinned tier.
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
+The persistent pool reuses table storage across stages. Its minimum depends
+on plot strength and the sort workspace requested by the CUDA runtime.
+Extra memory can fund overlapping work when it fits. [Native CUDA
+measurements](BENCHMARKS.md#native-cuda-matching)
+
 The streaming base peaks below come from [VramBudget.hpp](src/host/VramBudget.hpp).
 They are allocation models, not the desktop driver deltas or host RSS in
 [BENCHMARKS.md](BENCHMARKS.md#gpu-results).
