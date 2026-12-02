@@ -21,6 +21,7 @@
 #include "host/TempFile.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/GroupFile.hpp"
+#include "host/GroupDashboard.hpp"
 #include "host/WindowsFile.hpp"
 #include "group_commands.hpp"
 #include "host/NumaTopology.hpp"  // available_numa_nodes() — one `devices` row per CPU node
@@ -2981,11 +2982,15 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                           << " (reuse with batch FILE --resume)\n";
             pos2gpu::check_plot_cancelled();
 
+            if (opts.tui) opts.dashboard = std::make_shared<group_grow::DashboardTerminal>(false);
             std::mutex output_mutex;
             opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
-                std::lock_guard lock(output_mutex);
-                std::cout << io::path_text(io::native_path(entry.out_dir) / io::native_path(entry.out_name))
-                          << '\n' << std::flush;
+                auto path = io::path_text(io::native_path(entry.out_dir) / io::native_path(entry.out_name));
+                if (opts.dashboard) opts.dashboard->output_path(path);
+                else {
+                    std::lock_guard lock(output_mutex);
+                    std::cout << path << '\n' << std::flush;
+                }
             };
             pos2gpu::BatchResult res;
 #ifdef XCHPLOT2_GROUP_COMMANDS

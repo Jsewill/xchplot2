@@ -450,7 +450,7 @@ def check_dashboard(binary, root):
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
     process = subprocess.Popen(command("status", "--tui"), stdin=terminal, stderr=terminal,
-                               stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"},
+                               stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
                                preexec_fn=foreground)
     try:
         def until(marker):
@@ -478,7 +478,8 @@ def check_dashboard(binary, root):
         until(b"[Workers]")
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
         os.write(primary, b"\t")
-        until(b"Decisions   Tab to change view")
+        narrow_navigation = until(b"Tab to change view")
+        assert b"[Decisions]" in narrow_navigation, narrow_navigation
         os.write(primary, b"/absent-worker\n")
         until(b"No matching rows")
         os.write(primary, b"/\n")
@@ -512,13 +513,15 @@ def check_dashboard(binary, root):
         target.mkdir()
         primary, terminal = pty.openpty()
         initial = termios.tcgetattr(terminal)
-        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 75 if mode == "detach" else 120, 0, 0))
+        columns, rows = {"terminal": (168, 40), "redirected": (120, 24), "detach": (80, 24)}[mode]
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         with tempfile.TemporaryFile() as paths:
             process = subprocess.Popen([str(binary), "fill", str(target), "--config", os.devnull, *map(str, limits),
                                         *runtime, "-k", "20", "--group-members", "1", "--max-groups", "8",
                                         "--max-total-members", "8", "--capacity-bytes", "128M", "--tui"],
                                        stdin=terminal, stderr=terminal, stdout=paths if mode == "redirected" else terminal,
-                                       env={**os.environ, "TERM": "xterm", "NO_COLOR": "1" if mode == "detach" else ""}, preexec_fn=foreground)
+                                       env={**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor" if mode == "terminal" else "",
+                                            "NO_COLOR": "1" if mode == "detach" else ""}, preexec_fn=foreground)
             try:
                 data = bytearray()
                 deadline = time.monotonic() + 120
@@ -537,9 +540,34 @@ def check_dashboard(binary, root):
                 enter, leave = b"\x1b[?1049h", b"\x1b[?1049l"
                 assert data.count(enter) == data.count(leave) == 1, (mode, bytes(data[-4000:]))
                 dashboard = bytes(data).split(enter, 1)[1].split(leave, 1)[0]
-                assert b"[Operations]" in dashboard and b"Durable members" in dashboard and b"Published groups" in dashboard, dashboard
-                assert b"q Detach" in dashboard, dashboard
-                assert bool(re.search(rb"\x1b\[[\d;]+m", dashboard)) == (mode != "detach"), mode
+                assert b"Operations" in dashboard and b"q Detach" in dashboard, dashboard
+                labels = (b"Per new member", b"Members on disk", b"Groups published")
+                assert all(label in dashboard for label in labels) and b"up to 8" in dashboard, dashboard
+                assert b"% of member limit" in dashboard and b"% complete" not in dashboard, dashboard
+                assert dashboard.count(b"\x1b[H") == 1 and b"\x1b[2J" not in dashboard
+                sgr = re.findall(rb"\x1b\[([\d;:]*)m", dashboard)
+                if mode == "detach":
+                    assert not sgr and b"[Operations]" in dashboard, dashboard
+                else:
+                    depth = b";2;" if mode == "terminal" else b";5;"
+                    assert any(depth in parameters for parameters in sgr), mode
+                    # The three metrics have distinct cells on one physical row.
+                    # Rendering may position those cells with spaces or a horizontal cursor address.
+                    for row in re.split(rb"\r+\n|\x1b\[[\d;]*H", dashboard):
+                        if all(label in row for label in labels):
+                            cells = b""
+                            for part in re.split(rb"(\x1b\[[\d;:]*[GKJm])", row):
+                                if part.startswith(b"\x1b["):
+                                    if part.endswith(b"G"):
+                                        cells = cells.ljust(int(part[2:-1] or b"1") - 1)
+                                else:
+                                    cells += part
+                            positions = [cells.index(label) for label in labels]
+                            assert positions[0] < columns // 4 and positions[-1] + len(labels[-1]) <= columns
+                            assert all(b - a >= columns // 5 for a, b in zip(positions, positions[1:])), cells
+                            break
+                    else:
+                        raise AssertionError("wide dashboard split its three metric labels across terminal rows")
                 normal = bytes(data).split(leave)[1]
                 assert b"8 new durable members" in normal, normal
                 expected = {os.fsencode(path) for path in target.glob("*.gplot")}
@@ -560,7 +588,38 @@ def check_dashboard(binary, root):
                     process.wait(timeout=15)
                 os.close(primary)
                 os.close(terminal)
-    print("PASS foreground fill dashboard, streamed paths, detach and final summary", flush=True)
+    # Both named groups belong to the same exact target and share the foreground screen.
+    exact = root / "dashboard fixed target"
+    primary, terminal = pty.openpty()
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+    process = subprocess.Popen([str(binary), "plot", "-k", "20", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
+                                "-n", "2", "--group-members", "4", "--batch-members", "1", "-o", str(exact),
+                                *runtime, "--tui", "--config", os.devnull], stdin=terminal, stderr=terminal,
+                               stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
+                               preexec_fn=foreground)
+    try:
+        fixed = until(b" / 8")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if select.select([primary], [], [], 0.1)[0]:
+                fixed.extend(os.read(primary, 32768))
+            elif process.poll() is not None:
+                break
+        assert process.poll() is not None, "fixed dashboard did not finish"
+        stdout, _ = process.communicate(timeout=15)
+        assert process.returncode == 0 and b"\x1b" not in stdout, stdout
+        assert b"% complete" in fixed and b"% of member limit" not in fixed and b"up to 8" not in fixed, fixed
+        assert fixed.count(b"\x1b[?1049h") == fixed.count(b"\x1b[?1049l") == 1
+        written = set(exact.glob("*.gplot"))
+        assert len(written) == 2 and all(header(path)[3] == 4 for path in written)
+        assert set(map(os.fsencode, written)) == set(stdout.splitlines())
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=15)
+        os.close(primary)
+        os.close(terminal)
+    print("PASS foreground fill dashboard, bounded and fixed targets, streamed paths, detach and final summary", flush=True)
 
 
 def replot_artifacts(directory, job_id):

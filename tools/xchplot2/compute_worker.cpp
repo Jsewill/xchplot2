@@ -259,58 +259,102 @@ struct WorkerDashboard
     using Frame = group_grow::DashboardFrame;
     group_grow::DashboardTerminal terminal{false};
     std::deque<Frame::Row> activity;
-    std::string registration;
+    std::string registration, route, gpu_recovery;
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
+    static std::string count(uint64_t value, char const* unit)
+    {
+        return std::to_string(value) + " " + unit + (value == 1 ? "" : "s");
+    }
     static std::string work(uint64_t members, uint64_t chunks)
     {
-        return std::to_string(members) + (members == 1 ? " member / " : " members / ") +
-            std::to_string(chunks) + (chunks == 1 ? " chunk" : " chunks");
+        if (!chunks) return count(members, "member");
+        if (!members) return count(chunks, "codec chunk");
+        return count(members, "member") + ", " + count(chunks, "codec chunk");
     }
     void event(std::string label, std::string detail)
     {
         if (activity.size() == 32) activity.pop_back();
-        activity.push_front({std::move(label), std::move(detail)});
+        auto const elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        activity.push_front({std::move(label), std::move(detail) + "   " + group_grow::dashboard_number(elapsed, 0) + " s since start"});
     }
     void draw(pool::PoolIdentity const* member, group_grow::WorkerStatus const& status, bool lost,
               group_grow::WorkerProgress const& previous, group_grow::WorkerProgress const& current)
     {
         Frame frame;
-        frame.role = Frame::Role::worker; frame.title = member ? "Worker  " + member->name : "Worker";
-        frame.state = status.registration_conflict ? "Registration conflict" : status.healthy_brokers ? "Registered" :
-            lost ? "Reconnecting" : "Waiting for broker";
+        frame.role = Frame::Role::worker;
+        auto const& host = status.hardware.host;
+        frame.title = host.empty() ? "Worker" : "Worker  " + host;
         frame.summary = member ? "Pool " + member->pool_id.substr(0, 12) : "Direct broker";
-        auto const brokers = std::to_string(status.healthy_brokers) + (status.healthy_brokers == 1 ? " broker" : " brokers");
-        auto const admission = std::string(pool::admission_name(status.admission));
-        auto const connection = frame.state + "   " + brokers + "   " + admission;
-        if (registration != connection)
+        auto const brokers = count(status.healthy_brokers, "broker");
+        std::string const connection = status.healthy_brokers ? "Registered" : status.registration_conflict ? "Registration conflict" :
+            lost ? "Reconnecting" : "Waiting for broker";
+        auto const connection_event = connection + "   " + brokers;
+        if (registration != connection_event)
         {
-            event(connection, status.registration_conflict ? pos2gpu::compute_registration_conflict_help :
-                member ? member->pool_id : "Direct mutual TLS connection");
-            registration = connection;
+            event(connection, status.registration_conflict && !status.healthy_brokers ? pos2gpu::compute_registration_conflict_help :
+                status.healthy_brokers ? "Authenticated with " + brokers : lost ? "Broker connection closed" : "Awaiting authenticated registration");
+            registration = connection_event;
         }
-        if (current.accepted_members != previous.accepted_members || current.accepted_chunks != previous.accepted_chunks)
-            event("Accepted   " + work(current.accepted_members - previous.accepted_members, current.accepted_chunks - previous.accepted_chunks),
-                "Authenticated plotting work");
-        auto const sent = current.sent_cpu_members + current.sent_gpu_members;
-        auto const previously_sent = previous.sent_cpu_members + previous.sent_gpu_members;
-        if (sent != previously_sent || current.sent_chunks != previous.sent_chunks)
-            event("Sent   " + work(sent - previously_sent, current.sent_chunks - previous.sent_chunks),
-                std::to_string(current.sent_bytes - previous.sent_bytes) + " result payload bytes");
+        auto const accepted = current.accepted_members - previous.accepted_members, chunks = current.accepted_chunks - previous.accepted_chunks;
+        if (accepted || chunks) event("Accepted " + work(accepted, chunks), "Authenticated plotting work");
+        auto const cpu = current.sent_cpu_members - previous.sent_cpu_members, gpu = current.sent_gpu_members - previous.sent_gpu_members;
+        auto const sent_chunks = current.sent_chunks - previous.sent_chunks;
+        if (cpu || gpu || sent_chunks)
+        {
+            auto detail = group_grow::dashboard_bytes(current.sent_bytes - previous.sent_bytes) + " payload";
+            if (cpu) detail += "   CPU " + count(cpu, "member");
+            if (gpu) detail += "   GPU " + count(gpu, "member");
+            event("Sent " + work(cpu + gpu, sent_chunks), std::move(detail));
+        }
         if (current.failed_tasks != previous.failed_tasks)
-            event("Incomplete   " + work(current.failed_members - previous.failed_members, current.failed_chunks - previous.failed_chunks),
+            event("Incomplete " + work(current.failed_members - previous.failed_members, current.failed_chunks - previous.failed_chunks),
                 "Accepted work ended before the full result was sent");
-        frame.metrics[0] = {"In flight", work(current.active_members(), current.active_chunks())};
-        frame.metrics[1] = {"Sent", work(sent, current.sent_chunks)};
-        frame.metrics[2] = {"Result payload", std::to_string(current.sent_bytes) + " bytes"};
-        frame.panels[0].heading = frame.summary;
-        frame.panels[0].rows[0] = {"Registered", brokers};
-        frame.panels[0].rows[1] = {"Admission", admission};
-        frame.panels[1].heading = "Work";
-        frame.panels[1].rows[0] = {"Accepted", work(current.accepted_members, current.accepted_chunks)};
-        frame.panels[1].rows[1] = {"Members sent", std::to_string(current.sent_cpu_members) + " CPU / " + std::to_string(current.sent_gpu_members) + " GPU"};
-        if (!status.gpu_recovery.empty()) frame.add(Frame::overview, "GPU recovering", status.gpu_recovery);
-        if (status.hold != group_grow::WorkerHold::Unknown) frame.add(Frame::overview, "New work", group_grow::worker_hold_name(status.hold));
-        for (auto const& row : activity) frame.add(Frame::stages, row.value, row.detail);
+        auto const active_members = current.active_members(), active_chunks = current.active_chunks();
+        bool const working = active_members || active_chunks || status.accepted_tasks;
+        frame.state = working ? "Working" : !status.healthy_brokers ? connection :
+            status.admission == pool::WorkerAdmission::Accepting ? "Waiting for work" :
+            status.admission == pool::WorkerAdmission::Draining ? "Draining" :
+            status.admission == pool::WorkerAdmission::Drained ? "Drained" : "Paused";
+        frame.metrics[0] = {"In flight", active_members || active_chunks ? work(active_members, active_chunks) :
+            status.accepted_tasks ? count(status.accepted_tasks, "task") : "None"};
+        frame.metrics[1] = {"Results sent", work(current.sent_cpu_members + current.sent_gpu_members, current.sent_chunks)};
+        frame.metrics[2] = {"Payload sent", group_grow::dashboard_bytes(current.sent_bytes)};
+        auto& pool_panel = frame.panels[0];
+        pool_panel.heading = "Connection";
+        pool_panel.rows[0] = {connection, brokers};
+        pool_panel.rows[1] = {"Pool", member ? member->pool_id.substr(0, 12) : "Direct TLS"};
+        pool_panel.rows[2] = {"Route", route};
+        std::string admission = pool::admission_name(status.admission);
+        switch (status.hold)
+        {
+        case group_grow::WorkerHold::Farming: admission = "Waiting for local farm"; break;
+        case group_grow::WorkerHold::Idle: admission = "Waiting for idle hardware"; break;
+        case group_grow::WorkerHold::Resources: admission = "Waiting for resources"; break;
+        case group_grow::WorkerHold::Operator: admission += " by operator"; break;
+        case group_grow::WorkerHold::Leaving: admission = "Leaving pool"; break;
+        case group_grow::WorkerHold::Unknown: break;
+        }
+        pool_panel.rows[3] = {"New work", admission};
+        auto& resources = frame.panels[1];
+        resources.heading = "Worker resources";
+        resources.rows[0] = {"Slots in use", std::to_string(status.active.slots) + " / " + std::to_string(status.capacity.slots)};
+        resources.rows[1] = {"CPU offer", count(status.capacity.cpu_threads, "thread")};
+        resources.rows[2] = {"Host RAM offer", group_grow::dashboard_bytes(status.capacity.host_bytes)};
+        resources.rows[3] = {"GPU offer", status.capacity.gpu_bytes ? group_grow::dashboard_bytes(status.capacity.gpu_bytes) + " VRAM" : "None"};
+        if (gpu_recovery != status.gpu_recovery)
+        {
+            gpu_recovery = status.gpu_recovery;
+            if (gpu_recovery.empty()) event("GPU available", "GPU generation recovered");
+            else event("GPU recovering", gpu_recovery);
+        }
+        for (auto const& row : activity)
+        {
+            frame.add(Frame::overview, row.value, row.detail);
+            frame.add(Frame::stages, row.value, row.detail);
+        }
+        frame.add(Frame::stages, "Session payload", std::to_string(current.sent_bytes) + " bytes");
+        frame.add(Frame::stages, "Accepted this session", work(current.accepted_members, current.accepted_chunks));
         terminal.draw(frame);
     }
 };
@@ -363,6 +407,10 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     if (output.details())
         std::cerr << "Worker limits: " << capacity.slots << " slots, " << capacity.gpu_bytes << " GPU bytes; backend "
             << config.backend << ", generation threads " << config.generation_threads << ", broker limit " << config.max_brokers << '\n';
+    if (dashboard)
+        dashboard->route = config.brokers.size() == 1 ? pool::endpoint_text(config.brokers.front()) :
+            !config.brokers.empty() ? WorkerDashboard::count(config.brokers.size(), "configured route") :
+            discover ? "LAN discovery" : "No route configured";
     group_grow::WorkerService worker(std::move(config)); worker.start(std::move(options.listener));
     capacity = worker.status().capacity;
     if (identity && discover)

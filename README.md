@@ -128,8 +128,8 @@ With no paths, `xchplot2 plan` lists candidate volumes. Use
 the plot directories in your harvester configuration. If you plot on a
 different machine, use the [intended harvester's profile](REFERENCE.md#farming-layout).
 
-Add `--tui` to `fill` for an Operations dashboard with seconds per completed
-member, published groups and compute activity. Press `6` to follow work through
+Add `--tui` to `fill` to see seconds per newly published member, members on disk,
+and which workers are delivering results. Press Enter for the run details or `6` to follow work through
 generation, transfer and publication, or `5` to inspect the farm ledger.
 Run `xchplot2 status /mnt/plots --tui` in another terminal to attach.
 Use `pause`, `drain`, `resume` and `retire` to control

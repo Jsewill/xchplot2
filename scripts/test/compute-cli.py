@@ -1096,17 +1096,20 @@ def check(binary, root, service_manager=False):
                             if mode == "picker":
                                 screen(master, b"Lend this machine to a pool", pool_id.encode(), whole_frame=True)
                                 os.write(master, b"\r")
-                            screen(master, b"Registered", b"1 broker", b"In flight", whole_frame=True)
+                            screen(master, b"Registered", b"1 broker", b"In flight", b"Worker resources", b"CPU offer", whole_frame=True)
                             target = root / ("worker-operations-" + mode)
                             target.mkdir()
                             result = pool.run([*fill_command(target, owner), "--compute-output", "packed", "--workers", 1])
                             report, = [item for row in result.stdout.splitlines() if row.startswith("{") and "pool_wire_output_bytes" in (item := json.loads(row))]
                             assert report["pool_packed_members"] == 2 and report["pool_wire_output_bytes"] > 0, report
-                            sent = f"2 members / {report.get('pool_codec_chunks', 0)} chunks".encode()
-                            frame = screen(master, sent, f"{report['pool_wire_output_bytes']} bytes".encode(), whole_frame=True)
-                            assert b"Sent results for " not in frame and b"0 members / 0 chunks" in frame, frame
+                            payload = report["pool_wire_output_bytes"]
+                            display_size = f"{payload / (1 << 20):.2f} MiB".encode()
+                            frame = screen(master, b"2 members", display_size, b"Sent ", whole_frame=True)
+                            assert re.search(rb"Sent [12] members?", frame), frame
+                            assert b"0 chunks" not in frame and b"0 codec chunks" not in frame and str(payload).encode() not in frame, frame
                             os.write(master, b"2")
-                            screen(master, b"Worker activity", b"Authenticated plotting work", b"result payload bytes", whole_frame=True)
+                            screen(master, b"Worker activity", b"Accepted ", b"Session payload",
+                                   f"{payload} bytes".encode(), whole_frame=True)
                             if mode == "direct":
                                 output.seek(0)
                                 lines = output.read()
