@@ -8697,25 +8697,37 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
     auto read_only = recover; read_only.plan_only = true; read_only.command = "plan";
     auto const unchanged_probe = [&](FarmingRun const& farm)
     {
-        auto const& outputs = farm.lanes.at(0).outputs;
-        return outputs.size() == 1 && !outputs.front().members && group_output_path(directory, outputs.front()) == prefix_paths.front() &&
+        return farm.lanes.at(0).outputs.empty() &&
             stream_state::stamp(empty) == empty_stamp && !fs::exists(prefix_paths.front());
     };
-    require(unchanged_probe(*farming_run(read_only, nullptr, saved_job)), "read-only preview changed an empty reserved output");
+    require(unchanged_probe(*farming_run(read_only, nullptr, saved_job)), "read-only preview claimed or changed an empty unverified file");
     initial = farming_run(recover, &keys, saved_job);
-    require(unchanged_probe(*initial), "saved job could not audit its pre-header output without changing it");
+    require(unchanged_probe(*initial), "saved job claimed or changed an empty unverified file");
     require(initial->progress.front()->progress.sequence > observation,
         "unchanged global grant rewound its local observation sequence");
+    bool occupied = false;
+    try { (void)multiple_destinations(recover, &keys, initial.get()); }
+    catch (std::runtime_error const& error)
+    {
+        auto const message = std::string_view(error.what());
+        occupied = message.find("occupied by an unverified file") != message.npos &&
+            message.find(file_io::path_text(empty)) != message.npos;
+    }
+    require(occupied && unchanged_probe(*initial), "fill failed to identify and preserve the occupied work path");
+    auto const preserved = directory / "unclaimed file";
+    fs::rename(empty, preserved);
+    auto const preserved_stamp = stream_state::stamp(preserved);
     auto private_cfg = cfg; private_cfg.private_output = true;
     for (size_t file = 0; file < prefix_paths.size(); ++file)
     {
-        Construction output(prefix_paths[file].string(), private_cfg, !file, initial_identity(initial->identity(keys, 0, file)), "incremental");
+        Construction output(prefix_paths[file].string(), private_cfg, false, initial_identity(initial->identity(keys, 0, file)), "incremental");
         output.confirm_identity();
         require(output.append(input.subspan(0, file ? 1 : 2)).accepted, "evolving farm prefix did not fit");
         output.finish();
         require(output.publish(file), "evolving farm prefix was not published");
         prefix_paths[file] = file_io::native_path(output.path);
     }
+    require(stream_state::stamp(preserved) == preserved_stamp, "new construction changed the file set aside by the operator");
     initial->seal_extent(0, 0, 2, "", initial->metadata);
     auto const before = initial->state; initial.reset();
     auto const manifest = farming_metadata_path(directory, "grow-farm.plan", false);
