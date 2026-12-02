@@ -31,6 +31,38 @@ identical files at each strength and passed full proof verification.
 The strength-2 file also matched the independent CPU plot byte for byte.
 For physical drive results, see [grouped plots on HDDs](#grouped-plots-on-hdds).
 
+### Reusing GPU memory across stages
+
+A second change reuses buffers after each table's last reader finishes. On
+the Linux Arc B580 and Radeon RX 6700 XT, the k28 in-memory pool admission
+threshold fell from 9,521 to 7,441 MiB, rounded up and including the default
+128 MiB margin. On the Arc, peak process-resident GPU memory for the same
+strength-2 member fell by 2,080 MiB when both builds could use the pool.
+Actual usage depends on how much optional matching scratch the budget allows.
+
+At a 9 GiB limit on the Arc, automatic selection moved from Plain streaming
+to the in-memory pool. Reusing the buffers reduced the median from 15.110
+to 13.736 seconds per completed k28 strength-2 member across three warmed
+runs per build, before the workgroup change below.
+
+At an 8.5 GiB limit on the Radeon, the same change let two-member groups
+use the pool. The earlier build took 12.215 and 12.237 seconds per member.
+The updated build took 10.840 and 10.859 seconds per member. The order
+was reversed for the second pair. Both builds published the same complete
+group as the CPU and passed full proof verification. The profiled runs used
+8,283 and 8,307 MiB of device memory respectively.
+
+On the Arc, workgroup threads can also share candidate pairs during matching.
+The timings below compare that change on the reduced-memory pool. Each time
+is the median of three warmed runs that published one complete k28 strength-2
+member to a RAM-backed destination. The runs used the same input, checked
+the resulting bytes against the CPU plot, and had phase tracing disabled.
+
+| GPU budget | Optional match scratch used | Previous matching, seconds per member | Workgroup matching, seconds per member |
+|---:|---:|---:|---:|
+| 7,552 MiB | 0 MiB | 14.585 | 13.206 |
+| 10,560 MiB | 780 MiB | 13.770 | 13.375 |
+
 ## GPU results
 
 Single-GPU results measured September 9, 2026, at **k=28, strength=2**.

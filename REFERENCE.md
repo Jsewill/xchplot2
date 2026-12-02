@@ -3751,6 +3751,12 @@ Minimal, and Tiny. Pinned is a separate manual tier, not a smaller automatic fal
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
+The pool reuses table storage across stages. Its minimum depends on the
+GPU backend, sort workspace and plot strength. At k28 strength 2, the
+tested Linux Arc B580 and RX 6700 XT could use it at 7,441 MiB including
+the default margin. Additional free memory can go to matching or overlapping
+work. [GPU measurements](BENCHMARKS.md#reusing-gpu-memory-across-stages)
+
 OpenCL plotting requires a live free-memory counter from the selected
 adapter. Supported sources are the AMD OpenCL free-memory extension, Intel
 Sysman for a matching PCI function, and on Windows the DXCore budget and
