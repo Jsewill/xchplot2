@@ -59,6 +59,7 @@
 #include <optional>
 #include <syncstream>
 #include <thread>
+#include <utility>
 #ifdef _WIN32
 #include <io.h>
 #include <psapi.h>
@@ -536,11 +537,11 @@ public:
         std::lock_guard lock(state->mutex);
         state->bandwidth = scratch.bandwidth_feedback();
     }
-    void published(uint64_t members, uint64_t inherited, std::optional<group_grow::DashboardJob::LaneFile> file = {},
+    bool published(uint64_t members, uint64_t inherited, std::optional<group_grow::DashboardJob::LaneFile> file = {},
                    fs::path const& path = {}, std::optional<std::string> restored_state = {})
     {
         if (state) state->published.fetch_add(1);
-        if (args_.dashboard_job) args_.dashboard_job->published(members, inherited, file, file_io::path_text(path), std::move(restored_state));
+        return !args_.dashboard_job || args_.dashboard_job->published(members, inherited, file, file_io::path_text(path), std::move(restored_state));
     }
     void finish()
     {
@@ -558,8 +559,15 @@ private:
     std::thread thread_;
 };
 
-void report_output(Arguments const& args, fs::path const& path, uint16_t members, uint64_t bytes, bool existing = false)
+void report_output(Arguments const& args, fs::path const& path, uint16_t members, uint64_t bytes, bool existing = false,
+    fs::path const& previous_directory = {})
 {
+    std::string previous;
+    if (!previous_directory.empty())
+    {
+        previous = file_io::path_text(previous_directory / path.filename());
+        if (args.dashboard_job) args.dashboard_job->rebind_output(previous, file_io::path_text(path));
+    }
     if (args.on_output)
     {
         auto notify = [&] { args.on_output(path, members, bytes, existing); };
@@ -568,8 +576,9 @@ void report_output(Arguments const& args, fs::path const& path, uint16_t members
     }
     else if (!args.command.empty() && !args.json && members)
     {
-        if (args.dashboard && args.dashboard->active()) args.dashboard->output_path(file_io::path_text(path), existing);
-        else { clear_progress(args); std::cout << file_io::path_text(path) << '\n' << std::flush; }
+        auto const current = file_io::path_text(path);
+        if (args.dashboard && args.dashboard->active()) args.dashboard->output_path(current, existing, previous);
+        else { clear_progress(args); std::cout << current << '\n' << std::flush; }
     }
 }
 
@@ -7891,6 +7900,7 @@ struct FarmingRun
     std::unique_ptr<group_grow::FarmingUpdateMailbox> membership_mailbox;
     std::vector<std::unique_ptr<group_grow::FarmingOwner>> owners;
     std::vector<fs::path> bound_directories;
+    std::span<fs::path> reported_directories;
     std::vector<group_grow::ConstructionPathBinding> relocation_bindings;
     std::vector<std::optional<group_grow::FarmingProgressFile>> progress;
     fs::path manifest;
@@ -7938,6 +7948,14 @@ struct FarmingRun
 
     fs::path directory_path(size_t lane) const
     { return bound_directories.empty() ? file_io::native_path(state.directories.at(lane).directory) : bound_directories.at(lane); }
+    fs::path rebind_output_paths(size_t lane)
+    {
+        if (reported_directories.empty()) return {};
+        auto& previous = reported_directories[lanes[lane].dashboard_lane];
+        auto const& current = bound_directories[lane];
+        if (previous == current) return {};
+        return std::exchange(previous, current);
+    }
     std::string dashboard_state(size_t lane, bool missing_outputs) const
     {
         auto const& d = state.directories[lane];
@@ -10455,11 +10473,11 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         if (present)
         {
             identities[i] = job.native_identity(directories[i]);
-            if (auto mount = args.implicit_mount_destinations.find(directories[i]); mount != args.implicit_mount_destinations.end())
+            if (i < previous && !job.relocated.contains(i))
+                present = identities[i] == job.saved->directories[i].directory_identity;
+            else if (auto mount = args.implicit_mount_destinations.find(directories[i]); mount != args.implicit_mount_destinations.end())
                 require(mount->second == identities[i], "mounted destination changed after discovery: " + file_io::path_text(directories[i]) +
                     ". Reconnect the selected drive and retry, or preview the current drives with plan");
-            if (i < previous && !job.relocated.contains(i) &&
-                identities[i] != job.saved->directories[i].directory_identity) present = false;
         }
         if (!present)
         {
@@ -16858,12 +16876,13 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         for (size_t i = 0; i < farm->lanes.size(); ++i)
         {
             auto const& lane = farm->lanes[i];
-            for (auto const& output : lane.outputs) if (!output.missing && !output.empty_capacity_probe)
+            auto const previous = farm->rebind_output_paths(i);
+            for (auto const& output : lane.outputs) if (output.complete || (output.ordinal == lane.ordinal && lane.visible_prefix))
             {
-                if (args.dashboard_job) args.dashboard_job->published(output.members, output.members,
-                    group_grow::DashboardJob::LaneFile{lane.dashboard_lane, output.ordinal});
-                report_output(args, group_output_path(farm->directory_path(i),
-                    output), uint16_t(output.members), output.bytes, true);
+                auto const members = output.complete ? output.members : lane.visible_prefix;
+                if (!args.dashboard_job || args.dashboard_job->published(members, members,
+                    group_grow::DashboardJob::LaneFile{lane.dashboard_lane, output.ordinal}) || !previous.empty())
+                    report_output(args, group_output_path(farm->directory_path(i), output), members, output.bytes, true, previous);
             }
         }
         finish_farming_forecast(args, *farm, total.stop_reason);
@@ -19952,26 +19971,28 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         }
         return true;
     };
-    if (farm) for (size_t i = 0; i < farm->lanes.size(); ++i)
-    {
-        auto const& lane = farm->lanes[i];
-        for (auto const& output : lane.outputs) if (output.complete)
-        {
-            progress_reporter.published(output.members, output.members, group_grow::DashboardJob::LaneFile{lane.dashboard_lane, output.ordinal});
-            report_output(args, group_output_path(farm->directory_path(i), output),
-                uint16_t(output.members), output.bytes, true);
-        }
-    }
     auto progress_file = [&](Destination const& d) -> std::optional<group_grow::DashboardJob::LaneFile>
     {
         if (!farm) return {};
         auto const& lane = farm->lanes[d.owner];
         return group_grow::DashboardJob::LaneFile{lane.dashboard_lane, lane.ordinal};
     };
-    for (auto const& d : destinations) if (d->complete && d->metrics.members)
+    for (auto const& d : destinations)
     {
-        progress_reporter.published(d->metrics.members, d->metrics.members, progress_file(*d));
-        report_output(args, d->path, uint16_t(d->metrics.members), d->metrics.final_bytes, true);
+        bool const sealed = d->complete && d->metrics.members;
+        auto const previous = farm ? farm->rebind_output_paths(d->owner) : fs::path{};
+        if (farm)
+        {
+            auto const& lane = farm->lanes[d->owner];
+            for (auto const& output : lane.outputs) if (output.complete && !(sealed && output.ordinal == lane.ordinal))
+            {
+                if (progress_reporter.published(output.members, output.members,
+                    group_grow::DashboardJob::LaneFile{lane.dashboard_lane, output.ordinal}) || !previous.empty())
+                    report_output(args, group_output_path(farm->directory_path(d->owner), output), output.members, output.bytes, true, previous);
+            }
+        }
+        if (sealed && (progress_reporter.published(d->metrics.members, d->metrics.members, progress_file(*d)) || !previous.empty()))
+            report_output(args, d->path, uint16_t(d->metrics.members), d->metrics.final_bytes, true, previous);
     }
     {
         uint64_t members = total.members;
@@ -25859,6 +25880,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
     args.allow_missing = independent;
     std::string queued;
     std::vector<std::unique_ptr<DirectoryLock>> held_locks;
+    std::vector<fs::path> reported_directories;
     std::optional<uint64_t> grant_refresh_members;
     bool renewing_grants = false, grant_refresh_pending = false;
     auto available = [](group_grow::FarmingState const& state, std::span<fs::path const> paths)
@@ -26376,6 +26398,16 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         farm->metadata = sum(farm->metadata, sum(group_grow::farming_extent_memory(*watched),
             product(group_grow::farming_state_text(*watched).size(), 4)));
         farm->metadata = sum(farm->metadata, product(policy_heads.capacity(), sizeof(policy_heads.front())));
+        if (!args.json && !args.command.empty())
+        {
+            // Keep the last reported mountpoint per original lane through absences.
+            // A compute retry before the output audit has not announced a new path.
+            reported_directories.resize(bindings.size());
+            farm->reported_directories = reported_directories;
+            for (size_t lane = 0; lane < bindings.size(); ++lane)
+                farm->metadata = sum(farm->metadata, std::max(group_grow::farm_metadata_detail::path_memory(reported_directories[lane]),
+                    group_grow::farm_metadata_detail::path_memory(bindings[lane])));
+        }
         require(farm->metadata < args.max_ram, "farming recovery observations exceed --max-host-ram");
         farm->select_available();
         bool const work = std::any_of(farm->lanes.begin(), farm->lanes.end(), [&](auto const& lane)
@@ -26518,7 +26550,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         check_cancel(args);
         auto now = available(*watched, current_bindings);
         if (current_bindings != bindings || now != present) held_locks.clear();
-        interrupted = interrupted || current_bindings != bindings;
+        interrupted = interrupted || current_bindings != bindings || (automatic && independent && now != present);
         // Construction resources are released before observing a changed
         // policy head. The ordinary reload validates its lineage and locks;
         // this read-only observation never adopts another writer's policy.
@@ -26545,19 +26577,22 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             catch (std::runtime_error const&)
             { return true; } // A staged head may disappear during publication; reload validates the resulting head.
         };
-        if (independent && !automatic && std::none_of(now.begin(), now.end(), [](auto value) { return value; })) return 4;
-        if (automatic && independent && std::none_of(now.begin(), now.end(), [](auto value) { return value; }))
+        auto observe_drives = [&]
+        {
+            current_bindings = farming_runtime_bindings(*watched, current_bindings, discovery_scopes, cancelled);
+            check_cancel(args); now = available(*watched, current_bindings);
+        };
+        auto no_drives = [&] { return std::none_of(now.begin(), now.end(), [](auto value) { return value; }); };
+        auto wait_for_drive = [&]
         {
             if (!args.quiet && !args.json) std::cerr << "[fill] waiting for a saved drive to return; committed work remains recoverable.\n";
-            while (std::none_of(now.begin(), now.end(), [](auto value) { return value; }))
+            while (no_drives())
             {
                 check_cancel(args);
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                current_bindings = farming_runtime_bindings(*watched, current_bindings, discovery_scopes, cancelled);
-                check_cancel(args); now = available(*watched, current_bindings);
+                observe_drives();
             }
-            interrupted = true;
-        }
+        };
         bool pending = boundary_pending(current_bindings, now) || policy_changed();
         if (!pending && !interrupted && missing && automatic && watched->control == "active")
         {
@@ -26566,11 +26601,16 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             {
                 check_cancel(args);
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                current_bindings = farming_runtime_bindings(*watched, current_bindings, discovery_scopes, cancelled);
-                check_cancel(args); now = available(*watched, current_bindings);
+                observe_drives();
                 pending = boundary_pending(current_bindings, now) || policy_changed();
             }
             interrupted = true;
+        }
+        if (independent && no_drives())
+        {
+            if (!automatic) return 4;
+            wait_for_drive(); interrupted = true;
+            pending = boundary_pending(current_bindings, now) || policy_changed();
         }
         if (!pending && !interrupted && refresh_grants && farming_members_available(*watched, now) &&
             (!grant_refresh_members || completed_members > *grant_refresh_members))
@@ -26600,7 +26640,25 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             return !result && missing ? 4 : result;
         }
         if (!args.quiet && !args.json) std::cerr << "[fill] recovering the saved job at a construction boundary.\n";
-        resume(*watched, manifest, current_bindings);
+        for (;;)
+        {
+            try
+            {
+                resume(*watched, manifest, current_bindings);
+                job = reload(*watched, current_bindings);
+                break;
+            }
+            catch (Interrupted const&) { throw; }
+            catch (std::runtime_error const&)
+            {
+                if (!automatic || !independent) throw;
+                // The last original can disconnect while the read-only reload
+                // is opening its replica. Retry only after witnessing that loss.
+                observe_drives();
+                if (!no_drives()) throw;
+                held_locks.clear(); wait_for_drive();
+            }
+        }
 #ifdef XCHPLOT2_GROUP_COMMANDS
         if (attach_compute->load())
         {
@@ -26608,7 +26666,6 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             if (!args.quiet && !args.json) std::cerr << "[fill] using newly selected compute pools for remaining work.\n";
         }
 #endif
-        job = reload(*watched, current_bindings);
     }
 }
 

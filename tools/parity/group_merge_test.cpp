@@ -8558,6 +8558,38 @@ void farming_path_rebinding(fs::path const& root, Members input, Config cfg)
         contents(farming_metadata_path(current, "grow-farm.plan", false)) == foreign_alias &&
         fs::is_empty(second) && fs::is_empty(unrelated),
         "live rediscovery rewrote a global replica, adopted a foreign job or lost a returned native member");
+    auto last_reported = unchanged_paths;
+    live_run->reported_directories = last_reported;
+    auto attempt = live_resume;
+    attempt.quiet = true; attempt.report_metrics = false;
+    attempt.dashboard_job = std::make_shared<DashboardJob>();
+    attempt.dashboard_job->published(1, 1, DashboardJob::LaneFile{0, 0});
+    std::vector<fs::path> announced;
+    attempt.on_output = [&](fs::path const& path, uint16_t, uint64_t, bool) { announced.push_back(path); };
+    auto limited = attempt; limited.max_ram = 1;
+    bool admission_failed = false;
+    try { (void)multiple_destinations(limited, &keys, live_run.get()); }
+    catch (std::runtime_error const& error)
+    { admission_failed = std::string_view(error.what()).find("destination metadata exceeds --max-host-ram") != std::string_view::npos; }
+    require(admission_failed && announced.empty() && last_reported == unchanged_paths,
+        "admission consumed a moved path before any public output was reported");
+    live_run->controls.control = "paused";
+    live_run->controls.destinations.resize(live_run->lanes.size(), "active");
+    for (int pass = 0; pass < 2; ++pass)
+        require(!multiple_destinations(attempt, &keys, live_run.get()), "paused public-prefix audit failed");
+    auto const reported = attempt.dashboard_job->progress();
+    require(announced == std::vector<fs::path>{group_path(returned_first, 0)} && last_reported == all_returned &&
+        reported.files == 1 && reported.inherited == 1 && !reported.fresh,
+        "retry omitted the moved public prefix or credited its sealed ordinal twice");
+    std::copy(unchanged_paths.begin(), unchanged_paths.end(), last_reported.begin());
+    attempt.dashboard_job = std::make_shared<DashboardJob>();
+    attempt.dashboard_job->published(1, 0, DashboardJob::LaneFile{0, 0}, file_io::path_text(group_path(current, 0)));
+    require(!multiple_destinations(attempt, &keys, live_run.get()), "moved publication audit failed");
+    DashboardFrame frame; attempt.dashboard_job->fill(frame, false);
+    auto const moved = attempt.dashboard_job->progress();
+    require(frame.latest_output == file_io::path_text(group_path(returned_first, 0)) &&
+        moved.files == 1 && moved.fresh == 1 && !moved.inherited,
+        "rechecking the last published path left its former mountpoint or credited another publication");
     live_run.reset();
     auto const copied = root / "native-rebind-copy"; fs::create_directory(copied);
     FarmingJob copy; copy.saved = state; for (auto const& directory : state.directories) copy.directories.push_back(file_io::native_path(directory.directory));
