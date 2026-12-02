@@ -455,10 +455,12 @@ resource details; `--json` emits the machine-readable report. An infeasible
 layout reports its reason and exits unsuccessfully. `--help` shows the common workflow;
 `--help-all` includes recovery, tuning and shared-compute options.
 
-For CPU-only local construction with `--compute off`, a preview checks
-whether available host memory can hold one producer and one destination
-workspace. An explicit `--max-host-ram` can lower this budget.
-An insufficient budget returns an unsuccessful status
+When local selection finds only CPUs, a preview checks whether available
+host memory can hold one producer and one destination workspace. This
+also applies to automatic device selection. When a compute pool can
+supply workers, `local-insufficient` keeps that option open.
+An explicit `--max-host-ram` can lower the local budget.
+For local-only work, an insufficient budget returns an unsuccessful status
 even when the farming layout fits. A fresh `fill` checks that budget before
 saving its job plan. JSON reports the layout in
 `farming_feasible` and the RAM check in `construction_ram`. A value of

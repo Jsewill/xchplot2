@@ -360,6 +360,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         "no member producer is enabled: use --compute auto for pool workers or --compute-local on for local generation");
     if (args.automatic_compute) return;
     args.local_compute = !args.local_devices.empty();
+    if (args.devices.empty()) args.local_device_backend.clear();
     bool const limited_backend = args.pool_offer_backend_set && args.pool_offer_backend != "auto";
     bool const limited_slots = args.pool_offer_slots && args.compute_settings.contains("--offer-slots");
     if (!args.automatic_local_compute)
@@ -381,6 +382,8 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         if (args.pool_offer_backend != "gpu" && (!args.backend_set || args.backend != "gpu"))
             for (auto& node : available_numa_nodes())
                 args.automatic_devices.push_back({cpu_device_id(node.node_id), "auto", std::move(node.cpus)});
+        auto const cpu_count = args.automatic_devices.size();
+        bool inventory_complete = true;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (args.pool_offer_backend != "cpu" && (!args.backend_set || args.backend != "cpu"))
         {
@@ -395,9 +398,17 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
                 }
             }
             catch (std::exception const& error)
-            { if (args.verbose) std::cerr << "[compute] Local GPU discovery: " << error.what() << '\n'; }
+            {
+                inventory_complete = false;
+                if (args.verbose) std::cerr << "[compute] Local GPU discovery: " << error.what() << '\n';
+            }
         }
 #endif
+        // Keep the observed local backend even when one native CPU needs no
+        // worker service. The requested backend still applies to pool workers.
+        if (!args.device_set && args.devices.empty() && inventory_complete && cpu_count &&
+            args.automatic_devices.size() == cpu_count)
+            args.local_device_backend = "cpu";
         args.local_compute = !args.automatic_devices.empty();
     };
     auto private_resources = [&]

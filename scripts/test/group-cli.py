@@ -694,6 +694,22 @@ def check_farm_guided_plans(run, command, verify, root):
         assert "raise --max-host-ram" in plan["construction_next"] and "MiB" in plan["infeasibility_reason"]
     fits = json.loads(run("plan", *admission, "-k", 18, "-M", "512M", "--capacity-bytes", "64M", "--json").stdout)
     assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
+    # A fresh automatic fill on a CPU-only host must price the same local
+    # producer, even if the single NUMA node needs no private worker service.
+    cpu_environment = {"ACPP_VISIBILITY_MASK": "omp", "CUDA_VISIBLE_DEVICES": ""}
+    pool = root / "CPU-only preview pool"
+    automatic = [directory, "--compute-directory", pool, "--max-total-members", 1, "--workers", 1,
+                 "--member-storage", "raw", "-k", 18, "--capacity-bytes", "64M", "-M", "16M"]
+    for compute in ([], ["--compute", "off"]):
+        for action in (["plan"], ["fill", "--plan-only"]):
+            plan = json.loads(run(*action, *automatic, *compute, "--json", code=2, environment=cpu_environment).stdout)
+            assert plan["farming_feasible"] and not plan["feasible"] and plan["construction_ram"] == "insufficient", plan
+        refused = run("fill", *automatic, *compute, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
+                      code=2, environment=cpu_environment)
+        assert "--max-host-ram" in refused.stderr and not list(directory.iterdir()) and not pool.exists()
+    remote = json.loads(run("plan", *automatic, "-k", 28, "-M", "256M", "--capacity-bytes", "4G",
+                            "--json", environment=cpu_environment).stdout)
+    assert remote["feasible"] and remote["construction_ram"] == "local-insufficient" and not pool.exists(), remote
     if sys.platform.startswith("linux"):
         import resource
 
