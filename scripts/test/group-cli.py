@@ -6892,14 +6892,14 @@ def check_automatic_compute(binary, root):
         assert digest(reference) == before, "explicit owner namespace was not preserved"
         # Kill a frozen worker while the owner is waiting on its lease. A new
         # process with the same enrolled identity takes over after expiration.
+        # Give its member transfers the ordinary socket timeout once it reconnects.
         if os.name == "nt":
             worker.kill()
             worker.wait(timeout=10)
         else:
             worker.send_signal(signal.SIGSTOP)
         recovering, recovering_log = start("second", "worker-restart", *plot, "--group-members", 3, "-S", SEED,
-                                            "--compute-local", "off", "--compute-socket-timeout-ms", 1000,
-                                            "-o", directory / "worker-restart")
+                                            "--compute-local", "off", "-o", directory / "worker-restart")
         time.sleep(0.3)
         assert recovering.poll() is None, recovering_log.read_text(encoding="utf-8")
         if worker.poll() is None:
