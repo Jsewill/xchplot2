@@ -1431,12 +1431,30 @@ inline bool replot_destination_available(ReplotReview const& review, size_t lane
     try { return std::filesystem::is_directory(path) && farming_directory_identity(path) == directory.directory_identity; }
     catch (std::exception const&) { return false; }
 }
+inline std::optional<stream_state::Stamp> replot_journal_stamp(std::filesystem::path const& path)
+{
+    file_io::Stat info{};
+    if (file_io::inspect_link(path, &info))
+    {
+        if (errno == ENOENT) return {};
+        throw std::runtime_error("cannot inspect migration journal: " + file_io::path_text(path));
+    }
+    require(file_io::is_regular(info.st_mode), "expected regular migration journal: " + file_io::path_text(path));
+    return stream_state::stamp(info);
+}
+using ReplotJournalStamps = std::vector<std::pair<std::filesystem::path, std::optional<stream_state::Stamp>>>;
 inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
-    std::string const& review_digest, uint64_t memory_limit, bool allow_missing = false)
+    std::string const& review_digest, uint64_t memory_limit, bool allow_missing = false, ReplotJournalStamps* inspected = nullptr)
 {
     auto const& directories = review.farm.directories;
     require(!directories.empty() && directories.size() <= 1024, "invalid replot replica scope");
     ReplotJournalSet result;
+    auto present_file = [&](std::filesystem::path const& path)
+    {
+        auto const stamp = replot_journal_stamp(path);
+        if (inspected) inspected->emplace_back(path, stamp);
+        return stamp.has_value();
+    };
     std::vector<std::filesystem::path> present;
     for (size_t lane = 0; lane < directories.size(); ++lane)
         if (replot_destination_available(review, lane)) present.push_back(file_io::native_path(directories[lane].directory));
@@ -1449,8 +1467,7 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
         for (bool pending : {false, true})
         {
             auto const path = pending ? file_io::native_path(file_io::path_text(replica.path) + ".next") : replica.path;
-            file_io::Stat info{};
-            if (file_io::inspect_link(path, &info)) { require(errno == ENOENT, "cannot inspect migration controller journal"); continue; }
+            if (!present_file(path)) continue;
             auto const file = read_farming_state(path, memory_limit / 4); auto state = parse_replot_journal(file.body, memory_limit / 4);
             require(state.review_digest == review_digest && state.authority_directory == file_io::path_text(authority_root) &&
                 state.authority_identity == farming_directory_identity(authority_root) && state.authority_host == profile_detail::host_name() &&
@@ -1480,8 +1497,7 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
         for (bool pending : {false, true})
         {
             auto const path = pending ? file_io::native_path(file_io::path_text(replica.path) + ".next") : replica.path;
-            file_io::Stat info{};
-            if (file_io::inspect_link(path, &info)) { require(errno == ENOENT, "cannot inspect replot journal replica"); continue; }
+            if (!present_file(path)) continue;
             auto file = read_farming_state(path, memory_limit / 4);
             auto state = parse_replot_journal(file.body, memory_limit / 4);
             require(state.review_digest == review_digest, "replot journal belongs to another reviewed migration");
@@ -1543,7 +1559,7 @@ inline bool replot_authority_matches(ReplotJournalSet const& saved, ReplotJourna
     auto const& authority = *saved.authority;
     return current.digest == (authority.pending ? authority.pending_digest : authority.digest);
 }
-inline bool replot_journals_unchanged(ReplotJournalSet const& saved)
+inline bool replot_journals_unchanged(ReplotJournalSet const& saved, bool report_errors = false)
 {
     try
     {
@@ -1558,14 +1574,12 @@ inline bool replot_journals_unchanged(ReplotJournalSet const& saved)
             for (bool pending : {false, true})
             {
                 auto const path = pending ? file_io::native_path(file_io::path_text(replica.path) + ".next") : replica.path;
-                auto const& expected = pending ? replica.pending : replica.published; file_io::Stat info{};
-                if (expected) { if (stream_state::stamp(path) != *expected) return false; }
-                else if (!file_io::inspect_link(path, &info) || errno != ENOENT) return false;
+                if (replot_journal_stamp(path) != (pending ? replica.pending : replica.published)) return false;
             }
         }
         return true;
     }
-    catch (std::exception const&) { return false; }
+    catch (std::exception const&) { if (report_errors) throw; return false; }
 }
 inline void publish_replot_journals(ReplotJournalSet& saved, ReplotJournal const& state,
     uint64_t memory_limit, std::function<void()> const& check)

@@ -15657,7 +15657,7 @@ int print_farming_status_once(Arguments args)
     }
     return incomplete ? 2 : 0;
 }
-template <typename Observe> int print_watched_status(Arguments const& args, Observe observe)
+template <typename Observe> int print_watched_status(Arguments const& args, Observe observe, bool retry_unavailable = true)
 {
     bool observed = false;
     for (;;)
@@ -15671,7 +15671,7 @@ template <typename Observe> int print_watched_status(Arguments const& args, Obse
         catch (Interrupted const&) { throw; }
         catch (std::runtime_error const& error)
         {
-            if (!args.status_watch || !observed) throw;
+            if (!args.status_watch || !observed || !retry_unavailable) throw;
             if (args.dashboard)
             {
                 group_grow::DashboardFrame frame; frame.title="status"; frame.summary="Waiting for next observation";
@@ -21338,15 +21338,43 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
     auto stamp_json = [&](std::ostream& out, stream_state::Stamp const& stamp)
     { out << "{\"device\":" << stamp.device << ",\"inode\":" << stamp.inode << ",\"bytes\":" << stamp.bytes
         << ",\"mtime\":" << stamp.mtime << ",\"mtime_ns\":" << stamp.mtime_ns << ",\"ctime\":" << stamp.ctime << ",\"ctime_ns\":" << stamp.ctime_ns << '}'; };
+    bool review_missing = false;
+    auto review_present = [&]
+    {
+        if (!inputs.stamp) return true;
+        file_io::Stat info{};
+        if (file_io::inspect_link(args.from_plan, &info))
+        {
+            if (errno == ENOENT) { review_missing = true; return false; }
+            throw std::runtime_error("cannot inspect the selected migration review: " + file_io::path_text(args.from_plan));
+        }
+        require(file_io::is_regular(info.st_mode) && stream_state::stamp(info) == *inputs.stamp,
+            "The selected migration review changed. Run xchplot2 status --from-plan with the intended review.");
+        review_missing = false;
+        return true;
+    };
     for (unsigned attempt = 0; attempt < 3; ++attempt)
     {
-        check_cancel(args); ReplotJournalSet saved;
-        try { saved = load_replot_journals(inputs.review, inputs.digest, args.max_ram - inputs.memory_bytes, true); }
-        catch (std::exception const& error)
+        check_cancel(args); if (!review_present()) break;
+        ReplotJournalSet saved; ReplotJournalStamps inspected;
+        try { saved = load_replot_journals(inputs.review, inputs.digest, args.max_ram - inputs.memory_bytes, true,
+            attempt == 2 ? &inspected : nullptr); }
+        catch (std::exception const&)
         {
             check_cancel(args); if (attempt < 2) continue;
-            throw std::runtime_error(std::string("cannot obtain a stable migration status snapshot; retry --status if a coordinator is active: ") + error.what());
+            if (!review_present()) break;
+            // An atomic publication can move .next after the native lookup
+            // but before the open, or advance a replica already read.
+            if (std::any_of(inspected.begin(), inspected.end(), [](auto const& file)
+                { return replot_journal_stamp(file.first) != file.second; })) break;
+            throw;
         }
+        auto snapshot_current = [&]
+        {
+            if (!review_present()) return false;
+            try { return replot_journals_unchanged(saved, true); }
+            catch (std::runtime_error const&) { if (attempt < 2) return false; throw; }
+        };
         if (saved.present) validate_replot_progress(review, saved.state);
         auto output_path = [&](uint64_t batch)
         {
@@ -21683,7 +21711,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             if (ok) space << product(current.f_bavail, current.f_frsize); else space << "null";
             space << '}'; if (!matches) details << "  reviewed destination root " << path << ": unavailable or changed native identity\n"; bounded();
         }
-        if (!replot_journals_unchanged(saved) || (inputs.stamp && stream_state::stamp(args.from_plan) != *inputs.stamp)) continue;
+        if (!snapshot_current()) continue;
         auto const phase = saved.present ? replot_phase_name(saved.state.phase) : available ? "no-journal-found" : "unavailable";
         std::string_view const policy_binding = saved.present ? replot_policy_binding(saved.state, saved.digest, inputs.policy_digest,
             inputs.revalidation ? &*inputs.revalidation : nullptr) : "no-journal";
@@ -21765,7 +21793,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             diagnosis.unknowns = services.diagnosis.unknowns + "; " + compute.diagnosis.unknowns;
         }
         next = diagnosis.next;
-        if (!replot_journals_unchanged(saved) || (inputs.stamp && stream_state::stamp(args.from_plan) != *inputs.stamp)) continue;
+        if (!snapshot_current()) continue;
         if (args.dashboard)
         {
             using Frame=group_grow::DashboardFrame;
@@ -21851,7 +21879,32 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         }
         return available && observations_ok && live_complete && !saved.authority_missing ? 0 : 2;
     }
-    throw std::runtime_error("migration progress changed during the bounded read-only status snapshot; retry --status");
+    StatusDiagnosis diagnosis{"snapshot-changing", "The migration journal changed while status was reading it.",
+        "migration status", "journal publication changed during the bounded observations", "current migration progress",
+        args.status_watch ? "Waiting for the next read-only observation." : "Follow progress with " +
+            farming_next_command({"xchplot2", "status", "--watch", "--from-plan", file_io::path_text(args.from_plan)}), false};
+    if (review_missing)
+    {
+        diagnosis.status = "review-unavailable"; diagnosis.condition = "The selected migration review is unavailable.";
+        diagnosis.evidence = file_io::path_text(args.from_plan);
+        diagnosis.next = "Reconnect the drive holding the original review or run status again with the intended --from-plan file.";
+    }
+    if (args.dashboard)
+    {
+        group_grow::DashboardFrame frame; frame.title = "migration status   read-only";
+        frame.summary = review_missing ? "Waiting for the selected review" : "Waiting for journal publication";
+        frame.add(group_grow::DashboardFrame::overview, diagnosis.condition, diagnosis.next);
+        args.dashboard->observe(std::move(frame));
+    }
+    if (args.json)
+    {
+        std::cout << "{\"replot_status\":true,\"read_only\":true,\"inspection_complete\":false,\"journal_snapshot_consistent\":false"
+            << ",\"observed_at_unix_ms\":" << observed_at << ",\"diagnosis\":";
+        print_status_diagnosis(std::cout, diagnosis, true);
+        std::cout << ",\"next_safe_action\":" << json_string(diagnosis.next) << "}\n";
+    }
+    else if (!args.dashboard && !args.quiet) print_status_diagnosis(std::cout, diagnosis, false);
+    return 2;
 }
 #endif
 struct ReplotConstructionAudit
@@ -27085,14 +27138,16 @@ int run(Arguments const& supplied)
             auto const saved = load_replot_review(inspect);
             require(args.parent_farming_job.empty() || saved.review.farm.job_id == args.parent_farming_job,
                 "The mounted destination belongs to a different job than its recorded parent. Restore an original drive and retry");
-            auto const journal = group_grow::load_replot_journals(saved.review, saved.digest, inspect.max_ram - saved.memory_bytes, true);
-            if (!args.replot_status && journal.present && journal.state.phase == group_grow::ReplotPhase::complete &&
-                std::all_of(journal.replicas.begin(), journal.replicas.end(), [&](auto const& replica)
-                { return !replica.available || (replica.published && !replica.pending && replica.digest == journal.digest); }))
+            if (!args.replot_status)
             {
-                // The completed handoff belongs to ordinary fill recovery.
-                // Retain migration history for explicit status/plan inspection.
-                args.replot = false; args.replot_inventory.clear(); break;
+                auto const journal = group_grow::load_replot_journals(saved.review, saved.digest, inspect.max_ram - saved.memory_bytes, true);
+                if (journal.present && journal.state.phase == group_grow::ReplotPhase::complete &&
+                    std::all_of(journal.replicas.begin(), journal.replicas.end(), [&](auto const& replica)
+                    { return !replica.available || (replica.published && !replica.pending && replica.digest == journal.digest); }))
+                {
+                    // The completed handoff belongs to ordinary fill recovery.
+                    args.replot = false; args.replot_inventory.clear(); break;
+                }
             }
             require(!args.extend && !args.update && !args.cancel_update && args.relocations.empty() && !args.allow_missing,
                 "migration jobs resume their saved scope; use a reviewed revalidation to change it");
@@ -27171,7 +27226,9 @@ int run(Arguments const& supplied)
         if (args.replot_status)
         {
 #if defined(__linux__) || defined(_WIN32)
-            return print_watched_status(args, [&] { return print_replot_status(args, migration); });
+            // Journal publication produces its own partial observation. Other
+            // failures need attention even after a successful watch refresh.
+            return print_watched_status(args, [&] { return print_replot_status(args, migration); }, false);
 #else
             throw std::runtime_error("migration status requires a supported native filesystem identity implementation");
 #endif
