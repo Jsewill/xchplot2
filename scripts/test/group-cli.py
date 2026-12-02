@@ -2742,7 +2742,7 @@ def check(binary, root, reference=None, suite="all"):
     assert "reserved .xchplot2" in refused.stderr and not blocked_output.exists()
     blocked_job = root / "reserved batch output.tsv"
     for fmt, members in (("gplot-v2", ""), ("raw-v2", ""), ("gplot-v2-grouped", " 1")):
-        blocked_job.write_text("".join(f'18 2 0 0 {fmt} {"ab" * 32} "" {json.dumps(str(blocked_output), ensure_ascii=False)} '
+        blocked_job.write_text("".join(f'18 2 0 0 {fmt} {rows[0][5]} "" {json.dumps(str(blocked_output), ensure_ascii=False)} '
                                        f'"{name}"{members}\n' for name in ("available.gplot", ".xchplot2")), encoding="utf-8")
         refused = run("batch", blocked_job, "--devices", "cpu", "--compute", "off", "-M", "512M", code=2)
         assert "reserved .xchplot2" in refused.stderr and not blocked_output.exists()
@@ -3772,7 +3772,7 @@ def check_replot(binary, root, reference=None):
                                 capture_output=True, text=True, encoding="utf-8", env=env, timeout=180)
         counter += 1
         (directory / f"{counter:03d}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
-        assert SEED not in result.stdout + result.stderr, "migration diagnostics exposed the private seed"
+        assert SEED not in (result.stdout + result.stderr).lower(), "migration diagnostics exposed the private seed"
         assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
         return result
 
@@ -3801,7 +3801,7 @@ def check_replot(binary, root, reference=None):
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=30)
-        assert SEED not in log.read_text(encoding="utf-8")
+        assert SEED not in log.read_text(encoding="utf-8").lower()
 
     # The caller's large memory grant must survive public serialization too.
     large_root = directory / "large inventory"
@@ -4798,7 +4798,7 @@ def check_replot(binary, root, reference=None):
     assert successor_metadata["saved_successor"] and successor_metadata["metadata_only"] and successor_metadata["feasible"] is None
     assert successor_metadata["selected_policy_digest"] == stale["successor_digest"]
     assert successor_metadata["reviewed_journal_digest"] == stale["reviewed_journal_digest"] and migration_snapshot() == before_status
-    flags(legacy_plot_public_keys={str(source): "ab" * 48})
+    flags(legacy_plot_public_keys={str(source): FARMING_PLOT_KEY})
     imported_mismatch = run("fill", "--from-plan", stale_successor, "--harvester", profile_file, *adapter, *options, code=2)
     assert "original public key" in imported_mismatch.stdout + imported_mismatch.stderr
     assert migration_snapshot() == before_status, "unverified imported source metadata activated a policy or changed saved local defaults"
@@ -4996,20 +4996,26 @@ def check_replot(binary, root, reference=None):
     proof = run("verify", final, "--full", "--trials", 100)
     found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
     assert found and int(found[1]) > 0
-    assert header(final)[3] == 1
+    group, k, strength, count, meta, memo = header(final)
+    assert count == 1
     run("fill", farm, "--resume", "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet")
     assert digest(final) == replacement_hash and list(farm.glob("*.gplot")) == [final]
     held = directory / "held migration replacement"
     final.rename(held)
-    foreign = farm / f"grow-group-{0:020d}-p{'ab' * 32}.gplot"
-    handoff_status = ["status", "--manifest", private_record(farm, "grow-farm.plan"), "--inspect", "--json"]
+    # Even the correct ordinary member ID cannot replace the migration's assigned name.
+    first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, meta))).hexdigest()
+    foreign = farm / f"grow-group-{0:020d}-p{first}.gplot"
+    handoff_status = ["status", "--manifest", private_record(farm, "grow-farm.plan"), "--inspect"]
     try:
         for renamed in (False, True):
             if renamed:
                 held.rename(foreign)
             surviving = snapshot(farm)
-            check = json.loads(run(*handoff_status, code=2).stdout)
-            assert not check["inspection_complete"] and "migration replacement missing" in check["destinations"][0]["reason"]
+            check = json.loads(run(*handoff_status, "--json", code=2).stdout)
+            lane, = check["destinations"]
+            assert not check["inspection_complete"] and "migration replacement missing" in lane["reason"]
+            assert Path(lane["inspection_path"]) == (foreign if renamed else farm)
+            assert "migration replacement missing" in run(*handoff_status, code=2).stdout
             for action in ("plan", "fill"):
                 refused = run(action, farm, "--devices", "cpu", "--compute", "off", "-M", ram, "--quiet", code=2)
                 assert "migration replacement missing" in refused.stderr
@@ -5017,9 +5023,8 @@ def check_replot(binary, root, reference=None):
             assert not source.exists()
     finally:
         (foreign if foreign.exists() else held).rename(final)
-    assert json.loads(run(*handoff_status).stdout)["inspection_complete"]
+    assert json.loads(run(*handoff_status, "--json").stdout)["inspection_complete"]
     if reference:
-        group, k, strength, count, meta, memo = header(final)
         fragments = directory / "reference fragments"
         fragments.mkdir()
         raw = fragments / "0.plot2"
