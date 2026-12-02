@@ -900,6 +900,9 @@ def check(binary, root, service_manager=False):
         directories["former-plotter"] = root / "unpartitioned-account"
         former = status("former-plotter")
         assert former["plotting_scope"] == "ordinary-fill" and not former["worker_pool_id"], former
+        run("former-plotter", "leave")
+        run("former-plotter", "worker")  # An old service unit can still dispatch after lending was disabled.
+        assert not status("former-plotter")["worker_pool_id"], "inactive lifecycle commands selected a lending pool"
         refused = run("former-plotter", "join", "--interface", "lo", "--join-policy", "invite", code=1)
         assert "private invitation" in refused.stderr and not status("former-plotter")["worker_pool_id"], refused
         # Discover the sole live pool, then explicitly choose the offline primary. Its next

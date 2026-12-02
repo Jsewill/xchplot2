@@ -212,6 +212,34 @@ int main()
             require(!load_pool(path)->defaults.used_for_plotting(true), "withdrawing the source left it enabled for fill");
         }
         auto authority = create_pool(root / "authority", "storage machine");
+        for (bool lent : {false, true})
+        {
+            auto host = open_or_create_pool(root / (lent ? "old-lender" : "old-plotter"), "old fill", true);
+            if (lent) { (void)lock_worker_command(host); (void)lock_running_worker(host, true); }
+            auto const profile = host.directory / "profile";
+            std::ifstream input(profile, std::ios::binary);
+            std::string text{std::istreambuf_iterator<char>(input), {}}; input.close();
+            auto const header = text.find('\n');
+            require(text.substr(0, header) == "xchplot2-compute-10", "unexpected new first-fill profile");
+            text.replace(0, header, "xchplot2-compute-9");
+            { std::ofstream saved(profile, std::ios::binary); saved << text; }
+            auto old = *load_pool(host.directory);
+            auto const expected = lent ? host.pool_id : std::string{};
+            require(old.worker_pool_id() == expected, "historical first-fill worker selection changed");
+            if (lent)
+            {
+                auto active = old.defaults; active.worker_lifetime = WorkerLifetime::Foreground;
+                configure_pool(old, active);
+                auto running = *load_pool(host.directory);
+                (void)lock_worker_command(running);
+                require(load_pool(host.directory)->legacy_worker_selection, "an active older worker was forced to change its profile");
+                configure_pool(running, old.defaults);
+            }
+            (void)lock_running_worker(old, true); (void)lock_worker_command(old);
+            auto current = *load_pool(host.directory);
+            require(!current.legacy_worker_selection && current.worker_pool_id() == expected && current.defaults.worker_pool == expected,
+                "worker lifecycle changed the historical lending preference");
+        }
         require(!open_or_create_pool(authority.directory, "fill", true).local_fill_seed,
             "automatic fill replaced an explicitly created pool's seed scope");
         require(authority.can_invite && !authority.node_id.empty() && !authority.authority_expired && !authority.certificate_expired &&
