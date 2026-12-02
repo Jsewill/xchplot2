@@ -34,10 +34,8 @@ namespace {
 // sycl_backend::acquire_twophase_scratch in SyclBackend.hpp.
 //
 // Under-sizing is safe, not fatal: a bucket that overruns cand_cap sets the
-// sticky overflow flag, run_t3_match_twophase returns false, and the caller
-// rewinds the output counter and redoes the range through the single-kernel
-// path, which is correct for any skew. That makes this a pure
-// speed/memory dial — the failure mode is "slower", never "wrong".
+// sticky overflow flag. The two-phase match restores the original output
+// count so its caller can retry the entire range with the single kernel.
 
 // ---- Phase 2 prototype: two-phase T3 match ----------------------------
 //
@@ -62,10 +60,8 @@ namespace {
 // atomic, which is fine — T3 output is sorted by proof_fragment
 // afterward.
 //
-// Returns false when a bucket overflowed the candidate scratch (skewed
-// distributions at small k / high strength) — the caller restores the
-// output counter and re-runs the range through the single-kernel path,
-// which is correct for any skew.
+// With no scratch, the output counter is untouched. On overflow, restore
+// its original value so the single-kernel path can retry the entire range.
 [[nodiscard]] bool run_t3_match_twophase(
     AesHashKeys const& keys,
     FeistelKey const& fk,
@@ -105,6 +101,8 @@ namespace {
     auto* scratch_p = sycl_backend::acquire_twophase_scratch(q, cand_cap);
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
+    uint64_t saved_count;
+    q.memcpy(&saved_count, d_out_count, sizeof(saved_count)).wait();
     uint32_t* d_cand_l     = scratch.d_cand_l;
     uint32_t* d_cand_r     = scratch.d_cand_r;
     uint64_t* d_cand_count = scratch.d_cand_count;
@@ -299,9 +297,7 @@ namespace {
     // — the per-queue cache owns the buffers for the process lifetime.
     q.wait();
 
-    uint32_t overflowed = 0;
-    q.memcpy(&overflowed, d_overflow, sizeof(uint32_t)).wait();
-    return overflowed == 0;
+    return sycl_backend::finish_twophase_match(q, d_overflow, d_out_count, saved_count);
 }
 
 // Two-phase variant of launch_t3_match_section_pair (streaming-tier
@@ -348,6 +344,8 @@ namespace {
     auto* scratch_p = sycl_backend::acquire_twophase_scratch(q, cand_cap);
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
+    uint64_t saved_count;
+    q.memcpy(&saved_count, d_out_count, sizeof(saved_count)).wait();
     uint32_t* d_cand_l     = scratch.d_cand_l;
     uint32_t* d_cand_r     = scratch.d_cand_r;
     uint64_t* d_cand_count = scratch.d_cand_count;
@@ -511,9 +509,7 @@ namespace {
 
     q.wait();
 
-    uint32_t overflowed = 0;
-    q.memcpy(&overflowed, d_overflow, sizeof(uint32_t)).wait();
-    return overflowed == 0;
+    return sycl_backend::finish_twophase_match(q, d_overflow, d_out_count, saved_count);
 }
 
 } // namespace
@@ -554,19 +550,14 @@ void launch_t3_match_all_buckets(
     // wrong rows in Phase B). Fall through to the single-kernel path
     // beyond that — and on candidate-scratch overflow (skewed buckets),
     // rewind the output counter and redo the range single-kernel.
-    if (out_capacity <= UINT32_MAX) {
-        uint64_t saved_count = 0;
-        q.memcpy(&saved_count, d_out_count, sizeof(uint64_t)).wait();
-        if (run_t3_match_twophase(
-                keys, fk, d_sorted_meta, d_sorted_xbits, d_sorted_mi,
-                d_offsets, d_fine_offsets, num_match_keys,
-                k, num_section_bits, num_match_target_bits, fine_bits,
-                target_mask, num_test_bits,
-                d_out_pairings, d_out_count, out_capacity, l_count_max,
-                bucket_begin, bucket_end, d_aes_tables, q)) {
-            return;
-        }
-        q.memcpy(d_out_count, &saved_count, sizeof(uint64_t)).wait();
+    if (out_capacity <= UINT32_MAX && run_t3_match_twophase(
+            keys, fk, d_sorted_meta, d_sorted_xbits, d_sorted_mi,
+            d_offsets, d_fine_offsets, num_match_keys,
+            k, num_section_bits, num_match_target_bits, fine_bits,
+            target_mask, num_test_bits,
+            d_out_pairings, d_out_count, out_capacity, l_count_max,
+            bucket_begin, bucket_end, d_aes_tables, q)) {
+        return;
     }
 
     constexpr size_t threads = match_threads;
@@ -640,20 +631,15 @@ void launch_t3_match_section_pair(
 
     // Two-phase split, on by default (Minimal-tier path). u32 gate and
     // overflow fallback — see launch_t3_match_all_buckets.
-    if (out_capacity <= UINT32_MAX) {
-        uint64_t saved_count = 0;
-        q.memcpy(&saved_count, d_out_count, sizeof(uint64_t)).wait();
-        if (run_t3_match_section_pair_twophase(
-                keys, fk, d_meta_l_slice, section_l_row_start,
-                d_meta_r_slice, section_r_row_start,
-                d_sorted_xbits, d_sorted_mi, d_offsets, d_fine_offsets,
-                num_match_keys, k, num_section_bits, num_match_target_bits,
-                fine_bits, target_mask, num_test_bits,
-                d_out_pairings, d_out_count, out_capacity, l_count_max,
-                bucket_begin, bucket_end, d_aes_tables, q)) {
-            return;
-        }
-        q.memcpy(d_out_count, &saved_count, sizeof(uint64_t)).wait();
+    if (out_capacity <= UINT32_MAX && run_t3_match_section_pair_twophase(
+            keys, fk, d_meta_l_slice, section_l_row_start,
+            d_meta_r_slice, section_r_row_start,
+            d_sorted_xbits, d_sorted_mi, d_offsets, d_fine_offsets,
+            num_match_keys, k, num_section_bits, num_match_target_bits,
+            fine_bits, target_mask, num_test_bits,
+            d_out_pairings, d_out_count, out_capacity, l_count_max,
+            bucket_begin, bucket_end, d_aes_tables, q)) {
+        return;
     }
 
     constexpr size_t threads = 256;

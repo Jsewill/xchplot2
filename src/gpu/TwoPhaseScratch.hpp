@@ -182,6 +182,16 @@ inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q,
     return nullptr;
 }
 
+// A partial pass may already have appended rows before a bucket overflowed.
+inline bool finish_twophase_match(sycl::queue& q, uint32_t const* overflow,
+                                  uint64_t* output_count, uint64_t saved_count)
+{
+    uint32_t overflowed = 0;
+    q.memcpy(&overflowed, overflow, sizeof(overflowed)).wait();
+    if (overflowed) q.memcpy(output_count, &saved_count, sizeof(saved_count)).wait();
+    return overflowed == 0;
+}
+
 // Bytes the two-phase scratch currently holds on this queue. The bench VRAM
 // watchdog uses this to separate the tier's modelled footprint from the
 // optional scratch sitting on top of it — so it can tell "this tier is over

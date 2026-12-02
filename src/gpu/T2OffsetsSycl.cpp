@@ -120,9 +120,8 @@ namespace {
 //     (meta / match_info / x_bits).
 // Tiled one bucket at a time so the candidate scratch stays bounded.
 //
-// Returns false when a bucket overflowed the candidate scratch — the
-// caller rewinds the output counter and re-runs the range through the
-// single-kernel path, which tolerates any skew.
+// With no scratch, the output counter is untouched. On overflow, restore
+// its original value so the single-kernel path can retry the entire range.
 [[nodiscard]] bool run_t2_match_twophase(
     AesHashKeys const& keys,
     uint64_t const* d_sorted_meta,
@@ -164,6 +163,8 @@ namespace {
     auto* scratch_p = sycl_backend::acquire_twophase_scratch(q, cand_cap);
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
+    uint64_t saved_count;
+    q.memcpy(&saved_count, d_out_count, sizeof(saved_count)).wait();
     uint32_t* d_cand_l     = scratch.d_cand_l;
     uint32_t* d_cand_r     = scratch.d_cand_r;
     uint64_t* d_cand_count = scratch.d_cand_count;
@@ -346,9 +347,7 @@ namespace {
     // no free — the per-queue cache owns the buffers.
     q.wait();
 
-    uint32_t overflowed = 0;
-    q.memcpy(&overflowed, d_overflow, sizeof(uint32_t)).wait();
-    return overflowed == 0;
+    return sycl_backend::finish_twophase_match(q, d_overflow, d_out_count, saved_count);
 }
 
 } // namespace
@@ -389,18 +388,13 @@ void launch_t2_match_all_buckets(
     // row indices as u32, which wraps at k = 32 stream capacities. On
     // candidate-scratch overflow (skewed buckets), rewind the output
     // counter and redo the range through the single-kernel path.
-    if (out_capacity <= UINT32_MAX) {
-        uint64_t saved_count = 0;
-        q.memcpy(&saved_count, d_out_count, sizeof(uint64_t)).wait();
-        if (run_t2_match_twophase(
-                keys, d_sorted_meta, d_sorted_mi, d_offsets, d_fine_offsets,
-                num_match_keys, k, num_section_bits, num_match_target_bits,
-                fine_bits, target_mask, num_test_bits, num_match_info_bits, half_k,
-                d_out_meta, d_out_mi, d_out_xbits, d_out_count, out_capacity,
-                l_count_max, bucket_begin, bucket_end, d_aes_tables, q)) {
-            return;
-        }
-        q.memcpy(d_out_count, &saved_count, sizeof(uint64_t)).wait();
+    if (out_capacity <= UINT32_MAX && run_t2_match_twophase(
+            keys, d_sorted_meta, d_sorted_mi, d_offsets, d_fine_offsets,
+            num_match_keys, k, num_section_bits, num_match_target_bits,
+            fine_bits, target_mask, num_test_bits, num_match_info_bits, half_k,
+            d_out_meta, d_out_mi, d_out_xbits, d_out_count, out_capacity,
+            l_count_max, bucket_begin, bucket_end, d_aes_tables, q)) {
+        return;
     }
 
     constexpr size_t threads = match_threads;

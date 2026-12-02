@@ -124,6 +124,15 @@ int main()
     set_twophase_budget(q, 812);
     auto* scratch = acquire_twophase_scratch(q, 100);
     assert(scratch && twophase_bytes_held(q) == 812);
+    for (uint32_t overflowed : {0U, 1U}) {
+        uint64_t const appended = 29, original = 7;
+        q.memcpy(scratch->d_cand_count, &appended, sizeof(appended)).wait();
+        q.memcpy(scratch->d_overflow, &overflowed, sizeof(overflowed)).wait();
+        assert(finish_twophase_match(q, scratch->d_overflow, scratch->d_cand_count, original) == !overflowed);
+        uint64_t count = 0;
+        q.memcpy(&count, scratch->d_cand_count, sizeof(count)).wait();
+        assert(count == (overflowed ? original : appended));
+    }
     assert(acquire_twophase_scratch(q, 100) == scratch);
     assert(!acquire_twophase_scratch(q, 101));
     set_twophase_budget(q, 811);
