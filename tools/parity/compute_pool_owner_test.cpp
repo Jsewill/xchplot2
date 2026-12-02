@@ -1757,7 +1757,9 @@ void owner_dashboard_feed()
     healed.plan_fill(open, {{present, absent, paused}, 0, 12, 2, 5});
     DashboardFrame before;
     healed.fill(before, false);
-    require(before.latest_output.empty() && !before.progress && before.metrics[1].detail == "5   up to 12" &&
+    require(before.latest_output.empty() && !before.progress && before.member_limit_progress == std::pair<uint64_t,uint64_t>{5,12} &&
+        before.elapsed_seconds && before.metrics[0].detail == "Awaiting publication" && before.metrics[1].detail == "5   up to 12" &&
+        before.panels[1].rows[1].detail == "2 / 3" && before.panels[1].rows[2].detail == "0 new   5 inherited" &&
         before.metrics[2].detail == "2" && before.ledger[0].state == "missing-outputs" &&
         before.ledger[0].missing_members == 3 && !before.ledger[1].files && !before.ledger[1].missing_files,
         "a resume audit reported a new publication, an exact open target, or known output on an unavailable drive");
@@ -1785,7 +1787,36 @@ void owner_dashboard_feed()
     fixed.members.expected = fixed.members.minimum = 3; fixed.members.maximum = 3;
     healed.plan_fill(fixed, {{after.ledger[0]}, 0, 12, 3, 9});
     DashboardFrame bounded; healed.fill(bounded, false);
-    require(bounded.progress == std::pair<uint64_t,uint64_t>{9,12}, "a fixed publication plan lost its measured progress");
+    require(bounded.progress == std::pair<uint64_t,uint64_t>{9,12} && !bounded.member_limit_progress,
+        "a fixed publication plan lost its measured progress");
+    // A file can expose an inherited prefix before the rest of its group is
+    // durable. Its original path must still be independently reportable.
+    grow_controller_test::FarmingRun partial_farm;
+    auto& drive = partial_farm.state.directories.emplace_back();
+    drive.directory = "plots"; drive.layout.files = 3; drive.layout.total_members = 9;
+    auto& other_drive = partial_farm.state.directories.emplace_back();
+    other_drive.directory = "other plots"; other_drive.layout.files = 1; other_drive.layout.total_members = 3;
+    partial_farm.available = {1,1}; partial_farm.lanes.resize(2); partial_farm.lanes[1].dashboard_lane = 1;
+    auto& lane = partial_farm.lanes.front(); lane.ordinal = 1; lane.completed_files = 1;
+    lane.completed_members = 3; lane.visible_prefix = 1;
+    partial_farm.state.max_groups = 3;
+    partial_farm.performance.forecast.members.open = true;
+    partial_farm.performance.forecast.members.maximum = 5;
+    DashboardJob prefix_job(std::chrono::steady_clock::now() - std::chrono::seconds(20));
+    partial_farm.dashboard_plan(prefix_job); DashboardFrame prefix; prefix_job.fill(prefix, false);
+    require(prefix.elapsed_seconds >= 20 && !prefix.progress && prefix.member_limit_progress == std::pair<uint64_t,uint64_t>{4,9} &&
+        prefix.ledger[0].members == 4 && prefix.ledger[0].files == 2, "group-limited open fill omitted its public prefix or elapsed time");
+    prefix_job.published(3, 0, DashboardJob::LaneFile{1,0}, "another group");
+    require(prefix_job.published(1, 1, DashboardJob::LaneFile{0,1}), "auditing a prefix consumed its ordinary output report");
+    prefix_job.published(2, 1, DashboardJob::LaneFile{0,1}, "extended group");
+    DashboardFrame extended; prefix_job.fill(extended, false);
+    require(extended.member_limit_progress == std::pair<uint64_t,uint64_t>{8,9} && extended.ledger[0].files == 2 &&
+        extended.ledger[0].members == 5 && extended.ledger[1].files == 1 && extended.ledger[1].members == 3,
+        "another publication or resumed extension lost or recredited the audited public prefix");
+    partial_farm.available = {0,1}; DashboardJob unseen_job; partial_farm.dashboard_plan(unseen_job);
+    DashboardFrame unseen; unseen_job.fill(unseen, false);
+    require(!unseen.progress && !unseen.member_limit_progress && !unseen.ledger[0].members && !unseen.ledger[0].files,
+        "an unavailable drive provided an unverified denominator or inherited prefix");
     DashboardJob progress;
     FillCompletionForecast forecast;
     forecast.members.expected = 10; forecast.members.maximum = 12; forecast.members.open = true;
@@ -1879,6 +1910,8 @@ void owner_dashboard_feed()
     rich.role = DashboardFrame::Role::fill; rich.state = "Running"; rich.latest_output = "plots/é.gplot";
     rich.metrics[2] = {"Member rate", "3 per minute"};
     rich.panels[1].heading = "Receivers"; rich.panels[1].rows[1] = {"CPU", "Ready"};
+    rich.panels[0].rows[2] = {"Workers", "One eligible"}; rich.panels[1].rows[3] = {"Last output", "3 s ago"};
+    rich.elapsed_seconds = 48;
     rich.progress.emplace(0, 17);
     rich.add(DashboardFrame::stages, "Generate", "Remote"); rich.omitted[DashboardFrame::stages] = 3;
     rich.add_destination({"plots/online", "Online", true, 0, 7, {}, 0, 1, 8});
@@ -1890,7 +1923,8 @@ void owner_dashboard_feed()
     require(got && got->role == rich.role && got->state == rich.state && got->latest_output == rich.latest_output &&
         got->metrics[2].value == "Member rate" && got->metrics[2].detail == "3 per minute" &&
         got->panels[1].heading == "Receivers" && got->panels[1].rows[1].value == "CPU" &&
-        got->panels[1].rows[1].detail == "Ready" && got->progress == rich.progress &&
+        got->panels[1].rows[1].detail == "Ready" && got->progress == rich.progress && !got->member_limit_progress &&
+        got->elapsed_seconds == 48 && got->panels[0].rows[2].detail == "One eligible" && got->panels[1].rows[3].detail == "3 s ago" &&
         got->rows[DashboardFrame::stages].at(0).detail == "Remote" && got->omitted[DashboardFrame::stages] == 3 &&
         got->ledger.size() == 2 && got->omitted_destinations == 4 && DashboardFeed::read_compute(job, owner) == selection,
         "Operations round trip changed the frame, stage count, destination count or v3 compute selection");
@@ -1902,6 +1936,12 @@ void owner_dashboard_feed()
         "the feed confused uninspected, missing and saved destination counts");
     std::array<char, 1024> extension{};
     auto const length = dashboard_feed_detail::write_operations(extension, rich);
+    dashboard_feed_detail::OperationsHeader header;
+    std::memcpy(&header, extension.data(), sizeof(header));
+    DashboardFrame original;
+    require(header.bytes < length && dashboard_feed_detail::read_operations(std::span(extension).first(header.bytes), original) &&
+        original.panels[1].rows[1].detail == "Ready" && original.panels[0].rows[2].value.empty() && original.progress == rich.progress &&
+        !original.elapsed_seconds, "original two-row Operations field indices or exact progress changed");
     DashboardFrame fallback; fallback.title = "Legacy frame";
     require(length > sizeof(dashboard_feed_detail::OperationsHeader) &&
         !dashboard_feed_detail::read_operations(std::span(extension).first(length - 1), fallback),
@@ -1913,6 +1953,13 @@ void owner_dashboard_feed()
     std::memcpy(corrupt.data() + offsetof(dashboard_feed_detail::OperationsHeader, bytes), &truncated, sizeof(truncated));
     require(!dashboard_feed_detail::read_operations(corrupt, fallback) && fallback.title == "Legacy frame" && fallback.ledger.empty(),
         "a malformed ledger count leaked a partial extension into the legacy display");
+    auto open_frame = rich; open_frame.progress.reset(); open_frame.member_limit_progress.emplace(4, 12);
+    feed.publish(open_frame); got = DashboardFeed::read(job, owner);
+    require(got && !got->progress && got->member_limit_progress == open_frame.member_limit_progress && got->elapsed_seconds == 48,
+        "attaching changed an open member ceiling into an exact completion target");
+    dashboard_feed_detail::write_operations(extension, open_frame);
+    std::memcpy(&header, extension.data(), sizeof(header));
+    require(!header.progress, "the original feed reader would render a completion percentage for an open member ceiling");
     rich.role = DashboardFrame::Role::worker; rich.progress.reset();
     for (size_t i = 0; i < 300; ++i)
     {

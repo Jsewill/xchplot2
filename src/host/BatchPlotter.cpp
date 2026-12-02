@@ -3161,7 +3161,8 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
 {
     if (entries.empty()) return BatchResult{};
     if (opts.tui) {
-        group_grow::DashboardTerminal terminal(false);
+        auto screen = opts.dashboard ? opts.dashboard : std::make_shared<group_grow::DashboardTerminal>(false);
+        auto& terminal = *screen;
         auto run_opts=opts; run_opts.tui=false; run_opts.progress=true;
         if (!terminal.active()) return run_batch(entries,run_opts);
         std::mutex mutex;
@@ -3174,7 +3175,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
             if (!terminal.active()) return false;
             std::lock_guard lock(mutex); frame=std::move(next); return true;
         };
-        if (opts.on_plot_ready) run_opts.on_plot_ready = [&](BatchEntry const& entry) {
+        if (opts.on_plot_ready && !opts.dashboard) run_opts.on_plot_ready = [&](BatchEntry const& entry) {
             terminal.output([&] { opts.on_plot_ready(entry); });
         };
         std::jthread renderer([&](std::stop_token stop) {
@@ -3188,6 +3189,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
+            terminal.suspend();
         });
         return run_batch(entries,run_opts);
     }

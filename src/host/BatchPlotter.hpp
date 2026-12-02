@@ -21,13 +21,14 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <exception>
 #include <string>
 #include <vector>
 
-namespace group_grow { struct DashboardFrame; }
+namespace group_grow { struct DashboardFrame; class DashboardTerminal; }
 
 namespace pos2gpu {
 
@@ -161,6 +162,8 @@ inline constexpr int kCpuWorkersMax  = -2;  // as many as fit in RAM, capped at 
 struct BatchOptions {
     bool verbose           = false;
     bool tui               = false;
+    // A command which presents published paths uses the same terminal as its progress renderer.
+    std::shared_ptr<group_grow::DashboardTerminal> dashboard;
     std::function<bool(group_grow::DashboardFrame)> display_progress;
     bool skip_existing     = false;
     bool continue_on_error = false;

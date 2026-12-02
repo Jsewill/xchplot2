@@ -133,10 +133,14 @@ to attach to an active local owner, even if the fill started with
 drive observations. Add `--live` to request bounded service and compute
 checks from status. `plan DIR --tui` lets you inspect the proposed layout.
 
-Operations opens first. It shows the elapsed seconds per newly published
-member, durable members, and published groups. A progress bar appears when
-the member target is known. An open-ended fill shows its forecast or upper
-bound. Press `2` for Resources, `3` for Workers, `4` for Decisions, `5` for
+Operations opens first. It shows elapsed seconds per newly published member,
+members on disk, groups published, and recent deliveries. Its progress bar
+says **complete** for a fixed target or **of member limit** for a capacity fill
+with a known ceiling. A fill with no known total shows the observed counts.
+Press Enter on a fill to see its forecast, observations, and full output path.
+On a worker, Operations shows current work, the resources offered, and recent
+activity. Press `2` there for the complete activity list. On a plotting host,
+press `2` for Resources, `3` for Workers, `4` for Decisions, `5` for
 the Farm ledger and `6` for Stages. Tab cycles through these views.
 Stages shows observed generation, receipt, assembly and publication. The
 ledger distinguishes current disk observations from saved counts. In a

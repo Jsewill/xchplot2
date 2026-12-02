@@ -402,9 +402,9 @@ public:
                     auto const waits = state->waits.load();
                     if (active) frame.state = "Running";
                     else if (waits) frame.state = "Waiting for " + progress_waits(waits);
-                    frame.add(Frame::stages, "Generate", std::to_string(generated) + " members generated this session   " +
-                        std::to_string(counts[size_t(Phase::generate)]) + " active generation operations");
-                    frame.add(Frame::stages, "Transfer", std::to_string(received) + " bytes received this session");
+                    frame.add(Frame::stages, "Generate", std::to_string(generated) + (generated == 1 ? " member generated   " : " members generated   ") +
+                        std::to_string(counts[size_t(Phase::generate)]) + " active");
+                    frame.add(Frame::stages, "Transfer", group_grow::dashboard_bytes(received) + " received this session");
                     args_.dashboard_job->fill(frame, args_.automatic_compute || !args_.pool_broker.empty(),
                         state->target.load(), state->exact_target.load());
                     auto const capacity = state->unpublished_capacity.load();
@@ -570,9 +570,8 @@ void report_output(Arguments const& args, fs::path const& path, uint16_t members
     }
     if (args.on_output)
     {
-        auto notify = [&] { args.on_output(path, members, bytes, existing); };
-        if (args.dashboard && args.dashboard->active()) args.dashboard->output(notify);
-        else { clear_progress(args); notify(); }
+        if (!args.dashboard || !args.dashboard->active()) clear_progress(args);
+        args.on_output(path, members, bytes, existing);
     }
     else if (!args.command.empty() && !args.json && members)
     {
@@ -7993,10 +7992,18 @@ struct FarmingRun
         group_grow::DashboardFrame frame;
         group_grow::DashboardJob::Farm farm;
         std::optional<uint64_t> limit = 0;
+        bool fully_observed = true;
         for (size_t i = 0; i < state.directories.size(); ++i)
         {
             auto const& d = state.directories[i];
             auto destination = dashboard_destination(i, true);
+            if (!destination.inspected || !group_grow::farming_member(d)) fully_observed = false;
+            if (destination.inspected && lanes[i].visible_prefix)
+            {
+                ++*destination.files;
+                *destination.members = sum(*destination.members, lanes[i].visible_prefix);
+                farm.visible_prefixes.emplace(lanes[i].dashboard_lane, std::pair{lanes[i].ordinal, lanes[i].visible_prefix});
+            }
             if (destination.state == "missing-outputs")
                 job.decision("Rebuilding missing plot groups on " + destination.path, missing_farming_output_action(destination.path, true));
             farm.observed_files = sum(farm.observed_files, destination.files.value_or(0));
@@ -8008,6 +8015,11 @@ struct FarmingRun
         }
         auto offline = unavailable_action();
         if (!offline.empty()) job.decision("Waiting for an original drive", std::move(offline));
+        // A group-count limit can bound an open fill even without an explicit
+        // member cap. The forecast counts future publications after the audit.
+        auto const remaining = performance.forecast.members.maximum;
+        if (!limit && fully_observed && remaining && *remaining <= UINT64_MAX - farm.observed_members)
+            limit = farm.observed_members + *remaining;
         farm.destinations = std::move(frame.ledger); farm.omitted = frame.omitted_destinations; farm.member_limit = limit;
         job.plan_fill(performance.forecast, std::move(farm));
     }
@@ -27353,7 +27365,11 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
     BatchResult result;
     if (entries.empty()) return result;
     args.dashboard_job = std::make_shared<group_grow::DashboardJob>(args.command_started);
-    if (args.tui) { args.dashboard = std::make_shared<group_grow::DashboardTerminal>(args.json); if (!args.dashboard->active()) args.dashboard.reset(); }
+    if (args.tui)
+    {
+        args.dashboard = options.dashboard ? options.dashboard : std::make_shared<group_grow::DashboardTerminal>(args.json);
+        if (!args.dashboard->active()) args.dashboard.reset();
+    }
     if (!args.max_ram && !args.max_ram_set) args.max_ram = group_grow::profile_detail::available_memory();
     require(args.max_ram >= 16 * mib, "available RAM is below 16 MiB; set --max-host-ram when memory is available");
     std::vector<NamedGroup> named; named.reserve(entries.size());
@@ -27383,12 +27399,20 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
         if (members != entry.group_members && !(existing && members > entry.group_members))
         {
             ++result.plots_failed;
-            std::cerr << path << ": capacity stopped at " << members << " of " << entry.group_members << " requested members\n";
+            auto warning = [&] {
+                std::cerr << path << ": capacity stopped at " << members << " of " << entry.group_members << " requested members\n";
+            };
+            if (args.dashboard) args.dashboard->output(warning);
+            else warning();
             return;
         }
         if (existing) ++result.plots_skipped;
         else { ++result.plots_written; result.bytes_written = sum(result.bytes_written, bytes); }
-        if (options.on_plot_ready) options.on_plot_ready(entry);
+        if (options.on_plot_ready)
+        {
+            if (args.dashboard && !options.dashboard) args.dashboard->output([&] { options.on_plot_ready(entry); });
+            else options.on_plot_ready(entry);
+        }
     };
     if (args.automatic_compute) args.compute_session = std::make_shared<ComputeSession>(args);
     try { multiple_destinations(args, nullptr, nullptr, named); }

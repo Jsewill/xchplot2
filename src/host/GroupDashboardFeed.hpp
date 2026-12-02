@@ -32,6 +32,18 @@ struct OperationsHeader
     uint64_t completed = 0, target = 0;
 };
 static_assert(sizeof(OperationsHeader) == 40);
+inline constexpr size_t legacy_panel_rows = 2;
+// OPS01 readers stop at OperationsHeader::bytes and keep their original
+// two-row panel indices. The optional trailer carries the additional rows.
+struct PanelDetails
+{
+    std::array<char, 8> id{'X','C','H','P','N','L','0','1'};
+    uint64_t elapsed = UINT64_MAX;
+    std::array<uint16_t, 8> lengths{};
+};
+static_assert(sizeof(PanelDetails) == 32);
+static_assert(std::tuple_size_v<decltype(DashboardFrame::panels)> == 2 &&
+    std::tuple_size_v<decltype(DashboardFrame::Panel::rows)> == 4);
 enum class Field : uint8_t { state, output, metric, panel, panel_row, stage, destination };
 inline constexpr std::array numbers{&DashboardFrame::Ledger::files, &DashboardFrame::Ledger::members,
     &DashboardFrame::Ledger::missing_files, &DashboardFrame::Ledger::missing_members,
@@ -48,6 +60,25 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
 {
     OperationsHeader header;
     if (data.size() < sizeof(header)) return 0;
+    PanelDetails details;
+    details.elapsed = frame.elapsed_seconds.value_or(UINT64_MAX);
+    std::array<std::string_view, 8> text{};
+    size_t detail_bytes = sizeof(details), part = 0;
+    for (auto const& panel : frame.panels)
+        for (size_t j = legacy_panel_rows; j < panel.rows.size(); ++j)
+        {
+            auto const& row = panel.rows[j];
+            if (row.value.size() <= UINT16_MAX && row.detail.size() <= UINT16_MAX &&
+                detail_bytes + row.value.size() + row.detail.size() <= data.size() / 2)
+            {
+                text[part] = row.value; text[part + 1] = row.detail;
+                details.lengths[part] = uint16_t(row.value.size()); details.lengths[part + 1] = uint16_t(row.detail.size());
+                detail_bytes += row.value.size() + row.detail.size();
+            }
+            part += 2;
+        }
+    if (detail_bytes > data.size() - sizeof(header) || (!frame.elapsed_seconds && detail_bytes == sizeof(details))) detail_bytes = 0;
+    auto const legacy_bytes = data.size() - detail_bytes;
     size_t used = sizeof(header);
     auto append = [&](Field field, size_t index, std::string const& value, std::string const& detail,
                       DashboardFrame::Ledger const* drive = nullptr)
@@ -57,7 +88,7 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
         size_t bytes = 7 + value.size() + detail.size();
         if (drive) for (size_t i = 0; i < numbers.size(); ++i) if (drive->*numbers[i])
         { flags |= uint8_t(1u << i); bytes += sizeof(uint64_t); }
-        if (bytes > data.size() - used) return false;
+        if (bytes > legacy_bytes - used) return false;
         auto* out = data.data() + used;
         out[0] = char(field); out[1] = char(index); out[2] = char(flags);
         auto const a = uint16_t(value.size()), b = uint16_t(detail.size());
@@ -70,6 +101,11 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
     };
     header.role = uint8_t(frame.role);
     if (frame.progress) { header.progress = 1; header.completed = frame.progress->first; header.target = frame.progress->second; }
+    else if (frame.member_limit_progress)
+    {
+        // Older readers only interpret these numbers when progress is set.
+        header.completed = frame.member_limit_progress->first; header.target = frame.member_limit_progress->second;
+    }
     if (!frame.state.empty()) append(Field::state, 0, frame.state, {});
     if (!frame.latest_output.empty()) append(Field::output, 0, frame.latest_output, {});
     for (size_t i = 0; i < frame.metrics.size(); ++i)
@@ -78,9 +114,9 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
     {
         auto const& panel = frame.panels[i];
         if (!panel.heading.empty()) append(Field::panel, i, panel.heading, {});
-        for (size_t j = 0; j < panel.rows.size(); ++j)
+        for (size_t j = 0; j < legacy_panel_rows; ++j)
             if (auto const& row = panel.rows[j]; !row.value.empty() || !row.detail.empty())
-                append(Field::panel_row, i * panel.rows.size() + j, row.value, row.detail);
+                append(Field::panel_row, i * legacy_panel_rows + j, row.value, row.detail);
     }
     auto const& stages = frame.rows[DashboardFrame::stages];
     header.stages = total(stages.size(), frame.omitted[DashboardFrame::stages]);
@@ -93,8 +129,15 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
         if (!ledger_full && i < frame.ledger.size())
             ledger_full = !append(Field::destination, 0, frame.ledger[i].path, frame.ledger[i].state, &frame.ledger[i]);
     }
-    if (used == sizeof(header) && !header.role && !header.progress && !header.stages && !header.destinations) return 0;
-    header.bytes = uint32_t(used); std::memcpy(data.data(), &header, sizeof(header)); return used;
+    if (used == sizeof(header) && !header.role && !header.progress && !header.target && !header.stages && !header.destinations && !detail_bytes) return 0;
+    header.bytes = uint32_t(used); std::memcpy(data.data(), &header, sizeof(header));
+    if (detail_bytes)
+    {
+        std::memcpy(data.data() + used, &details, sizeof(details)); used += sizeof(details);
+        for (auto value : text) if (!value.empty())
+        { std::memcpy(data.data() + used, value.data(), value.size()); used += value.size(); }
+    }
+    return used;
 }
 
 inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
@@ -104,9 +147,11 @@ inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
     std::memcpy(&header, data.data(), sizeof(header));
     if (header.id != operations_id || header.bytes < sizeof(header) || header.bytes > data.size() ||
         header.reserved || header.role > uint8_t(DashboardFrame::Role::worker) || header.progress > 1) return false;
+    auto tail = data.subspan(header.bytes);
     data = data.first(header.bytes).subspan(sizeof(header));
     DashboardFrame extra; extra.role = DashboardFrame::Role(header.role);
     if (header.progress) extra.progress.emplace(header.completed, header.target);
+    else if (header.target) extra.member_limit_progress.emplace(header.completed, header.target);
     while (!data.empty())
     {
         if (data.size() < 7) return false;
@@ -128,7 +173,7 @@ inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
             extra.panels[index].heading = std::move(value); break;
         case Field::panel_row:
         {
-            auto const n = extra.panels.front().rows.size();
+            auto const n = legacy_panel_rows;
             if (index / n >= extra.panels.size()) return false;
             extra.panels[index / n].rows[index % n] = {std::move(value), std::move(detail)}; break;
         }
@@ -149,6 +194,22 @@ inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
         }
         default: return false;
         }
+    }
+    PanelDetails details;
+    if (tail.size() >= details.id.size() && !std::memcmp(tail.data(), details.id.data(), details.id.size()))
+    {
+        if (tail.size() < sizeof(details)) return false;
+        std::memcpy(&details, tail.data(), sizeof(details)); tail = tail.subspan(sizeof(details));
+        if (details.elapsed != UINT64_MAX) extra.elapsed_seconds = details.elapsed;
+        size_t part = 0;
+        for (auto& panel : extra.panels)
+            for (size_t j = legacy_panel_rows; j < panel.rows.size(); ++j)
+                for (auto* value : {&panel.rows[j].value, &panel.rows[j].detail})
+                {
+                    auto const n = details.lengths[part++];
+                    if (n > tail.size()) return false;
+                    value->assign(tail.data(), n); tail = tail.subspan(n);
+                }
     }
     extra.omitted[DashboardFrame::stages] = header.stages - extra.rows[DashboardFrame::stages].size();
     extra.omitted_destinations = header.destinations - extra.ledger.size();
