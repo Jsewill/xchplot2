@@ -427,6 +427,7 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
         std::this_thread::sleep_for(std::chrono::milliseconds(10)); } while (Clock::now() < until);
     require(busy.accepted_tasks == 1 && busy.active.slots == 1 && busy.active.host_bytes,
         "live worker status blocked behind its occupied execution slot");
+    require(service.progress().active_chunks() == task.chunk_count, "worker omitted its accepted codec input window");
     auto paused = WorkerService::remote_control(endpoint, tls, WorkerControl::Pause);
     require(paused.durable_control == enrollment.has_value() && paused.compatibility == worker_compatibility() &&
         paused.codec_compatibility == worker_compatibility(pool::Kind::Pack) && paused.producer_build == worker_producer_build(),
@@ -473,6 +474,7 @@ void live_controls(pool::TlsOptions tls, pool::TlsOptions const& other)
         std::this_thread::sleep_for(std::chrono::milliseconds(10)); } while (Clock::now() < until);
     require(busy.admission == pool::WorkerAdmission::Drained && !busy.accepted_tasks && !busy.active.slots && !busy.active.host_bytes,
         "drained worker retained task resources or accepted state");
+    require(!service.progress().active_chunks(), "drained worker reported active codec chunks");
     require(WorkerService::remote_control(endpoint, tls, WorkerControl::Resume).admission == pool::WorkerAdmission::Accepting,
         "resume did not reopen worker admission");
     if (enrollment)
@@ -590,12 +592,29 @@ void broker_rotation(pool::TlsOptions tls)
     tls.timeout_ms = 3000;
     pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = tls;
     options.lease_ms = 10000;
-    RunningBroker first(options), second(options);
-    std::vector<pool::Endpoint> addresses{first.server.endpoint(), second.server.endpoint()};
+    std::optional<RunningBroker> first(std::in_place, options);
+    RunningBroker second(options), third(options);
+    auto const initial = first->server.endpoint(), next = second.server.endpoint(), later = third.server.endpoint();
+    pool_test::Directory foreign_directory;
+    auto foreign_ca = pool_test::issue(foreign_directory.path, "foreign-ca");
+    auto foreign_host = pool_test::issue(foreign_directory.path, "foreign-host", &foreign_ca);
+    auto foreign_options = options; foreign_options.tls = pool_test::tls(foreign_ca, foreign_host);
+    RunningBroker foreign(foreign_options);
+    std::atomic<bool> include_later{false};
+    std::optional<pool::Endpoint> wrong_role;
+    std::mutex routes_mutex;
     auto worker = config(); worker.tls = tls; worker.listen = {"127.0.0.1", 0}; worker.max_brokers = 1;
-    worker.broker_rotation_ms = 1000; worker.discover_brokers = [addresses] { return addresses; };
+    worker.broker = initial; worker.broker_rotation_ms = 250;
+    worker.discover_brokers = [&]
+    {
+        std::lock_guard lock(routes_mutex);
+        std::vector addresses{next};
+        if (wrong_role) { addresses.push_back(*wrong_role); addresses.push_back(foreign.server.endpoint()); }
+        if (include_later.load()) addresses.push_back(later);
+        return addresses;
+    };
     WorkerService service(worker); service.start();
-    pool::BrokerClient a(addresses[0], tls), b(addresses[1], tls);
+    pool::BrokerClient a(initial, tls), b(next, tls), c(later, tls);
     auto session = a.open_owner("pinned-rotation-grant");
     pool::Task task; task.task_id = "pinned-rotation-task"; task.compatibility = worker_compatibility(); task.resources = {1, 1, 1024, 0};
     auto lease = a.acquire(session, task); require(bool(lease), "initial bounded authority was not registered");
@@ -616,6 +635,22 @@ void broker_rotation(pool::TlsOptions tls)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     } while (Clock::now() < until);
     require(reached, "healthy admitted authorities permanently starved discovered overflow");
+    first.reset();
+    { std::lock_guard lock(routes_mutex); wrong_role = service.endpoint(); }
+    // Keep an idle registration across a dead configured route, a real worker
+    // listener in the same trust domain and a live broker with a different CA.
+    until = Clock::now() + std::chrono::seconds(2);
+    do
+    {
+        require(b.status().workers == 1 && service.status().healthy_brokers == 1,
+            "an unavailable or unauthenticated alternate displaced the worker's only live broker");
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    } while (Clock::now() < until);
+    include_later.store(true);
+    until = Clock::now() + std::chrono::seconds(4);
+    while (!c.status().workers && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(c.status().workers == 1 && service.status().known_brokers == 1,
+        "an unavailable saved route starved an authenticated overflow broker");
 }
 
 void many_brokers(pool::TlsOptions tls)
@@ -759,8 +794,24 @@ void network(char const* ca, char const* cert, char const* key)
         auto full = codec.join(i, pair, added[i]); canonical[i].assign(full.begin(), full.end());
         chunks.push_back({uint64_t(i), old[i], 1, contributions[i], added[i]});
     }
+    auto sent_progress = [&]
+    {
+        auto const until = Clock::now() + std::chrono::seconds(10);
+        while (service.status().accepted_tasks && Clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        require(!service.status().accepted_tasks, "worker did not finish its accepted requests");
+        return service.progress();
+    };
+    auto const before_codec = sent_progress();
+    auto const wire_bytes = client.stats().output_bytes;
     auto encoded = client.encode(18, chunks, uint64_t(1) << 20);
     require(encoded == canonical, "TLS multi-chunk codec window differs from local canonical bytes");
+    auto const after_codec = sent_progress();
+    require(after_codec.accepted_chunks - before_codec.accepted_chunks == chunks.size() &&
+            after_codec.sent_chunks - before_codec.sent_chunks == chunks.size() && !after_codec.active_chunks() &&
+            after_codec.sent_cpu_members == before_codec.sent_cpu_members &&
+            after_codec.sent_bytes - before_codec.sent_bytes == client.stats().output_bytes - wire_bytes,
+        "worker progress lost or misclassified a completed codec window");
     rejects([&] { (void)client.encode(18, chunks, 1); });
     require(client.encode(18, chunks, uint64_t(1) << 20) == canonical, "worker codec failed reuse after owner output-bound rejection");
     uint64_t next_chunk = 0; size_t first = 0;

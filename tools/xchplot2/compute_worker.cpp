@@ -2,6 +2,7 @@
 #include "host/ComputeWorker.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
+#include "host/GroupDashboard.hpp"
 #include "compute_output.hpp"
 #include "size_options.hpp"
 
@@ -58,7 +59,8 @@ void help(std::string_view command, bool all)
         "  Lend this machine to one pool until Ctrl-C. Use compute discover to list pools.\n"
         "  --background            lend now and at login through this user's worker service\n"
         "  --pool ID               select a pool by ID or unique prefix\n"
-        "  --tui                   choose a saved or nearby pool interactively\n"
+        "  --tui                   show worker Operations in the foreground and choose a pool if needed\n"
+        "                          press q to close the view and keep lending\n"
         "  --invitation FILE       enroll using this private invitation (also accepted positionally)\n"
         "  --join-policy MODE      enrollment minimum: open (default), approve, code or invite\n"
         "  --name NAME             this machine's display name on first enrollment\n"
@@ -225,10 +227,98 @@ void prepare_worker(WorkerOptions& options, pool::ComputeDefaults const* machine
     group_grow::validate_worker_config(config);
 }
 
+void show_worker_progress(group_grow::WorkerProgress& previous, group_grow::WorkerProgress const& current, bool verbose)
+{
+    if (previous == current) return;
+    auto work = [](char const* message, uint64_t members, uint64_t chunks)
+    {
+        if (!members && !chunks) return;
+        std::cout << message;
+        if (members) std::cout << members << (members == 1 ? " member" : " members");
+        if (members && chunks) std::cout << " and ";
+        if (chunks) std::cout << chunks << (chunks == 1 ? " codec chunk" : " codec chunks");
+        std::cout << ".\n";
+    };
+    work("Accepted work for ", current.accepted_members - previous.accepted_members, current.accepted_chunks - previous.accepted_chunks);
+    auto const cpu = current.sent_cpu_members - previous.sent_cpu_members, gpu = current.sent_gpu_members - previous.sent_gpu_members;
+    work("Sent results for ", cpu + gpu, current.sent_chunks - previous.sent_chunks);
+    if (verbose && current.sent_bytes != previous.sent_bytes)
+        std::cerr << "Sent " << current.sent_bytes - previous.sent_bytes << " result payload bytes. This session sent "
+            << current.sent_bytes << " bytes (CPU members " << current.sent_cpu_members
+            << ", GPU members " << current.sent_gpu_members << ", codec chunks " << current.sent_chunks << ").\n";
+    auto const failed = current.failed_tasks - previous.failed_tasks;
+    if (failed) std::cout << failed << (failed == 1 ? " accepted task ended" : " accepted tasks ended")
+        << " before the full result was sent.\n";
+    previous = current;
+    std::cout << std::flush;
+}
+
+struct WorkerDashboard
+{
+    using Frame = group_grow::DashboardFrame;
+    group_grow::DashboardTerminal terminal{false};
+    std::deque<Frame::Row> activity;
+    std::string registration;
+
+    static std::string work(uint64_t members, uint64_t chunks)
+    {
+        return std::to_string(members) + (members == 1 ? " member / " : " members / ") +
+            std::to_string(chunks) + (chunks == 1 ? " chunk" : " chunks");
+    }
+    void event(std::string label, std::string detail)
+    {
+        if (activity.size() == 32) activity.pop_back();
+        activity.push_front({std::move(label), std::move(detail)});
+    }
+    void draw(pool::PoolIdentity const* member, group_grow::WorkerStatus const& status, bool lost,
+              group_grow::WorkerProgress const& previous, group_grow::WorkerProgress const& current)
+    {
+        Frame frame;
+        frame.role = Frame::Role::worker; frame.title = member ? "Worker  " + member->name : "Worker";
+        frame.state = status.registration_conflict ? "Registration conflict" : status.healthy_brokers ? "Registered" :
+            lost ? "Reconnecting" : "Waiting for broker";
+        frame.summary = member ? "Pool " + member->pool_id.substr(0, 12) : "Direct broker";
+        auto const brokers = std::to_string(status.healthy_brokers) + (status.healthy_brokers == 1 ? " broker" : " brokers");
+        auto const admission = std::string(pool::admission_name(status.admission));
+        auto const connection = frame.state + "   " + brokers + "   " + admission;
+        if (registration != connection)
+        {
+            event(connection, status.registration_conflict ? pos2gpu::compute_registration_conflict_help :
+                member ? member->pool_id : "Direct mutual TLS connection");
+            registration = connection;
+        }
+        if (current.accepted_members != previous.accepted_members || current.accepted_chunks != previous.accepted_chunks)
+            event("Accepted   " + work(current.accepted_members - previous.accepted_members, current.accepted_chunks - previous.accepted_chunks),
+                "Authenticated plotting work");
+        auto const sent = current.sent_cpu_members + current.sent_gpu_members;
+        auto const previously_sent = previous.sent_cpu_members + previous.sent_gpu_members;
+        if (sent != previously_sent || current.sent_chunks != previous.sent_chunks)
+            event("Sent   " + work(sent - previously_sent, current.sent_chunks - previous.sent_chunks),
+                std::to_string(current.sent_bytes - previous.sent_bytes) + " result payload bytes");
+        if (current.failed_tasks != previous.failed_tasks)
+            event("Incomplete   " + work(current.failed_members - previous.failed_members, current.failed_chunks - previous.failed_chunks),
+                "Accepted work ended before the full result was sent");
+        frame.metrics[0] = {"In flight", work(current.active_members(), current.active_chunks())};
+        frame.metrics[1] = {"Sent", work(sent, current.sent_chunks)};
+        frame.metrics[2] = {"Result payload", std::to_string(current.sent_bytes) + " bytes"};
+        frame.panels[0].heading = frame.summary;
+        frame.panels[0].rows[0] = {"Registered", brokers};
+        frame.panels[0].rows[1] = {"Admission", admission};
+        frame.panels[1].heading = "Work";
+        frame.panels[1].rows[0] = {"Accepted", work(current.accepted_members, current.accepted_chunks)};
+        frame.panels[1].rows[1] = {"Members sent", std::to_string(current.sent_cpu_members) + " CPU / " + std::to_string(current.sent_gpu_members) + " GPU"};
+        if (!status.gpu_recovery.empty()) frame.add(Frame::overview, "GPU recovering", status.gpu_recovery);
+        if (status.hold != group_grow::WorkerHold::Unknown) frame.add(Frame::overview, "New work", group_grow::worker_hold_name(status.hold));
+        for (auto const& row : activity) frame.add(Frame::stages, row.value, row.detail);
+        terminal.draw(frame);
+    }
+};
+
 int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr,
-    std::function<void()> const& ready = {})
+    std::function<void()> const& ready = {}, WorkerDashboard* dashboard = nullptr)
 {
+    if (dashboard && !dashboard->terminal.interactive()) dashboard = nullptr;
     auto& config = options.config;
     bool const discover = bool(config.discover_brokers);
     std::shared_ptr<pool::ComputeDiscovery> discovery;
@@ -284,7 +374,10 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
         << capacity.cpu_threads << " CPU threads, " << capacity.host_bytes / (uint64_t(1) << 20)
         << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM.\n" << std::flush;
     uint64_t healthy = UINT64_MAX;
-    bool registration_conflict = false;
+    bool registration_conflict = false, reported_loss = false;
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> last_contact;
+    group_grow::WorkerProgress previous;
     std::string gpu_recovery;
     std::optional<bool> farming_pressure, idle_wait;
     auto admission = pool::WorkerAdmission::Accepting;
@@ -293,32 +386,50 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
         while (selected())
         {
             auto const status = worker.status();
-            if (!output.quiet && status.waiting_for_idle != idle_wait)
+            auto const progress = worker.progress();
+            auto const now = Clock::now();
+            if (status.healthy_brokers || (!last_contact && (progress.accepted_members || progress.accepted_chunks))) last_contact = now;
+            bool const lost = !status.healthy_brokers && last_contact.has_value();
+            bool const screen = dashboard && dashboard->terminal.active();
+            bool const lines = !output.quiet && !(screen && dashboard->terminal.owns_stdout());
+            if (screen) dashboard->draw(identity, status, lost, previous, progress);
+            if (lines && status.waiting_for_idle != idle_wait)
             {
                 idle_wait = status.waiting_for_idle;
                 if (idle_wait) std::cout << (*idle_wait ? "Waiting for idle CPU and offered GPU activity.\n" :
                     "Idle policy permits new work.\n") << std::flush;
             }
-            if (!output.quiet && options.observe_farming && (healthy == UINT64_MAX || status.farming_pressure != farming_pressure))
+            if (lines && options.observe_farming && (healthy == UINT64_MAX || status.farming_pressure != farming_pressure))
             {
                 farming_pressure = status.farming_pressure;
                 std::cout << (!farming_pressure ? "Local lookup pressure is unknown without a recent eligible or slow completion.\n" :
                     *farming_pressure ? "Slow local farming lookups are holding new worker tasks.\n" :
                     "Local farming lookups are within the target.\n") << std::flush;
             }
-            if (!output.quiet && gpu_recovery != status.gpu_recovery)
+            if (lines && gpu_recovery != status.gpu_recovery)
             {
                 gpu_recovery = status.gpu_recovery;
                 if (gpu_recovery.empty()) std::cout << "GPU generation is available again.\n";
                 else std::cout << "GPU recovering: " << gpu_recovery << '\n';
                 std::cout << std::flush;
             }
-            if (!output.quiet && (healthy != status.healthy_brokers || admission != status.admission ||
-                                  registration_conflict != status.registration_conflict))
+            bool const connection_changed = healthy != status.healthy_brokers || reported_loss != lost ||
+                registration_conflict != status.registration_conflict || (status.healthy_brokers && admission != status.admission);
+            if (lines && connection_changed &&
+                (!lost || status.registration_conflict || now - *last_contact >= std::chrono::seconds(2)))
             {
                 healthy = status.healthy_brokers; admission = status.admission; registration_conflict = status.registration_conflict;
+                reported_loss = lost;
                 if (registration_conflict)
                     std::cout << pos2gpu::compute_registration_conflict_help << '\n';
+                else if (lost)
+                {
+                    std::cout << "Waiting to reconnect. A broker started by fill closes when its job ends.\n";
+                    if (discover) std::cout << "Discovering available brokers for this pool and retrying known routes.\n";
+                    else std::cout << "Retrying the configured broker addresses. If a new fill uses a different port, update the direct broker route.\n";
+                    if (output.details() || status.accepted_tasks || progress.failed_tasks || !progress.sent_bytes)
+                        std::cout << "If the broker should still be running, check its address, network and firewall settings.\n";
+                }
                 else if (!healthy)
                     std::cout << "Waiting for an authenticated broker connection. Check broker availability, network and firewall settings.\n";
                 if (healthy)
@@ -330,11 +441,31 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
                 }
                 std::cout << std::flush;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (lines) show_worker_progress(previous, progress, output.details() && !screen);
+            else previous = progress;
+            if (screen)
+            {
+                for (int tick = 0; tick < 5 && !worker_stopped(); ++tick)
+                {
+                    if (dashboard->terminal.keys())
+                    {
+                        if (!dashboard->terminal.active() && !worker_stopped()) std::cerr << "Lending continues. Press Ctrl-C to stop.\n";
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
+            else std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     }
     catch (...) { worker.drain_and_stop(); throw; }
     worker.drain_and_stop();
+    if (dashboard) dashboard->terminal.suspend();
+    auto const final = worker.progress();
+    if (dashboard && dashboard->terminal.owns_stdout())
+        std::cout << "Worker stopped. Sent " << WorkerDashboard::work(final.sent_cpu_members + final.sent_gpu_members, final.sent_chunks)
+            << ", " << final.sent_bytes << " result payload bytes.\n" << std::flush;
+    else if (!output.quiet) show_worker_progress(previous, final, output.details());
     return 0;
 }
 
@@ -478,19 +609,20 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     auto const& tls = direct.config.tls;
     if (!tls.ca_file.empty() || !tls.cert_file.empty() || !tls.key_file.empty())
     {
-        require(!options.background && !options.tui && options.invitation.empty() && options.selector.empty(),
+        require(!options.background && options.invitation.empty() && options.selector.empty(),
             "explicit TLS credentials require a foreground worker with a direct broker and listener; use saved enrollment for --background");
         for (auto const& [key, value] : options.settings)
             if (key == "--discovery") require(value == "off" || value == "false", "automatic discovery requires saved enrollment");
             else direct.parse(key, value);
         for (auto const& broker : options.brokers) direct.parse("--broker", broker);
         prepare_worker(direct);
-        return offer_worker(std::move(direct), options.output);
+        std::optional<WorkerDashboard> dashboard;
+        if (options.tui && !options.output.quiet) dashboard.emplace();
+        return offer_worker(std::move(direct), options.output, nullptr, nullptr, {}, dashboard ? &*dashboard : nullptr);
     }
-    require(!options.tui || (options.invitation.empty() && options.brokers.empty()),
-        "--tui browses pools; a direct broker or invitation already selects a pool");
     bool const broker_changed = !options.brokers.empty();
     auto const route = broker_changed && options.brokers.front() != "auto" ? options.brokers.front() : "";
+    bool const pick_pool = options.tui && options.invitation.empty() && route.empty();
     for (size_t i = 0; i < options.brokers.size(); ++i)
     {
         if (options.brokers[i] == "auto") require(options.brokers.size() == 1, "--broker auto cannot be combined with direct routes");
@@ -505,7 +637,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     enrollment.broker = options.invitation.empty() ? route : "";
     if (!primary && options.background) enrollment.worker_port = 18445;
     enrollment = pos2gpu::configured_compute_defaults(enrollment, options.settings);
-    bool const saved = primary && options.invitation.empty() && !options.tui && options.selector.empty() && route.empty();
+    bool const saved = primary && options.invitation.empty() && !pick_pool && options.selector.empty() && route.empty();
     pool::PoolIdentity member;
     if (saved) member = pool::saved_worker_pool(*primary);
     if (!saved || broker_changed || !changes.empty() || !options.settings.empty())
@@ -523,7 +655,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     else if (!saved)
         member = pos2gpu::pair_compute_machine(options.directory, enrollment,
             options.name.empty() ? (primary ? primary->name : pool::machine_name()) : options.name,
-            "worker", options.selector, options.tui);
+            "worker", options.selector, pick_pool);
     if (!options.invitation.empty() && !options.output.quiet) std::cout << "Delete the transferred invitation copies after joining.\n";
     if (!primary) primary = pool::load_pool(options.directory);
     require(bool(primary), "worker enrollment is unavailable");
@@ -629,10 +761,13 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
             return result;
         }
         if (!departed) command.reset();
+        std::optional<WorkerDashboard> dashboard;
+        if (options.tui && !options.output.quiet) dashboard.emplace();
         for (;;)
         {
             if (!options.output.quiet) std::cout << "Lending to pool " << member.pool_id << " until Ctrl-C or compute leave.\n" << std::flush;
-            offer_worker(std::move(launch), options.output, &*primary, &member, [&] { departed = false; command.reset(); });
+            offer_worker(std::move(launch), options.output, &*primary, &member, [&] { departed = false; command.reset(); },
+                dashboard ? &*dashboard : nullptr);
             if (departed) { restore(); return 0; }
             if (worker_stopped() || pool::worker_selection_current(*primary)) break;
             // Let the replacing command finish. If its startup failed and it

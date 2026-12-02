@@ -255,28 +255,85 @@ def check(binary, root, service_manager=False):
         return display[1]
 
     if sys.platform == "linux":
+        import codecs
         import fcntl
         import pty
         import select
         import struct
         import termios
 
+        class DashboardScreen:
+            """Apply the cursor and erase sequences emitted by DashboardTerminal.present."""
+
+            def __init__(self):
+                self.rows = [""] * 24
+                self.row = self.column = 0
+                self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                self.pending = ""
+
+            def update(self, data):
+                text = self.pending + self.decoder.decode(data)
+                self.pending = ""
+                index = 0
+                while index < len(text):
+                    char = text[index]
+                    index += 1
+                    if char == "\x1b":
+                        control = re.match(r"\[([?0-9;]*)([@-~])", text[index:])
+                        if not control:
+                            self.pending = text[index - 1:]
+                            break
+                        index += control.end()
+                        params, command = control.groups()
+                        if (params, command) == ("?1049", "h"):
+                            self.rows = [""] * len(self.rows)
+                            self.row = self.column = 0
+                        elif command == "H":
+                            row, _, column = params.partition(";")
+                            self.row = min(len(self.rows), int(row or 1)) - 1
+                            self.column = int(column or 1) - 1
+                        elif command == "G":
+                            self.column = int(params or 1) - 1
+                        elif command in ("J", "K"):
+                            self.rows[self.row] = "" if params == "2" else self.rows[self.row][:self.column]
+                            if command == "J":
+                                self.rows[self.row + 1:] = [""] * (len(self.rows) - self.row - 1)
+                    elif char == "\r":
+                        self.column = 0
+                    elif char == "\n":
+                        self.row = min(len(self.rows) - 1, self.row + 1)
+                    elif char.isprintable():
+                        line = self.rows[self.row].ljust(self.column)
+                        self.rows[self.row] = line[:self.column] + char + line[self.column + 1:]
+                        self.column += 1
+
+            def visible(self):
+                return "\n".join(self.rows).encode()
+
+        screens = {}
+
         def open_terminal():
             master, terminal = pty.openpty()
             fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+            screens[master] = DashboardScreen()
             return master, terminal
 
         def foreground():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-        def screen(master, *markers):
+        def screen(master, *markers, whole_frame=False, any_marker=()):
             received = bytearray()
             deadline = time.monotonic() + 20
-            while not all(marker in received for marker in markers):
+            while True:
+                frame = screens[master].visible() if whole_frame else received
+                if all(marker in frame for marker in markers) and (not any_marker or any(m in frame for m in any_marker)):
+                    return frame
                 left = deadline - time.monotonic()
-                assert left > 0 and select.select([master], [], [], left)[0], (markers, bytes(received[-1500:]))
-                received.extend(os.read(master, 8192))
+                assert left > 0 and select.select([master], [], [], left)[0], (markers, bytes(frame[-2500:]))
+                data = os.read(master, 8192)
+                screens[master].update(data)
+                received.extend(data)
 
     def first_service_starts(environment=None):
         directories["setup-broker"] = root / "setup-broker"
@@ -555,7 +612,8 @@ def check(binary, root, service_manager=False):
         worker_args = ("join", "--offer-slots", 1, "--generation-threads", 1,
                        "--max-frame-bytes", "64K", "--max-task-bytes", "16M", "--quiet", "--no-quiet")
         worker = start("worker", *worker_args, root / "worker.invite", port=worker_port)
-        until(lambda: "Waiting for an authenticated broker connection." in worker.log.read_text(encoding="utf-8"))
+        until(lambda: "Waiting for an authenticated broker connection. Check broker availability, network and firewall settings."
+              in worker.log.read_text(encoding="utf-8"))
         authority_broker = start("authority", "broker", "--worker-ms", 3000, "--pairing", "on",
                                  "--lease-ms", 3000, "--verbose", "--no-verbose", port=broker_port)
         with socket.socket() as stalled:
@@ -593,6 +651,10 @@ def check(binary, root, service_manager=False):
                     record = until(lambda: next(iter(status("authority", "--broker", ipv6)["workers"]), None))
                     assert record["endpoint"] == f"127.0.0.1:{port}", record
                     assert status("routed-worker", "--worker", record["endpoint"])["workers"][0]["instance"] == record["instance"]
+                    until(lambda: "Registered with " in routed.log.read_text())
+                    second.stop()
+                    first.stop()
+                    until(lambda: "Retrying the configured broker addresses." in routed.log.read_text())
                 finally:
                     routed.stop()
             finally:
@@ -815,22 +877,28 @@ def check(binary, root, service_manager=False):
                 picker = subprocess.Popen(command("picker", *args, "--tui", "--interface", "lo"), stdin=terminal,
                                           stderr=terminal, stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
                 try:
-                    screen(master, first_pool[:12].encode(), second_pool[:12].encode())
+                    page = screen(master, first_pool[:12].encode(), second_pool[:12].encode(), whole_frame=True,
+                                  any_marker=(first_pool.encode(), second_pool.encode()))
                     if action == "cancel":
                         os.write(master, b"\x1b")
                         assert picker.wait(timeout=5) == 1 and not directories["picker"].exists()
                         continue
                     target = second_pool if action == "discover" else first_pool
-                    os.write(master, b"\x1b[A" if target == min(first_pool, second_pool) else b"\x1b[B")
-                    screen(master, target.encode())
+                    order = sorted((first_pool, second_pool), key=lambda pool_id: page.index(pool_id[:12].encode()))
+                    selected, = [pool_id for pool_id in order if pool_id.encode() in page]
+                    other = next(pool_id for pool_id in order if pool_id != target)
+                    # Even an initially selected target must be reachable by an actual arrow-key move.
+                    for choice in ([other, target] if selected == target else [target]):
+                        os.write(master, b"\x1b[A" if choice == order[0] else b"\x1b[B")
+                        screen(master, choice.encode(), whole_frame=True)
                     if action == "departure":
                         announcement.stop()
-                        screen(master, b"The selected pool disappeared")
+                        screen(master, b"The selected pool disappeared", whole_frame=True)
+                        # Enter on the missing pool must leave the picker open for a new selection.
                         os.write(master, b"\r")
-                        screen(master, b"The selected pool disappeared")
                         os.write(master, b"\x1b[B")
                         target = second_pool
-                        screen(master, target.encode())
+                        screen(master, target.encode(), whole_frame=True)
                     os.write(master, b"\r")
                     if action in ("discover", "departure"):
                         assert picker.communicate(timeout=5) == (target.encode() + b"\n", None)
@@ -906,6 +974,93 @@ def check(binary, root, service_manager=False):
                     *(["--compute-directory", directories[owner]] if owner else []),
                     *(["--compute-local", "off", "-M", "512M"] if remote_only else []),
                     "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--json", "--config", os.devnull]
+
+        def worker_dashboard():
+            owner, lender = "operations-owner", "operations-worker"
+            directories[owner], directories[lender] = root / owner, root / lender
+            broker_port, worker_port = pool.port(), pool.port()
+            address, endpoint = f"127.0.0.1:{broker_port}", f"127.0.0.1:{worker_port}"
+            run(owner, "create", "--no-start", "--discovery", "off", "--interface", "lo")
+            run(owner, "configure", "--broker", address)
+            def broker_service():
+                return start(owner, "broker", "--listen", address, "--discovery", "off", "--interface", "lo", port=broker_port)
+            server = broker_service()
+            invite = root / "operations-worker.invite"
+            run(owner, "invite", invite, "--name", lender)
+            pool_id = status(owner)["pool_id"]
+            wrong_id = ("1" if pool_id[0] == "0" else "0") + pool_id[1:]
+            assert "invitation belongs to a different pool" in run(lender, "join", invite, "--pool", wrong_id,
+                "--broker", address, "--tui", code=1).stderr
+            assert "--broker auto cannot be combined" in run(lender, "join", "--tui", "--broker", "auto",
+                "--broker", address, code=1).stderr
+            assert not directories[lender].exists()
+            for mode in ("invitation", "picker", "direct", "no-keyboard", "quiet"):
+                routes = [] if mode == "picker" else ["--broker", address]
+                if mode == "invitation": routes.insert(0, invite)
+                if mode == "quiet": routes.append("--quiet")
+                master, terminal = open_terminal()
+                initial = termios.tcgetattr(terminal)
+                with (root / ("worker-operations-" + mode + ".log")).open("w+b") as output:
+                    worker = subprocess.Popen(command(lender, "join", *routes, "--tui", "--pool", pool_id, "--listen", endpoint,
+                        "--offer-cpus", 1, "--offer-ram", "512M", "--offer-backend", "cpu", "--discovery", "off"),
+                        stdin=subprocess.DEVNULL if mode == "no-keyboard" else terminal, stderr=terminal,
+                        stdout=output if mode == "direct" else terminal, env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
+                        preexec_fn=None if mode == "no-keyboard" else foreground)
+                    try:
+                        if mode in ("no-keyboard", "quiet"):
+                            assert until(lambda: observe_worker(run, lender, endpoint, ready="healthy_brokers"))["pool_id"] == pool_id
+                            if mode == "quiet":
+                                assert not select.select([master], [], [], 0)[0], "quiet worker wrote terminal output"
+                            else:
+                                assert b"\x1b" not in screen(master, b"Registered with 1 broker")
+                        else:
+                            if mode == "picker":
+                                screen(master, b"Lend this machine to a pool", pool_id.encode(), whole_frame=True)
+                                os.write(master, b"\r")
+                            screen(master, b"Registered", b"1 broker", b"In flight", whole_frame=True)
+                            target = root / ("worker-operations-" + mode)
+                            target.mkdir()
+                            result = pool.run([*fill_command(target, owner), "--compute-output", "packed", "--workers", 1])
+                            report, = [item for row in result.stdout.splitlines() if row.startswith("{") and "pool_wire_output_bytes" in (item := json.loads(row))]
+                            assert report["pool_packed_members"] == 2 and report["pool_wire_output_bytes"] > 0, report
+                            sent = f"2 members / {report.get('pool_codec_chunks', 0)} chunks".encode()
+                            frame = screen(master, sent, f"{report['pool_wire_output_bytes']} bytes".encode(), whole_frame=True)
+                            assert b"Sent results for " not in frame and b"0 members / 0 chunks" in frame, frame
+                            os.write(master, b"2")
+                            screen(master, b"Worker activity", b"Authenticated plotting work", b"result payload bytes", whole_frame=True)
+                            if mode == "direct":
+                                output.seek(0)
+                                lines = output.read()
+                                assert b"Registered with 1 broker" in lines and b"\x1b" not in lines, lines
+                                assert sum(map(int, re.findall(rb"Sent results for (\d+) members?", lines))) == 2, lines
+                                os.write(master, b"1")
+                                screen(master, b"In flight", whole_frame=True)
+                                server.stop()
+                                screen(master, b"Reconnecting", b"0 brokers", whole_frame=True)
+                                server = broker_service()
+                                screen(master, b"Registered", b"1 broker", whole_frame=True)
+                                os.write(master, b"q")
+                                screen(master, b"\x1b[?1049l")
+                                assert worker.poll() is None and termios.tcgetattr(terminal) == initial
+                                assert until(lambda: observe_worker(run, lender, endpoint, ready="healthy_brokers"))["pool_id"] == pool_id
+                        if mode == "no-keyboard": worker.terminate()
+                        else: os.write(master, b"\x03")
+                        assert worker.wait(timeout=15) == 0 and termios.tcgetattr(terminal) == initial
+                        if mode in ("invitation", "picker"):
+                            final = screen(master, b"Worker stopped. Sent ", b"result payload bytes.")
+                            assert final.index(b"\x1b[?1049l") < final.index(b"Worker stopped.")
+                        assert status(lender)["worker_lifetime"] == "stopped"
+                    finally:
+                        if worker.poll() is None:
+                            worker.terminate()
+                            worker.wait(timeout=15)
+                        os.close(master)
+                        os.close(terminal)
+            server.stop()
+            print("PASS foreground worker Operations, authenticated delivery, reconnect, detach and Ctrl-C", flush=True)
+
+        if sys.platform == "linux":
+            worker_dashboard()
         invalid = root / "invalid-owner-transport"
         invalid.mkdir()
         for preview in (["--plan-only"], []):
@@ -1016,6 +1171,8 @@ def check(binary, root, service_manager=False):
         assert workers_used == expected_workers, (workers_used, expected_workers, deliveries)
         report, = [r for line in deliveries.splitlines() if line.startswith("{") and "pool_packed_members" in (r := json.loads(line))]
         assert report["pool_packed_members"] == 8 and report["pool_peak_active_generation"] >= 2, report
+        until(lambda: "Sent results for " in worker.log.read_text())
+        assert "result payload bytes" not in worker.log.read_text()
         path, = target.glob("*.gplot")
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
@@ -1090,7 +1247,7 @@ def check(binary, root, service_manager=False):
         lender_port = pool.port()
         lender = start("late-lender", "join", "--broker", address, "--listen", f"127.0.0.1:{lender_port}",
                        "--offer-backend", "cpu", "--offer-cpus", 1, "--offer-ram", "512M", "--max-brokers", 1,
-                       "--discovery", "off", port=lender_port)
+                       "--discovery", "on", "--interface", "lo", "--verbose", port=lender_port)
         completed = job.finish()
         report, = [r for line in completed.splitlines() if line.startswith("{") and
                    "pool_wire_output_bytes" in (r := json.loads(line))]
@@ -1098,12 +1255,44 @@ def check(binary, root, service_manager=False):
         with socket.socket() as probe:
             probe.settimeout(1)
             assert probe.connect_ex(("127.0.0.1", port)) != 0, "broker still listening after fill"
+        until(lambda: "Waiting to reconnect." in lender.log.read_text())
+        activity = lender.log.read_text()
+        members = report["pool_packed_members"] + report["pool_contribution_members"]
+        assert members == 2, report
+        def check_worker_output(text, count, payload):
+            for event in ("Accepted work for", "Sent results for"):
+                assert sum(map(int, re.findall(event + r" (\d+) members?\b", text))) == count, text
+            assert sum(map(int, re.findall(r"Sent (\d+) result payload bytes", text))) == payload, text
+            assert "\x1b" not in text
+        check_worker_output(activity, members, report["pool_wire_output_bytes"])
+        after_loss = activity.split("Waiting to reconnect.", 1)[1]
+        assert "A broker started by fill closes when its job ends." in after_loss
+        assert "Discovering available brokers for this pool" in after_loss
+        next_port = pool.port()
+        while next_port == port:
+            next_port = pool.port()
+        next_address = f"127.0.0.1:{next_port}"
+        replacement = start("fresh-fill", "broker", "--listen", next_address, "--discovery", "on", "--interface", "lo", port=next_port)
+        # The disconnected direct route can retain the only registration slot for 30 seconds.
+        until(lambda: "Registered with 1 broker" in lender.log.read_text().split("Waiting to reconnect.", 1)[1], timeout=45)
+        # A single lease can also generate and encode a whole fresh group.
+        offset = len(lender.log.read_text())
+        encoded = root / "worker-encoded"
+        encoded.mkdir()
+        made = pool.run([*fill_command(encoded, "fresh-fill"), "--compute-broker", next_address,
+                         "--workers", 1, "--batch-members", 2, "--construction", "incremental", "--compute-output", "encoded"])
+        whole, = [r for line in made.stdout.splitlines() if line.startswith("{") and "pool_fresh_groups" in (r := json.loads(line))]
+        assert whole["pool_fresh_groups"] == 1 and whole["pool_contribution_members"] == 2, whole
+        replacement.stop()
+        until(lambda: "Waiting to reconnect." in lender.log.read_text()[offset:])
+        check_worker_output(lender.log.read_text()[offset:], 2, whole["pool_wire_output_bytes"])
         run("late-lender", "leave")
         lender.finish()
         reference, = (local_only / "off").glob("*.gplot")
         expected = pool.digest(reference)
         remote, = destination.glob("*.gplot")
-        assert pool.digest(remote) == expected
+        whole_plot, = encoded.glob("*.gplot")
+        assert pool.digest(remote) == pool.digest(whole_plot) == expected
         proof = pool.run([binary, "verify", remote, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
 
@@ -1402,7 +1591,8 @@ def check(binary, root, service_manager=False):
         until(lambda: first.log.read_text().count("phase=append ") >= completed + 2)
         assert "recovering the saved job at a construction boundary" not in first.log.read_text()
         leave_secondary(second_process)
-        second_process = start("fresh", *worker_options, "--discovery", "off", "--broker", second_address, port=second_worker)
+        second_process = start("fresh", *worker_options, "--discovery", "off", "--broker", second_address,
+                               "--quiet", port=second_worker)
         replacement = until(lambda: secondary_offer("accepting"))
         assert replacement["instance"] != undersized["instance"], replacement
         assert replacement["capacity"]["host_bytes"] > 64 << 20, replacement
@@ -1492,6 +1682,8 @@ def check(binary, root, service_manager=False):
         proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         print("PASS low-RAM enrolled fill with remote generation, byte parity and full proofs", flush=True)
+        assert not any(event in second_process.log.read_text() for event in
+                       ("Registered with ", "Accepted work for ", "Sent results for ", "result payload bytes"))
         second_process.stop()
         print("PASS LAN pool choice, relayed approval, decline and retry, reconnect and adding a second pool to a queued fill with full proofs", flush=True)
 

@@ -1697,6 +1697,44 @@ int run_dashboard_reader(FarmingOwnerHealth const& owner, fs::path const& marker
 #endif
 void owner_dashboard_feed()
 {
+    DashboardJob healed;
+    DashboardFrame::Ledger present{"/farm/a", "missing-outputs", true, 2, 5, 1, 3, 3, 9};
+    DashboardFrame::Ledger absent{"/farm/b", "unavailable", false, {}, {}, {}, {}, 1, 3};
+    DashboardFrame::Ledger paused{"/farm/c", "paused", true, 0, 0, 1, 2, 1, 2};
+    FillCompletionForecast open;
+    open.members.open = true; open.members.expected = 3; open.members.maximum = 7;
+    healed.plan_fill(open, {{present, absent, paused}, 0, 12, 2, 5});
+    DashboardFrame before;
+    healed.fill(before, false);
+    require(before.latest_output.empty() && !before.progress && before.metrics[1].detail == "5   up to 12" &&
+        before.metrics[2].detail == "2" && before.ledger[0].state == "missing-outputs" &&
+        before.ledger[0].missing_members == 3 && !before.ledger[1].files && !before.ledger[1].missing_files,
+        "a resume audit reported a new publication, an exact open target, or known output on an unavailable drive");
+    healed.published(2, 2, DashboardJob::LaneFile{0, 0});
+    healed.published(3, 3, DashboardJob::LaneFile{0, 2});
+    healed.granted("/farm/a/middle", "RAM", 1);
+    healed.published(3, 0, DashboardJob::LaneFile{0, 1}, "/farm/a/middle", "group-limit");
+    healed.released("/farm/a/middle", true);
+    for (size_t i = 0; i < 3; ++i) healed.published(i ? 3 : 2, i ? 3 : 2, DashboardJob::LaneFile{0, i});
+    healed.published(4, 3, DashboardJob::LaneFile{0, 2}, "/farm/a/last");
+    healed.published(4, 4, DashboardJob::LaneFile{0, 2});
+    healed.delivery("worker", "instance", 1, 256, 8, 5, 2, 3, 0);
+    auto const repaired = healed.progress();
+    DashboardFrame after;
+    healed.fill(after, true);
+    require(repaired.files == 3 && repaired.fresh == 4 && repaired.inherited == 5 && after.latest_output == "/farm/a/last" &&
+        after.ledger[0].files == 3 && after.ledger[0].members == 9 && after.ledger[0].missing_files == 0 &&
+        after.ledger[0].missing_members == 0 && after.ledger[0].state == "group-limit" &&
+        after.ledger[1].state == "unavailable" && after.ledger[2].state == "paused" && after.ledger[2].missing_files == 1 &&
+        after.panels[0].rows[1].detail.find("worker") != std::string::npos &&
+        std::any_of(after.rows[DashboardFrame::stages].begin(), after.rows[DashboardFrame::stages].end(), [](auto const& row)
+        { return row.value == "Restored group" && row.detail.ends_with("/farm/a/middle"); }),
+        "repair, later extension or repeat audit lost durable members, the accepted delivery or the current output");
+    FillCompletionForecast fixed;
+    fixed.members.expected = fixed.members.minimum = 3; fixed.members.maximum = 3;
+    healed.plan_fill(fixed, {{after.ledger[0]}, 0, 12, 3, 9});
+    DashboardFrame bounded; healed.fill(bounded, false);
+    require(bounded.progress == std::pair<uint64_t,uint64_t>{9,12}, "a fixed publication plan lost its measured progress");
     DashboardJob progress;
     FillCompletionForecast forecast;
     forecast.members.expected = 10; forecast.members.maximum = 12; forecast.members.open = true;
@@ -1782,6 +1820,63 @@ void owner_dashboard_feed()
     require(rows.size() > 96 && rows.size() < 256 && rows.back().value ==
         std::to_string(310 - (rows.size() - 1)) + " additional rows on the plotting host",
         "bounded packed snapshot lost the total rows omitted by its source or transfer");
+    require(got->role == DashboardFrame::Role::general && !got->progress && got->ledger.empty(),
+        "a legacy-only snapshot acquired Operations data");
+    DashboardFeed::Compute selection{"/private/account", "127.0.0.1:18444", "cpu", true, false, true};
+    feed.set_compute(selection);
+    DashboardFrame rich; rich.title = "Publishing"; rich.summary = "Plot owner";
+    rich.role = DashboardFrame::Role::fill; rich.state = "Running"; rich.latest_output = "plots/é.gplot";
+    rich.metrics[2] = {"Member rate", "3 per minute"};
+    rich.panels[1].heading = "Receivers"; rich.panels[1].rows[1] = {"CPU", "Ready"};
+    rich.progress.emplace(0, 17);
+    rich.add(DashboardFrame::stages, "Generate", "Remote"); rich.omitted[DashboardFrame::stages] = 3;
+    rich.add_destination({"plots/online", "Online", true, 0, 7, {}, 0, 1, 8});
+    rich.add_destination({"plots/absent", "Offline", false, {}, {}, 2, 11, {}, {}});
+    rich.omitted_destinations = 4;
+    for (size_t i = 0; i < dashboard_feed_detail::legacy_views; ++i)
+        rich.add(DashboardFrame::View(i), "Legacy view " + std::to_string(i));
+    feed.publish(rich); got = DashboardFeed::read(job, owner);
+    require(got && got->role == rich.role && got->state == rich.state && got->latest_output == rich.latest_output &&
+        got->metrics[2].value == "Member rate" && got->metrics[2].detail == "3 per minute" &&
+        got->panels[1].heading == "Receivers" && got->panels[1].rows[1].value == "CPU" &&
+        got->panels[1].rows[1].detail == "Ready" && got->progress == rich.progress &&
+        got->rows[DashboardFrame::stages].at(0).detail == "Remote" && got->omitted[DashboardFrame::stages] == 3 &&
+        got->ledger.size() == 2 && got->omitted_destinations == 4 && DashboardFeed::read_compute(job, owner) == selection,
+        "Operations round trip changed the frame, stage count, destination count or v3 compute selection");
+    auto const& online = got->ledger[0]; auto const& offline = got->ledger[1];
+    require(online.path == "plots/online" && online.inspected && online.files == 0 && online.members == 7 &&
+        !online.missing_files && online.missing_members == 0 && online.planned_files == 1 && online.planned_members == 8 &&
+        offline.state == "Offline" && !offline.inspected && !offline.files && !offline.members &&
+        offline.missing_files == 2 && offline.missing_members == 11 && !offline.planned_files && !offline.planned_members,
+        "the feed confused uninspected, missing and saved destination counts");
+    std::array<char, 1024> extension{};
+    auto const length = dashboard_feed_detail::write_operations(extension, rich);
+    DashboardFrame fallback; fallback.title = "Legacy frame";
+    require(length > sizeof(dashboard_feed_detail::OperationsHeader) &&
+        !dashboard_feed_detail::read_operations(std::span(extension).first(length - 1), fallback),
+        "reader accepted a truncated Operations record");
+    auto corrupt = extension; corrupt[0] ^= 1;
+    require(!dashboard_feed_detail::read_operations(corrupt, fallback), "reader accepted an unknown extension");
+    corrupt = extension; corrupt[length - 1] = 0;
+    uint32_t const truncated = uint32_t(length - 1);
+    std::memcpy(corrupt.data() + offsetof(dashboard_feed_detail::OperationsHeader, bytes), &truncated, sizeof(truncated));
+    require(!dashboard_feed_detail::read_operations(corrupt, fallback) && fallback.title == "Legacy frame" && fallback.ledger.empty(),
+        "a malformed ledger count leaked a partial extension into the legacy display");
+    rich.role = DashboardFrame::Role::worker; rich.progress.reset();
+    for (size_t i = 0; i < 300; ++i)
+    {
+        rich.add(DashboardFrame::stages, "Stage " + std::to_string(i), std::string(350, 's'));
+        rich.add_destination({std::string(350, 'd'), "Saved"});
+        rich.add(DashboardFrame::resources, "Drive " + std::to_string(i), std::string(350, 'r'));
+    }
+    feed.publish(rich); got = DashboardFeed::read(job, owner);
+    require(got && got->role == rich.role && !got->progress && got->ledger.size() > 2 && got->ledger.size() < 256 &&
+        got->ledger.size() + got->omitted_destinations == 306 && got->rows[DashboardFrame::stages].size() > 1 &&
+        got->rows[DashboardFrame::stages].size() + got->omitted[DashboardFrame::stages] == 304 &&
+        got->rows[DashboardFrame::resources].size() > 2 && DashboardFeed::read_compute(job, owner) == selection,
+        "saturated Operations snapshot lost omissions, existing views or its compute selection");
+    for (size_t i = 0; i < dashboard_feed_detail::legacy_views; ++i)
+        require(got->rows[i].front().value == "Legacy view " + std::to_string(i), "new rows displaced a legacy tab");
     require(!DashboardFeed::read(std::string(64, 'a'), owner), "snapshot from another job was attached");
     auto stale = owner; ++stale.local_process_start;
     require(!DashboardFeed::read(job, stale), "reused owner PID supplied another generation's snapshot");

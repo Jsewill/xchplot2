@@ -44,6 +44,8 @@ xchplot2 fill /mnt/plots -f "$FARMER_PK" -c "$POOL_ADDRESS"
 `plan` is read-only and needs no keys. `fill` chooses how many plot members
 to put in each file and uses available space within the farming limits.
 Repeat `xchplot2 fill /mnt/plots` to continue the saved job with its keys.
+If a completed group was deleted from that destination, the same command
+can rebuild it from the saved job.
 
 For a new job, a plain directory names one destination. If your drives are
 mounted under `/mnt/farm`, use `--discover-drives` to select each eligible writable mount
@@ -125,9 +127,11 @@ With no paths, `xchplot2 plan` lists candidate volumes. Use
 the plot directories in your harvester configuration. If you plot on a
 different machine, use the [intended harvester's profile](REFERENCE.md#farming-layout).
 
-Add `--tui` to `fill` to see progress and worker deliveries, or run
-`xchplot2 status /mnt/plots --tui` in another terminal and press `q` to
-close the view. Use `pause`, `drain`, `resume` and `retire` to control
+Add `--tui` to `fill` for an Operations dashboard with seconds per completed
+member, published groups and compute activity. Press `6` to follow work through
+generation, transfer and publication, or `5` to inspect the farm ledger.
+Run `xchplot2 status /mnt/plots --tui` in another terminal to attach.
+Use `pause`, `drain`, `resume` and `retire` to control
 the job or individual destinations. You can also
 [revise an existing fill](REFERENCE.md#revising-a-running-fill) as capacity changes.
 
@@ -151,7 +155,9 @@ recover old plots already deleted under the allowance.
 
 On the worker, `xchplot2 compute discover` lists nearby pools.
 Use `xchplot2 compute join --pool ID` to choose one explicitly or
-`xchplot2 compute join --tui` for an interactive choice. Add `--background`
+`xchplot2 compute join --tui` to choose a pool and watch the work this
+machine accepts and sends. Press `q` to return to ordinary worker output
+while lending continues. Add `--background`
 to keep lending at future logins, or `--lend-when idle` to wait for low CPU
 and GPU activity. `xchplot2 compute leave` finishes accepted work and stops lending.
 
@@ -177,7 +183,7 @@ assignments as workers join, leave or change how much work they can take.
 GPU workers update the plot sizes they can produce as other applications
 take or release video memory. A worker on a slow link can shorten
 a large fill even when a small job would finish before its first member
-arrived. The Overview and final summary show elapsed seconds per newly
+arrived. Operations and the final summary show elapsed seconds per newly
 published member. A resumed job counts inherited members separately.
 
 For a temporary worker, `xchplot2 compute join worker.invite` runs

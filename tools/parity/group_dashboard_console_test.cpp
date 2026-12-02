@@ -157,6 +157,8 @@ void foreground(bool private_console)
             "foreground keyboard mode echoes commands, buffers lines, or changes Ctrl-C handling");
         dashboard.draw(frame);
         check(console.take().find("\033[?1049h") != std::string::npos, "foreground dashboard did not open its screen");
+        dashboard.draw(frame);
+        check(console.take().empty(), "unchanged dashboard frame was redrawn");
         INPUT_RECORD resize{}; resize.EventType = WINDOW_BUFFER_SIZE_EVENT;
         resize.Event.WindowBufferSizeEvent.dwSize = screen.dwSize;
         DWORD sent = 0;
@@ -180,8 +182,17 @@ void foreground(bool private_console)
     }
     {
         group_grow::DashboardTerminal dashboard(true);
+        frame.role = group_grow::DashboardFrame::Role::worker;
+        frame.metrics[0] = {"In flight", "2 members / 0 chunks"};
+        frame.add(group_grow::DashboardFrame::stages, "Accepted 2 members");
         dashboard.draw(frame);
-        (void)console.take();
+        auto const operations = console.take();
+        check(operations.find("Operations") != std::string::npos && operations.find("2 members / 0 chunks") != std::string::npos,
+            "worker Operations did not show its in-flight members");
+        keys(input, L"2");
+        check(dashboard.keys(), "worker Activity key was not consumed");
+        dashboard.draw(frame);
+        check(console.take().find("Accepted 2 members") != std::string::npos, "worker Activity did not show its event");
     }
     check(console.take().find("\033[?25h\033[?1049l") != std::string::npos && restored(),
         "dashboard destruction did not restore cursor, screen and console modes");
