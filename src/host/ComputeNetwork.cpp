@@ -1177,7 +1177,8 @@ Listener::Listener(Endpoint const& endpoint, TlsOptions const& options, unsigned
     }
     if (impl_->sockets.empty())
         throw std::runtime_error("cannot bind network listener at " + endpoint_text(endpoint) +
-            ". Check that this address is assigned to the machine and choose an available port.");
+            (endpoint.port ? ". Check that this address is assigned to the machine and choose an available port." :
+             ". The system could not assign a TCP port. Check local listening permissions and available ephemeral ports, then retry."));
     if (wildcard || impl_->bound.size() == 1) impl_->endpoint = impl_->bound.front();
 }
 Listener::~Listener() = default;

@@ -3087,8 +3087,9 @@ Embedded per-job brokers choose available ports. Use a persistent broker
 when a firewall rule requires a fixed port.
 The current build reads older compute profiles automatically. Newly saved
 profiles include listener ports and require a build that supports them.
-Pools created by a first fill also record the local seed namespace. Reuse
-those profiles with a build that supports automatic fill pools.
+Pools created by a first fill record the local seed namespace and whether
+this machine has chosen a pool for lending. New first-fill profiles use
+format 10. Use this build or a newer compatible build to reopen them.
 
 On a host with separate management and plotting links, the broker handles
 leases. The plotting host connects to the worker's advertised address for

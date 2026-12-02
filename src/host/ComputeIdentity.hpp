@@ -58,6 +58,7 @@ struct PoolIdentity
     ComputeDefaults defaults;
     bool can_invite = false;
     bool local_fill_seed = false; // Implicitly hosted fills keep their original local key namespace.
+    bool legacy_worker_selection = false; // Version 9 could leave a previous primary worker selection implicit.
     bool certificate_expired = false;
     bool authority_expired = false;
     std::string certificate_expires, authority_expires;

@@ -26250,7 +26250,9 @@ int run_farming(Arguments args)
                     {
                         if (!try_other_compute) throw;
                         use_selected_compute = true; try_other_compute = false;
-                        if (!args.quiet) std::cerr << "[fill] Local construction unavailable: " << error.what() << ". Waiting for a pool worker.\n";
+                        if (args.dashboard_job) args.dashboard_job->decision("Waiting for a pool worker", error.what());
+                        if (!args.quiet && (!args.dashboard || !args.dashboard->active()))
+                            std::cerr << "[fill] Local construction unavailable: " << error.what() << ". Waiting for a pool worker.\n";
                     }
                 }
             }
@@ -26406,7 +26408,10 @@ int run_farming(Arguments args)
                 // Give each configuration one attempt even if the live probe is still pending.
                 try_other_compute = false;
                 use_selected_compute = !use_selected_compute;
-                if (!args.quiet) std::cerr << (use_selected_compute ? "[fill] trying the selected compute pools: " :
+                if (args.dashboard_job) args.dashboard_job->decision(use_selected_compute ? "Trying selected compute pools" :
+                    "Continuing with local compute", error.what());
+                if (!args.quiet && (!args.dashboard || !args.dashboard->active()))
+                    std::cerr << (use_selected_compute ? "[fill] trying the selected compute pools: " :
                     "[fill] continuing with local compute: ") << error.what() << '\n';
 #ifdef XCHPLOT2_GROUP_COMMANDS
                 if (!use_selected_compute)

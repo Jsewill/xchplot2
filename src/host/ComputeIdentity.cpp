@@ -297,11 +297,12 @@ void validate_defaults(ComputeDefaults const& value)
     for (auto const& name : value.interfaces)
         require(valid_saved_interface(name), "invalid compute network interface name");
 }
-std::string profile(std::string const& name, std::string const& node, ComputeDefaults const& defaults, bool local_fill_seed)
+std::string profile(std::string const& name, std::string const& node, ComputeDefaults const& defaults, bool local_fill_seed, bool legacy_worker_selection = false)
 {
     validate_name(name); validate_node(node); validate_defaults(defaults);
     std::ostringstream output;
-    output << (local_fill_seed ? "xchplot2-compute-9\n" : "xchplot2-compute-8\n") << std::quoted(name) << ' ' << node << '\n'
+    auto const version = local_fill_seed ? (legacy_worker_selection ? 9 : 10) : 8;
+    output << "xchplot2-compute-" << version << '\n' << std::quoted(name) << ' ' << node << '\n'
         << std::quoted(defaults.broker) << ' ' << defaults.cpus << ' ' << defaults.host_bytes << ' '
         << defaults.gpu_bytes << ' ' << defaults.backend << ' ' << defaults.discovery << ' ' << defaults.max_brokers
         << ' ' << defaults.broker_port << ' ' << defaults.worker_port
@@ -691,26 +692,27 @@ static PoolIdentity read_profile(fs::path const& directory)
     auto& defaults = result.defaults;
     require(bool(input >> version >> std::quoted(result.name) >> result.node_id >> std::quoted(defaults.broker)
         >> defaults.cpus >> defaults.host_bytes >> defaults.gpu_bytes >> defaults.backend >> defaults.discovery) &&
-        version.size() == std::string_view("xchplot2-compute-1").size() && version.starts_with("xchplot2-compute-") &&
-        version.back() >= '1' && version.back() <= '9', "invalid saved pool profile");
-    auto const format = version.back();
-    if (format >= '2') require(bool(input >> defaults.max_brokers), "invalid saved compute broker limit");
-    if (format >= '3')
+        (version == "xchplot2-compute-10" || (version.size() == std::string_view("xchplot2-compute-1").size() &&
+        version.starts_with("xchplot2-compute-") && version.back() >= '1' && version.back() <= '9')), "invalid saved pool profile");
+    auto const format = version == "xchplot2-compute-10" ? 10 : version.back() - '0';
+    result.legacy_worker_selection = format == 9;
+    if (format >= 2) require(bool(input >> defaults.max_brokers), "invalid saved compute broker limit");
+    if (format >= 3)
         require(bool(input >> defaults.broker_port >> defaults.worker_port), "invalid saved compute listener ports");
-    if (format >= '4')
+    if (format >= 4)
     {
         std::string broker, join; require(bool(input >> broker >> join), "missing saved enrollment policy");
         defaults.broker_policy = parse_pairing_policy(broker); defaults.join_policy = parse_pairing_policy(join);
     }
-    if (format >= '5')
+    if (format >= 5)
         require(bool(input >> std::quoted(defaults.worker_pool)), "missing saved worker pool");
-    if (format >= '6') require(bool(input >> defaults.slots), "missing saved worker slot limit");
-    if (format >= '7')
+    if (format >= 6) require(bool(input >> defaults.slots), "missing saved worker slot limit");
+    if (format >= 7)
     {
         std::string lifetime; unsigned count;
         require(bool(input >> defaults.plotting_source >> lifetime >> count) && count <= 128, "invalid saved compute roles");
-        if (format >= '8') require(bool(input >> defaults.idle_only), "invalid worker idle policy");
-        if (format >= '9')
+        if (format >= 8) require(bool(input >> defaults.idle_only), "invalid worker idle policy");
+        if (format >= 9)
         {
             std::string scope;
             require(bool(input >> scope) && (scope == "local-fill-seed" || scope == "selected-local-fill-seed"), "invalid fill seed namespace");
@@ -773,7 +775,7 @@ std::optional<PoolIdentity> load_pool(fs::path const& path)
 }
 std::string const& PoolIdentity::worker_pool_id() const
 {
-    if (!defaults.worker_pool.empty()) return defaults.worker_pool;
+    if (!defaults.worker_pool.empty() || (local_fill_seed && !legacy_worker_selection)) return defaults.worker_pool;
     // Older workers left the primary ID implicit, including after a foreground worker stopped.
     if (!local_fill_seed || defaults.worker_lifetime != WorkerLifetime::Stopped || !defaults.worker_arguments.empty() ||
         (!directory.empty() && storage_exists(directory / "worker-command.lock") && storage_exists(directory / "worker-running.lock")))
@@ -1301,7 +1303,7 @@ static void replace_private(fs::path const& path, std::string const& encoded)
     catch (...) { std::error_code ignored; fs::remove(private_storage_path(temporary), ignored); throw; }
 }
 static void write_profile(PoolIdentity const& pool, ComputeDefaults const& defaults)
-{ replace_private(pool.directory / "profile", profile(pool.name, pool.node_id, defaults, pool.local_fill_seed)); }
+{ replace_private(pool.directory / "profile", profile(pool.name, pool.node_id, defaults, pool.local_fill_seed, pool.legacy_worker_selection)); }
 std::string ComputeDefaults::local_broker_host() const
 {
     for (auto host : {"127.0.0.1", "::1"})
@@ -1330,7 +1332,8 @@ void configure_local_broker(PoolIdentity const& pool, BrokerListener const& list
 void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
 {
     PoolLock lock(pool.directory);
-    auto current = read_profile(pool.directory).defaults;
+    auto saved = read_profile(pool.directory);
+    auto& current = saved.defaults;
     // Apply the caller's changes to the latest profile. A source toggle,
     // resource edit or worker shutdown may have occurred since its snapshot.
     auto update = [&](auto field) { if (defaults.*field != pool.defaults.*field) current.*field = defaults.*field; };
@@ -1345,7 +1348,7 @@ void configure_pool(PoolIdentity const& pool, ComputeDefaults const& defaults)
         current.worker_pool = defaults.worker_pool; current.worker_lifetime = defaults.worker_lifetime;
         current.worker_arguments = defaults.worker_arguments;
     }
-    write_profile(pool, current);
+    write_profile(saved, current);
 }
 void set_plotting_source(PoolIdentity const& primary, PoolIdentity const& member, bool enabled)
 {
@@ -1395,10 +1398,29 @@ WorkerIntent load_worker_intent(PoolIdentity const& pool)
     if (intent == "paused") return WorkerIntent::Paused;
     require(intent == "draining", "invalid saved worker intent"); return WorkerIntent::Draining;
 }
+// Historical first-fill profiles inferred a stopped primary worker from the
+// original command and process locks. Preserve that choice before a new
+// lifecycle command creates either lock, including a disabled service startup.
+static void preserve_legacy_worker_selection(PoolIdentity const& primary)
+{
+    if (!primary.legacy_worker_selection || primary.defaults.worker_lifetime != WorkerLifetime::Stopped) return;
+    PoolLock guard(primary.directory);
+    auto current = read_profile(primary.directory);
+    if (!current.legacy_worker_selection || current.defaults.worker_lifetime != WorkerLifetime::Stopped) return;
+    require(current.node_id == primary.node_id, "worker enrollment changed before preserving its selection");
+    current.pool_id = primary.pool_id;
+    current.defaults.worker_pool = current.worker_pool_id();
+    current.legacy_worker_selection = false;
+    write_profile(current, current.defaults);
+}
 std::shared_ptr<void> lock_worker_command(PoolIdentity const& primary)
-{ return std::make_shared<PoolLock>(primary.directory, "worker-command.lock"); }
+{
+    preserve_legacy_worker_selection(primary);
+    return std::make_shared<PoolLock>(primary.directory, "worker-command.lock");
+}
 std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait)
 {
+    preserve_legacy_worker_selection(primary);
     auto lock = std::make_shared<PoolLock>(primary.directory, "worker-running.lock", wait);
     return lock->held ? lock : nullptr;
 }
