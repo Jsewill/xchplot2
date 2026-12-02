@@ -15696,7 +15696,8 @@ void print_farming_choice_json(std::ostream& out, group_grow::FarmingConfig cons
 std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(Arguments const& args) const
 {
     using namespace group_grow;
-    if (args.backend != "cpu" || !args.fixtures.empty() || args.protected_resources || migration_managed || !all_replicas) return {};
+    bool const automatic_cpu = args.backend == "auto" && args.local_device_backend == "cpu";
+    if ((args.backend != "cpu" && !automatic_cpu) || !args.fixtures.empty() || args.protected_resources || migration_managed || !all_replicas) return {};
 #ifdef XCHPLOT2_GROUP_COMMANDS
     if (args.compute_mode == "auto" && pos2gpu::optional_fill_pool(args))
     {
@@ -15704,6 +15705,9 @@ std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(
         auto local = args;
         if (local.local_compute && !local.workers_set) local.workers = 0;
         pos2gpu::restore_group_compute_request(local);
+        // This estimate covers the local alternative. Reuse its inventory
+        // without opening the GPU backends again or restricting the pool.
+        if (automatic_cpu) { local.backend = "cpu"; local.backend_set = true; }
         try { pos2gpu::configure_group_compute(local, false); }
         catch (std::exception const&) { return {}; } // An explicit device or offer can require pooled execution.
         local.compute_mode = "off";
