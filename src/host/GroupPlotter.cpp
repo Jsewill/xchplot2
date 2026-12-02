@@ -9521,6 +9521,8 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         }
         auto state = group_grow::parse_farming_state(file.body, args.max_ram);
         require(stream_state::stamp(path) == stamp, "farming job changed while loading");
+        require(args.parent_farming_job.empty() || state.job_id == args.parent_farming_job,
+            "The mounted destination belongs to a different job than its recorded parent. Restore an original drive and retry");
         auto const digest = stream_state::digest(group_grow::farming_state_text(state));
         job.copies.push_back({path, stamp, digest, pending});
         if (!revisions.empty()) require(revisions.begin()->second.job_id == state.job_id,
@@ -26681,18 +26683,22 @@ int start_replot(Arguments args, ReplotInputs inputs)
 void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::string>& explicit_mounts)
 {
     using namespace group_grow;
-    if (args.directory_only || args.positional_destination_indices.empty() || args.target.empty() ||
-        (args.command != "plan" && args.command != "fill") || !args.from_plan.empty() || !args.manifest.empty() ||
-        args.inventory || args.replot || args.replot_status || args.metadata_only || args.assess_jobs || args.calibrate ||
-        args.extend || args.update || !args.relocations.empty() || args.cancel_update || args.upgrade_job ||
-        !args.farming_alternative.empty()) return;
+    bool const explicit_resume = (args.command == "plan" || args.command == "fill") && args.resume_set && args.resume;
+    bool const management = args.replot_status || !args.farm_action.empty() || args.update || args.extend || args.cancel_update || explicit_resume;
+    if (args.directory_only || (!management && args.command != "plan" && args.command != "fill") ||
+        !args.from_plan.empty() || !args.manifest.empty() || args.inventory || args.replot || args.metadata_only ||
+        args.assess_jobs || args.calibrate || !args.relocations.empty() || args.upgrade_job || !args.farming_alternative.empty()) return;
 
-    std::vector<fs::path> inputs{args.target};
+    auto positions = args.positional_destination_indices;
+    std::vector<fs::path> inputs;
+    if (!args.target.empty()) inputs.push_back(args.target);
     inputs.insert(inputs.end(), args.destinations.begin(), args.destinations.end());
+    if (inputs.empty() && management) { inputs.push_back(fs::current_path()); positions.push_back(0); }
+    if (positions.empty()) return;
     FarmingPathExclusions const exclusions(args.excluded_destinations);
     std::vector<fs::path> roots;
     std::vector<fs::path> parent(inputs.size());
-    for (auto index : args.positional_destination_indices)
+    for (auto index : positions)
     {
         auto const& input = inputs.at(index);
         std::error_code error;
@@ -26703,9 +26709,15 @@ void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::s
     if (roots.empty()) return;
     std::sort(roots.begin(), roots.end());
     roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
-    auto const mounted = farming_destination_discovery(roots, true);
+    std::map<fs::path, farming_parent_detail::Selection> saved;
+    for (auto const& root : roots)
+        if (auto record = saved_farming_parent(root, args.max_ram)) saved.emplace(root, std::move(*record));
+    if (management && saved.empty()) return; // Explicit member directories and unregistered parents stay literal.
+    auto const mounted = farming_destination_discovery(roots, true, !saved.empty());
     std::vector<fs::path> alternatives;
     for (auto const& path : mounted.selected)
+        if (!exclusions.contains(path)) alternatives.push_back(path);
+    for (auto const& [path, identity] : mounted.read_only)
         if (!exclusions.contains(path)) alternatives.push_back(path);
     for (auto const& path : inputs)
     {
@@ -26723,9 +26735,23 @@ void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::s
             has_mounts = true;
             if (!exclusions.contains(mount)) children.push_back(mount);
         }
-        auto const remembered = remembered_farming_parent(root, children, args.max_ram, alternatives);
+        auto const record = saved.find(root);
+        std::optional<std::vector<fs::path>> remembered;
+        if (record != saved.end())
+        {
+            for (auto const& [path, identity] : mounted.read_only)
+                if (below(path) && !exclusions.contains(path)) children.push_back(path);
+            remembered = remembered_farming_parent(root, record->second, children, args.max_ram, alternatives, management);
+            if (management && remembered)
+            {
+                require(args.parent_farming_job.empty() || args.parent_farming_job == record->second.job,
+                    "the recorded parents select different farming jobs. Supply one job's member or manifest");
+                args.parent_farming_job = record->second.job;
+            }
+        }
         if (!remembered)
         {
+            if (management) continue;
             if (!has_mounts && std::none_of(mounted.skipped.begin(), mounted.skipped.end(),
                 [&](auto const& skip) { return below(skip.first); })) continue;
             if (FarmingMetadataDirectory(root).recorded) continue;
@@ -26742,7 +26768,7 @@ void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::s
         }
         else chosen.insert(children.begin(), children.end());
         require(chosen.size() <= 1024, "too many eligible mounted drives; select a narrower parent directory");
-        if (remembered || !children.empty()) args.positional_mount_roots.push_back(root);
+        if ((!management || explicit_resume) && (remembered || !children.empty())) args.positional_mount_roots.push_back(root);
     }
     if (expanded.empty()) return;
     std::vector<fs::path> selected;
@@ -26756,13 +26782,19 @@ void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::s
     {
         args.skipped_destinations.erase(path);
         auto const resolved = file_io::resolved_path(path);
-        auto const at = mounted.identities.find(path);
+        auto const blocked = mounted.read_only.find(path);
+        if (blocked != mounted.read_only.end())
+            require(args.plan_only || args.replot_status, "The saved farm drive is read-only: " + file_io::path_text(path) +
+                ". Restore write access to the original drive and retry. Inspect the job with " +
+                farming_next_command({"xchplot2", "status", "--", file_io::path_text(path)}));
+        auto const& identities = blocked == mounted.read_only.end() ? mounted.identities : mounted.read_only;
+        auto const at = identities.find(path);
         if (!exact.insert(resolved).second)
         {
-            if (at != mounted.identities.end()) explicit_mounts.emplace(path, at->second);
+            if (at != identities.end()) explicit_mounts.emplace(path, at->second);
             continue;
         }
-        if (at != mounted.identities.end())
+        if (at != identities.end())
         {
             args.implicit_mount_destinations.emplace(path, at->second);
             if (resolved != path) args.implicit_mount_destinations.emplace(resolved, at->second);
@@ -26987,6 +27019,8 @@ int run(Arguments const& supplied)
             }
 #endif
             auto const saved = load_replot_review(inspect);
+            require(args.parent_farming_job.empty() || saved.review.farm.job_id == args.parent_farming_job,
+                "The mounted destination belongs to a different job than its recorded parent. Restore an original drive and retry");
             auto const journal = group_grow::load_replot_journals(saved.review, saved.digest, inspect.max_ram - saved.memory_bytes, true);
             if (!args.replot_status && journal.present && journal.state.phase == group_grow::ReplotPhase::complete &&
                 std::all_of(journal.replicas.begin(), journal.replicas.end(), [&](auto const& replica)

@@ -115,6 +115,7 @@ struct GroupOptions : GroupComputeOptions
     std::vector<std::filesystem::path> destinations, temporary, mounts_under;
     std::vector<size_t> positional_destination_indices;
     std::vector<std::filesystem::path> positional_mount_roots;
+    std::string parent_farming_job; // A management command stays with the job selected through its recorded parent.
     std::map<std::filesystem::path, std::string> implicit_mount_destinations;
     bool directory_only = false;
     std::vector<std::pair<std::filesystem::path, uint64_t>> full_destinations;

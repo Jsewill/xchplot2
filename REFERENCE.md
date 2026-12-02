@@ -425,6 +425,12 @@ selects the whole saved job.
 
 When a plain `fill PARENT` admits mounted drives, xchplot2 records the parent
 and its job in your account's private state. The parent can be read-only.
+Use the recorded parent with `status`, `status --tui`, `pause`, `drain`,
+`resume`, or `retire`. These commands also recognize it as the current
+directory. A saved member or its recorded parent can anchor an explicit
+`--resume`, `--update`, or `--extend`. For a parent that was never recorded,
+supply a member directory or its manifest. Status can inspect a read-only original drive.
+Restore write access before changing policy or resuming a fill.
 If every original drive is offline or has been replaced, reconnect a member
 and repeat the command. You can include another parent or member of the same
 job to locate the remaining reservations. To choose replacement drives,

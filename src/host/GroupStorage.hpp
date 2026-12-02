@@ -760,21 +760,23 @@ struct FarmingDestinationDiscovery
     std::vector<std::filesystem::path> selected;
     std::vector<std::pair<std::filesystem::path, std::string>> skipped;
     std::map<std::filesystem::path, std::string> identities;
+    std::map<std::filesystem::path, std::string> read_only; // Readable, verified mounts for an existing job.
 };
 
 inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& mounts,
     std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr,
-    std::map<std::filesystem::path, std::set<uint64_t>>* writable_mounts = nullptr)
+    std::map<std::filesystem::path, std::set<uint64_t>>* visible_mounts = nullptr, bool include_read_only = false)
 {
     std::vector<std::filesystem::path> paths;
     visit_farming_mounts(mounts, [&](auto id, auto, auto const&, auto const&, auto path, auto const& options)
     {
-        if (options == "rw" || options.starts_with("rw,"))
+        bool const writable = options == "rw" || options.starts_with("rw,");
+        if (!writable && skipped) skipped->emplace_back(path, "read-only mount");
+        if (writable || include_read_only)
         {
-            if (writable_mounts) (*writable_mounts)[path].insert(id);
+            if (visible_mounts) (*visible_mounts)[path].insert(id);
             paths.push_back(std::move(path));
         }
-        else if (skipped) skipped->emplace_back(std::move(path), "read-only mount");
     });
     return paths;
 }
@@ -907,11 +909,12 @@ inline bool farming_mount_below(std::filesystem::path const& mount, std::filesys
 }
 
 inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::filesystem::path const> scopes,
-    bool descendants_only)
+    bool descendants_only, bool include_read_only = false)
 {
     namespace fs = std::filesystem;
     FarmingDestinationDiscovery result;
     auto& candidates = result.selected;
+    std::set<fs::path> read_only;
     bool const scoped = !scopes.empty();
     auto selected = [&](fs::path const& path) -> std::optional<fs::path>
     {
@@ -934,8 +937,8 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
     std::ifstream mounts("/proc/self/mountinfo");
     require(mounts.is_open(), "cannot open mounted filesystem list");
     std::vector<std::pair<fs::path, std::string>> skipped;
-    std::map<fs::path, std::set<uint64_t>> writable_mounts;
-    auto const paths = farming_mount_paths(mounts, &skipped, descendants_only ? &writable_mounts : nullptr);
+    std::map<fs::path, std::set<uint64_t>> visible_mounts;
+    auto const paths = farming_mount_paths(mounts, &skipped, descendants_only ? &visible_mounts : nullptr, include_read_only);
     for (auto const& [path, reason] : skipped)
     {
         if (auto const canonical = selected(path)) result.skipped.emplace_back(*canonical, reason);
@@ -966,7 +969,12 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
             type == MSDOS_SUPER_MAGIC || type == file_io::exfat_magic;
         if (!block && !local && !(scoped && filesystem.f_blocks > 0))
         { skip("storage backing could not be selected automatically. Specify its directory to use it"); continue; }
-        if (::access(path.c_str(), W_OK | X_OK)) { skip("mount directory is not writable and searchable"); continue; }
+        if (::access(path.c_str(), W_OK | X_OK))
+        {
+            skip("mount directory is not writable and searchable");
+            if (!include_read_only || ::access(path.c_str(), R_OK | X_OK)) continue;
+            read_only.insert(*canonical);
+        }
         candidates.push_back(*canonical);
     }
 #elif defined(_WIN32)
@@ -999,12 +1007,15 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
             else if (kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE) reason = "unsupported drive type for automatic discovery";
             else if (!inspected) reason = "cannot inspect mounted filesystem";
             else if (flags & FILE_READ_ONLY_VOLUME) reason = "read-only volume";
-            if (!reason.empty()) result.skipped.emplace_back(*canonical, std::move(reason));
-            else
+            if (!reason.empty())
             {
-                if (scoped) mounted_volumes.emplace(*canonical, volume.data());
-                candidates.push_back(*canonical);
+                result.skipped.emplace_back(*canonical, reason);
+                if (!include_read_only || !inspected || !(flags & FILE_READ_ONLY_VOLUME) ||
+                    (kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE)) continue;
+                read_only.insert(*canonical);
             }
+            if (scoped) mounted_volumes.emplace(*canonical, volume.data());
+            candidates.push_back(*canonical);
         }
     } while (::FindNextVolumeW(volumes, volume.data(), DWORD(volume.size())));
     require(::GetLastError() == ERROR_NO_MORE_FILES, "cannot finish listing mounted volumes");
@@ -1027,8 +1038,8 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
             {
                 farm::inventory_detail::RootHandle current(path);
                 auto const id = farming_mount_id(current.handle.fd);
-                auto const at = writable_mounts.find(path);
-                require(id && at != writable_mounts.end() && at->second.contains(*id),
+                auto const at = visible_mounts.find(path);
+                require(id && at != visible_mounts.end() && at->second.contains(*id),
                     "mount changed during discovery. Check its original drive and retry");
             }
 #elif defined(_WIN32)
@@ -1040,6 +1051,7 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
                     mounted_volumes.at(path) == current.data(), "volume changed during discovery. Check its original drive and retry");
             }
 #endif
+            if (read_only.contains(path)) { result.read_only.emplace(path, identity); return true; }
             auto const [previous, inserted] = identities.emplace(identity, path);
             if (inserted)
             {

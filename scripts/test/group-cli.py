@@ -3807,6 +3807,8 @@ def check_parent_publication(run, area, limits, keys, bind, unmount):
         assert all(not list(drive.glob("*.gplot")) for drive in drives)
         if point == "farm-parent-selection-staged":
             assert all(not list((drive / ".xchplot2").glob("grow-farm.plan*")) for drive in drives)
+            waiting = run("pause", scopes[0], "--policy-only", code=2, environment=account)
+            assert "first mounted-drive selection" in waiting.stderr and "retry the original fill" in waiting.stderr
         else:
             assert any(private_record(drive, "grow-farm.plan").is_file() for drive in drives)
         for slot in slots:
@@ -3853,7 +3855,107 @@ def check_parent_publication(run, area, limits, keys, bind, unmount):
     unmount(slot)
 
 
-def check_saved_parent_selection(run, area, limits, keys):
+def check_parent_controls(binary, run, area, limits, keys, bind, unmount):
+    parent = area / "management parent"
+    member, other = parent / "original", parent / "unrelated"
+    disks = [area / ("management medium " + suffix) for suffix in ("A", "B")]
+    account = {"XDG_STATE_HOME": str(area / "management account")}
+    for path in (member, other, *disks):
+        path.mkdir(parents=True)
+    bind(disks[0], member)
+    run("fill", parent, *limits, *keys, "--quiet", environment=account)
+    bind(disks[1], other)
+    run("fill", "--directory-only", other, *limits, *keys[:-1], "33" * 32, "--quiet", environment=account)
+
+    def observed(*args, cwd=None):
+        return json.loads(run(*args, "--json", cwd=cwd, environment=account).stdout)
+
+    expected = observed("status", member)
+    foreign = snapshot(disks[1], observations=False)
+    sealed, = member.glob("*.gplot")
+    original_hash = digest(sealed)
+    for args, cwd in ((("status", parent), None), (("status", parent, "--tui"), None),
+                      (("plan", "--status", parent), None), (("status",), parent)):
+        result = observed(*args, cwd=cwd)
+        assert result["read_only"] and result["job_id"] == expected["job_id"] and result["revision"] == expected["revision"]
+        assert [d["directory"] for d in result["destinations"]] == [str(member)]
+    for mode in ("--update", "--extend"):
+        direct = observed("plan", mode, member, "--compute", "off")
+        by_parent = observed("plan", mode, parent, "--compute", "off")
+        assert direct["feasible"] and by_parent["feasible"] and by_parent["required_destinations"] == 1
+        assert [(d["directory"], d["allocation_grant_members"]) for d in direct["destinations"]] == [
+            (d["directory"], d["allocation_grant_members"]) for d in by_parent["destinations"]]
+    addition = area / "literal future member"
+    addition.mkdir()
+    reviewed = observed("plan", "--extend", parent, addition, "--farming-max-eligible-groups", 2, "--compute", "off")
+    assert reviewed["feasible"] and {d["directory"] for d in reviewed["destinations"]} == {str(member), str(addition)}
+    assert not list(addition.iterdir())
+    run("pause", parent, "--destination", member, "--policy-only", "--quiet", environment=account)
+    assert observed("status", member)["destinations"][0]["control"] == "paused"
+    run("resume", "--destination", member, "--policy-only", "--quiet", cwd=parent, environment=account)
+    assert observed("status", parent)["destinations"][0]["control"] == "active"
+    assert digest(sealed) == original_hash and snapshot(disks[1], observations=False) == foreign
+
+    # An open dashboard must retain the authenticated job through a swap.
+    watch_log = area / "watched parent control.jsonl"
+    with watch_log.open("w", encoding="utf-8") as output:
+        watcher = subprocess.Popen(replot_command(binary, "status", parent, "--watch", "--json"),
+                                   env={**os.environ, **account}, stdout=output, stderr=subprocess.STDOUT)
+        def wait_for_frame(predicate):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                rows = [json.loads(line) for line in watch_log.read_text(encoding="utf-8").splitlines()
+                        if line.startswith("{") and line.endswith("}")]
+                assert all(row.get("job_id", expected["job_id"]) == expected["job_id"] for row in rows)
+                if rows and predicate(rows[-1]):
+                    return
+                assert watcher.poll() is None
+                time.sleep(0.05)
+            raise AssertionError("timed out waiting for the saved parent status")
+        try:
+            wait_for_frame(lambda row: row.get("job_id") == expected["job_id"])
+            unmount(member)
+            bind(disks[1], member)
+            try:
+                wait_for_frame(lambda row: row.get("status") == "unavailable" and "different job" in row.get("reason", ""))
+            finally:
+                unmount(member)
+                bind(disks[0], member)
+            wait_for_frame(lambda row: row.get("job_id") == expected["job_id"])
+        finally:
+            watcher.terminate()
+            watcher.wait(timeout=15)
+
+    # An unregistered parent cannot pick an unrelated job for management.
+    fresh = {"XDG_STATE_HOME": str(area / "unregistered management account")}
+    for operation in ("status", "pause"):
+        extra = ["--policy-only"] if operation == "pause" else []
+        run(operation, parent, *extra, environment=fresh, code=2)
+    unmount(member)
+    before = snapshot(parent, observations=False)
+    for operation in ("status", "pause"):
+        extra = ["--policy-only"] if operation == "pause" else []
+        refused = run(operation, parent, *extra, environment=account, code=2)
+        assert "No original mounted member" in refused.stderr
+        unbound = run(operation, parent, *extra, environment=fresh, code=2)
+        assert "no saved farming job" in unbound.stderr
+    for operation in ("plan", "fill"):
+        unbound = run(operation, parent, "--resume", "--compute", "off", environment=fresh, code=2)
+        assert "no saved farming job" in unbound.stderr
+    assert snapshot(parent, observations=False) == before and not list(member.iterdir())
+
+    bind(disks[0], member, readonly=True)
+    assert observed("status", parent)["job_id"] == observed("status", member)["job_id"] == expected["job_id"]
+    before = snapshot(disks[0], observations=False)
+    for args in (("pause", parent, "--policy-only"), ("fill", parent, "--compute", "off")):
+        refused = run(*args, code=2, environment=account)
+        assert "read-only" in refused.stderr and str(member) in refused.stderr and "Restore write access" in refused.stderr
+    assert snapshot(disks[0], observations=False) == before and snapshot(disks[1], observations=False) == foreign
+    unmount(member)
+    unmount(other)
+
+
+def check_saved_parent_selection(binary, run, area, limits, keys):
     left, right = area / "registered parent", area / "second registered parent"
     first, second = left / "first mounted drive", right / "second mounted drive"
     returned = left / "return slot"
@@ -3977,6 +4079,9 @@ def check_saved_parent_selection(run, area, limits, keys):
         historical = json.loads(run("plan", left, "--resume", "--compute", "off", "--json", environment=account).stdout)
         assert historical["required_destinations"] == 0 and historical["destinations"][0]["membership"] == "detached"
         assert digest(output) == saved_plot and len(list(first.glob("*.gplot"))) == 1
+        history = json.loads(run("status", left, "--json", environment=account).stdout)
+        assert history["required_destinations"] == 0 and history["destinations"][0]["membership"] == "detached"
+        check_parent_controls(binary, run, area, limits, keys, bind, unmount)
         check_parent_publication(run, area, limits, keys, bind, unmount)
     finally:
         while mounted:
@@ -3986,9 +4091,9 @@ def check_saved_parent_selection(run, area, limits, keys):
 def check_positional_mounts(binary, directory):
     # The caller owns a private mount namespace. Bind distinct disk-backed
     # directories so mount eligibility and saved identities use the real OS.
-    def run(operation, *args, code=0, environment=None):
+    def run(operation, *args, code=0, environment=None, cwd=None):
         result = subprocess.run(replot_command(binary, operation, *args), capture_output=True, text=True, timeout=60,
-                                env={**os.environ, **(environment or {})})
+                                cwd=cwd, env={**os.environ, **(environment or {})})
         assert result.returncode == code, (operation, args, result.stdout, result.stderr)
         return result
 
@@ -4074,7 +4179,7 @@ def check_positional_mounts(binary, directory):
     finally:
         for path in reversed(mounted):
             subprocess.run(["umount", path], check=True)
-    check_saved_parent_selection(run, area, limits, keys)
+    check_saved_parent_selection(binary, run, area, limits, keys)
 
 
 def check_mount_boundaries(binary, directory, options):

@@ -216,7 +216,7 @@ void command_help(std::string_view command, bool all)
     {
         command_usage(command);
         std::cout << "Read saved farm progress through any destination in the job, a plan, or its manifest.\n"
-            "Without a selector, use the current destination directory.\n\n"
+            "Supply a saved member or its recorded parent. Without a selector, use the current directory.\n\n"
             "  --watch                  refresh until interrupted\n"
             "  --tui                    watch in an interactive dashboard (q closes)\n"
             "  --inspect                scan outputs and check recovery checkpoints\n"
@@ -242,7 +242,7 @@ void command_help(std::string_view command, bool all)
         else std::cout << "Detach destinations from this job, keeping their plots and recovery files.\n"
             "Available started files finish before detachment. Resume cannot rejoin detached destinations.\n"
             "Missing destinations keep their resources reserved until they return and acknowledge retirement.\n";
-        std::cout << "Without a selector, use the current destination directory.\n"
+        std::cout << "Supply a saved member or its recorded parent. Without a selector, use the current directory.\n"
             "Without --destination, apply the action to the whole job.\n\n"
             "The running fill applies controls at its next safe checkpoint.\n"
             "Available destinations honor controls while other destinations are missing.\n\n"

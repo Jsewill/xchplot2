@@ -414,7 +414,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             require(result.replot_inventory.empty(), "supply only one replot inventory");
             result.replot_inventory = path(value); return;
         }
-        if (positional && (command == "plan" || command == "fill"))
+        if (positional && (command == "plan" || command == "fill" || command == "status" || action))
             result.positional_destination_indices.push_back(result.target.empty() ? 0 : result.destinations.size() + 1);
         if (result.target.empty()) result.target = path(value);
         else

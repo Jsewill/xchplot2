@@ -138,27 +138,28 @@ inline Member inspect(FarmingMetadataDirectory const& metadata, std::string cons
 }
 } // namespace farming_parent_detail
 
-inline std::optional<std::vector<std::filesystem::path>> remembered_farming_parent(
-    std::filesystem::path const& parent, std::span<std::filesystem::path const> candidates, uint64_t memory_limit,
-    std::span<std::filesystem::path const> alternate_candidates = {})
+inline std::optional<farming_parent_detail::Selection> saved_farming_parent(std::filesystem::path const& root, uint64_t memory_limit)
 {
-    namespace fs = std::filesystem;
-    auto const root = farming_mount_path(file_io::resolved_path(parent));
-    auto const text = file_io::path_text(root);
-    std::optional<farming_parent_detail::Selection> selection;
-    try { selection = farming_parent_detail::load(farming_parent_detail::record_directory(root, false), root, memory_limit); }
+    try { return farming_parent_detail::load(farming_parent_detail::record_directory(root, false), root, memory_limit); }
     catch (std::exception const& error)
     {
+        auto const text = file_io::path_text(root);
         throw std::runtime_error("Cannot read the private mounted-drive selection for " + text + ". " + error.what() +
             ". Restore the account state or select the intended directory explicitly with " +
             farming_next_command({"xchplot2", "plan", "--directory-only", "--", text}));
     }
-    if (!selection) return {};
+}
+inline std::optional<std::vector<std::filesystem::path>> remembered_farming_parent(std::filesystem::path const& root,
+    farming_parent_detail::Selection const& selection, std::span<std::filesystem::path const> candidates, uint64_t memory_limit,
+    std::span<std::filesystem::path const> alternate_candidates, bool existing_only)
+{
+    namespace fs = std::filesystem;
+    auto const text = file_io::path_text(root);
     // A deliberately initialized job at the original parent takes precedence.
     // A job on a different directory mounted at the same path cannot claim it.
     using farming_parent_detail::Member;
     farming_parent_detail::Membership known;
-    if (farm_metadata_detail::native_directory_identity(root) == selection->identity)
+    if (farm_metadata_detail::native_directory_identity(root) == selection.identity)
     {
         FarmingMetadataDirectory exact(root);
         if (exact.recorded && (farm_metadata_detail::present(exact.path / "grow-replot.review") ||
@@ -179,7 +180,7 @@ inline std::optional<std::vector<std::filesystem::path>> remembered_farming_pare
                 if (!metadata.root_pin) continue;
                 auto& [role, identity] = at->second;
                 identity = metadata.directory_identity();
-                role = farming_parent_detail::inspect(metadata, identity, selection->job, memory_limit, known);
+                role = farming_parent_detail::inspect(metadata, identity, selection.job, memory_limit, known);
             }
             catch (std::runtime_error const& error) { if (rejected.empty()) rejected = error.what(); }
         }
@@ -212,7 +213,7 @@ inline std::optional<std::vector<std::filesystem::path>> remembered_farming_pare
     }
     // No drive-side revision exists yet. Only the complete, unchanged set of
     // unclaimed native directories can restart that first publication.
-    if (selection->pending)
+    if (selection.pending && !existing_only)
     {
         auto complete = [&](std::span<fs::path const> paths, bool omit_containers) -> std::optional<std::vector<fs::path>>
         {
@@ -224,7 +225,7 @@ inline std::optional<std::vector<std::filesystem::path>> remembered_farming_pare
                 auto const& [role, identity] = inspected.at(path);
                 if (role == Member::unclaimed && identities.insert(identity).second) originals.push_back(path);
             }
-            if (!originals.empty() && farming_parent_detail::member_digest(identities) == selection->members) return originals;
+            if (!originals.empty() && farming_parent_detail::member_digest(identities) == selection.members) return originals;
             return {};
         };
         if (auto unchanged = complete(candidates, false)) return unchanged;
@@ -233,9 +234,15 @@ inline std::optional<std::vector<std::filesystem::path>> remembered_farming_pare
         // actual mounted members below them. The admission digest decides.
         if (auto unchanged = complete(alternate_candidates, true)) return unchanged;
     }
+    if (selection.pending && existing_only)
+        throw std::runtime_error("No saved policy from the first mounted-drive selection is available for " + text +
+            ". Reconnect the original drives and retry the original fill before inspecting or controlling this job");
+    if (existing_only) throw std::runtime_error("No original mounted member of the saved farming job is available for " + text +
+        ". Reconnect an original drive (previously " + selection.member + "), or select the job through an original member directory or its manifest" +
+        (rejected.empty() ? "" : ". A candidate could not be read: " + rejected));
     throw std::runtime_error("No original mounted member of the saved farming job is available for " + text +
-        (selection->pending ? ". Its first policy publication was interrupted" : "") +
-        ". Reconnect an original drive (previously " + selection->member + ") and retry. To review a new set of mounted drives, run " +
+        (selection.pending ? ". Its first policy publication was interrupted" : "") +
+        ". Reconnect an original drive (previously " + selection.member + ") and retry. To review a new set of mounted drives, run " +
         farming_next_command({"xchplot2", "plan", "--discover-drives", text}) + ". To use the parent directory itself, run " +
         farming_next_command({"xchplot2", "plan", "--directory-only", "--", text}) +
         (rejected.empty() ? "" : ". A candidate could not be read: " + rejected));
