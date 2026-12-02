@@ -947,6 +947,10 @@ def main(cancel_signal):
                     # may replace a different file or the manifest it came from.
                     foreign = work / "private backup"
                     foreign.write_bytes(b"preserve this file\n")
+                    # Keep the occupied private job in a destination without
+                    # any matching publications that resume could use.
+                    other_job = work / "other private job.tsv"
+                    shutil.copy2(job, other_job)
                     for raw in (False, True):
                         form = row.replace("gplot-v2", "raw-v2") if raw else row
                         collision = work / "collision.tsv"
@@ -958,13 +962,15 @@ def main(cancel_signal):
                         run([binary, "batch", str(collision), "--resume", *common, "--max-host-ram", "1"])
                         assert target.stat().st_mtime_ns == before.st_mtime_ns
                         target.unlink()
-                        for target in (foreign, collision, job):
+                        for target in (foreign, collision, other_job):
                             collision.write_text(f'{form} {json.dumps(str(target.parent), ensure_ascii=False)} '
                                                  f'{json.dumps(target.name)}\n', encoding="utf-8")
                             contents = target.read_bytes()
+                            occupied = target.stat()
                             for resume in ([], ["--resume"]):
                                 code = run([binary, "batch", str(collision), *common, *resume], check=False).returncode
                                 assert code == (2 if target == collision else 3) and target.read_bytes() == contents
+                                assert (target.stat().st_ino, target.stat().st_mtime_ns) == (occupied.st_ino, occupied.st_mtime_ns)
                         if not windows:
                             alias = work / "manifest-link"
                             os.link(collision, alias)
@@ -1002,10 +1008,12 @@ def main(cancel_signal):
                     command = [binary, "batch", str(mixed), *common, "--max-host-ram", "min"]
                     run(command)
                     assert set(work.glob("mixed-*.gplot")) == set(mixed_paths)
+                    controls = out / "independent mixed-row references"
+                    controls.mkdir()
                     for (k, strength, group_id), plot in zip(rows, mixed_paths):
-                        reference = work / ("ref-" + plot.name)
+                        reference = controls / ("ref-" + plot.name)
                         run([binary, "test", str(k), group_id, str(strength), "0", "0", "-m", memo,
-                             "-o", str(work), "-N", reference.name, "--config", os.devnull])
+                             "-o", str(controls), "-N", reference.name, "--config", os.devnull])
                         assert filecmp.cmp(plot, reference, shallow=False), plot
                         run([binary, "verify", str(plot), "--full", "--trials", "100", "--config", os.devnull])
                     print(f"{label} mixed CPU batch: all three rows match their single-row references")
@@ -1020,9 +1028,11 @@ def main(cancel_signal):
                     assert "plot 3/3 done (100.0%, 2 skipped," in resumed.stderr
 
                     for label_order, sizes in (("middle", (18, 22, 18)), ("first", (22, 22, 18)), ("last", (18, 18, 22))):
-                        files = [work / f"{label_order}-{i}.gplot" for i in range(len(sizes))]
+                        destination = out / ("mixed admission " + label_order)
+                        destination.mkdir()
+                        files = [destination / f"{label_order}-{i}.gplot" for i in range(len(sizes))]
                         mixed.write_text("".join(f'{k} 2 0 0 gplot-v2 {"ab" * 32} {memo} '
-                            f'{json.dumps(str(work), ensure_ascii=False)} {path.name}\n' for k, path in zip(sizes, files)),
+                            f'{json.dumps(str(destination), ensure_ascii=False)} {path.name}\n' for k, path in zip(sizes, files)),
                             encoding="utf-8")
                         args = [binary, "batch", str(mixed), "--config", os.devnull, "--devices", "cpu",
                                 "--cpu-workers", "1", "--max-host-ram", "165M", "--progress"]
