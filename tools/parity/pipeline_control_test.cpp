@@ -205,6 +205,15 @@ void optional_scratch_failures()
         set_twophase_budget(q, 812);
     }
     release_twophase_scratch(q);
+
+    for (uint32_t overflow : {0U, 1U}) {
+        unsigned waits = 0;
+        sycl::queue measured{&waits};
+        uint64_t output_count = 29;
+        assert(finish_twophase_match(measured, &overflow, &output_count, 7) == !overflow);
+        assert(output_count == (overflow ? 7U : 29U));
+        assert(waits == (overflow ? 2U : 1U));
+    }
 }
 }
 namespace pos2gpu {

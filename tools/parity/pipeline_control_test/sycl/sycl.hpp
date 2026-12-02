@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -11,10 +12,18 @@ struct device {
     std::uint64_t memory = 8ULL << 30;
     template<class T> std::uint64_t get_info() const { return memory; }
 };
+struct event {
+    unsigned* waits;
+    void wait() const { if (waits) ++*waits; }
+};
 struct queue {
     unsigned* waits = nullptr;
     void wait() { if (waits) ++*waits; }
     void throw_asynchronous() {}
+    event memcpy(void* dest, void const* src, std::size_t bytes) {
+        std::memcpy(dest, src, bytes);
+        return {waits};
+    }
 };
 enum class errc { runtime, memory_allocation };
 inline errc make_error_code(errc code) { return code; }
