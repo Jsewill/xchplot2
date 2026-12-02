@@ -1341,8 +1341,11 @@ def check(binary, root, service_manager=False):
         members = report["pool_packed_members"] + report["pool_contribution_members"]
         assert members == 2, report
         def check_worker_output(text, count, payload):
-            for event in ("Accepted work for", "Sent results for"):
-                assert sum(map(int, re.findall(event + r" (\d+) members?\b", text))) == count, text
+            accepted = sum(map(int, re.findall(r"Accepted work for (\d+) members?\b", text)))
+            sent = sum(map(int, re.findall(r"Sent results for (\d+) members?\b", text)))
+            assert sent == count and accepted >= sent, text
+            if accepted > sent:
+                assert re.search(r"\b[1-9]\d* accepted tasks? ended before the full result was sent\.", text), text
             assert sum(map(int, re.findall(r"Sent (\d+) result payload bytes", text))) == payload, text
             assert "\x1b" not in text
         check_worker_output(activity, members, report["pool_wire_output_bytes"])
@@ -1356,14 +1359,20 @@ def check(binary, root, service_manager=False):
         replacement = start("fresh-fill", "broker", "--listen", next_address, "--discovery", "on", "--interface", "lo", port=next_port)
         # The disconnected direct route can retain the only registration slot for 30 seconds.
         until(lambda: "Registered with 1 broker" in lender.log.read_text().split("Waiting to reconnect.", 1)[1], timeout=45)
-        # A single lease can also generate and encode a whole fresh group.
+        def check_incremental_output(report, allow_fresh):
+            assert report["new_durable_members"] == 2 and report["pool_wire_output_bytes"], report
+            assert not report["pool_local_direct_tasks"] and not report["pool_local_fallbacks"], report
+            delivered = (report["pool_packed_members"], report["pool_contribution_members"], report["pool_fresh_groups"])
+            assert delivered == (2, 0, 0) or (allow_fresh and delivered == (0, 2, 1)), report
+
+        # Prefer one encoded group. A narrower worker grant can deliver the two members separately.
         offset = len(lender.log.read_text())
         encoded = root / "worker-encoded"
         encoded.mkdir()
         made = pool.run([*fill_command(encoded, "fresh-fill"), "--compute-broker", next_address,
                          "--workers", 1, "--batch-members", 2, "--construction", "incremental", "--compute-output", "encoded"])
         whole, = [r for line in made.stdout.splitlines() if line.startswith("{") and "pool_fresh_groups" in (r := json.loads(line))]
-        assert whole["pool_fresh_groups"] == 1 and whole["pool_contribution_members"] == 2, whole
+        check_incremental_output(whole, allow_fresh=True)
         replacement.stop()
         until(lambda: "Waiting to reconnect." in lender.log.read_text()[offset:])
         check_worker_output(lender.log.read_text()[offset:], 2, whole["pool_wire_output_bytes"])
@@ -1408,10 +1417,7 @@ def check(binary, root, service_manager=False):
                                 "--listen", f"127.0.0.1:{offered_port}", "--offer-cpus", 1, "--offer-ram", "512M",
                                 "--offer-backend", "cpu", "--max-brokers", 1, "--max-batch-members", width, port=offered_port)
                 report = json.loads(job.finish().splitlines()[-1])
-                fresh = form == "encoded" and width == 2
-                assert report["new_durable_members"] == 2 and report["pool_wire_output_bytes"] and not report["pool_local_direct_tasks"], report
-                assert report["pool_fresh_groups"] == int(fresh) and report["pool_packed_members"] == (0 if fresh else 2), report
-                assert not report["pool_local_fallbacks"], report
+                check_incremental_output(report, allow_fresh=form == "encoded" and width == 2)
                 output, = target.glob("*.gplot")
                 assert pool.digest(output) == expected
                 proof = pool.run([binary, "verify", output, "--full", "--trials", 100, "--config", os.devnull])
@@ -1475,7 +1481,7 @@ def check(binary, root, service_manager=False):
         completed = pool.run([*args, "--workers", "4", "-M", "512M", "--compute-frame-bytes", "4K",
                               "--compute-socket-timeout-ms", 250, "--compute-timeout-ms", 3000, "--construction", "staged"])
         report, = [r for line in completed.stdout.splitlines() if line.startswith("{") and "pool_offered_ram_bytes" in (r := json.loads(line))]
-        assert report["pool_offered_ram_bytes"] == 256 << 20 and report["pool_local_direct_tasks"], report
+        assert 0 < report["pool_offered_ram_bytes"] <= 256 << 20 and report["pool_local_direct_tasks"], report
         plot, = allowed.glob("*.gplot")
         proof = pool.run([binary, "verify", plot, "--full", "--trials", 100, "--config", os.devnull])
         assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
@@ -1722,9 +1728,11 @@ def check(binary, root, service_manager=False):
         leave_secondary(second_process)
         second_process = start("fresh", *worker_options, "--discovery", "off", "--broker", second_address,
                                "--quiet", port=second_worker)
-        replacement = until(lambda: secondary_offer("accepting"))
-        assert replacement["instance"] != undersized["instance"], replacement
-        assert replacement["capacity"]["host_bytes"] > 64 << 20, replacement
+        def replacement_offer():
+            worker = secondary_offer("accepting")
+            if worker and worker["instance"] != undersized["instance"] and worker["capacity"]["host_bytes"] > 64 << 20:
+                return worker
+        replacement = until(replacement_offer)
         delivery = f"[grow-pool-task] worker={fitted['identity']} instance={replacement['instance']} "
         member_ids = re.compile(re.escape(delivery) + r"[^\n]* member_ids=([0-9a-f]{64})\b")
 

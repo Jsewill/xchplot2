@@ -6795,32 +6795,48 @@ def check_automatic_compute(binary, root):
         run("second", "compute", "configure", "--interface", "lo")
         assert Path(result.stdout.strip()).is_file()
         assert broker.poll() is None, broker_log.read_text(encoding="utf-8")
-        # Compare the two forms on the same already connected worker.
+        # A worker can return packed members when its live grant cannot admit
+        # a whole encoded group. The forecast must credit the output it delivered.
         output_limits = [*limits, "--no-quiet", "--json", "-k", 18, "--construction", "incremental",
                          "--compute-local", "off", "--group-members", 2, "--max-total-members", 2,
                          "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
+        samples = {"packed": 0, "encoded": 0}
+        hashes = []
         for form in ("packed", "encoded"):
             target = directory / ("output " + form)
             target.mkdir()
             made = run("second", "fill", target, *output_limits, "--compute-output", form, *keys, "-S", SEED)
             metrics = json.loads(made.stdout.splitlines()[-1])
-            assert metrics["new_durable_members"] == 2
-            if form == "encoded":
-                assert metrics["pool_fresh_groups"] == 1, metrics
+            assert metrics["new_durable_members"] == 2 and metrics["pool_wire_output_bytes"], metrics
+            assert not metrics["pool_local_direct_tasks"] and not metrics["pool_local_fallbacks"], metrics
+            if metrics["pool_fresh_groups"]:
+                assert form == "encoded" and metrics["pool_fresh_groups"] == 1, metrics
+                assert metrics["pool_contribution_members"] == 2 and not metrics["pool_packed_members"], metrics
+                samples["encoded"] += 1
             else:
-                assert metrics["pool_packed_members"] == 2, metrics
+                assert metrics["pool_packed_members"] == 2 and not metrics["pool_contribution_members"], metrics
+                samples["packed"] += 1
+            output, = target.glob("*.gplot")
+            hashes.append(digest(output))
+        assert hashes[0] == hashes[1], "worker output format changed the published group"
+        proof = run("second", "verify", output, "--full", "--trials", 100)
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
         preview = directory / "output comparison"
         preview.mkdir()
         prediction = json.loads(run("second", "plan", preview, *output_limits).stdout)["completion_forecast"]
         outputs = prediction["incremental_worker_output_history"]
-        assert all(outputs[form]["samples"] >= 1 and outputs[form]["fast_seconds_per_member"] > 0 for form in ("packed", "encoded"))
-        assert prediction["source"] == "observed-worker-output-range", prediction
-        assert 0 < prediction["seconds_low"] <= prediction["seconds"] <= prediction["seconds_high"], prediction
+        assert {form: rate["samples"] for form, rate in outputs.items()} == samples, outputs
+        assert all(rate["fast_seconds_per_member"] > 0 for rate in outputs.values() if rate["samples"]), outputs
+        if samples["encoded"]:
+            assert prediction["source"] == "observed-worker-output-range", prediction
+            assert 0 < prediction["seconds_low"] <= prediction["seconds"] <= prediction["seconds_high"], prediction
+        else:
+            assert prediction["source"] == "unmeasured" and prediction["seconds"] is None, prediction
         changed = run("second", "plan", preview, *output_limits, "--compute-timeout-ms", 30000)
         other = json.loads(changed.stdout)["completion_forecast"]["incremental_worker_output_history"]
         assert all(not other[form]["samples"] for form in ("packed", "encoded")), other
         assert not list(preview.iterdir())
-        print("PASS pooled preflight compares completed encoded-group and packed-member fills", flush=True)
+        print("PASS pooled preflight credits the delivered worker output and preserves plot bytes", flush=True)
 
         explicit = [*plot, "--compute-owner-id", "storage-test", "--compute-local", "off",
                     "-S", SEED, "-o", directory / "explicit-owner"]

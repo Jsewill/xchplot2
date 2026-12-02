@@ -154,6 +154,57 @@ void failed_successor_publication(grow_controller_test::Arguments args, fs::path
     require(interrupted && invalid, "optional receipt suppressed cancellation or a permanent validation failure");
 }
 
+void completed_worker_output_forecast()
+{
+    using namespace grow_controller_test;
+    Directory directory;
+#ifdef _WIN32
+    auto const* original = ::_wgetenv(L"LOCALAPPDATA");
+    auto set_base = [](wchar_t const* path) { return ::_wputenv_s(L"LOCALAPPDATA", path ? path : L""); };
+#else
+    auto const* original = std::getenv("XDG_CACHE_HOME");
+    auto set_base = [](char const* path) { return path ? ::setenv("XDG_CACHE_HOME", path, 1) : ::unsetenv("XDG_CACHE_HOME"); };
+#endif
+    auto const saved = original ? std::optional<fs::path>(original) : std::nullopt;
+    require(!set_base(directory.path.c_str()), "could not isolate the fill history");
+    auto plan = [&](char const* output)
+    {
+        Arguments args; args.plan_only = true; args.construction = "incremental";
+        args.pool_output = output; args.pool_broker = "127.0.0.1:1";
+        FarmingRun run; run.state.fixed_extent = run.state.estimate.feasible = true;
+        auto& drive = run.state.directories.emplace_back();
+        drive.directory = file_io::path_text(directory.path);
+        drive.layout.files = 1; drive.layout.total_members = drive.layout.group_members = 2;
+        run.available = {1}; run.lanes.resize(1);
+        forecast_farming_fill(run, args);
+        return run.performance;
+    };
+    // The worker supplied two packed members after the encoded request.
+    auto fill = plan("encoded"); fill.published("incremental"); fill.finished = true;
+    fill.packed = 2;
+    DashboardJob::Progress publication{};
+    publication.first_fresh = publication.fresh = 2;
+    publication.files = publication.delivery_routes = 1;
+    publication.first_seconds = publication.last_seconds = publication.elapsed_seconds = 8;
+    fill.completed("incremental", publication);
+    auto const packed = plan("auto").forecast;
+    require(packed.worker_outputs[0].samples == 1 && packed.worker_outputs[0].fast == 4 &&
+        !packed.worker_outputs[1].samples && std::string_view(packed.source) == "unmeasured" &&
+        !packed.seconds && !packed.low && !packed.high,
+        "packed fallback counted as encoded evidence or predicted a two-form range");
+
+    fill.packed = 0; fill.contributions = 2; fill.fresh_groups = 1;
+    publication.first_seconds = publication.last_seconds = publication.elapsed_seconds = 4;
+    fill.completed("incremental", publication);
+    auto const both = plan("auto").forecast;
+    require(both.worker_outputs[0].samples == 1 && both.worker_outputs[0].fast == 4 &&
+        both.worker_outputs[1].samples == 1 && both.worker_outputs[1].fast == 2 &&
+        std::string_view(both.source) == "observed-worker-output-range" &&
+        both.seconds == 6 && both.low == 4 && both.high == 8,
+        "automatic forecast missed the observed packed and encoded completion times");
+    require(!set_base(saved ? saved->c_str() : nullptr), "could not restore the cache location");
+}
+
 void concurrent_writer_publication(grow_controller_test::Arguments args, fs::path const& root, WorkerConfig alternate, bool measured)
 {
     using namespace grow_controller_test;
@@ -1922,6 +1973,7 @@ try
     { private_local_delegation(fs::path(argv[2])); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--private-local") { private_local_delegation(); owner_dashboard_feed(); return 0; }
     require(argc == 1, "usage: grow_pool_owner_test [--private-local | --private-publication EMPTY_DIRECTORY | --codec-publication EMPTY_DIRECTORY]");
+    completed_worker_output_forecast();
     private_local_delegation({}, true);
     owner_dashboard_feed();
     repartition_and_global_admission();
