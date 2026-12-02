@@ -5318,7 +5318,10 @@ struct WorkerClient::Impl
                         // deadline while a worker registers.
                         auto const maximum = independent ? availability.independent_batch : batch;
                         if (maximum < work_units && (maximum || (slots && (independent || operation != Operation::Contributions))))
+                        {
+                            declined = true; // The queued request never became a worker assignment.
                             throw pool::UnsupportedResources("no current worker can admit this generation batch");
+                        }
                     }
                     next_hint = Clock::now() + std::chrono::seconds(1);
                 }
