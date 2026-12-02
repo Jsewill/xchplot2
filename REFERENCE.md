@@ -2307,6 +2307,13 @@ these queries do not establish why a previous process stopped.
 Missing replicas are reported as incomplete observations. No journal found is
 not proof that the job never ran; preserve remaining artifacts before recovery.
 
+To follow an active migration, use `xchplot2 status --watch --from-plan migration.plan`.
+If the coordinator updates its journal throughout an inspection, a one-time
+status query exits with code 2. Its JSON reports `snapshot-changing` and
+`inspection_complete: false`. The watch stays open and reports progress as
+soon as it can read one consistent revision. If the drive holding the selected
+review goes offline during a watch, reconnect that drive to resume the display.
+
 `xchplot2 pause DIR`, `drain DIR` and `resume DIR` also control migrations; a saved
 review can select the job instead. `--destination DIR` targets one destination.
 Pause fences new construction and retirement at safe boundaries, while drain

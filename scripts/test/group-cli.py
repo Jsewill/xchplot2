@@ -40,6 +40,10 @@ def replot_rpc_fixture(args):
     service, endpoint = args[3:5]
     assert service in ("harvester", "full_node", "farmer", "solver"), service
     assert service == "harvester" or not fixture.get("source_only"), "source reader used as a target service"
+    if service == "harvester" and endpoint == "get_version" and fixture.get("advancing_journal"):
+        journal = Path(fixture["advancing_journal"])
+        stamp = journal.stat()
+        os.utime(journal, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
     mutation = fixture.get("mutate_source")
     if mutation and not (root / "source-mutated").exists():
         source = Path(mutation["source"])
@@ -654,15 +658,20 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
         moved.rename(policy)
 
 
-def watch_status(command, log, *selectors):
+def watch_status(command, log, *selectors, after_first=None, timeout=30):
     with log.open("w", encoding="utf-8") as output:
         watcher = subprocess.Popen(command("status", *selectors, "--watch", "--json"), stdout=output, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + timeout
+            needed = 2
             while True:
                 samples = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("{") and line.endswith("}")]
-                if len(samples) >= 2:
+                if samples and after_first is not None:
+                    after_first(samples[0])
+                    after_first = None
+                    needed = len(samples) + 1
+                if len(samples) >= needed:
                     break
                 assert watcher.poll() is None and time.monotonic() < deadline, log.read_text(encoding="utf-8")
                 time.sleep(0.05)
@@ -3777,6 +3786,17 @@ def check_replot_changed_source(run, review, source, destination):
         parked.rename(source)
 
 
+def poll_replot_status(run, *selectors, code=0):
+    observed = run("status", *selectors, "--json", code=(code, 2))
+    status = json.loads(observed.stdout)
+    if status["diagnosis"]["status"] == "snapshot-changing":
+        assert observed.returncode == 2 and status["read_only"] and not status["inspection_complete"], status
+        assert not status["journal_snapshot_consistent"] and "--watch" in status["next_safe_action"], status
+    else:
+        assert observed.returncode == code and status["journal_snapshot_consistent"], status
+    return status
+
+
 def check_replot_confirmation_wait(run, process, review):
     # A current heartbeat distinguishes this coordinator from a stopped owner's
     # last observation. The farmer's replacement list is intentionally empty.
@@ -3786,7 +3806,11 @@ def check_replot_confirmation_wait(run, process, review):
     for options in ((), ("--live", "--compute", "off", "--timeout-ms", 60000)):
         until = time.monotonic() + 120
         while True:
-            result = json.loads(run("status", "--from-plan", review, *options, "--json").stdout)
+            result = poll_replot_status(run, "--from-plan", review, *options)
+            if not result["journal_snapshot_consistent"]:
+                assert process.poll() is None and time.monotonic() < until, result
+                time.sleep(0.1)
+                continue
             wait = result["coordinator"]["wait_reason"]
             current = any(owner["lock_held"] and owner["heartbeat_current"] and owner["activity"] == wait
                           for owner in result["coordinator"]["destinations"])
@@ -3808,6 +3832,35 @@ def check_replot_confirmation_wait(run, process, review):
         assert diagnosis["blocking"] and "held owner lock" in diagnosis["evidence"]
         assert "farmer completes plot synchronization" in diagnosis["next_safe_action"]
         assert result["active_published"] and not result["active_ready_history"] and result["completed_retirements"] == 0
+
+
+def check_replot_status_publication(run, command, flags, review, journal, journal_digest):
+    # Invalidate each observation during a live reader call, without changing
+    # any reviewed data. Stop the simulated publisher after the first watch frame.
+    stamp = journal.stat()
+    selectors = ("--from-plan", review, "--live", "--compute", "off", "--timeout-ms", 30000)
+
+    def check_changing(status):
+        assert status["replot_status"] and status["read_only"] and not status["inspection_complete"], status
+        assert status["diagnosis"]["status"] == "snapshot-changing" and not status["journal_snapshot_consistent"], status
+        assert status.get("journal_revision") is None and status.get("completed_replacements") is None, status
+
+    def stop_publication(first):
+        check_changing(first)
+        flags()
+
+    try:
+        flags(advancing_journal=str(journal))
+        changing = poll_replot_status(run, *selectors, code=2)
+        check_changing(changing)
+        samples = watch_status(command, review.parent / "journal publication watch.log", *selectors,
+                               after_first=stop_publication, timeout=120)
+        final = samples[-1]
+        assert final["journal_snapshot_consistent"] and final["inspection_complete"], final
+        assert final["journal_digest"] == journal_digest and final["active_verified_stage"], final
+    finally:
+        flags()
+        os.utime(journal, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
 
 
 def check_external_review_entry(run, root, destination, review):
@@ -4353,7 +4406,7 @@ def check_replot(binary, root, reference=None):
         counter += 1
         (directory / f"{counter:03d}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
         assert SEED not in (result.stdout + result.stderr).lower(), "migration diagnostics exposed the private seed"
-        assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
+        assert result.returncode in (code if isinstance(code, tuple) else (code,)), (args, result.returncode, result.stdout, result.stderr)
         return result
 
     def wait_for_service(*args):
@@ -4441,7 +4494,9 @@ def check_replot(binary, root, reference=None):
     fixture = {"roots": [str(farm)]}
 
     def flags(**values):
-        (reader / "fixture.json").write_text(json.dumps({**fixture, **values}), encoding="utf-8")
+        temporary = reader / "fixture.next"
+        temporary.write_text(json.dumps({**fixture, **values}), encoding="utf-8")
+        temporary.replace(reader / "fixture.json")
 
     flags()
     source = farm / "legacy.plot"
@@ -4759,27 +4814,15 @@ def check_replot(binary, root, reference=None):
     queue_log = directory / "queue waiting.log"
 
     def queue_status():
-        result = run("status", queue_review, "--json", code=0 if queue_dirs[0].exists() else 2)
-        assert result.stdout, ("migration queue status returned no JSON", result.returncode, result.stderr)
-        return json.loads(result.stdout)
+        return poll_replot_status(run, queue_review, code=0 if queue_dirs[0].exists() else 2)
 
     def await_queue(process, predicate, timeout=120):
         until = time.monotonic() + timeout
         while time.monotonic() < until:
             assert process.poll() is None, queue_log.read_text(encoding="utf-8")
-            try:
-                value = queue_status()
-            except AssertionError as error:
-                # A running coordinator can invalidate all bounded snapshot
-                # attempts. Keep polling only for that explicit retry result.
-                if not any(message in str(error) for message in (
-                        "cannot obtain a stable migration status snapshot; retry --status",
-                        "migration progress changed during the bounded read-only status snapshot; retry --status")):
-                    raise
-                value = str(error)
-            else:
-                if predicate(value):
-                    return value
+            value = queue_status()
+            if value["journal_snapshot_consistent"] and predicate(value):
+                return value
             time.sleep(0.2)
         raise AssertionError(("migration state did not converge", value, queue_log.read_text(encoding="utf-8")))
 
@@ -5336,6 +5379,8 @@ def check_replot(binary, root, reference=None):
     assert live_status["inspection_complete"] and live_status["live_service_health"] == "prerequisites-observed"
     assert live_status["diagnosis"]["status"] == "live-prerequisites-observed" and live_status["blocking_reason"] is None
     assert "farming confirmation policy" in live_status["services"]["diagnosis"]["unknowns"]
+    check_replot_status_publication(run, command, flags, review_file, private_record(farm, "grow-replot.plan"), status["journal_digest"])
+    assert migration_snapshot() == before_status, "observing a busy migration changed saved progress or native objects"
     human_status = run(*live_status_options).stdout
     assert live_status["diagnosis"]["condition"] in human_status and live_status["diagnosis"]["next_safe_action"] in human_status
     limited = json.loads(run(*live_status_options, "-M", "192M", "--json", code=2).stdout)
