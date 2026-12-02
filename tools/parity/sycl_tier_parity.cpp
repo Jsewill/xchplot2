@@ -54,7 +54,7 @@ struct TierSpec {
     bool        tiny_mode;
     int         t2_tile_count;
     int         gather_tile_count;
-    bool        spill;   // route every table this tier can spill to disk
+    pos2gpu::StreamingPinnedScratch::SpillPlan spill;
     bool        pinned = false;
 };
 
@@ -74,16 +74,24 @@ struct TierSpec {
 // the same three tables but at different tile counts (2/1 vs 8/4), and tiling
 // is the axis the T1 lost-tile race lived on — a spill reader that gets a tile
 // boundary wrong is invisible at one tile count and wrong at the other.
+constexpr pos2gpu::StreamingPinnedScratch::SpillPlan tiled_spill{
+    .h_t3 = true, .h_t2_xbits = true, .h_frags = true};
+constexpr pos2gpu::StreamingPinnedScratch::SpillPlan tiny_spill{
+    .h_t1_meta = true, .h_t3 = true, .h_t2_xbits = true, .h_t2_meta = true};
 constexpr TierSpec kTiers[] = {
-    {"plain",       true,  false, 2, 1, false},
-    {"compact",     false, false, 2, 1, false},
-    {"minimal",     false, false, 8, 4, false},
-    {"tiny",        false, true,  8, 4, false},
-    {"pinned",      false, true,  8, 4, false, true},
-    {"compact+dsk", false, false, 2, 1, true},
-    {"minimal+dsk", false, false, 8, 4, true},
-    {"tiny+disk",   false, true,  8, 4, true},
-    {"pinned+disk", false, true,  8, 4, true, true},
+    {"plain",       true,  false, 2, 1, {}},
+    {"compact",     false, false, 2, 1, {}},
+    {"minimal",     false, false, 8, 4, {}},
+    {"tiny",        false, true,  8, 4, {}},
+    {"pinned",      false, true,  8, 4, {}, true},
+    {"compact+dsk", false, false, 2, 1, tiled_spill},
+    {"minimal+dsk", false, false, 8, 4, tiled_spill},
+    {"tiny+disk",   false, true,  8, 4, tiny_spill},
+    {"pinned+disk", false, true,  8, 4, tiny_spill, true},
+    // T2 partition must keep each key's metadata and xbits paired even
+    // when just one column comes from a spill window.
+    {"tiny+meta",   false, true,  8, 4, {.h_t2_meta = true}},
+    {"tiny+xbits",  false, true,  8, 4, {.h_t2_xbits = true}},
 };
 
 void derive_plot_id(std::array<uint8_t, 32>& out, uint8_t seed)
@@ -152,18 +160,7 @@ Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed)
     scratch.pinned_mode       = spec.pinned;
     scratch.t2_tile_count     = spec.t2_tile_count;
     scratch.gather_tile_count = spec.gather_tile_count;
-    if (spec.spill) {
-        // Mirrors BatchPlotter's routable set (BatchPlotter.cpp ~2156), which
-        // is tier-dependent: h_t1_meta and h_t2_meta exist as separate buffers
-        // only in Tiny, and h_frags is Compact/Minimal only. Setting a bit the
-        // tier cannot honour is not a no-op — it nulls a buffer nothing will
-        // redirect — so gate them the same way the policy does.
-        scratch.spill.h_t3       = true;
-        scratch.spill.h_t2_xbits = true;
-        scratch.spill.h_t1_meta  = spec.tiny_mode;
-        scratch.spill.h_t2_meta  = spec.tiny_mode;
-        scratch.spill.h_frags    = !spec.tiny_mode;
-    }
+    scratch.spill = spec.spill;
 
     try {
         auto res  = pos2gpu::run_gpu_pipeline_streaming(cfg, pinned_dst, cap, scratch);

@@ -3956,10 +3956,14 @@ common commands and options; use this reference for the complete command guide.
   GPU index remains available for diagnostics.
 
 - **Intel Arc B580 on Linux**. On Fedora 44 with Intel compute-runtime
-  26.35, use the default driver settings. Forcing `--tier pinned` at k28
-  has intermittently caused an `xe` engine timeout during partitioning.
-  If this happens, try `--tier minimal` when its host RAM budget fits,
-  or select `--devices cpu`. Use a disk-backed `--temp-dir` for spill.
+  26.35, use the default driver settings. Tiny and Pinned partition
+  host-backed and spilled T1 and T2 tables in host RAM to avoid an
+  intermittent `xe` compute-engine timeout. The GPU still matches
+  entries and sorts each bucket. A device-memory handoff with
+  `--pipeline-peer-copy on` uses the GPU to partition T2.
+  Use a disk-backed `--temp-dir` when spilling. If the device reports
+  another reset, resume the batch with `--resume --devices cpu` to
+  generate the missing plots on the CPU.
 
   With AdaptiveCpp 25.10 and Intel compute-runtime 26.22 on Fedora 44,
   a plot can hang during sorting. For that driver and symptom, disable

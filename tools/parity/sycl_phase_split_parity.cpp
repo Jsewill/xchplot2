@@ -64,7 +64,13 @@ RunResult run_full(int k, std::uint8_t seed)
     return out;
 }
 
-RunResult run_split(int k, std::uint8_t seed)
+template <typename T>
+T* allocate_boundary(std::uint64_t count, bool device, sycl::queue& q)
+{
+    return device ? sycl::malloc_device<T>(count, q) : sycl::malloc_host<T>(count, q);
+}
+
+RunResult run_split(int k, std::uint8_t seed, bool device_boundary)
 {
     pos2gpu::GpuPipelineConfig cfg;
     cfg.k        = k;
@@ -81,10 +87,8 @@ RunResult run_split(int k, std::uint8_t seed)
     // buffer-reuse fix relies on these NOT aliasing in tiny mode.
     std::uint64_t* h_meta = static_cast<std::uint64_t*>(
         sycl::malloc_host(cap * sizeof(std::uint64_t), q));
-    std::uint64_t* h_t2_meta = static_cast<std::uint64_t*>(
-        sycl::malloc_host(cap * sizeof(std::uint64_t), q));
-    std::uint32_t* h_t2_xbits = static_cast<std::uint32_t*>(
-        sycl::malloc_host(cap * sizeof(std::uint32_t), q));
+    auto* h_t2_meta = allocate_boundary<std::uint64_t>(cap, device_boundary, q);
+    auto* h_t2_xbits = allocate_boundary<std::uint32_t>(cap, device_boundary, q);
     std::uint32_t* h_keys_merged = static_cast<std::uint32_t*>(
         sycl::malloc_host(cap * sizeof(std::uint32_t), q));
     std::uint64_t* pinned_dst = static_cast<std::uint64_t*>(
@@ -130,10 +134,10 @@ RunResult run_split(int k, std::uint8_t seed)
     return out;
 }
 
-bool run_one(int k, std::uint8_t seed)
+bool run_one(int k, std::uint8_t seed, bool device_boundary = false)
 {
     auto ref   = run_full(k, seed);
-    auto split = run_split(k, seed);
+    auto split = run_split(k, seed, device_boundary);
 
     std::sort(ref.fragments.begin(),   ref.fragments.end());
     std::sort(split.fragments.begin(), split.fragments.end());
@@ -146,8 +150,8 @@ bool run_one(int k, std::uint8_t seed)
     bool const ok = t2_match && size_ok && bytes_ok;
 
     std::printf(
-        "%s phase-split k=%d seed=%u  t2[ref=%llu split=%llu]  t3[ref=%llu split=%llu] size=%d bytes=%d\n",
-        ok ? "PASS" : "FAIL", k, static_cast<unsigned>(seed),
+        "%s phase-split k=%d seed=%u boundary=%s  t2[ref=%llu split=%llu]  t3[ref=%llu split=%llu] size=%d bytes=%d\n",
+        ok ? "PASS" : "FAIL", k, static_cast<unsigned>(seed), device_boundary ? "device" : "host",
         static_cast<unsigned long long>(ref.t2_count),
         static_cast<unsigned long long>(split.t2_count),
         static_cast<unsigned long long>(ref.fragments.size()),
@@ -160,7 +164,7 @@ bool run_one(int k, std::uint8_t seed)
 // stop_after_t1_sort; consumer runs T2 match through end with
 // start_at_t2_match, reading sorted T1 from caller-provided h_meta +
 // h_keys_merged. End-to-end fragments must match the full reference.
-RunResult run_t1_split(int k, std::uint8_t seed)
+RunResult run_t1_split(int k, std::uint8_t seed, pos2gpu::StreamingPinnedScratch::SpillPlan spill)
 {
     pos2gpu::GpuPipelineConfig cfg;
     cfg.k        = k;
@@ -178,10 +182,10 @@ RunResult run_t1_split(int k, std::uint8_t seed)
     // by the consumer's T2 match output (filled inside, not by us).
     std::uint64_t* h_meta = static_cast<std::uint64_t*>(
         sycl::malloc_host(cap * sizeof(std::uint64_t), q));
-    std::uint64_t* h_t2_meta = static_cast<std::uint64_t*>(
-        sycl::malloc_host(cap * sizeof(std::uint64_t), q));
-    std::uint32_t* h_t2_xbits = static_cast<std::uint32_t*>(
-        sycl::malloc_host(cap * sizeof(std::uint32_t), q));
+    // With just one spill, place the other column in device-only USM.
+    // The Tiny continuation must partition the live source it actually got.
+    auto* h_t2_meta = allocate_boundary<std::uint64_t>(cap, spill.h_t2_xbits, q);
+    auto* h_t2_xbits = allocate_boundary<std::uint32_t>(cap, spill.h_t2_meta, q);
     std::uint32_t* h_keys_merged = static_cast<std::uint32_t*>(
         sycl::malloc_host(cap * sizeof(std::uint32_t), q));
     std::uint64_t* pinned_dst = static_cast<std::uint64_t*>(
@@ -211,6 +215,7 @@ RunResult run_t1_split(int k, std::uint8_t seed)
     second.h_keys_merged     = h_keys_merged;
     second.start_at_t2_match = true;
     second.t1_count_in       = r1.t1_count;
+    second.spill             = spill;
     auto r2 = pos2gpu::run_gpu_pipeline_streaming(cfg, pinned_dst, cap, second);
 
     auto frags = r2.fragments();
@@ -226,10 +231,10 @@ RunResult run_t1_split(int k, std::uint8_t seed)
     return out;
 }
 
-bool run_one_t1_split(int k, std::uint8_t seed)
+bool run_one_t1_split(int k, std::uint8_t seed, pos2gpu::StreamingPinnedScratch::SpillPlan spill = {})
 {
     auto ref   = run_full(k, seed);
-    auto split = run_t1_split(k, seed);
+    auto split = run_t1_split(k, seed, spill);
 
     std::sort(ref.fragments.begin(),   ref.fragments.end());
     std::sort(split.fragments.begin(), split.fragments.end());
@@ -238,11 +243,13 @@ bool run_one_t1_split(int k, std::uint8_t seed)
     bool const bytes_ok = size_ok && std::memcmp(
         ref.fragments.data(), split.fragments.data(),
         sizeof(std::uint64_t) * ref.fragments.size()) == 0;
-    bool const ok = size_ok && bytes_ok;
+    bool const ok = ref.t2_count == split.t2_count && size_ok && bytes_ok;
 
     std::printf(
-        "%s phase-split-t1 k=%d seed=%u  t3[ref=%llu split=%llu] size=%d bytes=%d\n",
+        "%s phase-split-t1 k=%d seed=%u meta=%s xbits=%s  t3[ref=%llu split=%llu] size=%d bytes=%d\n",
         ok ? "PASS" : "FAIL", k, static_cast<unsigned>(seed),
+        spill.h_t2_meta ? "disk" : spill.h_t2_xbits ? "device" : "host",
+        spill.h_t2_xbits ? "disk" : spill.h_t2_meta ? "device" : "host",
         static_cast<unsigned long long>(ref.fragments.size()),
         static_cast<unsigned long long>(split.fragments.size()),
         size_ok ? 1 : 0, bytes_ok ? 1 : 0);
@@ -523,5 +530,9 @@ int main(int argc, char** argv)
             all_ok = run_one_t1_split_tiers(20, 7, combo.first, combo.second) && all_ok;
         }
     }
+    int const peer_k = single_k >= 0 ? single_k : 20;
+    all_ok = run_one(peer_k, 7, true) && all_ok;
+    all_ok = run_one_t1_split(peer_k, 7, {.h_t2_meta = true}) && all_ok;
+    all_ok = run_one_t1_split(peer_k, 7, {.h_t2_xbits = true}) && all_ok;
     return all_ok ? 0 : 1;
 }

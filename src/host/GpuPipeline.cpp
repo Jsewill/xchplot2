@@ -45,6 +45,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -835,6 +836,73 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
 // =====================================================================
 namespace { // anon: shared impl, not part of the public API.
 
+// The sliced matchers accumulate their columns on the host. On discrete Linux
+// Level Zero, a GPU scatter across the pinned bucket arenas can reset the
+// engine even with bounded submissions. Keep those keys on the host and use
+// one cursor per bucket for all its columns. The following GPU sorts still
+// transfer one contiguous bucket at a time.
+void partition_match_table(StreamingStats& stats, sycl::queue& q,
+    uint32_t const* h_keys, uint32_t const* d_keys, uint64_t const* meta, uint32_t const* xbits,
+    uint32_t* part_keys, uint64_t* part_meta, uint32_t* part_xbits, uint32_t* starts,
+    uint64_t count, int shift, int bits, SpillBuffer* meta_spill, SpillBuffer* xbits_spill)
+{
+    // Each reader drains the matcher's deferred writes. Both streams share
+    // the same two windows and keep their slots until the whole tile is read.
+    auto meta_reader = meta_spill ? meta_spill->tile_reader() : SpillTileReader{};
+    auto xbits_reader = xbits_spill ? xbits_spill->tile_reader() : SpillTileReader{};
+    if (h_keys) {
+        sycl_backend::finish_queue(q);
+        check_gpu_output(stats.phase);
+        uint32_t const buckets = uint32_t{1} << bits;
+        auto bucket = [&](uint32_t key) { return (key >> shift) & (buckets - 1); };
+        std::vector<uint32_t> cursors(buckets);
+        for (uint64_t row = 0; row < count; ++row) ++cursors[bucket(h_keys[row])];
+        starts[0] = 0;
+        std::partial_sum(cursors.begin(), cursors.end(), starts + 1);
+        std::copy_n(starts, buckets, cursors.begin());
+
+        uint64_t tile_rows = count;
+        if (meta_spill) tile_rows = std::min(tile_rows, meta_spill->win_entries());
+        if (xbits_spill) tile_rows = std::min(tile_rows, xbits_spill->win_entries());
+        for (uint64_t offset = 0; offset < count; offset += tile_rows) {
+            uint64_t const rows = std::min(tile_rows, count - offset);
+            auto source = [&]<typename T>(T const* host, SpillTileReader const& reader, int slot) -> T const* {
+                if (!reader.ctx) return host ? host + offset : nullptr;
+                reader.submit(reader.ctx, slot, offset * sizeof(T), rows * sizeof(T));
+                reader.wait(reader.ctx, slot);
+                return reinterpret_cast<T const*>(reader.win[slot]);
+            };
+            auto const* meta_tile = source(meta, meta_reader, 0);
+            auto const* xbits_tile = source(xbits, xbits_reader, 1);
+            for (uint64_t i = 0; i < rows; ++i) {
+                uint32_t const key = h_keys[offset + i];
+                uint32_t const dest = cursors[bucket(key)]++;
+                part_keys[dest] = key;
+                part_meta[dest] = meta_tile[i];
+                if (part_xbits) part_xbits[dest] = xbits_tile[i];
+            }
+        }
+        return;
+    }
+
+    auto partition = [&](void* scratch, size_t& bytes) {
+        if (part_xbits)
+            launch_streaming_partition_u32_u64_u32(scratch, bytes, d_keys, meta, xbits,
+                part_keys, part_meta, part_xbits, starts, count, shift, bits, 0, q,
+                meta_spill ? &meta_reader : nullptr, xbits_spill ? &xbits_reader : nullptr);
+        else
+            launch_streaming_partition_u32_u64(scratch, bytes, d_keys, meta,
+                part_keys, part_meta, starts, count, shift, bits,
+                meta_spill ? meta_spill->tile_count_for(count) : 0, q, meta_spill ? &meta_reader : nullptr);
+    };
+    size_t bytes = 0;
+    partition(nullptr, bytes);
+    void* scratch = nullptr;
+    if (bytes) s_malloc(stats, scratch, bytes, part_xbits ? "d_t2_partition_scratch" : "d_t1_partition_scratch");
+    partition(scratch, bytes);
+    s_free(stats, scratch);
+}
+
 // Tiny keeps the sorted keys on the host. One ascending scan builds the fine
 // offsets. Sampling the start of each bucket produces the coarse offsets
 // retained by the caller for its section transfers.
@@ -1011,6 +1079,24 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     stats.cap = stats.cap ? std::min(stats.cap, limit) : limit;
 
     auto const device = q.get_device();
+#ifdef __linux__
+    bool const use_host_keys = scratch.tiny_mode && device.get_backend() == sycl::backend::level_zero &&
+                               !device.get_info<sycl::info::device::host_unified_memory>();
+#else
+    constexpr bool use_host_keys = false;
+#endif
+    // A staged caller can put T2 metadata and xbits in the consumer's
+    // device memory. Check each live column after spill routing. The GPU
+    // partition can read those device pointers; a CPU scatter cannot.
+    auto can_partition_on_host = [&](void const* meta, void const* xbits = nullptr) {
+        if (!use_host_keys) return false;
+        auto host_readable = [&](void const* ptr) {
+            if (!ptr) return true;  // spilled or unused column
+            auto const kind = sycl::get_pointer_type(ptr, q.get_context());
+            return kind == sycl::usm::alloc::host || kind == sycl::usm::alloc::shared;
+        };
+        return host_readable(meta) && host_readable(xbits);
+    };
     if ((scratch.tiny_mode || scratch.gather_tile_count > 1) && !scratch.t3_sort_full_cap &&
         device.get_backend() == sycl::backend::level_zero &&
         !device.get_info<sycl::info::device::host_unified_memory>() &&
@@ -1649,8 +1735,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // h_t1_meta is now declared at function top (Phase 2.2 split prep)
     // so start_at_t2_match can populate it before this code runs.
-    // h_t1_mi is sliced-only — freed in T1 sort once CUB has consumed
-    // the H2D'd copy. h_meta_owned: declared at function top.
+    // h_t1_mi is owned by the plot or the caller's persistent pool.
     bool      h_t1_mi_owned = false;
     uint32_t* h_t1_mi = nullptr;
 
@@ -2079,12 +2164,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             s_free(stats, d_xs);
         }
 
-        // Re-hydrate d_t1_mi full-cap on device for T1 sort (CUB
-        // sort key input). h_t1_meta stays on host across T1 sort.
-        s_malloc(stats, d_t1_mi, cap * sizeof(uint32_t), "d_t1_mi");
-        copy_table(d_t1_mi, h_t1_mi, t1_count).wait();
-        if (h_t1_mi_owned) s_free_host(stats, h_t1_mi, q);
-        h_t1_mi = nullptr;
+        if (!can_partition_on_host(h_t1_meta)) {
+            s_malloc(stats, d_t1_mi, cap * sizeof(uint32_t), "d_t1_mi");
+            copy_table(d_t1_mi, h_t1_mi, t1_count).wait();
+            if (h_t1_mi_owned) s_free_host(stats, h_t1_mi, q);
+            h_t1_mi = nullptr;
+        }
         // d_t1_meta stays nullptr — h_t1_meta has the data; the
         // existing T1-sort park block will see d_t1_meta == nullptr
         // and skip the d_t1_meta → h_t1_meta memcpy.
@@ -2168,26 +2253,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     int p_t1_sort = begin_phase("T1 sort");
 
     // ------------------------------------------------------------
-    // Phase 1.3c-ii Pinned T1 sort: streaming partition + per-bucket sort.
-    //
-    // Today's Tiny-mode T1 sort gather (~2080 MB d_t1_meta on device
-    // at k=28) is the streaming-pipeline floor — it's why we can't
-    // fit on 2-3 GB GPUs even after every other host park. Pinned
-    // replaces that gather with the streaming-partition primitive
-    // (Phase 1.3b) + per-bucket launch_sort_pairs_u32_u64 (Phase 1.3a):
-    // h_t1_meta is read tile-by-tile, partitioned to host-pinned
-    // bucket arenas, and each bucket sorted in turn on a small per-
-    // bucket-sized device buffer. d_t1_meta never lives at full cap
-    // on device.
-    //
-    // Outputs match Tiny's contract:
-    //   h_t1_meta:        sorted in place
-    //   h_t1_keys_merged: sorted on host-pinned (downstream T2 match
-    //                     reads section slices from it; tiny path
-    //                     already parks d_t1_keys_merged on host)
-    //   d_t1_mi:          freed (no longer needed)
-    //   d_t1_keys_merged: nullptr (parked on host as h_t1_keys_merged,
-    //                     matching tiny's behaviour after this phase)
+    // Tiny and Pinned partition the host metadata into buckets and sort
+    // each bucket on the GPU. T2 match reads the sorted keys and metadata
+    // from the host or spill storage one section at a time.
     if (scratch.tiny_mode) {
         // Pick partition geometry. num_top_bits must satisfy
         //   begin_bit=0 + num_top_bits <= end_bit=cfg.k
@@ -2239,48 +2307,11 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             stats, (num_buckets + 1) * sizeof(uint32_t),
             "h_bucket_starts(pinned)", q);
 
-        // Run streaming partition. Output: (h_t1_keys_merged,
-        // h_part_vals) bucketed by top_num_top_bits of mi, with
-        // h_bucket_starts giving the exclusive-scan offsets.
-        // P1.5 spill: when h_t1_meta lives on disk, feed the partition's
-        // per-tile source-value reads from the TempFile through the
-        // double-buffered SpillTileReader (h_vals_in stays null). First
-        // land all T1-match write-backs (the A->B barrier), then hand the
-        // primitive the reader. tile_count is fixed so each tile fits a
-        // window; BOTH calls pass the same tile_count so the scratch-size
-        // query matches the exec pass (the query returns before any read).
-        if (t1_meta_spill) t1_meta_spill->drain();
-        SpillTileReader        sp_reader;
-        SpillTileReader const* sp_reader_p = nullptr;
-        uint64_t const         sp_tiles    = t1_meta_spill
-            ? t1_meta_spill->tile_count_for(t1_count) : 0;
-        if (t1_meta_spill) {
-            sp_reader   = t1_meta_spill->tile_reader();
-            sp_reader_p = &sp_reader;
-        }
-        size_t partition_scratch_bytes = 0;
-        launch_streaming_partition_u32_u64(
-            nullptr, partition_scratch_bytes,
-            d_t1_mi, h_t1_meta,
-            h_t1_keys_merged, h_part_vals, h_bucket_starts,
-            t1_count, top_bit_offset, num_top_bits,
-            sp_tiles, q, sp_reader_p);
-        void* d_partition_scratch = nullptr;
-        if (partition_scratch_bytes) {
-            s_malloc(stats, d_partition_scratch,
-                     partition_scratch_bytes, "d_t1_partition_scratch");
-        }
-        launch_streaming_partition_u32_u64(
-            d_partition_scratch, partition_scratch_bytes,
-            d_t1_mi, h_t1_meta,
-            h_t1_keys_merged, h_part_vals, h_bucket_starts,
-            t1_count, top_bit_offset, num_top_bits,
-            sp_tiles, q, sp_reader_p);
-        if (d_partition_scratch) s_free(stats, d_partition_scratch);
-
-        // d_t1_mi is no longer needed after partition.
+        partition_match_table(stats, q, h_t1_mi, d_t1_mi, h_t1_meta, nullptr,
+            h_t1_keys_merged, h_part_vals, nullptr, h_bucket_starts,
+            t1_count, top_bit_offset, num_top_bits, t1_meta_spill.get(), nullptr);
+        if (h_t1_mi_owned) s_free_host(stats, h_t1_mi, q);
         s_free(stats, d_t1_mi);
-        d_t1_mi = nullptr;
 
         // Find max bucket size for per-bucket device buffer sizing.
         uint32_t max_bucket = 0;
@@ -2691,6 +2722,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // d_t2_meta / d_t2_mi / d_t2_xbits / t2_count / h_t2_meta /
     // h_t2_xbits / h_xbits_owned are declared at function top so the
     // start_at_t3_match entry can populate them and skip this phase.
+    uint32_t* h_t2_mi = nullptr;
     if (scratch.plain_mode) {
         // Plain: one-shot launch_t2_match into full-cap device buffers.
         size_t t2_temp_bytes = 0;
@@ -2776,9 +2808,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // plot malloc; otherwise we allocate fresh per plot.
         if (scratch.tiny_mode) {
             if (scratch.spill.h_t2_meta) {
-                // A2: the ~2 GiB T2 meta table goes to disk. Every access is
-                // pure GPU-DMA once the T2-sort partition reads its source
-                // through a SpillTileReader (A2 step 1) rather than USM-host:
+                // Each phase accesses a bounded range of the spilled table.
                 //   T2 match       -> write_from_device (append)
                 //   T2 sort part.  -> tile_reader (source stream)
                 //   T2 sort buckets-> write_from_device (overwrite, sorted)
@@ -2823,25 +2853,15 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 : scratch.h_meta;
             h_t2_meta_owned = h_meta_owned;
         }
-        // h_t2_mi: per-plot full-cap host pinned. Pool path amortises
-        // across plots when scratch.pool is set; otherwise per-plot
-        // malloc + free at line ~1996 (gated on h_t2_mi_owned).
-        bool      h_t2_mi_owned = (scratch.pool == nullptr);
-        uint32_t* h_t2_mi = scratch.pool
+        // The batch host-RAM model includes these named key slots. They
+        // remain allocated across plots when the caller provides a pool.
+        h_t2_mi = scratch.pool
             ? scratch.pool->acquire_as<uint32_t>("h_t2_mi", cap, q)
             : static_cast<uint32_t*>(alloc_pinned_or_throw(cap * sizeof(uint32_t), "h_t2_mi"));
         h_xbits_owned = (scratch.h_t2_xbits == nullptr);
         if (scratch.spill.h_t2_xbits) {
-            // Host-RAM disk-offload: redirect the ~1 GiB h_t2_xbits to a
-            // TempFile via the shared SpillEngine. Same class as h_t3 —
-            // pure GPU-DMA through the shared 64 MiB window. h_t2_xbits
-            // stays null; h_xbits_owned is forced false so the pinned-free
-            // guards below skip it (the SpillBuffer is reset at the tier-
-            // appropriate last-use site).
-            //
-            // A2 lifted this from Compact/Minimal-only to all three tiers:
-            // Tiny's T2-sort partition used to read it USM-host, and now
-            // pulls it through the partition's second SpillTileReader.
+            // Spill uses the shared windows. The T2 partition reads xbits
+            // independently of metadata and T3 reads the sorted ranges.
             t2_xbits_spill = std::make_unique<SpillBuffer>(
                 ensure_spill_engine(), sizeof(uint32_t), cap);
             h_t2_xbits    = nullptr;
@@ -3050,10 +3070,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     // Append this pass's triple. meta/xbits may be on disk
                     // (A2) — write_from_device waits its own D2H into the
                     // staging window before returning, so the stage buffers
-                    // are free for the next pass either way. h_t2_mi always
-                    // stays pinned: T2 sort rehydrates it to d_t2_mi as the
-                    // partition's KEY stream, which is a device buffer, not
-                    // a tile-streamed one.
+                    // are free for the next pass either way. The host keys
+                    // stay contiguous for T2 sort.
                     if (t2_meta_spill)
                         t2_meta_spill->write_from_device(d_t2_meta_stage, t2_count, pass_count);
                     else
@@ -3106,13 +3124,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             s_free(stats, d_t1_keys_merged);
         }
 
-        // Stage 4a: hydrate full-cap d_t2_mi from h_t2_mi. d_t2_meta
-        // and d_t2_xbits are NOT hydrated yet — they stay on pinned
-        // host until their gather calls at the end of T2 sort.
-        s_malloc(stats, d_t2_mi, cap * sizeof(uint32_t), "d_t2_mi");
-        copy_table(d_t2_mi, h_t2_mi, t2_count);
-        q.wait();
-        if (h_t2_mi_owned) s_free_host(stats, h_t2_mi, q);
+        if (!can_partition_on_host(h_t2_meta, h_t2_xbits)) {
+            s_malloc(stats, d_t2_mi, cap * sizeof(uint32_t), "d_t2_mi");
+            copy_table(d_t2_mi, h_t2_mi, t2_count);
+            q.wait();
+            if (!scratch.pool) s_free_host(stats, h_t2_mi, q);
+            h_t2_mi = nullptr;
+        }
     }
 
     // ---------- Phase T2 sort (tiled, N=2) ----------
@@ -3165,40 +3183,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     int p_t2_sort = begin_phase("T2 sort");
 
     // ------------------------------------------------------------
-    // Phase 1.5b — Pinned-only T2 sort via streaming partition.
-    //
-    // Today's tiled T2 sort gather (Tiny path, line ~2842) re-
-    // allocates d_t2_meta at full cap on device (528 MB at k=26 /
-    // ~2 GB at k=28) to support random-access gather. That's the
-    // T2-sort phase peak and, after Phase 1.4 eliminated Xs+T1
-    // contributors, the overall plot peak.
-    //
-    // Pinned replaces the entire CUB-tile-sort + tree-merge +
-    // d_t2_meta-gather + d_t2_xbits-gather flow with:
-    //   1. launch_streaming_partition_u32_u64_u32 (Phase 1.5a)
-    //      reads d_t2_mi tile-by-tile and h_t2_meta + h_t2_xbits
-    //      paired (so the meta+xbits pairing survives duplicate
-    //      mi keys), producing bucketed host-resident output.
-    //   2. Per-bucket: H2D bucket → sort (key, identity_idx)
-    //      with launch_sort_pairs_u32_u32 → gather meta with
-    //      launch_gather_u64 + xbits with launch_gather_u32 →
-    //      D2H sorted output back into h_t2_meta + h_t2_xbits +
-    //      h_t2_keys_merged at the bucket's contiguous range.
-    //
-    // Output contract matches Tiny exactly:
-    //   h_t2_meta:        sorted in place
-    //   h_t2_xbits:       sorted in place
-    //   h_t2_keys_merged: sorted on host-pinned (T3 match's
-    //                     tiny/pinned path consumes from here)
-    //   d_t2_keys_merged: nullptr (parked on host)
-    //   d_t2_meta:        nullptr (never allocated)
-    //   d_t2_xbits:       nullptr (never allocated)
-    //   d_merged_vals:    nullptr (never allocated; per-bucket
-    //                     idx serves the same role internally)
-    //
-    // Per-bucket device peak: small (~30-50 MB at k=26 — sort
-    // scratch + 4 small per-bucket scratches). Replaces 528 MB
-    // d_t2_meta floor entirely.
+    // Tiny and Pinned partition keys, metadata and xbits together. Sort
+    // each bucket's keys on the GPU and gather both value columns with
+    // the same permutation. T3 match consumes the sorted host/spill ranges.
     if (scratch.tiny_mode) {
         int  const t2p_num_top_bits =
             std::max(4, std::min(8, cfg.k - 18));
@@ -3231,57 +3218,11 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             stats, (t2p_num_buckets + 1) * sizeof(uint32_t),
             "h_bucket_starts(pinned T2)", q);
 
-        // d_t2_mi is on device at full cap here (rehydrated from
-        // h_t2_mi just before this block). Use it as the partition
-        // source key. Triple-val partition keeps (meta, xbits)
-        // paired across duplicate mi values.
-        // A2: when meta / xbits live on disk, the partition pulls each
-        // source tile through its own SpillTileReader instead of reading
-        // the host array (which is then null). The u64 stream owns staging
-        // window 0 and the u32 stream window 1, so a tile of both is
-        // resident at once; tile_reader() drains the deferred T2-match
-        // pwrites before handing the reader over.
-        //
-        // tile_count stays 0 on purpose. The primitive's default is 2M
-        // entries/tile = 16 MiB of u64 and 8 MiB of u32, both comfortably
-        // inside a 32 MiB window. Sizing it from tile_count_for() would
-        // pick 4M-entry tiles instead — exactly the u64 window's capacity,
-        // with no margin and nothing gained.
-        SpillTileReader        sp_meta_reader, sp_xbits_reader;
-        SpillTileReader const* sp_meta_p  = nullptr;
-        SpillTileReader const* sp_xbits_p = nullptr;
-        if (t2_meta_spill) {
-            sp_meta_reader = t2_meta_spill->tile_reader();
-            sp_meta_p      = &sp_meta_reader;
-        }
-        if (t2_xbits_spill) {
-            sp_xbits_reader = t2_xbits_spill->tile_reader();
-            sp_xbits_p      = &sp_xbits_reader;
-        }
-
-        size_t partition_scratch_bytes = 0;
-        launch_streaming_partition_u32_u64_u32(
-            nullptr, partition_scratch_bytes,
-            d_t2_mi, h_t2_meta, h_t2_xbits,
+        partition_match_table(stats, q, h_t2_mi, d_t2_mi, h_t2_meta, h_t2_xbits,
             h_t2_keys_merged, h_part_meta, h_part_xbits, h_bucket_starts,
-            t2_count, t2p_top_bit_offset, t2p_num_top_bits,
-            /*tile_count=*/0, q, sp_meta_p, sp_xbits_p);
-        void* d_partition_scratch = nullptr;
-        if (partition_scratch_bytes) {
-            s_malloc(stats, d_partition_scratch,
-                     partition_scratch_bytes, "d_t2_partition_scratch");
-        }
-        launch_streaming_partition_u32_u64_u32(
-            d_partition_scratch, partition_scratch_bytes,
-            d_t2_mi, h_t2_meta, h_t2_xbits,
-            h_t2_keys_merged, h_part_meta, h_part_xbits, h_bucket_starts,
-            t2_count, t2p_top_bit_offset, t2p_num_top_bits,
-            /*tile_count=*/0, q, sp_meta_p, sp_xbits_p);
-        if (d_partition_scratch) s_free(stats, d_partition_scratch);
-
-        // d_t2_mi consumed.
+            t2_count, t2p_top_bit_offset, t2p_num_top_bits, t2_meta_spill.get(), t2_xbits_spill.get());
+        if (!scratch.pool) s_free_host(stats, h_t2_mi, q);
         s_free(stats, d_t2_mi);
-        d_t2_mi = nullptr;
 
         // Max bucket size for per-bucket scratch sizing.
         uint32_t max_bucket = 0;
