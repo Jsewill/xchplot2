@@ -642,8 +642,8 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
             tls = identity->tls; result.certificate_expired = identity->certificate_expired;
             result.authority_expired = identity->authority_expired; result.certificate_expires = identity->certificate_expires;
             result.authority_expires = identity->authority_expires;
-            result.worker_pool_id = identity->defaults.worker_pool.empty() ? identity->pool_id : identity->defaults.worker_pool;
-            try
+            result.worker_pool_id = identity->worker_pool_id();
+            if (!result.worker_pool_id.empty()) try
             {
                 auto const intent = pool::load_worker_intent(pool::saved_worker_pool(*identity));
                 result.local_worker_intent = intent == pool::WorkerIntent::Paused ? "paused" : intent == pool::WorkerIntent::Draining ? "draining" : "active";

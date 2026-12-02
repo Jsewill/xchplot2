@@ -23,7 +23,7 @@ PairingPolicy parse_pairing_policy(std::string_view);
 struct ComputeDefaults
 {
     std::string broker;
-    std::string worker_pool; // Empty uses the primary enrollment for this machine's worker.
+    std::string worker_pool; // An explicit worker choice, or the primary for older lending profiles.
     WorkerLifetime worker_lifetime = WorkerLifetime::Stopped;
     std::vector<std::string> worker_arguments;
     std::vector<std::string> interfaces;
@@ -62,6 +62,7 @@ struct PoolIdentity
     bool authority_expired = false;
     std::string certificate_expires, authority_expires;
     uint64_t policy_generation = 0;
+    std::string const& worker_pool_id() const;
 };
 struct PoolMember
 {
