@@ -592,11 +592,13 @@ publication.
 
 To reissue a published version, run the full `Binary release` workflow
 manually at each candidate commit and qualify the retained archives before
-moving either tag. On updates to existing tags for a published release, the
-workflow checks that a successful manual run at the tagged commit still has
-the Linux and Windows packages and their qualification tools for both host
-architectures. It skips rebuilding and attaching files when that check passes.
-Replace the public archives and checksums with the exact qualified files.
+moving either tag. This also applies when the release has
+been converted back to a draft. On an existing tag update, the workflow
+requires one successful manual run at the tagged commit with the Linux and
+Windows packages and qualification tools for both host architectures. It
+skips rebuilding and attaching files when that check passes. Replace the
+release archives and checksums with the exact qualified files. A draft that
+has never been published follows the normal tag build and attachment flow.
 
 The Linux job checks extraction, bundled libraries, offline AMD and Intel
 kernel compilation, the packaged SYCL JIT through `hellosycl`, CPU/SYCL plot
