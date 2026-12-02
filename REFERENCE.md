@@ -1704,9 +1704,11 @@ Registry calls, catalog traversal and native object reads have explicit time,
 memory and output limits. Retirement requires no vendor proof checker or GPU
 reconstruction of the old plot.
 
-`--farm-adapter-timeout-ms N` sets the time available for one complete inventory
-or migration snapshot (default `30000`, range `1..3600000`). Requests to a
-separately configured farmer, harvester, full node or solver share that time.
+`--farm-adapter-timeout-ms N` sets the operation timeout for native readers and
+farming services during inventory and migration (default `30000`, range
+`1..3600000`). The requests in a readiness snapshot share one deadline, even
+when the farmer, harvester, full node and solver run on different hosts.
+File catalog checks have a separate allowance based on the number of entries.
 If a farming service times out during a protected `fill`, the job retains its
 work and retries. Check that the service responds. If it is healthy and the
 snapshot needs longer, increase the limit. Supply it again when revalidating
