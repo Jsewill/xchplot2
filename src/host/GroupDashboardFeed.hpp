@@ -42,6 +42,13 @@ struct PanelDetails
     std::array<uint16_t, 8> lengths{};
 };
 static_assert(sizeof(PanelDetails) == 32);
+// This optional trailer follows any panel details. Older readers stop before it.
+struct ActivityBoundary
+{
+    std::array<char, 8> id{'X','C','H','A','C','T','0','1'};
+    uint64_t start = 0;
+};
+static_assert(sizeof(ActivityBoundary) == 16);
 static_assert(std::tuple_size_v<decltype(DashboardFrame::panels)> == 2 &&
     std::tuple_size_v<decltype(DashboardFrame::Panel::rows)> == 4);
 enum class Field : uint8_t { state, output, metric, panel, panel_row, stage, destination };
@@ -60,6 +67,10 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
 {
     OperationsHeader header;
     if (data.size() < sizeof(header)) return 0;
+    ActivityBoundary boundary;
+    auto const& stages = frame.rows[DashboardFrame::stages];
+    size_t const boundary_bytes = frame.activity_start && *frame.activity_start <= stages.size() &&
+        sizeof(boundary) <= data.size() - sizeof(header) ? sizeof(boundary) : 0;
     PanelDetails details;
     details.elapsed = frame.elapsed_seconds.value_or(UINT64_MAX);
     std::array<std::string_view, 8> text{};
@@ -77,8 +88,8 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
             }
             part += 2;
         }
-    if (detail_bytes > data.size() - sizeof(header) || (!frame.elapsed_seconds && detail_bytes == sizeof(details))) detail_bytes = 0;
-    auto const legacy_bytes = data.size() - detail_bytes;
+    if (detail_bytes > data.size() - sizeof(header) - boundary_bytes || (!frame.elapsed_seconds && detail_bytes == sizeof(details))) detail_bytes = 0;
+    auto const legacy_bytes = data.size() - detail_bytes - boundary_bytes;
     size_t used = sizeof(header);
     auto append = [&](Field field, size_t index, std::string const& value, std::string const& detail,
                       DashboardFrame::Ledger const* drive = nullptr)
@@ -118,7 +129,6 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
             if (auto const& row = panel.rows[j]; !row.value.empty() || !row.detail.empty())
                 append(Field::panel_row, i * legacy_panel_rows + j, row.value, row.detail);
     }
-    auto const& stages = frame.rows[DashboardFrame::stages];
     header.stages = total(stages.size(), frame.omitted[DashboardFrame::stages]);
     header.destinations = total(frame.ledger.size(), frame.omitted_destinations);
     bool stage_full = false, ledger_full = false;
@@ -129,13 +139,18 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
         if (!ledger_full && i < frame.ledger.size())
             ledger_full = !append(Field::destination, 0, frame.ledger[i].path, frame.ledger[i].state, &frame.ledger[i]);
     }
-    if (used == sizeof(header) && !header.role && !header.progress && !header.target && !header.stages && !header.destinations && !detail_bytes) return 0;
+    if (used == sizeof(header) && !header.role && !header.progress && !header.target && !header.stages && !header.destinations && !detail_bytes && !boundary_bytes) return 0;
     header.bytes = uint32_t(used); std::memcpy(data.data(), &header, sizeof(header));
     if (detail_bytes)
     {
         std::memcpy(data.data() + used, &details, sizeof(details)); used += sizeof(details);
         for (auto value : text) if (!value.empty())
         { std::memcpy(data.data() + used, value.data(), value.size()); used += value.size(); }
+    }
+    if (boundary_bytes)
+    {
+        boundary.start = *frame.activity_start;
+        std::memcpy(data.data() + used, &boundary, sizeof(boundary)); used += sizeof(boundary);
     }
     return used;
 }
@@ -210,6 +225,15 @@ inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
                     if (n > tail.size()) return false;
                     value->assign(tail.data(), n); tail = tail.subspan(n);
                 }
+    }
+    ActivityBoundary boundary;
+    if (tail.size() >= boundary.id.size() && !std::memcmp(tail.data(), boundary.id.data(), boundary.id.size()))
+    {
+        if (tail.size() < sizeof(boundary)) return false;
+        std::memcpy(&boundary, tail.data(), sizeof(boundary));
+        if (boundary.start > header.stages) return false;
+        // A full page may carry only a prefix of the live readings.
+        extra.activity_start = std::min<uint64_t>(boundary.start, extra.rows[DashboardFrame::stages].size());
     }
     extra.omitted[DashboardFrame::stages] = header.stages - extra.rows[DashboardFrame::stages].size();
     extra.omitted_destinations = header.destinations - extra.ledger.size();

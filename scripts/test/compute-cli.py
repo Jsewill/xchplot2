@@ -961,6 +961,7 @@ def check(binary, root, service_manager=False):
                 try:
                     page = screen(master, first_pool[:12].encode(), second_pool[:12].encode(), whole_frame=True,
                                   any_marker=(first_pool.encode(), second_pool.encode()))
+                    assert b"ID prefix" in page and b"Enrollment" in page and b"q Cancel" in page, page
                     if action == "cancel":
                         os.write(master, b"\x1b")
                         assert picker.wait(timeout=5) == 1 and not directories["picker"].exists()
@@ -1111,8 +1112,9 @@ def check(binary, root, service_manager=False):
                             assert re.search(rb"Sent [12] members?", frame), frame
                             assert b"0 chunks" not in frame and b"0 codec chunks" not in frame and str(payload).encode() not in frame, frame
                             os.write(master, b"2")
-                            screen(master, b"Worker activity", b"Accepted ", b"Session payload",
-                                   f"{payload} bytes".encode(), whole_frame=True)
+                            activity = screen(master, b"Worker activity", b"Accepted ", b"Session payload",
+                                              display_size, whole_frame=True)
+                            assert str(payload).encode() not in activity, activity
                             if mode == "direct":
                                 output.seek(0)
                                 lines = output.read()

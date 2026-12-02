@@ -248,6 +248,11 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def construction_grants(log):
+    return [dict(field.split("=", 1) for field in shlex.split(row)[1:])
+            for row in log.splitlines() if row.startswith("[grow-controller-timing] phase=grant ")]
+
+
 def header(path):
     with path.open("rb") as stream:
         magic, version, group, k, strength, count, meta, index, memo_size = HEADER.unpack(stream.read(HEADER.size))
@@ -411,9 +416,14 @@ def check_dashboard(binary, root):
     limits = ["-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", "18",
               "--group-members", "2", "--max-groups", "1", "--max-total-members", "2",
               "--capacity-bytes", "32M", "--leave-free", "0"]
-    result = subprocess.run(command("fill", *limits, *runtime, "--tui", "--json"),
+    result = subprocess.run(command("fill", *limits, *runtime, "--tui", "--json", "--phase-timing", "on"),
                             capture_output=True, check=True, timeout=90)
     metrics = json.loads(result.stdout.splitlines()[-1])
+    grant, = construction_grants(result.stderr.decode())
+    published, = directory.glob("*.gplot")
+    group, _, _, _, collection, _ = header(published)
+    assert Path(grant["target"]).samefile(directory) and int(grant["ordinal"]) == 0, grant
+    assert grant["group_id"] == group and int(grant["collection"]) == collection, grant
     assert b"\x1b" not in result.stdout + result.stderr
     assert metrics["new_durable_members"] == 2 and metrics["inherited_members"] == 0, metrics
     assert 0 < metrics["first_new_publication_seconds"] <= metrics["last_new_publication_seconds"]
@@ -468,8 +478,11 @@ def check_dashboard(binary, root):
 
         opening = until(b"q Close")
         assert b"\x1b[?1049h" in opening and b"2 saved members" in opening, opening
+        os.write(primary, b"2")
+        until(b"Reading or limit")
         os.write(primary, b"5")
-        until(b"Farm ledger")
+        ledger = until(b"Basis")
+        assert b"Farm ledger" in ledger and b"Saved progress" in ledger and b"Missing" in ledger, ledger
         os.write(primary, b"6")
         until(b"Work stages")
         os.write(primary, b"1")
@@ -496,11 +509,13 @@ def check_dashboard(binary, root):
         process = subprocess.Popen(command("plan", *runtime, "--tui"), stdin=terminal, stderr=terminal,
                                    stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
         until(b"read-only preview")
+        os.write(primary, b"2")
+        until(b"Selection details")
         os.write(primary, b"5")
         until(b"Farm ledger")
         os.write(primary, b"\r")
-        detail = until(b"Planned  1 file, 2 members")
-        assert b"Present  1 file, 2 members" in detail, detail
+        detail = until(b"Planned  1 group / 2 members")
+        assert b"Present  1 group / 2 members" in detail, detail
         os.write(primary, b"q")
         process.communicate(timeout=15)
         assert process.returncode == 0 and termios.tcgetattr(terminal) == initial
@@ -1749,8 +1764,59 @@ def check_unavailable_partial(run, verify, root):
     verify(public)
 
 
+def check_paused_destination(run, verify, root):
+    for mode, point in (("external", "external-run-after-checkpoint"), ("incremental", "published")):
+        left, right, scratch = [root / (mode + " paused " + name) for name in ("left", "right", "scratch")]
+        for directory in (left, right, scratch):
+            directory.mkdir()
+        runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1, "--batch-members", 1,
+                   "--construction", mode, "--destination-temp", "off", "-t", scratch, "--temp-capacity-bytes", "64M"]
+        run("fill", left, right, *runtime, "-k", 18, "--group-members", 3, "--max-total-members", 3,
+            "--max-groups", 1, "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL,
+            "-S", SEED, point="farm-plan-published", code=86)
+        run("pause", left, "--destination", right, "--policy-only", "--quiet")
+        run("fill", left, "--resume", *runtime, "--quiet", point=point, code=86)
+        partial, = left.glob("*.gplot.partial")
+        visible = mode == "incremental"
+        if visible:
+            # A legacy writer may have exposed its first member before the extent was sealed.
+            partial = partial.rename(partial.with_suffix(""))
+            assert header(partial)[3] == 1
+        run("pause", left, "--destination", left, "--policy-only", "--quiet")
+        run("resume", left, "--destination", right, "--policy-only", "--quiet")
+        protected = [path for base in (left, scratch) for path in base.rglob("*")
+                     if path.is_file() and ".xchplot2" not in path.relative_to(base).parts]
+        assert partial in protected and (visible or list(scratch.rglob("run-*")))
+        def stamp(path):
+            info = path.stat()
+            return info.st_ino, info.st_size, info.st_mtime_ns, digest(path)
+        before = {path: stamp(path) for path in protected}
+        result = run("fill", left, "--resume", *runtime, "--json")
+        totals = json.loads(result.stdout.splitlines()[-1])
+        assert totals["new_durable_members"] == 3 and totals["inherited_members"] == int(visible), totals
+        assert {path: stamp(path) for path in protected} == before
+        right_plot, = right.glob("*.gplot")
+        assert header(right_plot)[3] == 3
+        paths = run("fill", left, "--resume", *runtime, "--quiet").stdout.splitlines()
+        assert set(paths) == {str(right_plot)} | ({str(partial)} if visible else set()), paths
+        status = json.loads(run("status", left, "--inspect", "--json").stdout)
+        lanes = {Path(lane["directory"]): lane for lane in status["destinations"]}
+        assert status["inspection_complete"] and lanes[left]["control"] == "paused" and lanes[left]["pending_files"] == 1
+        assert lanes[right]["completed_members"] == 3 and lanes[right]["pending_files"] == 0
+        verify(right_plot)
+        right_stamp = stamp(right_plot)
+        run("resume", left, "--destination", left, "--policy-only", "--quiet")
+        run("fill", left, "--resume", *runtime, "--quiet")
+        left_plot, = left.glob("*.gplot")
+        assert header(left_plot)[3] == 3 and stamp(right_plot) == right_stamp
+        verify(left_plot)
+        status = json.loads(run("status", left, "--inspect", "--json").stdout)
+        assert all(lane["pending_files"] == 0 and lane["completed_members"] == 3 for lane in status["destinations"])
+
+
 def check_farm_returning_drives(run, command, verify, root):
     check_unavailable_partial(run, verify, root)
+    check_paused_destination(run, verify, root)
     # Independent offline grants require a policy without shared scratch.
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 2,
                "--construction", "incremental", "--batch-members", 1,
@@ -3432,7 +3498,10 @@ def check(binary, root, reference=None, suite="all"):
         with grouped_one.open("rb") as source, copy.open("xb") as target:
             shutil.copyfileobj(source, target)
         shutil.copymode(grouped_one, copy)
-    report = json.loads(run("grow", combined, "--max-members", 3, *construction, "--json").stdout)
+    expanded = run("grow", combined, "--max-members", 3, *construction, "--json", "--phase-timing", "on")
+    report = json.loads(expanded.stdout)
+    grant, = construction_grants(expanded.stderr)
+    assert Path(grant["target"]).samefile(combined) and "ordinal" not in grant, grant
     assert report["batches"] == 1 and report["generated_members"] == report["max_batch_members"] == 2, report
     assert report["new_durable_members"] == 2 and report["inherited_members"] == 1, report
     for target in (2, 3):

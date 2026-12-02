@@ -348,13 +348,16 @@ struct WorkerDashboard
             if (gpu_recovery.empty()) event("GPU available", "GPU generation recovered");
             else event("GPU recovering", gpu_recovery);
         }
+        frame.add(Frame::stages, "In flight", frame.metrics[0].detail);
+        frame.add(Frame::stages, "Accepted this session", work(current.accepted_members, current.accepted_chunks));
+        frame.add(Frame::stages, "Results sent", frame.metrics[1].detail);
+        frame.add(Frame::stages, "Session payload", frame.metrics[2].detail);
+        frame.activity_start = frame.rows[Frame::stages].size();
         for (auto const& row : activity)
         {
             frame.add(Frame::overview, row.value, row.detail);
             frame.add(Frame::stages, row.value, row.detail);
         }
-        frame.add(Frame::stages, "Session payload", std::to_string(current.sent_bytes) + " bytes");
-        frame.add(Frame::stages, "Accepted this session", work(current.accepted_members, current.accepted_chunks));
         terminal.draw(frame);
     }
 };
