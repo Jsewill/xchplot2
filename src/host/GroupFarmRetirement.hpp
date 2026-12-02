@@ -22,6 +22,19 @@ inline std::string replot_claim_name(uint64_t source)
 }
 inline std::string replot_claim_path(std::string const& job, uint64_t source)
 { return replot_claim_directory(job) + '/' + replot_claim_name(source); }
+[[noreturn]] inline void replot_source_conflict(InventoryRoot const& root, InventoryPlot const& plot,
+    std::string const& claim, bool both_present)
+{
+    auto const directory = file_io::native_path(root.path);
+    auto const original = file_io::path_text(directory / file_io::native_path(plot.relative_path));
+    auto const private_path = file_io::path_text(directory / file_io::native_path(claim));
+    if (both_present) throw std::runtime_error("The reviewed source at " + original + " and its private retirement claim at " +
+        private_path + " both exist. Preserve both files and the saved job. If an unrelated file was placed at the original path, "
+        "move that unrelated file outside the reviewed directories and resume fill");
+    throw std::runtime_error("The reviewed source at " + original + " and its private retirement claim at " + private_path +
+        " are both missing. Reconnect the original volume or return the original file if it was moved, then resume fill. "
+        "If the file was lost, preserve the job records and start a separate review of the remaining sources for a new destination");
+}
 #ifdef __linux__
 namespace retirement_detail
 {
@@ -460,10 +473,11 @@ inline void confirm_unlinked(Directories const& directories, std::string const& 
 inline void require_unmoved_source(InventoryRoot const& root, InventoryPlot const& plot, std::string const& job, uint64_t source)
 {
     inventory_detail::RootHandle origin(file_io::native_path(root.path)); origin.matches(root);
-    inventory_detail::require(!exists(origin.handle.fd, replot_claim_path(job, source)),
-        "retirement claim already exists without saved directory identities. Please preserve the claim and journal for inspection");
-    inventory_detail::require(exists(origin.handle.fd, plot.relative_path),
-        "retirement source and claim are missing without saved directory identities. Please preserve the journal for inspection");
+    auto const claim = replot_claim_path(job, source);
+    inventory_detail::require(!exists(origin.handle.fd, claim),
+        "A retirement claim exists at " + file_io::path_text(origin.path / file_io::native_path(claim)) +
+        " but the saved job has no directory identity for it. Preserve the claim and journal and inspect the saved job with status");
+    if (!exists(origin.handle.fd, plot.relative_path)) replot_source_conflict(root, plot, claim, false);
 }
 } // namespace retirement_detail
 #endif
@@ -574,8 +588,7 @@ inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, Inve
     auto const name = replot_claim_name(source);
     bool const original = retirement_detail::exists(directories.parent.handle.fd, directories.basename);
     bool const claimed = retirement_detail::exists(directories.claims.fd, name);
-    inventory_detail::require(original != claimed, original ? "retirement source and claim both exist; no file was removed" :
-        "retirement source and claim are both missing");
+    if (original == claimed) replot_source_conflict(root, plot, relative, original);
     InventorySourcePin pin(root, plot, limits, claimed ? relative : recovering ? plot.relative_path : "", true);
     directories.matches_source_parent(pin.source_parent_fd(), claimed);
     if (!claimed)
@@ -707,10 +720,10 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     file_io::Stat parent{};
     inventory_detail::require(!file_io::inspect_fd(pin.source_parent_fd(), &parent) &&
         file_io::same_file(parent, inventory_detail::stat(removal.directory)), "sealed removal directory changed");
-    if (check_replacement) check_replacement();
     directories.recheck(); pin.recheck_parent(sealed);
     inventory_detail::require(pin.matches_claim(sealed, limits), "sealed source changed before retirement");
     inventory_detail::require(removal.matches_marker(removal.staged, removal.anchor), "private removal marker changed before retirement");
+    if (check_replacement) check_replacement();
     removal.rename_marker(removal.staged, name, true);
     grow_failpoint("replot-source-replaced");
 #ifdef _WIN32

@@ -317,6 +317,26 @@ inline uint64_t replot_milliseconds(uint64_t microseconds)
                              "invalid migration operation duration envelope");
     return microseconds / 1000 + (microseconds % 1000 != 0);
 }
+// The RPC deadline bounds farm service requests. Content verification reads a
+// whole immutable file under the existing verifier CPU, memory and I/O gates.
+inline uint64_t replot_verification_window(ReplotReview const& review, NativeRequest const& request, size_t index,
+    bool proof, bool adaptive)
+{
+    if (!review.canonical_publications) return proof ? request.verification_us : request.adapter_timeout_us;
+    auto const& batch = review.batches.at(index);
+    auto const storage = farming_storage_profile(review.farm.directories.at(size_t(batch.lane)).storage);
+    constexpr uint64_t maximum_us = uint64_t(UINT_MAX) * 1000; // bounded worker CLI limit
+    auto const read_us = std::ceil(static_cast<long double>(batch.final_bound_bytes) * 1000000 / storage.read_bytes_per_second);
+    auto const limit = !adaptive && request.verification_us ? std::min(request.verification_us, maximum_us) : maximum_us;
+    resource_detail::require(read_us <= limit, "The reviewed replacement exceeds its sequential-read verification window. "
+        "Review a smaller group or increase max_verification_us for the destination's read rate before retiring sources");
+    if (!adaptive && request.verification_us) return limit;
+    // The ordinary storage model is an estimate. A watchdog without an explicit
+    // verifier ceiling allows slow external storage one second per MiB as well.
+    auto const slow_us = std::ceil(static_cast<long double>(batch.final_bound_bytes) * 1000000 / (1024 * 1024));
+    auto const allowance = std::max(read_us, slow_us) + request.adapter_timeout_us;
+    return std::max(std::min(request.verification_us, maximum_us), uint64_t(std::min<long double>(allowance, maximum_us)));
+}
 inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Profile const& profile,
     FarmingState const& state, std::string gpu_identity = {}, uint64_t gpu_bytes = 0, uint64_t verification_ram_bytes = 0,
     ReplotSupervision supervision = {}, bool legacy_verification = true)
@@ -560,6 +580,7 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
         std::vector<size_t> early;
         if (!sealed)
         {
+            (void)replot_verification_window(review, request, index, proof, profile.adaptive);
             if (retirements) for (size_t source = 0; source < retirements->size(); ++source)
             {
                 auto const candidate = (*retirements)[source];

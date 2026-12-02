@@ -260,8 +260,8 @@ void reference_help()
         "Same-file methods keep construction state inside TARGET. External construction\n"
         "also requires its private checkpoint directory and temporary contributions. New destinations are\n"
         "created exclusively. Existing ordinary groups require --resume. A complete\n"
-        "group may be continued with a larger cap. New rollover files use\n"
-        "grow-group-<ordinal>-p<first-plot-id>.gplot and start at index zero.\n"
+        "group may be continued with a larger cap. Rollover files start at index zero.\n"
+        "Their published names include the group ID, strength, collection, member count and UTC time.\n"
         "The capacity cap covers all output files and active construction.\n"
         "File rollover resumes must reuse the same seed, keys and group parameters.\n"
         "Directory farming jobs save their seed, keys and destinations for --resume.\n"
@@ -436,7 +436,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         else if (key == "--no-replot") result.replot = false;
         if (key == "--replot-proof-worker") proof_worker = true;
         if (key == "--replot-structure-worker") structure_worker = true;
-        if (key == "--replot-proof-cpus" || key == "--replot-proof-solves") proof_options = true;
+        if (key == "--replot-proof-cpus" || key == "--replot-proof-solves" || key == "--replot-content-digest") proof_options = true;
         if (key == "--replot-proof-solves") proof_solves = true;
         if (key.starts_with("--calibration-")) calibration_options = true;
         i += int(group_option_values(key));
@@ -511,6 +511,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--no-calibrate") { result.calibrate = false; continue; }
         if (key == "--calibration-worker") { result.calibration_worker = true; continue; }
         if (key == "--replot-proof-worker") { result.replot_proof_worker = true; continue; }
+        if (key == "--replot-content-digest") { result.replot_content_check = true; continue; }
         if (key == "--replot-structure-worker") { result.replot_structure_worker = true; continue; }
         if (key == "--extend") { result.extend = true; continue; }
         if (key == "--update") { result.update = true; continue; }

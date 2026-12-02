@@ -96,7 +96,23 @@ void confirm_existing_plot(std::string const& filename, io::Stat const& observed
     auto const use = io::FileUse::ordinary;
     auto const parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
     [[maybe_unused]] bool opaque_legacy = false;
-    if (!raw) try { group_grow::publication::sync_private_parent(path, indexes); }
+#ifdef _WIN32
+    bool const public_parent_synced = false;
+#else
+    io::Stat synced{};
+    if (directories) {
+        auto [item, first] = directories->try_emplace(parent);
+        if (first) {
+            try { io::sync_directory(parent, "plot publication directory", 0, &item->second.identity); }
+            catch (...) { item->second.error = std::current_exception(); }
+        }
+        if (item->second.error) std::rethrow_exception(item->second.error);
+        synced = item->second.identity;
+    }
+    else io::sync_directory(parent, "plot publication directory", 0, &synced);
+    bool const public_parent_synced = true;
+#endif
+    if (!raw) try { group_grow::publication::sync_private_parent(path, indexes, public_parent_synced); }
     catch (group_grow::publication::UnreadableLegacyWork const&) {
 #if defined(__linux__) || defined(_WIN32)
         // Both grouped and ordinary writers can publish the same final
@@ -130,17 +146,6 @@ void confirm_existing_plot(std::string const& filename, io::Stat const& observed
         io::sync_and_close(std::exchange(file.fd, -1), path, "published plot", use);
     }
 #else
-    io::Stat synced{};
-    if (directories) {
-        auto [item, first] = directories->try_emplace(parent);
-        if (first) {
-            try { io::sync_directory(parent, "plot publication directory", 0, &item->second.identity); }
-            catch (...) { item->second.error = std::current_exception(); }
-        }
-        if (item->second.error) std::rethrow_exception(item->second.error);
-        synced = item->second.identity;
-    }
-    else io::sync_directory(parent, "plot publication directory", 0, &synced);
 #ifdef __linux__
     if (opaque_legacy && (!directories || !directories->at(parent).filesystem_synced)) {
         group_grow::farm::inventory_detail::Handle directory(io::open_file(parent, io::read_only | io::directory | io::close_on_exec));
@@ -216,13 +221,15 @@ uint64_t approx_plot_bytes_upper_bound(int k)
 void preflight_disk_space(PendingPlots entries,
                           BatchOptions const& opts)
 {
-    std::map<std::string, std::pair<size_t, uint64_t>> per_dir;  // dir -> (count, bytes)
+    struct Estimate { size_t count = 0; uint64_t bytes = 0, largest = 0; };
+    std::map<std::string, Estimate> per_dir;
     for (auto index : entries.indices) {
         auto const& e = entries.manifest[index];
         uint64_t const est = approx_plot_bytes_upper_bound(e.k);
         auto& slot = per_dir[e.out_dir.empty() ? std::string(".") : e.out_dir];
-        slot.first  += 1;
-        slot.second += est;
+        ++slot.count;
+        slot.bytes += est;
+        slot.largest = std::max(slot.largest, est);
     }
 
     constexpr double GB = 1.0 / (1024.0 * 1024.0 * 1024.0);
@@ -239,20 +246,22 @@ void preflight_disk_space(PendingPlots entries,
             }
             continue;
         }
-        double const need_gb = tally.second * GB;
+        size_t const count = opts.temporary_output_writers ? std::min(tally.count, opts.temporary_output_writers) : tally.count;
+        uint64_t const bytes = count < tally.count && tally.largest <= tally.bytes / count ? tally.largest * count : tally.bytes;
+        double const need_gb = bytes * GB;
         double const free_gb = info.available * GB;
-        if (info.available < tally.second) {
+        if (info.available < bytes) {
             std::fprintf(stderr,
                 "[batch] WARNING: %s has %.1f GB free but %zu plot(s) may need "
                 "up to ~%.1f GB (uncompressed upper bound). The batch will "
                 "still run; .partial writes are atomic so mid-plot ENOSPC is "
                 "recoverable, but consider freeing space or reducing count.\n",
-                dir.c_str(), free_gb, tally.first, need_gb);
+                dir.c_str(), free_gb, count, need_gb);
         } else if (opts.verbose) {
             std::fprintf(stderr,
                 "[batch] preflight: %s has %.1f GB free, %zu plot(s) need "
                 "up to ~%.1f GB\n",
-                dir.c_str(), free_gb, tally.first, need_gb);
+                dir.c_str(), free_gb, count, need_gb);
         }
     }
 }
@@ -3202,7 +3211,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         validate_batch_entry(entry);
         if (entry.grouped)
             throw std::invalid_argument("grouped manifests require the group construction runner");
-        group_grow::require_unmanaged_group_output(io::native_path(output_filename(entry)));
+        group_grow::require_unmanaged_group_output(io::native_path(output_filename(entry)), &entry);
     }
 
     auto const t_start = std::chrono::steady_clock::now();

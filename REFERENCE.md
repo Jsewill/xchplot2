@@ -243,10 +243,13 @@ reports the conflict and preserves the file. Move it aside or choose a new
 output name before retrying.
 If `grow` has extended a completed group, `plot --resume` and `batch --resume`
 preserve its members and can still reconstruct missing files in the same job.
-Grouped construction normally appends `.partial` to the requested filename.
-When a working name exceeds the filesystem's component limit, xchplot2
-keeps it under `.xchplot2-work-<owner>/<requested filename>/` on the same
-destination. `<owner>` is the account's numeric user ID on Linux or security
+Grouped construction normally appends `.partial` to a `.gplot` or `.plot2`
+filename. For other output names, or when a working name exceeds the
+filesystem's component limit, xchplot2 keeps the checkpoint under
+`.xchplot2-work-<owner>/<requested filename>/` on the same destination.
+Directory jobs also use this workspace when extending a published group,
+so a filename chosen by the operator survives interrupted growth.
+`<owner>` is the account's numeric user ID on Linux or security
 identifier on Windows. In a shared destination, other accounts can look up
 reserved filenames. Working plot data uses the destination's permissions on
 FAT and exFAT. Job records that require private access stay in the account's
@@ -257,9 +260,14 @@ spellings find the same checkpoint during construction. Older jobs resume in
 If that directory belongs to another account and a new plot could use the
 same checkpoint, have its owner check the saved job before continuing.
 An older sibling checkpoint whose name exceeds the limit under an alternate
-spelling can require the original name from the manifest. When the group is
-complete, xchplot2 publishes the requested name without copying the data or
-replacing an occupied file. On Linux filesystems without exclusive rename,
+spelling can require the original name from the manifest. A finished group
+renamed to `archive.partial` or `archive.gplot.partial` may have the same
+bytes as an older checkpoint awaiting publication. If the only matching
+group has a checkpoint or reserved working name, the diagnostic shows its
+path. If you renamed the finished file, move it to an unused `.gplot` name
+in that destination and retry. For interrupted construction, resume the writer
+with its original output name. Once complete, xchplot2 publishes the requested
+name without copying the data or replacing an occupied file. On Linux filesystems without exclusive rename,
 group publication uses a hard link and a user extended attribute to recover
 the move after interruption. Use an owner-controlled or sticky output
 directory on such mounts. Linux NFS clients need server-managed file locks
@@ -759,18 +767,19 @@ xchplot2 status /disk/plots
 ```
 
 Completed plots and started groups retain their identities and reservations.
-New group filenames include the first member's plot ID so Chia can discover
-distinct groups across destinations, including groups that share a family
-with different collection numbers. Resume uses each existing file's original
-name. If Chia reports duplicate filenames for older groups, preserve the
-managed files and their job. Once each group is complete, give its `.gplot`
-copy a unique name in a separate reader directory and configure the harvester to
-read one copy per group. On a filesystem that supports copy-on-write reflinks, a same-volume
-copy with `cp --reflink=always` can share the plot's existing data blocks.
-Run `xchplot2 verify FILE --full` on each copy. Confirm its `filename`,
-`group_plot_id`, collection (`meta_group`) and member count (`group_size`) in
-the harvester's `get_plots` response. Chia's `plots check -l` diagnostic groups
-files by the embedded group ID, which different collections can share.
+A combined file uses the CNI plotter's naming convention. For example, in
+`gplot-<group-id>-s02-m007-x00024-2026-12-02-19-30.gplot`, the ID belongs
+to the plot group, `s02` is strength 2, `m007` is collection 7 and `x00024`
+means the file contains 24 members. The timestamp is in UTC. The Chia
+reference writer's singleton form is `plot-k28-<group-id>.gplot` for
+index zero. A filename you supply explicitly is preserved.
+
+To check a saved fill after moving or renaming a completed group within its
+destination, run `xchplot2 status DIR --inspect`. The writer matches the
+embedded group ID, collection, parameters and memo to its saved assignment.
+If two files match, the diagnostic names both. Keep the intended original
+in the destination and preserve the other copy elsewhere before resuming.
+Keep a `.gplot` suffix for readers that discover plots by extension.
 
 If a destination fills while testing room for another group, an empty
 `.gplot.partial` can remain. Status and resume exclude that file from the
@@ -903,8 +912,8 @@ can rebuild missing ordinary groups with their saved identities and
 membership. To wait for backups, run `xchplot2 pause DIR --destination DIR
 --policy-only`. Other active drives keep their existing grants. Once the
 destination writer has stopped, restore the original files, then run
-`xchplot2 resume DIR --destination DIR`. A rebuilt group whose old filename
-contained only its ordinal uses the current filename with its first member ID.
+`xchplot2 resume DIR --destination DIR`. A rebuilt group keeps its original identity and uses its new publication
+time in the filename. Status shows the actual path of each located group.
 
 Inspection checks publication identity, membership and construction records.
 Use `xchplot2 verify FILE --full` to check proofs. If a published file is
@@ -1031,13 +1040,14 @@ for its filename with `chia rpc harvester get_plots`. The hardfork-testnet
 harvester caches the prover by path. A refresh can retain the old member
 count, and a restart can reload the same prover from disk.
 
-- For a completed standalone group, rename it to a previously unused
-  `.gplot` basename in the same plot directory, then run
-  `chia rpc harvester refresh_plots`.
-- For a filename tracked by a saved plot or batch job, keep the original
-  name. Stop the harvester, move `cache/plot_manager_v2.dat` aside under
-  that harvester's Chia root if present, and restart it. Allow time for the
-  harvester to reopen its plots and rebuild its cache.
+For a completed group, stop the writer before giving the file a previously
+unused `.gplot` name in the same destination. Then run
+`chia rpc harvester refresh_plots`. Saved fills and generated plot manifests
+can locate a renamed group by its contents. Keep the destination and filename
+you requested explicitly in a handwritten manifest if you intend to write
+to that exact path. If the harvester continues to report the old size, stop
+the harvester, move `cache/plot_manager_v2.dat` aside under its Chia root
+if present, and restart it. Allow time for it to reopen the plots.
 
 After the refresh and plot sync finish, confirm the new `group_size` in
 `chia rpc harvester get_plots` and `chia rpc farmer get_harvesters`.
@@ -2091,28 +2101,42 @@ reviewed replacement schedule.
 
 Every replacement must match its expected identity, memo and parameters and
 pass bounded header, payload bounds and canonical chunk index checks before
-publication as an immutable, job-qualified `.gplot` file. New reviews default
-to these structural checks. Optional full-proof verification samples the
-replacement plots only.
+publication. New reviews also save a SHA-256 fingerprint of the entire
+encoded replacement. Optional full-proof verification samples the replacement
+plots. The harvester and farmer must acknowledge a replacement under the
+saved confirmation policy before it can authorize ordinary source retirement.
 
-New migration reviews use format v6 and require a version that can read it.
-Each filename includes the job's batch number, so groups on different
-destinations have distinct names even when their local file ordinals coincide.
-Saved v5 reviews keep their original names. If Chia reports one of those
-names as a duplicate, follow the [instructions for older groups](#revising-a-running-fill)
-to register a verified copy. Before further source retirement, the original
-job requires confirmation of its recorded publication path.
-Earlier releases published replacements with a `.plot2` suffix. On resume,
-`fill` promotes a verified group to `.gplot` if the publication was interrupted
-before its first journaled publication stamp. A recorded publication or receipt
-binds the original file and name. Reconnect an older job's unavailable
-destination if it holds a verified or published group. Before further source
-retirement, both the harvester and its connected farmer must report that
-historical file. If the reader only discovers `.gplot`, preserve the original
-and the saved job. Copy the group under a `.gplot` name in a separate configured plot directory, run
-`xchplot2 verify COPY.gplot --full`, and confirm its group ID in the harvester
-and farmer. Use a fresh review and a different destination for remaining
-source plots. Preserve any private retirement claims for the original job.
+A newly saved review uses format v7. Before construction, the plan shows
+the destination, assignment ordinal and member count. The JSON `path` is
+`null` until there is a publication name. Completed files use the CNI group
+name. You can rename a completed replacement within its reviewed destination.
+`status` and `fill` find the group by its embedded identity. Keep the
+harvester's plot directories up to date if you move it to a subdirectory.
+If the replacement moves while a source is being retired, fill preserves
+the source or its private claim. Leave the claim in place, let the harvester
+load the replacement at its current path, then resume the same fill.
+
+If you restore a replacement from backup, put one intact copy in its reviewed
+destination and resume the same `fill`. The filename and modification time
+can differ. Fill checks the entire file against the saved SHA-256 and waits
+for both the harvester and the connected farmer to confirm the file at its
+current path. It then saves the restored file's identity and continues. You
+can interrupt this check and resume. `xchplot2 status --from-plan migration.plan`
+shows whether a restore is awaiting confirmation. If two copies match, the
+diagnostic names both. Keep one in the selected destinations and move the
+other to your backup location. If the bytes differ, the diagnostic identifies
+the file to replace. If the destination drive is offline, reconnect it.
+
+Older saved reviews remain readable. They retain their planned output names
+and the original file's identity and timestamps. Reconnect the original drive
+with the file untouched to resume that review. On some filesystems even a
+rename changes the recorded timestamp. A historical review has no whole-file
+fingerprint to authenticate a changed file or a backup. A filesystem
+checkpoint can recover the old job if it preserves the recorded file
+identity and timestamps. Otherwise keep the file, remaining sources and
+job records, and review the remaining sources for a different destination.
+If the installed reader cannot register a historical `.plot2`, keep it intact
+and verify a `.gplot` copy in a separate reader directory.
 
 Set `--replot-verification sampled` during review to add bounded full-proof
 checks for selected groups. It defaults to the first group only. Use
@@ -3724,8 +3748,9 @@ Every pass includes FSE compression and real file writes. The second
 and reports a `compute+cache` pass in the output directory. Inspect that label
 before interpreting the difference as disk overhead.
 
-Bench removes its generated files by default. `--keep` retains disk output;
-temporary tmpfs output is always removed to release the RAM. Results and
+Bench records each completed plot’s size and time, then releases its temporary
+file. Allow space for the simultaneous writers. `--keep` retains disk output.
+Temporary tmpfs output is removed to release the RAM. Results and
 time-to-fill estimates are printed to stderr. See [BENCHMARKS.md](BENCHMARKS.md)
 for the project's recorded measurements and comparison methodology.
 

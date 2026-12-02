@@ -167,6 +167,9 @@ struct BatchOptions {
     std::function<bool(group_grow::DashboardFrame)> display_progress;
     bool skip_existing     = false;
     bool continue_on_error = false;
+    // Nonzero when a caller releases each durable output. Disk preflight then
+    // allows for the simultaneous writers instead of the entire queue.
+    std::size_t temporary_output_writers = 0;
     // Identifies a file this run renamed, even if confirming durability fails.
     PlotVisibleCallback on_plot_visible;
     // Called after publication or a successful resume check, including before

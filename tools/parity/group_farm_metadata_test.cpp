@@ -118,6 +118,16 @@ void recoverable_publication(fs::path const& directory)
             std::ifstream f(path, std::ios::binary);
             return std::string(std::istreambuf_iterator<char>(f), {}) == std::string(payload, sizeof(payload));
         };
+        auto const occupied = directory / "occupied-final.gplot";
+        record(occupied);
+        try { publication::publish(target, nullptr, occupied); throw std::runtime_error("occupied final name was replaced"); }
+        catch (fs::filesystem_error const& error) {
+            check(error.code() == std::errc::file_exists && error.path1() == occupied &&
+                std::string(error.what()).find("resume the same job") != std::string::npos,
+                "publication conflict omitted its path or recovery action");
+        }
+        check(intact(hidden) && fs::exists(occupied), "publication conflict lost the staged or occupied file");
+        fs::remove(occupied);
         record(target); // Independently occupied destination. Never overwrite.
         rejects([&] { publication::publish(target); }, "occupied publication target was replaced");
         check(intact(hidden) && !intact(target), "collision damaged a group publication");
@@ -170,6 +180,54 @@ void recoverable_publication(fs::path const& directory)
         rejects([&] { (void)publication::path(target); }, "an unmarked pair was treated as a pending move");
         check(fs::equivalent(hidden, target) && intact(target), "recovery consumed an unmarked file");
         check(fs::remove(hidden) && fs::remove(target), "could not release the protected group test");
+        // A directory job chooses its final name only after it knows the
+        // actual membership. Exercise the three durable link-move boundaries.
+        auto const actual = directory / "actual-count.gplot";
+        for (unsigned step = 0; step != 3; ++step)
+        {
+            int const output = publication::open(target, file_io::create | file_io::exclusive | file_io::read_write, true);
+            check(output >= 0 && ::write(output, payload, sizeof(payload)) == sizeof(payload) && !::close(output),
+                "could not create a private group with its old work key");
+            disable_links = step == 0; interrupt_unlink = step != 0;
+            rejects([&] { publication::publish(target, nullptr, actual); }, "counted publication fault was ignored");
+            disable_links = interrupt_unlink = false;
+            if (step == 2)
+            {
+                check(fs::remove(hidden) && intact(actual), "could not simulate the interrupted final directory sync");
+                publication::recover(actual);
+            }
+            else publication::recover(target, actual);
+            check(intact(actual) && !fs::exists(hidden) && !fs::exists(target) && !publication::linked_move::marked(actual),
+                "counted publication lost its private origin, member bytes or final name");
+            check(fs::remove(actual), "could not release the counted publication");
+        }
+    }
+    // A previously visible group can keep either its chosen name or its
+    // automatic name in a native key, even when the adjacent suffix fits.
+    for (auto const* payload : {publication::literal_partial, "group.partial"})
+    {
+        auto const target = directory / "retained.gplot";
+        auto const sibling = directory / "retained.gplot.partial";
+        { std::ofstream file(target); file << "PoS2" << std::string(64, 'x'); }
+        record(sibling);
+        auto const bytes = fs::file_size(target);
+        disable_links = true;
+        rejects([&] { publication::hide(target, nullptr, payload); }, "failed indexed hide was ignored");
+        disable_links = false;
+        publication::recover(target);
+        fs::path const hidden = publication::partial(target);
+        check(hidden.filename() == payload && !fs::exists(target) && fs::file_size(hidden) == bytes,
+            "source-only group move failed to recover its saved name");
+        interrupt_unlink = true;
+        rejects([&] { publication::publish(target); }, "failed indexed publication was ignored");
+        interrupt_unlink = false;
+        check(fs::equivalent(hidden, target), "indexed move did not retain both authorized names");
+        if (std::string_view(payload) == "group.partial")
+            check(fs::remove(hidden), "could not simulate the interrupted indexed directory sync");
+        publication::recover(target);
+        check(!publication::linked_move::marked(target) && fs::file_size(target) == bytes && fs::remove(target) &&
+            fs::file_size(sibling) == std::string_view("unchanged legacy bytes\n").size() && fs::remove(sibling),
+            "destination-only indexed publication failed to recover its visible name");
     }
     disable_exclusive_rename = false;
 }
@@ -581,6 +639,9 @@ int main() try
             check(!fs::exists(fresh / name), "refused output created a recovery record");
         }
         require_farming_export_path(fixture.path / "review.plan");
+        require_farming_export_path(fixture.path / "grow-group-cold-storage.plan");
+        rejects([&] { require_farming_export_path(fresh / "grow-group-00000000000000000000.gplot"); },
+            "portable export claimed a historical group output");
         check(!fs::exists(metadata.path / "review.plan") && !fs::exists(migration.path / "successor.plan"),
             "reserved review path validation wrote a file");
     }
@@ -646,6 +707,21 @@ int main() try
         rejects([&] { publication::publish(target); }, "publication replaced a final symlink");
         check(fs::is_symlink(target) && fs::is_regular_file(shared / "short.gplot.partial"), "conflicting output changed");
         fs::remove(target);
+        publication::publish(target);
+        publication::hide(target, nullptr, publication::literal_partial);
+        fs::path const held = publication::partial(target);
+        auto const own = shared / farm_metadata_detail::group_index_name();
+        check(fs::equivalent(held, own / target.filename() / publication::literal_partial),
+            "the native filename claim for a short plot was blocked by an unrelated older workspace");
+        if (::geteuid() != 0)
+        {
+            fs::permissions(own, fs::perms::none);
+            rejects([&] { (void)publication::path(target); }, "an unreadable current filename claim was ignored");
+            fs::permissions(own, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                fs::perms::others_read | fs::perms::others_exec);
+            auto const long_name = alias / std::string(publication::component_limit(shared), 'L');
+            rejects([&] { (void)publication::path(long_name); }, "an unreadable possible legacy checkpoint was ignored");
+        }
         publication::publish(target);
     }
     fs::permissions(private_root, fs::perms::owner_all);

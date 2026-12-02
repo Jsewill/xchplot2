@@ -7,6 +7,7 @@
 //           batch internally. The "real" entrypoint for users.
 
 #include "host/PlotParameters.hpp"
+#include "host/PlotNames.hpp"
 #include "gpu/CudaDeviceList.hpp"
 #include "config_options.hpp"
 #include "device_options.hpp"
@@ -183,8 +184,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "         [--target-size TiB] [--compute-only] [--json] [-q|--quiet]\n"
         << "    Measure plotting throughput (TiB/hour, TiB/day, TiB/month) on\n"
         << "    synthetic unfarmable plots (default queue: 1 warmup + 10 measured\n"
-        << "    plots/worker). Always writes real .gplot files; deletes them\n"
-        << "    on exit unless --keep is set.\n"
+        << "    plots/worker). Each .gplot file is removed after measurement.\n"
+        << "    Add --keep to retain the plots in the output directory.\n"
         << "  " << prog << " plot -k K -n N -f HEX  ( -p HEX | --pool-ph HEX | -c xch1... )\n"
         << "         [-s S] [-o DIR] [-i N] [-g N] [-S HEX] [-v] [-q]\n"
         << "         [-r|--resume] [--manifest FILE] [--continue-on-error]\n"
@@ -530,20 +531,6 @@ bool parse_cpu_workers_arg(std::string const& s, pos2gpu::BatchOptions& opts)
 }
 
 
-std::string plot_id_to_filename(int k, std::array<uint8_t, 32> const& plot_id)
-{
-    // The sole member ID includes the collection number as well as the group identity.
-    static char const hex[] = "0123456789abcdef";
-    std::string out = "plot-k" + std::to_string(k) + "-";
-    out.reserve(out.size() + 64 + 6);
-    for (uint8_t b : plot_id) {
-        out += hex[b >> 4];
-        out += hex[b & 0xF];
-    }
-    out += ".gplot";
-    return out;
-}
-
 void check_saved_plot_keys(std::vector<pos2gpu::BatchEntry> const& entries)
 {
     for (auto const& entry : entries) {
@@ -555,18 +542,6 @@ void check_saved_plot_keys(std::vector<pos2gpu::BatchEntry> const& entries)
 
 constexpr double kGiBBytes = 1024.0 * 1024.0 * 1024.0;
 constexpr double kTibBytes = kGiBBytes * 1024.0;
-
-std::string bytes_to_hex(std::array<uint8_t, 32> const& id)
-{
-    static char const hex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (uint8_t b : id) {
-        out += hex[b >> 4];
-        out += hex[b & 0xF];
-    }
-    return out;
-}
 
 std::string format_duration_dh(double seconds)
 {
@@ -818,7 +793,7 @@ std::string prepare_tmpfs_scratch(std::uintmax_t bytes)
 #ifdef _WIN32
         std::array<uint8_t, 32> id;
         pos2gpu::read_random_bytes(id.data(), id.size());
-        auto dir = std::filesystem::path(candidate.second) / ("xchplot2-bench-" + bytes_to_hex(id));
+        auto dir = std::filesystem::path(candidate.second) / ("xchplot2-bench-" + pos2gpu::plot_id_hex(id));
         if (std::filesystem::create_directory(dir, ec)) return dir.string();
 #else
         auto dir = (std::filesystem::path(candidate.second) / "xchplot2-bench-XXXXXX").string();
@@ -853,12 +828,6 @@ struct BenchMeasurement {
 void analyze_bench_run(BenchMeasurement& out, std::size_t warmup_per_worker)
 {
     auto const& res = out.result;
-    out.plot_sizes.reserve(out.files.size());
-    for (auto const& [name, file] : out.files) {
-        if (file.ready) out.plot_sizes.push_back(
-            static_cast<std::uint64_t>(std::filesystem::file_size(pos2gpu::private_storage_path(file.path))));
-    }
-
     if (out.plot_sizes.size() != res.plots_written) {
         throw std::runtime_error(
             "bench internal error: path count != plots_written");
@@ -1101,57 +1070,64 @@ std::vector<pos2gpu::BatchEntry> build_bench_entries(
         pos2gpu::read_random_bytes(e.group_id.data(), e.group_id.size());
         e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, 0);
         e.out_dir = out_dir;
-        e.out_name = "bench-" + bytes_to_hex(e.group_id) + ".gplot";
+        e.out_name = "bench-" + pos2gpu::plot_id_hex(e.group_id) + ".gplot";
         entries.push_back(std::move(e));
     }
     return entries;
 }
 
-bool finish_bench_files(BenchMeasurement& pass, bool keep)
+bool finish_bench_file(BenchFile& file, bool keep)
 {
     namespace io = group_grow::file_io;
-    bool ok = true;
-    for (auto& [name, file] : pass.files) {
-        if (!file.published) continue;
-        auto const path = io::path_text(file.path);
-        io::Stat current{};
+    if (!file.published) return true;
+    auto const path = io::path_text(file.path);
+    io::Stat current{};
 #ifdef _WIN32
-        pos2gpu::PublishedPlotFile::Handle removal;
-        if (file.published->guarded_file && !(keep && file.ready)) {
-            // Deny another write or rename while checking and removing this original object.
-            HANDLE guard = ::ReOpenFile(file.published->guarded_file.get(), GENERIC_READ | DELETE, FILE_SHARE_READ, 0);
-            if (guard == INVALID_HANDLE_VALUE) {
-                auto const error = std::system_category().message(int(::GetLastError()));
-                if (io::inspect_link(file.path, &current, io::FileUse::ordinary) && errno == ENOENT) continue;
-                std::fprintf(stderr, "[bench] cannot reserve %s for removal: %s\n", path.c_str(), error.c_str());
-                ok = false; continue;
+    pos2gpu::PublishedPlotFile::Handle removal;
+    if (file.published->guarded_file && !(keep && file.ready)) {
+        // Deny another write or rename while checking and removing this original object.
+        HANDLE guard = ::ReOpenFile(file.published->guarded_file.get(), GENERIC_READ | DELETE, FILE_SHARE_READ, 0);
+        if (guard == INVALID_HANDLE_VALUE) {
+            auto const error = std::system_category().message(int(::GetLastError()));
+            if (io::inspect_link(file.path, &current, io::FileUse::ordinary) && errno == ENOENT) {
+                file.published.reset();
+                return true;
             }
-            removal.reset(guard);
+            std::fprintf(stderr, "[bench] cannot reserve %s for removal: %s\n", path.c_str(), error.c_str());
+            return false;
         }
-#endif
-        if (io::inspect_link(file.path, &current, io::FileUse::ordinary)) {
-            if (errno == ENOENT) continue;
-            std::fprintf(stderr, "[bench] cannot inspect %s: %s\n", path.c_str(), std::strerror(errno));
-        } else if (!file.published->matches(current)) {
-            std::fprintf(stderr, "[bench] preserving changed output: %s\n", path.c_str());
-        } else if (keep && file.ready) {
-            std::fprintf(stderr, "[bench] kept %s\n", path.c_str());
-            continue;
-        } else {
-            std::error_code error;
-#ifdef _WIN32
-            if (removal) {
-                FILE_DISPOSITION_INFO disposition{TRUE};
-                if (!::SetFileInformationByHandle(removal.get(), FileDispositionInfo, &disposition, sizeof(disposition)))
-                    error = {int(::GetLastError()), std::system_category()};
-            } else
-#endif
-                std::filesystem::remove(pos2gpu::private_storage_path(file.path), error);
-            if (!error) { file.published.reset(); continue; }
-            std::fprintf(stderr, "[bench] cannot remove %s: %s\n", path.c_str(), error.message().c_str());
-        }
-        ok = false;
+        removal.reset(guard);
     }
+#endif
+    if (io::inspect_link(file.path, &current, io::FileUse::ordinary)) {
+        if (errno == ENOENT) { file.published.reset(); return true; }
+        std::fprintf(stderr, "[bench] cannot inspect %s: %s\n", path.c_str(), std::strerror(errno));
+    } else if (!file.published->matches(current)) {
+        std::fprintf(stderr, "[bench] preserving changed output: %s\n", path.c_str());
+    } else if (keep && file.ready) {
+        std::fprintf(stderr, "[bench] kept %s\n", path.c_str());
+        return true;
+    } else {
+        std::error_code error;
+#ifdef _WIN32
+        if (removal) {
+            FILE_DISPOSITION_INFO disposition{TRUE};
+            if (!::SetFileInformationByHandle(removal.get(), FileDispositionInfo, &disposition, sizeof(disposition)))
+                error = {int(::GetLastError()), std::system_category()};
+        } else
+#endif
+            std::filesystem::remove(pos2gpu::private_storage_path(file.path), error);
+        if (!error) { file.published.reset(); return true; }
+        std::fprintf(stderr, "[bench] cannot remove %s: %s\n", path.c_str(), error.message().c_str());
+    }
+    return false;
+}
+
+bool finish_bench_files(BenchMeasurement& pass, bool keep)
+{
+    bool ok = true;
+    for (auto& [name, file] : pass.files)
+        if (!finish_bench_file(file, keep)) ok = false;
     if (ok) pass.files.clear();
     return ok;
 }
@@ -1160,12 +1136,14 @@ bool run_bench_pass(
     BenchMeasurement& pass, int k, int strength, bool testnet, int count,
     std::string const& out_dir,
     pos2gpu::BatchOptions const& opts,
-    std::size_t warmup_plots)
+    std::size_t warmup_plots, bool keep_files, std::size_t workers)
 {
     auto entries = build_bench_entries(k, strength, testnet, count, out_dir);
     pos2gpu::BatchOptions run_opts = opts;
     run_opts.skip_existing = false;
     run_opts.continue_on_error = false;
+    if (!keep_files) run_opts.temporary_output_writers = workers;
+    pass.plot_sizes.reserve(entries.size());
     namespace io = group_grow::file_io;
     for (auto const& entry : entries)
         pass.files.emplace(entry.out_name, BenchFile{io::native_path(entry.out_dir) / io::native_path(entry.out_name), {}, false});
@@ -1176,7 +1154,14 @@ bool run_bench_pass(
     };
     run_opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
         std::lock_guard lock(paths_mutex);
-        pass.files.at(entry.out_name).ready = true;
+        auto& file = pass.files.at(entry.out_name);
+        if (!file.published) throw std::runtime_error("benchmark writer did not identify its published output");
+        // The completion timestamp has already been recorded. Keep its native
+        // byte count and release the exact durable object when retention is off.
+        file.ready = true;
+        pass.plot_sizes.push_back(static_cast<std::uint64_t>(file.published->info.st_size));
+        if (!keep_files && !finish_bench_file(file, false))
+            throw std::runtime_error("cannot release benchmark output " + io::path_text(file.path));
     };
     // A benchmark is exactly where a VRAM regression should be caught, so the
     // watchdog's check is fatal here by default: if a tier's real peak exceeds
@@ -1348,6 +1333,7 @@ bool group_commands_available()
 extern "C" int xchplot2_main(int argc, char* argv[])
 {
 #ifdef XCHPLOT2_GROUP_COMMANDS
+    pos2gpu::install_farm_output_checks();
     auto const command_started = std::chrono::steady_clock::now();
 #endif
     pos2gpu::plot_runtime_options() = {};
@@ -1930,7 +1916,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 }
             }
 
-            if (!run_bench_pass(e2e, k, strength, testnet, plot_count, out_dir, opts, warmup_per_worker)) {
+            if (!run_bench_pass(e2e, k, strength, testnet, plot_count, out_dir, opts, warmup_per_worker, keep, worker_count)) {
                 return sweep() ? 4 : 2;
             }
 
@@ -1980,18 +1966,16 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 
             std::string compute_label;
             if (compute_only) {
-                // The compute-only pass writes the SAME plot_count plots, and
-                // nothing is deleted until the whole run ends — so the tmpfs has
-                // to hold the entire set at once. /dev/shm defaults to half of
-                // RAM: at k=28 a 2-worker -n 10 run is 22 x 0.92 GiB = 20 GiB,
-                // which ENOSPCs a 32 GB box partway through a pass that already
-                // cost minutes. The e2e pass just measured the real plot size, so
-                // check before spending the time, not during.
-                std::string compute_dir = prepare_tmpfs_scratch(e2e.result.bytes_written);
+                // Each worker releases its output after recording its completion
+                // and size. Size the RAM pass from the largest observed file.
+                auto const largest = *std::max_element(e2e.plot_sizes.begin(), e2e.plot_sizes.end());
+                auto const live_bytes = largest > std::numeric_limits<std::uintmax_t>::max() / worker_count
+                    ? std::numeric_limits<std::uintmax_t>::max() : largest * worker_count;
+                std::string compute_dir = prepare_tmpfs_scratch(live_bytes);
                 if (compute_dir.empty()) {
                     compute_dir = out_dir;
                     compute_label = "compute+cache";
-                    std::cerr << "[bench] The RAM pass needs " << e2e.result.bytes_written
+                    std::cerr << "[bench] The RAM pass needs " << live_bytes
                               << " bytes of writable RAM-backed storage, so compute+cache uses " << compute_dir << '\n';
                 } else {
 #ifdef _WIN32
@@ -2029,7 +2013,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         compute_opts.all_gpus_tier.clear();
                     }
                 }
-                if (!run_bench_pass(compute, k, strength, testnet, plot_count, compute_dir, compute_opts, warmup_per_worker)) {
+                if (!run_bench_pass(compute, k, strength, testnet, plot_count, compute_dir, compute_opts, warmup_per_worker,
+                                    keep && tmpfs_scratch.empty(), worker_count)) {
                     return sweep() ? 4 : 2;
                 }
                 print_bench_measurement("compute-only", compute, k, opts.verbose,
@@ -2253,7 +2238,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         try {
             bool saved_plot_job = false;
             auto entries = pos2gpu::parse_manifest(manifest, &saved_plot_job);
-            if (saved_plot_job) check_saved_plot_keys(entries);
+            if (saved_plot_job) {
+                check_saved_plot_keys(entries);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                pos2gpu::locate_saved_plot_outputs(entries, opts);
+#endif
+            }
             if (!opts.quiet) {
                 std::cerr << "[batch] " << entries.size() << " plots queued\n";
             }
@@ -2782,6 +2772,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (!manifest_path.empty())
                 pos2gpu::check_group_output_path(io::absolute_path(io::native_path(manifest_path)));
 #endif
+            auto const publication_time = std::time(nullptr);
             auto derive_entry = [&](int i, std::array<uint8_t, 32> const& base) {
                 pos2gpu::check_plot_cancelled();
                 uint8_t seed[32];
@@ -2816,7 +2807,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, uint8_t(collection));
                 e.memo       = std::move(memo);
                 e.out_dir    = out_dir;
-                e.out_name   = plot_id_to_filename(k, e.plot_id);
+                e.out_name = e.grouped || e.collection
+                    ? pos2gpu::group_plot_basename(e.group_id, e.strength, e.collection, e.group_members, publication_time)
+                    : pos2gpu::singleton_plot_basename(e.group_id, e.k, e.plot_index);
                 return e;
             };
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -2846,7 +2839,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     for (size_t i = 0; i < job.size(); ++i) {
                         auto const expected = derive_entry(int(i), seed);
                         if (!i && expected.group_id != job[i].group_id) return false;
-                        if (expected.group_id != job[i].group_id || expected.memo != job[i].memo || expected.out_name != job[i].out_name)
+                        if (expected.group_id != job[i].group_id || expected.memo != job[i].memo || expected.plot_id != job[i].plot_id)
                             throw std::invalid_argument("saved entries do not match the requested seed; restore the original job manifest");
                     }
                     return true;
@@ -2943,16 +2936,29 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             pos2gpu::check_plot_cancelled();
             if (job_path.empty())
-                job_path = output_directory / ("xchplot2-job-" + bytes_to_hex(entries.front().plot_id)
+                job_path = output_directory / ("xchplot2-job-" + pos2gpu::plot_id_hex(entries.front().plot_id)
                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
                     + (group_requested ? "-m" + std::to_string(group_members) : "") + (testnet ? "-testnet" : "") + ".tsv");
-            try { pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner); }
+            auto save_job = [&] {
+                // A seeded repeat can cross a publication minute or predate the
+                // current naming convention. Retain its original private locators.
+                if (!recovered && have_base_seed && std::filesystem::exists(pos2gpu::private_storage_path(job_path))) {
+                    std::optional<std::string> owner;
+                    auto saved = pos2gpu::read_owned_plot_job(job_path, owner);
+                    if (std::equal(entries.begin(), entries.end(), saved.begin(), saved.end(), [](auto expected, auto const& previous) {
+                        expected.out_name = previous.out_name;
+                        return expected == previous;
+                    })) entries = std::move(saved);
+                }
+                pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner);
+            };
+            try { save_job(); }
             catch (pos2gpu::PrivateStorageUnavailable const&) {
                 if (!manifest_path.empty() || recovered)
                     throw std::runtime_error("cannot protect the private job manifest at " + io::path_text(job_path) +
                         ". Select an owner-only location with --manifest FILE, or omit --manifest for a new job to use the default location");
                 job_path = pos2gpu::private_plot_job_directory(output_directory, true) / job_path.filename();
-                pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner);
+                save_job();
             }
             if (!plot_quiet)
                 std::cerr << "[plot] " << (recovered ? "resuming" : "saved")
@@ -2960,6 +2966,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                           << " (reuse with batch FILE --resume)\n";
             pos2gpu::check_plot_cancelled();
 
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            pos2gpu::locate_saved_plot_outputs(entries, opts);
+#endif
             if (opts.tui) opts.dashboard = std::make_shared<group_grow::DashboardTerminal>(false);
             std::mutex output_mutex;
             opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {

@@ -228,6 +228,7 @@ struct ReplotReview
     bool directory_confirmation = false;
     bool gplot_publications = false;
     bool batch_publications = false;
+    bool canonical_publications = false;
 };
 inline uint64_t replot_native_root_memory(ReplotReview const& review)
 {
@@ -244,6 +245,7 @@ inline void validate_replot_review(ReplotReview const& review)
     if (review.verification) validate_replot_verification(*review.verification);
     require(!review.gplot_publications || review.verification.has_value(), "current migration publications require an explicit verification policy");
     require(!review.batch_publications || review.gplot_publications, "batch publication names require a .gplot review");
+    require(!review.canonical_publications || review.batch_publications, "content-identified publications require fixed batch assignments");
     require(!review.directory_confirmation || review.verification.has_value(), "directory confirmation requires an explicit verification policy");
     auto const& state = review.farm;
     require(state.version == 6 && state.fixed_extent && !state.capacity_fill && state.estimate.feasible &&
@@ -310,7 +312,8 @@ inline std::string replot_review_text(ReplotReview const& review)
 {
     validate_replot_review(review);
     std::ostringstream out;
-    out << (review.batch_publications ? "ordinary-group-replot-review-v6\n" : review.gplot_publications ? "ordinary-group-replot-review-v5\n" :
+    out << (review.canonical_publications ? "ordinary-group-replot-review-v7\n" :
+        review.batch_publications ? "ordinary-group-replot-review-v6\n" : review.gplot_publications ? "ordinary-group-replot-review-v5\n" :
         review.directory_confirmation ? "ordinary-group-replot-review-v4\n" :
         review.verification ? "ordinary-group-replot-review-v3\n" : review.owned_roots.empty() ? "ordinary-group-replot-review-v1\n" : "ordinary-group-replot-review-v2\n") << std::quoted(review.inventory_json) << '\n'
         << std::quoted(review.resources_json) << '\n' << std::quoted(farming_state_text(review.farm, true)) << '\n'
@@ -345,10 +348,11 @@ inline ReplotReview parse_replot_review(std::string const& body, uint64_t memory
     std::istringstream in(body); std::string version, farm; std::getline(in, version);
     require(version == "ordinary-group-replot-review-v1" || version == "ordinary-group-replot-review-v2" ||
         version == "ordinary-group-replot-review-v3" || version == "ordinary-group-replot-review-v4" || version == "ordinary-group-replot-review-v5" ||
-        version == "ordinary-group-replot-review-v6", "expected a saved replot review");
+        version == "ordinary-group-replot-review-v6" || version == "ordinary-group-replot-review-v7", "expected a saved replot review");
     ReplotReview result; size_t count = 0;
     result.directory_confirmation = version == "ordinary-group-replot-review-v4";
-    result.batch_publications = version == "ordinary-group-replot-review-v6";
+    result.canonical_publications = version == "ordinary-group-replot-review-v7";
+    result.batch_publications = version == "ordinary-group-replot-review-v6" || result.canonical_publications;
     result.gplot_publications = version == "ordinary-group-replot-review-v5" || result.batch_publications;
     bool const explicit_verification = version == "ordinary-group-replot-review-v3" || result.directory_confirmation || result.gplot_publications;
     in >> std::quoted(result.inventory_json) >> std::quoted(result.resources_json) >> std::quoted(farm)
@@ -455,7 +459,8 @@ inline std::string replot_revalidation_text(ReplotRevalidation const& value)
         "invalid reviewed replot revalidation");
     require(value.origin_review.starts_with("ordinary-group-replot-review-v1\n") || value.origin_review.starts_with("ordinary-group-replot-review-v2\n") ||
         value.origin_review.starts_with("ordinary-group-replot-review-v3\n") || value.origin_review.starts_with("ordinary-group-replot-review-v4\n") ||
-        value.origin_review.starts_with("ordinary-group-replot-review-v5\n") || value.origin_review.starts_with("ordinary-group-replot-review-v6\n"),
+        value.origin_review.starts_with("ordinary-group-replot-review-v5\n") || value.origin_review.starts_with("ordinary-group-replot-review-v6\n") ||
+        value.origin_review.starts_with("ordinary-group-replot-review-v7\n"),
         "revalidation must embed one original review, never a nested successor");
     require(value.readers.size() <= 1024, "revalidation reader observations exceed their root bound");
     std::set<uint64_t> roots;
@@ -522,6 +527,32 @@ inline ReplotRevalidation parse_replot_revalidation(std::string const& body, uin
 // them. Unconfirmed entries grant no ordinary source retirement authority;
 // durable readiness and immutable completion evidence fence retirement.
 inline constexpr size_t replot_pending_output_limit = 3;
+// Hash the entire immutable encoding on its pinned descriptor. A same-inode
+// rename can change ctime without changing any published plot byte.
+inline std::string replot_content_digest(int fd, uint64_t bytes, std::function<bool()> const& cancelled = {})
+{
+    auto stamp = [&]
+    {
+        file_io::Stat info{};
+        require(!file_io::inspect_fd(fd, &info) && file_io::is_regular(info.st_mode),
+            "cannot inspect the sealed migration replacement for content verification");
+        return farm::inventory_detail::stamp(info);
+    };
+    auto const before = stamp();
+    require(bytes && before.bytes == bytes, "sealed migration replacement size changed before content verification");
+    struct sha256 hash; sha256_init(&hash);
+    std::array<uint8_t, 65536> buffer;
+    for (uint64_t at = 0; at < bytes;)
+    {
+        if (cancelled && cancelled()) throw ConstructionInterrupted{};
+        auto const count = file_io::read_at(fd, buffer.data(), size_t(std::min<uint64_t>(buffer.size(), bytes - at)), at);
+        if (count < 0 && errno == EINTR) continue;
+        require(count > 0, "cannot read the sealed migration replacement for content verification");
+        sha256_update(&hash, buffer.data(), size_t(count)); at += uint64_t(count);
+    }
+    require(stamp() == before, "sealed migration replacement changed during content verification");
+    std::array<uint8_t, 32> digest; sha256_sum(&hash, digest.data()); return group_tools::hex(digest);
+}
 struct ReplotQueuedOutput
 {
     uint64_t batch = 0;
@@ -529,6 +560,7 @@ struct ReplotQueuedOutput
     file_io::DurableIdentity verified_stage_identity, published_identity, ready_identity;
     std::optional<bool> full_proof_validated;
     std::vector<ReplotCandidateProgress> retirements;
+    std::string content_digest;
     bool operator==(ReplotQueuedOutput const&) const = default;
 };
 struct ReplotLaneProgress
@@ -564,6 +596,8 @@ struct ReplotJournal
     std::vector<ReplotLaneProgress> completed_lanes;
     bool bound_retirements = false;
     ReplotUnlink unlink_protocol = ReplotUnlink::none;
+    bool canonical_publications = false;
+    std::string content_digest;
 };
 inline bool replot_journal_native_evidence(ReplotJournal const& journal)
 { return file_io::has_durable_identity(journal.verified_stage_identity) || file_io::has_durable_identity(journal.published_identity) || file_io::has_durable_identity(journal.ready_identity); }
@@ -656,6 +690,14 @@ inline bool replot_output_matches(stream_state::Stamp const& saved, file_io::Dur
 }
 inline void validate_replot_journal(ReplotJournal const& journal)
 {
+    require(!journal.canonical_publications || journal.unlink_protocol == ReplotUnlink::last_link,
+        "content-identified migration journal lacks its bound retirement protocol");
+    auto check_content = [&](auto const& output)
+    {
+        require(journal.canonical_publications && output.verified_stage ? replot_digest(output.content_digest) : output.content_digest.empty(),
+            "migration replacement content digest differs from its verification state");
+    };
+    check_content(journal);
     require(!journal.bound_retirements || !journal.completed_lanes.empty(), "bound retirement journal lacks its completion lanes");
     require(journal.unlink_protocol <= ReplotUnlink::last_link && (journal.unlink_protocol == ReplotUnlink::none || journal.bound_retirements),
         "invalid bound retirement unlink protocol");
@@ -687,6 +729,7 @@ inline void validate_replot_journal(ReplotJournal const& journal)
             (&output == &journal.queued.front() || output.batch > previous) &&
             (output.batch != journal.batch || (!journal.verified_stage && !journal.published && !journal.ready)),
             "migration publication queue repeats or overlaps active authority");
+        check_content(output);
         require(!replot_lane_completed(journal, output.batch), "completed migration output retained an unconfirmed queue slot");
         require(!output.full_proof_validated || output.verified_stage, "queued migration proof lacks its checked stage");
         require(output.retirements.size() <= replot_maximum_batch_sources, "queued migration retirement count exceeds its bound");
@@ -747,7 +790,7 @@ inline std::string replot_journal_text(ReplotJournal const& journal)
     validate_replot_journal(journal);
     std::ostringstream out;
     bool const durable = replot_journal_native_evidence(journal);
-    out << (journal.unlink_protocol == ReplotUnlink::last_link ? "ordinary-group-replot-journal-v9\n" :
+    out << (journal.canonical_publications ? "ordinary-group-replot-journal-v10\n" : journal.unlink_protocol == ReplotUnlink::last_link ? "ordinary-group-replot-journal-v9\n" :
         journal.unlink_protocol == ReplotUnlink::replacement ? "ordinary-group-replot-journal-v8\n" : journal.bound_retirements ? "ordinary-group-replot-journal-v7\n" : !journal.completed_lanes.empty() ? "ordinary-group-replot-journal-v6\n" : journal.queued_publications ? "ordinary-group-replot-journal-v5\n" : journal.full_proof_validated ? "ordinary-group-replot-journal-v4\n" : durable ? "ordinary-group-replot-journal-v3\n" : journal.policy_digest.empty() ? "ordinary-group-replot-journal-v1\n" : "ordinary-group-replot-journal-v2\n") << std::quoted(journal.review_digest) << ' '
         << journal.revision << ' ' << std::quoted(journal.parent_digest) << ' ' << unsigned(journal.phase) << ' ' << journal.batch << ' '
         << journal.retired_prefix << ' ' << std::quoted(journal.receipt_digest) << '\n'
@@ -809,6 +852,11 @@ inline std::string replot_journal_text(ReplotJournal const& journal)
         }
     }
     else if (journal.full_proof_validated) out << *journal.full_proof_validated << '\n';
+    if (journal.canonical_publications)
+    {
+        out << std::quoted(journal.content_digest) << '\n';
+        for (auto const& output : journal.queued) out << std::quoted(output.content_digest) << '\n';
+    }
     return out.str();
 }
 inline ReplotJournal parse_replot_journal(std::string const& body, uint64_t memory_limit)
@@ -816,13 +864,15 @@ inline ReplotJournal parse_replot_journal(std::string const& body, uint64_t memo
     require(body.size() < memory_limit / 8, "replot journal exceeds its parsing memory budget");
     std::istringstream in(body); std::string version, farm; unsigned phase = 0;
     std::getline(in, version);
-    auto const unlink_protocol = version == "ordinary-group-replot-journal-v9" ? ReplotUnlink::last_link :
+    bool const content_bound = version == "ordinary-group-replot-journal-v10";
+    auto const unlink_protocol = content_bound || version == "ordinary-group-replot-journal-v9" ? ReplotUnlink::last_link :
         version == "ordinary-group-replot-journal-v8" ? ReplotUnlink::replacement : ReplotUnlink::none;
     bool const bound = unlink_protocol != ReplotUnlink::none || version == "ordinary-group-replot-journal-v7", lanes = bound || version == "ordinary-group-replot-journal-v6";
     bool const queued = lanes || version == "ordinary-group-replot-journal-v5";
     bool const native = queued || version == "ordinary-group-replot-journal-v4" || version == "ordinary-group-replot-journal-v3";
     require(native || version == "ordinary-group-replot-journal-v1" || version == "ordinary-group-replot-journal-v2", "unsupported replot journal version");
     ReplotJournal result; size_t count = 0;
+    result.canonical_publications = content_bound;
     result.bound_retirements = bound;
     result.unlink_protocol = unlink_protocol;
     in >> std::quoted(result.review_digest) >> result.revision >> std::quoted(result.parent_digest) >> phase >> result.batch
@@ -921,6 +971,12 @@ inline ReplotJournal parse_replot_journal(std::string const& body, uint64_t memo
             require(bool(in), "incomplete migration destination completion prefixes");
         }
     }
+    if (content_bound)
+    {
+        in >> std::quoted(result.content_digest);
+        for (auto& output : result.queued) in >> std::quoted(output.content_digest);
+        require(bool(in), "incomplete migration replacement content digest");
+    }
     in >> std::ws; require(in.eof(), "unexpected replot journal data");
     validate_replot_journal(result); return result;
 }
@@ -930,7 +986,7 @@ inline bool valid_replot_revision(ReplotJournal const& before, ReplotJournal con
     catch (std::runtime_error const&) { return false; }
     if (before.revision == UINT64_MAX || after.revision != before.revision + 1 ||
         after.parent_digest != stream_state::digest(replot_journal_text(before)) ||
-        before.review_digest != after.review_digest || farming_state_text(before.farm) != farming_state_text(after.farm)) return false;
+        before.canonical_publications != after.canonical_publications || before.review_digest != after.review_digest || farming_state_text(before.farm) != farming_state_text(after.farm)) return false;
     if (before.bound_retirements != after.bound_retirements || before.unlink_protocol != after.unlink_protocol)
     {
         if ((before.bound_retirements && !after.bound_retirements) || after.unlink_protocol < before.unlink_protocol ||
@@ -1027,9 +1083,10 @@ inline bool valid_replot_revision(ReplotJournal const& before, ReplotJournal con
             if (before.verified_stage || before.published || before.ready || after.ready != output.ready ||
                 after.verified_stage != output.verified_stage || after.published != output.published ||
                 after.verified_stage_identity != output.verified_stage_identity || after.published_identity != output.published_identity || after.ready_identity != output.ready_identity ||
-                after.full_proof_validated != output.full_proof_validated || after.retirements != output.retirements) return false;
+                after.content_digest != output.content_digest || after.full_proof_validated != output.full_proof_validated || after.retirements != output.retirements) return false;
             unchanged.verified_stage = before.verified_stage; unchanged.published = before.published; unchanged.ready = before.ready;
             unchanged.verified_stage_identity = before.verified_stage_identity; unchanged.published_identity = before.published_identity; unchanged.ready_identity = before.ready_identity;
+            unchanged.content_digest = before.content_digest;
             unchanged.full_proof_validated = before.full_proof_validated; unchanged.retirements = before.retirements;
         }
         else if (after.queued.size() == before.queued.size() + 1)
@@ -1073,7 +1130,7 @@ inline bool valid_replot_revision(ReplotJournal const& before, ReplotJournal con
                     if (changed != a) return false;
                 }
                 else if ((!a.verified_stage && b.published) || (a.verified_stage && (a.verified_stage != b.verified_stage ||
-                    a.verified_stage_identity != b.verified_stage_identity || a.full_proof_validated != b.full_proof_validated)) ||
+                    a.content_digest != b.content_digest || a.verified_stage_identity != b.verified_stage_identity || a.full_proof_validated != b.full_proof_validated)) ||
                     (a.published && (a.published != b.published || a.published_identity != b.published_identity)) || a.ready != b.ready || a.ready_identity != b.ready_identity ||
                     (!a.verified_stage && !b.verified_stage) ||
                     (a.verified_stage.has_value() == b.verified_stage.has_value() && a.published.has_value() == b.published.has_value())) return false;
@@ -1092,7 +1149,7 @@ inline bool valid_replot_revision(ReplotJournal const& before, ReplotJournal con
             after.batch == before.batch && after.retired_prefix == before.retired_prefix && after.receipt_digest == before.receipt_digest &&
             after.retirements == before.retirements && after.verified_stage == before.verified_stage && after.published == before.published && after.ready == before.ready &&
             after.verified_stage_identity == before.verified_stage_identity && after.published_identity == before.published_identity && after.ready_identity == before.ready_identity &&
-            after.full_proof_validated == before.full_proof_validated && after.queued == before.queued;
+            after.content_digest == before.content_digest && after.full_proof_validated == before.full_proof_validated && after.queued == before.queued;
     }
     if (after.phase < before.phase || unsigned(after.phase) > unsigned(before.phase) + 1 ||
         after.batch < before.batch || after.batch > before.batch + 1) return false;
@@ -1109,7 +1166,7 @@ inline bool valid_replot_revision(ReplotJournal const& before, ReplotJournal con
     }
     if (before.retired_prefix != after.retired_prefix || before.receipt_digest != after.receipt_digest ||
         before.retirements.size() != after.retirements.size()) return false;
-    if (before.verified_stage && before.full_proof_validated != after.full_proof_validated) return false;
+    if (before.verified_stage && (before.content_digest != after.content_digest || before.full_proof_validated != after.full_proof_validated)) return false;
     size_t changes = size_t(after.phase != before.phase);
     for (auto const pair : {std::pair{&before.verified_stage, &after.verified_stage}, std::pair{&before.published, &after.published},
         std::pair{&before.ready, &after.ready}})
@@ -1135,6 +1192,7 @@ inline bool valid_replot_revision(ReplotJournal const& before, ReplotJournal con
 inline void validate_replot_progress(ReplotReview const& review, ReplotJournal const& journal)
 {
     validate_replot_journal(journal);
+    require(review.canonical_publications == journal.canonical_publications, "migration journal content verification differs from its review");
     require(!review.verification || !journal.verified_stage || journal.full_proof_validated.has_value(),
         "explicit migration policy lacks its completed verification evidence");
     require(!review.verification || !journal.verified_stage || !journal.policy_digest.empty() ||
@@ -1212,7 +1270,103 @@ struct ReplotReceipt
     file_io::DurableIdentity replacement_identity;
     std::optional<bool> full_proof_validated;
     bool lane_chain = false;
+    std::string content_digest;
 };
+// A restored copy has a new file identity. Its private binding is separate
+// from the immutable receipt and can only refer to the same verified bytes.
+struct ReplotRestoredBinding
+{
+    std::string review_digest, job_id, content_digest;
+    uint64_t batch = 0;
+    stream_state::Stamp replacement;
+    file_io::DurableIdentity replacement_identity;
+    bool operator==(ReplotRestoredBinding const&) const = default;
+};
+inline constexpr uint64_t replot_restored_binding_bytes = 2048; // includes checksum
+inline std::string replot_restored_binding_text(ReplotRestoredBinding const& value)
+{
+    auto const& stamp = value.replacement;
+    require(replot_digest(value.review_digest) && replot_digest(value.job_id) && replot_digest(value.content_digest) &&
+        value.batch < farming_detail::maximum_files && stamp.inode && stamp.bytes && stamp.mtime_ns < 1000000000 &&
+        stamp.ctime_ns < 1000000000, "invalid restored migration file binding");
+    std::ostringstream out;
+    out << "ordinary-group-replot-restored-v1\n" << std::quoted(value.review_digest) << ' ' << std::quoted(value.job_id) << ' '
+        << value.batch << ' ' << std::quoted(value.content_digest) << '\n' << stamp.device << ' ' << stamp.inode << ' '
+        << stamp.bytes << ' ' << stamp.mtime << ' ' << stamp.ctime << ' ' << stamp.mtime_ns << ' ' << stamp.ctime_ns << '\n';
+    write_replot_native_identity(out, value.replacement_identity);
+    auto body = out.str(); require(body.size() + 65 <= replot_restored_binding_bytes, "restored migration file binding exceeds its allowance");
+    return body;
+}
+inline ReplotRestoredBinding parse_replot_restored_binding(std::string const& body)
+{
+    require(body.size() + 65 <= replot_restored_binding_bytes, "restored migration file binding exceeds its allowance");
+    std::istringstream in(body); std::string version; std::getline(in, version);
+    require(version == "ordinary-group-replot-restored-v1", "unsupported restored migration file binding");
+    ReplotRestoredBinding value; auto& stamp = value.replacement;
+    in >> std::quoted(value.review_digest) >> std::quoted(value.job_id) >> value.batch >> std::quoted(value.content_digest)
+        >> stamp.device >> stamp.inode >> stamp.bytes >> stamp.mtime >> stamp.ctime >> stamp.mtime_ns >> stamp.ctime_ns;
+    require(bool(in), "incomplete restored migration file binding");
+    value.replacement_identity = read_replot_native_identity(in);
+    require(replot_restored_binding_text(value) == body, "malformed restored migration file binding");
+    return value;
+}
+inline std::optional<ReplotRestoredBinding> load_replot_restored_binding(FarmingReplotDirectory const& directory,
+    std::string const& review_digest, std::string const& job_id, uint64_t batch, std::string const& content_digest,
+    std::optional<stream_state::Stamp>* record_stamp = nullptr)
+{
+    require(replot_digest(review_digest) && replot_digest(content_digest) && batch < farming_detail::maximum_files &&
+        directory.path == farming_replot_directory(directory.metadata, job_id), "restored migration binding requires its reviewed job, batch and content digest");
+    directory.check();
+    auto const name = "restored-" + std::to_string(batch); auto const path = directory.path / name;
+    if (record_stamp) record_stamp->reset();
+    if (!directory.pin || !farm_metadata_detail::present(path)) return {};
+    farm::inventory_detail::SourceHandle source(*directory.pin, name, false, true);
+    auto const info = farm::inventory_detail::stat(source.handle);
+    require(info.st_nlink == 1 && info.st_size > 65 && uint64_t(info.st_size) <= replot_restored_binding_bytes,
+        "restored migration binding must be a bounded, single-link private record");
+#ifdef _WIN32
+    pos2gpu::validate_private_file_handle(file_io::handle(source.handle.fd), false);
+#else
+    require(info.st_uid == ::geteuid() && !(info.st_mode & 0077), "restored migration binding must have owner-only permissions");
+#endif
+    auto const saved = read_farming_state(path, 16 * (replot_restored_binding_bytes + 1));
+    require(saved.stamp == stream_state::stamp(info) && farm::inventory_detail::stat(source.handle).st_nlink == 1,
+        "restored migration binding changed while loading");
+    directory.check();
+    auto value = parse_replot_restored_binding(saved.body);
+    require(value.review_digest == review_digest && value.job_id == job_id && value.batch == batch && value.content_digest == content_digest,
+        "restored migration binding differs from its original review, job, batch or verified content");
+    if (record_stamp) *record_stamp = saved.stamp;
+    return value;
+}
+// The migration writer holds its usual directory lock. Recheck the prior
+// occupant after flushing the new private file, before its atomic publication.
+inline void save_replot_restored_binding(FarmingReplotDirectory const& directory, ReplotRestoredBinding const& verified,
+    std::optional<ReplotRestoredBinding> const& previous)
+{
+    auto const body = replot_restored_binding_text(verified);
+    require(!previous || (previous->review_digest == verified.review_digest && previous->job_id == verified.job_id &&
+        previous->batch == verified.batch && previous->content_digest == verified.content_digest &&
+        previous->replacement.bytes == verified.replacement.bytes), "cannot transfer a restored migration binding to another assignment");
+    std::optional<stream_state::Stamp> prior_stamp, current_stamp;
+    auto current = [&](auto& stamp) { return load_replot_restored_binding(directory, verified.review_digest, verified.job_id,
+        verified.batch, verified.content_digest, &stamp); };
+    auto const prior = current(prior_stamp); require(bool(directory.pin), "missing private directory for restored migration binding");
+    if (prior == verified) { file_io::sync_directory(directory.path, "restored migration binding"); return; }
+    require(prior == previous, "restored migration binding changed before confirmation");
+    auto const path = directory.path / ("restored-" + std::to_string(verified.batch));
+    auto const checked = body + stream_state::digest(body) + '\n';
+    directory.metadata.admit_account_bytes(checked.size());
+    pos2gpu::PlotOutputTemp file(path, pos2gpu::OutputAccess::private_record);
+    require(std::fwrite(checked.data(), 1, checked.size(), file.file) == checked.size(), "cannot write restored migration binding");
+    file.sync_and_close();
+    require(current(current_stamp) == previous && current_stamp == prior_stamp, "restored migration binding changed before publication");
+    if (file_io::rename_file(file_io::native_path(file.path), path, previous.has_value()))
+        throw std::filesystem::filesystem_error("publish restored migration binding", path, {errno, std::generic_category()});
+    file.renamed = true;
+    file_io::sync_directory(directory.path, "restored migration binding");
+    directory.check();
+}
 inline std::string replot_receipt_text(ReplotReceipt const& receipt)
 {
     require(replot_digest(receipt.review_digest) && (receipt.lane_chain ? receipt.previous_digest.empty() || replot_digest(receipt.previous_digest) :
@@ -1220,15 +1374,18 @@ inline std::string replot_receipt_text(ReplotReceipt const& receipt)
         receipt.candidates <= replot_maximum_batch_sources && receipt.first_candidate <= farming_detail::maximum_files - receipt.candidates &&
         receipt.replacement.bytes && file_io::valid_durable_identity(receipt.replacement_identity) &&
         (!file_io::has_durable_identity(receipt.replacement_identity) || receipt.replacement.inode), "invalid replot receipt");
+    require(receipt.content_digest.empty() || (replot_digest(receipt.content_digest) && receipt.full_proof_validated.has_value()),
+        "invalid migration receipt content digest");
     auto const& stamp = receipt.replacement;
     std::ostringstream out;
     bool const durable = file_io::has_durable_identity(receipt.replacement_identity);
-    out << (receipt.lane_chain ? "ordinary-group-replot-receipt-v4\n" : receipt.full_proof_validated ? "ordinary-group-replot-receipt-v3\n" : durable ? "ordinary-group-replot-receipt-v2\n" : "ordinary-group-replot-receipt-v1\n") << std::quoted(receipt.review_digest) << ' '
+    out << (!receipt.content_digest.empty() ? "ordinary-group-replot-receipt-v5\n" : receipt.lane_chain ? "ordinary-group-replot-receipt-v4\n" : receipt.full_proof_validated ? "ordinary-group-replot-receipt-v3\n" : durable ? "ordinary-group-replot-receipt-v2\n" : "ordinary-group-replot-receipt-v1\n") << std::quoted(receipt.review_digest) << ' '
         << receipt.batch << ' ' << std::quoted(receipt.previous_digest) << ' ' << receipt.first_candidate << ' ' << receipt.candidates << '\n'
         << stamp.device << ' ' << stamp.inode << ' ' << stamp.bytes << ' ' << stamp.mtime << ' ' << stamp.ctime << ' '
         << stamp.mtime_ns << ' ' << stamp.ctime_ns << '\n';
     if (durable || receipt.full_proof_validated) write_replot_native_identity(out, receipt.replacement_identity);
     if (receipt.full_proof_validated) out << *receipt.full_proof_validated << '\n';
+    if (!receipt.content_digest.empty()) out << receipt.lane_chain << ' ' << std::quoted(receipt.content_digest) << '\n';
     return out.str();
 }
 inline ReplotReceipt parse_replot_receipt(std::string const& body)
@@ -1236,15 +1393,21 @@ inline ReplotReceipt parse_replot_receipt(std::string const& body)
     require(body.size() <= 4096, "replot receipt exceeds its bound");
     std::istringstream in(body); std::string version; std::getline(in, version);
     require(version == "ordinary-group-replot-receipt-v1" || version == "ordinary-group-replot-receipt-v2" ||
-        version == "ordinary-group-replot-receipt-v3" || version == "ordinary-group-replot-receipt-v4", "unsupported replot receipt version");
+        version == "ordinary-group-replot-receipt-v3" || version == "ordinary-group-replot-receipt-v4" || version == "ordinary-group-replot-receipt-v5", "unsupported replot receipt version");
     ReplotReceipt result; result.lane_chain = version == "ordinary-group-replot-receipt-v4"; auto& stamp = result.replacement;
     in >> std::quoted(result.review_digest) >> result.batch >> std::quoted(result.previous_digest) >> result.first_candidate >> result.candidates
         >> stamp.device >> stamp.inode >> stamp.bytes >> stamp.mtime >> stamp.ctime >> stamp.mtime_ns >> stamp.ctime_ns;
     require(in && stamp.mtime_ns < 1000000000 && stamp.ctime_ns < 1000000000, "invalid replot receipt stamp");
+    bool const content_bound = version == "ordinary-group-replot-receipt-v5";
     if (version != "ordinary-group-replot-receipt-v1")
-    { result.replacement_identity = read_replot_native_identity(in); require(version == "ordinary-group-replot-receipt-v3" || result.lane_chain || file_io::has_durable_identity(result.replacement_identity), "migration native receipt schema has no object evidence"); }
-    if (version == "ordinary-group-replot-receipt-v3" || result.lane_chain)
+    { result.replacement_identity = read_replot_native_identity(in); require(content_bound || version == "ordinary-group-replot-receipt-v3" || result.lane_chain || file_io::has_durable_identity(result.replacement_identity), "migration native receipt schema has no object evidence"); }
+    if (content_bound || version == "ordinary-group-replot-receipt-v3" || result.lane_chain)
     { unsigned proof = 0; in >> proof; require(in && proof <= 1, "invalid migration receipt full-proof evidence"); result.full_proof_validated = bool(proof); }
+    if (content_bound)
+    {
+        in >> result.lane_chain >> std::quoted(result.content_digest);
+        require(in && replot_digest(result.content_digest), "invalid migration receipt content digest");
+    }
     in >> std::ws; require(in.eof(), "unexpected replot receipt data");
     (void)replot_receipt_text(result); return result;
 }
@@ -1252,6 +1415,8 @@ inline void validate_replot_receipt(ReplotReview const& review, std::string cons
     uint64_t batch, std::string const& previous, ReplotReceipt const& receipt)
 {
     auto const& plan = review.batches.at(size_t(batch));
+    require(review.canonical_publications ? replot_digest(receipt.content_digest) : receipt.content_digest.empty(),
+        "migration receipt content verification differs from its review");
     require(!review.verification || receipt.full_proof_validated.has_value(),
         "explicit migration receipt lacks its completed verification evidence");
     require(!receipt.lane_chain && receipt.review_digest == review_digest && receipt.batch == batch && receipt.previous_digest == previous &&
@@ -1264,12 +1429,12 @@ inline void complete_replot_batch(ReplotReview const& review, ReplotReceipt cons
     validate_replot_progress(review, state);
     validate_replot_receipt(review, state.review_digest, state.batch, state.receipt_digest, receipt);
     require(state.ready && *state.ready == receipt.replacement && state.ready_identity == receipt.replacement_identity &&
-        state.full_proof_validated == receipt.full_proof_validated && replot_digest(receipt_digest) &&
+        state.full_proof_validated == receipt.full_proof_validated && state.content_digest == receipt.content_digest && replot_digest(receipt_digest) &&
         std::all_of(state.retirements.begin(), state.retirements.end(), [](auto const& value) { return value.state == ReplotRetirement::retired; }),
         "migration batch cannot complete before its replacement and retirements");
     state.retired_prefix += state.retirements.size(); ++state.batch; state.receipt_digest = receipt_digest;
     state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.retirements.clear();
-    state.full_proof_validated.reset();
+    state.full_proof_validated.reset(); state.content_digest.clear();
     state.verified_stage_identity = {}; state.published_identity = {}; state.ready_identity = {};
     if (state.batch < review.batches.size()) state.retirements.resize(size_t(review.batches[size_t(state.batch)].sources));
 }
@@ -1277,9 +1442,22 @@ inline void validate_replot_completion(ReplotReview const& review, ReplotJournal
     std::string const& previous, ReplotReceipt const& receipt)
 {
     auto const& plan = review.batches.at(size_t(batch));
+    require(review.canonical_publications ? replot_digest(receipt.content_digest) : receipt.content_digest.empty(),
+        "migration completion content verification differs from its review");
     require(receipt.lane_chain && receipt.review_digest == state.review_digest && receipt.batch == batch &&
         receipt.first_candidate == plan.first_source && receipt.candidates == plan.sources && receipt.previous_digest == previous &&
         receipt.full_proof_validated.has_value(), "migration destination completion differs from its immutable assignment or receipt chain");
+    if (review.canonical_publications)
+    {
+        auto check = [&](auto const& output)
+        {
+            require(!output.ready || (receipt.replacement == *output.ready && receipt.replacement_identity == output.ready_identity &&
+                receipt.full_proof_validated == output.full_proof_validated && receipt.content_digest == output.content_digest),
+                "migration destination completion differs from its verified replacement");
+        };
+        if (batch == state.batch) check(state);
+        for (auto const& output : state.queued) if (batch == output.batch) check(output);
+    }
 }
 inline void complete_replot_deferred_batch(ReplotReview const& review, ReplotReceipt const& completed, ReplotReceipt const& receipt,
     std::string const& receipt_digest, ReplotJournal& state)
@@ -1289,12 +1467,13 @@ inline void complete_replot_deferred_batch(ReplotReview const& review, ReplotRec
     require(replot_lane_completed(state, state.batch) && completed.lane_chain && completed.batch == state.batch &&
         completed.review_digest == state.review_digest && completed.first_candidate == receipt.first_candidate && completed.candidates == receipt.candidates &&
         completed.replacement == receipt.replacement && completed.replacement_identity == receipt.replacement_identity &&
-        completed.full_proof_validated == receipt.full_proof_validated && replot_digest(receipt_digest),
+        completed.full_proof_validated == receipt.full_proof_validated && completed.content_digest == receipt.content_digest &&
+        (!state.ready || state.content_digest == receipt.content_digest) && replot_digest(receipt_digest),
         "global migration receipt lacks its exact confirmed destination completion");
     require(state.ready || (!state.verified_stage && !state.published && std::all_of(state.retirements.begin(), state.retirements.end(),
         [](auto const& progress) { return progress.state == ReplotRetirement::active && !progress.predelete; })), "deferred completion contradicts active source retirement authority");
     state.retired_prefix += state.retirements.size(); ++state.batch; state.receipt_digest = receipt_digest;
-    state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.retirements.clear(); state.full_proof_validated.reset();
+    state.verified_stage.reset(); state.published.reset(); state.ready.reset(); state.retirements.clear(); state.full_proof_validated.reset(); state.content_digest.clear();
     state.verified_stage_identity = {}; state.published_identity = {}; state.ready_identity = {};
     if (state.batch < review.batches.size()) state.retirements.resize(size_t(review.batches[size_t(state.batch)].sources));
 }

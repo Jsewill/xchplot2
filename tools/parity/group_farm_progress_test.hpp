@@ -19,6 +19,12 @@ struct ProgressSpace
 inline thread_local ProgressSpace progress_space;
 #endif
 inline void check(bool value, char const* message) { require(value, message); }
+inline fs::path published_group(fs::path const& directory, grow_controller_test::Identity const& identity, uint64_t max_ram)
+{
+    auto const observed = GroupOutputIndex(directory, max_ram / 8).find(grow_controller_test::initial_identity(identity));
+    check(observed.has_value(), "expected a published group with the saved farming identity");
+    return observed->path;
+}
 template<class Function> inline void rejects(Function action, char const* message)
 {
     bool caught = false; try { action(); } catch (std::runtime_error const&) { caught = true; } check(caught, message);

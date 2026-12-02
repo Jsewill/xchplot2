@@ -301,10 +301,11 @@ public:
 };
 inline std::string run_worker(std::filesystem::path const& plot, uint64_t samples, Limits const& limits,
                               Worker worker = Worker::calibration, uint64_t proof_cpus = 0, uint64_t proof_solves = 1,
-                              std::function<bool(farm::SupervisedProcess const&)> const& observe = {})
+                              std::function<bool(farm::SupervisedProcess const&)> const& observe = {}, bool content_digest = false)
 {
     check(worker == Worker::calibration || worker == Worker::migration_proof || worker == Worker::migration_structure,
         "invalid bounded plot worker mode");
+    check(!content_digest || worker != Worker::calibration, "content verification requires a migration replacement");
     check(!proof_cpus || (worker != Worker::calibration && proof_cpus <= 1024), "invalid bounded proof CPU request");
     check(worker != Worker::migration_structure || (proof_cpus == 1 && samples == 1),
         "structural worker requires a single CPU and structural check");
@@ -397,6 +398,7 @@ inline std::string run_worker(std::filesystem::path const& plot, uint64_t sample
         L" --calibration-timeout-ms " + std::to_wstring(limits.timeout_ms) +
         (worker == Worker::migration_proof ? L" --replot-proof-worker --replot-proof-solves " + std::to_wstring(proof_solves) : L"") +
         (worker == Worker::migration_structure ? L" --replot-structure-worker" : L"") +
+        (content_digest ? L" --replot-content-digest" : L"") +
         (proof_cpus ? L" --replot-proof-cpus " + std::to_wstring(proof_cpus) : L"") + L" --json -- " + quote(absolute.wstring());
     STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdOutput = write.value; startup.StartupInfo.hStdError = write.value; startup.StartupInfo.hStdInput = input.value;
@@ -503,6 +505,7 @@ inline std::string run_worker(std::filesystem::path const& plot, uint64_t sample
     if (worker == Worker::migration_proof)
         arguments.insert(arguments.end(), {"--replot-proof-worker", "--replot-proof-solves", std::to_string(proof_solves)});
     if (worker == Worker::migration_structure) arguments.push_back("--replot-structure-worker");
+    if (content_digest) arguments.push_back("--replot-content-digest");
     if (proof_cpus) arguments.insert(arguments.end(), {"--replot-proof-cpus", std::to_string(proof_cpus)});
     arguments.insert(arguments.end(), {"--json", "--", absolute.string()});
     std::vector<char*> argv; for (auto& argument : arguments) argv.push_back(argument.data()); argv.push_back(nullptr);

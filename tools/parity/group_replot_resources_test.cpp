@@ -261,6 +261,100 @@ int main() try
             require(assess_replot_remaining(without_proof, bounded, inventory, structural, sealed, {{"legacy", 1}}, 0,
                 ReplotVerification{ReplotVerificationMode::sampled, 1, 0}).feasible,
                 "already completed sample was charged again in a stopped suffix");
+            structural.canonical_publications = structural.batch_publications = true;
+            auto large = structural;
+            large.batches.front().final_bound_bytes = 8ULL * 1024 * mib;
+            large.farm.directories.front().storage.read_bytes_per_second = 64 * mib;
+            auto windows = bounded; windows.adapter_timeout_us = 30000000; windows.verification_us = 0;
+            require(replot_verification_window(large, windows, 0, false, false) >= 8192ULL * 1000000,
+                "large structural content scan inherited the RPC timeout");
+            windows.verification_us = 60000000;
+            rejects([&] { replot_verification_window(large, windows, 0, false, false); },
+                "declared verifier deadline admitted an 8 GiB scan requiring at least 128 seconds");
+            windows.verification_us = 180000000;
+            require(replot_verification_window(large, windows, 0, false, false) == windows.verification_us,
+                "sequential hashing exceeded the explicit verifier watchdog");
+            auto bound = journal;
+            bound.canonical_publications = bound.queued_publications = bound.bound_retirements = true;
+            bound.unlink_protocol = ReplotUnlink::last_link;
+            bound.completed_lanes.resize(bound.farm.directories.size());
+            std::string const contents(65543, 'x');
+            auto const path = directory / "digest-stage";
+            std::ofstream(path, std::ios::binary) << contents;
+            inventory_detail::RootHandle root(directory);
+            inventory_detail::SourceHandle stage(root, "digest-stage");
+            auto const digest = replot_content_digest(stage.handle.fd, contents.size());
+            require(digest == stream_state::digest(contents), "sealed content digest omitted a block or final bytes");
+            rejects([&] { replot_content_digest(stage.handle.fd, contents.size(), [] { return true; }); },
+                "cancelled migration content scan completed");
+            rejects([&] { replot_content_digest(stage.handle.fd, contents.size() - 1); }, "migration content scan accepted an incorrect size");
+            rejects([&] { validate_replot_progress(structural, sealed); }, "content-identified review accepted an unbound legacy journal");
+            auto verified = next_replot_revision(bound, stream_state::digest(replot_journal_text(bound)), [&](auto& state)
+            { state.verified_stage = stamp; state.full_proof_validated = false; state.content_digest = digest; });
+            validate_replot_progress(structural, verified);
+            auto verified_body = replot_journal_text(verified);
+            require(verified_body.starts_with("ordinary-group-replot-journal-v10\n") &&
+                replot_journal_text(parse_replot_journal(verified_body, 64 * mib)) == verified_body, "verified stage lost its content digest after restart");
+            verified_body.erase(verified_body.rfind(digest), digest.size());
+            rejects([&] { parse_replot_journal(verified_body, 64 * mib); }, "verified stage accepted an empty content digest");
+            rejects([&] { next_replot_revision(verified, stream_state::digest(replot_journal_text(verified)), [&](auto& state)
+                { state.published = stamp; state.content_digest = std::string(64, 'a'); }); }, "publication substituted a different content digest");
+            rejects([&] { validate_replot_receipt(structural, sealed.review_digest, 0, {}, receipt); }, "content-identified review accepted a legacy receipt");
+            for (bool lane : {false, true})
+            {
+                receipt.content_digest = digest; receipt.lane_chain = lane;
+                auto const content = replot_receipt_text(receipt);
+                auto const parsed = parse_replot_receipt(content);
+                require(parsed.lane_chain == lane && parsed.content_digest == digest && replot_receipt_text(parsed) == content,
+                    "migration receipt lost its checked content or chain");
+            }
+            auto const destination = directory / "restored-bindings"; fs::create_directory(destination);
+            auto const origin = stream_state::digest(replot_review_text(structural));
+            auto const& job = bound.farm.job_id;
+            FarmingReplotDirectory records(destination, job, true);
+            auto restored = [&](char const* name) {
+                { std::ofstream file(destination / name, std::ios::binary); file << contents; }
+                inventory_detail::RootHandle parent(destination); inventory_detail::SourceHandle file(parent, name);
+                ReplotRestoredBinding value{origin, job, digest, 0, stream_state::stamp(inventory_detail::stat(file.handle))};
+                (void)file_io::capture_durable_identity(file.handle.fd, &value.replacement_identity);
+                require(replot_content_digest(file.handle.fd, value.replacement.bytes) == digest, "restored test file differs from its seal");
+                return value;
+            };
+            auto first = restored("first copy"), second = restored("second copy");
+            auto load = [&] { return load_replot_restored_binding(records, origin, job, 0, digest); };
+            auto const public_body = replot_restored_binding_text(first);
+            stream_state::atomic_save(destination / "restored-0", public_body + stream_state::digest(public_body) + '\n', false);
+            require(!load(), "a public lookalike granted restored-file authority");
+            save_replot_restored_binding(records, first, {}); auto previous = load();
+            require(previous == first, "could not read exact first restore binding");
+            auto const record_path = records.path / "restored-0"; auto const initial_stamp = stream_state::stamp(record_path);
+            save_replot_restored_binding(records, first, {});
+            require(stream_state::stamp(record_path) == initial_stamp, "retry rewrote its already confirmed binding");
+            save_replot_restored_binding(records, second, previous); save_replot_restored_binding(records, second, previous);
+            require(load() == second && first.replacement.inode != second.replacement.inode, "second restore did not replace the first file's identity");
+            rejects([&] { save_replot_restored_binding(records, first, previous); }, "stale observation replaced a later restore");
+            auto const other = stream_state::digest("unrelated assignment");
+            rejects([&] { load_replot_restored_binding(records, other, job, 0, digest); }, "restored file belonged to another review");
+            rejects([&] { load_replot_restored_binding(records, origin, other, 0, digest); }, "restored file belonged to another job");
+            rejects([&] { load_replot_restored_binding(records, origin, job, 0, other); }, "restored file changed its original content");
+            rejects([&] { load_replot_restored_binding(records, origin, job, 0, {}); }, "legacy receipt acquired restored-file authority");
+            auto const record_body = replot_restored_binding_text(second); auto const checked = record_body + stream_state::digest(record_body) + '\n';
+            stream_state::atomic_save(records.path / "restored-1", checked, false);
+            rejects([&] { load_replot_restored_binding(records, origin, job, 1, digest); }, "copied binding changed its assigned batch");
+            auto const alias = destination / "hard-linked-record"; std::error_code link_error;
+            fs::create_hard_link(record_path, alias, link_error);
+            if (!link_error) { rejects(load, "linked record granted restored-file authority"); fs::remove(alias); }
+#ifndef _WIN32
+            fs::permissions(record_path, fs::perms::group_read, fs::perm_options::add);
+            rejects(load, "non-private record granted restored-file authority");
+            fs::permissions(record_path, fs::perms::group_read, fs::perm_options::remove);
+#endif
+            stream_state::atomic_save(record_path, record_body + other + '\n');
+            rejects(load, "corrupt restore checksum granted file authority");
+            rejects([&] { save_replot_restored_binding(records, first, second); }, "corrupt restore was overwritten");
+            auto const malformed = record_body + "extra\n";
+            stream_state::atomic_save(record_path, malformed + stream_state::digest(malformed) + '\n');
+            rejects(load, "valid checksum admitted trailing restore data");
         }
         {
             auto queued_review = review; queued_review.verification = ReplotVerification{};

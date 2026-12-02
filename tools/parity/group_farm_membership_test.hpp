@@ -228,7 +228,8 @@ inline void connected_grant_exhaustion(fs::path const& parent, bool model_limit)
     {
         check(final.sealed_files == 1 && final.fill_stop == "farming-limit" && saved.body == body,
             "refused connected grant renewal published an infeasible policy or lost its completed output");
-        auto const output = member_group_path(root, 0, farming_identity(keys, completed, final, 0)); auto const stamp = stream_state::stamp(output);
+        auto const output = group_farm_progress_test::published_group(root, farming_identity(keys, completed, final, 0), args.max_ram);
+        auto const stamp = stream_state::stamp(output);
         check(run_farming(args) == 0 && stream_state::stamp(output) == stamp &&
             read_farming_state(metadata.path / "grow-farm.plan", args.max_ram).body == body,
             "a stopped model-limit resume changed its completed payload or retried the refused policy");
@@ -255,8 +256,8 @@ inline void prepared_expansion(fs::path const& parent)
     auto review_args = args; review_args.target = added; review_args.destinations = {right, left};
     review_args.plan_only = review_args.update = true;
     Keys keys(review_args); auto review_job = farming_arguments(review_args); auto reviewed = farming_run(review_args, &keys, review_job);
-    auto const left_path = reviewed->path(0, 0, reviewed->identity(keys, 0, 0));
-    auto const right_path = reviewed->path(1, 0, reviewed->identity(keys, 1, 0));
+    auto const left_path = group_farm_progress_test::published_group(left, reviewed->identity(keys, 0, 0), args.max_ram);
+    auto const right_path = group_farm_progress_test::published_group(right, reviewed->identity(keys, 1, 0), args.max_ram);
     auto const left_output = stream_state::stamp(left_path), right_output = stream_state::stamp(right_path);
     auto const state = reviewed->state; auto const body = farming_state_text(state); auto const digest = stream_state::digest(body);
     check(reviewed->feasible() && state.directories.size() == 3 && state.policy_revision == state.revision,
@@ -357,8 +358,8 @@ inline void offline_grant_return(fs::path const& parent, bool restart)
     try
     {
         start(); auto sequence = wait_for_stop(0);
-        auto const first_path = member_group_path(left, 0, farming_identity(keys, state, state.directories[0], 0));
-        auto const second_path = member_group_path(left, 1, farming_identity(keys, state, state.directories[0], 1));
+        auto const first_path = group_farm_progress_test::published_group(left, farming_identity(keys, state, state.directories[0], 0), args.max_ram);
+        auto const second_path = group_farm_progress_test::published_group(left, farming_identity(keys, state, state.directories[0], 1), args.max_ram);
         auto const first = stream_state::stamp(first_path), second = stream_state::stamp(second_path);
         check(read_farming_state(farming_metadata_path(left, "grow-farm.plan", false), args.max_ram).body == body &&
             read_farming_state(farming_metadata_path(offline, "grow-farm.plan", false), args.max_ram).body == body,

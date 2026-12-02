@@ -205,6 +205,7 @@ struct ReplacementExpectation
     std::string target_route, reader_version, reader_identity, network_version, farmer_version, solver_version;
     uint8_t k = 0, strength = 0, collection = 0;
     uint16_t members = 0;
+    bool restored = false;
 };
 struct ReplacementReadiness
 {
@@ -1000,8 +1001,8 @@ inline uint64_t reviewed_target(Session& session, HarvesterAdapterOptions const&
 }
 inline void require_publication(ReplacementExpectation const& expected, ReplacementPublication const& publication)
 {
-    require(publication.path == expected.path && publication.identity == expected.identity &&
-        inventory_detail::hex(publication.review_digest, 32) && (expected.path.extension() == ".gplot" || expected.path.extension() == ".plot2"),
+    require(!publication.path.empty() && publication.path == expected.path && publication.identity == expected.identity &&
+        inventory_detail::hex(publication.review_digest, 32),
         "replacement requires the private journal's immutable publication receipt");
 }
 inline long double service_time(Json const& object, char const* field, bool positive = false)
@@ -2021,7 +2022,7 @@ public:
 namespace adapter_detail
 {
 inline void observe_inventory(FarmInventory& inventory, HarvesterAdapterOptions const& options, Session& session,
-    std::string const& version, Json const& response, bool complete_registry)
+    std::string const& version, Json const& response, bool complete_registry, bool reviewed_sources = false)
 {
     inventory_detail::validate(inventory, options.limits);
     for (auto const* text : {&options.host, &options.harvester, &options.solver}) inventory_detail::bounded_text(*text);
@@ -2072,7 +2073,10 @@ inline void observe_inventory(FarmInventory& inventory, HarvesterAdapterOptions 
         auto const before_memory = inventory_detail::plot_memory(plot);
         auto const current = observe_inventory_file(inventory.roots[plot.root], plot.relative_path, session.remaining_limits());
         session.running();
-        inventory_detail::require(matches_inventory_identity(plot.identity, current.identity) && inventory_detail::integer(native, "file_size") == plot.identity.stamp.bytes &&
+        bool const matches = matches_inventory_identity(plot.identity, current.identity);
+        if (reviewed_sources && !matches)
+            replot_source_identity_changed(inventory.roots[plot.root], plot.relative_path, "native loaded plot differs from the observed file");
+        inventory_detail::require(matches && inventory_detail::integer(native, "file_size") == plot.identity.stamp.bytes &&
             inventory_detail::integer(native, "time_modified") == uint64_t(plot.identity.stamp.mtime), "native loaded plot differs from the observed file");
         auto const id = adapter_detail::hex_string(inventory_detail::required_field(native, "plot_id"), 32);
         inventory_detail::require(plot.plot_id.empty() || plot.plot_id == id, "native reader and public header disagree on plot identity");
@@ -2130,7 +2134,7 @@ inline void observe_inventory(FarmInventory& inventory, HarvesterAdapterOptions 
         inventory_detail::require(plot.reader_identity.empty() || (session.matches_reader_identity(plot.reader_identity) &&
             plot.reader_version == version && plot.reader == adapter_detail::name(options.kind)),
             "ordinary source reader/configuration implementation changed since review");
-        (void)recheck_inventory_source(inventory.roots.at(plot.root), plot, session.remaining_limits());
+        (void)recheck_inventory_source(inventory.roots.at(plot.root), plot, session.remaining_limits(), reviewed_sources);
         auto const before = inventory_detail::plot_memory(plot);
         plot.reader = adapter_detail::name(options.kind); plot.reader_version = version; plot.reader_identity = session.reader_identity();
         plot.harvester = options.harvester; plot.solver = options.solver; if (!options.host.empty()) plot.host = options.host;
@@ -2225,7 +2229,7 @@ public:
         auto response = session_.rpc(AdapterOperation::harvester_plots);
         adapter_detail::require_registry_scope(session_, response, inventory, options_, published, scope_);
         registry_identity_ = adapter_detail::registry_identity(response);
-        adapter_detail::observe_inventory(current_, options_, session_, version_, response, false); charge();
+        adapter_detail::observe_inventory(current_, options_, session_, version_, response, false, true); charge();
     }
     InventoryPlot check(InventoryRoot const& root, InventoryPlot const& reviewed)
     {
@@ -2239,7 +2243,9 @@ public:
             inventory_detail::require(reviewed.reader_identity.empty() || adapter_detail::matches_reviewed_reader(session_, options_, reviewed, version_),
                 "previously observed source reader/configuration changed since review");
             auto observed = observe_inventory_file(root, reviewed.relative_path, session_.remaining_limits());
-            inventory_detail::require(matches_inventory_identity(reviewed.identity, observed.identity) && observed.header_validated && observed.algorithm == reviewed.algorithm &&
+            if (!matches_inventory_identity(reviewed.identity, observed.identity))
+                replot_source_identity_changed(root, reviewed.relative_path, "unloaded ordinary source native object differs from review");
+            inventory_detail::require(observed.header_validated && observed.algorithm == reviewed.algorithm &&
                 observed.container == reviewed.container && observed.k == reviewed.k && observed.plot_id == reviewed.plot_id &&
                 observed.farmer_public_key == reviewed.farmer_public_key && observed.pool_public_key == reviewed.pool_public_key &&
                 observed.pool_contract_puzzle_hash == reviewed.pool_contract_puzzle_hash && observed.compression_level == reviewed.compression_level,
@@ -2256,19 +2262,21 @@ public:
                     reviewed.pool_public_key.empty() ? reviewed.pool_contract_puzzle_hash : reviewed.pool_public_key) == reviewed.plot_id &&
                 adapter_detail::matches_reviewed_reader(session_, options_, reviewed, version_),
                 "unloaded source lacks the exact previously reviewed reader metadata");
-            (void)recheck_inventory_source(root, reviewed, session_.remaining_limits());
+            (void)recheck_inventory_source(root, reviewed, session_.remaining_limits(), true);
             auto observed = reviewed;
             observed.reason = "exact reviewed native object is currently unloaded; public identity retained from the authorized review, old proof validity untested";
             return observed;
         }
+        if (!matches_inventory_identity(reviewed.identity, current.identity))
+            replot_source_identity_changed(root, reviewed.relative_path, "fresh authoritative source metadata differs from the reviewed native object");
         inventory_detail::require(current.reader_identity == session_.reader_identity() && current.reader_version == version_ &&
-            current.reader == adapter_detail::name(options_.kind) && matches_inventory_identity(reviewed.identity, current.identity) &&
+            current.reader == adapter_detail::name(options_.kind) &&
             current.plot_id == reviewed.plot_id && current.k == reviewed.k && current.algorithm == reviewed.algorithm &&
             (reviewed.plot_public_key.empty() || current.plot_public_key == reviewed.plot_public_key) && current.pool_public_key == reviewed.pool_public_key &&
             current.pool_contract_puzzle_hash == reviewed.pool_contract_puzzle_hash && current.compression_level == reviewed.compression_level &&
             current.native_identified && (reviewed.header_validated || current.status == "native-observed"),
             "fresh authoritative source metadata differs from the reviewed native object");
-        (void)recheck_inventory_source(root, reviewed, session_.remaining_limits()); return current;
+        (void)recheck_inventory_source(root, reviewed, session_.remaining_limits(), true); return current;
     }
     void finish()
     {
@@ -2703,10 +2711,17 @@ public:
                 "replacement file/header/public keys differ from the reviewed exact output");
             auto const at = loaded_.find(file_io::path_text(expected.path));
             auto const farmer_at = farmer_loaded_.find(file_io::path_text(expected.path));
+            if (at == loaded_.end() && expected.restored)
+                throw FarmServiceUnavailable("The harvester has not loaded the restored file at " + file_io::path_text(expected.path) +
+                    ". Check its plot directories and let it refresh. If the reader requires .gplot, give the file an unused .gplot name in the reviewed destination and resume fill");
             if (at == loaded_.end() && expected.path.extension() == ".plot2")
-                throw std::runtime_error("the harvester does not load this receipt-bound legacy .plot2: " +
-                    file_io::path_text(expected.path) + ". Preserve the original and its journal. Copy the group as a .gplot to a separate "
-                    "configured plot directory, verify the copy and its harvester/farmer registration, then review remaining sources for a different destination");
+                throw std::runtime_error("the harvester has not loaded " + file_io::path_text(expected.path) +
+                    ". A current migration can follow the verified original after you give it an unused .gplot name in this destination and refresh the harvester. "
+                    "For a receipt-bound legacy .plot2, preserve the original and journal. Verify a .gplot copy in a separate reader directory and review the remaining sources");
+            if (at == loaded_.end() && expected.path.extension() != ".gplot")
+                throw std::runtime_error("the harvester has not loaded " + file_io::path_text(expected.path) +
+                    ". Check its plot directories and supported extensions. For a current migration, give the verified file an unused .gplot name "
+                    "in the same destination and refresh the harvester before resuming");
             require_service_available(at != loaded_.end(), "exact replacement is not loaded by the configured harvester");
             require_service_available(farmer_at != farmer_loaded_.end(), "exact replacement has not reached the connected farmer's completed plot synchronization");
             for (auto const* record : {at->second.plot, farmer_at->second})

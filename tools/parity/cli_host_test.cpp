@@ -152,6 +152,11 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
             break;
         }
         put(path, "stub plot");
+        if (opts.on_plot_visible) {
+            PublishedPlotFile file;
+            assert(group_grow::file_io::inspect_link(path, &file.info, group_grow::file_io::FileUse::ordinary) == 0);
+            opts.on_plot_visible(entry, std::move(file));
+        }
         ++result.plots_written;
         if (opts.on_plot_ready) opts.on_plot_ready(entry);
         worker.completion_seconds.push_back(worker.completion_seconds.size() + 1);
@@ -169,6 +174,8 @@ std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed, 
 { auto result = seed; for (size_t i = 0; i < owner.size(); ++i) result[i % result.size()] ^= uint8_t(owner[i]); return result; }
 int run_group(GroupOptions const& options)
 { ++group_calls; last_group_options = options; return 0; }
+void install_farm_output_checks() {}
+void locate_saved_plot_outputs(std::vector<BatchEntry>&, BatchOptions const&) {}
 void check_group_output_directory(std::filesystem::path const& directory)
 { checked_group_directories.push_back(directory); }
 void check_group_output_path(std::filesystem::path const& path)

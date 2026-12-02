@@ -442,7 +442,7 @@ size_t write_plot_file_parallel(
     check_gpu_output();
     if (check_cancelled) check_cancelled();
     namespace io = group_grow::file_io;
-    auto directory_lock = group_grow::lock_unmanaged_group_output(io::native_path(filename));
+    auto directory_lock = group_grow::lock_unmanaged_group_output(io::native_path(filename), &entry);
 #ifndef _WIN32
     auto parent = io::native_path(filename).parent_path();
     if (parent.empty()) parent = ".";
@@ -540,8 +540,10 @@ size_t write_plot_file_parallel(
         throw std::runtime_error("Failed to buffer " + temporary.path);
     size_t bytes_written = 0;
     auto write = [&](void const* data, size_t bytes) {
-        if (bytes && std::fwrite(data, 1, bytes, temporary.file) != bytes)
-            throw std::runtime_error("Failed to write " + temporary.path);
+        if (bytes && std::fwrite(data, 1, bytes, temporary.file) != bytes) {
+            int const error = errno;
+            throw std::system_error(error ? error : EIO, std::generic_category(), "write " + temporary.path);
+        }
         bytes_written += bytes;
     };
     uint8_t const strength = uint8_t(entry.strength);
@@ -596,7 +598,7 @@ size_t write_plot_file_parallel(
     // processes use the native file lock, including across final -> .partial.
     using group_grow::farm_metadata_detail::require;
     auto const use = io::FileUse::ordinary;
-    group_grow::require_unmanaged_group_output(io::native_path(filename));
+    group_grow::require_unmanaged_group_output(io::native_path(filename), &entry);
     static std::mutex publish_mutex;
     std::unique_lock publish_lock(publish_mutex);
     io::Stat held{}, current{};

@@ -109,7 +109,10 @@ def metrics(result):
 
 
 def outputs(directory):
-    return sorted(directory.glob("grow-group-*.gplot"))
+    def membership(path):
+        group, _, _, count, collection, _ = header(path)
+        return -count, collection, group
+    return sorted(directory.glob("*.gplot"), key=membership)
 
 
 def farming_record(directory, name="grow-farm.plan"):
@@ -285,11 +288,12 @@ def memberships(directories, forecast, expected=None, historical=False):
     for lane, directory in enumerate(directories):
         files = outputs(directory)
         lane_counts = []
-        for ordinal, path in enumerate(files):
+        for path in files:
             group, _, _, count, meta, _ = header(path)
             first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, meta))).hexdigest()
-            assert path.name == f"grow-group-{ordinal:020d}-p{first}.gplot" or (
-                historical and path.name == f"grow-group-{ordinal:020d}.gplot"), path
+            cni = rf"gplot-{group}-s02-m{meta:03d}-x{count:05d}-\d{{4}}-\d{{2}}-\d{{2}}-\d{{2}}-\d{{2}}\.gplot"
+            legacy = rf"grow-group-\d{{20}}(?:-p{first})?\.gplot"
+            assert re.fullmatch(cni, path.name) or (historical and re.fullmatch(legacy, path.name)), path
             assert count <= forecast["destinations"][lane]["group_members"], (path, count, forecast)
             for member in range(count):
                 identity = (group, meta, member)
@@ -702,6 +706,16 @@ def check(args, root):
     assert sum(counts[0]) == 3 and farming_record(single[0], "grow-farm.plan").is_file()
     assert farming_record(single[0], "grow-farm.plan").stat().st_mode & 0o777 == 0o600
     assert SEED in farming_record(single[0], "grow-farm.plan").read_text()
+    nested = single[0] / "reader subdirectory"
+    nested.mkdir()
+    try:
+        for directory in (single[0], nested):
+            before = snapshot(single)
+            refused = run([args.grow, directory, "--seed", OTHER_SEED, "--farmer-pk", FARMER, "--pool-ph", POOL,
+                           *construction, "--group-members", 1, "--max-total-members", 1], code=1)
+            assert "saved farming job" in refused.stderr and snapshot(single) == before
+    finally:
+        nested.rmdir()
 
     automatic = directories("automatic-multiple", 2)
     automatic_result = run([args.grow, *options(automatic), *keys, *construction,
@@ -718,7 +732,8 @@ def check(args, root):
     assert not any(value.get("farming_plan") for value in reports(old))
     assert [header(path)[3] for path in outputs(legacy[0])] == [2, 1]
     assert not farming_record(legacy[0], "grow-farm.plan").exists()
-    assert not (legacy[0] / "grow-farm.plan").exists() and not (legacy[0] / ".xchplot2").exists()
+    assert not (legacy[0] / "grow-farm.plan").exists()
+    assert farming_record(legacy[0], "grow-rollover.extent").is_file()
     explicit_file = root / "explicit.gplot"
     file_result = run([args.grow, explicit_file, *keys, *construction, "--max-members", 1])
     assert not any(value.get("farming_plan") for value in reports(file_result))
