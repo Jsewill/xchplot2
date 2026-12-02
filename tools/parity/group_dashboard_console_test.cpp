@@ -193,18 +193,24 @@ void foreground(bool private_console)
         check(dashboard.keys(), "worker Activity key was not consumed");
         dashboard.draw(frame);
         check(console.take().find("Accepted 2 members") != std::string::npos, "worker Activity did not show its event");
+        keys(input, L"/members\r");
+        check(dashboard.keys(), "worker Activity filter keys were not consumed");
+        dashboard.draw(frame);
+        check(console.take().find("1 match") != std::string::npos, "filter did not count its matching event");
         keys(input, L"\r");
         check(dashboard.keys(), "worker Activity detail key was not consumed");
         dashboard.draw(frame);
         check(console.take().find("Row details") != std::string::npos, "worker Activity detail did not open");
         auto& events = frame.rows[group_grow::DashboardFrame::stages];
-        events.insert(events.begin(), {"New worker event", "Subsequent delivery"});
+        events.insert(events.begin(), {"New worker event", "Subsequent delivery of 2 members"});
         dashboard.draw(frame);
         check(console.take().empty(), "a new worker event replaced the open event details");
         keys(input, L"\r");
         check(dashboard.keys(), "worker Activity return key was not consumed");
         dashboard.draw(frame);
-        check(console.take().find("New worker event") != std::string::npos, "closing details did not restore live Activity");
+        auto const live = console.take();
+        check(live.find("New worker event") != std::string::npos && live.find("2 matches") != std::string::npos,
+            "closing details did not restore the live activity list and match count");
     }
     check(console.take().find("\033[?25h\033[?1049l") != std::string::npos && restored(),
         "dashboard destruction did not restore cursor, screen and console modes");

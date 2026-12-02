@@ -1900,7 +1900,8 @@ class DashboardTerminal
             }
             if (filtering_ || !query.empty())
             {
-                std::string const matches = std::to_string(items.size()) + (items.size() == 1 ? " match" : " matches");
+                auto const matches = details_ ? std::string{} :
+                    std::to_string(items.size()) + (items.size() == 1 ? " match" : " matches");
                 section("Filter  " + query + (filtering_ ? "_" : ""), matches);
             }
             row_ = items.empty() ? 0 : std::min(row_, items.size() - 1);
