@@ -1806,7 +1806,7 @@ void owner_dashboard_feed()
     auto const& decisions = after.rows[DashboardFrame::decisions];
     require(std::any_of(decisions.begin(), decisions.end(), [](auto const& row)
         { return row.value == "Published" && row.detail.starts_with("Group 2   ") &&
-            row.detail.find("s from grant to publication") < row.detail.find("forecast") && row.detail.ends_with("   /farm/a/middle"); }) &&
+            row.detail.find("s from grant to publication   forecast 1.00 s") != row.detail.npos && row.detail.ends_with("   /farm/a/middle"); }) &&
         std::none_of(decisions.begin(), decisions.end(), [&](auto const& row)
         { return row.value.starts_with("Active grant") || row.value.starts_with("Waiting for admission") ||
             (row.value == "Published" && (row.detail.ends_with(next) || row.detail.ends_with(middle))); }),
