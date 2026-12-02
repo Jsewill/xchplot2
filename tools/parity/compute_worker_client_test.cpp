@@ -1195,6 +1195,7 @@ void independent_receivers()
     }
     catch (pool::UnsupportedResources const&) { repartition = true; }
     require(repartition, "a joint batch that only fits after splitting waited for its deadline");
+    require(!client.stats().failed_tasks, "a queued batch split before assignment counted as a failed worker task");
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(18);
     auto worker = std::async(std::launch::async, [&]
     {
