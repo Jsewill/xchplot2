@@ -99,6 +99,15 @@ inline fs::path resolved_path(fs::path const& path)
     return fs::weakly_canonical(normalized_absolute(path));
 #endif
 }
+inline fs::path canonical_path(fs::path const& path)
+{
+    auto canonical = fs::canonical(path);
+#ifdef _WIN32
+    return pos2gpu::windows_folder_volume_path(canonical);
+#else
+    return canonical;
+#endif
+}
 #ifdef _WIN32
 inline fs::path native_path(wchar_t const* path) { return fs::path(path); }
 using Offset = int64_t;

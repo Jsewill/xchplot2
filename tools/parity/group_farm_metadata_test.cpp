@@ -531,6 +531,19 @@ int main() try
     }
     require_unmanaged_group_output(fresh / ".xchplot2-other");
 #ifdef _WIN32
+    if (::GetDriveTypeW(fresh.root_path().c_str()) == DRIVE_FIXED)
+    {
+        farm::inventory_detail::RootHandle named(fresh);
+        std::wstring volume_path(32768, L'\0');
+        auto const size = ::GetFinalPathNameByHandleW(file_io::handle(named.handle.fd), volume_path.data(), DWORD(volume_path.size()), VOLUME_NAME_GUID);
+        check(size && size < volume_path.size(), "cannot identify the fixture by its native volume path");
+        volume_path.resize(size);
+        auto const canonical = file_io::resolved_path(fs::path(volume_path));
+        farm::inventory_detail::RootHandle pinned(canonical);
+        check(pos2gpu::windows_volume_root_length(canonical.native()) &&
+            file_io::same_file(farm::inventory_detail::stat(named.handle), farm::inventory_detail::stat(pinned.handle)),
+            "native volume path did not pin the same farming directory");
+    }
     check(farming_metadata_namespace(fresh / ".XCHPLOT2" / "nested"), "reserved namespace ignored Windows case equivalence");
     rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2. "); }, "standalone filename ignored Windows name equivalence");
     rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2-WORK. " / "plot"); },

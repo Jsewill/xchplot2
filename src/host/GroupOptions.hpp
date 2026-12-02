@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
@@ -112,7 +113,13 @@ struct GroupOptions : GroupComputeOptions
     std::vector<std::filesystem::path> calibration_plots;
     uint64_t calibration_samples = 16, calibration_timeout_ms = 30000, calibration_memory_bytes = 512 * 1024 * 1024;
     std::vector<std::filesystem::path> destinations, temporary, mounts_under;
+    std::vector<size_t> positional_destination_indices;
+    std::vector<std::filesystem::path> positional_mount_roots;
+    std::map<std::filesystem::path, std::string> implicit_mount_destinations;
+    bool directory_only = false;
     std::vector<std::pair<std::filesystem::path, uint64_t>> full_destinations;
+    std::map<std::filesystem::path, std::string> skipped_destinations;
+    std::set<std::filesystem::path> skipped_farm_config_paths;
     std::vector<std::pair<std::filesystem::path, std::filesystem::path>> relocations;
     std::optional<std::string> group, memo;
     std::optional<std::string> farmer, pool_pk, pool_ph, pool_address, seed;

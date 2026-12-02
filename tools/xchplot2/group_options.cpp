@@ -404,7 +404,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     bool status_timeout_set = false;
     auto path = [](std::string const& value)
     { return group_grow::file_io::absolute_path(group_grow::file_io::native_path(value)); };
-    auto destination = [&](std::string const& value)
+    auto destination = [&](std::string const& value, bool positional = true)
     {
         require(!value.empty(), "empty destination path");
         // Retain the existing `--replot INVENTORY` spelling. New jobs can
@@ -414,6 +414,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             require(result.replot_inventory.empty(), "supply only one replot inventory");
             result.replot_inventory = path(value); return;
         }
+        if (positional && (command == "plan" || command == "fill"))
+            result.positional_destination_indices.push_back(result.target.empty() ? 0 : result.destinations.size() + 1);
         if (result.target.empty()) result.target = path(value);
         else
         {
@@ -483,6 +485,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--help" && command.empty()) { reference_help(); std::exit(0); }
         if (key == "--resume" || key == "-r") { result.resume = result.resume_set = true; continue; }
         if (key == "--plan-only") { result.plan_only = true; continue; }
+        if (key == "--directory-only" || key == "--no-directory-only")
+        { result.directory_only = key == "--directory-only"; continue; }
         if (key == "--replot" || key == "--no-replot") continue;
         if (key == "--discover-farm" || key == "--no-discover-farm")
         { result.discover_farm = key == "--discover-farm"; result.discover_farm_set = true; continue; }
@@ -641,7 +645,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                     if (!nul && !line.empty() && line.back() == '\r') line.pop_back();
                     if (line.empty()) continue;
                     require(line.find('\0') == line.npos, "NUL in a line-delimited destination list; use --paths0-from");
-                    destination(line); ++count;
+                    destination(line, false); ++count;
                 }
                 require(input.eof() && !input.bad(), "cannot read destination list: " + value);
                 require(count, "destination list is empty: " + value);
@@ -772,6 +776,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             "cannot determine an available RAM budget; retry when memory is available or set --max-host-ram");
     }
     bool const farm_command = command == "fill" || command == "plan";
+    require(!result.directory_only || farm_command, "--directory-only applies to plan or fill destinations");
     require(!result.tui || result.replot_status || command == "plan" || command == "fill" || command == "grow" || command == "plot",
         "--tui is available for planning, plotting or status");
     require(!result.tui || progress != 0, "choose --tui or --no-progress");
