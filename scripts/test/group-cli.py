@@ -1794,6 +1794,18 @@ def check_farm_returning_drives(run, command, verify, root):
     original_stamp = relocated.stat().st_mtime_ns
     run("batch", explicit, "--resume", *cpu)
     assert not output.exists() and relocated.stat().st_mtime_ns == original_stamp and digest(relocated) == ordinary_expected
+    old_contents = b"unrelated contents at the original locator\n"
+    output.write_bytes(old_contents)
+    occupied = output.stat()
+    run("batch", explicit, "--resume", *cpu)
+    duplicate = ordinary_child / "second completed copy"
+    shutil.copyfile(relocated, duplicate)
+    refused = run("batch", explicit, "--resume", *cpu, code=2)
+    assert "multiple public groups" in refused.stderr and str(duplicate) in refused.stderr and str(relocated) in refused.stderr
+    assert output.read_bytes() == old_contents and (output.stat().st_ino, output.stat().st_mtime_ns) == (occupied.st_ino, occupied.st_mtime_ns)
+    assert digest(duplicate) == digest(relocated) == ordinary_expected and relocated.stat().st_mtime_ns == original_stamp
+    duplicate.unlink()
+    output.unlink()
     # A fresh handwritten job still writes the exact pathname it requests.
     run("batch", explicit, *cpu)
     assert digest(output) == digest(relocated) == ordinary_expected

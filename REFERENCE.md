@@ -237,10 +237,11 @@ growing the same path. Resume checks the header identity, memo, chunk index,
 and file bounds. For a saved `plot` job it also derives each group ID from
 the private memo. If a memo has changed, restore the original job manifest
 before resuming. A damaged payload or index can be regenerated when the
-single-member header and memo still identify the requested plot. If the
-destination contains another file or its identity cannot be read, xchplot2
-reports the conflict and preserves the file. Move it aside or choose a new
-output name before retrying.
+single-member header and memo still identify the requested plot. Resume can
+use a verified, uniquely assigned group at its new location even when another
+file occupies the previous path. When the requested group needs to be
+written and another file occupies its path, xchplot2 preserves that file
+and reports the conflict. Move it aside or choose an unused output name.
 If `grow` has extended a completed group, `plot --resume` and `batch --resume`
 preserve its members and can still reconstruct missing files in the same job.
 Grouped construction normally appends `.partial` to a `.gplot` or `.plot2`
