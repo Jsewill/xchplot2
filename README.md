@@ -27,60 +27,60 @@ starting with version 0.15.0.
 
 ## Quick start
 
-Install a [binary archive](INSTALL.md#binary-archives), use a
-[container](INSTALL.md#container), or [build from source](#build).
+Install xchplot2 on each machine from a [binary archive](INSTALL.md#binary-archives),
+use a [container](INSTALL.md#container), or [build from source](#build).
 
-### Fill plot drives
+### Fill drives with one remote worker
 
-For one existing destination directory, preview the layout with `plan`.
-To start filling it, set `FARMER_PK` to your farmer public key in hex and
-`POOL_ADDRESS` to your Chia pool contract address (`xch1…` or `txch1…`).
+Use two machines on the same LAN. The machine with the plot drives runs the
+job and writes the files. It can plot locally while the worker generates
+additional plot members and sends them back over the network.
 
-```bash
-xchplot2 plan /mnt/plots
-xchplot2 fill /mnt/plots -f "$FARMER_PK" -c "$POOL_ADDRESS"
-```
-
-`plan` is read-only and needs no keys. `fill` chooses how many plot members
-to put in each file and uses available space within the farming limits.
-Repeat `xchplot2 fill /mnt/plots` to continue the saved job with its keys.
-If a completed group was deleted from that destination, the same command
-can rebuild it from the saved job.
-
-For a new job, a directory with no mounted drives underneath is one
-destination. If your drives are mounted under `/mnt/farm`, pass that parent
-to see the eligible drives and write directly to their mount directories.
-Use `--directory-only` to plot directly in a parent that contains mounted
-drives. To use a `plots` subdirectory on each drive, pass those directories.
+**1. On the machine with the drives**, replace `/mnt/farm` with the directory
+containing your mounted plot drives. For `FARMER_KEY`, use the farmer public
+key in hex from `chia keys show`. For `POOL_ADDRESS`, use the pool contract
+address for plotting from `chia plotnft show` on your Chia wallet machine.
+[Finding your plotting keys](https://docs.chia.net/reference-client/plotting/plotting-how-to/)
 
 ```bash
-xchplot2 plan /mnt/farm
-xchplot2 fill /mnt/farm -f "$FARMER_PK" -c "$POOL_ADDRESS"
+xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
 ```
 
-### Let another machine help
-
-Start either `fill` command above on the plotting host. On a new machine,
-an ordinary fill uses the available local CPU and GPU resources and, when
-its memory budget allows, creates a compute pool and advertises it on
-the LAN while plotting. On each machine you want to lend to that fill, run
+**2. On the worker**, run this command while the fill is running.
 
 ```bash
 xchplot2 compute join
 ```
 
-On first use, the worker picks the sole eligible pool or prompts you in the
-terminal to choose among several. Leave it open to lend CPU or GPU capacity.
-The plotting host keeps the keys and writes the files. The broker stops
-when the job ends, and the saved enrollment lets workers recognize the
-same pool on later fills.
+On a fresh installation, `fill` starts and advertises a compute pool when it
+has enough RAM. A new worker joins the only eligible pool it finds, or asks
+you to choose if there are several. Leave the worker command running. Press
+Ctrl-C on the worker when you want to stop lending.
+
+**See it working.** On the plotting machine, press `3` for **Workers**.
+Look for the worker’s name and its first delivered member. If the worker
+cannot discover the pool, select the pool in **Workers** and press `a` for
+the join command with its network address. [Network and firewall setup](REFERENCE.md#networks-and-dedicated-brokers)
+
+### Preview the drives or resume later
+
+Run `xchplot2 plan /mnt/farm` to see the selected drives before writing
+anything. A new fill uses eligible mounted drives beneath the supplied
+directory. If there are no mounts beneath it, the directory itself is the
+destination. Use `--directory-only` to target the parent itself, or pass
+specific directories to write into a subdirectory on each drive.
+
+`fill` chooses how many plot members to put in each file and uses the space
+available within the farming limits. To continue a saved job, run
+`xchplot2 fill` with any member destination, for example
+`xchplot2 fill /mnt/farm/disk1`. It restores the saved keys and can rebuild
+a completed group that was deleted. [Fill recovery](#continue-a-stopped-or-interrupted-fill)
 
 By default, any machine that can reach the broker can enroll automatically.
-To require approval from the first join, run `xchplot2 compute create
---no-start --broker-policy approve` on the plotting host before its first
-fill. Add `--compute off` to a fill to keep that job local. See
-[shared compute](#shared-compute) for background workers, pool selection
-and direct connections.
+To require approval, run `xchplot2 compute create --no-start --broker-policy approve`
+on the plotting machine before its first fill. The automatic broker stops when
+the job ends. Workers keep their enrollment for the next fill. Add `--compute off`
+to a fill to keep it local. [Shared compute and background workers](#shared-compute)
 
 ## Hardware compatibility
 
@@ -244,7 +244,7 @@ see the [network guide](REFERENCE.md#networks-and-dedicated-brokers).
 To make ten individual k28 files in a directory, run
 
 ```bash
-xchplot2 plot -k 28 -n 10 -f "$FARMER_PK" -c "$POOL_ADDRESS" -o /mnt/plots
+xchplot2 plot -k 28 -n 10 -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots
 ```
 
 Ordinary `plot` without shared compute uses one GPU by default.
