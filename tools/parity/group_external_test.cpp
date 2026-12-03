@@ -3237,6 +3237,9 @@ try
         struct statfs filesystem{};
         if (!::statfs("/dev/shm", &filesystem) && ram_backed_filesystem(uint64_t(filesystem.f_type)))
         {
+            std::vector<fs::path> roots{root};
+            add_destination_temporary(roots, "on", "/dev/shm", storage_device("/dev/shm"));
+            require(roots == std::vector<fs::path>{root}, "RAM-backed output was added to the disk scratch offer");
             auto ram = ext; ram.scratch = {{"/dev/shm", 16ull * 1024 * 1024}}; bool rejected = false;
             try { ExternalEngine engine((root / "ram").string(), config(), ram, false, initial_identity()); }
             catch (std::exception const&) { rejected = true; }
