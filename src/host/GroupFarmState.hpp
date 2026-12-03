@@ -574,7 +574,10 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
     }
     std::ostringstream out;
     out << std::setprecision(std::numeric_limits<long double>::max_digits10);
-    out << "ordinary-group-farming-v" << state.version << '\n' << std::quoted(state.producer_build) << '\n'
+    bool const opening = std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return d.layout.opening_members; });
+    require(!opening || (state.version == 6 && state.fixed_extent && !state.capacity_fill && !state.config.group_members_override),
+        "a smaller first group requires an automatic, fixed migration assignment");
+    out << "ordinary-group-farming-v" << state.version << (opening ? "-opening" : "") << '\n' << std::quoted(state.producer_build) << '\n'
         << std::quoted(farming_state_model(state)) << '\n';
     if (state.version >= 6) out << std::quoted(farming_state_keys(state)) << ' '
         << std::numeric_limits<long double>::radix << ' ' << std::numeric_limits<long double>::digits << ' '
@@ -625,7 +628,9 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
             << d.identity_epoch << ' ' << p.schedule << '\n'
             << p.total_members << ' ' << p.files << ' ' << p.families << ' ' << p.group_bytes << ' '
             << p.group_members << ' ' << p.collection_slots << ' ' << unsigned(p.collection_bits) << ' '
-            << unsigned(p.collection_base) << ' ' << p.fixed_members << ' ' << p.resource_rank << ' ' << p.resource_lanes << '\n';
+            << unsigned(p.collection_base) << ' ' << p.fixed_members << ' ' << p.resource_rank << ' ' << p.resource_lanes;
+        if (opening) out << ' ' << p.opening_members;
+        out << '\n';
         if (state.version >= 5) farming_storage_write(out, d.storage, farming_storage_overrides(d.storage, defaults));
         else out << d.storage.known_device << ' ' << d.storage.nonrotating << ' ' << d.storage.read_bytes_per_second << ' '
             << d.storage.read_latency_seconds << ' ' << d.storage.read_concurrency << '\n'
@@ -741,13 +746,14 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     std::istringstream in(body);
     std::string version, build, model;
     std::getline(in, version); in >> std::quoted(build);
+    bool const opening = version == "ordinary-group-farming-v6-opening";
     require(version == "ordinary-group-farming-v3" || version == "ordinary-group-farming-v4" ||
         version == "ordinary-group-farming-v5" || version == "ordinary-group-farming-v6" || version == "ordinary-group-farming-v7" ||
-        version == "ordinary-group-farming-v8" || version == "ordinary-group-farming-v9" || version == "ordinary-group-farming-v10",
+        version == "ordinary-group-farming-v8" || version == "ordinary-group-farming-v9" || version == "ordinary-group-farming-v10" || opening,
         "unsupported saved farming plan version");
     FarmingState state;
     state.version = version == "ordinary-group-farming-v3" ? 3 : version == "ordinary-group-farming-v4" ? 4 :
-        version == "ordinary-group-farming-v5" ? 5 : version == "ordinary-group-farming-v6" ? 6 :
+        version == "ordinary-group-farming-v5" ? 5 : version == "ordinary-group-farming-v6" || opening ? 6 :
         version == "ordinary-group-farming-v7" ? 7 : version == "ordinary-group-farming-v8" ? 8 :
         version == "ordinary-group-farming-v9" ? 9 : 10;
     require(!build.empty() && build.size() <= 128, "invalid saved farming producer build");
@@ -872,6 +878,15 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
         in >> std::quoted(d.directory) >> std::quoted(d.filesystem) >> d.capacity_bytes >> d.resource >>
             std::quoted(d.directory_identity) >> d.identity_resources >> d.identity_resource >> d.identity_epoch >> p.schedule >>
             p.total_members >> p.files >> p.families >> p.group_bytes >> members >> slots >> bits >> collection >> p.fixed_members >> rank >> lanes;
+        if (opening)
+        {
+            unsigned first = 0; in >> first;
+            require(in && state.fixed_extent && !state.capacity_fill && !state.config.group_members_override && !p.fixed_members &&
+                (!first || (first < members && p.files > 1 && p.files <= farming_detail::maximum_files &&
+                 p.total_members >= first && p.total_members - first >= p.files - 1 &&
+                 farming_detail::ceiling(p.total_members - first, p.files - 1) == members)), "invalid saved first migration group");
+            p.opening_members = uint16_t(first);
+        }
         if (state.version >= 5) d.storage = farming_storage_read(in, defaults);
         else in >> d.storage.known_device >> d.storage.nonrotating >>
             d.storage.read_bytes_per_second >> d.storage.read_latency_seconds >> d.storage.read_concurrency >>
@@ -999,6 +1014,8 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
         }
         state.estimate.destinations.push_back(p);
     }
+    require(!opening || std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return d.layout.opening_members; }),
+        "saved first-group layout omitted its first assignment");
     in >> std::ws; require(in.eof(), "unexpected saved farming plan data");
     return state;
 }

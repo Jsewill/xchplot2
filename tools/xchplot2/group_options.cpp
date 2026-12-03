@@ -420,7 +420,9 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         else
         {
             require(command != "grow" && command != "plot", "unexpected destination " + value);
-            require(result.destinations.size() < 1023, "too many destinations");
+            if (result.destinations.size() >= 1023)
+                throw std::runtime_error("too many destinations. Positional paths and path lists together accept up to 1024 entries. "
+                    "Check for repeated paths. The first extra entry is " + value);
             result.destinations.push_back(path(value));
         }
     };
@@ -785,7 +787,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require((!result.status_watch && !result.status_inspect) || result.replot_status, "--watch and --inspect require status");
     require(!result.status_live || result.replot_status, "--live requires status");
     require(!status_timeout_set || (result.replot_status && result.status_live), "--timeout-ms requires status --live");
-    require(result.status_timeout_ms >= 100 && result.status_timeout_ms <= 60000, "status timeout must be in 100..60000 ms");
+    require(result.status_timeout_ms >= 100 && result.status_timeout_ms <= 3600000, "status timeout must be in 100..3600000 ms");
     require(result.farming_resource_settings.empty() || (farm_command && (result.inventory || result.replot) &&
         result.from_plan.empty() && !result.replot_status && !result.metadata_only && !result.assess_jobs && !result.calibrate),
         "--resource-setting requires plan --inventory or a fresh --replot job");

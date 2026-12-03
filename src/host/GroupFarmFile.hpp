@@ -34,11 +34,28 @@ inline fs::path relative(std::string const& value)
     result.make_preferred();
     return result;
 }
+struct OpenFileLimit : std::runtime_error { using std::runtime_error::runtime_error; };
+inline void check_open_file_limit(int error)
+{
+#ifdef _WIN32
+    if (error == EMFILE)
+        throw OpenFileLimit("Windows could not allocate another file handle for the farm. Restore file-handle capacity and retry the same command");
+#else
+    if (error == EMFILE)
+        throw OpenFileLimit("The plotter reached its open-file limit while pinning farm paths. Check the soft and hard limits with "
+            "'ulimit -Sn' and 'ulimit -Hn'. Raise the soft limit in the launching shell or service and retry the same command");
+    if (error == ENFILE)
+        throw OpenFileLimit("The system-wide open-file table is full. Free file handles on this host and retry the same command");
+#endif
+}
 struct Handle
 {
     int fd = -1;
     Handle() = default;
-    explicit Handle(int value) : fd(value) { require(fd >= 0, "cannot open farm inventory source without following links"); }
+    explicit Handle(int value) : fd(value)
+    {
+        if (fd < 0) { check_open_file_limit(errno); throw std::runtime_error("cannot open farm inventory source without following links"); }
+    }
     Handle(Handle const&) = delete; Handle& operator=(Handle const&) = delete;
     Handle(Handle&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
     Handle& operator=(Handle&& other) noexcept
@@ -63,12 +80,13 @@ inline Handle windows_open(fs::path const& path, bool directory, bool retirement
     if (native == INVALID_HANDLE_VALUE)
     {
         auto const error = ::GetLastError();
+        if (error == ERROR_TOO_MANY_OPEN_FILES) check_open_file_limit(EMFILE);
         throw std::runtime_error(retirement && !directory && error == ERROR_SHARING_VIOLATION ?
             "source is open without retirement sharing; unload the source root, keep its reader RPC available, and resume the saved migration" :
             "cannot pin farm inventory source (Windows error " + std::to_string(error) + ')');
     }
     int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(native), _O_RDONLY | _O_BINARY);
-    if (fd < 0) { ::CloseHandle(native); throw std::runtime_error("cannot retain farm inventory handle"); }
+    if (fd < 0) { auto const error = errno; ::CloseHandle(native); check_open_file_limit(error); throw std::runtime_error("cannot retain farm inventory handle"); }
     Handle result(fd);
     file_io::Stat s{}; bool wide_refs_id = false;
     int const inspected = file_io::inspect_handle(native, &s, use, &wide_refs_id);

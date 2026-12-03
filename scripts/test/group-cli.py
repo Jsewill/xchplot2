@@ -36,9 +36,12 @@ def replot_rpc_fixture(args):
     assert len(args) in (5, 6) and args[0] == "--root-path" and args[2] == "rpc", args
     root = Path(args[1])
     fixture = json.loads((root / "fixture.json").read_text(encoding="utf-8"))
-    if fixture.get("rpc_delay_seconds"):
-        time.sleep(fixture["rpc_delay_seconds"])
     service, endpoint = args[3:5]
+    if fixture.get("rpc_delay_seconds") and fixture.get("delayed_endpoint", endpoint) == endpoint:
+        time.sleep(fixture["rpc_delay_seconds"])
+    if fixture.get("rpc_trace"):
+        with Path(fixture["rpc_trace"]).open("a", encoding="utf-8") as trace:
+            print(service, endpoint, file=trace)
     assert service in ("harvester", "full_node", "farmer", "solver"), service
     assert service == "harvester" or not fixture.get("source_only"), "source reader used as a target service"
     if service == "harvester" and endpoint == "get_version" and fixture.get("advancing_journal"):
@@ -958,6 +961,7 @@ def check_farm_guided_plans(run, command, verify, root):
     assert "--capacity-bytes" in json.loads(run("plan", *capped, "--json").stdout)["construction_next"]
     no_room = run("plan", fresh, *runtime, "--leave-free", shutil.disk_usage(fresh).free + (128 << 20), code=2)
     assert str(fresh) in no_room.stderr and "--leave-free" in no_room.stderr and "Free space" in no_room.stderr
+    assert "xchplot2 plan --replot --chia-root DIR --chia-executable FILE" in no_room.stderr
     assert not list(fresh.iterdir())
     if sys.platform.startswith("linux") and os.access("/dev/shm", os.W_OK):
         # Exercise different filesystem capacities without filling either one.
@@ -4261,8 +4265,16 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
             assert str(existing) in stale.stderr and "plot_manager_v2.dat" in stale.stderr
             assert f"reader reported {field}={reported}" in stale.stderr and f"header records {expected}" in stale.stderr
             assert not rejected.exists() and snapshot(parent) == originals
-    flags()
+    trace = area / "shared reader calls"
+    flags(rpc_trace=str(trace))
     run("fill", output, *selectors, *keys, point="replot-controller-authority-durable", code=86)
+    # Between target projection and the next registry scan, the same reader
+    # confirms both source directories with one version RPC.
+    calls = trace.read_text(encoding="utf-8").splitlines()
+    start = next(i + 1 for i, call in enumerate(calls[:-1])
+                 if call == "full_node get_blockchain_state" and calls[i + 1] == "harvester get_version")
+    assert calls[start:calls.index("harvester get_plots", start)] == ["harvester get_version"] * 2, calls
+    flags()
     saved = private_record(output, "grow-replot.review")
     raw_before = digest(saved)
     check_replot_offline_source(run, saved, parent, output)
@@ -4859,6 +4871,11 @@ def check_positional_mounts(binary, directory):
         preview = json.loads(run("fill", parent, *limits, "--plan-only", "--json").stdout)
         assert {Path(row["directory"]) for row in preview["destinations"]} == {first, second}
         assert selected(plain) == {plain} and selected("--directory-only", parent) == {parent}
+        refusal = run("plan", "--directory-only", locked, *limits, code=2)
+        assert str(locked) in refusal.stderr and "read-only" in refusal.stderr and "Restore write access" in refusal.stderr
+        mixed = json.loads(run("plan", "--directory-only", first, locked, *limits, "--json").stdout)
+        assert [item["directory"] for item in mixed["destinations"]] == [str(first)]
+        assert mixed["skipped_destinations"] == [{"directory": str(locked), "reason": "read-only mount"}]
         for option, separator in (("--paths-from", b"\n"), ("--paths0-from", b"\0")):
             listing = area / option[2:]
             listing.write_bytes(os.fsencode(parent) + separator)
@@ -4907,6 +4924,218 @@ def check_positional_mounts(binary, directory):
     check_saved_parent_selection(binary, run, area, limits, keys)
 
 
+def check_replot_preparation_space(binary, directory, farm, adapter, options):
+    # Keep the fixture reader's original directory spelling while controlling
+    # the actual bytes available on its filesystem, outside the scanned roots.
+    options = list(options)
+    headroom = options.index("--headroom-bytes")
+    del options[headroom:headroom + 2]
+    volume = directory / "replot record volume"
+    volume.mkdir()
+    subprocess.run(["mount", "-t", "tmpfs", "-o", "size=128m", "tmpfs", volume], check=True)
+    try:
+        plots = volume / "plots"
+        plots.mkdir()
+        source = plots / "legacy.plot"
+        shutil.copyfile(farm / source.name, source)
+        with source.open("r+b") as stream:
+            os.posix_fallocate(stream.fileno(), 0, 96 * 1024 * 1024)
+        before = digest(source)
+        subprocess.run(["mount", "--bind", plots, farm], check=True)
+        try:
+            def space(wanted):
+                with (volume / "ballast").open("wb") as ballast:
+                    stat = os.statvfs(volume)
+                    os.posix_fallocate(ballast.fileno(), 0, stat.f_bavail * stat.f_frsize - wanted)
+                stat = os.statvfs(volume)
+                assert stat.f_bavail * stat.f_frsize == wanted
+
+            def call(command, *extra, code, point=None):
+                keys = ["-f", FARMER, "--pool-ph", POOL, "-S", SEED] if command == "fill" else []
+                proc = subprocess.run(replot_command(binary, command, farm, "--replot", *adapter, *options, *keys, *extra),
+                                      capture_output=True, text=True, timeout=180,
+                                      env={**os.environ, **({"XCHPLOT2_GROW_FAILPOINT": point} if point else {})})
+                assert proc.returncode == code, (proc.returncode, proc.stdout, proc.stderr)
+                if "--json" not in extra:
+                    return proc.stdout + proc.stderr
+                if code != 86:
+                    return json.loads(proc.stdout)
+
+            space(0)
+            preview = call("plan", "--json", code=2)
+            row, = preview["space"]
+            required = row["metadata_allocation_allowance_bytes"] + row["initial_private_job_allocation_bytes"]
+            assert row["free_bytes"] == 0 and row["initial_private_job_allocation_bytes"] > 0
+            refused = call("fill", "--json", code=2)
+            message = f"Free at least {required} more bytes"
+            assert all(any(message in why for why in result["infeasibility_reasons"]) for result in (preview, refused))
+            block = os.statvfs(volume).f_frsize
+            space(required - block)
+            for command in ("plan", "fill"):
+                assert f"Free at least {block} more bytes" in call(command, code=2)
+            public = call("plan", "--save-plan", directory / "public record boundary.plan", "--json", code=0)
+            assert public["feasible"] and "initial_private_job_allocation_bytes" not in public["space"][0]
+            assert not (plots / ".xchplot2").exists() and digest(source) == before
+            space(required)
+            allowed = call("plan", "--json", code=0)
+            assert allowed["feasible"] and allowed["reclaim_before_bytes"] == source.stat().st_blocks * 512
+            assert not call("plan", "--json", "--replot-delete-ahead", "off", code=2)["feasible"]
+            call("fill", "--json", point="replot-job-prepared", code=86)
+            assert private_record(plots, "grow-replot.review").is_file() and digest(source) == before
+
+            def resume_until(point):
+                result = subprocess.run(replot_command(binary, "fill", farm), capture_output=True, text=True, timeout=180,
+                                        env={**os.environ, "XCHPLOT2_GROW_FAILPOINT": point})
+                assert result.returncode == 86, (result.stdout, result.stderr)
+
+            resume_until("replot-controller-authority-durable")
+            for action, effective in (("pause", "paused"), ("drain", "draining"), ("resume", "active")):
+                subprocess.run(replot_command(binary, action, farm, "--policy-only"), capture_output=True, text=True, timeout=60, check=True)
+                status = subprocess.run(replot_command(binary, "status", farm, "--json"),
+                                        capture_output=True, text=True, timeout=60, check=True)
+                assert json.loads(status.stdout)["effective_control"] == effective and digest(source) == before
+            resume_until("replot-removal-cleaned")
+            assert private_record(plots, "grow-farm.owner").is_file() and not source.exists() and not list(plots.glob("*.gplot"))
+            stat = os.statvfs(volume)
+            assert required < 64 << 20 <= stat.f_bavail * stat.f_frsize
+        finally:
+            subprocess.run(["umount", farm], check=True)
+    finally:
+        subprocess.run(["umount", volume], check=True)
+
+
+def check_replot_receipt_cursor(run, directory, legacy, executable, options):
+    farm = directory / "receipt cursor plots"
+    farm.mkdir()
+    (farm / "legacy.plot").write_bytes(legacy)
+    reader = directory / "receipt cursor reader"
+    (reader / "config").mkdir(parents=True)
+    (reader / "config/config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n  - " +
+                                              json.dumps(str(farm)) + "\n", encoding="utf-8")
+    registry = reader / "fixture.json"
+    registry.write_text(json.dumps({"roots": [str(farm)], "farmer_unloaded": True}), encoding="utf-8")
+    run("fill", farm, "--replot", "--chia-root", reader, "--chia-executable", executable, *options,
+        "--max-groups", 3, "--max-total-members", 3, "--replot-delete-ahead", "off", "--replot-verification", "strict",
+        "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="replot-queue-published", code=86)
+    registry.write_text(json.dumps({"roots": [str(farm)]}), encoding="utf-8")
+    run("fill", farm, point="replot-receipt-synced", code=86)
+    run("pause", farm, "--policy-only")
+    run("fill", farm, point="replot-independent-prefix-consolidated", code=86)
+    queued = json.loads(run("status", farm, "--json").stdout)
+    output, = queued["queued_outputs"]
+    assert queued["journal_snapshot_consistent"] and queued["inspection_complete"] and queued["active_replacement"] is None
+    assert output["batch"] == queued["completed_replacements"] == 1 and output["published"] and output["full_proof_validated"] and not output["issue"]
+    run("resume", farm, "--policy-only")
+    origin = private_record(farm, "grow-replot.review")
+    profile = private_record(Path(queued["controller_authority"]["directory"]), "local-profile.json")
+    successor = directory / "receipt cursor successor.plan"
+    review = ["plan", "--revalidate", "--from-plan", origin, "--harvester", profile, "--save-plan", successor, "--json"]
+    path = Path(output["path"])
+    moved = directory / "missing receipt cursor output"
+    path.rename(moved)
+    try:
+        for foreign in (False, True):
+            if foreign:
+                shutil.copy2(moved, path)
+                with path.open("rb+") as replacement:
+                    replacement.seek(-1, os.SEEK_END)
+                    last = replacement.read(1)
+                    replacement.seek(-1, os.SEEK_END)
+                    replacement.write(bytes([last[0] ^ 1]))
+                modified = digest(path)
+            refused = json.loads(run("status", farm, "--json", code=2).stdout)
+            assert not refused["inspection_complete"] and refused["queued_outputs"][0]["issue"]
+            run(*review, code=2)
+            run("fill", farm, code=2)
+            after = json.loads(run("status", farm, "--json", code=2).stdout)
+            assert after["journal_digest"] == queued["journal_digest"] and not successor.exists()
+            if foreign:
+                assert digest(path) == modified
+            else:
+                assert not path.exists()
+    finally:
+        if path.exists():
+            path.unlink()
+        moved.rename(path)
+    preview = json.loads(run(*review).stdout)
+    assert not preview["activated"] and preview["reviewed_journal_digest"] == queued["journal_digest"]
+    run("fill", farm, point="replot-independent-complete", code=86)
+    completed = json.loads(run("status", farm, "--json").stdout)
+    assert completed["completed_replacements"] == 1 and completed["completed_farmable_replacements"] == 2
+    assert completed["inspection_complete"] and completed["destination_completion_chains_verified"]
+    assert not completed["queued_outputs"] and completed["active_replacement"] is None and completed["completed_full_proof_validated_groups"] == 2
+    path.rename(moved)
+    try:
+        missing = json.loads(run("status", farm, "--json", code=2).stdout)
+        assert not missing["inspection_complete"] and missing["destination_completions"][0]["issue"]
+    finally:
+        moved.rename(path)
+    run("fill", farm)
+    finished = json.loads(run("status", farm, "--json").stdout)
+    assert finished["completed_replacements"] == finished["completed_full_proof_validated_groups"] == 3
+
+
+def check_replot_mixed_group_sizes(run, directory, farm):
+    tight, roomy = (directory / name for name in ("tight replacement volume", "roomy replacement volume"))
+    mounted = []
+    try:
+        for volume, size in ((tight, "64m"), (roomy, "2304m")):
+            volume.mkdir()
+            subprocess.run(["mount", "-t", "tmpfs", "-o", "size=" + size, "tmpfs", volume], check=True)
+            mounted.append(volume)
+        source = tight / "legacy.plot"
+        shutil.copyfile(farm / source.name, source)
+        before = digest(source)
+        reader = directory / "mixed capacity reader"
+        (reader / "config").mkdir(parents=True)
+        paths = [str(tight), str(roomy)]
+        (reader / "config/config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n" +
+            "".join("  - " + json.dumps(path) + "\n" for path in paths), encoding="utf-8")
+        (reader / "fixture.json").write_text(json.dumps({"roots": paths}), encoding="utf-8")
+        options = ["--replot", "--chia-root", reader, "--chia-executable", directory / "chia-fixture",
+                   "-k", 18, "-M", "2G"]
+        preview = json.loads(run(*options, "--leave-free", 0).stdout)
+        assert preview["feasible"] and preview["native_request"]["engine"] == "incremental"
+        constrained = [batch for batch in preview["batches"] if batch["destination"] == str(tight)]
+        normal = [batch for batch in preview["batches"] if batch["destination"] == str(roomy)]
+        assert len(constrained) > 1 and all(batch["new_members"] == 1 and batch["workspace_bound_bytes"] < 64 << 20
+                                           for batch in constrained)
+        assert any(batch["new_members"] > 1 and batch["workspace_bound_bytes"] == 2 << 30 for batch in normal)
+        public = json.loads(run(*options, "--leave-free", 0, "--save-plan", directory / "mixed capacity.plan").stdout)
+        assert public["feasible"] and all("initial_private_job_allocation_bytes" not in row for row in public["space"])
+        for row in preview["space"]:
+            batches = [batch for batch in preview["batches"] if batch["destination"] == row["directory"]]
+            publication = sum(batch["final_bound_bytes"] + batch["receipt_allocation_allowance_bytes"] for batch in batches)
+            records = row["metadata_allocation_allowance_bytes"] + row["initial_private_job_allocation_bytes"]
+            peak = max(batch["workspace_bound_bytes"] + batch["receipt_staging_bytes"] for batch in batches)
+            assert publication + records + peak <= row["free_bytes"] + row["reclaimable_allocated_bytes"], row
+        assert digest(source) == before and list(tight.iterdir()) == [source] and not list(roomy.iterdir())
+
+        # Keep the old plot until its first replacement is farmable. Its actual
+        # allocation then makes room for the remaining five members as one file.
+        old = roomy / source.name
+        shutil.move(source, old)
+        with old.open("r+b") as stream:
+            os.posix_fallocate(stream.fileno(), 0, 64 << 20)
+        space = os.statvfs(roomy)
+        headroom = space.f_bavail * space.f_frsize - ((2 << 30) - (16 << 20))
+        limited = [*options, "--exclude-destination", tight, "--leave-free", headroom, "--replot-delete-ahead", "off",
+                   "--max-groups", 2, "--max-total-members", 6]
+        saved = directory / "opening group.plan"
+        first = json.loads(run(*limited, "--save-plan", saved).stdout)
+        restored = json.loads(run("--from-plan", saved, "-M", "2G").stdout)
+        for review in (first, restored):
+            assert review["feasible"] and review["reclaim_before_bytes"] == 0
+            assert [(row["new_members"], row["source_count"]) for row in review["batches"]] == [(1, 1), (5, 0)]
+        assert first["job_id"] == restored["job_id"]
+        fixed = json.loads(run(*limited, "--group-members", 3, code=2).stdout)
+        assert not fixed["feasible"] and [row["new_members"] for row in fixed["batches"]] == [3, 3]
+        assert list(roomy.iterdir()) == [old] and not list(tight.iterdir())
+    finally:
+        for volume in reversed(mounted):
+            subprocess.run(["umount", volume], check=True)
+
+
 def check_mount_boundaries(binary, directory, options):
     # Called in a private Linux mount namespace. The reviewed source and all
     # mountpoints belong to this test's temporary fixture.
@@ -4918,6 +5147,9 @@ def check_mount_boundaries(binary, directory, options):
         return result
 
     farm = directory / "old and new plots"
+    adapter = ["--chia-root", directory / "reader", "--chia-executable", directory / "chia-fixture"]
+    check_replot_mixed_group_sizes(run, directory, farm)
+    check_replot_preparation_space(binary, directory, farm, adapter, options)
     output = directory / "mount output"
     alias = directory / "mounted source alias"
     child = farm / "mounted child"
@@ -4928,7 +5160,6 @@ def check_mount_boundaries(binary, directory, options):
     descendant.mkdir()
     marker = descendant / "keep"
     marker.touch()
-    adapter = ["--chia-root", directory / "reader", "--chia-executable", directory / "chia-fixture"]
     capture = ["--inventory", *adapter]
     assert "separate explicit roots" in run(*capture, farm, code=2).stderr
     unknown = run(farm, "--replot", directory / "inventory.plan", "--harvester", directory / "mixed farm.json",
@@ -4949,6 +5180,9 @@ def check_mount_boundaries(binary, directory, options):
     excluded = run(output, "--replot", inventory, "--harvester", directory / "mixed farm.json",
                    *adapter, *options, "--exclude-destination", alias, code=2)
     assert "no supported PoS1 retirement candidates" in excluded.stderr
+    subprocess.run(["mount", "-o", "remount,bind,ro", alias], check=True)
+    refused = run(alias, "--replot", inventory, "--harvester", directory / "mixed farm.json", *adapter, *options, code=2)
+    assert "No writable plot destination" in refused.stderr and str(alias) in refused.stderr and "read-only" in refused.stderr
     # The destination coverage recheck must delegate the child even though
     # this replot invocation selects only the parent as an output directory.
     covered = run(farm, "--replot", inventory, "--harvester", directory / "mixed farm.json",
@@ -4971,6 +5205,21 @@ def check_mount_boundaries(binary, directory, options):
         assert sum(plot["alias_of"] is not None for plot in copies) == 1
     subprocess.run(["umount", alias], check=True)
     marker.unlink()
+
+    # A drive can still be farmed after it loses write access. Capture its
+    # full inventory again, and protect its old plot even with a separate writer.
+    subprocess.run(["mount", "--bind", farm, farm], check=True)
+    try:
+        subprocess.run(["mount", "-o", "remount,bind,ro", farm], check=True)
+        readonly_inventory = directory / "read-only farm.inventory"
+        observed = json.loads(run(*capture, farm, "--save-plan", readonly_inventory).stdout)
+        assert any(plot["relative_path"] == "legacy.plot" for plot in observed["plots"])
+        kept = run(output, "--replot", readonly_inventory, "--harvester", directory / "mixed farm.json",
+                   *adapter, *options, code=2)
+        assert "No eligible PoS1 plots on writable source drives" in kept.stderr and str(farm) in kept.stderr
+        assert "read-only" in kept.stderr and (farm / "legacy.plot").is_file()
+    finally:
+        subprocess.run(["umount", farm], check=True)
 
 
 def check_replot(binary, root, reference=None):
@@ -5185,6 +5434,7 @@ def check_replot(binary, root, reference=None):
                "--workers", 1, "--batch-members", 1, "--construction", "incremental", "--destination-temp", "off",
                "--devices", "cpu", "--compute", "off", "-M", ram, "--headroom-bytes", 0,
                "--capacity-bytes", ram + 256 * mib, "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    check_replot_receipt_cursor(run, directory, legacy, executable, options)
     check_existing_group_registry(run, directory, legacy, executable, profile, options)
     # A fresh job needs no hand-written resource graph. Public preview remains
     # read-only; automatic limits do not promote foreign costs to known bounds.
@@ -5209,9 +5459,31 @@ def check_replot(binary, root, reference=None):
     (automatic_reader / "log").mkdir()
     reader_log = automatic_reader / "log/debug.log"
     reader_log.touch()
-    automatic_args = [automatic, "--replot", "--chia-root", automatic_reader, "--chia-executable", executable,
-                      *options, "--group-members", 8, "--max-total-members", 8]
+    automatic_source = [automatic, "--replot", "--chia-root", automatic_reader, "--chia-executable", executable]
+    automatic_args = [*automatic_source, *options, "--group-members", 8, "--max-total-members", 8]
     before = snapshot(farm), snapshot(automatic)
+    writer_options = ("--construction", "--destination-temp")
+    default_writer = [value for index, value in enumerate(options)
+                      if value not in writer_options and (not index or options[index - 1] not in writer_options)]
+    for capacity, engine in ((64 * mib, "incremental"), (ram + 256 * mib, "auto")):
+        plan = json.loads(run("plan", *automatic_source, *default_writer, "--capacity-bytes", capacity, "--json").stdout)
+        batch, = plan["batches"]
+        assert plan["feasible"] and plan["native_request"]["engine"] == engine and batch["new_members"] == 1, plan
+        if engine == "incremental":
+            assert 0 < batch["workspace_bound_bytes"] < capacity - batch["final_bound_bytes"], batch
+        else:
+            assert batch["workspace_bound_bytes"] == ram, batch
+    # Leave grouping, extent, compute and construction at their defaults.
+    # The constrained filesystem can hold several independent replacements.
+    constrained = [*automatic_source, "-k", 18, "-M", ram, "--leave-free", 0, "--capacity-bytes", 64 * mib]
+    automatic_groups = json.loads(run("plan", *constrained, "--json").stdout)
+    assert automatic_groups["feasible"] and automatic_groups["native_request"]["engine"] == "incremental"
+    assert len(automatic_groups["batches"]) > 1 and all(
+        batch["new_members"] == 1 and 0 < batch["workspace_bound_bytes"] < 64 * mib for batch in automatic_groups["batches"])
+    limited = json.loads(run("plan", *constrained, "--max-groups", 2, "--json").stdout)
+    assert limited["feasible"] and [batch["new_members"] for batch in limited["batches"]] == [1, 1]
+    exact = run("plan", *constrained, "--group-members", 2, "--json", code=2)
+    assert "No room for a replacement" in exact.stderr and (snapshot(farm), snapshot(automatic)) == before
     automatic_preview = json.loads(run("plan", *automatic_args, "--json").stdout)
     assert automatic_preview["feasible"] and automatic_preview["resource_policy"] == "adaptive", automatic_preview
     assert (snapshot(farm), snapshot(automatic)) == before
@@ -6033,6 +6305,7 @@ def check_replot(binary, root, reference=None):
     timed_out = json.loads(run(*status_options, "--live", "--compute", "off", "--timeout-ms", 100, "--json", code=2).stdout)
     assert time.monotonic() - began < 2 and not timed_out["inspection_complete"]
     assert "budget" in timed_out["services"]["diagnosis"]["condition"] and migration_snapshot() == before_status
+    assert "--timeout-ms 180000" in timed_out["services"]["diagnosis"]["next_safe_action"]
     flags(farmer_unavailable=True, solver_unavailable=True)
     verified_authority = saved_replacement_authority(private_record(authority, "grow-replot.plan"), "verified_stage")
     assert status["active_replacement"]["current_native_observation"] == f"matching-verified-stage-native-{verified_authority}"
@@ -6602,6 +6875,21 @@ def check_replot(binary, root, reference=None):
     assert snapshot(routed_farm) == before and not private_record(routed_farm, "grow-replot.plan").exists()
     target_fixture = Path(route_specs[1]["root"]) / "fixture.json"
     target_original = target_fixture.read_bytes()
+    # Each registry responds within four seconds, but together they exceed the
+    # shared observation window. Preserve the sources and tell the operator why.
+    fixtures = [Path(spec["root"]) / "fixture.json" for spec in route_specs]
+    originals = [fixture.read_bytes() for fixture in fixtures]
+    try:
+        for fixture, original in zip(fixtures, originals):
+            fixture.write_text(json.dumps({**json.loads(original), "delayed_endpoint": "get_plots",
+                                           "rpc_delay_seconds": 2.7}), encoding="utf-8")
+        narrow = run("fill", routed_review, *keys, "--harvester", routed_file, *external_options,
+                     "--farm-adapter-timeout-ms", 4000, code=2)
+        assert "observations did not fit together within 4000 ms" in narrow.stderr
+        assert "--farm-adapter-timeout-ms" in narrow.stderr and snapshot(routed_farm) == before
+    finally:
+        for fixture, original in zip(fixtures, originals):
+            fixture.write_bytes(original)
     for change in ({"pool_difficulty": 16}, {"pool_protocol_version": 1}, {"pool_uninitialized": True}):
         target_fixture.write_text(json.dumps({**json.loads(target_original), **change}), encoding="utf-8")
         rejected_pool = run("fill", routed_review, *keys, "--harvester", routed_file, *external_options, code=2)

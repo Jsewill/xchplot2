@@ -93,7 +93,7 @@ struct GroupOptions : GroupComputeOptions
     bool replot = false, discover_farm = false, discover_farm_set = false;
     std::vector<std::filesystem::path> farm_configs, excluded_destinations, inventory_roots;
     std::string farm_adapter = "chia";
-    uint64_t farm_adapter_timeout_ms = 30000;
+    uint64_t farm_adapter_timeout_ms = 180000;
     bool farm_adapter_set = false, farm_adapter_timeout_set = false;
     bool chia_root_set = false, chia_executable_set = false, farming_profile_set = false;
     bool deferred_reader_selection = false;
