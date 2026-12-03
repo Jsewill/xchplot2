@@ -121,16 +121,140 @@ inline bool public_plot_directory(farm::inventory_detail::RootHandle const& pare
     (void)parent; return false;
 #endif
 }
+#ifdef _WIN32
+// A name index can be readable by every account. On a mapped share its
+// server-assigned owner can differ from the local SID in its name.
+inline std::vector<unsigned char> bound_index_owner(farm::inventory_detail::RootHandle const& destination,
+    HANDLE index, PSID creator = nullptr, farm::inventory_detail::Handle* new_receipt = nullptr)
+{
+    using namespace farm_metadata_detail;
+    file_io::Stat held{};
+    FILE_BASIC_INFO basic{};
+    require(!file_io::inspect_handle(index, &held, file_io::FileUse::group) && file_io::is_directory(held.st_mode) &&
+        ::GetFileInformationByHandleEx(index, FileBasicInfo, &basic, sizeof(basic)) && basic.CreationTime.QuadPart,
+        "cannot identify the group filename index");
+    auto const account = account_state_directory("group-indexes", creator != nullptr);
+    std::ostringstream name;
+    name << std::hex << held.st_dev << '-' << held.st_ino << '-' << basic.CreationTime.QuadPart;
+    auto const key = name.str();
+    auto const path = account / key;
+    std::string const prefix = "xchplot2 group filename index 1\n" + key + '\n';
+    auto const parent = native_directory_identity(destination.path);
+    if (creator) {
+        auto const size = ::GetLengthSid(creator);
+        std::string const record = prefix + char(size) + std::string(static_cast<char const*>(creator), size) + parent;
+        pos2gpu::PlotOutputTemp temporary(path, pos2gpu::OutputAccess::private_record);
+        file_io::Stat original{};
+        require(!file_io::inspect_fd(::_fileno(temporary.file), &original, file_io::FileUse::ordinary), "cannot identify the new private index record");
+        if (publish_new_record(temporary, path, record)) {
+            if (new_receipt) {
+                auto seen = farm::inventory_detail::windows_open(path, false, true, false, file_io::FileUse::ordinary);
+                auto const named = farm::inventory_detail::stat(seen, file_io::FileUse::ordinary);
+                require(file_io::same_file(original, named) && named.st_nlink == 1, "new private index record changed during publication");
+                pos2gpu::validate_private_file_handle(file_io::handle(seen.fd), false);
+                *new_receipt = std::move(seen);
+            }
+            return {};
+        }
+    }
+    require(!account.empty() && present(path), "this group filename index has no matching private ownership record. "
+        "Restore the original plotting account's private state or choose another destination: " + file_io::path_text(destination.path));
+    auto const receipt = farm::inventory_detail::windows_open(path, false, false, true, file_io::FileUse::ordinary, true);
+    pos2gpu::validate_private_file_handle(file_io::handle(receipt.fd), false);
+    file_io::Stat read{};
+    auto const record = read_location_record(path, 256 * 1024, &read);
+    require(read.st_nlink == 1 && file_io::same_file(read, farm::inventory_detail::stat(receipt, file_io::FileUse::ordinary)),
+        "private group filename index record changed during lookup");
+    require(record.starts_with(prefix) && record.size() > prefix.size(), "the private ownership record belongs to another group filename index");
+    auto const length = static_cast<unsigned char>(record[prefix.size()]);
+    auto const identity = prefix.size() + 1 + length;
+    require(length >= 8 && length <= SECURITY_MAX_SID_SIZE && identity <= record.size() &&
+        same_directory_identity(std::string_view(record).substr(identity), parent), "the private group filename index record does not match this destination");
+    std::vector<unsigned char> owner(SECURITY_MAX_SID_SIZE);
+    std::memcpy(owner.data(), record.data() + prefix.size() + 1, length);
+    require(::IsValidSid(owner.data()) && ::GetLengthSid(owner.data()) == length && (!creator || ::EqualSid(creator, owner.data())),
+        "invalid plotting account in the private group filename index record");
+    owner.resize(length);
+    return owner;
+}
+inline void validate_name_index(HANDLE index, HANDLE parent, PSID expected)
+{
+    try {
+        pos2gpu::validate_private_file_handle(index, true, true, pos2gpu::OutputAccess::destination, expected);
+    } catch (std::system_error const&) { throw; }
+    catch (std::runtime_error const&) {
+        // Only a private parent can make name lookups by other users unnecessary.
+        pos2gpu::validate_private_file_handle(parent, true, false, pos2gpu::OutputAccess::destination, expected);
+        pos2gpu::validate_private_file_handle(index, true, false, pos2gpu::OutputAccess::destination, expected);
+    }
+}
+inline void create_bound_index(farm::inventory_detail::RootHandle const& destination, fs::path const& final, PSID creator)
+{
+    using namespace farm_metadata_detail;
+    pos2gpu::PrivateFileSecurity security(true, true);
+    fs::path staged;
+    for (unsigned attempt = 0;; ++attempt) {
+        staged = pos2gpu::private_storage_path(destination.path / (std::string(group_index_staging_prefix) + state_nonce().substr(0, 6)), true);
+        if (::CreateDirectoryW(staged.c_str(), &security.attributes)) break;
+        auto const error = ::GetLastError();
+        if (error != ERROR_ALREADY_EXISTS || attempt == 15)
+            throw fs::filesystem_error("create staged group filename index", staged, {int(error), std::system_category()});
+    }
+    HANDLE const file = ::CreateFileW(staged.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        throw fs::filesystem_error("pin the staged group filename index", staged, {int(::GetLastError()), std::system_category()});
+    struct Close {
+        HANDLE file; bool discard = false;
+        ~Close() {
+            if (discard) {
+                FILE_DISPOSITION_INFO remove{TRUE};
+                (void)::SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
+            }
+            ::CloseHandle(file);
+        }
+    } close{file};
+    validate_name_index(file, file_io::handle(destination.handle.fd), creator);
+    require(pos2gpu::private_directory_empty(staged), "new group filename index is already occupied");
+    close.discard = true;
+    farm::inventory_detail::Handle new_receipt;
+    (void)bound_index_owner(destination, file, creator, &new_receipt);
+    auto const& name = final.native();
+    std::vector<unsigned char> buffer(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    rename->FileNameLength = DWORD(name.size() * sizeof(wchar_t));
+    std::memcpy(rename->FileName, name.data(), rename->FileNameLength);
+    if (::SetFileInformationByHandle(file, FileRenameInfo, rename, DWORD(buffer.size()))) close.discard = false;
+    else {
+        auto const error = ::GetLastError();
+        if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS &&
+            (error != ERROR_ACCESS_DENIED || !present(final, file_io::FileUse::ordinary)))
+            throw fs::filesystem_error("publish group filename index", staged, final, {int(error), std::system_category()});
+        if (new_receipt.fd >= 0) {
+            FILE_DISPOSITION_INFO remove{TRUE};
+            if (!::SetFileInformationByHandle(file_io::handle(new_receipt.fd), FileDispositionInfo, &remove, sizeof(remove)))
+                throw std::system_error(int(::GetLastError()), std::system_category(), "discard unused group index ownership record");
+        }
+    }
+}
+#endif
 inline std::optional<farm::inventory_detail::RootHandle> private_child(farm::inventory_detail::RootHandle const& owner,
-    fs::path const& name, bool create, bool* created = nullptr, bool payload = false)
+    fs::path const& name, bool create, bool* created = nullptr, bool payload = false, [[maybe_unused]] std::span<unsigned char> payload_owner = {})
 {
     using namespace farm_metadata_detail;
     auto const path = owner.path / name;
+    if (!create && !present(path)) return {};
+    bool destination_payload = payload && public_plot_directory(owner);
+#ifdef _WIN32
+    if (payload && !payload_owner.empty()) destination_payload = true;
+#endif
     if (create) {
         bool made;
 #ifdef _WIN32
-        if (payload && public_plot_directory(owner)) {
-            made = ::CreateDirectoryW(pos2gpu::private_storage_path(path, true).c_str(), nullptr);
+        if (destination_payload) {
+            std::optional<pos2gpu::PrivateFileSecurity> security;
+            if (!payload_owner.empty()) security.emplace(false, true);
+            made = ::CreateDirectoryW(pos2gpu::private_storage_path(path, true).c_str(), security ? &security->attributes : nullptr);
             require(made || ::GetLastError() == ERROR_ALREADY_EXISTS, "cannot create destination plot key");
             require(!file_io::flush(owner.handle.fd), "cannot sync destination plot key");
         } else
@@ -138,24 +262,32 @@ inline std::optional<farm::inventory_detail::RootHandle> private_child(farm::inv
         made = create_directory(owner, file_io::path_text(name));
         if (created) *created = made;
     }
-    else if (!present(path)) return {};
     farm::inventory_detail::RootHandle result(pos2gpu::private_storage_path(path, true));
-    if (payload && public_plot_directory(owner))
+    if (destination_payload) {
         require(farm::inventory_detail::stat(owner.handle).st_dev == farm::inventory_detail::stat(result.handle).st_dev,
             "group plot key must remain on its destination filesystem");
-    else private_directory(owner, result);
+#ifdef _WIN32
+        if (!payload_owner.empty()) pos2gpu::validate_private_file_handle(file_io::handle(result.handle.fd), true, false,
+            pos2gpu::OutputAccess::destination, payload_owner.data());
+#endif
+    } else private_directory(owner, result);
     return result;
 }
 
 // Each account publishes an index of its requested names. Private records
 // retain owner-only access even when the volume controls plot permissions.
-inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::RootHandle const& destination, bool create)
+inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::RootHandle const& destination, bool create,
+    [[maybe_unused]] std::vector<unsigned char>& payload_owner)
 {
     auto const name = farm_metadata_detail::group_index_name();
     auto const path = pos2gpu::private_storage_path(destination.path / name, true);
     auto const parent = farm::inventory_detail::stat(destination.handle);
     bool const volume_access = public_plot_directory(destination);
-#ifndef _WIN32
+#ifdef _WIN32
+    std::optional<pos2gpu::DestinationStorageOwner> storage;
+    if (!volume_access) storage.emplace(destination.path, create);
+    bool const different_owner = storage && storage->sid() && !::EqualSid(storage->sid(), pos2gpu::PrivateFileSecurity().sid());
+#else
     // Some mounts enforce one owner and permission mask for every directory.
     // A private index is sufficient when its destination is itself private.
     bool const private_destination = parent.st_uid == ::geteuid() && !(parent.st_mode & 0077);
@@ -164,6 +296,7 @@ inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::Roo
 #ifdef _WIN32
         if (volume_access)
             require(::CreateDirectoryW(path.c_str(), nullptr) || ::GetLastError() == ERROR_ALREADY_EXISTS, "cannot create group filename index");
+        else if (different_owner) create_bound_index(destination, path, storage->sid());
         else
         {
             pos2gpu::PrivateFileSecurity security(true);
@@ -216,7 +349,20 @@ inline farm::inventory_detail::RootHandle open_index(farm::inventory_detail::Roo
     require(held.st_dev == parent.st_dev,
         "group filename index must remain on its destination filesystem");
 #ifdef _WIN32
-    if (!volume_access) pos2gpu::validate_private_file_handle(file_io::handle(index.handle.fd), true, true);
+    if (!volume_access) {
+        bool local_index = false;
+        if (!different_owner) try {
+            validate_name_index(file_io::handle(index.handle.fd), file_io::handle(destination.handle.fd), nullptr);
+            local_index = true;
+        } catch (std::system_error const&) { throw; }
+        catch (std::runtime_error const&) { if (!storage->remote || storage->sid()) throw; }
+        if (!local_index) {
+            auto bound = bound_index_owner(destination, file_io::handle(index.handle.fd));
+            require(!storage->sid() || ::EqualSid(storage->sid(), bound.data()), "the connected storage account differs from the group filename index owner");
+            validate_name_index(file_io::handle(index.handle.fd), file_io::handle(destination.handle.fd), bound.data());
+            payload_owner = std::move(bound);
+        }
+    }
 #else
     require(volume_access || (held.st_uid == ::geteuid() && ((held.st_mode & 0777) == 0755 ||
         (private_destination && (held.st_mode & 0777) == 0700))),
@@ -273,9 +419,10 @@ inline std::optional<farm::inventory_detail::RootHandle> pin_work_directory(fs::
         require(root.has_value(), "older group workspace disappeared");
         return private_child(*root, target.filename(), false);
     }
-    auto index = open_index(destination, create);
+    std::vector<unsigned char> owner;
+    auto index = open_index(destination, create, owner);
     bool made = false;
-    auto key = private_child(index, target.filename(), create, &made, payload || !create);
+    auto key = private_child(index, target.filename(), create, &made, payload || !create, owner);
     if (create) try {
         // Publish our name before checking again. Two accounts racing on
         // the same native name cannot both pass this second inspection.
@@ -295,6 +442,14 @@ inline std::optional<farm::inventory_detail::RootHandle> pin_work_directory(fs::
     return key;
 }
 
+inline void require_private_checkpoint_directory(farm::inventory_detail::RootHandle const& key)
+{
+#ifndef _WIN32
+    if (!public_plot_directory(key)) return;
+#endif
+    farm::inventory_detail::RootHandle index(key.path.parent_path());
+    farm_metadata_detail::private_directory(index, key);
+}
 inline bool remove_empty_directory(fs::path const& path, bool synced = false)
 {
 #ifndef _WIN32
@@ -549,11 +704,7 @@ inline std::optional<std::string> existing_sibling(fs::path const& target, std::
     file_io::Stat nested{};
     if (!file_io::inspect_link(work, &nested, use))
     {
-        if (private_name != "group.partial" && public_plot_directory(*key))
-        {
-            farm::inventory_detail::RootHandle index(key->path.parent_path());
-            farm_metadata_detail::private_directory(index, *key);
-        }
+        if (private_name != "group.partial") require_private_checkpoint_directory(*key);
         require(old || (private_name == "group.partial" &&
             unrelated_short_sibling(work, nested, file_io::native_path(ordinary), info, use, true)),
             "conflicting group working files; preserve both and resolve the conflict before resuming");
@@ -658,11 +809,7 @@ template<class Select, class Visit> void for_each_entry(fs::path const& director
                 require(same_entry(pin->path.parent_path(), entry), "conflicting private group workspace");
                 pos2gpu::for_each_private_entry(pin->path, [&](fs::path const& child) {
                     auto const part = file_io::path_text(child);
-                    if ((part == "external" || part == "retired") && public_plot_directory(*pin))
-                    {
-                        farm::inventory_detail::RootHandle index(entry);
-                        farm_metadata_detail::private_directory(index, *pin);
-                    }
+                    if (part == "external" || part == "retired") require_private_checkpoint_directory(*pin);
                     auto logical = target;
                     if (part == "group.partial" || part == literal_partial) logical += ".partial";
                     else if (part == "external") logical += ".external";

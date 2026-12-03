@@ -339,7 +339,13 @@ inline void validate_private_file_handle(HANDLE file, bool directory, bool name_
         void* entry = nullptr;
         if (!::GetAce(acl, index, &entry)) throw std::runtime_error("cannot inspect private storage DACL");
         auto header = static_cast<ACE_HEADER const*>(entry);
-        if (header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+            auto const* denied = static_cast<ACCESS_DENIED_ACE const*>(entry);
+            if (name_index && !(header->AceFlags & INHERIT_ONLY_ACE) &&
+                (denied->Mask & (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL)))
+                throw std::runtime_error("group filename index denies required access to its names");
+            continue;
+        }
         if (directory && name_index && header->AceType == ACCESS_ALLOWED_ACE_TYPE && !header->AceFlags) {
             auto const* allowed = static_cast<ACCESS_ALLOWED_ACE const*>(entry);
             if (::IsWellKnownSid(const_cast<DWORD*>(&allowed->SidStart), WinWorldSid) &&
@@ -362,6 +368,20 @@ inline void validate_private_file_handle(HANDLE file, bool directory, bool name_
     if (name_index && !public_names) throw std::runtime_error("group filename index must allow other users to look up names");
 }
 
+// Convert only a complete, positively identified network share root. A
+// device path uses backslashes exclusively; its other components are literal.
+inline std::wstring windows_dos_share_root(std::wstring_view root)
+{
+    if (root.empty() || windows_share_root_length(root) != root.size()) return {};
+    bool const device = windows_device_prefix(root);
+    if (device && root.find(L'/') != root.npos) return {};
+    std::wstring name = L"\\\\";
+    name += root.substr(device ? 8 : 2);
+    if (!device) for (auto& c : name) if (c == L'/') c = L'\\';
+    if (name.back() == L'\\') name.pop_back();
+    return name;
+}
+
 inline std::filesystem::path remote_storage_root(HANDLE handle)
 {
     std::wstring name(32768, L'\0');
@@ -375,10 +395,7 @@ inline std::filesystem::path remote_storage_root(HANDLE handle)
     }
     name.resize(size);
     size_t const root = windows_share_root_length(name);
-    if (!root) return {};
-    name.resize(root);
-    if (name.back() == L'\\') name.pop_back();
-    return windows_dos_path(name);
+    return windows_dos_share_root(std::wstring_view(name).substr(0, root));
 }
 
 inline bool remote_storage_handle(HANDLE handle) { return !remote_storage_root(handle).empty(); }

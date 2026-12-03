@@ -310,6 +310,9 @@ identifier on Windows. In a shared destination, other accounts can look up
 reserved filenames. Working plot data uses the destination's permissions on
 FAT and exFAT. Job records that require private access stay in the account's
 private state directory when the destination cannot protect them.
+On a Windows share with a separate login, back up `%LOCALAPPDATA%\xchplot2`
+as well as the working files. It records which filename index belongs to
+your plotting account, so a restarted job can reopen its checkpoints.
 Linux directories with case folding enabled also use this layout so alternate
 spellings find the same checkpoint during construction. Older jobs resume in
 `.xchplot2-work/`.
