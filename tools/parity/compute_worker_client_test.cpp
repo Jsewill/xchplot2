@@ -2107,6 +2107,43 @@ void session_memory_ownership()
         "an already-running worker identity granted its foreign pages to another session");
 }
 
+void direct_fill_broker()
+{
+    pool_test::Directory directory;
+    auto member = pool::open_or_create_pool(directory.path / "fill", "storage", true);
+    auto defaults = member.defaults; defaults.discovery = false; defaults.interfaces = {"lo"};
+    pool::configure_pool(member, defaults);
+    pos2gpu::GroupOptions request; request.command = "fill"; request.directory_farm = true;
+    request.pool_directory = pool_test::utf8_path(member.directory); request.max_ram = uint64_t(1) << 30;
+    request.backend = "cpu"; request.backend_set = true; request.automatic_local_compute = false;
+    request.window = request.pool_frame_bytes = 65536;
+    require(pos2gpu::selected_fill_broker_pool(request) == member.pool_id, "ordinary fill has no selected primary listener");
+    auto args = request;
+    pos2gpu::prepare_group_compute(args);
+    auto broker = std::make_shared<pos2gpu::ComputeSession>(args);
+    auto next = request; pos2gpu::prepare_group_compute(next); broker->attach_owner(next);
+    require(args.pool_broker == next.pool_broker && args.pool_session_owner != next.pool_session_owner &&
+        !broker->local_worker() && !broker->owned_worker_bytes(), "fill retry replaced its listener, reused its owner or held a worker offer");
+    auto local = request; local.compute_session = broker;
+    require(!pos2gpu::selected_plotting_worker_available(local, {{18, 2}}), "empty fill broker reported a worker");
+    auto endpoint = pool::parse_endpoint(args.pool_broker); endpoint.server_name = member.server_name;
+    pool::BrokerClient control(endpoint, member.tls);
+    pool::WorkerOffer offer; offer.instance = pool::random_token(); offer.compatibility = worker_compatibility();
+    offer.capabilities = pool::capability(pool::Kind::GenerateCpu); offer.capacity = {1, 1, uint64_t(512) << 20, 0};
+    offer.endpoint = {"127.0.0.1", 49101}; offer.max_k = 18;
+    control.register_worker(offer);
+    require(pos2gpu::selected_plotting_worker_available(local, {{18, 2}}) &&
+        !pos2gpu::selected_plotting_worker_available(local, {{18, 2}, {28, 2}}),
+        "direct-only fill missed a late worker or treated one matching shape as coverage for every cohort");
+    control.unregister_worker(offer.instance);
+    auto other = pool::create_pool(directory.path / "replacement", "different pool");
+    auto saved = other.defaults; saved.discovery = false; pool::configure_pool(other, saved);
+    pos2gpu::AdditionalPlottingPools replaced(other.directory);
+    require(replaced.plotting_brokers(endpoint, true, &member).empty(), "retired fill endpoint was probed using replacement credentials");
+    pool::set_plotting_source(member, member, false);
+    require(pos2gpu::selected_fill_broker_pool(request).empty(), "removed plotting source still justified a fill listener");
+}
+
 void automatic_pool_growth(bool separate_pool = false)
 {
     pool_test::Directory directory;
@@ -2719,6 +2756,7 @@ void status_inspection()
 
 int main() try
 {
+    direct_fill_broker();
     automatic_pool_growth(true);
     retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); authenticated_cpu_capacity(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
     std::cout << "client retry ownership, bounded cache and absolute task deadlines passed\n";

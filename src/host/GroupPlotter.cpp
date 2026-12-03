@@ -551,7 +551,7 @@ public:
                     if (phase_count > 1) frame.state = std::to_string(phase_count) + " stages active";
                     else if (active) frame.state = std::string("Now ") + names[first_active - counts.begin()];
                     else if (waits) frame.state = "Waiting for " + progress_waits(waits, true);
-                    args_.dashboard_job->fill(frame, args_.automatic_compute || !args_.pool_broker.empty(),
+                    args_.dashboard_job->fill(frame, bool(args_.compute_session) || args_.automatic_compute || !args_.pool_broker.empty(),
                         state->target.load(), state->exact_target.load(), phase_readings,
                         phase_count == 1 && counts[size_t(Phase::generate)]);
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -647,10 +647,11 @@ public:
 #if defined(XCHPLOT2_GROUP_COMMANDS) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         if (!feed_ || args.pool_broker == "auto") return;
         group_grow::DashboardFeed::Compute value;
-        value.pooled = !args.pool_broker.empty();
-        if (args.automatic_compute) value.directory = args.pool_directory;
+        value.pooled = bool(args.compute_session) || !args.pool_broker.empty();
+        if (args.automatic_compute || args.compute_session) value.directory = args.pool_directory;
         value.pinned = value.pooled && (!args.compute_session || pos2gpu::pinned_compute_broker(args));
-        if (value.pinned || (args.compute_session && args.compute_session->hosts_broker())) value.broker = args.pool_broker;
+        if (args.compute_session && args.compute_session->hosts_broker()) value.broker = args.compute_session->broker_address();
+        else if (value.pinned) value.broker = args.pool_broker;
         value.private_devices = args.local_compute || !args.local_devices.empty();
         value.backend = args.backend;
         std::lock_guard lock(mutex_);
@@ -1252,7 +1253,11 @@ public:
         std::lock_guard lock(mutex_);
         if (!published_) return {};
         auto const now = Clock::now();
-        if (k == hint_k_ && strength == hint_strength_ && now < hint_until_) return hint_;
+        bool const busy = probe_cpus_ || std::any_of(devices.begin(), devices.end(), [](auto const& lane) { return lane.held.slots; });
+        if (k == hint_k_ && strength == hint_strength_ && now < hint_until_)
+        {
+            auto current = hint_; current.private_pending |= busy; return current;
+        }
         uint64_t standing = probe_host_;
         for (auto& lane : devices)
         {
@@ -1268,6 +1273,8 @@ public:
             auto const& offer = lane.offer;
             auto const budget = std::min(room, offer.capacity.host_bytes);
             auto const minimum = offer.grant(k, strength, 1, 0);
+            if (offer.waiting_for_headroom() && standing <= host_bytes && minimum.host_bytes <= host_bytes - standing)
+                hint.private_pending = true;
             if (!minimum.slots || minimum.host_bytes > budget) continue;
             singletons.push_back(minimum.host_bytes);
             auto const width = 1 + (budget - minimum.host_bytes) / offer.member_host_bytes;
@@ -1280,7 +1287,7 @@ public:
             room -= bytes; ++hint.slots;
         }
         hint_k_ = k; hint_strength_ = strength; hint_until_ = now + std::chrono::seconds(1);
-        return hint_ = hint;
+        hint_ = hint; hint.private_pending |= busy; return hint;
     }
 
     std::unique_ptr<group_grow::WorkerLocalGrant> acquire(Shape shape, group_grow::WorkerCancellation const& cancel, bool wait)
@@ -1452,7 +1459,7 @@ struct Backend
     static void observe_pool(group_grow::WorkerClientConfig& client, Arguments const& args)
     {
 #ifdef XCHPLOT2_GROUP_COMMANDS
-        if (args.compute_session)
+        if (args.compute_session && !client.local_only)
         {
             client.primary_pool_id = args.compute_session->pool_id();
             if (!pos2gpu::pinned_compute_broker(args))
@@ -22219,8 +22226,14 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 // prefetch. Drop speculative work and retry ordinary admission.
                 fixed -= prefetched.metadata_bytes; prefetched.clear(); continue;
             }
-            require(pending, farming_resource_error.empty() ?
-                "member producer and destination workspaces exceed --max-host-ram or available host memory" : farming_resource_error);
+            if (!pending)
+            {
+                auto const memory = wait_bit(ControllerWait::engine_memory) | wait_bit(ControllerWait::producer_memory);
+                auto const reason = farming_resource_error.empty() ?
+                    "member producer and destination workspaces exceed --max-host-ram or available host memory" : farming_resource_error;
+                if (wait_reasons && !(wait_reasons & ~memory)) throw group_grow::FarmingResourceError(reason, true);
+                throw std::runtime_error(reason);
+            }
             bool completed = false;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
             completed = pool_prefetch.ready.valid() &&
@@ -27407,6 +27420,15 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
     std::optional<fs::file_time_type> checked_pool_selection;
     constexpr auto worker_probe_interval = std::chrono::seconds(5);
     auto check_pool_workers = std::chrono::steady_clock::time_point::max();
+    std::shared_ptr<pos2gpu::ComputeSession> fill_broker;
+    uint64_t recovery_broker_charge = 0;
+    auto restore_recovery_ram = [&] {
+        args.max_ram += recovery_broker_charge;
+        args.compute_reserved_ram -= recovery_broker_charge;
+        recovery_broker_charge = 0;
+    };
+    using MemberShapes = std::set<std::pair<uint8_t, uint8_t>>;
+    std::optional<std::tuple<uint64_t, uint64_t, MemberShapes>> local_full_budget;
     std::future<bool> selected_workers;
     std::set<std::pair<uint8_t, uint8_t>> probed_shapes;
     std::optional<std::pair<uint8_t, uint8_t>> initial_offer_shape;
@@ -27721,6 +27743,17 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         catch (Interrupted const&) { throw; }
         catch (std::runtime_error const& error)
         {
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            auto const* resources = dynamic_cast<group_grow::FarmingResourceError const*>(&error);
+            if (recovery_broker_charge && resources && resources->memory_budget)
+            {
+                selected_workers = {}; fill_broker.reset(); restore_recovery_ram();
+                if (args.dashboard_job) args.dashboard_job->decision("Retrying farm recovery with the automatic broker's RAM", error.what());
+                if (!args.quiet && (!args.dashboard || !args.dashboard->active()))
+                    std::cerr << "[fill] retrying farm recovery with the automatic broker's RAM: " << error.what() << '\n';
+                continue;
+            }
+#endif
             if (update && !recover_before_update && !job.requested_update.empty())
             {
                 bool staged = false;
@@ -27791,7 +27824,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         auto const present = farm->available;
         auto const bindings = farm->bound_directories;
         auto const legacy = job.legacy_metadata;
-        auto const memory = args.max_ram;
+        auto memory = args.max_ram;
         auto const control_digest = farm->controls.digest;
         std::vector<std::array<std::optional<stream_state::Stamp>, 2>> policy_heads;
         auto const head_names = std::array{"grow-farm.plan", "grow-farm.plan.next"};
@@ -27818,7 +27851,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                 retiring.emplace_back(lane, farm->progress[lane]->progress.sequence);
         }
         if (!can_finalize) retiring.clear();
-        auto retirement_complete = [watched, bindings, legacy, memory, retiring]
+        auto retirement_complete = [watched, bindings, legacy, &memory, retiring]
         {
             for (auto const& [lane, sequence] : retiring)
             {
@@ -27829,7 +27862,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             }
             return false;
         };
-        auto boundary_pending = [watched, legacy, memory, control_digest, retirement_complete](
+        auto boundary_pending = [watched, legacy, &memory, control_digest, retirement_complete](
             std::span<fs::path const> paths, std::span<uint8_t const> reachable)
         {
             bool authority = false;
@@ -27849,11 +27882,16 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         auto noticed = std::make_shared<std::atomic<bool>>(false);
         auto attach_compute = std::make_shared<std::atomic<bool>>(false);
         std::function<bool()> first_pool_selected;
+        std::function<bool()> broker_selection_changed;
 #ifdef XCHPLOT2_GROUP_COMMANDS
+        // Each construction path prices the broker and local producers together.
+        restore_recovery_ram();
+        MemberShapes shapes;
+        std::string selected_pool;
+        bool watch_broker = false;
         if ((create_fill_pool || pos2gpu::optional_fill_pool(args)) && !args.automatic_compute && args.pool_broker.empty() &&
             sum(args.max_ram, args.compute_reserved_ram) > pos2gpu::ComputeSession::memory_bytes + (32ULL << 20))
         {
-            std::set<std::pair<uint8_t, uint8_t>> shapes;
             for (size_t lane = 0; lane < farm->lanes.size(); ++lane)
             {
                 if (!present[lane] || !farm->maximum(args, lane)) continue;
@@ -27870,7 +27908,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             if (first_fill)
             {
                 // Keys, destinations and a runnable allocation have already been admitted and saved.
-                // Only credentials persist. ComputeSession owns the listener for a pooled construction attempt.
+                // Only credentials persist after the job.
                 create_fill_pool = false;
                 use_selected_compute = pos2gpu::open_fill_pool(args, directory);
                 try_other_compute = use_selected_compute && args.automatic_local_compute;
@@ -27935,7 +27973,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             if (!use_selected_compute && !shapes.empty() && !directory.empty())
             {
                 // Enrollment publishes profiles atomically and touches the primary directory for a changed selection.
-                first_pool_selected = [directory, shapes, &probed_shapes, &checked_pool_selection, &check_pool_workers, &selected_workers, &args, cancelled, worker_probe_interval] {
+                first_pool_selected = [directory, shapes, &probed_shapes, &checked_pool_selection, &check_pool_workers, &selected_workers, &fill_broker, &args, cancelled, worker_probe_interval] {
                     using Clock = std::chrono::steady_clock;
                     std::error_code error;
                     auto current = fs::last_write_time(directory, error);
@@ -27962,6 +28000,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                         pos2gpu::restore_group_compute_request(selected);
                         pos2gpu::configure_group_compute(selected);
                         if (!selected.automatic_compute) return false;
+                        selected.compute_session = fill_broker;
                         // Keep the active local producer until the selected brokers have room for the job.
                         selected_workers = std::async(std::launch::async, pos2gpu::selected_plotting_worker_available, std::move(selected), shapes);
                     }
@@ -27971,10 +28010,23 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                 };
             }
         }
+        if (args.command == "fill" && (args.automatic_compute || pos2gpu::optional_fill_pool(args)))
+        {
+            auto directory = args.pool_directory.empty() ? group_grow::pool::pool_directory() : file_io::native_path(args.pool_directory);
+            broker_selection_changed = [directory, &args, &selected_pool, &watch_broker, stamp = std::optional<fs::file_time_type>{}]() mutable {
+                if (!watch_broker) return false;
+                std::error_code error;
+                auto const current = fs::last_write_time(directory, error);
+                if (error) return !selected_pool.empty();
+                if (stamp == current) return false;
+                stamp = current;
+                return pos2gpu::selected_fill_broker_pool(args) != selected_pool;
+            };
+        }
 #endif
         auto next_check = std::make_shared<std::atomic<int64_t>>(0);
         args.cancelled = [cancelled, watched, present, noticed, next_check, available, bindings, discovery_scopes, boundary_pending,
-            first_pool_selected = std::move(first_pool_selected), attach_compute]
+            first_pool_selected = std::move(first_pool_selected), broker_selection_changed = std::move(broker_selection_changed), attach_compute]
         {
             if (cancelled && cancelled()) return true;
             if (noticed->load()) return true;
@@ -27987,7 +28039,8 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             {
                 try
                 {
-                    if (first_pool_selected && first_pool_selected()) { attach_compute->store(true); noticed->store(true); }
+                    if (broker_selection_changed && broker_selection_changed()) noticed->store(true);
+                    else if (first_pool_selected && first_pool_selected()) { attach_compute->store(true); noticed->store(true); }
                     else if (available(*watched, bindings) != present ||
                         farming_runtime_bindings(*watched, bindings, discovery_scopes, cancelled) != bindings ||
                         boundary_pending(bindings, present)) noticed->store(true);
@@ -28018,6 +28071,13 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             { return farm->maximum(args, size_t(&lane - farm->lanes.data())) != 0; });
         int result = 0; bool interrupted = false;
         auto execution = args;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        auto const local_budget = std::tuple{watched->revision, sum(execution.max_ram, execution.compute_reserved_ram), shapes};
+        auto release_broker = [&] {
+            selected_workers = {}; // A bounded probe may still refer to the old authority.
+            fill_broker.reset();
+        };
+#endif
         try
         {
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -28033,9 +28093,71 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                 execution.retry_unpooled_generation = try_other_compute;
                 require(farm->metadata < execution.max_ram, "farming recovery observations exceed the compute owner's RAM partition");
             }
-            if (execution.automatic_compute && work)
-                execution.compute_session = std::make_shared<pos2gpu::ComputeSession>(execution);
-            else if (work && execution.plotting_worker_identity && execution.pool_broker.empty())
+            selected_pool = work ? pos2gpu::selected_fill_broker_pool(execution) : std::string{};
+            watch_broker = work;
+            if (fill_broker && selected_pool != fill_broker->pool_id())
+                release_broker();
+            if (work && execution.automatic_compute)
+            {
+                // The job can retain the listener independently of private devices, which
+                // belong to the Backend. A session offering a whole worker stays attempt-scoped.
+                bool const retain = !selected_pool.empty() && execution.pool_broker == "auto" &&
+                    (execution.local_compute || !execution.pool_offer_ram);
+                if (retain && fill_broker)
+                {
+                    fill_broker->attach_owner(execution);
+                    execution.compute_session = fill_broker;
+                }
+                else
+                {
+                    if (fill_broker) release_broker();
+                    execution.compute_session = std::make_shared<pos2gpu::ComputeSession>(execution);
+                    if (retain && execution.compute_session->pool_id() == selected_pool) fill_broker = execution.compute_session;
+                }
+            }
+            else if (work && !selected_pool.empty() && local_full_budget != local_budget &&
+                sum(execution.max_ram, execution.compute_reserved_ram) > pos2gpu::ComputeSession::memory_bytes + (32ULL << 20))
+            {
+                // A local producer can use a different partition. Admit it afresh with
+                // the listener charged once, before starting the listener or any executor.
+                try
+                {
+                    auto local = execution;
+                    if (local.local_compute && !local.workers_set) local.workers = 0;
+                    pos2gpu::restore_group_compute_request(local);
+                    local.max_ram -= pos2gpu::ComputeSession::memory_bytes;
+                    pos2gpu::configure_group_compute(local, false);
+                    auto price = local; price.compute_mode = "off";
+                    auto const minimum = farm->minimum_construction_ram(price);
+                    require(local.max_ram > farm->metadata && (!minimum || !minimum->blocked()),
+                        "local construction needs the automatic broker's RAM");
+                    auto selected = execution;
+                    pos2gpu::restore_group_compute_request(selected);
+                    pos2gpu::configure_group_compute(selected);
+                    if (selected.automatic_compute && selected.pool_broker == "auto")
+                    {
+                        if (!fill_broker)
+                        {
+                            fill_broker = std::make_shared<pos2gpu::ComputeSession>(selected);
+                            check_pool_workers = std::chrono::steady_clock::now();
+                        }
+                        local.compute_reserved_ram = sum(local.compute_reserved_ram, pos2gpu::ComputeSession::memory_bytes);
+                        local.pool_directory = selected.pool_directory;
+                        local.compute_session = fill_broker;
+                        execution = std::move(local);
+                    }
+                }
+                catch (std::exception const& error)
+                {
+                    if (fill_broker) release_broker();
+                    if (args.dashboard_job) args.dashboard_job->decision("Continuing locally without an automatic broker", error.what());
+                    if (!args.quiet && (!args.dashboard || !args.dashboard->active()))
+                        std::cerr << "[fill] continuing locally without an automatic broker: " << error.what() << '\n';
+                }
+            }
+            if (fill_broker && fill_broker != execution.compute_session) release_broker();
+            if (fill_broker) memory = std::min(memory, execution.max_ram);
+            if (work && !execution.automatic_compute && execution.plotting_worker_identity && execution.pool_broker.empty())
                 // Reserve native and private producers before starting any member deadlines.
                 execution.compute_worker_reservation = reserve_plotting_worker(execution);
 #endif
@@ -28089,6 +28211,20 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
 #endif
         catch (std::exception const& error)
         {
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            auto const* budget = dynamic_cast<group_grow::FarmingResourceError const*>(&error);
+            if (!use_selected_compute && !execution.automatic_compute && fill_broker && execution.compute_session == fill_broker &&
+                ((budget && budget->memory_budget) || dynamic_cast<std::bad_alloc const*>(&error)))
+            {
+                // A GPU or an exact recovered shape can require more than the CPU
+                // preflight could price. Give the original local allowance one attempt.
+                release_broker(); local_full_budget = local_budget;
+                if (args.dashboard_job) args.dashboard_job->decision("Retrying local construction with the automatic broker's RAM", error.what());
+                if (!args.quiet && (!args.dashboard || !args.dashboard->active()))
+                    std::cerr << "[fill] retrying local construction with the automatic broker's RAM: " << error.what() << '\n';
+            }
+            else
+#endif
             if (try_other_compute)
             {
                 // A ready remote worker may be the only way to produce a large member.
@@ -28153,6 +28289,17 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         // published or refused. Reuse locks only for the same complete set of lanes.
         if (!missing && farm->bound_directories == bindings) held_locks = std::move(farm->locks);
         execution.compute_session.reset(); execution.compute_worker_reservation.reset(); farm.reset();
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        // Worker/codec partitions are free between attempts. Keep the resident
+        // broker charged during policy reloads even for a native-only producer.
+        if (fill_broker && args.compute_reserved_ram < pos2gpu::ComputeSession::memory_bytes)
+        {
+            recovery_broker_charge = pos2gpu::ComputeSession::memory_bytes - args.compute_reserved_ram;
+            args.compute_reserved_ram += recovery_broker_charge;
+            args.max_ram -= recovery_broker_charge;
+        }
+        memory = args.max_ram;
+#endif
         auto current_bindings = farming_runtime_bindings(*watched, bindings, discovery_scopes, cancelled);
         check_cancel(args);
         auto now = available(*watched, current_bindings);

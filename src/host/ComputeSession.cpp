@@ -340,6 +340,14 @@ static bool automatic_fill_pool(GroupOptions const& args)
 }
 bool optional_fill_pool(GroupOptions const& args)
 { return args.automatic_local_compute && automatic_fill_pool(args); }
+std::string selected_fill_broker_pool(GroupOptions const& args)
+{
+    if (!automatic_fill_pool(args)) return {};
+    auto member = pool::load_pool(args.pool_directory.empty() ? pool::pool_directory() :
+        std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())));
+    return member && !member->certificate_expired && !member->authority_expired &&
+        member->defaults.broker.empty() && member->defaults.used_for_plotting(true) ? member->pool_id : std::string{};
+}
 bool open_fill_pool(GroupOptions const& args, std::filesystem::path const& directory)
 {
     auto local = [&](std::exception const& error)
@@ -987,8 +995,8 @@ std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::plotting_brokers(po
     auto routes = brokers();
     auto const& primary = impl_->primary;
     if (!primary || !primary->defaults.used_for_plotting(impl_->include_fill_source) || primary->certificate_expired || primary->authority_expired) return routes;
-    bool includes_primary = host_broker;
-    if (host_broker) routes.insert(routes.begin(), {primary_endpoint, primary->tls, {}, primary->pool_id});
+    bool includes_primary = host_broker && (!initial || initial->pool_id == primary->pool_id);
+    if (includes_primary) routes.insert(routes.begin(), {primary_endpoint, primary->tls, {}, primary->pool_id});
     if (!primary->defaults.broker.empty())
     {
         auto endpoint = pool::parse_endpoint(primary->defaults.broker); endpoint.server_name = primary->server_name;
@@ -1018,15 +1026,20 @@ bool selected_plotting_worker_available(GroupOptions const& args, std::set<std::
 {
     using Clock = std::chrono::steady_clock;
     auto const deadline = Clock::now() + std::chrono::seconds(2);
-    AdditionalPlottingPools additional(std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())),
-        AdditionalPlottingPools::Use::Plotting, include_fill_pool(args));
-    auto routes = additional.plotting_brokers();
-    if (additional.browsing())
+    std::vector<pool::OwnerBrokerRoute> routes;
+    if (args.compute_session) routes = args.compute_session->owner_brokers();
+    else
     {
-        auto const until = Clock::now() + std::chrono::seconds(1);
-        while (Clock::now() < until && !(args.cancelled && args.cancelled()))
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        AdditionalPlottingPools additional(std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())),
+            AdditionalPlottingPools::Use::Plotting, include_fill_pool(args));
         routes = additional.plotting_brokers();
+        if (additional.browsing())
+        {
+            auto const until = Clock::now() + std::chrono::seconds(1);
+            while (Clock::now() < until && !(args.cancelled && args.cancelled()))
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            routes = additional.plotting_brokers();
+        }
     }
     for (size_t i = 0; i < routes.size(); ++i)
     {
@@ -1095,8 +1108,6 @@ struct ComputeSession::Impl
     {
         require(!args.protected_resources || bool(args.compute_admit_session), "protected compute session has no reviewed service admission");
         if (args.compute_admit_session) args.compute_admit_session();
-        if (!args.pool_owner_explicit)
-            args.pool_session_owner = args.pool_owner + '-' + pool::random_token().substr(0, 32);
         if (args.pool_broker == "auto")
         {
             // Plotting members can host a broker for their pool's workers.
@@ -1221,8 +1232,15 @@ struct ComputeSession::Impl
         });
     }
 };
-ComputeSession::ComputeSession(GroupOptions& args) : impl_(std::make_unique<Impl>(args)) {}
+ComputeSession::ComputeSession(GroupOptions& args) : impl_(std::make_unique<Impl>(args)) { attach_owner(args); }
 ComputeSession::~ComputeSession() = default;
+std::string ComputeSession::broker_address() const { return pool::endpoint_text(impl_->primary_endpoint); }
+void ComputeSession::attach_owner(GroupOptions& args) const
+{
+    args.pool_broker = broker_address();
+    if (!args.pool_owner_explicit)
+        args.pool_session_owner = args.pool_owner + '-' + pool::random_token().substr(0, 32);
+}
 void ComputeSession::offer_local(group_grow::WorkerConfig config) { impl_->offer(std::move(config)); }
 std::shared_ptr<group_grow::WorkerService> ComputeSession::local_worker() const
 { std::lock_guard lock(impl_->mutex); return impl_->worker; }

@@ -5167,8 +5167,10 @@ struct WorkerClient::Impl
             return bool(*private_grant);
         };
         auto can_retry_unpooled = [&] {
-            return config.retry_unpooled_generation && operation != Operation::Encode &&
-                (!config.private_generation_capacity || !config.private_generation_capacity(k, strength).slots);
+            if (!config.retry_unpooled_generation || operation == Operation::Encode) return false;
+            if (!config.private_generation_capacity) return true;
+            auto const local = config.private_generation_capacity(k, strength);
+            return !local.slots && !local.private_pending;
         };
         auto check_private_shape = [&]
         {

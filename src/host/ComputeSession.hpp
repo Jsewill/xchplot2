@@ -59,6 +59,8 @@ private:
 bool pinned_compute_broker(GroupOptions const&);
 bool include_fill_pool(GroupOptions const&);
 bool optional_fill_pool(GroupOptions const&);
+// A fill can retain its own selected primary broker between construction attempts.
+std::string selected_fill_broker_pool(GroupOptions const&);
 bool open_fill_pool(GroupOptions const&, std::filesystem::path const&);
 // Read-only construction of the same finalized offer used by the backend.
 // Saved membership, broker transport limits and default resources are resolved;
@@ -123,6 +125,8 @@ public:
     void offer_local(group_grow::WorkerConfig);
     std::shared_ptr<group_grow::WorkerService> local_worker() const;
     std::string const& pool_id() const;
+    std::string broker_address() const;
+    void attach_owner(GroupOptions&) const;
     std::vector<group_grow::pool::OwnerBrokerRoute> owner_brokers() const;
     // Snapshot the job's enrolled sources and existing announcements without opening a route.
     std::vector<group_grow::pool::JobPool> dashboard_pools() const;
