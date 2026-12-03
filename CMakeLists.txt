@@ -1014,6 +1014,7 @@ add_library(pos2_gpu_host STATIC
 target_include_directories(pos2_gpu_host PUBLIC src)
 target_link_libraries(pos2_gpu_host PUBLIC pos2_chip_headers pos2_gpu)
 if(WIN32)
+    target_link_libraries(pos2_gpu_host PRIVATE ws2_32)
     # Use AdaptiveCpp's SYCL mode for host orchestration that includes its headers.
     # Plain Clang instantiates the unsupported fallback host builtins instead.
     get_target_property(_xchplot2_host_sources pos2_gpu_host SOURCES)
