@@ -785,20 +785,21 @@ void adapters(fs::path const& directory)
     observe_farming_health(options, projection, 28, 2, service);
     {
         FarmingHealthMonitor monitor(options, projection, 28, 2, service);
-        auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!monitor.reason().empty() && std::chrono::steady_clock::now() < until)
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        require(monitor.reason().empty(), "live health monitor did not recover after a fresh healthy observation");
+        auto await_reason = [&](std::string_view reason, char const* message)
+        {
+            // The monitor waits five seconds between complete RPC snapshots.
+            auto const until = calibration_process::deadline(options.limits.timeout_ms) + std::chrono::seconds(5);
+            while (monitor.reason() != reason)
+            {
+                require(std::chrono::steady_clock::now() < until, message);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        };
+        await_reason({}, "live health monitor did not recover after a fresh healthy observation");
         { std::ofstream flag(root / "farmer-unavailable"); flag << '1'; }
-        auto changed = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-        while (monitor.reason().empty() && std::chrono::steady_clock::now() < changed)
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        require(monitor.reason() == "unavailable-farming-health", "live health monitor retained a healthy observation after service loss");
+        await_reason("unavailable-farming-health", "live health monitor retained a healthy observation after service loss");
         fs::remove(root / "farmer-unavailable");
-        changed = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-        while (!monitor.reason().empty() && std::chrono::steady_clock::now() < changed)
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        require(monitor.reason().empty(), "live health monitor did not recover after service return");
+        await_reason({}, "live health monitor did not recover after service return");
         monitor.observe_latency(6000000, 10000000);
         require(monitor.reason() == "degraded-farming-response", "slow farming observation did not pause the automatic policy");
     }
