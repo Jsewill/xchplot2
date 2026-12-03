@@ -3,6 +3,23 @@ xchplot2 — native Windows CUDA binary
 Run .\bin\xchplot2.exe --help or .\bin\xchplot2.exe devices.
 Add the extracted bin directory to PATH to run the CLI elsewhere.
 
+Fill drives with one remote worker
+
+Use two machines on the same LAN. Run each command from the extracted
+xchplot2 directory on the machine named below.
+
+  Machine with the plot drives
+    .\bin\xchplot2.exe fill D:\Plots -f FARMER_KEY -c POOL_ADDRESS --tui
+
+  Remote worker
+    .\bin\xchplot2.exe compute join
+
+Replace D:\Plots with your plot directory or the parent of your mounted
+plot drives. Use the farmer public key in hex from chia keys show and the
+pool contract address from chia plotnft show on your Chia wallet machine.
+On first use, fill starts a compute pool when RAM permits. Leave the worker
+running. Press 3 for Workers on the plotting machine to see its deliveries.
+
 x86_64 requirements:
   Windows 10 22H2, Windows 11, or Windows Server 2022/2025, x86_64.
   CPU with AES, SSSE3, and SSE4.1 instructions.
