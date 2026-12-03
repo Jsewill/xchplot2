@@ -97,13 +97,15 @@ struct StorageDevice
     // Each flag requires every underlying drive to have that known type.
     // Both remain false for mixed media or an unknown rotation classification.
     bool nonrotating = false, rotating = false;
+    bool ram_backed = false;
 };
 inline void add_destination_temporary(std::vector<std::filesystem::path>& roots, std::string_view policy,
     std::filesystem::path const& directory, StorageDevice const& device)
 {
     bool const enabled = policy == "on" || (!device.drives.empty() &&
         ((policy == "ssd" && device.nonrotating) || (policy == "hdd" && device.rotating)));
-    if (enabled && std::find(roots.begin(), roots.end(), directory) == roots.end()) roots.push_back(directory);
+    if (enabled && !device.ram_backed && std::find(roots.begin(), roots.end(), directory) == roots.end())
+        roots.push_back(directory);
 }
 inline uint64_t storage_snapshot_bytes(StorageDevice const& device)
 {
@@ -1203,6 +1205,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
     require(fd >= 0, "cannot open destination device directory");
     struct Close { int fd; ~Close() { file_io::close_file(fd); } } close{fd};
     struct statfs filesystem{}; require(!::fstatfs(fd, &filesystem), "cannot inspect destination filesystem device");
+    result.ram_backed = ram_backed_filesystem(uint64_t(filesystem.f_type));
     if (unsigned(filesystem.f_type) == 0x9123683eu)
     {
         struct btrfs_ioctl_fs_info_args btrfs{};
@@ -1262,6 +1265,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
     if (error) return result;
     std::wstring mount(32768, L'\0');
     if (!::GetVolumePathNameW(pos2gpu::private_storage_path(path).c_str(), mount.data(), DWORD(mount.size()))) return result;
+    result.ram_backed = ::GetDriveTypeW(mount.c_str()) == DRIVE_RAMDISK;
     std::array<wchar_t, 64> name{};
     if (!::GetVolumeNameForVolumeMountPointW(mount.c_str(), name.data(), DWORD(name.size()))) return result;
     std::wstring volume(name.data());

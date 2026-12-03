@@ -1199,12 +1199,14 @@ or another drive mounted at the same path, cannot supply that data.
 To insist on fresh external construction, restore the original drive or
 select other disk scratch for new work with `--temp-dir`.
 
-For new jobs, destination directories are available for temporary files by
-default when no explicit temporary directories are supplied. With `--temp-dir`
-or `--temp-dirs`, only those directories are offered by default.
-`--destination-temp off|on|ssd|hdd` overrides this choice; `off` excludes
-destinations, `on` permits any destination, and the media filters require known,
-uniformly matching drives. Explicit scratch directories remain available
+By default, new jobs can use disk-backed destinations for temporary files.
+A RAM-backed directory can receive plots. To use external construction there,
+supply a separate disk-backed directory with `--temp-dir`.
+With `--temp-dir` or `--temp-dirs`, only the supplied directories are offered
+by default. `--destination-temp off|on|ssd|hdd` controls whether destinations
+can also provide scratch. `off` excludes them, `on` permits eligible
+destinations, and the media filters require known, uniformly matching drives.
+Explicit scratch directories remain available
 regardless of that policy. `--temp-capacity-bytes SIZE` caps scratch per
 filesystem. An ordinary saved plan or job restores its destination media
 policy, explicit scratch directory identities and cap when those options are
