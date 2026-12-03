@@ -184,7 +184,7 @@ BatchResult run_group_batch(std::vector<BatchEntry> const& entries, BatchOptions
 { ++group_calls; last_group_options = group; return run_batch(entries, opts); }
 int run_compute_broker(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
-int run_compute_worker(int argc, char** argv)
+int run_compute_worker(int argc, char** argv, std::string_view)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_pool_command(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
@@ -1623,14 +1623,20 @@ int main(int argc, char** argv)
     assert((last_group_options.appearance.apply() == DashboardAppearance{DashboardLayout::instrument, DashboardTheme::terminal}));
     assert(cli({"status", dir.string(), "--tui-theme", "auto", "--config", config.string()}) == 0);
     assert((last_group_options.appearance.apply() == DashboardAppearance{DashboardLayout::explorer, DashboardTheme::automatic}));
-    for (std::vector<std::string> route : {std::vector<std::string>{"join"}, {"discover"}, {"plotting", "add-pool"}, {"plotting", "remove-pool"}}) {
+    for (std::vector<std::string> route : {std::vector<std::string>{"join"}, {"discover"}, {"status"}, {"plotting", "add-pool"}, {"plotting", "remove-pool"}}) {
         auto command = route;
         command.insert(command.begin(), "compute"); command.insert(command.end(), {"--config", config.string()});
         assert(cli(command) == 0);
         route.insert(route.end(), {"--tui-layout", "explorer", "--tui-theme", "mint"});
         assert(last_compute == route);
     }
-    assert(cli({"compute", "status", "--config", config.string()}) == 0 && last_compute == std::vector<std::string>{"status"});
+    put(config, "[defaults]\ntui=true\n[compute.status]\ntui-theme=light\n");
+    assert(cli({"compute", "status", "--no-tui", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"status", "--tui", "--tui-theme", "light", "--no-tui"}));
+    assert(cli({"compute", "pause", "--config", config.string()}) == 0 && last_compute == std::vector<std::string>{"pause"});
+    put(config, "[compute.status]\nbroker=auto\n");
+    assert(cli({"compute", "status", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"status", "--broker", "auto"}));
     put(config, "");
     for (auto const* command : {"plot", "batch", "plan", "fill", "grow", "status"}) {
         std::string errors;

@@ -76,7 +76,7 @@ struct GroupOptions : GroupComputeOptions
 {
     std::function<void(std::filesystem::path const&, std::string const&, bool, std::stop_token,
         std::function<void(std::string)> const&)> change_plotting_pool;
-    std::string command;
+    std::string command, program = "xchplot2";
     bool json = false, quiet = false, verbose = false, progress = false, report_metrics = true;
     bool tui = false;
     group_grow::DashboardAppearanceOptions appearance;

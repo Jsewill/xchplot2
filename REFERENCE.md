@@ -129,8 +129,10 @@ hours/minutes/seconds when the estimate exceeds one hour.
 `--tui` opens a terminal dashboard for `plot`, `batch`, `grow` and `fill`.
 For a directory fill, run `xchplot2 status DIR --tui` in another terminal
 to attach to an active local owner, even if the fill started with
-`--no-progress`. When the owner is remote or offline, status shows saved
-drive observations. Add `--live` to request bounded service and compute
+`--no-progress`. The attached header shows when the plotting process last
+updated the view. When that process is remote or offline, status shows saved
+drive observations. A finished fill shows which target or limit it reached.
+Add `--live` to request bounded service and compute
 checks from status. `plan DIR --tui` lets you inspect the proposed layout.
 
 The **Instrument panel** opens by default and arranges readings across the
@@ -164,7 +166,9 @@ with a known ceiling. A fill with no known total shows the observed counts.
 Press Enter on a fill to see its forecast, observations, and full output path.
 On a worker, Operations shows current work, the resources offered, and recent
 activity. Press `2` there for the complete activity list. On a plotting host,
-press `1` for Operations, `2` for Resources, `3` for Workers, `4` for
+the header names the current plotting stage, the number of stages running
+together, or the resource the plotter is waiting for. Press `1` for
+Operations, `2` for Resources, `3` for Workers, `4` for
 Plot activity or `5` for Farm. Tab cycles through these views. Resources
 shows hardware readings and configured limits. Workers shows eligibility
 and deliveries. Plot activity groups current stages under **In progress**,
@@ -193,8 +197,11 @@ shows session totals and its event history.
 Press `/` to filter the current view by name or detail, then Enter
 to apply the filter. An empty filter shows all rows. Press `a` for the
 commands to add a worker during a fill and `?` for keyboard help. In a
-foreground fill, `q` returns to ordinary progress and Ctrl-C requests a
-cooperative stop. In an attached view either key closes the observer.
+foreground fill, `q` returns to ordinary progress and prints the command
+to reopen the dashboard from another terminal. Ctrl-C in the plotting
+terminal requests a cooperative stop. In an attached view either key
+closes the observer. Esc backs out of details, help, or a menu and keeps
+the dashboard open at the top level.
 When stdout shares the dashboard terminal, the dashboard shows the latest
 published path. Redirect stdout to a file or pipe to collect each path as soon
 as it is published. JSON goes to stdout, and a shared terminal uses plain
@@ -2799,12 +2806,17 @@ enrollment. The dashboard shows registration,
 members and codec chunks in flight, results sent and payload bytes. Press
 `2` for Activity, `q` to keep lending with ordinary output, or Ctrl-C to stop
 after accepted work drains. With `--background`, the terminal only handles
-pool selection. `--quiet` suppresses worker progress.
+pool selection. To open the dashboard for a running foreground or background
+worker, run `xchplot2 compute status --tui` on that machine. `q` or Ctrl-C
+closes this read-only view while lending continues. `--quiet` suppresses
+worker progress.
 
 | What you want to do | Command |
 |---|---|
 | See nearby pools and saved memberships | `xchplot2 compute discover` (add `--json` for scripts) |
 | Pick a pool interactively and lend to it | `xchplot2 compute join --tui` |
+| Watch a worker that is already lending | `xchplot2 compute status --tui` |
+| Watch the broker for a saved pool | `xchplot2 compute status --broker auto --tui` (add `--pool ID` to choose the enrollment) |
 | Lend for this terminal session | `xchplot2 compute join --pool ID` |
 | Keep lending in the background and at login | `xchplot2 compute join --pool ID --background` |
 | Finish accepted work and stop lending | `xchplot2 compute leave` |
@@ -3074,11 +3086,47 @@ Received bytes include retry traffic and local executor transfers.
 
 ```bash
 xchplot2 compute status --json
-xchplot2 compute status --broker 192.168.1.10:18444 --limit 256
+xchplot2 compute status --broker 192.168.1.10:18444 --tui
+xchplot2 compute status --worker 192.168.1.12:18445 --tui
 xchplot2 compute pause
 xchplot2 compute drain
 xchplot2 compute resume
 ```
+
+For a standalone broker, use `compute status --broker auto --tui`. It looks
+up brokers for the selected enrollment using its saved route and LAN
+discovery. You can also specify the exact address with `--broker HOST:PORT`.
+**Overview** shows registered workers, reservations, queued and running tasks,
+and validated deliveries since the broker started. Its seconds per member use
+generation deliveries over the last minute observed by the dashboard. Codec
+chunks have their own count, and payload bytes cover both kinds of work. Older
+brokers show **Unreported** for delivery measurements they do not supply.
+**Workers** shows each worker's availability. **Tasks** shows each assignment
+or reason for waiting. With a saved enrollment, press `a` for instructions to
+add a worker. Repeat `--broker HOST:PORT` to watch several brokers in one
+enrollment and press `[` or `]` to switch. Use `compute status -v` for a
+one-time text report or `--json` for scripts. These include validated delivery
+counts and capacity when the broker reports them.
+
+During `fill --tui`, **Workers** compares the pools supplying this job. Counts
+cover generation members this plotting process has accepted. Each pool's pace
+uses the same elapsed interval, up to 60 seconds, including time spent waiting.
+Each delivery counts toward the pool that assigned it, including when the
+plotting host has several routes to a worker. **Operations** measures members
+published on disk.
+Select a pool and press `a` for worker setup or press `a`, then `b`, to manage
+pools for plotting. On a lending machine, `compute join --tui` lets you
+choose a pool. Press `i` in the picker for the full ID and broker address.
+
+With no role selected, `compute status --tui` follows this machine's enrolled
+worker first. A broker-only host can show its authenticated local broker. Use
+`--worker HOST:PORT` to watch a particular worker in the selected pool. Results
+and bytes sent include work delivered before you opened the dashboard. The
+Activity list starts when you open the view. If the same worker restarts, the
+dashboard records the restart and shows totals for the new process. Older
+workers can show `Unreported` for delivery totals. If you started a worker
+using explicit TLS files, its detach message includes the `--worker`, `--ca`,
+`--cert` and `--key` arguments needed to reopen it.
 
 `pause` stops new tasks while accepted tasks finish. `drain` also
 changes to `drained` after accepted work finishes; `resume` allows new tasks.

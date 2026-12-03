@@ -444,6 +444,11 @@ def check_dashboard(binary, root):
     interrupted = subprocess.run([*fill, *limits, *runtime, "--construction", "staged", "--quiet"],
                                  capture_output=True, timeout=90, env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="publication-ready"))
     assert interrupted.returncode == 86 and len(list(private.glob("*.gplot.partial"))) == 1, interrupted.stderr
+    for inspection in ([], ["--inspect"]):
+        interrupted_status = json.loads(subprocess.check_output([binary, "status", private, "--config", os.devnull, *inspection, "--json"]))
+        lane, = interrupted_status["destinations"]
+        assert lane["reason"] == "total-member-limit" and lane["pending_files"] == 1 and not lane["completed_files"], lane
+        assert interrupted_status["diagnosis"]["status"] == lane["diagnosis"]["status"] == "stale-owner", lane
     result = subprocess.run([*fill, "--resume", *runtime, "--construction", "staged", "--json"],
                             capture_output=True, check=True, timeout=90)
     recovered = json.loads(result.stdout.splitlines()[-1])
@@ -478,6 +483,8 @@ def check_dashboard(binary, root):
 
         opening = until(b"q Close")
         assert b"\x1b[?1049h" in opening and b"2 saved members" in opening, opening
+        assert b"Saved job" in opening and b"Fill complete. Member limit reached." in opening, opening
+        assert b"Check files on disk with --inspect" in opening, opening
         os.write(primary, b"2")
         until(b"Reading or limit")
         os.write(primary, b"5")
@@ -519,6 +526,10 @@ def check_dashboard(binary, root):
         os.write(primary, b"\t")
         narrow_navigation = until(b"Tab  Next view")
         assert b"[Plot activity]" in narrow_navigation, narrow_navigation
+        os.write(primary, b"1")
+        until(b"Fill complete. Member limit reached.")
+        os.write(primary, b"4")
+        until(b"[Plot activity]")
         os.write(primary, b"/absent-worker\n")
         until(b"No matching rows")
         os.write(primary, b"/\n")
@@ -552,17 +563,29 @@ def check_dashboard(binary, root):
     assert snapshot(directory) == before, "dashboard changed a saved farm"
     print("PASS durable member accounting, redirected output, terminal navigation, resize and read-only detach", flush=True)
     for mode in ("terminal", "redirected", "detach"):
-        target = root / ("dashboard fill " + mode)
+        target = root / ("dashboard owner's $plots" if mode == "detach" else "dashboard fill " + mode)
         target.mkdir()
+        program = str(binary)
+        if mode == "detach":
+            alias = root / "plotter's binary\x1b\n"
+            alias.symlink_to(binary)
+            program = "./" + alias.name
+        fill_limits = ["-k", "20", "--group-members", "1", "--max-groups", "8",
+                       "--max-total-members", "8", "--capacity-bytes", "128M", "--leave-free", "0"]
+        selector = [str(target)]
+        if mode == "redirected":
+            review = root / "dashboard saved preview.plan"
+            subprocess.run([program, "plan", str(target), "--config", os.devnull, *runtime, *fill_limits, "--save-plan", str(review)],
+                           capture_output=True, check=True, timeout=90)
+            selector = ["--from-plan", str(review)]
         primary, terminal = pty.openpty()
         initial = termios.tcgetattr(terminal)
         columns, rows = {"terminal": (168, 40), "redirected": (120, 24), "detach": (80, 24)}[mode]
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         with tempfile.TemporaryFile() as paths:
-            process = subprocess.Popen([str(binary), "fill", str(target), "--config", os.devnull, *map(str, limits),
-                                        *runtime, "-k", "20", "--group-members", "1", "--max-groups", "8",
-                                        "--max-total-members", "8", "--capacity-bytes", "128M", "--tui"],
-                                       stdin=terminal, stderr=terminal, stdout=paths if mode == "redirected" else terminal,
+            process = subprocess.Popen([program, "fill", *selector, "--config", os.devnull, *map(str, limits),
+                                        *runtime, *fill_limits, "--tui"],
+                                       cwd=root, stdin=terminal, stderr=terminal, stdout=paths if mode == "redirected" else terminal,
                                        env={**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor" if mode == "terminal" else "",
                                             "NO_COLOR": "1" if mode == "detach" else ""}, preexec_fn=foreground)
             try:
@@ -576,7 +599,7 @@ def check_dashboard(binary, root):
                         break
                     if mode == "redirected" and paths.tell() and process.poll() is None:
                         streaming = True
-                    if mode == "detach" and not detached and b"\x1b[?1049h" in data and any(target.glob("*.gplot")):
+                    if mode != "terminal" and not detached and b"\x1b[?1049h" in data and any(target.glob("*.gplot")):
                         os.write(primary, b"q")
                         detached = True
                 assert process.poll() == 0 and termios.tcgetattr(terminal) == initial, bytes(data[-4000:])
@@ -617,16 +640,34 @@ def check_dashboard(binary, root):
                         raise AssertionError("wide dashboard split its three metric labels across terminal rows")
                 normal = bytes(data).split(leave)[1]
                 assert b"8 new durable members" in normal, normal
+                assert data.count(b"Plotting continues in this terminal.") == (mode != "terminal"), normal
+                if detached:
+                    hint, = re.findall(rb"Reattach from another terminal with\r*\n  ([^\r\n]+)\r*\n", normal)
                 expected = {os.fsencode(path) for path in target.glob("*.gplot")}
                 assert len(expected) == 8
                 if mode == "redirected":
                     paths.seek(0)
                     published = paths.read().splitlines()
                     assert streaming and len(published) == 8 and set(published) == expected, published
+                    assert detached and shlex.split(os.fsdecode(hint))[1:] == [
+                        "status", "--manifest", str(private_record(target, "grow-farm.plan")), "--tui"], normal
                 else:
                     published = [path for line in normal.splitlines() if (path := line.removeprefix(b"\x1b[K")) in expected]
                     if mode == "detach":
                         assert detached and len(published) >= 2, normal
+                        assert b"\x1b" not in hint, hint
+                        words = subprocess.check_output(["bash", "-c", "printf '%s\\0' " + os.fsdecode(hint)], cwd=root.parent)
+                        executable, *arguments = map(os.fsdecode, words.split(b"\0")[:-1])
+                        assert Path(executable).is_absolute() and Path(executable).samefile(binary), hint
+                        assert arguments == ["status", str(target), "--tui"], hint
+                        process = subprocess.Popen(["bash", "-c", "exec " + os.fsdecode(hint)], cwd=root.parent,
+                                                   stdin=terminal, stderr=terminal, stdout=subprocess.PIPE,
+                                                   env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"}, preexec_fn=foreground)
+                        reopened = until(b"q Close")
+                        assert b"8 saved members" in reopened, reopened
+                        os.write(primary, b"q")
+                        stdout, _ = process.communicate(timeout=15)
+                        assert process.returncode == 0 and not stdout and termios.tcgetattr(terminal) == initial
                     else:
                         assert len(published) == 1, normal
             finally:
@@ -1335,6 +1376,30 @@ def check_farm_membership_lifecycle(run, command, verify, root):
         assert header(path)[3] == 1
         verify(path)
 
+    # An offline retired writer keeps its grants. The surviving drive can
+    # finish at a lower member limit with unstarted grants still on record.
+    original = [root / "lowered survivor a", root / "lowered survivor b"]
+    for destination in original:
+        destination.mkdir()
+    run("fill", *original, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 3, "--max-total-members", 3,
+        "--capacity-bytes", "64M", "--leave-free", 0, "--destination-temp", "off", "--seed", SEED, "-f", FARMER,
+        "--pool-ph", POOL, "--quiet", point="publication-renamed", code=86)
+    survivor = next(destination for destination in original if list(destination.glob("*.gplot")))
+    peer = next(destination for destination in original if destination != survivor)
+    run("pause", survivor, "--policy-only", "--quiet")
+    offline = peer.rename(root / "absent lowered peer")
+    try:
+        run("retire", survivor, "--destination", peer, "--quiet", code=(0, 2))
+        run("fill", survivor, *runtime, "--max-total-members", 1, "--quiet")
+        run("resume", survivor, "--policy-only", "--quiet")
+        for inspection in ([], ["--inspect"]):
+            status = json.loads(run("status", survivor, *inspection, "--json", code=2).stdout)
+            lane, = (d for d in status["destinations"] if d["membership"] == "member")
+            assert status["required_destinations"] == 1 and status["diagnosis"]["status"] == lane["status"] == "complete"
+            assert lane["reason"] == "total-member-limit" and lane["completed_members"] == 1 < lane["admitted_members"]
+    finally:
+        offline.rename(peer)
+
     controlled = root / "resume starts idle work"
     controlled.mkdir()
     run("fill", controlled, "-k", 18, "--group-members", 1, "--max-groups", 1,
@@ -1488,7 +1553,11 @@ def check_farm_updates(run, command, verify, root):
     assert status["destinations"][0]["owner"]["status"] == "stopped"
     assert not status["destinations"][0]["owner"]["lock_held"]
     assert status["destinations"][0]["completed_files"] == 1 and status["destinations"][0]["completed_members"] == 2
-    assert status["destinations"][0]["next_action"] and snapshot(directory) == before
+    assert status["diagnosis"]["status"] == status["destinations"][0]["status"] == "complete"
+    human = run("status", directory).stdout
+    assert status["diagnosis"]["condition"] in human and "Member limit reached" in human and "2 saved members" in human
+    assert status["diagnosis"]["next_safe_action"] == "No action needed for this fill."
+    assert snapshot(directory) == before
     status_review = root / "status.plan"
     run("plan", directory, "--save-plan", status_review)
     offline = root / "offline future policy"
@@ -1507,7 +1576,11 @@ def check_farm_updates(run, command, verify, root):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = json.loads(run("fill", "--status", directory, "--json").stdout)
-                assert locked["inspection_complete"]
+                assert locked["inspection_complete"] and locked["diagnosis"]["status"] == "complete"
+                with private_record(directory, "grow-farm.owner").open("rb") as owner:
+                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held = json.loads(run("status", directory, "--json").stdout)
+                    assert held["destinations"][0]["owner"]["lock_held"] and held["diagnosis"]["status"] == "owner-unconfirmed"
                 run("plan", directory, "--json")
             finally:
                 os.close(fd)
@@ -1569,7 +1642,8 @@ def check_farm_updates(run, command, verify, root):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             queued = json.loads(run("fill", "--update", directory, "--capacity-bytes", "80M", *runtime, "--json").stdout)
             assert queued["status"] == "queued"
-            assert json.loads(run("plan", "--status", directory, "--json").stdout)["update_status"] == "queued"
+            waiting = json.loads(run("plan", "--status", directory, "--json").stdout)
+            assert waiting["update_status"] == waiting["diagnosis"]["status"] == "queued"
             run("fill", "--cancel-update", directory)
             cancelled = json.loads(run("status", directory, "--json").stdout)
             assert cancelled["update_status"] == "cancelled"
@@ -1605,6 +1679,7 @@ def check_farm_updates(run, command, verify, root):
         assert status["destinations"][0]["owner"]["status"] == "unavailable"
         assert status["destinations"][1]["owner"]["checked"] and status["destinations"][1]["owner"]["status"] == "stopped"
         assert status["destinations"][1]["completed_members"] == 5
+        assert status["diagnosis"]["status"] == "unavailable" and status["destinations"][1]["diagnosis"]["status"] == "complete"
     finally:
         offline.rename(directory)
     assert (snapshot(directory), snapshot(added)) == before
@@ -1620,6 +1695,7 @@ def check_farm_updates(run, command, verify, root):
         controlled = json.loads(run("status", directory, "--json").stdout)
         by_directory = {entry["directory"]: entry for entry in controlled["destinations"]}
         assert controlled["control"] == "active" and by_directory[str(added)]["status"] == intent
+        assert controlled["diagnosis"]["status"] == intent and "--destination" in controlled["diagnosis"]["next_safe_action"]
         assert by_directory[str(directory)]["status"] != intent
         run("resume", directory, "--destination", added, "--quiet")
         assert {path: digest(path) for path in protected} == protected, "idle lifecycle command changed completed plots"
@@ -1627,6 +1703,17 @@ def check_farm_updates(run, command, verify, root):
     assert {path: digest(path) for path in protected} == protected, "repeat fill regenerated completed work"
     deep = json.loads(run("status", added, "--inspect", "--json").stdout)
     assert deep["inspection_kind"] == "construction" and deep["inspection_complete"]
+    assert deep["diagnosis"]["status"] == "complete" and "inspected" in deep["diagnosis"]["evidence"]
+    progress = private_record(Path(deep["destinations"][-1]["directory"]), "grow-farm.progress")
+    held = root / "unavailable final drive observation"
+    progress.rename(held)
+    try:
+        unknown = json.loads(run("status", directory, "--json", code=2).stdout)
+        assert not unknown["destinations"][-1]["observation_available"] and unknown["destinations"][0]["status"] == "complete"
+        assert unknown["diagnosis"]["status"] == "observations-unavailable" and "--inspect" in unknown["diagnosis"]["next_safe_action"]
+        assert "Partial counts" in run("status", directory, code=2).stdout
+    finally:
+        held.rename(progress)
     watched_before = snapshot(directory), snapshot(added)
     samples = watch_status(command, root / "status-watch.log", added)
     assert all(sample["read_only"] and sample["inspection_kind"] == "saved-progress" for sample in samples)
@@ -1831,6 +1918,7 @@ def check_paused_destination(run, verify, root):
         lanes = {Path(lane["directory"]): lane for lane in status["destinations"]}
         assert status["inspection_complete"] and lanes[left]["control"] == "paused" and lanes[left]["pending_files"] == 1
         assert lanes[right]["completed_members"] == 3 and lanes[right]["pending_files"] == 0
+        assert status["diagnosis"]["status"] == "paused" and lanes[right]["diagnosis"]["status"] == "complete"
         verify(right_plot)
         right_stamp = stamp(right_plot)
         run("resume", left, "--destination", left, "--policy-only", "--quiet")
@@ -2155,6 +2243,7 @@ def check_empty_capacity_probe(run, root, keys, construction):
     before = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)["destinations"]
     closed = before[0]
     assert closed["reason"] == "capacity" and closed["completed_files"] < closed["allocation_grant_files"]
+    assert closed["diagnosis"]["status"] == "complete" and closed["diagnosis"]["condition"] == "Capacity reached."
     prefix = f"grow-group-{closed['completed_files']:020d}"
     placeholders = list(probe_dirs[0].glob(prefix + "*.gplot.partial"))
     assert len(placeholders) <= 1
@@ -2212,6 +2301,7 @@ def check_missing_sealed_groups(run, verify, root):
         assert (lane["admitted_files"], lane["admitted_members"]) == (3, 5), lane
         assert (lane["missing_files"], lane["missing_members"]) == (missing_files, missing_members), lane
         assert lane["completed_members"] == 5 - missing_members, lane
+        assert result["diagnosis"]["status"] == ("missing-outputs" if missing_files else "complete"), result["diagnosis"]
         if missing_files:
             assert lane["status"] == "missing-outputs" and "--policy-only" in lane["next_action"], lane
             assert str(directory) in lane["next_action"] and "Rebuild" in lane["next_action"]
@@ -6182,7 +6272,9 @@ def check_replot(binary, root, reference=None):
     # Old receipts bind the original native stamp. A basename cannot recover
     # a changed stamp without the whole-file fingerprint saved by newer reviews.
     handoff_status = ["status", "--manifest", private_record(farm, "grow-farm.plan"), "--inspect"]
-    assert json.loads(run(*handoff_status, "--json").stdout)["inspection_complete"]
+    handoff = json.loads(run(*handoff_status, "--json").stdout)
+    assert handoff["inspection_complete"] and handoff["diagnosis"]["status"] == "complete"
+    assert handoff["destinations"][0]["reason"] == "fixed-assignment"
     completed = json.loads(run("status", review_file, "--json").stdout)["completed_outputs"][0]
     saved_stamp = completed["saved_replacement_stamp"]
     first = hashlib.sha256(bytes.fromhex(group) + bytes((0, 0, meta))).hexdigest()

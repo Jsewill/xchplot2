@@ -388,7 +388,7 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
     return args;
 }
 
-int pos2gpu::run_group_command(std::string_view command, std::vector<std::string> const& tokens, std::chrono::steady_clock::time_point started,
+int pos2gpu::run_group_command(std::string_view program, std::string_view command, std::vector<std::string> const& tokens, std::chrono::steady_clock::time_point started,
     std::optional<uint64_t> configured_delete_ahead)
 {
     for (size_t i = 0; i < tokens.size(); ++i)
@@ -402,6 +402,7 @@ int pos2gpu::run_group_command(std::string_view command, std::vector<std::string
     try
     {
         auto args = command_arguments(command, tokens, configured_delete_ahead);
+        args.program = program;
         args.command_started = started;
         return run_group(args);
     }

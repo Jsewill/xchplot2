@@ -19,11 +19,11 @@ void verify_compute_broker(group_grow::pool::PoolIdentity const&, std::string co
 std::vector<group_grow::pool::PoolIdentity> saved_compute_pools(std::filesystem::path const&);
 group_grow::pool::PoolIdentity selected_worker_pool(group_grow::pool::PoolIdentity const&, std::string const& selector);
 group_grow::pool::PoolChoice pick_compute_pool(group_grow::pool::ComputeDiscovery*,
-    std::span<group_grow::pool::PoolIdentity const>, group_grow::pool::PairingPolicy, std::string const& selector, bool list_only,
-    bool plotting, group_grow::DashboardAppearanceOptions& appearance);
+    std::span<group_grow::pool::PoolIdentity const>, group_grow::pool::PairingPolicy, std::string const& selector,
+    group_grow::pool::PoolPicker, group_grow::DashboardAppearanceOptions& appearance);
 group_grow::pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory,
     group_grow::pool::ComputeDefaults const& defaults, std::string const& name,
-    std::string const& purpose, std::string const& pool_selector, bool tui,
+    group_grow::pool::PoolPicker, std::string const& pool_selector, bool tui,
     group_grow::DashboardAppearanceOptions& appearance, std::stop_token stop = {}, std::function<void(std::string)> const& notice = {});
 int run_compute_approval(int argc, char** argv);
 }

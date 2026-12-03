@@ -468,12 +468,12 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     auto legacy = std::async(std::launch::async, [&]
     {
         auto channel = listener.accept(3000);
-        for (auto operation : {23, 19, 18, 18, 2, 2, 2, 25, 2, 1, 24, 2, 26, 8, 23, 19, 18, 2, 2})
+        for (auto operation : {23, 19, 18, 18, 2, 2, 2, 25, 2, 1, 24, 2, 26, 8, 23, 19, 18, 2, 2, 32, 15, 15})
         {
             auto frame = channel.receive(); Reader input(frame.payload); Writer reply;
             require(frame.type == Message::Control && input.u32() == 8 && input.u8() == operation,
                 "client repeated an unsupported broker operation");
-            if (operation == 23 || operation == 19 || operation == 24 || operation == 25 || operation == 26)
+            if (operation == 23 || operation == 19 || operation == 24 || operation == 25 || operation == 26 || operation == 32)
             { reply.u8(1); reply.string("unknown broker operation"); channel.send(Message::Error, reply.data()); }
             else if (operation == 8)
                 channel.send(Message::Reply, reply.data());
@@ -481,6 +481,12 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
             {
                 reply.string("new-owner"); reply.string("new-session"); reply.string("epoch"); reply.u64(2);
                 channel.send(Message::Reply, reply.data());
+            }
+            else if (operation == 15)
+            {
+                reply.u8(uint8_t(StatusSection::Workers)); reply.string("legacy broker");
+                for (unsigned i = 0; i < 8; ++i) reply.u64(0);
+                reply.u32(0); channel.send(Message::Reply, reply.data());
             }
             else if (operation == 18)
             {
@@ -520,6 +526,11 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     owner.delivered(Lease{}, {1, 4, 32}, path);
     require(owner.generation_hint(session, request, &slots, &availability, {}, &roster) == 3 && !roster &&
         !bounded.acquire(session, request, until), "new session lost the older broker's capacity fallback");
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        auto page = owner.status({StatusSection::Workers, 0, 1, true});
+        require(page.host == "legacy broker" && !page.performance, "legacy broker reported unsupported performance counters");
+    }
     legacy.get();
     Listener successor({"127.0.0.1", 0}, server_tls);
     auto upgraded = std::async(std::launch::async, [&]
@@ -2363,6 +2374,7 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
     auto page = owner.status({StatusSection::Jobs});
     require(page.queued == 1 && page.job_records.size() == 1 && page.job_records.front().waiting == WaitReason::NoWorkers,
         "workerless queue status omitted its reason");
+    auto performance = [&] { return owner.status({StatusSection::Workers, 0, 1, true}).performance.value(); };
     auto offered = offer("status-worker", 9999); auto const first_epoch = worker.register_worker(offered);
     auto alternate = endpoint; alternate.server_name = "localhost";
     BrokerClient routed(alternate, worker_tls);
@@ -2408,6 +2420,9 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
         workers.worker_records[0].capacity == offered.capacity && workers.worker_records[0].endpoint == offered.endpoint,
         "status confused broker reservations with registered worker capacity");
     worker.worker_admission(offered.instance, WorkerAdmission::Paused);
+    auto const held = performance();
+    require(held.held == 1 && !held.ready && !held.open_slots && held.offered_slots == 1 && held.reserved_slots == 1,
+        "broker performance confused held or reserved slots with available capacity");
     auto const paused = admission(session, second);
     require(paused.registered == 1 && !paused.eligible && paused.waiting[size_t(WaitReason::WorkerPaused)] == 1,
         "a paused worker looked unregistered or available");
@@ -2436,7 +2451,17 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
         encoded.find(lease->epoch) == std::string::npos && encoded.find("private-task-input") == std::string::npos,
         "status leaked private task or authorization material");
     worker.finish(*lease);
+    require(!performance().members, "a worker finish was counted as a validated generation delivery");
+    owner.delivered(*lease, {1000000, 16, 1024});
+    rejects([&] { owner.delivered(*lease, {1000000, 16, 1024}); });
     owner.cancel(session, second.task_id, second.attempt);
+    auto codec = owner.acquire(session, pack_task("status-codec", 3));
+    require(codec && worker.begin(*codec, codec->owner_identity), "status codec task was not admitted");
+    worker.finish(*codec); owner.delivered(*codec, {1000000, 24, 128});
+    auto const totals = performance();
+    require(totals.members == lease->task.work_units && totals.chunks == codec->task.chunk_count &&
+        totals.output_bytes == 1152 && totals.ready == 1 && totals.open_slots == 1 && !totals.held && !totals.reserved_slots,
+        "broker delivery telemetry mixed codec units, repeated an observation, or lost released capacity");
     require(admission(session, second).available_slots == 1, "a released worker still appeared occupied");
     require(worker.retire_worker(offered.instance) && owner.status().worker_records.empty(), "idle authority did not retire after reservations finished");
     require(!admission(session, second).registered, "a withdrawn worker remained visible as registered");

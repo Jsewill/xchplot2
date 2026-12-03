@@ -330,6 +330,32 @@ void foreground(bool private_console)
     }
     check(console.take().find("\033[?25h\033[?1049l") != std::string::npos && restored(),
         "dashboard destruction did not restore cursor, screen and console modes");
+    {
+        using Frame = group_grow::DashboardFrame;
+        group_grow::DashboardTerminal dashboard(true);
+        dashboard.broker_routes(2);
+        Frame broker;
+        broker.role = Frame::Role::broker;
+        broker.title = "Pool broker";
+        broker.metrics[0] = {"Generation pace", "2.20 s/member"};
+        broker.job_pools.push_back({std::string(64, 'a'), "Farm pool", "192.0.2.2:18444", "open", false, true});
+        broker.add(Frame::workers, "Barn worker", "Ready");
+        broker.add(Frame::stages, "Task 12", "Generate k28");
+        dashboard.observe(broker);
+        auto const home = console.take();
+        check(home.find("2.20 s/member") != home.npos && home.find("Overview") != home.npos, "broker overview lost its rate or navigation");
+        auto press = [&](wchar_t c) {
+            keys(input, std::wstring(1, c)); dashboard.navigate(); return console.take();
+        };
+        check(press(L'2').find("Barn worker") != home.npos, "the Workers tab did not open the broker roster");
+        check(press(L'3').find("Task 12") != home.npos, "the Tasks tab did not open the broker queue");
+        check(press(L'a').find("xchplot2 compute join") != home.npos, "the broker did not offer worker setup");
+        key(input, VK_ESCAPE, 27, 1, 0); dashboard.navigate(); console.take();
+        press(L']');
+        check(dashboard.take_broker_change() == 1 && !dashboard.take_broker_change(), "the selected broker did not advance once");
+        press(L'q');
+        check(!dashboard.active() && restored(), "closing the broker observer did not restore the console");
+    }
     std::cout << "{\"durable\":2}\n" << std::flush;
     ::_close(::_fileno(stdout));
     char machine[64];

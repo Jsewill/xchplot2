@@ -1876,9 +1876,107 @@ void dashboard_resource_history()
     }), "owner CPU history was absent on the first host poll");
 }
 
+void dashboard_activity_headline()
+{
+    using namespace grow_controller_test;
+    auto const consumer = wait_bit(ControllerWait::consumer);
+    auto const waits = consumer | wait_bit(ControllerWait::batch_full) | wait_bit(ControllerWait::destination_lanes);
+    require(progress_waits(waits, true) == "the current batch to drain" && progress_waits(consumer, true) == "work already in progress" &&
+        progress_waits(waits) == "work already in progress, the current batch to drain, a destination slot",
+        "controller headline or detail lost a wait reason");
+
+    Arguments args; args.dashboard_job = std::make_shared<DashboardJob>();
+    WorkerClientConfig client;
+    Backend::observe_pool(client, args);
+    WorkerGenerationCapacity capacity;
+    capacity.control_ns = 1; capacity.roster = std::make_shared<pool::GenerationRoster>();
+    auto& admission = capacity.availability.admission.emplace();
+    admission.registered = 1;
+    auto headline = [&](std::string const& activity, bool generation_only) {
+        DashboardFrame frame; frame.state = activity;
+        args.dashboard_job->fill(frame, true, 0, false, {}, generation_only);
+        return frame.state;
+    };
+    client.generation_capacity_changed(18, 2, capacity);
+    require(headline("Now generating members", true) == "No eligible worker for this member" &&
+        headline("2 stages active", false) == "2 stages active", "pool admission hid active I/O or claimed generation on an ineligible worker");
+    admission.eligible = 1;
+    client.generation_capacity_changed(18, 2, capacity);
+    require(headline("Now generating members", true) == "Eligible worker slots are busy", "occupied slots were attributed to this job");
+    admission.available_slots = 1;
+    client.generation_capacity_changed(18, 2, capacity);
+    require(headline("Now generating members", true) == "Now generating members", "a freed slot retained a stale admission headline");
+    args.local_compute = true;
+    Backend::observe_pool(client, args);
+    admission.eligible = admission.available_slots = 0;
+    client.generation_capacity_changed(18, 2, capacity);
+    require(headline("Now generating members", true) == "Now generating members", "remote capacity hid local generation");
+}
+
+void dashboard_pool_generation()
+{
+    using namespace grow_controller_test;
+    using Frame = DashboardFrame;
+    std::string const first(64, 'a'), second(64, 'b');
+    DashboardPoolHistory history;
+    history.delivered(first, 2, 100);
+    auto early = history.snapshot(500);
+    require(early.complete && early.all == Frame::PoolPerformance{2, 2, 400} && !early.all.seconds_per_member(early.window_ms),
+        "a subsecond generation observation produced a pool pace");
+    history.delivered(second, 3, 59000);
+    history.delivered(first, 4, 59000);
+    auto sample = history.snapshot(60000);
+    require(sample.window_ms == 59000 && sample.all == Frame::PoolPerformance{9, 7, 1000} &&
+        sample.pools.at(first) == Frame::PoolPerformance{6, 4, 1000} && sample.pools.at(second) == Frame::PoolPerformance{3, 3, 1000} &&
+        sample.all.seconds_per_member(sample.window_ms) == 59. / 7,
+        "overlapping pools did not share one actual owner window or expired batch");
+    auto idle = history.snapshot(120000);
+    require(idle.all == Frame::PoolPerformance{9, 0, 61000} && !idle.all.seconds_per_member(idle.window_ms),
+        "an idle pool retained a recent pace or forgot its validated generation");
+    for (size_t i = 0; i < Frame::Pool::limit; ++i) history.delivered(stream_state::digest(std::to_string(i)), 1, 120000);
+    auto bounded = history.snapshot(120000);
+    require(!bounded.complete && bounded.pools.size() == Frame::Pool::limit && bounded.all.members == 9 + Frame::Pool::limit,
+        "rotating pool selections exceeded the display bound or lost the all-pools total");
+
+    Arguments args; args.dashboard_job = std::make_shared<DashboardJob>();
+    WorkerClientConfig config; Backend::observe_pool(config, args);
+    WorkerTaskObservation task; task.worker_identity = "worker"; task.worker_instance = "first process";
+    task.kind = pool::Kind::GenerateCpu; task.broker_pool_id = first;
+    task.member_id_count = 2; config.generation_failed(task, "no validated result");
+    config.observe(task);
+    task.kind = pool::Kind::Pack; task.work_units = 12; task.member_id_count = 0; config.observe(task);
+    task.kind = pool::Kind::GenerateGpu; task.member_id_count = 3; task.broker_pool_id = second;
+    task.local_direct = true; config.observe(task);
+    task.worker_instance = "reconnected"; task.broker_pool_id = first; task.member_id_count = 1; config.observe(task);
+    task.broker_pool_id.reset(); config.observe(task); // Private executor, without a broker lease.
+    task.broker_pool_id = ""; config.observe(task);   // Explicit broker with no saved enrollment.
+    Frame frame; args.dashboard_job->fill(frame, true);
+    require(frame.pool_generation && !frame.pool_generation->complete && frame.pool_generation->all.members == 7 &&
+        frame.pool_generation->pools.size() == 2 && frame.pool_generation->pools.at(first).members == 3 &&
+        frame.pool_generation->pools.at(second).members == 3 && frame.metrics[1].detail == "0",
+        "pool generation credited a failed lease, private executor, codec window or publication");
+
+    std::array<char, 4096> storage{};
+    frame.activity_start = 0;
+    auto const length = dashboard_feed_detail::write_operations(storage, frame);
+    Frame decoded;
+    require(dashboard_feed_detail::read_operations(std::span(storage).first(length), decoded) &&
+        decoded.pool_generation == frame.pool_generation && decoded.activity_start == 0, "attachment lost validated pool generation");
+    require(dashboard_feed_detail::read_operations(std::span(storage).first(length - 1), decoded) &&
+        !decoded.pool_generation && decoded.activity_start == 0 && decoded.role == Frame::Role::fill,
+        "a partial pool trailer changed the legacy fill frame");
+    std::array<char, 240> limited{};
+    auto const used = dashboard_feed_detail::write_operations(limited, frame);
+    require(dashboard_feed_detail::read_operations(std::span(limited).first(used), decoded) && decoded.pool_generation &&
+        !decoded.pool_generation->complete && decoded.pool_generation->all == frame.pool_generation->all && decoded.pool_generation->pools.empty(),
+        "a full attach page lost the aggregate or reported complete attribution for omitted pools");
+}
+
 void owner_dashboard_feed()
 {
     dashboard_resource_history();
+    dashboard_activity_headline();
+    dashboard_pool_generation();
     DashboardJob healed;
     DashboardFrame::Ledger present{"/farm/a", "missing-outputs", true, 2, 5, 1, 3, 3, 9};
     DashboardFrame::Ledger absent{"/farm/b", "unavailable", false, {}, {}, {}, {}, 1, 3};
@@ -2034,12 +2132,13 @@ void owner_dashboard_feed()
     DashboardFrame snapshot;
     progress.fill(snapshot, true);
     auto const& worker_rows = snapshot.rows[DashboardFrame::workers];
-    require(std::any_of(worker_rows.begin(), worker_rows.end(), [](auto const& row)
-        { return row.value == "worker" && row.detail == "1 failed assignment   insufficient memory"; }) &&
-        std::any_of(worker_rows.begin(), worker_rows.end(), [](auto const& row)
-        { return row.value == "worker" && row.detail == "GPU   1 eligible slot   endpoint   worker id"; }) &&
+    require(std::count_if(worker_rows.begin(), worker_rows.end(), [](auto const& row) { return row.value == "worker"; }) == 1 &&
+        std::any_of(worker_rows.begin(), worker_rows.end(), [](auto const& row) {
+            return row.value == "worker" && row.detail.find("1 failed assignment. insufficient memory") != row.detail.npos &&
+                row.detail.find("1 eligible slot") != row.detail.npos && row.detail.find("Worker ID id") != row.detail.npos;
+        }) &&
         std::none_of(worker_rows.begin(), worker_rows.end(), [](auto const& row) { return row.detail.find(" delivered") != row.detail.npos; }),
-        "an unsuccessful worker did not show its failure separately from delivered work");
+        "worker availability and failure must share one record without counting failed work");
     require(progress.delivery("id", "process", 1, 100, 10, 4, 2, 3, 0) == "worker",
         "a failed assignment consumed the worker's first validated delivery announcement");
     DashboardFrame readings;
@@ -2049,9 +2148,10 @@ void owner_dashboard_feed()
     std::array active_phase{DashboardFrame::Row{"packing   1 active", "128 KiB written"}};
     progress.fill(readings, true, 0, false, active_phase);
     auto const& delivered = readings.rows[DashboardFrame::workers];
-    require(std::any_of(delivered.begin(), delivered.end(), [](auto const& row) {
+    require(std::count_if(delivered.begin(), delivered.end(), [](auto const& row) { return row.value == "worker"; }) == 1 &&
+        std::any_of(delivered.begin(), delivered.end(), [](auto const& row) {
         return row.value == "worker" && row.detail.starts_with("1 delivered") &&
-            row.detail.find("Total validated") != std::string::npos;
+            row.detail.find("Total validated") != std::string::npos && row.detail.find("1 eligible slot") != row.detail.npos;
     }), "the worker view lost the validated delivery or its timing");
     auto const& stages = readings.rows[DashboardFrame::stages];
     require(readings.activity_start == 5 && stages[0].value == "Generate" && stages[1].value == "Transfer" &&

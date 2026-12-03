@@ -36,6 +36,7 @@ struct AdvertisedPool
 {
     std::map<std::pair<std::string, std::string>, AdvertisedBroker> brokers;
     std::vector<Endpoint> pairing_routes() const;
+    bool describe(PoolChoice&, PairingPolicy minimum, Endpoint const* pinned = nullptr) const;
 };
 using AdvertisedPools = std::map<std::string, AdvertisedPool>;
 std::vector<PoolChoice> pool_choices(AdvertisedPools const&, std::span<PoolIdentity const> saved = {},

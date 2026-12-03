@@ -1,4 +1,5 @@
 #include "host/ComputeDiscovery.hpp"
+#include "host/ComputeAddress.hpp"
 #include "host/ComputePool.hpp"
 #ifdef _WIN32
 #include <winsock2.h>
@@ -89,6 +90,11 @@ int main()
 {
     try
     {
+        for (auto host : {"192.168.4.25", "orchard.local", "fd00::19", "2001:db8::123", "::ffff:10.1.2.3"})
+            if (!worker_route_host(host)) throw std::runtime_error("worker setup discarded a usable broker address");
+        for (auto host : {"localhost", "LOCALHOST.", "0.0.0.0", "127.7.5.2", "127.1", "0x7f000001", "::", "::1",
+                          "::ffff:127.0.0.1", "fe80::2%3", "fe80::2", "224.0.0.1", "host name", "farm..", "auto;echo"})
+            if (worker_route_host(host)) throw std::runtime_error("worker setup copied a local or invalid broker address");
         DiscoveryOptions options; options.pool_id = random_token(); options.node_id = random_token().substr(0, 32);
         auto const enrolled_pool = options.pool_id;
         options.name = "test storage"; options.server_name = "pool.local"; options.interfaces = {"lo"};
@@ -190,6 +196,20 @@ int main()
                 throw std::runtime_error("public discovery did not provide one choice for each advertised test pool");
         if (std::any_of(choices.begin(), choices.end(), [](auto const& p) { return p.selectable(); }))
             throw std::runtime_error("a private-invitation minimum allowed a first-time join");
+        auto announced = std::find_if(choices.begin(), choices.end(), [&](auto const& p) { return p.id == options.pool_id; });
+        if (announced == choices.end() || !announced->advertised() || announced->broker_policy != "code" || announced->join_policy != "invite")
+            throw std::runtime_error("chooser confused the broker's announced policy with the local enrollment minimum");
+        AdvertisedPool mixed;
+        Endpoint first_route{"127.0.0.1", 2001}, second_route{"127.0.0.1", 2002}, unseen{"127.0.0.1", 2003};
+        mixed.brokers[{"First pool", "first broker"}] = {{first_route}, true, PairingPolicy::Open};
+        mixed.brokers[{"Second pool", "second broker"}] = {{second_route}, true, PairingPolicy::Code};
+        PoolChoice display;
+        if (!mixed.describe(display, PairingPolicy::Open) || display.name != "First pool" ||
+            display.endpoint != endpoint_text(first_route) || display.broker_policy != "varies by broker" ||
+            !mixed.describe(display, PairingPolicy::Open, &second_route) || display.name != "Second pool" ||
+            display.endpoint != endpoint_text(second_route) || display.broker_policy != "code" ||
+            mixed.describe(display, PairingPolicy::Open, &unseen))
+            throw std::runtime_error("announced pool name or enrollment policy belonged to a different selected route");
         PoolIdentity member; member.pool_id = enrolled_pool; member.defaults.plotting_source = true;
         auto saved = pool_choices(inventory, std::span(&member, 1), PairingPolicy::Invite);
         auto selected = std::find_if(saved.begin(), saved.end(), [&](auto const& p) { return p.id == enrolled_pool; });
@@ -198,7 +218,7 @@ int main()
         member.defaults.fill_only = true;
         auto ordinary = pool_choices({}, std::span(&member, 1));
         auto other_job = pool_choices({}, std::span(&member, 1), PairingPolicy::Invite, false);
-        if (!ordinary.front().plotting_source || !ordinary.front().fill_only || other_job.front().plotting_source ||
+        if (ordinary.front().advertised() || !ordinary.front().plotting_source || !ordinary.front().fill_only || other_job.front().plotting_source ||
             !other_job.front().fill_only || !other_job.front().selectable())
             throw std::runtime_error("a fill-only selection must allow withdrawal during fills and promotion during other jobs");
         if (!public_browser.brokers().empty()) throw std::runtime_error("public announcements entered authenticated broker selection");

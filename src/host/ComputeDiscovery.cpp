@@ -662,15 +662,17 @@ std::vector<DiscoveredCompute> ComputeDiscovery::services() const { return impl_
 AdvertisedPools ComputeDiscovery::pools() const
 {
     AdvertisedPools result;
-    for (auto const& service : services())
-    {
-        if (service.role != "broker") continue;
+    auto add = [&](DiscoveredCompute const& service, bool local) {
         auto& broker = result[service.pool_id].brokers[{service.name, service.instance}];
         if (std::find(broker.endpoints.begin(), broker.endpoints.end(), service.endpoint) == broker.endpoints.end())
             broker.endpoints.push_back(service.endpoint);
-        broker.pairing |= service.pairing;
-        if (service.policy) broker.policy = service.policy;
-    }
+        broker.pairing = service.pairing || (!local && broker.pairing);
+        if (local || service.policy) broker.policy = service.policy;
+    };
+    for (auto const& service : services()) if (service.role == "broker") add(service, false);
+    // The host can observe its own successful announcement even when its LAN
+    // does not loop multicast back. Its current policy supersedes an old echo.
+    if (auto own = announcement()) add(*own, true);
     return result;
 }
 std::vector<Endpoint> AdvertisedPool::pairing_routes() const
@@ -682,6 +684,34 @@ std::vector<Endpoint> AdvertisedPool::pairing_routes() const
                 if (std::find(result.begin(), result.end(), endpoint) == result.end()) result.push_back(endpoint);
     return result;
 }
+bool AdvertisedPool::describe(PoolChoice& row, PairingPolicy minimum, Endpoint const* pinned) const
+{
+    auto matches = [&](auto const& item) {
+        auto const& endpoints = item.second.endpoints;
+        return !endpoints.empty() && (!pinned || std::any_of(endpoints.begin(), endpoints.end(), [&](auto const& e) {
+            return e.host == pinned->host && e.port == pinned->port;
+        }));
+    };
+    auto accepting = [&](auto const& item) { return matches(item) && item.second.pairing && item.second.policy != PairingPolicy::Invite; };
+    auto selected = std::find_if(brokers.begin(), brokers.end(), accepting);
+    if (selected == brokers.end()) selected = std::find_if(brokers.begin(), brokers.end(), matches);
+    if (selected == brokers.end()) return false;
+    auto const& broker = selected->second;
+    row.name = selected->first.first;
+    row.endpoint = endpoint_text(pinned ? *pinned : broker.endpoints.front());
+    row.can_join = accepting(*selected) && minimum != PairingPolicy::Invite;
+    auto policy = [&](PairingPolicy required) -> std::string {
+        if (!accepting(*selected)) return "invite";
+        auto mode = std::max(required, broker.policy.value_or(PairingPolicy::Code));
+        if (std::any_of(brokers.begin(), brokers.end(), [&](auto const& other) {
+            return accepting(other) && std::max(required, other.second.policy.value_or(PairingPolicy::Code)) != mode;
+        })) return "varies by broker";
+        return pairing_policy_name(mode);
+    };
+    row.broker_policy = policy(PairingPolicy::Open);
+    row.join_policy = policy(minimum);
+    return true;
+}
 std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::span<PoolIdentity const> saved, PairingPolicy minimum,
     bool include_fill_source)
 {
@@ -691,37 +721,17 @@ std::vector<PoolChoice> pool_choices(AdvertisedPools const& advertised, std::spa
     {
         bool preferred = member.pool_id == preferred_pool;
         auto const name = member.can_invite ? member.name : "Pool " + member.pool_id.substr(0, 12);
-        choices[member.pool_id] = {member.pool_id, name, member.defaults.broker, "enrolled", true, false, preferred,
+        choices[member.pool_id] = {member.pool_id, name, member.defaults.broker, {}, {}, true, false, preferred,
             member.defaults.used_for_plotting(include_fill_source), member.defaults.plotting_source && member.defaults.fill_only};
     }
     for (auto const& [id, pool] : advertised)
     {
         auto& row = choices[id]; row.id = id;
-        auto accepting = [](auto const& item) { return item.second.pairing && item.second.policy != PairingPolicy::Invite; };
-        auto selected = std::find_if(pool.brokers.begin(), pool.brokers.end(), accepting);
-        if (selected == pool.brokers.end()) selected = pool.brokers.begin();
-        auto const& broker = selected->second;
-        row.name = selected->first.first; row.endpoint = endpoint_text(broker.endpoints.front());
-        row.can_join = accepting(*selected) && minimum != PairingPolicy::Invite;
-        if (row.enrolled) row.policy = "enrolled";
-        else if (!row.can_join) row.policy = "invitation required";
-        else
-        {
-            auto mode = std::max(minimum, broker.policy.value_or(PairingPolicy::Code));
-            row.policy = pairing_policy_name(mode);
-            if (std::any_of(pool.brokers.begin(), pool.brokers.end(), [&](auto const& other) {
-                return accepting(other) && std::max(minimum, other.second.policy.value_or(PairingPolicy::Code)) != mode;
-            })) row.policy = "varies by broker";
-        }
+        if (!pool.describe(row, minimum) && !row.enrolled) choices.erase(id);
     }
     std::vector<PoolChoice> result;
     for (auto& [id, row] : choices)
-    {
-        if (row.worker_default) row.policy += " (worker default)";
-        if (row.fill_only) row.policy += " (ordinary fills only)";
-        else if (row.plotting_source) row.policy += " (plotting source)";
         result.push_back(std::move(row));
-    }
     return result;
 }
 std::vector<Endpoint> ComputeDiscovery::brokers() const

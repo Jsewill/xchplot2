@@ -1215,6 +1215,15 @@ Channel Listener::accept(unsigned poll_ms)
     channel->peer = fingerprint(peer.get()); channel->enroll(true, until); check_deadline(until); return Channel(std::move(channel));
 }
 Endpoint Listener::endpoint() const { return impl_->endpoint; }
+Endpoint Listener::local_endpoint() const
+{
+    auto const& bound = impl_->bound;
+    auto ipv4 = std::find_if(bound.begin(), bound.end(), [](auto const& e) { return e.host == "0.0.0.0"; });
+    auto local = ipv4 == bound.end() ? bound.front() : *ipv4;
+    if (local.host == "::") local.host = "::1";
+    else if (local.host == "0.0.0.0") local.host = "127.0.0.1";
+    return local;
+}
 std::vector<Endpoint> Listener::bound_endpoints() const { return impl_->bound; }
 std::string random_token()
 {
@@ -1225,6 +1234,32 @@ std::string random_token()
 std::string certificate_identity(std::string const& path)
 {
     return fingerprint(certificate_from_file(path).get());
+}
+std::string certificate_server_name(std::string const& path, std::string const& host)
+{
+    auto cert = certificate_from_file(path);
+    if (numeric_host(host) ? X509_check_ip_asc(cert.get(), host.substr(0, host.find('%')).c_str(), 0) == 1 :
+        X509_check_host(cert.get(), host.c_str(), host.size(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, nullptr) == 1) return host;
+    auto names = static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert.get(), NID_subject_alt_name, nullptr, nullptr));
+    std::unique_ptr<GENERAL_NAMES, decltype(&GENERAL_NAMES_free)> held(names, GENERAL_NAMES_free);
+    for (int i = 0; i < sk_GENERAL_NAME_num(names); ++i)
+    {
+        auto const* name = sk_GENERAL_NAME_value(names, i);
+        if (name->type == GEN_DNS)
+        {
+            auto dns = name->d.dNSName;
+            std::string value(reinterpret_cast<char const*>(ASN1_STRING_get0_data(dns)), size_t(ASN1_STRING_length(dns)));
+            if (value.starts_with("*.")) value.replace(0, 1, "worker");
+            if (!value.empty() && value.find('\0') == value.npos &&
+                X509_check_host(cert.get(), value.c_str(), value.size(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT, nullptr) == 1) return value;
+        }
+        else if (name->type == GEN_IPADD)
+        {
+            auto ip = name->d.iPAddress; auto size = ASN1_STRING_length(ip); char address[INET6_ADDRSTRLEN]{};
+            if ((size == 4 || size == 16) && ::inet_ntop(size == 4 ? AF_INET : AF_INET6, ASN1_STRING_get0_data(ip), address, sizeof(address))) return address;
+        }
+    }
+    return host; // The normal TLS name check will explain an unsuitable certificate.
 }
 void validate_tls_credentials(TlsOptions const& options)
 { (void)context(options, false); }

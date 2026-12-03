@@ -200,7 +200,7 @@ std::shared_ptr<group_grow::WorkProgress> progress_activity(std::weak_ptr<Progre
     std::erase_if(owner->work, [](auto const& entry) { return entry.expired(); });
     owner->work.push_back(result); return result;
 }
-std::string progress_waits(uint32_t mask);
+std::string progress_waits(uint32_t mask, bool headline = false);
 #ifdef XCHPLOT2_GROUP_COMMANDS
 std::shared_ptr<group_grow::WorkerIdentityReservation> reserve_plotting_worker(Arguments const& args)
 {
@@ -415,13 +415,22 @@ void dashboard_farm_io(group_grow::DashboardFrame& frame, Arguments const& args,
     frame.omitted[Frame::farm] += governor->farming_sources() - count;
 }
 
+std::string fill_status_command(Arguments const& args, fs::path const& path, std::string_view option = {})
+{
+    if (!args.dashboard || !args.dashboard->interactive()) return {};
+    auto command = pos2gpu::shell_program(args.program) + " status ";
+    if (!option.empty()) { command += option; command += ' '; }
+    return command + pos2gpu::shell_path(path) + " --tui";
+}
+
 class ProgressReporter
 {
 public:
     std::shared_ptr<ProgressRegistry> state;
     explicit ProgressReporter(Arguments const& args, std::string const& job = {}, std::optional<uint64_t> deadline = {},
-        std::string unscoped_log = {}, std::span<group_grow::farm::FarmingLogSampler const> migration_logs = {})
-        : args_(args), unscoped_log_(std::move(unscoped_log)), farm_deadline_(deadline.value_or(0))
+        std::string unscoped_log = {}, std::span<group_grow::farm::FarmingLogSampler const> migration_logs = {},
+        std::string status_command = {})
+        : args_(args), unscoped_log_(std::move(unscoped_log)), status_command_(std::move(status_command)), farm_deadline_(deadline.value_or(0))
     {
         if (args.parent_progress) { state = args.parent_progress; return; }
         if (!job.empty()) { feed_.emplace(job); observe_compute(args); }
@@ -468,6 +477,9 @@ public:
             {
                 bool const drawn = args_.dashboard && args_.dashboard->active();
                 bool const keys = drawn && args_.dashboard->keys();
+                if (keys && !status_command_.empty() && !args_.dashboard->active())
+                    std::osyncstream(std::cerr) << "Dashboard detached. Plotting continues in this terminal.\n"
+                        << "Reattach from another terminal with\n  " << status_command_ << '\n' << std::flush;
 #ifdef XCHPLOT2_GROUP_COMMANDS
                 if (drawn && args_.dashboard->interactive())
                 {
@@ -501,7 +513,8 @@ public:
                         elapsed[i] = std::max(elapsed[i], now > began ? (now - began) / 1000000000 : 0);
                     }
                 }
-                bool const active = std::any_of(counts.begin(), counts.end(), [](auto n) { return n != 0; });
+                auto const first_active = std::find_if(counts.begin(), counts.end(), [](auto n) { return n != 0; });
+                bool const active = first_active != counts.end();
                 auto const now = std::chrono::steady_clock::now();
                 bool const in_place = progress_in_place(args_);
                 if ((drawn || observing) && args_.dashboard_job)
@@ -511,8 +524,6 @@ public:
                     using Frame = group_grow::DashboardFrame;
                     auto const generated = state->generated.load(), assembled = state->members.load(), received = state->received_bytes.load();
                     auto const waits = state->waits.load();
-                    if (active) frame.state = "Running";
-                    else if (waits) frame.state = "Waiting for " + progress_waits(waits);
                     frame.add(Frame::stages, "Generate", std::to_string(generated) + (generated == 1 ? " member generated   " : " members generated   ") +
                         std::to_string(counts[size_t(Phase::generate)]) + " active");
                     frame.add(Frame::stages, "Transfer", group_grow::dashboard_bytes(received) + " received this session");
@@ -523,8 +534,12 @@ public:
                         phases[phase_count++] = {std::string(names[i]) + "   " + std::to_string(counts[i]) + " active   " + std::to_string(elapsed[i]) + " s",
                             "Phase I/O   " + group_grow::dashboard_bytes(read[i]) + " read   " + group_grow::dashboard_bytes(written[i]) + " written"};
                     auto const phase_readings = std::span(phases).first(phase_count);
+                    if (phase_count > 1) frame.state = std::to_string(phase_count) + " stages active";
+                    else if (active) frame.state = std::string("Now ") + names[first_active - counts.begin()];
+                    else if (waits) frame.state = "Waiting for " + progress_waits(waits, true);
                     args_.dashboard_job->fill(frame, args_.automatic_compute || !args_.pool_broker.empty(),
-                        state->target.load(), state->exact_target.load(), phase_readings);
+                        state->target.load(), state->exact_target.load(), phase_readings,
+                        phase_count == 1 && counts[size_t(Phase::generate)]);
 #ifdef XCHPLOT2_GROUP_COMMANDS
                     if (auto session = args_.compute_session ? args_.compute_session : observed_session_.lock())
                         frame.job_pools = session->dashboard_pools();
@@ -638,6 +653,11 @@ public:
         reader_histories_[index].add(record, deadline);
     }
     void farming_deadline(uint64_t ns) { farm_deadline_.store(ns, std::memory_order_relaxed); }
+    void retained_review(fs::path const& path)
+    {
+        auto command = fill_status_command(args_, path, "--from-plan");
+        std::lock_guard lock(mutex_); status_command_ = std::move(command);
+    }
     void observe_bandwidth(group_grow::ScratchPool const& scratch)
     {
         if (!state) return;
@@ -659,7 +679,7 @@ public:
     ~ProgressReporter() { finish(); }
 private:
     Arguments const& args_;
-    std::string unscoped_log_;
+    std::string unscoped_log_, status_command_;
     std::atomic<uint64_t> farm_deadline_;
     std::mutex reader_mutex_;
     std::span<group_grow::farm::FarmingLogSampler const> migration_logs_;
@@ -1418,8 +1438,12 @@ struct Backend
     static void observe_pool(group_grow::WorkerClientConfig& client, Arguments const& args)
     {
 #ifdef XCHPLOT2_GROUP_COMMANDS
-        if (args.compute_session && !pos2gpu::pinned_compute_broker(args))
-            client.owner_brokers = [session = args.compute_session] { return session->owner_brokers(); };
+        if (args.compute_session)
+        {
+            client.primary_pool_id = args.compute_session->pool_id();
+            if (!pos2gpu::pinned_compute_broker(args))
+                client.owner_brokers = [session = args.compute_session] { return session->owner_brokers(); };
+        }
 #endif
         if (!client.local_only && !client.tls.cert_file.empty() && !args.protected_resources)
         {
@@ -1481,13 +1505,13 @@ struct Backend
         client.observe = [job=args.dashboard_job, announce](group_grow::WorkerTaskObservation const& task)
         {
             observe_pool_task(task);
-            if (job && task.kind != group_grow::pool::Kind::Pack)
-                if (auto name = job->delivery(task.worker_identity, task.worker_instance, task.work_units, task.output_bytes,
+            if (job && task.kind != group_grow::pool::Kind::Pack && task.member_id_count)
+                if (auto name = job->delivery(task.worker_identity, task.worker_instance, task.member_id_count, task.output_bytes,
                     task.elapsed_ns, task.generation.worker_ns, task.generation.send_ns, task.generation.receiver_ns, task.ingress_interface,
                     task.local_device ? pos2gpu::device_label(*task.local_device) :
-                        task.local_direct && task.worker_identity.empty() ? "executor" : ""))
-                    announce("First validated delivery from "+*name+" ("+std::to_string(task.work_units)+
-                        (task.work_units == 1 ? " member)" : " members)"));
+                        task.local_direct && task.worker_identity.empty() ? "executor" : "", task.broker_pool_id))
+                    announce("First validated delivery from "+*name+" ("+std::to_string(task.member_id_count)+
+                        (task.member_id_count == 1 ? " member)" : " members)"));
         };
         if (args.dashboard_job) client.generation_failed = [job=args.dashboard_job](
             group_grow::WorkerTaskObservation const& task, std::string_view cause)
@@ -3569,11 +3593,16 @@ private:
     uint32_t reasons_;
     std::chrono::steady_clock::time_point begin_{};
 };
-std::string progress_waits(uint32_t mask)
+std::string progress_waits(uint32_t mask, bool headline)
 {
+    if (headline && mask != wait_bit(ControllerWait::consumer)) mask &= ~wait_bit(ControllerWait::consumer);
     std::string result;
     for (size_t i = 0; i < controller_wait_labels.size(); ++i) if (mask & (1u << i))
-    { if (!result.empty()) result += ", "; result += controller_wait_labels[i]; }
+    {
+        if (!result.empty()) result += ", ";
+        result += controller_wait_labels[i];
+        if (headline) break;
+    }
     return result;
 }
 struct ControllerWaits
@@ -15557,6 +15586,26 @@ void print_status_diagnosis(std::ostream& out, StatusDiagnosis const& value, boo
         out << "  Next: " << value.next << '\n';
     }
 }
+std::string farming_completion_reason(group_grow::FarmingState const& state, group_grow::FarmingDirectory const& directory,
+    uint64_t files, uint64_t members)
+{
+    if (state.fixed_extent && !state.capacity_fill)
+        return files == group_grow::farming_layout_files(directory) && members == group_grow::farming_layout_members(directory) ?
+            "fixed-assignment" : "";
+    if (state.capacity_fill)
+    {
+        // A seal can precede publication. Consuming a forecast or an independent
+        // grant can also precede another allocation under the same fill policy.
+        if (files != directory.sealed_files) return {};
+        if (!directory.fill_stop.empty()) return directory.fill_stop;
+        // Lowering a future limit can leave unstarted grants in place while a
+        // retired drive is offline. Started files keep their original targets.
+        if (files < directory.policy_files) return {};
+    }
+    if (members >= state.max_total_members) return "total-member-limit";
+    if (files >= state.max_groups) return "group-limit";
+    return {};
+}
 StatusDiagnosis farming_status_diagnosis(std::string const& state, std::string const& reason, std::string const& next,
     std::string const& control, std::string const& control_status, std::string const& last_writer_state, group_grow::FarmingOwnerHealth const& owner,
     bool observed, bool inspected)
@@ -15571,31 +15620,33 @@ StatusDiagnosis farming_status_diagnosis(std::string const& state, std::string c
     if (state == "missing-outputs")
     {
         result.affected_work = "restoring the missing plot groups from their saved identities";
-        result.blocking = !owner.lock_held;
+        result.blocking = owner.status != "live";
         return result;
     }
-    if (state == "unavailable" || state == "inspection-incomplete" || state == "legacy-checkpoint-blocked")
+    if (state == "unavailable" || state == "inspection-incomplete" || state == "legacy-checkpoint-blocked" ||
+        state == "misplaced-outputs" || state == "publication-pending")
     { result.blocking = true; return result; }
     if (control != "active")
     {
         result.blocking = true; result.affected_work = control == "draining" || control == "retired" ?
             "new files; already started files retain their grants" : "future allocation";
         if (control_status == "pending-boundary")
-        { result.status = "control-pending"; result.condition = "the owner has not acknowledged the current control at a safe boundary";
+        { result.status = "control-pending"; result.condition = "Waiting for the owner to apply the control.";
           result.next = "inspect the owner and wait for its control acknowledgement; preserve started work"; }
         return result;
     }
-    if (last_writer_state == "waiting-for-drives")
+    if (!observed && !owner.lock_held)
+    { result.status = "observations-unavailable"; result.blocking = true; return result; }
+    if (last_writer_state == "waiting-for-drives" && (owner.status == "stopped" || owner.status == "not-recorded"))
     {
         result.status = "waiting-for-drives"; result.blocking = true;
+        result.condition = "The last writer was waiting for a required drive.";
         result.affected_work = "new global grants and policy changes; existing local grants remain preserved";
         result.next = "restore the original required destinations, then continue fill through an available member"; return result;
     }
-    if (!observed)
-    { result.status = "observations-unavailable"; return result; }
     if (owner.status == "live")
     {
-        result.status = "running"; result.condition = "a current local owner holds the saved destination";
+        result.status = "running"; result.condition = "The coordinator is running.";
         result.next = "use status --watch to follow progress; use status --live for bounded compute and service diagnostics";
     }
     else if (owner.lock_held)
@@ -15604,31 +15655,45 @@ StatusDiagnosis farming_status_diagnosis(std::string const& state, std::string c
         if (owner.status == "stopping")
         {
             result.status = "coordinator-stopping";
-            result.condition = "the local owner published its stopped heartbeat and still holds the destination lock";
+            result.condition = "Coordinator stopping. Its lock is still held.";
             result.next = "wait for the owner to release the destination, then continue fill when intended";
         }
         else
         {
             result.status = owner.status == "unresponsive-owner" ? "unresponsive-owner" : "owner-unconfirmed";
-            result.condition = owner.status == "unresponsive-owner" ? "the local owner still holds its lock, but its heartbeat is stale or cannot establish freshness" :
-                "an owner lock is held without current local process proof";
+            result.condition = owner.status == "unresponsive-owner" ? "Owner heartbeat overdue. Its lock is still held." :
+                "Owner lock held. The process is unconfirmed.";
             result.next = "inspect the owning process or host and its write errors; preserve its locks, plots and recovery files";
         }
+    }
+    else if (state == "no-output" && owner.checked && (owner.status == "stopped" || owner.status == "not-recorded"))
+    {
+        result.status = reason; result.blocking = true;
+        result.condition = reason == "capacity" ? "No group fit in the destination capacity." :
+            reason == "metadata-capacity" ? "No group fit in the job metadata allowance." : "No group fit in the farming grant.";
+        result.next = "Review the limits with plan DIR before continuing fill.";
+    }
+    else if (state == "complete" && owner.checked && (owner.status == "stopped" || owner.status == "not-recorded"))
+    {
+        if (reason == "total-member-limit") result.condition = "Member limit reached.";
+        else if (reason == "group-limit") result.condition = "Group limit reached.";
+        else if (reason == "capacity") result.condition = "Capacity reached.";
+        else if (reason == "metadata-capacity") result.condition = "Metadata limit reached.";
+        else if (reason == "farming-limit") result.condition = "Farming grant used.";
+        else result.condition = "All assigned groups published.";
+        result.next = "No action needed for this destination.";
     }
     else if (owner.checked)
     {
         result.status = owner.status == "stale-owner" || owner.status == "relocated-stale-owner" ? "stale-owner" : "coordinator-stopped";
-        result.condition = owner.status == "not-recorded" ? "no owner record exists; saved progress does not prove a running coordinator" :
-            "the prior owner lock is released; saved progress does not prove a running coordinator";
-        result.next = "continue with fill DIR to acquire the destination safely and recheck admission; preserve plots and recovery files";
+        result.condition = result.status == "stale-owner" ? "The prior owner lock is released without a confirmed shutdown." :
+            owner.status == "not-recorded" ? "No coordinator is recorded for the unfinished fill." :
+            state == "construction-pending" ? "Coordinator stopped with a group still pending." :
+            "Coordinator stopped before completion was confirmed.";
+        result.next = "Continue with fill DIR to resume the saved work.";
     }
     else
     { result.status = "owner-unavailable"; result.condition = "current owner evidence is unavailable"; result.blocking = true; }
-    if (!reason.empty() && reason != "no durable progress observation is available yet")
-    {
-        result.condition += "; saved stop reason: " + reason;
-        result.next = next;
-    }
     return result;
 }
 struct StatusComputeObservation
@@ -15723,11 +15788,13 @@ StatusComputeObservation inspect_status_compute(Arguments const& args, std::chro
 #endif
     return result;
 }
-group_grow::DashboardFrame status_dashboard(StatusDiagnosis const& diagnosis, StatusComputeObservation const& compute)
+group_grow::DashboardFrame status_dashboard(StatusDiagnosis const& diagnosis, StatusComputeObservation const& compute,
+    std::string const& outputs = {})
 {
     using Frame = group_grow::DashboardFrame;
-    Frame frame; frame.title = "status   read-only"; frame.summary = diagnosis.status;
-    frame.add(Frame::overview,diagnosis.condition,diagnosis.evidence);
+    Frame frame; frame.title = outputs.empty() ? "status   read-only" : "Saved job   read-only";
+    frame.summary = outputs.empty() ? diagnosis.status : diagnosis.condition;
+    frame.add(Frame::overview,outputs.empty() ? diagnosis.condition : outputs,diagnosis.evidence);
     frame.add(Frame::overview,diagnosis.next,diagnosis.affected_work);
     frame.add(Frame::decisions,diagnosis.status,diagnosis.condition+"   "+diagnosis.affected_work);
     if (!diagnosis.evidence.empty()) frame.add(Frame::decisions,"Evidence",diagnosis.evidence);
@@ -15986,13 +16053,6 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
         report_memory = sum(report_memory, status_memory(status));
         require(report_memory < observation_memory, "status report details exceed --max-host-ram; use a larger inspection budget");
     };
-    auto diagnose = [&](Status& status)
-    {
-        status.diagnosis = farming_status_diagnosis(status.state, status.reason, status.next, status.control,
-            status.control_status, status.writer_state, status.owner, status.observed, inspect);
-        status.next = status.diagnosis.next;
-        if (status.state == "ready" || status.state == "construction-pending") status.state = status.diagnosis.status;
-    };
     bool incomplete = false;
     auto controls = group_grow::farming_control_view(state, {});
     std::string update_status = state.applied_update.empty() ? "none" : "applied", update_reason;
@@ -16062,7 +16122,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
                     status.reason = present ? "a different directory occupies the saved drive path" : "the saved drive is offline";
                     status.next = "restore the original destination, or use fill --relocate OLD NEW for an intentional move with its saved files";
                 }
-                incomplete = true; diagnose(status); retain_status(status); destinations.push_back(std::move(status)); continue;
+                incomplete = true; retain_status(status); destinations.push_back(std::move(status)); continue;
             }
             require(group_grow::farming_metadata_memory_bound(directory) < observation_memory,
                 "status native metadata pins exceed --max-host-ram; use a larger inspection budget");
@@ -16219,7 +16279,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             }
             else
             {
-                status.reason = "no durable progress observation is available yet";
+                status.reason = "Saved progress unavailable.";
                 status.next = "use status --inspect DIR for a live construction inspection";
                 incomplete = true;
             }
@@ -16227,12 +16287,23 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             auto const bytes = product(space.f_bavail, space.f_frsize);
             status.free = bytes > state.headroom ? bytes - state.headroom : 0;
             status.allowance = d.capacity_bytes > status.charged ? d.capacity_bytes - status.charged : 0;
-            status.state = status.active ? "construction-pending" : !d.fill_stop.empty() ? "stopped" : "ready";
+            status.state = status.active ? "construction-pending" : "ready";
             if (status.observed) status.reason = d.fill_stop;
+            if (status.observed && !status.active && !status.missing_files)
+            {
+                auto reason = farming_completion_reason(state, d, status.files, status.members);
+                if (!reason.empty())
+                {
+                    status.state = status.files || reason == "fixed-assignment" ? "complete" : "no-output";
+                    status.reason = std::move(reason);
+                }
+            }
             auto const& control = status.control;
-            if (control != "active") { status.state = control; status.reason = control == "draining" ? "only already started files may finish" : "future allocation is disabled"; }
-            if (status.next.empty()) status.next = control != "active" ? "use resume DIR to allow future work again" :
-                !d.fill_stop.empty() ? "repeat fill DIR to recheck capacity, or set new future limits" : "continue with fill DIR";
+            if (control != "active")
+            {
+                status.state = control;
+                status.reason = control == "draining" ? "Draining. Only started groups may finish." : "Paused. Future allocation is disabled.";
+            }
             if (!status.observed && control == "active") status.state = "observations-unavailable";
             if (!group_grow::farming_member(d))
             {
@@ -16263,25 +16334,25 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
                     status.reason = absent + " on this detached destination";
                     status.next = "restore historical plots from backup if needed. Continue the job through a remaining member";
                 }
-                else
-                {
-                    status.reason = absent + ". " + status.reason;
-                    if (controls.control != "retired" && controls.destinations[lane] != "retired")
-                    {
-                        std::vector<std::string> resume{"xchplot2", "resume", status.directory};
-                        bool const scoped = controls.destinations[lane] != "active";
-                        if (scoped) resume.insert(resume.end(), {"--destination", status.directory});
-                        if (scoped && controls.control != "active") resume.push_back("--policy-only");
-                        status.next = "Leave the control in place to wait for the originals. After restoring them, or to rebuild the missing groups, run " +
-                            farming_next_command(resume);
-                        if (scoped && controls.control != "active") status.next += " then " +
-                            farming_next_command({"xchplot2", "resume", status.directory});
-                        status.next += ".";
-                    }
-                }
+                else status.reason = absent + ". " + status.reason;
+            }
+            if (group_grow::farming_member(d) && (control == "paused" || control == "draining"))
+            {
+                std::vector<std::string> resume{"xchplot2", "resume", status.directory};
+                bool const retiring = controls.control == "retired" || controls.destinations[lane] == "retired";
+                bool const scoped = controls.destinations[lane] != "active" && controls.destinations[lane] != "retired";
+                if (scoped) resume.insert(resume.end(), {"--destination", status.directory});
+                bool const both = scoped && controls.control != "active" && !retiring;
+                if (both) resume.push_back("--policy-only");
+                status.next = retiring ? "To release the pause and continue retirement, run " :
+                    status.missing_files ? "Leave the control in place to wait for the originals. After restoring them, or to rebuild the missing groups, run " :
+                    "When ready to allow new work, run ";
+                status.next += farming_next_command(resume);
+                if (both) status.next += " then " + farming_next_command({"xchplot2", "resume", status.directory});
+                status.next += ".";
             }
             if (job.pending && group_grow::farming_member(d))
-            { status.reason = "replicated revision needs recovery"; status.next = "resume with fill -r DIR"; }
+            { status.state = "publication-pending"; status.reason = "replicated revision needs recovery"; status.next = "resume with fill -r DIR"; }
             if (!misplaced.empty())
             {
                 status.state = "misplaced-outputs";
@@ -16310,7 +16381,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             status.next = "retry after the current write; inspect the reported constraint before resuming";
             incomplete = true;
         }
-        diagnose(status); retain_status(status); destinations.push_back(std::move(status));
+        retain_status(status); destinations.push_back(std::move(status));
     }
     try { job.check(); }
     catch (std::runtime_error const& error)
@@ -16320,28 +16391,66 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
         {
             status.state = "inspection-incomplete"; status.reason = error.what();
             status.next = "retry status after the current saved revision is published";
-            diagnose(status);
         }
     }
-    if (state.capacity_fill && state.version >= 8 && !job.migration_managed)
+    auto member = [&](Status const& status)
+    { return group_grow::farming_member(state.directories[size_t(&status - destinations.data())]); };
+    bool const offline = std::any_of(destinations.begin(), destinations.end(), [&](auto const& d) { return member(d) && !d.available; });
+    std::string drive_action;
+    if (offline && state.capacity_fill && state.version >= 8 && !job.migration_managed)
     {
         auto const healthy = std::find_if(destinations.begin(), destinations.end(), [&](auto const& d)
-        { return d.available && d.state != "inspection-incomplete" && group_grow::farming_member(state.directories[size_t(&d - destinations.data())]); });
-        for (auto& d : destinations) if (d.state == "unavailable" || d.diagnosis.status == "waiting-for-drives")
-            d.diagnosis.next = d.next = unavailable_farming_drive_action(healthy == destinations.end() ? std::string{} : healthy->directory);
+        { return d.available && d.state != "inspection-incomplete" && member(d); });
+        drive_action = unavailable_farming_drive_action(healthy == destinations.end() ? std::string{} : healthy->directory);
     }
     report_memory = 0;
-    for (auto const& status : destinations) retain_status(status);
+    for (auto& status : destinations)
+    {
+        if (status.state == "inspection-incomplete") status.observed = false;
+        status.diagnosis = farming_status_diagnosis(status.state, status.reason, status.next, status.control,
+            status.control_status, offline ? status.writer_state : "", status.owner, status.observed, inspect);
+        status.next = status.diagnosis.next;
+        if (status.state == "ready" || status.state == "construction-pending" || status.state == "observations-unavailable" ||
+            status.state == "complete" || status.state == "no-output") status.state = status.diagnosis.status;
+        if (!drive_action.empty() && (status.state == "unavailable" || status.diagnosis.status == "waiting-for-drives"))
+            status.diagnosis.next = status.next = drive_action;
+        retain_status(status);
+    }
     StatusDiagnosis diagnosis;
     diagnosis.affected_work = "the saved farm";
     diagnosis.condition = "no destination observation is available";
     diagnosis.evidence = "saved farm policy";
     diagnosis.unknowns = "current progress, owner and compute admission";
     diagnosis.next = "restore a saved destination and retry status";
-    for (auto const& status : destinations)
+    auto const required = group_grow::farming_member_count(state);
+    auto priority = [](StatusDiagnosis const& d) {
+        if (d.blocking) return 4;
+        if (d.status == "stale-owner") return 3;
+        if (d.status == "running") return 2;
+        return d.status == "complete" ? 0 : 1;
+    };
+    Status const* selected = nullptr;
+    for (auto const& d : destinations)
+        if ((!required || member(d)) && (!selected || priority(d.diagnosis) > priority(selected->diagnosis))) selected = &d;
+    if (selected)
     {
-        if (diagnosis.status != "unknown" && (!status.diagnosis.blocking || diagnosis.blocking)) continue;
-        diagnosis = status.diagnosis; diagnosis.affected_work = status.directory + ": " + diagnosis.affected_work;
+        diagnosis = selected->diagnosis;
+        if (diagnosis.status == "complete")
+        {
+            diagnosis.affected_work = "the saved fill on every required destination";
+            if (std::any_of(destinations.begin(), destinations.end(), [&](auto const& d) { return member(d) && d.reason != selected->reason; }))
+                diagnosis.condition = "Drive limits reached.";
+            diagnosis.condition = "Fill complete. " + diagnosis.condition;
+            diagnosis.next = "No action needed for this fill.";
+            diagnosis.evidence = inspect ? "inspected publications on every required destination" : "last-known saved progress on every required destination";
+        }
+        else diagnosis.affected_work = selected->directory + ": " + diagnosis.affected_work;
+    }
+    if (!required && !diagnosis.blocking)
+    {
+        diagnosis.status = "retired"; diagnosis.condition = "The farm has retired all destinations.";
+        diagnosis.affected_work = "future plot allocation"; diagnosis.evidence = "saved farm membership";
+        diagnosis.next = "Preserve the saved plots. Start a separate fill for new work.";
     }
     if (!controls.conflicts.empty())
     {
@@ -16364,43 +16473,57 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
         diagnosis.next = update_status == "waiting-for-drives" ? "restore every original required destination before retrying policy admission" :
             "inspect the update observation error and retry status before changing the saved policy";
     }
+    else if (diagnosis.status == "complete" && update_status == "queued")
+    {
+        diagnosis.status = "queued"; diagnosis.condition = "A policy update is waiting to be applied.";
+        diagnosis.affected_work = "future plot allocation"; diagnosis.evidence = "saved policy request";
+        diagnosis.next = "Continue with fill DIR to apply the queued update.";
+    }
     auto compute_args = args; compute_args.max_ram = observation_memory;
     ActiveJobCompute active_compute;
     if (args.status_live) for (auto const& destination : destinations) active_compute.observe(state.job_id, destination.owner);
     auto compute = inspect_status_compute(compute_args, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.status_timeout_ms), active_compute);
     incomplete = incomplete || !compute.complete;
-    if (args.status_live && !diagnosis.blocking && (compute.diagnosis.blocking || !compute.complete)) diagnosis = compute.diagnosis;
+    if (args.status_live && !diagnosis.blocking && diagnosis.status != "complete" && diagnosis.status != "retired" &&
+        (compute.diagnosis.blocking || !compute.complete)) diagnosis = compute.diagnosis;
     else if (args.status_live) diagnosis.unknowns = compute.diagnosis.unknowns + "; ordinary farming services are not inspected by farm status";
+    auto observed_members = [inspect](uint64_t n) {
+        auto text = std::to_string(n) + (inspect ? " member" : " saved member");
+        if (n != 1) text += 's';
+        if (inspect) text += " present";
+        return text;
+    };
+    uint64_t members = 0, files = 0, missing_files = 0;
+    size_t unknown = 0;
+    for (auto const& d : destinations)
+    {
+        if (!d.observed) { ++unknown; continue; }
+        members = sum(members, d.members); files = sum(files, d.files); missing_files = sum(missing_files, d.missing_files);
+    }
+    std::string outputs = unknown == destinations.size() ? "Output counts unavailable" :
+        (unknown ? "Partial counts   " : "") + observed_members(members) + "   " + std::to_string(files) +
+        (files == 1 ? " published file" : " published files");
+    if (missing_files) outputs += "   " + std::to_string(missing_files) + (missing_files == 1 ? " missing file" : " missing files");
+    if (unknown) outputs += "   " + std::to_string(unknown) + (unknown == 1 ? " destination unobserved" : " destinations unobserved");
     if (args.dashboard)
     {
         using Frame=group_grow::DashboardFrame;
-        auto frame=status_dashboard(diagnosis,compute);
-        uint64_t members=0, files=0, missing_files=0;
-        size_t unknown=0;
-        auto observed_members = [inspect](uint64_t n) {
-            auto text = std::to_string(n) + (inspect ? " member" : " saved member");
-            if (n != 1) text += 's';
-            if (inspect) text += " present";
-            return text;
-        };
+        auto frame=status_dashboard(diagnosis,compute,outputs);
         for (auto const& d : destinations)
         {
             auto const& directory = state.directories[size_t(&d - destinations.data())];
-            auto destination = planned_dashboard_destination(directory, d.directory,
-                d.state == "stopped" && !directory.fill_stop.empty() ? directory.fill_stop : d.state);
-            if (d.observed && d.state != "inspection-incomplete")
+            auto destination = planned_dashboard_destination(directory, d.directory, d.state);
+            if (d.observed)
             {
                 destination.inspected = inspect;
                 destination.files = d.files; destination.members = d.members;
                 if (inspect) { destination.missing_files = d.missing_files; destination.missing_members = d.missing_members; }
-                members=sum(members,d.members); files=sum(files,d.files); missing_files=sum(missing_files,d.missing_files);
                 frame.add(Frame::resources,dashboard_directory_name(d.directory),
                     d.state+"   "+observed_members(d.members)+"   "+std::to_string(d.allowance/mib)+
                     " MiB allowance remaining   "+d.directory);
             }
             else
             {
-                ++unknown;
                 frame.add(Frame::resources,dashboard_directory_name(d.directory),d.state+
                     (inspect ? "   On-disk counts unavailable   " : "   No saved counts available   ")+d.directory);
             }
@@ -16408,11 +16531,9 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             if (d.diagnosis.blocking)
                 frame.add(Frame::decisions,dashboard_directory_name(d.directory),d.diagnosis.condition+"   "+d.diagnosis.next+"   "+d.directory);
         }
-        frame.summary=unknown==destinations.size() ? "Output counts unavailable" :
-            observed_members(members)+"   "+std::to_string(files)+(files == 1 ? " published file" : " published files");
-        if (missing_files) frame.summary+="   "+std::to_string(missing_files)+(missing_files == 1 ? " missing file" : " missing files");
-        if (unknown) frame.summary+="   "+std::to_string(unknown)+(unknown==1 ? " destination unobserved" : " destinations unobserved");
-        frame.add(Frame::overview,(inspect ? "Inspected outputs   revision " : "Saved drive observations   revision ")+std::to_string(state.revision));
+        if (inspect) frame.add(Frame::overview, "Files checked on disk", "Construction inspection for saved revision " + std::to_string(state.revision));
+        else frame.add(Frame::overview, "Check files on disk with --inspect",
+            "Counts come from saved progress. Run xchplot2 status DIR --inspect to locate the files present now. Saved revision " + std::to_string(state.revision));
         frame.add(Frame::farm, "Configured lookup deadline", group_grow::dashboard_number(double(state.config.deadline_seconds)) +
             " s in the saved farming policy.", Frame::Section::farm_plan);
         frame.add(Frame::farm, "Saved farm progress", "The saved job contains file and member counts. Recent harvester lookups are unavailable.",
@@ -16428,8 +16549,9 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             {
                 if (!attached)
                 {
-                    owner_frame->title += "   attached   "+std::to_string(age/1000)+" s ago";
-                    owner_frame->add(Frame::overview,frame.summary,"Durable observations across the saved farm");
+                    auto const sample = age < 1000 ? std::string("updated just now") : "updated " + std::to_string(age / 1000) + " s ago";
+                    owner_frame->title = "attached   " + sample + "   " + owner_frame->title;
+                    owner_frame->add(Frame::overview,outputs,"Durable observations across the saved farm");
                     owner_frame->add(Frame::decisions,diagnosis.condition,diagnosis.next);
                     if (inspect || owner_frame->ledger.empty())
                     {
@@ -16454,7 +16576,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
         print_status_diagnosis(std::cout, diagnosis, true);
         std::cout << ",\"compute\":"; print_status_compute(std::cout, compute, true);
         std::cout
-            << ",\"required_destinations\":" << group_grow::farming_member_count(state)
+            << ",\"required_destinations\":" << required
             << ",\"inspection_kind\":" << json_string(inspect ? "construction" : "saved-progress")
             << ",\"live_writer_health_checked\":" << (std::all_of(destinations.begin(), destinations.end(),
                 [](auto const& destination) { return destination.owner.checked; }) ? "true" : "false")
@@ -16527,19 +16649,23 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
     else
     {
         print_status_diagnosis(std::cout, diagnosis, false);
+        std::cout << outputs << '\n';
         print_status_compute(std::cout, compute, false);
         std::cout << "Farm revision " << state.revision << "; future groups: k" << unsigned(state.config.k)
             << ", strength " << unsigned(state.config.strength) << ", "
             << (state.config.group_members_override ? std::to_string(state.config.group_members_override) : "automatic") << " members per file\n";
-        std::cout << group_grow::farming_member_count(state) << " required destinations.\n";
+        std::cout << required << " required destinations.\n";
         if (!inspect) std::cout << "Counts come from the last saved progress. Use status --inspect DIR to check the files currently present.\n";
         if (!controls.conflicts.empty()) std::cout << "Concurrent control intent remains restricted. Reconnect peers and submit an explicit action for each conflicting scope.\n";
         if (update_status != "none") std::cout << "Update: " << update_status << (update_reason.empty() ? "" : ": " + update_reason)
             << "\nUse fill --cancel-update to cancel waiting policy requests; saved local controls require an explicit pause, drain or resume action.\n";
         for (auto const& d : destinations)
         {
-            std::cout << d.directory << ": " << d.state << "; " << d.files << " completed files, " << d.members << " completed members, "
-                << d.active << " pending files; " << d.allowance << " bytes of allowance remain\n";
+            std::cout << d.directory << ": " << d.state << "; ";
+            if (d.observed)
+                std::cout << d.files << " completed files, " << d.members << " completed members, "
+                    << d.active << " pending files; " << d.allowance << " bytes of allowance remain\n";
+            else std::cout << "output counts unavailable\n";
             print_farming_membership(std::cout, state, state.directories[size_t(&d - destinations.data())], false);
             if (d.observed) std::cout << "  Observed at " << d.observed_at << " Unix seconds; last writer state " << d.writer_state << '\n';
             std::cout << "  Owner: " << d.owner.status << "; control " << d.control << " (" << d.control_status << ")\n";
@@ -18095,8 +18221,17 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     // Receiver futures and ordered writers may both wake the controller.
     // These objects outlive every task, including exception unwinding.
     group_grow::ControllerWake wake;
+    std::string status_command;
+    if (farm && args.dashboard)
+    {
+        // A reviewed input or pending manifest can disappear after publication.
+        // A completed migration's directory still selects its migration review.
+        if (!args.from_plan.empty() || !args.manifest.empty() || farm->migration_managed)
+            status_command = fill_status_command(args, farm->manifest, "--manifest");
+        else status_command = fill_status_command(args, farm->directory_path(0));
+    }
     ProgressReporter progress_reporter(args, farm ? farm->state.job_id : std::string{},
-        farm ? std::optional{uint64_t(farm->state.config.deadline_seconds * 1e9L)} : std::nullopt, std::move(unscoped_log));
+        farm ? std::optional{uint64_t(farm->state.config.deadline_seconds * 1e9L)} : std::nullopt, std::move(unscoped_log), {}, std::move(status_command));
     if (scratch_pool) progress_reporter.observe_bandwidth(*scratch_pool);
     std::unique_ptr<Backend> backend = std::make_unique<Backend>();
     backend->progress = progress_reporter.state;
@@ -24353,7 +24488,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     for (auto const& directory : review.farm.directories)
         monitor_args.destinations.push_back(file_io::native_path(directory.directory));
     if (!monitor_args.destinations.empty()) monitor_args.target = monitor_args.destinations.front();
-    ProgressReporter migration_progress(monitor_args, review.farm.job_id, farming_deadline_ns, {}, farming_samples);
+    auto const status_review = startup_journal.authority ? startup_journal.authority->metadata->path / "grow-replot.review" : args.from_plan;
+    ProgressReporter migration_progress(monitor_args, review.farm.job_id, farming_deadline_ns, {}, farming_samples,
+        fill_status_command(monitor_args, status_review, "--from-plan"));
     auto sample_farming = [&](size_t reader)
     {
         return farming_samples[reader].sample(FarmingLogSampler::Clock::now(), std::chrono::system_clock::now(),
@@ -25098,6 +25235,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         persist([&](auto& state) { state.queued_publications = true; state.authority_directory = file_io::path_text(root);
             state.authority_identity = farming_directory_identity(root); state.authority_host = profile_detail::host_name(); state.authority_user = replot_authority_user();
             state.authority_revision = state.revision; });
+        migration_progress.retained_review(authority_review_path);
         inputs.allow_missing_roots = true; grow_failpoint("replot-controller-authority-durable");
     }
     if (journal.authority)

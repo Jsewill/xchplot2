@@ -50,6 +50,61 @@ struct ActivityBoundary
     uint64_t start = 0;
 };
 static_assert(sizeof(ActivityBoundary) == 16);
+// Optional suffix after the activity boundary. Previous Operations readers
+// still consume the original rows and stop before these owner measurements.
+struct GenerationCounts { uint64_t members, recent, age_ms; };
+struct GenerationHeader
+{
+    std::array<char, 8> id{'X','C','H','G','E','N','0','1'};
+    uint64_t window_ms = 0;
+    GenerationCounts all{};
+    uint32_t pools = 0, complete = 0;
+};
+static_assert(sizeof(GenerationHeader) == 48 && sizeof(GenerationCounts) == 24);
+inline constexpr size_t generation_pool_bytes = 64 + sizeof(GenerationCounts);
+inline size_t write_pool_generation(std::span<char> space, DashboardFrame::PoolGeneration const& sample)
+{
+    GenerationHeader h;
+    if (space.size() < sizeof(h)) return 0;
+    auto counts = [](auto const& r) { return GenerationCounts{r.members, r.recent_members, r.last_delivery_age_ms.value_or(UINT64_MAX)}; };
+    h.window_ms = sample.window_ms; h.all = counts(sample.all); h.complete = sample.complete;
+    size_t used = sizeof(h);
+    for (auto const& [id, reading] : sample.pools)
+    {
+        if (!farming_update_digest(id) || h.pools == DashboardFrame::Pool::limit || generation_pool_bytes > space.size() - used)
+        { h.complete = false; continue; }
+        auto const c = counts(reading);
+        std::memcpy(space.data() + used, id.data(), 64);
+        std::memcpy(space.data() + used + 64, &c, sizeof(c));
+        used += generation_pool_bytes; ++h.pools;
+    }
+    std::memcpy(space.data(), &h, sizeof(h)); return used;
+}
+inline void read_pool_generation(std::span<char const> data, DashboardFrame& frame)
+{
+    GenerationHeader h;
+    if (data.size() < sizeof(h) || std::memcmp(data.data(), h.id.data(), h.id.size())) return;
+    std::memcpy(&h, data.data(), sizeof(h)); data = data.subspan(sizeof(h));
+    if (h.complete > 1 || h.pools > DashboardFrame::Pool::limit || h.pools * generation_pool_bytes > data.size() ||
+        h.window_ms > DashboardFrame::PoolGeneration::window_seconds * 1000) return;
+    auto valid = [](auto c) { return c.recent <= c.members && (c.age_ms != UINT64_MAX) == (c.members != 0); };
+    auto reading = [](auto c) {
+        return DashboardFrame::PoolPerformance{c.members, c.recent, c.members ? std::optional{c.age_ms} : std::nullopt};
+    };
+    if (!valid(h.all)) return;
+    DashboardFrame::PoolGeneration sample{h.window_ms, reading(h.all), {}, bool(h.complete)};
+    auto remaining = h.all;
+    for (uint32_t p = 0; p < h.pools; ++p)
+    {
+        std::string id(data.data(), 64);
+        GenerationCounts c; std::memcpy(&c, data.data() + 64, sizeof(c)); data = data.subspan(generation_pool_bytes);
+        if (!valid(c) || !c.members || c.members > remaining.members || c.recent > remaining.recent ||
+            !farming_update_digest(id) || !sample.pools.emplace(std::move(id), reading(c)).second) return;
+        remaining.members -= c.members; remaining.recent -= c.recent;
+    }
+    if (sample.complete && (remaining.members || remaining.recent)) return;
+    frame.pool_generation = std::move(sample);
+}
 static_assert(std::tuple_size_v<decltype(DashboardFrame::panels)> == 2 &&
     std::tuple_size_v<decltype(DashboardFrame::Panel::rows)> == 4);
 enum class Field : uint8_t { state, output, metric, panel, panel_row, stage, destination };
@@ -89,8 +144,13 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
             }
             part += 2;
         }
-    if (detail_bytes > data.size() - sizeof(header) - boundary_bytes || (!frame.elapsed_seconds && detail_bytes == sizeof(details))) detail_bytes = 0;
-    auto const legacy_bytes = data.size() - detail_bytes - boundary_bytes;
+    auto const space = data.size() - sizeof(header) - boundary_bytes;
+    auto const budget = std::min(data.size() / 4, space);
+    auto const generation_bytes = frame.pool_generation && budget >= sizeof(GenerationHeader) ? sizeof(GenerationHeader) +
+        std::min({frame.pool_generation->pools.size(), DashboardFrame::Pool::limit, (budget - sizeof(GenerationHeader)) / generation_pool_bytes}) *
+        generation_pool_bytes : 0;
+    if (detail_bytes > space - generation_bytes || (!frame.elapsed_seconds && detail_bytes == sizeof(details))) detail_bytes = 0;
+    auto const legacy_bytes = data.size() - detail_bytes - boundary_bytes - generation_bytes;
     size_t used = sizeof(header);
     auto append = [&](Field field, size_t index, std::string const& value, std::string const& detail,
                       DashboardFrame::Ledger const* drive = nullptr)
@@ -140,7 +200,8 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
         if (!ledger_full && i < frame.ledger.size())
             ledger_full = !append(Field::destination, 0, frame.ledger[i].path, frame.ledger[i].state, &frame.ledger[i]);
     }
-    if (used == sizeof(header) && !header.role && !header.progress && !header.target && !header.stages && !header.destinations && !detail_bytes && !boundary_bytes) return 0;
+    if (used == sizeof(header) && !header.role && !header.progress && !header.target && !header.stages && !header.destinations &&
+        !detail_bytes && !boundary_bytes && !generation_bytes) return 0;
     header.bytes = uint32_t(used); std::memcpy(data.data(), &header, sizeof(header));
     if (detail_bytes)
     {
@@ -153,6 +214,7 @@ inline size_t write_operations(std::span<char> data, DashboardFrame const& frame
         boundary.start = *frame.activity_start;
         std::memcpy(data.data() + used, &boundary, sizeof(boundary)); used += sizeof(boundary);
     }
+    if (generation_bytes) used += write_pool_generation(data.subspan(used, generation_bytes), *frame.pool_generation);
     return used;
 }
 
@@ -162,7 +224,7 @@ inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
     if (data.size() < sizeof(header)) return false;
     std::memcpy(&header, data.data(), sizeof(header));
     if (header.id != operations_id || header.bytes < sizeof(header) || header.bytes > data.size() ||
-        header.reserved || header.role > uint8_t(DashboardFrame::Role::worker) || header.progress > 1) return false;
+        header.reserved || header.role > uint8_t(DashboardFrame::Role::broker) || header.progress > 1) return false;
     auto tail = data.subspan(header.bytes);
     data = data.first(header.bytes).subspan(sizeof(header));
     DashboardFrame extra; extra.role = DashboardFrame::Role(header.role);
@@ -235,7 +297,9 @@ inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
         if (boundary.start > header.stages) return false;
         // A full page may carry only a prefix of the live readings.
         extra.activity_start = std::min<uint64_t>(boundary.start, extra.rows[DashboardFrame::stages].size());
+        tail = tail.subspan(sizeof(boundary));
     }
+    read_pool_generation(tail, extra);
     extra.omitted[DashboardFrame::stages] = header.stages - extra.rows[DashboardFrame::stages].size();
     extra.omitted_destinations = header.destinations - extra.ledger.size();
     frame = std::move(extra); return true;
@@ -859,7 +923,18 @@ public:
                 }
                 frame.add(DashboardFrame::View(i), std::to_string(page.totals[i] - frame.rows[i].size()) + " additional rows on the plotting host");
             }
-            if (age_ms) *age_ms = wall - page.at_ms;
+            auto const age = wall - page.at_ms;
+            if (auto& sample = frame.pool_generation; sample && age)
+            {
+                // The rate describes the owner's observation window. The last
+                // receipt's age includes the time since that frame was sent.
+                auto advance = [age](auto& reading) {
+                    if (auto& last = reading.last_delivery_age_ms; last) *last += std::min(age, UINT64_MAX - *last);
+                };
+                advance(sample->all);
+                for (auto& [id, reading] : sample->pools) advance(reading);
+            }
+            if (age_ms) *age_ms = age;
             return frame;
         }
         catch (...) { return {}; }

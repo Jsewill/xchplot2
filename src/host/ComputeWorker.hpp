@@ -139,6 +139,9 @@ struct WorkerTaskObservation
     unsigned member_id_count = 0;
     pool::Resources generation_resources{};
     std::optional<int> local_device; // Display selector for a private in-process executor.
+    // Set on a validated broker-leased generation result. An explicit TLS route can
+    // have no saved enrollment ID; private local generation has no lease.
+    std::optional<std::string> broker_pool_id;
 };
 // Exact validated result for a proposed single-lane whole-group publication.
 struct WorkerPublication
@@ -288,6 +291,7 @@ struct WorkerStatus
     pool::WorkerAdmission admission = pool::WorkerAdmission::Accepting;
     pool::Resources capacity, active{0, 0, 0, 0};
     uint64_t accepted_tasks = 0, waiting_cpu = 0, baseline_host_bytes = 0;
+    std::optional<WorkerProgress> progress; // Available locally and from workers supporting delivery observations.
     uint64_t broker_limit = 0, known_brokers = 0, healthy_brokers = 0, deferred_brokers = 0;
     uint64_t broker_transport_bytes = 0;
     bool broker_saturated = false;
@@ -345,13 +349,15 @@ public:
     // reuse an existing service without allocating a second local producer.
     static std::shared_ptr<WorkerIdentityReservation> reserve_identity(std::string const& certificate);
     pool::Endpoint endpoint() const;
+    pool::Endpoint local_endpoint() const;
     std::vector<pool::Endpoint> bound_endpoints() const;
     bool owns(pool::Lease const&) const;
     WorkerStatus status() const;
     WorkerProgress progress() const;
     WorkerLocalOffer local_generation_offer(uint8_t k, uint8_t strength, unsigned members) const;
     WorkerStatus control(WorkerControl);
-    static WorkerStatus remote_status(pool::Endpoint const&, pool::TlsOptions const&, std::string const& expected_peer = {});
+    static WorkerStatus remote_status(pool::Endpoint const&, pool::TlsOptions const&, std::string const& expected_peer = {},
+        bool observe_progress = false);
     // Mutations require the running worker's authenticated machine identity.
     static WorkerStatus remote_control(pool::Endpoint const&, pool::TlsOptions const&, WorkerControl, std::string const& expected_peer = {});
     // Same executor and admission as remote calls, including during broker
@@ -448,6 +454,7 @@ struct WorkerClientConfig
     unsigned max_active_generation = 64;
     // The owner reserves one extra receive buffer for each concurrent task.
     bool contribution_read_ahead = false;
+    std::string primary_pool_id; // Saved enrollment for broker, when configured.
 };
 
 // One client is safe for concurrent requests. Each admitted task keeps a
