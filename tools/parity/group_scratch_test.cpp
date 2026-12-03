@@ -100,6 +100,20 @@ void saved_capacity(fs::path const& directory)
     require(no_credit.try_reserve_output(0, target, unit), "no-credit fixture output failed");
     std::array<uint64_t, 1> sparse{unit}; no_credit.restore(0, saved, sparse);
     rejected([&] { no_credit.seal_recovery(); }, "logical scratch occupancy was credited as physical allocation");
+
+    // Physical allocation can outlast the writer's trim and exceed the
+    // logical grant. Charge net growth against the original free snapshot.
+    ScratchPool rounded({target}, 10 * unit);
+    require(rounded.try_reserve_output(0, target, 20 * unit, 5 * unit, true) &&
+        rounded.try_reserve_output(1, target, 70 * unit), "shared destinations were not admitted");
+    rounded.seal_recovery();
+    rounded.release_after_cleanup(0, 32 * unit);
+    require(!rounded.try_reserve_output(2, target, unit) &&
+        rounded.available_for_output(1, target) == 70 * unit,
+        "extra retained allocation was discarded or erased the sibling's grant");
+    rounded.release_after_cleanup(1, 10 * unit);
+    require(rounded.available_for_output(2, target) == 53 * unit,
+        "released sibling or restored allocation credit was counted twice");
 }
 void saved_only_roots(fs::path const& directory)
 {

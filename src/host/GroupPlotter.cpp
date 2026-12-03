@@ -3708,6 +3708,9 @@ struct Output
     bool misplaced = false;
     uint16_t immutable_members = 0;
     uint64_t charge() const { return sum(std::max({bytes, allocated, reservation}), auxiliary); }
+    // An authenticated seal can occupy more blocks than its logical file.
+    // Its full charge still reduces the room for every later assignment.
+    uint64_t required_charge() const { return complete ? sum(std::max(bytes, reservation), auxiliary) : charge(); }
 };
 Output snapshot(fs::path const& path, uint64_t ordinal, fs::path const& root = {}, bool historical_name = true)
 {
@@ -4784,8 +4787,8 @@ struct Construction
     }
     bool publish(std::optional<uint64_t> automatic_ordinal = {})
     {
-        if (!config.private_output || !identity().header.group_size) return false;
-        if (!publication::pending(path))
+        if (!identity().header.group_size) return false;
+        if (config.private_output && !publication::pending(path))
         {
             auto const target = file_io::native_path(path);
             auto const before = snapshot(path);
@@ -4793,6 +4796,24 @@ struct Construction
             unchanged(before, path);
             return false;
         }
+        if (!identity().pending && (config.private_output || stats().written_bytes))
+        {
+            // A filesystem can retain the writer's optional allocation past
+            // EOF even after its logical journal has gone. Trim the owned
+            // handle without touching the canonical bytes or requiring a
+            // particular allocation unit. Irreducible blocks stay charged.
+            auto const fd = *publication_handle();
+            file_io::Stat file{};
+            require(!file_io::inspect_fd(fd, &file) && file.st_size >= 0 && file.st_blocks >= 0,
+                "cannot inspect completed group allocation");
+            if (product(uint64_t(file.st_blocks), 512) > config.capacity_bytes)
+            {
+                if (file_io::resize_file(fd, file.st_size))
+                    require(pos2gpu::unsupported_reservation(errno), "cannot trim the completed group's allocation");
+                else require(!file_io::flush(fd), "cannot sync the trimmed group allocation");
+            }
+        }
+        if (!config.private_output) return false;
         group_grow::ProgressScope live(config.progress, group_grow::ProgressPhase::publish);
         require(!identity().pending && identity().header.version == PlotGroupFile::FORMAT_VERSION &&
             (!external || external_released), "only a finished group with retired checkpoints can be published");
@@ -7649,7 +7670,7 @@ int rollover(Arguments const& args, Keys const& keys)
     require(outputs.size() >= extent.published, "a previously published rollover group is missing. Restore the original group "
         "to this directory and resume; its saved ordinal remains reserved");
     require(outputs.size() <= args.max_groups, "existing outputs exceed --max-groups");
-    uint64_t allocated = 0, charged = 0, logical = 0, members = 0;
+    uint64_t allocated = 0, charged = 0, required = 0, logical = 0, members = 0;
     group_grow::Stats audited{};
     std::optional<uint64_t> first_pending;
     bool has_published = false, root_synced = false;
@@ -7684,6 +7705,7 @@ int rollover(Arguments const& args, Keys const& keys)
                 "empty pending output requires room for a member under --max-total-members");
         outputs[i].members = engine.member_count();
         outputs[i].pending = pending;
+        outputs[i].complete = !pending && outputs[i].members;
         if (!pending && outputs[i].members)
         {
             bool const at_root = path.parent_path() == args.target;
@@ -7695,6 +7717,7 @@ int rollover(Arguments const& args, Keys const& keys)
         audited = Construction::add_stats(audited, engine.stats());
         allocated = sum(allocated, sum(outputs[i].allocated, outputs[i].auxiliary_allocated));
         charged = sum(charged, outputs[i].charge());
+        required = sum(required, outputs[i].required_charge());
         logical = sum(logical, outputs[i].bytes);
         members = sum(members, outputs[i].members);
     }
@@ -7717,7 +7740,7 @@ int rollover(Arguments const& args, Keys const& keys)
         product(allocation_alignment, extent.metadata.private_pin ? (extent.stamp ? 1 : 2) : 3);
     uint64_t const filesystem_limit = space_above_reserve(args.target, available, sum(args.headroom, record_reserve));
     uint64_t const capacity = args.capacity ? std::min(args.capacity, filesystem_limit) : filesystem_limit;
-    require(charged <= capacity, "existing outputs exceed aggregate destination capacity");
+    require(required <= capacity, "existing outputs exceed aggregate destination capacity");
     uint64_t const visible = first_pending.value_or(outputs.size());
     if (visible && (!extent.stamp || visible > extent.published)) extent.save(outputs.size(), visible, args.headroom);
 
@@ -7760,9 +7783,9 @@ int rollover(Arguments const& args, Keys const& keys)
         uint64_t const prior_bytes = total.final_bytes - before_bytes;
         uint64_t const prior_members = total.members - before_members;
         uint16_t const maximum = uint16_t(std::min(args.group_members, args.max_total_members - prior_members));
-        uint64_t const active_capacity = std::min(capacity - prior_charge,
+        uint64_t const active_capacity = std::min(capacity - std::min(capacity, prior_charge),
             group_grow::maximum_file_bytes(file_io::path_text(args.target))) / allocation_alignment * allocation_alignment;
-        if (prior_charge >= capacity || active_capacity == 0)
+        if (prior_charge >= capacity || active_capacity == 0 || (!first_pending && charged > capacity))
         {
             total.stop_reason = "capacity";
             break;
@@ -7883,7 +7906,6 @@ int rollover(Arguments const& args, Keys const& keys)
             output.members = uint16_t(part.members);
             charged = sum(prior_charge, output.charge());
             retain(std::move(output), existing ? std::optional{size_t(ordinal)} : std::nullopt);
-            require(charged <= capacity, "completed output allocation exceeds aggregate capacity");
             if (!publication::pending(visible)) extent.save(ordinal + 1, ordinal + 1, args.headroom);
         }
         else charged = prior_charge;
@@ -7907,9 +7929,8 @@ int rollover(Arguments const& args, Keys const& keys)
             total.max_batch_members = std::max(total.max_batch_members, successor->metrics.max_batch_members);
             total.gpu_generation_peak_bytes = std::max(total.gpu_generation_peak_bytes, successor->metrics.gpu_generation_peak_bytes);
             total.peak_file_bytes = std::max(total.peak_file_bytes, charged);
-            require(charged <= capacity, "successor output allocation exceeds aggregate capacity");
         }
-        if (part.stop_reason == "capacity") { total.stop_reason = "capacity"; break; }
+        if (part.stop_reason == "capacity" || charged > capacity) { total.stop_reason = "capacity"; break; }
         if (!part.scratch_released) { total.scratch_released = false; total.stop_reason = "preserved-scratch"; break; }
         ++ordinal;
     }
@@ -9461,7 +9482,7 @@ struct FarmingRun
                     prior_external_complete = inspected.external && output.members == file_maximum(i, ordinal);
                 }
                 audited_members = sum(audited_members, output.pending_members);
-                audited_charge = sum(audited_charge, output.charge());
+                audited_charge = sum(audited_charge, output.required_charge());
                 require(state.version >= 8 || audited_members <= args.max_total_members, "saved farming transactions exceed --max-total-members");
                 if (full)
                 {
@@ -11948,7 +11969,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         uint64_t const metadata_charge = run->metadata_writable[i] && (publishing || local_progress) ?
             std::max(plan_charges[i], run->state.manifest_reserved_bytes) : plan_charges[i];
         uint64_t charge = metadata_charge;
-        for (auto const& output : run->lanes[i].outputs) charge = sum(charge, output.charge());
+        for (auto const& output : run->lanes[i].outputs) charge = sum(charge, output.required_charge());
         require(charge <= run->state.directories[i].capacity_bytes, "farming job and outputs exceed destination capacity");
         preflight_charge[devices[i].filesystem] = sum(preflight_charge[devices[i].filesystem], charge);
         auto filesystem = devices[i].filesystem;
@@ -12249,7 +12270,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
     {
         auto& lane = run->lanes[i];
         uint64_t charge = plan_charges[i];
-        for (auto const& output : lane.outputs) charge = sum(charge, output.charge());
+        for (auto const& output : lane.outputs) charge = sum(charge, output.required_charge());
         require(charge <= run->state.directories[i].capacity_bytes, "farming job and outputs exceed destination capacity");
         charged[devices[i].filesystem] = sum(charged[devices[i].filesystem], charge);
         lane.completed_charge = sum(lane.completed_charge, plan_charges[i]);
@@ -18336,7 +18357,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 if (!farm->maximum(args, i) && !has_saved_work(i)) continue;
                 uint64_t const saved = sum(lane.ordinal < lane.outputs.size() ? lane.outputs[lane.ordinal].charge() : 0,
                     saved_successors[i] ? saved_successors[i]->guard.charge() : 0);
-                uint64_t quota = farm->state.directories[i].capacity_bytes - lane.completed_charge;
+                auto const limit = farm->state.directories[i].capacity_bytes;
+                uint64_t quota = limit - std::min(limit, lane.completed_charge);
                 if (farm->state.capacity_fill)
                 {
                     uint64_t const replacement = farm->state.manifest_reserved_bytes - lane.manifest_charge;
@@ -18354,8 +18376,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             uint64_t remaining = available > args.headroom ? available - args.headroom : 0;
             if (args.capacity)
             {
-                require(completed <= args.capacity, "completed farming outputs exceed --capacity-bytes");
-                remaining = std::min(remaining, args.capacity - completed);
+                remaining = std::min(remaining, args.capacity - std::min(args.capacity, completed));
             }
             if (minimum > remaining)
                 throw std::runtime_error("saved farming transactions exceed available aggregate capacity on " +
@@ -18572,7 +18593,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             total.peak_file_bytes = sum(total.peak_file_bytes, lane.completed_charge);
             uint64_t const replacement = farm->state.capacity_fill ?
                 farm->state.manifest_reserved_bytes - lane.manifest_charge : 0;
-            total.capacity_bytes = sum(total.capacity_bytes, sum(sum(lane.completed_charge, farm_capacities[i]), replacement));
+            total.capacity_bytes = sum(total.capacity_bytes, std::min(farm->state.directories[i].capacity_bytes,
+                sum(sum(lane.completed_charge, farm_capacities[i]), replacement)));
         }
     }
     auto accumulate = [&](Metrics const& part, std::string const& fallback)
@@ -20294,8 +20316,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (recovery_only) { discard_farm_future(d); return false; }
         uint16_t maximum = farm->maximum(args, d.owner);
         auto const quota = std::min(farm->state.directories[d.owner].capacity_bytes, d.farm_capacity);
-        require(lane.completed_charge <= quota, "completed farming outputs exceed their planned capacity");
-        uint64_t const room = std::min(quota - lane.completed_charge,
+        uint64_t const room = std::min(quota - std::min(quota, lane.completed_charge),
             group_grow::maximum_file_bytes(file_io::path_text(d.path.parent_path())));
         if (!room)
         {
@@ -21039,7 +21060,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             if (d.awaiting_extent)
             {
                 auto const quota = std::min(farm->state.directories[d.owner].capacity_bytes, d.farm_capacity);
-                uint64_t const room = std::min(quota - lane.completed_charge,
+                uint64_t const room = std::min(quota - std::min(quota, lane.completed_charge),
                     group_grow::maximum_file_bytes(file_io::path_text(d.path.parent_path())));
                 if (!continue_farm(d, change.accepted ? uint16_t(1) : uint16_t(0), room))
                 { d.complete = true; ++complete; }
@@ -21052,7 +21073,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             else if (change.accepted)
             {
                 ++d.maximum;
-                auto const room = d.farm_capacity - lane.completed_charge;
+                auto const room = d.farm_capacity - std::min(d.farm_capacity, lane.completed_charge);
                 d.capacity_limit = scratch_pool ? temporary_output_capacity(args, d.requested, d.maximum, room) : room;
                 // Prepared and compressed inputs can write directly through
                 // the external engine after a new member grant is durable.

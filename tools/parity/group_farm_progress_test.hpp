@@ -111,6 +111,17 @@ inline void run(fs::path const& parent)
     rejects([&] { farming_progress_text(bad); }, "local observation claimed impossible active outputs");
     bad = sealed; bad.summary.charged_bytes = bad.capacity_bytes; bad.summary.reserved_bytes = 1;
     rejects([&] { farming_progress_text(bad); }, "local observation exceeded its destination capacity grant");
+    auto retained = sealed;
+    retained.summary.completed_files = retained.summary.completed_members = 1;
+    retained.summary.charged_bytes = retained.capacity_bytes + 4096;
+    auto readback = parse_farming_progress(farming_progress_text(retained), memory);
+    auto retained_state = state;
+    check(readback.summary.charged_bytes == retained.summary.charged_bytes &&
+        overlay_farming_progress(retained_state, 0, readback, policy) == FarmingProgressOverlay::applied &&
+        retained_state.directories[0].capacity_bytes == state.directories[0].capacity_bytes,
+        "extra physical allocation enlarged the saved grant or disappeared from the observation");
+    bad = retained; bad.summary.charged_bytes = UINT64_MAX;
+    rejects([&] { farming_progress_text(bad); }, "completed allocation and recovery reservation overflowed");
     auto changed = state; ++changed.directories[0].identity_epoch;
     rejects([&] { overlay_farming_progress(changed, 0, sealed, policy); }, "local progress adopted a changed key namespace");
     changed = state; ++changed.revision; changed.directories[0].extents[1] = 1;

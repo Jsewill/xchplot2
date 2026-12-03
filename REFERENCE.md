@@ -677,7 +677,11 @@ shared-ID families and collections across physical storage resources.
 `--max-groups N` limits files per directory, and `--max-total-members N`
 limits membership per directory. Without those limits, the initial layout uses
 available capacity. `--capacity-bytes SIZE` caps aggregate output capacity
-per filesystem; `--leave-free SIZE` leaves space free (default 64 MiB).
+per filesystem. Some filesystems allocate more space than a finished file's
+length. `fill` counts the space actually used. If that exhausts the budget,
+it keeps the published group and reports that the destination reached capacity.
+You can resume the job with that group in place.
+`--leave-free SIZE` leaves space free (default 64 MiB).
 `--headroom-bytes` remains an alias.
 Sizes accept bytes or suffixes such as `512M` and `14G`.
 

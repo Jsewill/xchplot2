@@ -436,15 +436,20 @@ public:
         std::lock_guard lock(mutex_); auto* entry = find(owner);
         require(sealed_ && entry && !entry->io, "cannot release scratch during I/O or recovery admission"); release_scratch(*entry);
     }
-    void release_after_cleanup(uint64_t owner, uint64_t retained_output_bytes)
+    void release_after_cleanup(uint64_t owner, uint64_t retained_allocation)
     {
         std::lock_guard lock(mutex_); auto* entry = find(owner);
-        require(sealed_ && entry && entry->output && !entry->io && retained_output_bytes <= entry->output->peak,
+        require(sealed_ && entry && entry->output && !entry->io,
             "invalid completed destination release");
         release_scratch(*entry); auto const output = *entry->output; auto& filesystem = fs_for(output.root);
         filesystem.reserved -= output.peak - output.allocated;
-        if (retained_output_bytes >= output.allocated) filesystem.budget -= retained_output_bytes - output.allocated;
-        else filesystem.budget = grow_add(filesystem.budget, output.allocated - retained_output_bytes);
+        // The engine bounds its file and workspace. The filesystem can charge
+        // additional blocks for allocation units, extents or preallocation.
+        // Keep that net growth charged even when it consumes all unreserved
+        // room. Other owners' outstanding grants remain separately recorded.
+        if (retained_allocation >= output.allocated)
+            filesystem.reserved = grow_add(filesystem.reserved, retained_allocation - output.allocated);
+        else filesystem.budget = grow_add(filesystem.budget, output.allocated - retained_allocation);
         owners_.erase(owners_.begin() + (entry - owners_.data()));
     }
     // A fresh rejected candidate has not written files and needs no cleanup.

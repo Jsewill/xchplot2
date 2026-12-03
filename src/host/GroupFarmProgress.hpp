@@ -145,11 +145,15 @@ inline void validate(FarmingProgress const& value)
             plan.collection_bits <= 8 && plan.collection_slots && plan.collection_slots <= (1u << plan.collection_bits),
             "invalid farming progress identity assignment");
     }
+    // Actual blocks retained by a completed file need not fit its logical
+    // size and metadata allowance. This observation never enlarges a grant.
     require(value.summary.completed_files <= value.sealed_files &&
         value.summary.completed_members == members(value.extents, value.summary.completed_files) &&
         value.summary.pending_files <= value.extents.size() - value.summary.completed_files &&
-        value.summary.charged_bytes <= value.capacity_bytes &&
-        value.summary.reserved_bytes <= value.capacity_bytes - value.summary.charged_bytes,
+        value.summary.reserved_bytes <= value.capacity_bytes &&
+        value.summary.charged_bytes <= UINT64_MAX - value.summary.reserved_bytes &&
+        (value.summary.charged_bytes <= value.capacity_bytes - value.summary.reserved_bytes ||
+            value.summary.completed_files),
         "farming progress observation contradicts its durable prefix or capacity grant");
 }
 inline bool immutable(FarmingProgress const& a, FarmingProgress const& b)
