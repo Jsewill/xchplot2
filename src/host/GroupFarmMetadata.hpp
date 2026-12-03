@@ -526,6 +526,29 @@ inline std::string native_directory_identity(std::filesystem::path const& path)
     return value.str();
 }
 
+// The volume and directory IDs remain exact. Windows accepts case variants
+// and a verbatim prefix for the same server/share name stored in older jobs.
+inline bool same_directory_identity(std::string_view saved, std::string_view observed)
+{
+    if (saved == observed) return true;
+#ifdef _WIN32
+    auto const first = saved.find(':'), second = observed.find(':');
+    if (first == saved.npos || second == observed.npos || saved.substr(first) != observed.substr(second)) return false;
+    auto const numbers = observed.substr(second + 1);
+    auto const split = numbers.find(':');
+    if (split == numbers.npos || !split || split + 1 == numbers.size() ||
+        numbers.substr(0, split).find_first_not_of("0123456789") != numbers.npos ||
+        numbers.substr(split + 1).find_first_not_of("0123456789") != numbers.npos) return false;
+    auto root = [](std::string_view name) {
+        return pos2gpu::windows_dos_share_root(file_io::native_path(std::string(name)).native());
+    };
+    auto const a = root(saved.substr(0, first)), b = root(observed.substr(0, second));
+    return !a.empty() && !b.empty() && ::CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+    return false;
+#endif
+}
+
 #ifdef __linux__
 inline fs::path marker_volume_path(farm::inventory_detail::RootHandle const& root, std::string const& saved = {})
 {
@@ -594,7 +617,11 @@ inline std::string read_bound_identity(farm::inventory_detail::RootHandle const&
         require(bool(location >> std::quoted(original_path) >> std::quoted(original_location)), "invalid farming recovery location");
     }
     require(split != record.npos && split + 1 < record.size(), "invalid farming recovery binding");
-    if (record.substr(0, split) != destination_binding(root, marker, original_path, original_location)) {
+    auto const saved = std::string_view(record).substr(0, split);
+    auto const current = destination_binding(root, marker, original_path, original_location);
+    bool const matches = saved.starts_with("native ") && current.starts_with("native ") ?
+        same_directory_identity(saved.substr(7), std::string_view(current).substr(7)) : saved == current;
+    if (!matches) {
         require(unmatched, "farming state does not match " + file_io::path_text(root.path) +
             ". Restore the original destination and its saved state to resume");
         auto const original = record.substr(split + 1);

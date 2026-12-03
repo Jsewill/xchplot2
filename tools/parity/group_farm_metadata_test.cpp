@@ -33,6 +33,74 @@ struct Directory
         std::error_code error; fs::remove_all(path, error);
     }
 };
+#ifdef _WIN32
+struct IndexTestAccount
+{
+    std::wstring previous;
+    explicit IndexTestAccount(fs::path const& state) {
+        if (auto const* value = ::_wgetenv(L"LOCALAPPDATA")) previous = value;
+        check(!::_wputenv_s(L"LOCALAPPDATA", state.c_str()), "cannot isolate group index account state");
+    }
+    ~IndexTestAccount() { ::_wputenv_s(L"LOCALAPPDATA", previous.c_str()); }
+};
+void group_index_ownership(fs::path const& fixture)
+{
+    auto const state = fixture / "index-account";
+    fs::create_directory(state);
+    IndexTestAccount account(state);
+    pos2gpu::PrivateFileSecurity owner, names(true);
+    auto const parent = fixture / "private-index-parent", shared = fixture / "shared-index-parent";
+    pos2gpu::create_private_directory(parent);
+    check(::CreateDirectoryW(shared.c_str(), &names.attributes), "cannot create shared index parent");
+    pos2gpu::create_private_directory(parent / "first");
+    pos2gpu::create_private_directory(parent / "second");
+    pos2gpu::create_private_directory(shared / "private");
+    farm::inventory_detail::RootHandle root(parent), visible(shared), first(parent / "first"),
+        second(parent / "second"), hidden(shared / "private");
+    auto const handle = [](auto const& dir) { return file_io::handle(dir.handle.fd); };
+    publication::validate_name_index(handle(first), handle(root), nullptr);
+    rejects([&] { publication::validate_name_index(handle(hidden), handle(visible), nullptr); },
+        "a private name index concealed claims on a shared destination");
+    rejects([&] { (void)publication::bound_index_owner(root, handle(first)); }, "cold lookup adopted an unbound directory");
+    check(!fs::exists(state / "xchplot2"), "read-only index lookup created private state");
+    (void)publication::bound_index_owner(root, handle(first), owner.sid());
+    auto const records = farm_metadata_detail::account_state_directory("group-indexes", false);
+    auto const a = fs::directory_iterator(records)->path();
+    auto cold = publication::bound_index_owner(root, handle(first));
+    check(::EqualSid(cold.data(), owner.sid()), "cold lookup lost its creating account");
+    rejects([&] { (void)publication::bound_index_owner(visible, handle(first)); }, "index receipt accepted another parent");
+    rejects([&] { (void)publication::bound_index_owner(root, handle(second)); }, "index receipt accepted another directory");
+    (void)publication::bound_index_owner(root, handle(second), owner.sid());
+    for (auto const& entry : fs::directory_iterator(records)) if (entry.path() != a) {
+        auto const copied = farm_metadata_detail::read_location_record(a, 256 * 1024);
+        std::ofstream(entry.path(), std::ios::binary | std::ios::trunc).write(copied.data(), std::streamsize(copied.size()));
+    }
+    rejects([&] { (void)publication::bound_index_owner(root, handle(second)); }, "a copied private receipt claimed a different index");
+    PACL acl = nullptr; BOOL present = FALSE, inherited = FALSE;
+    check(::GetSecurityDescriptorDacl(names.descriptor, &present, &acl, &inherited) && present, "expected public name ACL");
+    auto writable = a.native();
+    check(::SetNamedSecurityInfoW(writable.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS, "cannot expose the disposable index receipt");
+    rejects([&] { (void)publication::bound_index_owner(root, handle(first)); }, "unprotected local index receipt was trusted");
+}
+void redirected_group_index(fs::path const& root, fs::path const& alias)
+{
+    Directory account;
+    IndexTestAccount settings(account.path);
+    auto const name = "group-index-" + farm_metadata_detail::state_nonce();
+    auto const target = root / name / "member.gplot", other = alias / name / target.filename();
+    check(fs::create_directory(target.parent_path()), "cannot create SMB group index fixture");
+    auto const index = target.parent_path() / farm_metadata_detail::group_index_name();
+    check(publication::pin_work_directory(target, true, nullptr, true).has_value(), "cannot create remote plot key");
+    check(publication::pin_work_directory(other, false).has_value(), "SMB alias lost its authenticated plot key");
+    fs::rename(account.path / "xchplot2", account.path / "saved");
+    rejects([&] { (void)publication::pin_work_directory(other, false); }, "cold lookup adopted a key without its private receipt");
+    rejects([&] { (void)publication::pin_work_directory(other, true, nullptr, true); }, "writer adopted a key without its private receipt");
+    check(!fs::exists(account.path / "xchplot2"), "existing SMB index created a replacement private ownership record");
+    check(fs::remove(index / target.filename()) && fs::remove(index) && fs::remove(target.parent_path()),
+        "cannot clean the temporary SMB plot claim");
+}
+#endif
 void record(fs::path const& path)
 { std::ofstream file(path); file << "unchanged legacy bytes\n"; check(bool(file), "cannot write metadata test record"); }
 #ifdef XCHPLOT2_GROUP_MOVE_FAULTS
@@ -598,10 +666,20 @@ void redirected_farm(fs::path const& root, fs::path const& alias)
 int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) try
 {
 #ifdef _WIN32
+    auto const identity = R"(\\Server\Share\:123:456)";
+    check(farm_metadata_detail::same_directory_identity(identity, R"(\\?\UNC\server\share\:123:456)") &&
+        farm_metadata_detail::same_directory_identity(identity, R"(\\.\uNc\SERVER\SHARE\:123:456)") &&
+        farm_metadata_detail::same_directory_identity(identity, R"(\??\unc\server\share\:123:456)") &&
+        farm_metadata_detail::same_directory_identity(identity, R"(//server/share/:123:456)") &&
+        !farm_metadata_detail::same_directory_identity(identity, R"(\\other\share\:123:456)") &&
+        !farm_metadata_detail::same_directory_identity(identity, R"(\\server\share\:123:457)") &&
+        !farm_metadata_detail::same_directory_identity(identity, R"(\\server\share\subdir\:123:456)"),
+        "a network farm alias lost or weakened its native directory binding");
     if (argc == 4 && std::string_view(argv[1]) == "--smb-destination") {
         auto const root = file_io::native_path(argv[2]), alias = file_io::native_path(argv[3]);
         redirected_farm(root, alias);
         redirected_farm(alias, root);
+        redirected_group_index(root, alias);
         std::cout << "mapped and UNC farming locator, private account records and read-only recovery passed\n";
         return 0;
     }
@@ -634,6 +712,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) try
 #endif
     auto const fresh = fixture.path / "fresh", legacy = fixture.path / "legacy", missing = fixture.path / "missing";
     fs::create_directory(fresh); fs::create_directory(legacy); fs::create_directory(missing);
+#ifdef _WIN32
+    group_index_ownership(fixture.path);
+#endif
     shared_checkpoints(fixture.path / "shared-checkpoints");
 #ifdef XCHPLOT2_GROUP_MOVE_FAULTS
     recoverable_publication(fixture.path / "recoverable-publication");

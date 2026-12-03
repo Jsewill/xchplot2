@@ -93,6 +93,27 @@ void destination_grants(fs::path const& directory)
     try { pos2gpu::validate_private_file_handle(file, false, false, pos2gpu::OutputAccess::destination, owner.sid()); }
     catch (std::exception const&) { refused = true; }
     require(refused, "a fresh sensitive destination accepted a real grant to another user");
+
+    auto const index = directory / L"shared-names";
+    pos2gpu::PrivateFileSecurity names(true);
+    require(::CreateDirectoryW(index.c_str(), &names.attributes), "cannot create name index fixture");
+    Close directory_handle{::CreateFileW(index.c_str(), READ_CONTROL | WRITE_DAC | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+    require(directory_handle.file != INVALID_HANDLE_VALUE, "cannot hold name index fixture");
+    pos2gpu::validate_private_file_handle(directory_handle.file, true, true);
+    std::wstring const sddl = L"D:P(D;;0x1;;;WD)(A;;FA;;;" + std::wstring(owner.sid_text) + L")(A;;FRFX;;;WD)";
+    PSECURITY_DESCRIPTOR denied = nullptr;
+    require(::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &denied, nullptr), "cannot build denied name index ACL");
+    BOOL present, inherited; PACL acl = nullptr;
+    bool const changed = ::GetSecurityDescriptorDacl(denied, &present, &acl, &inherited) && present &&
+        ::SetSecurityInfo(directory_handle.file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
+    ::LocalFree(denied); require(changed, "cannot set denied name index ACL");
+    refused = false;
+    try { pos2gpu::validate_private_file_handle(directory_handle.file, true, true); }
+    catch (std::exception const&) { refused = true; }
+    require(refused, "a world allow hid an effective deny on name-index lookup");
 }
 #endif
 void same_metadata(io::Stat const& before, io::Stat const& after)
