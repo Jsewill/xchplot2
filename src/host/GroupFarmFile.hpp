@@ -110,7 +110,7 @@ struct RootHandle
         // lexical normalization. Walk the DOS drive components and preserve
         // the caller's extended spelling for every native, no-follow open.
         auto normalized = input;
-        if (!input.native().starts_with(L"\\\\?\\")) normalized.make_preferred();
+        if (!pos2gpu::windows_device_prefix(input.native())) normalized.make_preferred();
         auto const& name = normalized.native();
         auto const root_length = std::max(pos2gpu::windows_share_root_length(name), pos2gpu::windows_volume_root_length(name));
         if (root_length) {
@@ -120,8 +120,8 @@ struct RootHandle
             for (auto const& part : fs::path(name.substr(root_length))) {
                 if (part == "." || part.empty()) continue;
                 if (part == "..") {
-                    require(!name.starts_with(L"\\\\?\\"), "invalid extended farming directory component");
-                    if (current != share) current = current.parent_path();
+                    require(!pos2gpu::windows_device_prefix(name), "invalid extended farming directory component");
+                    current = pos2gpu::storage_parent_path(current);
                 } else current /= part;
                 ancestors.push_back(windows_open(current, true, false, false, use));
             }
@@ -129,7 +129,7 @@ struct RootHandle
             handle = windows_open(path, true, false, false, use);
             return;
         }
-        bool const extended = name.starts_with(L"\\\\?\\") && name.size() >= 7 &&
+        bool const extended = pos2gpu::windows_device_prefix(name) && name.size() >= 7 &&
             ((name[4] >= L'A' && name[4] <= L'Z') || (name[4] >= L'a' && name[4] <= L'z')) &&
             name[5] == L':' && name[6] == L'\\';
         auto const drive_path = extended ? fs::path(name.substr(4)) : input;
@@ -144,7 +144,7 @@ struct RootHandle
 #endif
         if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
 #ifdef _WIN32
-        auto native = [&](fs::path const& value) { return extended ? fs::path(L"\\\\?\\" + value.native()) : value; };
+        auto native = [&](fs::path const& value) { return extended ? fs::path(name.substr(0, 4) + value.native()) : value; };
         fs::path current = path.root_path(); ancestors.push_back(windows_open(native(current), true, false, false, use));
         for (auto const& part : path.relative_path())
         {

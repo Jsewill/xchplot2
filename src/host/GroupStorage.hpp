@@ -907,7 +907,7 @@ public:
 #ifdef __linux__
         return protects(location(canonical));
 #else
-        for (auto parent = canonical;; parent = parent.parent_path())
+        for (auto parent = canonical;;)
         {
             for (auto const& excluded : paths_)
             {
@@ -916,7 +916,9 @@ public:
                 require(!error || error == std::errc::no_such_file_or_directory || error == std::errc::not_a_directory,
                     "cannot inspect path for farm exclusions");
             }
-            if (parent == parent.root_path()) return false;
+            auto next = pos2gpu::storage_parent_path(parent);
+            if (next == parent) return false;
+            parent = std::move(next);
         }
 #endif
     }

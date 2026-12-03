@@ -25,7 +25,8 @@ inline bool present(fs::path const& path, file_io::FileUse use = file_io::FileUs
 {
     file_io::Stat info{};
     if (!file_io::inspect_link(path, &info, use)) return true;
-    require(errno == ENOENT, "cannot inspect farming metadata: " + file_io::path_text(path)); return false;
+    if (errno != ENOENT) throw fs::filesystem_error("cannot inspect farming metadata", path, {errno, std::generic_category()});
+    return false;
 }
 inline bool records(fs::path const& directory, file_io::FileUse use = file_io::FileUse::group)
 {
@@ -70,9 +71,11 @@ inline fs::path account_state_directory(fs::path const& relative, bool create)
     if (!present(root, file_io::FileUse::ordinary)) {
         if (!create) return {};
         std::vector<fs::path> missing;
-        for (auto current = root; !present(current, file_io::FileUse::ordinary); current = current.parent_path()) {
-            require(current.has_relative_path(), "cannot locate parent of private account state");
+        for (auto current = root; !present(current, file_io::FileUse::ordinary);) {
+            auto parent = pos2gpu::storage_parent_path(current);
+            require(parent != current, "cannot locate parent of private account state");
             missing.push_back(current);
+            current = std::move(parent);
         }
         for (auto entry = missing.rbegin(); entry != missing.rend(); ++entry) {
             if (!file_io::make_directory(*entry, 0700))
@@ -311,10 +314,38 @@ inline GroupWork group_work_kind(fs::path const& path, bool enumerated = false)
     });
     return staging ? GroupWork::staging : GroupWork::none;
 }
+inline bool reserved_share_name(fs::path const& root, bool include_legacy)
+{
+#ifdef _WIN32
+    auto const& path = root.native();
+    if (!pos2gpu::windows_share_root_length(path)) return false;
+    auto const end = path.find_last_not_of(L"\\/");
+    auto const start = path.find_last_of(L"\\/", end) + 1;
+    if (path[start] != L'.') return false;
+    auto name = path.substr(start, end + 1 - start);
+    // Share names have no 8.3 directory entry. Match the reserved ASCII
+    // spellings without opening the server or a different share.
+    constexpr std::wstring_view letters = L"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (auto& c : name) if (c > 127) {
+        auto const match = std::find_if(letters.begin(), letters.end(), [&](wchar_t ascii) {
+            return ::CompareStringOrdinal(&c, 1, &ascii, 1, TRUE) == CSTR_EQUAL;
+        });
+        if (match == letters.end()) return false;
+        c = *match;
+    }
+    fs::path const share(std::move(name));
+    auto const kind = group_work_kind(share, true);
+    return reserved_component(share) || (kind != GroupWork::none && (kind != GroupWork::metadata || include_legacy));
+#else
+    (void)root; (void)include_legacy;
+    return false;
+#endif
+}
 inline bool private_work_namespace(fs::path const& path, bool enumerated = false)
 {
-    auto current = path.root_path();
-    for (auto const& part : path.relative_path())
+    auto [current, relative] = pos2gpu::storage_path_parts(path);
+    if (reserved_share_name(current, true)) return true;
+    for (auto const& part : relative)
     {
         current /= part;
         if (group_work_kind(current, enumerated) != GroupWork::none) return true;
@@ -1021,24 +1052,32 @@ inline bool farming_metadata_namespace(std::filesystem::path const& directory, b
 {
     auto reserved = [&](std::filesystem::path const& path)
     {
-        auto current = path.root_path();
-        for (auto const& component : path.relative_path())
+        auto [current, relative] = pos2gpu::storage_path_parts(path);
+        if (farm_metadata_detail::reserved_share_name(current, standalone_writer)) return true;
+        for (auto const& component : relative)
         {
             current /= component;
             auto const native = farm_metadata_detail::native_group_component(current);
-            auto const kind = farm_metadata_detail::group_work_kind(current.parent_path() / native, true);
+            auto const parent = pos2gpu::storage_parent_path(current);
+            auto const kind = farm_metadata_detail::group_work_kind(parent / native, true);
             if (farm_metadata_detail::reserved_component(native) || (kind != farm_metadata_detail::GroupWork::none &&
                 (kind != farm_metadata_detail::GroupWork::metadata || standalone_writer))) return true;
             auto const spelling = file_io::path_text(native);
             if (spelling.find('~') != spelling.npos || spelling.starts_with('.')) {
                 std::error_code ec;
                 if (std::filesystem::equivalent(pos2gpu::private_storage_path(current),
-                    pos2gpu::private_storage_path(current.parent_path() / ".xchplot2"), ec)) return true;
+                    pos2gpu::private_storage_path(parent / ".xchplot2"), ec)) return true;
             }
         }
         return false;
     };
     auto const path = file_io::absolute_path(directory);
+#ifdef _WIN32
+    // Windows keeps .. at an ordinary UNC share root. STL lexical
+    // normalization knows only the server and can remove the share name.
+    if (pos2gpu::windows_namespace_path(path))
+        return reserved(pos2gpu::full_windows_path(path)) || reserved(file_io::resolved_path(path));
+#endif
     return reserved(path.lexically_normal()) || reserved(file_io::resolved_path(path));
 }
 // An ordinary group can share its family with other collections. Its first
@@ -1118,7 +1157,7 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
     auto const check = standalone_farm_output_check.load(std::memory_order_relaxed);
     bool recorded = false;
     auto const use = file_io::FileUse::ordinary;
-    for (auto current = root;; current = current.parent_path())
+    for (auto current = root;;)
     {
         auto const marker = current / ".xchplot2";
         bool managed = records(current, use);
@@ -1135,7 +1174,7 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
             {
                 // The farm's public-file search also stops at child mounts.
                 auto existing = root;
-                while (existing != current && !present(existing, use)) existing = existing.parent_path();
+                while (existing != current && !present(existing, use)) existing = pos2gpu::storage_parent_path(existing);
                 farm::inventory_detail::RootHandle child(existing, use), parent(current, use);
                 if (farm::inventory_detail::stat(child.handle, use).st_dev != farm::inventory_detail::stat(parent.handle, use).st_dev) break;
 #ifdef __linux__
@@ -1156,7 +1195,10 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
                 else require(!farm_name, "this output belongs to a saved farming job; use fill with its saved job");
             }
         }
-        if (!check || (output.empty() && !farm_name) || current == current.parent_path()) break;
+        if (!check || (output.empty() && !farm_name)) break;
+        auto parent = pos2gpu::storage_parent_path(current);
+        if (parent == current) break;
+        current = std::move(parent);
     }
     return recorded;
 }
@@ -1169,7 +1211,7 @@ inline bool require_unmanaged_group_output(std::filesystem::path const& path, po
     if (!standalone_farm_output_check.load(std::memory_order_relaxed))
         farm_metadata_detail::require(!migration_publication_job(file_io::native_path(name)),
             "published migration groups are immutable; use the original migration plan or ordinary fill for its fixed job");
-    return require_unmanaged_group_directory(file_io::absolute_path(path).parent_path(),
+    return require_unmanaged_group_directory(pos2gpu::storage_parent_path(file_io::absolute_path(path)),
         name.starts_with("grow-group-"), path, requested);
 }
 struct FarmingOutputLock : farm::inventory_detail::Handle
@@ -1258,7 +1300,7 @@ inline FarmingOutputLock lock_unmanaged_group_output(std::filesystem::path const
     // outputs can coexist with its exclusive coordinator. In a fresh directory
     // keep a coordinator from claiming the namespace during the named write.
     if (require_unmanaged_group_output(path, requested)) return {};
-    auto const root = file_io::resolved_path(file_io::absolute_path(path).parent_path());
+    auto const root = file_io::resolved_path(pos2gpu::storage_parent_path(file_io::absolute_path(path)));
     auto const use = file_io::FileUse::ordinary;
     int const fd = file_io::open_file(root, file_io::read_only | file_io::directory | file_io::no_follow | file_io::close_on_exec, 0600, use);
     require(fd >= 0, "destination directory must exist");

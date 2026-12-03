@@ -20,7 +20,7 @@ inline void require(bool value, std::string const& message)
 inline size_t component_limit(fs::path directory)
 {
     directory = file_io::absolute_path(directory.empty() ? fs::path(".") : directory);
-    for (;; directory = directory.parent_path())
+    for (;;)
     {
 #ifdef _WIN32
         HANDLE handle = ::CreateFileW(pos2gpu::private_storage_path(directory, true).c_str(), FILE_READ_ATTRIBUTES,
@@ -40,7 +40,9 @@ inline size_t component_limit(fs::path directory)
         if (limit > 0) return size_t(limit);
         if (limit == -1 && !errno) return SIZE_MAX;
 #endif
-        require(errno == ENOENT && directory != directory.parent_path(), "cannot determine output filename limit");
+        auto parent = pos2gpu::storage_parent_path(directory);
+        require(errno == ENOENT && directory != parent, "cannot determine output filename limit");
+        directory = std::move(parent);
     }
 }
 
@@ -49,7 +51,8 @@ struct UnreadableLegacyWork : std::runtime_error { using std::runtime_error::run
 inline fs::path destination_path(fs::path const& target)
 {
     auto const name = file_io::normalized_absolute(target);
-    return file_io::resolved_path(name.parent_path()) / name.filename();
+    auto const parent = pos2gpu::storage_parent_path(name);
+    return parent == name ? file_io::resolved_path(name) : file_io::resolved_path(parent) / name.filename();
 }
 
 // Compare an existing directory entry without following a final symlink.
