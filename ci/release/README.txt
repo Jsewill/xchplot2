@@ -4,6 +4,23 @@ This archive includes NVIDIA, AMD, and Intel GPU backends together.
 Keep bin/ and lib/ together when moving the extracted directory.
 Run ./bin/xchplot2 --help or ./bin/xchplot2 devices from that directory.
 
+Fill drives with one remote worker
+
+Use two machines on the same LAN. Run each command from the extracted
+xchplot2 directory on the machine named below.
+
+  Machine with the plot drives
+    ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
+
+  Remote worker
+    ./bin/xchplot2 compute join
+
+Replace /mnt/farm with your plot directory or the parent of your mounted
+plot drives. Use the farmer public key in hex from chia keys show and the
+pool contract address from chia plotnft show on your Chia wallet machine.
+On first use, fill starts a compute pool when RAM permits. Leave the worker
+running. Press 3 for Workers on the plotting machine to see its deliveries.
+
 Requirements:
   Linux x86_64 with glibc 2.39+ (Ubuntu 24.04 or a compatible system).
   Or Linux ARM64 with glibc 2.43+ (Ubuntu 26.04 or a compatible system).
