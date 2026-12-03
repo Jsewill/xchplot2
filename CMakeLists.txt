@@ -443,6 +443,9 @@ add_library(pos2_gpu_host STATIC
 )
 target_include_directories(pos2_gpu_host PUBLIC src PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_libraries(pos2_gpu_host PUBLIC pos2_chip_headers pos2_gpu)
+if(WIN32)
+    target_link_libraries(pos2_gpu_host PRIVATE ws2_32)
+endif()
 
 # ----------------------------------------------------------------------------
 # pos2_keygen — Rust staticlib that wraps chia-rs (BLS + compute_plot_id_v2)
