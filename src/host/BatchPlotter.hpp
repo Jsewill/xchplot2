@@ -162,7 +162,6 @@ inline constexpr int kCpuWorkersMax  = -2;  // as many as fit in RAM, capped at 
 
 struct BatchOptions {
     bool verbose           = false;
-    bool check_vram_by_default = false; // Work-queue benchmarks check GPU workers.
     bool tui               = false;
     group_grow::DashboardAppearanceOptions appearance;
     // A command which presents published paths uses the same terminal as its progress renderer.

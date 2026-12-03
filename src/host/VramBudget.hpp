@@ -41,6 +41,14 @@ inline bool vram_fits(std::uint64_t free, std::uint64_t peak,
     return buffer <= free && peak <= free - buffer;
 }
 
+enum class VramPeakResult { WithinBudget, Warning, Failure };
+
+inline VramPeakResult check_sampled_vram_peak(std::uint64_t peak, std::uint64_t declared, bool strict)
+{
+    if (peak <= declared) return VramPeakResult::WithinBudget;
+    return strict ? VramPeakResult::Failure : VramPeakResult::Warning;
+}
+
 inline std::uint64_t vram_peak_with_margin(std::uint64_t peak, std::uint64_t margin)
 {
     auto const maximum = std::numeric_limits<std::uint64_t>::max();

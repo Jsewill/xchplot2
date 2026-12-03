@@ -3947,8 +3947,7 @@ See the [integrated Intel limitation](#troubleshooting) before production use.
 
 `--check-vram on` requires a verified dedicated GPU memory counter. Shared
 or unverified GPU memory supports admission and throughput benchmarking.
-By default, work-queue benchmarks check the peak when a dedicated counter is available. The SYCL CPU test worker also
-uses host RAM for admission and skips peak sampling by default.
+The SYCL CPU test worker uses host RAM for admission and skips peak sampling.
 
 The table gives the modeled device allocations for k28 at the default strength
 of 2. Higher strengths use more memory for the T2 and T3 match indexes. The
@@ -3971,10 +3970,10 @@ A roomy card's measured use is therefore not a required tier floor.
 
 With `--verbose`, the `vram:` line shows the sampled decrease in free GPU
 memory and the modeled allowance. An over-budget sample produces a warning
-in ordinary plotting. With `--check-vram on`, the same observation fails
-the run. Work-queue benchmarks enable the check when the GPU has a measurable dedicated memory counter.
-Other activity can affect adapter-wide counters. Use an idle GPU when
-checking a tier's memory model.
+in ordinary plotting and throughput benchmarks. A benchmark still reports
+its completed plots. Use `--check-vram on` on an idle GPU to make a
+model overrun fail the run. Other applications can change adapter-wide
+free memory while a plot is running.
 `--vram-margin SIZE` changes the buffer; desktop activity may need more
 than the default. Models scale with k.
 
@@ -4263,7 +4262,7 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 | `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
 | `--phase-timing on\|off` | Print stage times. Each completed ordinary plot reports compression, buffered writing, stdio flush, file sync, close and publication including directory durability. Group jobs report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
 | `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
-| `--check-vram on\|off` | Fail if sampled dedicated GPU memory use exceeds the modeled budget. Enabled by default where work-queue `bench` can measure dedicated GPU memory. | `POS2GPU_ASSERT_VRAM` |
+| `--check-vram on\|off` | Warn by default when sampled dedicated GPU memory use exceeds the modeled budget. Set to `on` to make the check fatal. | `POS2GPU_ASSERT_VRAM` |
 | `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
 | `--drain-slots N` | Use one to three pinned output slots in single-member streaming. The RAM budget accounts for this ring before selecting tables to spill. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
 | `--spill-io-threads N` | Use one to 32 threads per single-member spill job. Default two. | `XCHPLOT2_SPILL_IO_THREADS` |

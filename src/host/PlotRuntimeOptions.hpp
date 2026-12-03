@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 
 namespace pos2gpu
@@ -21,7 +20,7 @@ struct PlotRuntimeOptions
     bool adaptive_cpu = false, host_guard = false, pipeline_peer_copy = false, sycl_cpu_test = false;
     enum class Scan { Automatic, Serial, Parallel, AdaptiveCpp };
     Scan sort_scan = Scan::Automatic; // The standalone sort benchmark can exercise each implementation.
-    std::optional<bool> check_vram;
+    bool check_vram = false;
 };
 inline PlotRuntimeOptions& plot_runtime_options()
 {
