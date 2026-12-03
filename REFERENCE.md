@@ -1023,7 +1023,8 @@ xchplot2 status migration.plan --live --harvester local-migration.json --json
 ```
 
 `--timeout-ms` is the total time allowed for live queries in milliseconds
-(`100..60000`, default `5000`).
+(`100..3600000`, default `5000`). For a complete farm service check, use
+`--timeout-ms 180000` if the quick inspection runs out of time.
 Reports distinguish saved intent, current observations, unavailable checks and
 remaining unknowns, with the affected work and next action. Compute inspection
 checks enrollment expiry and counts compatible accepting workers registered
@@ -1639,14 +1640,34 @@ Ordinary `fill` uses available space without deleting existing plots. Add
 `--replot` to authorize replacement of eligible old plots. It inventories the
 selected farm, checks the replacement schedule and saves a private resumable
 job before retiring any source. `plan` and `fill --plan-only` preview the same
-operation without changing the farm; neither is a prerequisite for execution.
-For example:
+operation without changing the farm. For an in-place replot, point the command
+at the installed Chia CLI and configuration that serve the drives. Omit the
+drive paths to use the harvester's configured plot directories.
 
 ```bash
-xchplot2 fill /disk-a/plots /disk-b/plots --replot \
+xchplot2 plan --replot \
+  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia
+xchplot2 fill --replot \
   --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
   -f "$FARMER_PK" -c "$POOL_ADDRESS"
 ```
+
+On a drive with too little room for the first replacement, the default can
+retire selected old plots to start. A new automatic review spreads the old
+plots across replacement groups according to their planned sizes. It can
+assign additional old plots to a group if storage or farming resources require
+them. With early deletion off or capped, automatic group sizing can start
+with a smaller replacement on a tight drive. Once that group is ready, its
+assigned old plots can retire and make room for larger groups. The preview
+lists the first group size, the largest group size and the total planned
+members per drive.
+
+Even a full drive needs some free blocks for the recovery records that
+identify the job and its old files. If the
+preview reports a shortage, free the indicated amount on the named filesystem.
+Before starting a new job on a completely full drive, you can move an old plot
+intact to another configured drive with space, allow the harvester to refresh,
+and repeat the preview. Once a job is saved, keep its selected files in place.
 
 Resume an interrupted job with `xchplot2 fill /disk-a/plots`. Its private
 `.xchplot2/grow-replot.review` retains the selection, keys, profile and local
@@ -1685,8 +1706,12 @@ reject them. Existing schema 1 profiles retain their reviewed-envelope behavior.
 
 A fresh replot scan includes directories from the selected reader configurations
 and adds explicit destinations, path-list files and `--discover-drives` results.
-Recursive inventory and fresh replot scans accept up to 128 inventory roots.
-They traverse subdirectories on the root's filesystem. Supply mounted child
+Recursive inventory and fresh replot scans accept up to 1,024 plot directories.
+The migration resource profile separately supports 128 declared resources.
+On one host its automatic profile uses one entry for CPU, one for memory and
+one per distinct storage filesystem. Directories on the same filesystem share
+its entry.
+Inventory scans traverse subdirectories on the root's filesystem. Supply mounted child
 filesystems as separate roots. Each mounted child is scanned under its own
 root regardless of the order supplied. An unlisted child mount stops the scan.
 `--discover-farm` enables configuration discovery for ordinary `plan`/`fill` or
@@ -1705,6 +1730,11 @@ a read-only `plan --directory-only` command for the available directories. A sav
 job keeps its existing reservations when a member is offline. Inventory and replot
 need every configured root to account for its farming workload, including roots
 excluded from writing and retirement.
+
+A new job skips read-only plot directories and lists the reason in its preview.
+During a replot their old plots stay in the farming inventory and on disk. If
+every selected drive is read-only, restore write access to a drive you want to
+convert and repeat the preview. A saved migration keeps its reviewed selection.
 
 Paths are normalized and deduplicated. `--exclude-destination /keep-a /keep-b`
 accepts several exclusions at once, including descendants and filesystem
@@ -1797,9 +1827,12 @@ memory and output limits. Retirement requires no vendor proof checker or GPU
 reconstruction of the old plot.
 
 `--farm-adapter-timeout-ms N` sets the operation timeout for native readers and
-farming services during inventory and migration (default `30000`, range
-`1..3600000`). The requests in a readiness snapshot share one deadline, even
-when the farmer, harvester, full node and solver run on different hosts.
+farming services during inventory and migration. By default, a whole snapshot
+has three minutes and each individual RPC has up to 30 seconds. A single
+snapshot may start the installed Chia CLI many times to check the farmer,
+harvester, full node and solver. An explicit value (`1..3600000` milliseconds)
+gives every RPC the time remaining in that shared budget. The background
+farming-health check uses the same limits.
 File catalog checks have a separate allowance based on the number of entries.
 If a farming service times out during a protected `fill`, the job retains its
 work and retries. Check that the service responds. If it is healthy and the

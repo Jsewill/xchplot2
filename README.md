@@ -62,10 +62,11 @@ farmer and compatible harvester, and a running PoS2 solver.
 whole old plots to make room for the first replacement. The preview shows
 the limit. If the drive has no space for recovery records, the preview names
 the drive and tells you how many bytes to free before starting. To keep each
-old plot until its replacement is ready, add
-`--replot-delete-ahead off` to both commands and provide enough free space
-for construction. To resume, run `xchplot2 fill DIR` with any available plot
-directory in the job. [Replotting, shared compute and recovery](REFERENCE.md#replacing-an-existing-farm)
+old plot until its replacement is ready, add `--replot-delete-ahead off` to
+both commands. The planner can start with a smaller group that fits the
+available space and use larger groups as old plots retire. To resume, run
+`xchplot2 fill DIR` with any available plot directory in the job.
+[Replotting, shared compute and recovery](REFERENCE.md#replacing-an-existing-farm)
 
 To include a remote worker in a replot, set up the pool before the preview.
 Run `xchplot2 compute create` on the plotting machine and `xchplot2 compute join`
