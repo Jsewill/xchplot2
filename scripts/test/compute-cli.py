@@ -290,6 +290,7 @@ def check(binary, root, service_manager=False):
         import fcntl
         import pty
         import select
+        import signal
         import struct
         import termios
 
@@ -1015,7 +1016,7 @@ def check(binary, root, service_manager=False):
                 try:
                     title = b"Find a compute pool" if action in ("discover", "departure") else (
                         b"Lend in the background" if action == "cancel" else b"Lend this machine")
-                    page = screen(master, title, b"Access", b"LAN announcement", b"i Details", b"q Cancel",
+                    page = screen(master, title, b"Access", b"LAN announcement", b"i ID/address", b"q Cancel",
                                   first_pool[:12].encode(), second_pool[:12].encode(), whole_frame=True)
                     assert first_pool.encode() not in page and second_pool.encode() not in page, page
                     if action in ("discover", "departure"):
@@ -1210,6 +1211,18 @@ def check(binary, root, service_manager=False):
                                 assert "--worker" not in reopen
                                 assert Path(reopen[reopen.index("--directory") + 1]).samefile(directories[lender])
                                 assert worker.poll() is None and termios.tcgetattr(terminal) == initial
+                                assert "Press Enter here to reopen" in notice and f"kill -USR1 {worker.pid}" in notice, notice
+                                os.write(master, b"ordinary input\n\n")
+                                screen(master, b"\x1b[?1049h", b"Worker resources")
+                                os.write(master, b"2")
+                                screen(master, b"Worker activity", whole_frame=True)
+                                os.write(master, b"q")
+                                screen(master, b"compute status --tui")
+                                os.kill(worker.pid, signal.SIGUSR1)
+                                screen(master, b"\x1b[?1049h", b"Worker activity")
+                                os.write(master, b"q")
+                                screen(master, b"compute status --tui")
+                                assert termios.tcgetattr(terminal) == initial
                                 with worker_observer(command(owner, "status", "--broker", address, "--tui")) as (view, observer):
                                     screen(view, b"Pool broker", b"Validated deliveries", b"Generation members", whole_frame=True)
                                     os.write(view, b"q")
@@ -2074,6 +2087,54 @@ def check(binary, root, service_manager=False):
 
         if sys.platform == "linux":
             run("authority", "configure", "--discovery", "on")
+            # The only available worker belongs to a pool this plotting machine has never enrolled in.
+            assert second_pool not in {p["pool_id"] for p in status("authority")["additional_pools"]}
+            second_process = start("fresh", *worker_options, "--broker", second_address, port=second_worker)
+            until(lambda: secondary_offer("accepting"))
+            discovered = root / "dashboard-discovered-pool"
+            discovered.mkdir()
+            with worker_observer([*fill_command(discovered, "authority"), "--tui"]) as (view, fill):
+                screen(view, b"b Find pools", whole_frame=True)
+                until(queued_jobs)
+                os.write(view, b"3")
+                screen(view, b"Workers and pools", whole_frame=True)
+                os.write(view, b"q")
+                screen(view, b"Press Enter here to reopen", f"kill -USR1 {fill.pid}".encode())
+                # A partial command typed before the signal must not enter the restored view.
+                os.write(view, b"q")
+                os.kill(fill.pid, signal.SIGUSR1)
+                screen(view, b"\x1b[?1049h", b"Workers and pools")
+                os.write(view, b"q")
+                screen(view, b"Press Enter here to reopen")
+                os.write(view, b"\n")
+                screen(view, b"\x1b[?1049h", b"Workers and pools")
+                os.write(view, b"b")
+                page = screen(view, b"Manage plotting pools", b"Plotting", b"s Stop using",
+                              first_pool[:12].encode(), second_pool[:12].encode(), whole_frame=True)
+                move = b"j" if page.index(first_pool[:12].encode()) < page.index(second_pool[:12].encode()) else b"k"
+                os.write(view, b"i")
+                screen(view, first_pool.encode(), b"--broker HOST:PORT", b"--directory", whole_frame=True)
+                os.write(view, b"i")
+                os.write(view, move)
+                screen(view, b"s Request access", whole_frame=True)
+                os.write(view, b"s")
+                page = screen(view, b"Pairing code:", b"compute approve", whole_frame=True)
+                code = re.search(rb"Pairing code:\s*([A-Z0-9-]+)", page)[1].decode()
+                run("second", "approve", code, "--broker", second_address)
+                data, _ = fill.communicate(timeout=180)
+                assert fill.returncode == 0, data
+            selected = status("authority")
+            assert selected["plotting_source"] and any(p["pool_id"] == second_pool and p["plotting_source"]
+                for p in selected["additional_pools"]), selected
+            report, = [item for line in data.splitlines() if line.startswith(b"{") and "pool_packed_members" in (item := json.loads(line))]
+            assert report["pool_packed_members"] + report["pool_contribution_members"] == 2, report
+            assert report["pool_local_fallbacks"] == report["pool_local_direct_tasks"] == 0, report
+            path, = discovered.glob("*.gplot")
+            proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+            assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+            run("authority", "plotting", "remove-pool", second_pool)
+            second_process.stop()
+            print("PASS reopened a queued fill, discovered a new pool, enrolled from the dashboard and verified its deliveries", flush=True)
             destination = root / "dashboard-fill"
             destination.mkdir()
             master, terminal = open_terminal()

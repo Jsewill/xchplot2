@@ -197,7 +197,7 @@ void command_help_all(std::string_view command)
         "  --json                    machine-readable plan/metrics on stdout\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions, construction details and metrics\n"
-        "  --tui                     show the live dashboard and worker onboarding\n"
+        "  --tui                     show the dashboard. During a fill, b finds pools, q hides it and Enter reopens it\n"
         << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
         "  --progress / --no-progress  force aggregate progress on or off\n";
     std::cout << pos2gpu::plot_runtime_help;
@@ -337,7 +337,7 @@ void command_help(std::string_view command, bool all)
         "  --json                    machine-readable output\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions and construction details\n"
-        "  --tui                     show the live dashboard and worker onboarding\n"
+        "  --tui                     show the dashboard. During a fill, b finds pools, q hides it and Enter reopens it\n"
         << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
         "  --progress / --no-progress  force aggregate progress on or off\n"
         "\nk28 is the farming size; smaller sizes are for testing.\n"

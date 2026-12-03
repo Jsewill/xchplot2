@@ -234,7 +234,8 @@ public:
                 try
                 {
                     change(path, selected.id, !selected.plotting_source, stop, [&](std::string notice) { dashboard.pool_action_status(std::move(notice)); });
-                    dashboard.pool_action_status((selected.plotting_source ? "Stopped using pool " : "Now using pool ") + selected.id.substr(0, 12), true, true);
+                    dashboard.pool_action_status((selected.plotting_source ? "Stopped using pool " : "Now using pool ") +
+                        selected.name + " (" + selected.id.substr(0, 12) + ").", true, &selected);
                 }
                 catch (std::exception const& e) { dashboard.pool_action_status(e.what(), true); }
             });
@@ -417,7 +418,7 @@ void dashboard_farm_io(group_grow::DashboardFrame& frame, Arguments const& args,
 
 std::string fill_status_command(Arguments const& args, fs::path const& path, std::string_view option = {})
 {
-    if (!args.dashboard || !args.dashboard->interactive()) return {};
+    if (!args.dashboard || !args.dashboard->can_display()) return {};
     auto command = pos2gpu::shell_program(args.program) + " status ";
     if (!option.empty()) { command += option; command += ' '; }
     return command + pos2gpu::shell_path(path) + " --tui";
@@ -469,15 +470,28 @@ public:
 #ifdef XCHPLOT2_GROUP_COMMANDS
             DashboardPairingMonitor pairing;
             DashboardPoolBrowser pool_browser;
-            if (args_.dashboard) args_.dashboard->enable_pool_browser(bool(args_.change_plotting_pool));
+            if (args_.dashboard)
+            {
+                std::string restriction;
+                if (args_.compute_mode == "off") restriction = "This job uses local compute only. Use --compute auto on a fill to select pools.";
+                else if (args_.protected_resources) restriction = "This job uses the compute resources in its reviewed plan.";
+                else if (pos2gpu::pinned_compute_broker(args_) || (!args_.automatic_compute && !args_.pool_ca.empty()))
+                    restriction = "This job uses a fixed broker. Use --compute-broker auto on a fill to select pools.";
+                else if (!args_.change_plotting_pool) restriction = "Manage plotting pools on the plotting machine with xchplot2 compute plotting add-pool --tui.";
+                auto by_address = pos2gpu::shell_program(args_.program) + " compute plotting add-pool --broker HOST:PORT";
+                if (!args_.pool_directory.empty()) by_address += " --directory " + pos2gpu::shell_path(file_io::native_path(args_.pool_directory));
+                args_.dashboard->enable_pool_browser(std::move(restriction), std::move(by_address));
+            }
 #endif
             auto next_sample = std::chrono::steady_clock::now();
             std::unique_lock lock(mutex_);
             while (!stopped_)
             {
+                bool const was_drawn = args_.dashboard && args_.dashboard->active();
+                bool const keys = args_.dashboard && args_.dashboard->foreground_keys();
                 bool const drawn = args_.dashboard && args_.dashboard->active();
-                bool const keys = drawn && args_.dashboard->keys();
-                if (keys && !status_command_.empty() && !args_.dashboard->active())
+                if (drawn && !was_drawn) next_sample = {};
+                if (was_drawn && !drawn && !status_command_.empty())
                     std::osyncstream(std::cerr) << "Dashboard detached. Plotting continues in this terminal.\n"
                         << "Reattach from another terminal with\n  " << status_command_ << '\n' << std::flush;
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -490,7 +504,7 @@ public:
                 if (std::chrono::steady_clock::now() < next_sample)
                 {
                     if (keys) args_.dashboard->draw(frame);
-                    wake_.wait_until(lock, drawn ? std::min(next_sample,std::chrono::steady_clock::now()+std::chrono::milliseconds(100)) : next_sample,
+                    wake_.wait_until(lock, args_.dashboard ? std::min(next_sample,std::chrono::steady_clock::now()+std::chrono::milliseconds(100)) : next_sample,
                         [&] { return stopped_; });
                     continue;
                 }
@@ -28996,7 +29010,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
     {
         args.dashboard = options.dashboard ? options.dashboard : std::make_shared<group_grow::DashboardTerminal>(args.json,
                 group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(args.appearance));
-        if (!args.dashboard->active()) args.dashboard.reset();
+        if (!args.dashboard->can_display()) args.dashboard.reset();
     }
     if (!args.max_ram && !args.max_ram_set) args.max_ram = group_grow::profile_detail::available_memory();
     require(args.max_ram >= 16 * mib, "available RAM is below 16 MiB; set --max-host-ram when memory is available");
