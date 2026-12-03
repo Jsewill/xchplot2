@@ -1374,6 +1374,9 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
         std::atomic<bool> stop{false};
         auto acquire = [&] { return schedule.acquire(shape, {&stop, Clock::now() + std::chrono::seconds(3)}, true); };
         require(!schedule.acquire(shape, {}, false), "an unavailable CPU received a private grant");
+        auto const waiting = schedule.capacity(18, 2);
+        require(!waiting.slots && waiting.private_pending && !schedule.capacity(18, 16).private_pending,
+            "temporary CPU headroom or an unsupported shape gave the wrong unpooled retry decision");
         auto oversized = shape; ++oversized.members;
         bool unsupported = false;
         try { (void)schedule.acquire(oversized, {nullptr, Clock::now() + std::chrono::seconds(1)}, true); }
@@ -1389,6 +1392,8 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
         cpus.store(1);
         auto grant = pending.get();
         require(grant && grant->resources.cpu_threads == 1, "private acquisition missed the returning CPU");
+        cpus.store(0);
+        require(schedule.capacity(18, 2).private_pending, "an occupied private grant was treated as a missing local producer");
         grant.reset(); cpus.store(0);
         auto cancelled = std::async(std::launch::async, acquire);
         require(cancelled.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,

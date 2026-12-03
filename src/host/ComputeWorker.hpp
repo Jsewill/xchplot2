@@ -80,6 +80,8 @@ struct WorkerGenerationCapacity
     pool::BrokerClient::GenerationAvailability availability;
     uint64_t control_ns = 0;
     std::shared_ptr<pool::GenerationRoster const> roster;
+    // Private executor still has work or a fitting lane waiting for headroom.
+    bool private_pending = false;
 };
 struct WorkerPackedRoute
 {

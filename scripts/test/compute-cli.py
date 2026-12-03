@@ -58,6 +58,13 @@ def observe_worker(run, name, address, *options, ready=None):
     return worker if ready is None or worker[ready] else None
 
 
+def group_contains_member(path, read_header, member_ids):
+    group, _, _, count, collection, _ = read_header(path)
+    group_id = bytes.fromhex(group)
+    return any(hashlib.sha256(group_id + index.to_bytes(2, "big") + bytes([collection])).hexdigest() in member_ids
+               for index in range(count))
+
+
 def check_without_account_directory(binary, root):
     work = root / "no account compute directory"
     work.mkdir()
@@ -137,6 +144,73 @@ def check_first_fill_compute_room(binary, root):
     proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
     assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
     print("PASS first-fill native CPU fallback, read-only local and remote-only admission, seed parity and full proofs", flush=True)
+
+
+def check_first_fill_late_worker(binary, root, until):
+    account = root / "late-join-account"
+    owner = account / "xchplot2" / "compute"
+    worker = root / "late-join-worker"
+    targets = [root / f"late-join-drive-{i}" for i in range(4)]
+    for target in targets:
+        target.mkdir()
+    # Several ready destinations compete for one private CPU before the lender starts.
+    command = [binary, "fill", *targets, "-k", 20, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED,
+               "--backend", "cpu", "--workers", 4, "--offer-cpus", 1, "--offer-ram", "1G", "-M", "2G",
+               "--compute-inflight", 4, "--group-members", 2, "--max-groups", 4, "--max-total-members", 8,
+               "--capacity-bytes", "128M", "--leave-free", 0, "--destination-temp", "off", "--window-bytes", "64K",
+               "--checkpoint-bytes", "64K", "--phase-timing", "on", "--verbose", "--json", "--config", os.devnull]
+    with ExitStack() as cleanup:
+        with ExitStack() as affinity:
+            if hasattr(os, "sched_getaffinity"):
+                inherited = os.sched_getaffinity(0)
+                os.sched_setaffinity(0, {min(inherited)})
+                affinity.callback(os.sched_setaffinity, 0, inherited)
+            fill = pool.Process(command, root / "late-join-fill.log", extra_env={"XDG_CONFIG_HOME": str(account)})
+        cleanup.callback(fill.stop)
+
+        def local_publications():
+            log = fill.log.read_text(encoding="utf-8", errors="replace")
+            assert fill.process.poll() is None, log[-6000:]
+            if sum(1 for target in targets for _ in target.glob("*.gplot")) >= 3:
+                return re.search(r"Automatic broker on port (\d+)", log)
+
+        port = until(local_publications, timeout=90)[1]
+        address = f"127.0.0.1:{port}"
+        snapshot = pool.run([binary, "compute", "status", "--directory", owner, "--broker", address,
+                             "--json", "--timeout-ms", 2000, "--config", os.devnull])
+        broker, = json.loads(snapshot.stdout)["brokers"]
+        assert broker["authenticated"] and not broker["workers"], broker
+        worker_port = pool.port()
+        endpoint = f"127.0.0.1:{worker_port}"
+        lender = pool.Process([binary, "compute", "join", "--directory", worker, "--broker", address, "--listen", endpoint,
+                               "--discovery", "off", "--interface", "lo", "--offer-backend", "cpu", "--offer-cpus", 1,
+                               "--offer-ram", "1G", "--config", os.devnull], root / "late-join-worker.log")
+        cleanup.callback(lender.stop)
+        pool.wait_listener(lender, worker_port)
+        until(lambda: "Registered with 1 broker" in lender.log.read_text())
+        observed = pool.run([binary, "compute", "status", "--directory", worker, "--worker", endpoint,
+                             "--json", "--timeout-ms", 2000, "--config", os.devnull])
+        peer, = json.loads(observed.stdout)["workers"]
+        assert peer["authenticated"] and peer["endpoint"] == endpoint, peer
+        read_header = runpy.run_path(str(Path(__file__).with_name("group-cli.py")))["header"]
+        delivery = f"[grow-pool-task] worker={peer['identity']} instance={peer['instance']} "
+        network_members = re.compile(re.escape(delivery) + r"[^\n]* local_direct=0 [^\n]* member_ids=([0-9a-f,]+)$", re.M)
+
+        def remote_publication():
+            log = fill.log.read_text(encoding="utf-8", errors="replace")
+            delivered = {member for batch in network_members.findall(log) for member in batch.split(",")}
+            if delivered:
+                for target in targets:
+                    for path in target.glob("*.gplot"):
+                        if group_contains_member(path, read_header, delivered):
+                            return path
+            assert lender.process.poll() is None, lender.log.read_text()
+            assert fill.process.poll() is None, log[-6000:]
+
+        path = until(remote_publication, timeout=90)
+        proof = pool.run([binary, "verify", path, "--full", "--trials", 100, "--config", os.devnull])
+        assert re.search(r"[1-9]\d* full proofs validated", (proof.stdout + proof.stderr).lower()), proof
+    print("PASS a late worker joins the original first-fill broker after local publications and delivers a verified member", flush=True)
 
 
 def check_first_fill_plot_routes(binary, root, enrollment, pool_id):
@@ -575,6 +649,7 @@ def check(binary, root, service_manager=False):
         assert not status("authority")["configured"]
         check_without_account_directory(binary, root)
         check_first_fill_compute_room(binary, root)
+        check_first_fill_late_worker(binary, root, until)
         check_unselected_seed_scopes(binary, root)
         initialized = run("authority", "create", "--no-start", "--name", "authority", "--quiet")
         assert "Created pool" in initialized.stdout and "Plot, fill" not in initialized.stdout
@@ -1998,12 +2073,8 @@ def check(binary, root, service_manager=False):
                     path = Path(line)
                     if path.parent != target:
                         continue
-                    group, _, _, count, collection, _ = read_header(path)
-                    group_id = bytes.fromhex(group)
-                    for index in range(count):
-                        identity = group_id + index.to_bytes(2, "big") + bytes([collection])
-                        if hashlib.sha256(identity).hexdigest() in delivered:
-                            return path
+                    if group_contains_member(path, read_header, delivered):
+                        return path
             assert first.process.poll() is None, log[-6000:]
 
         path = until(published_remote_group, timeout=60)
