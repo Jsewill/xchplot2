@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <stdexcept>
+#include <utility>
 
 namespace pos2gpu {
 enum class OutputAccess { private_record, destination };
@@ -48,30 +49,70 @@ inline bool windows_namespace_path(std::filesystem::path const& path)
     return (name.size() >= 2 && separator(name[0]) && separator(name[1])) || name.starts_with(L"\\??\\");
 }
 
+inline bool windows_device_prefix(std::wstring_view path)
+{
+    return path.starts_with(L"\\\\?\\") || path.starts_with(L"\\\\.\\") || path.starts_with(L"\\??\\");
+}
+
 inline size_t windows_share_root_length(std::wstring_view path)
 {
-    auto const unc = path.starts_with(L"\\\\?\\UNC\\") ? 8u : path.starts_with(L"\\\\") &&
-        !path.starts_with(L"\\\\?\\") && !path.starts_with(L"\\\\.\\") ? 2u : 0u;
-    if (!unc) return 0;
-    auto const server = path.find_first_of(L"\\/", unc);
+    auto separator = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    bool const device = windows_device_prefix(path);
+    size_t unc = 2;
+    if (device) {
+        if (path.size() < 8 || path[7] != L'\\' ||
+            ::CompareStringOrdinal(path.data() + 4, 3, L"UNC", 3, TRUE) != CSTR_EQUAL) return 0;
+        unc = 8;
+    } else if (path.size() < 2 || !separator(path[0]) || !separator(path[1])) return 0;
+    auto const separators = device ? L"\\" : L"\\/";
+    auto const server = path.find_first_of(separators, unc);
     if (server == path.npos || server == unc || server + 1 == path.size()) return 0;
-    auto const share = path.find_first_of(L"\\/", server + 1);
+    auto const share = path.find_first_of(separators, server + 1);
     if (share == server + 1) return 0;
     return share == path.npos ? path.size() : share + 1;
 }
 
 inline size_t windows_volume_root_length(std::wstring_view path)
 {
-    constexpr std::wstring_view prefix = LR"(\\?\Volume{)";
-    constexpr size_t length = prefix.size() + 36 + 2;
-    if (!path.starts_with(prefix) || path.size() < length || path.substr(length - 2, 2) != L"}\\") return 0;
-    auto const guid = path.substr(prefix.size(), 36);
+    constexpr size_t prefix = 4 + 7, length = prefix + 36 + 2;
+    if (path.size() < length || !windows_device_prefix(path) || path.substr(length - 2, 2) != L"}\\" ||
+        ::CompareStringOrdinal(path.data() + 4, 7, L"Volume{", 7, TRUE) != CSTR_EQUAL) return 0;
+    auto const guid = path.substr(prefix, 36);
     for (size_t i = 0; i < guid.size(); ++i)
     {
         bool const dash = i == 8 || i == 13 || i == 18 || i == 23;
         if (dash ? guid[i] != L'-' : std::wstring_view(L"0123456789abcdefABCDEF").find(guid[i]) == guid.npos) return 0;
     }
     return length;
+}
+
+inline size_t windows_storage_root_length(std::wstring_view name)
+{
+    auto root = windows_share_root_length(name);
+    if (!root) root = windows_volume_root_length(name);
+    if (!root && name.size() >= 7 && windows_device_prefix(name) &&
+        ((name[4] >= L'A' && name[4] <= L'Z') || (name[4] >= L'a' && name[4] <= L'z')) &&
+        name[5] == L':' && name[6] == L'\\') root = 7;
+    return root;
+}
+
+inline std::filesystem::path storage_parent_path(std::filesystem::path const& path)
+{
+    // parent_path() knows the server or device prefix, but not the share
+    // or volume it names. Keep the complete root, including its separator.
+    auto parent = path.parent_path();
+    auto const& name = path.native();
+    auto const root = windows_storage_root_length(name);
+    if (parent.native().size() < root) return name.substr(0, root);
+    return parent;
+}
+
+inline std::pair<std::filesystem::path, std::filesystem::path> storage_path_parts(std::filesystem::path const& path)
+{
+    auto const& name = path.native();
+    if (auto const root = windows_storage_root_length(name))
+        return {name.substr(0, root), name.substr(root)};
+    return {path.root_path(), path.relative_path()};
 }
 
 inline std::filesystem::path full_windows_path(std::filesystem::path const& path)
@@ -165,7 +206,7 @@ inline std::filesystem::path weakly_canonical_storage_path(std::filesystem::path
         auto const error = ::GetLastError();
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
             throw std::filesystem::filesystem_error("resolve storage path", existing, {int(error), std::system_category()});
-        auto const parent = existing.parent_path();
+        auto const parent = storage_parent_path(existing);
         if (parent == existing) return normalized;
         missing.push_back(existing.filename());
         existing = parent;
@@ -439,6 +480,9 @@ inline int create_private_temp(std::string& path, DWORD flags = 0)
 } // namespace pos2gpu
 #else
 namespace pos2gpu {
+inline std::filesystem::path storage_parent_path(std::filesystem::path const& path) { return path.parent_path(); }
+inline std::pair<std::filesystem::path, std::filesystem::path> storage_path_parts(std::filesystem::path const& path)
+{ return {path.root_path(), path.relative_path()}; }
 inline std::filesystem::path const& private_storage_path(std::filesystem::path const& path, bool = false) { return path; }
 template<class F> bool any_private_entry(std::filesystem::path const& directory, F matches)
 {

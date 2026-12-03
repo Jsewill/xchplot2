@@ -286,7 +286,8 @@ inline void check_group_destination(fs::path const& path)
 {
     if (path.empty()) return;
     check_named_group_id(path);
-    if (path.has_parent_path() && path != path.parent_path()) check_named_group_id(path.parent_path());
+    auto const parent = pos2gpu::storage_parent_path(path);
+    if (!parent.empty() && path != parent) check_named_group_id(parent);
 }
 template <typename Path> inline int inspect_path(Path const& path, Stat* out) { return inspect_link(path, out); }
 inline int space_handle(HANDLE file, Space* out)

@@ -563,6 +563,28 @@ void casefolded_checkpoints(fs::path const& path)
 int main() try
 {
     Directory fixture;
+#ifdef _WIN32
+    for (fs::path const root : {LR"(\\server\share\)", LR"(\\?\UNC\server\share\)", LR"(\\.\unc\server\share\)",
+            LR"(C:\)", LR"(\\?\C:\)", LR"(\\.\C:\)", LR"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\)"}) {
+        auto const member = root / L"farm", nested = member / L"next.gplot";
+        check(pos2gpu::storage_parent_path(root) == root && pos2gpu::storage_parent_path(member) == root &&
+            pos2gpu::storage_parent_path(nested) == member, "storage ancestor traversal passed the Windows filesystem root");
+        auto const [base, relative] = pos2gpu::storage_path_parts(nested);
+        check(base == root && relative == fs::path(L"farm") / L"next.gplot", "Windows namespace tokens entered the output walk");
+    }
+    check(farm_metadata_detail::reserved_share_name(LR"(\\server\.XCHPLOT2\)", true) &&
+        farm_metadata_detail::reserved_share_name(LR"(\\?\UNC\server\.xchplot2-work\)", false) &&
+        !farm_metadata_detail::reserved_share_name(LR"(\\?\UNC\server.with.dots\plot~share\)", true),
+        "UNC share naming lost the reserved namespace boundary");
+    for (fs::path const share : {LR"(\\server\share)", LR"(//server/share)", LR"(\/server/share)", LR"(\\?\UNC\server\share)"})
+        check(pos2gpu::storage_parent_path(share) == share, "UNC share without a trailing separator lost its root");
+    for (fs::path const mixed : {LR"(//server/share/first/ordinary.gplot)", LR"(\/server/share\first/ordinary.gplot)"}) {
+        auto const [root, relative] = pos2gpu::storage_path_parts(mixed);
+        check(relative == fs::path(L"first") / L"ordinary.gplot" &&
+            pos2gpu::storage_parent_path(pos2gpu::storage_parent_path(mixed)) == root &&
+            pos2gpu::storage_parent_path(root) == root, "mixed UNC separators exposed the server above its share");
+    }
+#endif
 #ifdef GROUP_METADATA_TEST_PUBLIC_STORAGE
     public_state(fixture.path);
 #endif
@@ -589,6 +611,15 @@ int main() try
     }
     require_unmanaged_group_output(fresh / ".xchplot2-other");
 #ifdef _WIN32
+    auto check_ancestors = [&](fs::path const& directory) {
+        auto const previous = standalone_farm_output_check.exchange(+[](FarmingMetadataDirectory const&, fs::path const&, pos2gpu::BatchEntry const*) {});
+        auto const output = directory / "future" / "child" / "ordinary.gplot";
+        require_unmanaged_group_output(output);
+        record(fresh / "grow-replot.review");
+        rejects([&] { require_unmanaged_group_output(output); }, "a migration record above a missing output was ignored");
+        fs::remove(fresh / "grow-replot.review");
+        standalone_farm_output_check.store(previous);
+    };
     if (::GetDriveTypeW(fresh.root_path().c_str()) == DRIVE_FIXED)
     {
         farm::inventory_detail::RootHandle named(fresh);
@@ -601,6 +632,18 @@ int main() try
         check(pos2gpu::windows_volume_root_length(canonical.native()) &&
             file_io::same_file(farm::inventory_detail::stat(named.handle), farm::inventory_detail::stat(pinned.handle)),
             "native volume path did not pin the same farming directory");
+        check_ancestors(canonical);
+    }
+    auto const drive = fresh.root_name().native();
+    if (drive.size() == 2 && drive[1] == L':') {
+        auto const root = fs::path(LR"(\\localhost)") / (drive.substr(0, 1) + L"$");
+        auto const shared = root / fresh.relative_path();
+        std::error_code error;
+        if (fs::is_directory(shared, error)) {
+            check(fs::equivalent(publication::destination_path(root), root),
+                "resolving a bare share duplicated its last component");
+            check_ancestors(shared);
+        }
     }
     check(farming_metadata_namespace(fresh / ".XCHPLOT2" / "nested"), "reserved namespace ignored Windows case equivalence");
     rejects([&] { require_unmanaged_group_output(fresh / ".XChPlot2. "); }, "standalone filename ignored Windows name equivalence");

@@ -234,8 +234,8 @@ inline bool legacy_inventory_entry(fs::path const& path)
 }
 inline bool legacy_stage_namespace(fs::path const& path)
 {
-    auto current = path.root_path();
-    for (auto const& part : path.relative_path())
+    auto [current, relative] = pos2gpu::storage_path_parts(path);
+    for (auto const& part : relative)
     {
         current /= part;
         if (writer_filename(part).starts_with(".xchplot2-stage-") && legacy_inventory_entry(current)) return true;
