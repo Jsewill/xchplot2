@@ -2,6 +2,7 @@
 """Exercise installed group commands, saved jobs, read-only plans and recovery."""
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -3260,6 +3261,20 @@ def check(binary, root, reference=None, suite="all"):
     assert resumed_metrics["generated_members"] == 0 and resumed_metrics["completion_forecast"]["seconds"] == 0
     assert snapshot(capacity_dir, observations=False) == completed, "completed capacity fill retried or changed files"
     verify(capacity_path)
+    if sys.platform == "linux":
+        # Keep real blocks beyond the verified public EOF. A completed grant
+        # must remain readable and resumable when they cannot be used again.
+        allocate = ctypes.CDLL(None, use_errno=True).fallocate
+        allocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
+        with capacity_path.open("r+b") as plot:
+            retained = allocate(plot.fileno(), 1, 0, capacity_metrics["capacity_bytes"] + 64 * 1024)
+        if retained == 0:
+            allocation = capacity_path.stat().st_blocks * 512
+            still_complete = json.loads(run("fill", "-r", *capacity_options, "--json").stdout.splitlines()[-1])
+            assert still_complete["members"] == 8 and still_complete["generated_members"] == 0
+            assert still_complete["peak_file_bytes"] >= allocation and digest(capacity_path) == completed[capacity_path.name][3]
+        else:
+            assert ctypes.get_errno() in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL), os.strerror(ctypes.get_errno())
     print("PASS compression top-up, window-limited sealing and unchanged resume", flush=True)
 
     check_empty_capacity_probe(run, root, keys, construction)
