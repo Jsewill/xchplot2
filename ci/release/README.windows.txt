@@ -52,6 +52,9 @@ loader and SPIR-V translator, and Microsoft Visual C++ runtime DLLs.
 No CUDA, HIP/ROCm, or oneAPI SDK installation is needed. Install your normal
 graphics driver and keep the complete bin/ tree together.
 AMD's graphics driver supplies the HIP runtime (amdhip64_6.dll).
+The Radeon compiler uses the Windows temporary directory even for plots
+generated in RAM. If you change that directory, point both TMP and TEMP
+to an existing folder your plotting account can write to.
 
 The ARM64 ZIP requires Windows 11 ARM64 with crypto extensions. It includes
 CUDA 13.4.2 (Turing and newer), Level Zero, and OpenCL, with native ARM64

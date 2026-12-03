@@ -69,9 +69,11 @@ HIP 6 runtime, or Intel's graphics driver with Level Zero support.
 It requires Windows 10 22H2, Windows 11, or Server 2022/2025, an AES/SSSE3/SSE4.1
 CPU, and a writable destination. If the destination cannot protect a job
 manifest, the application keeps it in the current account's local state.
-Windows GPU plotting
-remains experimental. See [Windows](#windows) for source builds and known
-limitations.
+The Radeon compiler uses the Windows temporary directory even when a plot
+fits in RAM. If you change that directory, point both `TMP` and `TEMP` to
+an existing folder your plotting account can write to.
+Windows GPU plotting remains experimental. See [Windows](#windows) for source
+builds and known limitations.
 
 The experimental Windows ARM64 ZIP requires Windows 11 ARM64. It includes
 CUDA 13.4.2 (Turing and newer), Level Zero, and OpenCL, with native ARM64
