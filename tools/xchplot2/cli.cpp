@@ -1532,7 +1532,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         for (auto const& section : sections) {
             for (auto const& argument : configured[section]) {
                 if (pool_command && section != selector_section && pool_selector(argument)) continue;
-                if (group_grow::DashboardAppearanceOptions::accepts(argument.flag) &&
+                if ((argument.flag == "--tui" || argument.flag == "--no-tui" || group_grow::DashboardAppearanceOptions::accepts(argument.flag)) &&
                     !pos2gpu::config_detail::has_word(pos2gpu::config_detail::dashboards, sections.back())) continue;
                 if (pos2gpu::replot_delete_ahead_option(argument.flag)) {
                     // A configured cap also protects existing jobs reached through a plan file or a destination.
@@ -1578,7 +1578,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         if (!group_commands_available()) return 1;
 #ifdef XCHPLOT2_GROUP_COMMANDS
         try {
-            return pos2gpu::run_group_command(mode, group_arguments({expanded.begin() + 2, expanded.end()}), command_started,
+            return pos2gpu::run_group_command(argv[0], mode, group_arguments({expanded.begin() + 2, expanded.end()}), command_started,
                 configured_delete_ahead);
         } catch (std::exception const& error) {
             std::cerr << '[' << mode << "] " << error.what() << '\n'; return 1;
@@ -1604,7 +1604,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                       << "  approve / deny  Review membership requests on the signing broker\n"
                       << "  configure  Save resource, network and dedicated broker defaults\n"
                       << "  firewall   Print firewall commands for permitted peers\n"
-                      << "  status     Show live workers, plotting job owners and tasks\n"
+                      << "  status     Show live workers, plotting jobs and tasks. Add --tui to watch a worker\n"
                       << "  pause / drain / resume  Control this machine's running worker\n"
                       << "  service    Manage a background worker or broker\n"
                       << "  members / revoke  Inspect or revoke pool membership\n"
@@ -1622,7 +1622,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (values.front() == "broker") return pos2gpu::run_compute_broker(int(arguments.size()), arguments.data());
             // Older generated services and isolated GPU children use the original process entry.
             if (values.front() == "join" || values.front() == "leave" || private_worker)
-                return pos2gpu::run_compute_worker(int(arguments.size()), arguments.data());
+                return pos2gpu::run_compute_worker(int(arguments.size()), arguments.data(), argv[0]);
             if (values.front() == "service") return pos2gpu::run_compute_service(int(arguments.size()), arguments.data());
             if (values.front() == "firewall") return pos2gpu::run_compute_firewall(int(arguments.size()), arguments.data());
             if (values.front() == "discover") return pos2gpu::run_compute_discover(int(arguments.size()), arguments.data());
@@ -3442,8 +3442,10 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_su
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l role -r -a 'broker worker both' -d 'Inbound listener roles'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from setup join worker status pause drain resume' -l pool -r -d 'Select a pool by ID or unique prefix'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from discover' -l json -d 'Print the pool list as JSON'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool status; and not __fish_seen_subcommand_from service' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool status; and not __fish_seen_subcommand_from service' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from status; and not __fish_seen_subcommand_from service' -l tui -d 'Watch a running worker'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from status; and not __fish_seen_subcommand_from service' -l no-tui -d 'Print worker status once'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l tui -d 'Choose a compute pool interactively'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l no-tui -d 'Disable the pool picker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from broker' -l pairing -r -a 'on off' -d 'Accept broker pairing requests'

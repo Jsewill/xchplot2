@@ -229,6 +229,7 @@ struct StatusRequest
     StatusSection section = StatusSection::Workers;
     uint64_t cursor = 0;
     uint32_t limit = max_status_page_size;
+    bool performance = false;
 };
 struct BrokerWorkerStatus
 {
@@ -259,6 +260,13 @@ struct BrokerJobStatus
     uint64_t attempt = 0, work_units = 0, age_ms = 0;
     uint8_t k = 0, strength = 0;
 };
+struct BrokerPerformance
+{
+    uint64_t ready = 0, held = 0, offered_slots = 0, reserved_slots = 0, open_slots = 0;
+    // Only authenticated owner acknowledgements count. Members and codec
+    // chunks are separate units, and a delivery does not imply publication.
+    uint64_t members = 0, chunks = 0, output_bytes = 0, uptime_ms = 0;
+};
 struct BrokerStatusPage
 {
     // Live pages may change between calls. next_cursor == 0 ends this section.
@@ -269,6 +277,9 @@ struct BrokerStatusPage
     std::vector<BrokerWorkerStatus> worker_records;
     std::vector<BrokerOwnerStatus> owner_records;
     std::vector<BrokerJobStatus> job_records;
+    std::optional<BrokerPerformance> performance;
+    std::optional<bool> pairing;
+    std::string pairing_policy;
 };
 // Eligible singleton generation routes for this owner request. CPU and GPU
 // figures on the same worker draw from the same partition. Like a capacity

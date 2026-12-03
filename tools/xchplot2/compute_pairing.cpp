@@ -65,7 +65,7 @@ std::vector<pool::PoolChoice> matching_pools(pool::AdvertisedPools const& advert
     std::erase_if(rows, [&](auto const& row) { return !row.id.starts_with(selector); });
     return rows;
 }
-Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selector, std::span<pool::PoolIdentity const> saved, bool tui, bool worker,
+Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selector, std::span<pool::PoolIdentity const> saved, bool tui, pool::PoolPicker mode,
     group_grow::DashboardAppearanceOptions& appearance)
 {
     if (!tui && !selector.empty())
@@ -100,7 +100,7 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
     pool::AdvertisedPools advertised; pool::PoolChoice selected;
     if (tui)
     {
-        selected = pick_compute_pool(browser.get(), saved, defaults.join_policy, selector, false, !worker, appearance);
+        selected = pick_compute_pool(browser.get(), saved, defaults.join_policy, selector, mode, appearance);
         if (browser) advertised = browser->pools();
     }
     else
@@ -109,6 +109,7 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
         require(!cancel_requested(), "pool selection cancelled");
         if (browser) advertised = browser->pools();
         auto rows = matching_pools(advertised, saved, defaults.join_policy, selector);
+        bool const worker = mode != pool::PoolPicker::Plot;
         if (worker && selector.empty() && !saved.empty() && saved.front().worker_pool_id().empty())
             std::erase_if(rows, [&](auto const& row) { return !advertised.contains(row.id); });
         require(!rows.empty(), (browser ? browser->status() : "LAN discovery is off") +
@@ -124,7 +125,7 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
             std::cerr << (worker ? "Choose a pool to lend this machine to\n" : "Choose a pool for plotting on this machine\n");
             for (size_t i = 0; i < rows.size(); ++i)
                 std::cerr << "  " << i + 1 << ". " << group_grow::DashboardTerminal::label(rows[i].name) << "  " << rows[i].id.substr(0, 12)
-                          << "  " << rows[i].endpoint << "  " << rows[i].policy << '\n';
+                          << "  " << rows[i].endpoint << "  " << rows[i].description() << '\n';
             require(terminal_input(), "several pools are available; repeat with --pool ID from the list");
             std::cerr << "Pool number (Enter to cancel): " << std::flush;
             auto const line = pool_number_input(); auto parsed = std::from_chars(line.data(), line.data() + line.size(), number);
@@ -179,24 +180,22 @@ pool::PoolIdentity selected_worker_pool(pool::PoolIdentity const& primary, std::
     return std::move(saved.front());
 }
 pool::PoolChoice pick_compute_pool(pool::ComputeDiscovery* browser, std::span<pool::PoolIdentity const> saved,
-    pool::PairingPolicy minimum, std::string const& selector, bool list_only, bool plotting,
+    pool::PairingPolicy minimum, std::string const& selector, pool::PoolPicker mode,
     group_grow::DashboardAppearanceOptions& appearance)
 {
     using Terminal = group_grow::DashboardTerminal;
-    auto const mode = list_only ? (plotting ? Terminal::PoolPicker::Remove : Terminal::PoolPicker::List) :
-        (plotting ? Terminal::PoolPicker::Plot : Terminal::PoolPicker::Lend);
     Terminal terminal(false, mode, group_grow::resolve_dashboard_appearance(appearance));
     require(terminal.interactive(), "--tui needs an interactive terminal; list pools with compute discover and select with --pool ID");
     group_grow::DashboardFrame frame;
     while (terminal.browsing_pools())
     {
         require(!cancel_requested(), "pool selection cancelled");
-        auto status = browser ? browser->status() : list_only && plotting ? "Saved plotting sources." :
+        auto status = browser ? browser->status() : mode == pool::PoolPicker::Remove ? "No pool is selected for plotting." :
             "LAN discovery is off. Use --broker HOST:PORT for a direct route.";
         if (status == "LAN discovery active") status = "Looking for LAN pools. Check the broker's discovery setting or use --broker HOST:PORT.";
         auto advertised = browser ? browser->pools() : pool::AdvertisedPools{};
         auto choices = matching_pools(advertised, saved, minimum, selector);
-        if (list_only && plotting) std::erase_if(choices, [](auto const& row) { return !row.plotting_source; });
+        if (mode == pool::PoolPicker::Remove) std::erase_if(choices, [](auto const& row) { return !row.plotting_source; });
         bool changed = terminal.pool_choices(std::move(choices), std::move(status));
         if (terminal.keys() || changed) terminal.draw(frame);
         if (terminal.browsing_pools()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -208,15 +207,16 @@ pool::PoolChoice pick_compute_pool(pool::ComputeDiscovery* browser, std::span<po
     return std::move(*result);
 }
 pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, pool::ComputeDefaults const& defaults,
-    std::string const& name, std::string const& purpose, std::string const& selector, bool tui,
+    std::string const& name, pool::PoolPicker mode, std::string const& selector, bool tui,
     group_grow::DashboardAppearanceOptions& appearance, std::stop_token stop, std::function<void(std::string)> const& notice)
 {
     pool::require_pool_directory(directory);
     auto saved = saved_compute_pools(directory);
-    std::string const invitation = purpose == "worker" ? "compute join FILE" : "compute plotting add-pool --invitation FILE";
+    std::string const purpose = mode == pool::PoolPicker::Plot ? "plotter" : "worker";
+    std::string const invitation = mode == pool::PoolPicker::Plot ? "compute plotting add-pool --invitation FILE" : "compute join FILE";
     auto const invite_only = "this machine requires a private invitation; use " + invitation;
     require(tui || !saved.empty() || defaults.join_policy != pool::PairingPolicy::Invite, invite_only);
-    auto target = choose(defaults, selector, saved, tui, purpose == "worker", appearance);
+    auto target = choose(defaults, selector, saved, tui, mode, appearance);
     if (target.routes.empty())
         for (auto const& member : saved) if (member.pool_id == target.id) return member;
     if (!defaults.broker.empty() && !target.routes.empty())
@@ -369,7 +369,7 @@ void change_dashboard_plotting_pool(std::filesystem::path const& directory, std:
     defaults.plotting_source = true;
     group_grow::DashboardAppearanceOptions appearance;
     auto member = pair_compute_machine(directory, defaults, primary ? primary->name : pool::machine_name(),
-        "plotter", id, false, appearance, stop, notice);
+        pool::PoolPicker::Plot, id, false, appearance, stop, notice);
     pool::set_plotting_source(primary ? *primary : member, member, true);
 }
 int run_compute_approval(int argc, char** argv) try

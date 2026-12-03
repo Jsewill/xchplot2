@@ -132,8 +132,11 @@ disk, and which workers are delivering results. Press `4` for Plot activity to
 follow a group through publication or see why it is waiting. Press `5` for
 Farm to check a drive for missing groups, then `o` for Farm observations.
 With a harvester log connected, you can see which lookups went over their
-deadline while plotting. Select a row and press Enter for details. Esc takes
-you back. Run `xchplot2 status /mnt/plots --tui` in another terminal to attach.
+deadline while plotting. Press Enter for row details and Esc to go back.
+Press `q` to return to ordinary output while plotting continues. The terminal
+prints the command to reopen this job. For example, on the plotting machine run
+`xchplot2 status /mnt/plots --tui` in a second terminal. When the fill reaches
+its limit, Operations shows what finished and why.
 Press `t` to switch between Instrument panel and Farm explorer or change the
 colors. Enter applies your choice to the current terminal, and `s` saves it
 for future dashboards. To open Farm explorer with a light background, run
@@ -182,16 +185,26 @@ For unattended retries on removable drives, use `xchplot2 fill --resume` with an
 On the worker, `xchplot2 compute discover` lists nearby pools.
 Use `xchplot2 compute join --pool ID` to choose one explicitly or
 `xchplot2 compute join --tui` to choose a pool and watch the work this
-machine accepts and sends. Press `q` to return to ordinary worker output
-while lending continues. Add `--background`
+machine accepts and sends. Press `q` to leave the dashboard while lending
+continues. To watch a running worker again, run `xchplot2 compute status --tui`
+on that machine. Add `--background` to `compute join`
 to keep lending at future logins, or `--lend-when idle` to wait for low CPU
 and GPU activity. `xchplot2 compute leave` finishes accepted work and stops lending.
 
-Open **Workers** in the plotting dashboard to see the first validated delivery.
+On the plotting host, press `3` in `fill --tui` for **Workers**. Each pool
+shows how many members it delivered to this fill and its recent seconds per
+member. **Operations** shows how quickly completed members reach disk.
+Select a pool and press `a` for the command to run on a lending machine.
+Press `m` to switch between a foreground worker and one that starts at login.
 Run `xchplot2 compute create` on the plotting host if you want a persistent
-broker that remains available between jobs.
+broker that remains available between jobs. To watch a broker in your saved
+pool, run `xchplot2 compute status --broker auto --tui`. Its **Overview** shows
+the delivery pace, registered workers, reserved slots and queue. **Workers**
+and **Tasks** show who can accept work and why a task is waiting. Press `a`
+for worker setup. You can also supply a broker address in place of `auto`.
 Change the broker's enrollment policy with `xchplot2 compute configure
---broker-policy approve` or press `a`, then `p`, in the dashboard on the broker.
+--broker-policy approve` or press `a`, then `p`, in a foreground fill that
+controls that broker.
 The worker can set its own minimum with `--join-policy`. The stricter setting
 applies. See [enrolling workers](REFERENCE.md#enrolling-workers).
 

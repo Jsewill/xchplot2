@@ -1226,48 +1226,36 @@ ComputeSession::~ComputeSession() = default;
 void ComputeSession::offer_local(group_grow::WorkerConfig config) { impl_->offer(std::move(config)); }
 std::shared_ptr<group_grow::WorkerService> ComputeSession::local_worker() const
 { std::lock_guard lock(impl_->mutex); return impl_->worker; }
+std::string const& ComputeSession::pool_id() const { return impl_->identity.pool_id; }
 std::vector<pool::OwnerBrokerRoute> ComputeSession::owner_brokers() const { return impl_->owner_routes(); }
 std::vector<pool::JobPool> ComputeSession::dashboard_pools() const
 {
     std::lock_guard lock(impl_->owner_routes_mutex);
     std::vector<pool::JobPool> result;
+    std::map<pool::ComputeDiscovery const*, pool::AdvertisedPools> inventories;
     auto add = [&](pool::PoolIdentity const& member, bool primary) {
         if (result.size() == pool::JobPool::limit || member.certificate_expired || member.authority_expired) return;
         auto const& id = member.pool_id;
         pool::JobPool row{id, member.can_invite ? member.name : "Pool " + id.substr(0, 12)};
         bool const bound = primary && id == impl_->identity.pool_id;
-        auto const* browse = bound && member.defaults.interfaces == impl_->identity.defaults.interfaces ? impl_->discovery.get() :
+        bool const pinned = bound && impl_->pinned;
+        auto const* browse = bound && impl_->discovery && member.defaults.interfaces == impl_->identity.defaults.interfaces ? impl_->discovery.get() :
             impl_->additional ? impl_->additional->cached_browser(member) : nullptr;
-        if (bound && impl_->broker)
-        {
-            row.pairing = impl_->pairing_listener;
-            if (impl_->pairing_listener)
-            {
-                if (auto announcement = impl_->discovery->announcement())
-                {
-                    row.advertised = true; row.pairing = announcement->pairing;
-                    if (announcement->policy) row.policy = pool::pairing_policy_name(*announcement->policy);
-                    row.endpoint = pool::endpoint_text(announcement->endpoint);
-                }
-            }
-        }
-        else if (bound && impl_->pinned) row.endpoint = pool::endpoint_text(impl_->primary_endpoint);
+        if (bound && impl_->broker) row.pairing = impl_->pairing_listener;
+        else if (pinned) row.endpoint = pool::endpoint_text(impl_->primary_endpoint);
         else row.endpoint = member.defaults.broker;
-        if (browse && !row.advertised && !(bound && impl_->pinned))
+        if (browse && member.defaults.discovery)
         {
-            // Only read the cache populated for this plotting enrollment. A
-            // broker advertisement never authenticates a worker or a route.
-            auto const heard = browse->pools();
-            if (auto at = heard.find(id); at != heard.end() && !at->second.brokers.empty())
+            // Reuse each interface's current announcements across enrollments.
+            // A direct selection can take a label only from that exact broker.
+            auto [cache, added] = inventories.try_emplace(browse);
+            if (added) cache->second = browse->pools();
+            auto at = cache->second.find(id);
+            pool::PoolChoice choice;
+            if (at != cache->second.end() && at->second.describe(choice, pool::PairingPolicy::Open, pinned ? &impl_->primary_endpoint : nullptr))
             {
-                auto const& brokers = at->second.brokers;
-                auto selected = std::find_if(brokers.begin(), brokers.end(), [](auto const& item) {
-                    return item.second.pairing && item.second.policy != pool::PairingPolicy::Invite;
-                });
-                auto const& broker = (selected == brokers.end() ? brokers.begin() : selected)->second;
-                row.advertised = true; row.pairing = broker.pairing;
-                row.policy = broker.policy ? pool::pairing_policy_name(*broker.policy) : "";
-                row.endpoint = pool::endpoint_text(broker.endpoints.front());
+                row.name = std::move(choice.name); row.endpoint = std::move(choice.endpoint);
+                row.policy = std::move(choice.broker_policy); row.advertised = true; row.pairing = choice.can_join;
             }
         }
         result.push_back(std::move(row));

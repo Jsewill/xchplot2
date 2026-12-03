@@ -122,6 +122,7 @@ public:
     ComputeSession& operator=(ComputeSession const&) = delete;
     void offer_local(group_grow::WorkerConfig);
     std::shared_ptr<group_grow::WorkerService> local_worker() const;
+    std::string const& pool_id() const;
     std::vector<group_grow::pool::OwnerBrokerRoute> owner_brokers() const;
     // Snapshot the job's enrolled sources and existing announcements without opening a route.
     std::vector<group_grow::pool::JobPool> dashboard_pools() const;

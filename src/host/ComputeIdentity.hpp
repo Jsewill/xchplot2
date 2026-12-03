@@ -79,6 +79,19 @@ void save_worker_intent(PoolIdentity const&, WorkerIntent);
 // The running lock is released by the OS on process exit, including after a crash.
 std::shared_ptr<void> lock_worker_command(PoolIdentity const& primary);
 std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait);
+// A listener hint for the enrolled standalone worker, including an automatically
+// assigned port. Authenticate the node and instance before displaying live data.
+class LocalWorkerListener
+{
+public:
+    LocalWorkerListener(PoolIdentity const& member, Endpoint const& endpoint, std::string const& instance);
+    ~LocalWorkerListener();
+    LocalWorkerListener(LocalWorkerListener const&) = delete;
+    LocalWorkerListener& operator=(LocalWorkerListener const&) = delete;
+    static std::optional<std::pair<Endpoint, std::string>> read(PoolIdentity const& member);
+private:
+    std::filesystem::path path_;
+};
 // A manager can accept a start before the process binds, or reuse a running
 // instance. The private receipt carries startup errors back to its controller.
 class ServiceStart

@@ -155,7 +155,7 @@ void help(std::string_view command)
     std::cout << "Usage: xchplot2 compute " << command;
     if (command == "invite") std::cout << " FILE";
     if (command == "plotting add-pool") std::cout << " [ID]";
-    if (command == "plotting remove-pool") std::cout << " ID";
+    if (command == "plotting remove-pool") std::cout << " [ID | --tui]";
     std::cout << " [OPTIONS]\n";
     if (command == "create")
         std::cout << "Create this machine's pool and start its broker in the background.\n"
@@ -435,7 +435,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             // source and save a newly supplied direct route only after checking it.
             initial.plotting_source = file.empty();
             if (!file.empty()) initial.broker.clear();
-            auto member = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector, tui, appearance) :
+            auto member = file.empty() ? pair_compute_machine(directory, initial, name, pool::PoolPicker::Plot, selector, tui, appearance) :
                 pool::join_pool(file, directory, pool::JoinMode::AddPool, initial);
             auto defaults = configured_compute_defaults(member.defaults, settings);
             if (!defaults.broker.empty() && defaults.broker != member.defaults.broker)
@@ -455,7 +455,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
                 auto const saved = saved_compute_pools(directory);
                 require(std::any_of(saved.begin(), saved.end(), [](auto const& value) { return value.defaults.plotting_source; }),
                     "this machine has no plotting pools to remove");
-                selector = pick_compute_pool(nullptr, saved, identity->defaults.join_policy, {}, true, true, appearance).id;
+                selector = pick_compute_pool(nullptr, saved, identity->defaults.join_policy, {}, pool::PoolPicker::Remove, appearance).id;
             }
             require(!selector.empty(), "choose a plotting pool with an ID or --tui");
             auto member = selected_worker_pool(*identity, selector);

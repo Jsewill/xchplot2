@@ -70,6 +70,7 @@ enum class DataKind : uint8_t { Prelude = 1, Boundaries = 2, Words = 3, Contribu
 constexpr uint8_t status_with_gpu_recovery = 4; // optional read-only V8 control
 constexpr uint8_t status_with_hold = 5;
 constexpr uint8_t status_with_registration = 6;
+constexpr uint8_t status_with_progress = 7;
 enum class WorkerError : uint8_t { Permanent = 0, Unsupported = 1, Transport = 2, Stale = 3 };
 constexpr char task_deadline_expired[] = "worker task deadline expired";
 bool phase_timing()
@@ -137,10 +138,21 @@ WorkerStatus read_worker_status(pool::Reader& in, uint8_t detail = 0)
         value.hold = WorkerHold(in.u8());
         require(value.hold <= WorkerHold::Leaving, "invalid worker hold reason");
     }
-    if (detail == status_with_registration)
+    if (detail >= status_with_registration)
     {
         auto const conflict = in.u8(); require(conflict <= 1, "invalid worker registration conflict flag");
         value.registration_conflict = conflict;
+    }
+    if (detail == status_with_progress)
+    {
+        auto& p = value.progress.emplace();
+        p.accepted_members = in.u64(); p.accepted_chunks = in.u64();
+        p.sent_cpu_members = in.u64(); p.sent_gpu_members = in.u64(); p.sent_chunks = in.u64(); p.sent_bytes = in.u64();
+        p.failed_tasks = in.u64(); p.failed_members = in.u64(); p.failed_chunks = in.u64();
+        require(p.sent_cpu_members <= p.accepted_members && p.sent_gpu_members <= p.accepted_members - p.sent_cpu_members &&
+            p.failed_members <= p.accepted_members - p.sent_cpu_members - p.sent_gpu_members &&
+            p.sent_chunks <= p.accepted_chunks && p.failed_chunks <= p.accepted_chunks - p.sent_chunks,
+            "invalid worker delivery totals");
     }
     in.finish(); return value;
 }
@@ -1397,6 +1409,7 @@ struct WorkerService::Impl
             std::lock_guard lock(admission_mutex);
             value.admission = effective_admission(value.farming_pressure, value.waiting_for_idle, sampled.cpu_available);
             value.accepted_tasks = accepted_tasks;
+            value.progress = progress;
             if (value.admission != pool::WorkerAdmission::Accepting)
                 value.hold = departing ? WorkerHold::Leaving : admission != pool::WorkerAdmission::Accepting ? WorkerHold::Operator :
                     value.farming_pressure.value_or(false) ? WorkerHold::Farming : value.waiting_for_idle.value_or(false) ?
@@ -2783,7 +2796,7 @@ struct WorkerService::Impl
         {
             pool::Reader in(frame.payload); require(in.u32() == pool::protocol_version, "incompatible worker control protocol");
             auto const operation = in.u8(); in.finish(); WorkerStatus value;
-            if (!operation || (operation >= status_with_gpu_recovery && operation <= status_with_registration)) value = status();
+            if (!operation || (operation >= status_with_gpu_recovery && operation <= status_with_progress)) value = status();
             else
             {
                 bool const same_identity = config.tls.membership_directory.empty() ?
@@ -2795,7 +2808,14 @@ struct WorkerService::Impl
             pool::Writer out(channel.max_frame_bytes()); write_worker_status(out, value);
             if (operation >= status_with_gpu_recovery) out.string(value.gpu_recovery);
             if (operation >= status_with_hold) out.u8(uint8_t(value.hold));
-            if (operation == status_with_registration) out.u8(value.registration_conflict);
+            if (operation >= status_with_registration) out.u8(value.registration_conflict);
+            if (operation == status_with_progress)
+            {
+                auto const& p = *value.progress;
+                out.u64(p.accepted_members); out.u64(p.accepted_chunks);
+                out.u64(p.sent_cpu_members); out.u64(p.sent_gpu_members); out.u64(p.sent_chunks); out.u64(p.sent_bytes);
+                out.u64(p.failed_tasks); out.u64(p.failed_members); out.u64(p.failed_chunks);
+            }
             channel.send(pool::Message::Reply, out.data());
         }
         catch (std::exception const& error)
@@ -3217,6 +3237,7 @@ void WorkerService::start(std::unique_ptr<pool::Listener> listener) { impl_->sta
 void WorkerService::stop() { impl_->stop(); }
 void WorkerService::drain_and_stop() { impl_->drain_and_stop(); }
 pool::Endpoint WorkerService::endpoint() const { return impl_->listener ? impl_->listener->endpoint() : impl_->config.listen; }
+pool::Endpoint WorkerService::local_endpoint() const { return impl_->listener->local_endpoint(); }
 std::vector<pool::Endpoint> WorkerService::bound_endpoints() const
 { return impl_->listener ? impl_->listener->bound_endpoints() : std::vector<pool::Endpoint>{}; }
 bool WorkerService::owns(pool::Lease const& lease) const
@@ -3237,30 +3258,35 @@ char const* worker_hold_name(WorkerHold hold)
     default: return "unknown";
     }
 }
-WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::TlsOptions const& tls, std::string const& expected_peer)
+WorkerStatus WorkerService::remote_status(pool::Endpoint const& endpoint, pool::TlsOptions const& tls,
+    std::string const& expected_peer, bool observe_progress)
 {
-    auto channel = pool::Channel::connect(endpoint, tls, expected_peer); pool::Writer request(tls.max_frame_bytes);
-    request.u32(pool::protocol_version); request.u8(0); channel.send(pool::Message::Control, request.data());
-    auto frame = channel.receive(); if (frame.type == pool::Message::Error) throw_worker_error(frame.payload);
-    require(frame.type == pool::Message::Reply, "invalid worker control response"); pool::Reader in(frame.payload); auto value = read_worker_status(in);
-    require(value.identity == channel.peer_identity() && value.node_id == channel.peer_node_id(), "worker status identity differs from authenticated peer");
-    // Request optional observations only when the original snapshot needs
-    // an explanation. Older workers can still report effective admission.
-    auto detail_status = [&](uint8_t operation) -> std::optional<WorkerStatus>
+    auto request_status = [&](uint8_t operation, std::string const& peer) -> std::optional<WorkerStatus>
     {
-        pool::Writer detail(tls.max_frame_bytes); detail.u32(pool::protocol_version); detail.u8(operation);
-        auto observation = pool::Channel::connect(endpoint, tls, value.identity);
-        require(observation.peer_identity() == value.identity && observation.peer_node_id() == value.node_id,
-            "worker changed during status observation");
-        observation.send(pool::Message::Control, detail.data()); auto reply = observation.receive();
-        if (reply.type == pool::Message::Reply)
+        auto channel = pool::Channel::connect(endpoint, tls, peer);
+        pool::Writer request(tls.max_frame_bytes); request.u32(pool::protocol_version); request.u8(operation);
+        channel.send(pool::Message::Control, request.data()); auto reply = channel.receive();
+        if (reply.type == pool::Message::Error)
         {
-            pool::Reader data(reply.payload); auto updated = read_worker_status(data, operation);
-            require(value.identity == updated.identity && value.instance == updated.instance && value.node_id == updated.node_id,
-                "worker changed during status observation");
-            return updated;
+            if (operation) return {}; // The worker may predate this observation.
+            throw_worker_error(reply.payload);
         }
-        require(reply.type == pool::Message::Error, "invalid worker status response"); return {};
+        require(reply.type == pool::Message::Reply, "invalid worker status response");
+        pool::Reader data(reply.payload); auto value = read_worker_status(data, operation);
+        require(value.identity == channel.peer_identity() && value.node_id == channel.peer_node_id(),
+            "worker status identity differs from authenticated peer");
+        return value;
+    };
+    // Current workers can supply the complete dashboard in a single snapshot.
+    if (observe_progress)
+        if (auto observed = request_status(status_with_progress, expected_peer)) return *observed;
+    auto value = *request_status(0, expected_peer);
+    // Older workers can still report effective admission and optional details.
+    auto detail_status = [&](uint8_t operation)
+    {
+        auto updated = request_status(operation, value.identity);
+        if (updated) require(value.instance == updated->instance && value.node_id == updated->node_id, "worker changed during status observation");
+        return updated;
     };
     if (value.healthy_brokers < value.known_brokers)
         if (auto updated = detail_status(status_with_registration)) return *updated;
@@ -4584,7 +4610,7 @@ struct WorkerClient::Impl
         next_authorities = Clock::now() + std::chrono::seconds(1);
         std::vector<std::shared_ptr<Authority>> next;
         auto same = [](pool::OwnerBrokerRoute const& a, pool::OwnerBrokerRoute const& b)
-        { return a.tls.membership_directory == b.tls.membership_directory &&
+        { return a.pool_id == b.pool_id && a.tls.membership_directory == b.tls.membership_directory &&
             (a.endpoint == b.endpoint || (!a.instance.empty() && a.instance == b.instance)); };
         for (auto route : offers)
         {
@@ -4712,7 +4738,7 @@ struct WorkerClient::Impl
     std::deque<PendingMember*> pending_members;
     bool sending_members = false;
     explicit Impl(WorkerClientConfig options) : config(std::move(options)),
-        primary(std::make_shared<Authority>(pool::OwnerBrokerRoute{config.broker, config.tls, {}},
+        primary(std::make_shared<Authority>(pool::OwnerBrokerRoute{config.broker, config.tls, {}, config.primary_pool_id},
             config.owner_id, config.ephemeral_owner)),
         generation_admission(0, config.max_active_generation, 0), planning(config.task_timeout_ms, config.generation_calibration)
     {
@@ -5091,6 +5117,7 @@ struct WorkerClient::Impl
             }
             impl.task_elapsed_ns.fetch_add(uint64_t(std::max<int64_t>(0, elapsed)));
             auto value = observation();
+            if (operation != Operation::Encode) value.broker_pool_id = reservation->peer->route.pool_id;
             value.member_id_count = unsigned(ids.size()); std::copy(ids.begin(), ids.end(), value.member_ids.begin());
             if (generation.worker_ns)
             {

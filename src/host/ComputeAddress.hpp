@@ -8,6 +8,7 @@
 #endif
 #include <array>
 #include <string>
+#include <string_view>
 
 namespace group_grow::pool
 {
@@ -30,5 +31,46 @@ inline std::string numeric_address(sockaddr_storage const& value, unsigned index
     std::string output = result.data();
     if (IN6_IS_ADDR_LINKLOCAL(&ip.sin6_addr)) output += '%' + std::to_string(index);
     return output;
+}
+
+// A command copied to another machine cannot use this host's loopback,
+// wildcard listener or interface scope. A reported route still requires
+// the worker's normal connection and authentication.
+inline bool worker_route_host(std::string host)
+{
+    if (host.find('\0') != host.npos) return false;
+    in_addr v4{};
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1)
+    {
+        if (IN6_IS_ADDR_V4MAPPED(&v6))
+        {
+            auto first = v6.s6_addr[12];
+            return first && first != 127 && first < 224;
+        }
+        return !IN6_IS_ADDR_UNSPECIFIED(&v6) && !IN6_IS_ADDR_LOOPBACK(&v6) &&
+            !IN6_IS_ADDR_LINKLOCAL(&v6) && !IN6_IS_ADDR_MULTICAST(&v6);
+    }
+    if (::inet_pton(AF_INET, host.c_str(), &v4) == 1)
+    {
+        auto first = ntohl(v4.s_addr) >> 24;
+        return first && first != 127 && first < 224;
+    }
+    for (auto& c : host) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (host.ends_with('.')) host.pop_back();
+    if (host.empty() || host.ends_with('.') || host.size() > 253 || host == "localhost" || host.starts_with("localhost.") || host.ends_with(".localhost") ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") != host.npos) return false;
+    bool numeric = true;
+    for (std::string_view labels(host); !labels.empty();)
+    {
+        auto const dot = labels.find('.');
+        auto const label = labels.substr(0, dot);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-') return false;
+        numeric &= label.starts_with("0x") ? label.substr(2).find_first_not_of("0123456789abcdef") == label.npos :
+            label.find_first_not_of("0123456789") == label.npos;
+        if (dot == labels.npos) break;
+        labels.remove_prefix(dot + 1);
+    }
+    return !numeric;
 }
 }

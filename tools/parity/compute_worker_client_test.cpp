@@ -2142,6 +2142,7 @@ void automatic_pool_growth(bool separate_pool = false)
     auto args = options(owner_id);
     pos2gpu::ComputeSession session(args);
     WorkerClientConfig config; config.broker = pool::parse_endpoint(args.pool_broker);
+    config.primary_pool_id = session.pool_id();
     config.broker.server_name = owner_id.server_name; config.tls = owner_id.tls;
     config.owner_id = separate_pool ? "storage-a" : args.pool_session_owner;
     config.ephemeral_owner = !separate_pool;
@@ -2263,6 +2264,13 @@ void automatic_pool_growth(bool separate_pool = false)
         {
             auto second_endpoint = pool::parse_endpoint(second_worker_args.pool_broker);
             second_endpoint.server_name = subscription->server_name;
+            auto const views = session.dashboard_pools();
+            auto display = std::find_if(views.begin(), views.end(), [&](auto const& p) { return p.id == subscription->pool_id; });
+            auto const routes = session.owner_brokers();
+            require(display != views.end() && display->name == second_worker_id.name && display->advertised &&
+                std::any_of(routes.begin(), routes.end(), [&](auto const& r) { return r.pool_id == display->id &&
+                    !r.instance.empty() && display->endpoint == pool::endpoint_text(r.endpoint); }),
+                "fill dashboard lost the selected enrolled broker's advertised name or route");
             auto const secondary = pool::BrokerClient(second_endpoint, subscription->tls).status({pool::StatusSection::Owners});
             auto const first = control.status({pool::StatusSection::Owners});
             require(first.owner_records.size() == 1 && first.owner_records.front().owner_id == config.owner_id &&
@@ -2281,11 +2289,12 @@ void automatic_pool_growth(bool separate_pool = false)
         std::lock_guard lock(mutex);
         require(!deliveries.empty() && deliveries.front().local_direct && deliveries.front().work_units == 1,
             "the cold member did not finish on the original worker");
+        require(deliveries.front().broker_pool_id == owner_id.pool_id, "the primary broker's local generation lost its pool identity");
         unsigned members = 0;
         for (auto const& received : std::span(deliveries).subspan(1))
         {
             require(received.worker_identity == second_worker_identity && !received.local_direct &&
-                received.member_id_count && received.work_units == received.member_id_count,
+                received.member_id_count && received.work_units == received.member_id_count && received.broker_pool_id == second_worker_id.pool_id,
                 "a held original worker or another executor supplied the second worker's members");
             members += received.member_id_count;
         }
@@ -2301,7 +2310,8 @@ void automatic_pool_growth(bool separate_pool = false)
     std::lock_guard lock(mutex);
     require(deliveries.size() == receipts_before_release + 2 &&
         std::all_of(deliveries.begin() + receipts_before_release, deliveries.end(), [&](auto const& value)
-        { return value.worker_identity == initial.roster->routes.front().identity && value.local_direct && value.work_units == 1; }) &&
+        { return value.worker_identity == initial.roster->routes.front().identity && value.local_direct && value.work_units == 1 &&
+            value.broker_pool_id == owner_id.pool_id; }) &&
         std::find(rosters.begin(), rosters.end(), 2) != rosters.end() && rosters.back() == 1,
         "active job did not report and delegate to the late authenticated node before its departure");
 }

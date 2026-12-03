@@ -206,6 +206,7 @@ public:
     Endpoint endpoint() const;
     // Numeric addresses and the common port for successful binds.
     std::vector<Endpoint> bound_endpoints() const;
+    Endpoint local_endpoint() const; // A bound address that another process on this host can connect to.
     // Select a bound, permitted address on the interface used to reach a peer.
     std::string route_address(Endpoint const& peer, std::chrono::steady_clock::time_point deadline) const;
 private:
@@ -214,6 +215,9 @@ private:
 };
 std::string random_token();
 std::string certificate_identity(std::string const& cert_file);
+// A name covered by a pinned worker certificate for a local observation (the
+// worker's reachable loopback socket need not itself appear in its SANs).
+std::string certificate_server_name(std::string const& cert_file, std::string const& host);
 // Load the ordinary TLS context and matching credentials without opening a
 // listener or connection, for deterministic embedding preflight.
 void validate_tls_credentials(TlsOptions const&);

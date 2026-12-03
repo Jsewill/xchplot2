@@ -1,6 +1,9 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
 #include "compute_pairing.hpp"
+#include "compute_worker_dashboard.hpp"
+#include "compute_broker_dashboard.hpp"
+#include "host/Cancel.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeSession.hpp"
@@ -8,6 +11,7 @@
 #include "host/Json.hpp"
 #include <algorithm>
 #include <charconv>
+#include <future>
 #include <iostream>
 #include <map>
 #include <set>
@@ -49,33 +53,34 @@ char const* kind(pool::Kind value)
     if (value == pool::Kind::GenerateAny) return "generate";
     return "encode";
 }
-struct BrokerSnapshot
+using pos2gpu::BrokerSnapshot;
+enum class BrokerQuery { full, dashboard, control };
+BrokerSnapshot snapshot(pool::BrokerClient const& broker, pool::Endpoint const& endpoint,
+    unsigned limit, Clock::time_point deadline, BrokerQuery query = BrokerQuery::full, std::atomic<bool> const* stop = nullptr)
 {
-    pool::Endpoint endpoint;
-    std::string epoch;
-    pool::BrokerStatusPage summary;
-    std::vector<pool::BrokerWorkerStatus> workers;
-    std::vector<pool::BrokerOwnerStatus> owners;
-    std::vector<pool::BrokerJobStatus> jobs;
-    bool truncated = false;
-};
-BrokerSnapshot snapshot(pool::Endpoint const& endpoint, pool::TlsOptions const& tls,
-    unsigned limit, Clock::time_point deadline)
-{
-    pool::BrokerClient base(endpoint, tls, 1); auto client = base.with_deadline(deadline);
+    auto client = broker.with_deadline(deadline);
     std::string broker_identity;
     BrokerSnapshot result; result.endpoint = endpoint; result.epoch = client.epoch(&broker_identity);
     for (auto section : {pool::StatusSection::Workers, pool::StatusSection::Owners, pool::StatusSection::Jobs})
     {
+        if (query == BrokerQuery::dashboard && section == pool::StatusSection::Owners) continue;
         uint64_t cursor = 0; unsigned remaining = limit;
         do
         {
-            auto page = client.status({section, cursor, std::min(remaining, pool::max_status_page_size)});
+            if (stop && stop->load()) throw std::runtime_error("broker observation closed");
+            auto page = client.status({section, cursor, std::min(remaining, pool::max_status_page_size), query != BrokerQuery::control});
             require(page.identity == broker_identity, "broker identity changed during status");
-            result.summary.identity = page.identity; result.summary.host = page.host;
-            result.summary.workers = page.workers; result.summary.owners = page.owners; result.summary.jobs = page.jobs;
-            result.summary.queued = page.queued; result.summary.granted = page.granted;
-            result.summary.running = page.running; result.summary.cancelled = page.cancelled;
+            // The first worker page gives the headline and broker-wide totals
+            // in one observation. Subsequent pages are live inventory.
+            if (section == pool::StatusSection::Workers && !cursor)
+            {
+                result.summary.identity = page.identity; result.summary.host = page.host;
+                result.summary.workers = page.workers; result.summary.owners = page.owners; result.summary.jobs = page.jobs;
+                result.summary.queued = page.queued; result.summary.granted = page.granted;
+                result.summary.running = page.running; result.summary.cancelled = page.cancelled;
+                result.summary.performance = page.performance;
+                result.summary.pairing = page.pairing; result.summary.pairing_policy = std::move(page.pairing_policy);
+            }
             auto count = page.worker_records.size() + page.owner_records.size() + page.job_records.size();
             require(count <= remaining, "broker status exceeded requested page bound");
             result.workers.insert(result.workers.end(), page.worker_records.begin(), page.worker_records.end());
@@ -85,8 +90,33 @@ BrokerSnapshot snapshot(pool::Endpoint const& endpoint, pool::TlsOptions const& 
             cursor = page.next_cursor; remaining -= unsigned(count);
             if (cursor && !remaining) result.truncated = true;
         } while (cursor && remaining);
+        if (section == pool::StatusSection::Workers)
+        {
+            std::set<std::string> ids;
+            for (auto const& worker : result.workers) ids.insert(worker.identity);
+            result.workers_complete = !cursor && ids.size() == result.workers.size() && ids.size() == result.summary.workers;
+        }
+        if (section == pool::StatusSection::Jobs)
+        {
+            std::set<uint64_t> ids;
+            for (auto const& job : result.jobs) ids.insert(job.id);
+            result.jobs_complete = !cursor && ids.size() == result.jobs.size() && ids.size() == result.summary.jobs;
+        }
+    }
+    if ((query == BrokerQuery::dashboard || result.summary.performance) && !result.epoch.empty() && !(stop && stop->load()))
+    {
+        std::string peer;
+        require(client.epoch(&peer) == result.epoch && peer == broker_identity, "broker restarted during status");
     }
     return result;
+}
+void unique_endpoints(std::vector<pool::Endpoint>& values, std::string const& server_name)
+{
+    std::set<std::string> seen;
+    std::erase_if(values, [&](auto& endpoint) {
+        endpoint.server_name = server_name;
+        return !seen.insert(pool::endpoint_text(endpoint)).second;
+    });
 }
 void hardware_json(pool::WorkerHardware const& value)
 {
@@ -101,7 +131,7 @@ void hardware_json(pool::WorkerHardware const& value)
 void broker_json(BrokerSnapshot const& value, std::string const& pool_id)
 {
     std::cout << "{\"endpoint\":"; string(pool::endpoint_text(value.endpoint));
-    std::cout << ",\"pool_id\":"; string(pool_id);
+    if (!pool_id.empty()) { std::cout << ",\"pool_id\":"; string(pool_id); }
     std::cout << ",\"identity\":"; string(value.summary.identity);
     std::cout << ",\"host\":"; string(value.summary.host);
     std::cout << ",\"authenticated\":true,\"summary\":{\"workers\":" << value.summary.workers
@@ -146,12 +176,24 @@ void broker_json(BrokerSnapshot const& value, std::string const& pool_id)
         std::cout << ",\"k\":" << unsigned(job.k) << ",\"attempt\":" << job.attempt
             << ",\"work_units\":" << job.work_units << ",\"age_ms\":" << job.age_ms << '}';
     }
-    std::cout << "],\"truncated\":" << (value.truncated ? "true" : "false") << '}';
+    std::cout << "],\"truncated\":" << (value.truncated ? "true" : "false") << ",\"capacity\":";
+    if (auto capacity = pos2gpu::broker_capacity(value))
+        std::cout << "{\"ready_workers\":" << capacity->ready << ",\"booked_workers\":" << value.summary.workers - capacity->ready - capacity->held
+            << ",\"held_workers\":" << capacity->held
+            << ",\"offered_slots\":" << capacity->offered_slots << ",\"reserved_slots\":" << capacity->reserved_slots
+            << ",\"open_slots\":" << capacity->open_slots << '}';
+    else std::cout << "null";
+    std::cout << ",\"validated_deliveries\":";
+    if (auto const& reports = value.summary.performance)
+        std::cout << "{\"since\":\"broker-start\",\"broker_uptime_ms\":" << reports->uptime_ms << ",\"generation_members\":" << reports->members
+            << ",\"codec_chunks\":" << reports->chunks << ",\"payload_bytes\":" << reports->output_bytes << '}';
+    else std::cout << "null";
+    std::cout << '}';
 }
 void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const& value, std::string const& pool_id)
 {
     std::cout << "{\"endpoint\":"; string(pool::endpoint_text(endpoint));
-    std::cout << ",\"pool_id\":"; string(pool_id);
+    if (!pool_id.empty()) { std::cout << ",\"pool_id\":"; string(pool_id); }
     std::cout << ",\"authenticated\":true,\"identity\":"; string(value.identity);
     std::cout << ",\"node_id\":"; string(value.node_id);
     std::cout << ",\"instance\":"; string(value.instance);
@@ -174,11 +216,23 @@ void worker_json(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
         << ",\"broker_transport_bytes\":" << value.broker_transport_bytes
         << ",\"broker_saturated\":" << (value.broker_saturated ? "true" : "false") << '}';
 }
-void broker_text(BrokerSnapshot const& value, bool verbose)
+void broker_text(BrokerSnapshot const& value, bool verbose, bool measurements)
 {
     std::cout << "Broker " << pool::endpoint_text(value.endpoint) << ": " << value.summary.workers << " workers, "
         << value.summary.owners << " plotting job owners; " << value.summary.queued << " queued, " << value.summary.granted
         << " assigned, " << value.summary.running << " running\n";
+    if (measurements)
+    {
+        if (auto capacity = pos2gpu::broker_capacity(value))
+            std::cout << "  Worker capacity: " << capacity->ready << " ready, " << value.summary.workers - capacity->ready - capacity->held
+                << " booked, " << capacity->held << " held, "
+                << capacity->reserved_slots << '/' << capacity->offered_slots << " slots reserved, " << capacity->open_slots << " open\n";
+        else std::cout << "  Worker capacity: no complete broker-wide observation\n";
+        if (auto const& reports = value.summary.performance)
+            std::cout << "  Validated since broker start: " << reports->members << " generation members, " << reports->chunks
+                << " codec chunks, " << reports->output_bytes << " payload bytes\n";
+        else std::cout << "  Validated deliveries: unreported by this broker\n";
+    }
     if (value.truncated) std::cerr << "Listing truncated; increase --limit to inspect more rows.\n";
     for (auto const& worker : value.workers) if (!worker.gpu_recovery.empty())
         std::cout << "  " << pool::endpoint_text(worker.endpoint) << " GPU recovering: " << worker.gpu_recovery << '\n';
@@ -218,6 +272,163 @@ void worker_text(pool::Endpoint const& endpoint, group_grow::WorkerStatus const&
     if (verbose) std::cout << "  Generation: " << value.compatibility << "; codec: " << value.codec_compatibility
         << "; producer: " << value.producer_build << '\n';
     if (value.broker_saturated) std::cout << "  Broker limit reached; raise compute join --max-brokers to register with more brokers.\n";
+}
+bool observer_open(group_grow::DashboardTerminal& terminal)
+{
+    terminal.navigate();
+    if (pos2gpu::cancel_requested()) terminal.suspend();
+    return terminal.active() && !pos2gpu::cancel_requested();
+}
+int watch_brokers(group_grow::DashboardTerminal& terminal, std::vector<pool::Endpoint> const& routes,
+    pool::TlsOptions const& tls, pool::PoolIdentity const* member, unsigned limit, unsigned timeout)
+{
+    using Frame = group_grow::DashboardFrame;
+    size_t selected = 0;
+    std::vector<std::string> peers(routes.size());
+    terminal.broker_routes(routes.size());
+    for (;;)
+    {
+        auto const index = selected;
+        auto const& endpoint = routes[index];
+        auto const address = pool::endpoint_text(endpoint);
+        Frame base; base.role = Frame::Role::broker;
+        base.title = (routes.size() == 1 ? std::string("Pool broker") :
+            "Broker " + std::to_string(index + 1) + "/" + std::to_string(routes.size())) + "   " + address;
+        base.summary = address + (member ? "   Pool " + member->pool_id.substr(0, 12) : "   Direct TLS");
+        if (routes.size() > 1) base.summary += "   Broker " + std::to_string(index + 1) + " of " + std::to_string(routes.size());
+        auto notice = [&](std::string state, std::string message, std::string const& detail) {
+            auto frame = base; frame.state = std::move(state);
+            for (auto view : {Frame::overview, Frame::workers, Frame::stages}) frame.add(view, message, detail);
+            terminal.observe(std::move(frame));
+        };
+        notice("Connecting", "Authenticating the broker", address);
+        auto navigate = [&] {
+            if (!observer_open(terminal)) return false;
+            auto const direction = terminal.take_broker_change();
+            if (direction > 0) selected = (selected + 1) % routes.size();
+            if (direction < 0) selected = (selected ? selected : routes.size()) - 1;
+            return true;
+        };
+        pos2gpu::BrokerDashboard display;
+        pool::BrokerClient broker(endpoint, tls, 1);
+        while (index == selected)
+        {
+            std::atomic<bool> stop{false};
+            auto query = std::async(std::launch::async, [&] {
+                return snapshot(broker, endpoint, limit, Clock::now() + std::chrono::milliseconds(timeout), BrokerQuery::dashboard, &stop);
+            });
+            while (query.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
+            {
+                if (!navigate()) { stop.store(true); return 0; }
+                if (selected != index) { stop.store(true); break; }
+            }
+            if (selected != index) break;
+            try
+            {
+                auto sample = query.get();
+                require(peers[index].empty() || sample.summary.identity == peers[index],
+                    "this address now authenticates a different broker; reopen status to follow it");
+                peers[index] = sample.summary.identity;
+                auto frame = base;
+                if (member)
+                {
+                    auto const& id = member->pool_id;
+                    if (member->can_invite) frame.summary = member->name + "   " + frame.summary;
+                    frame.job_pools.push_back({id, member->can_invite ? member->name : "Pool " + id.substr(0, 12),
+                        address, sample.summary.pairing_policy, false, sample.summary.pairing});
+                }
+                else frame.add(Frame::overview, "Add a worker", "Ask the pool operator for a private invitation or worker TLS credentials for " + address + ".");
+                display.draw(terminal, std::move(frame), sample);
+            }
+            catch (std::exception const& error)
+            {
+                display.recent.clear();
+                broker = pool::BrokerClient(endpoint, tls, 1);
+                notice("Broker unavailable", "Retrying " + address, error.what());
+            }
+            for (int tick = 0; tick < 10 && index == selected; ++tick)
+            {
+                if (!navigate()) return 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    }
+}
+std::optional<group_grow::WorkerStatus> query_worker(pos2gpu::WorkerDashboard* dashboard, pool::Endpoint const& endpoint,
+    pool::TlsOptions const& tls, std::string const& peer)
+{
+    if (!dashboard) return group_grow::WorkerService::remote_status(endpoint, tls, peer);
+    // The terminal stays responsive while TLS is outstanding. Closing waits
+    // at most the normal per-route socket budget for the read-only request.
+    auto bounded = tls;
+    bounded.deadline = std::min(tls.deadline, Clock::now() + std::chrono::milliseconds(tls.timeout_ms));
+    auto query = std::async(std::launch::async, [&] { return group_grow::WorkerService::remote_status(endpoint, bounded, peer, true); });
+    while (query.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
+        if (!observer_open(dashboard->terminal)) return {};
+    return query.get();
+}
+int watch_worker(pos2gpu::WorkerDashboard& dashboard, pool::PoolIdentity const* member, pool::Endpoint endpoint,
+    pool::TlsOptions tls, unsigned timeout, group_grow::WorkerStatus value, bool follow_local = false)
+{
+    auto const peer = value.identity, node = value.node_id;
+    auto previous = value.progress; // The counters include work delivered before this observer started.
+    bool registered = false, unavailable = false;
+    dashboard.route = pool::endpoint_text(endpoint);
+    for (;;)
+    {
+        if (!unavailable)
+        {
+            registered |= value.healthy_brokers || (value.progress && (value.progress->accepted_members || value.progress->accepted_chunks));
+            dashboard.draw(member, value, registered && !value.healthy_brokers, previous);
+            previous = value.progress;
+        }
+        for (int tick = 0; tick < 10; ++tick)
+        {
+            if (!observer_open(dashboard.terminal)) return 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        tls.deadline = Clock::now() + std::chrono::milliseconds(timeout);
+        try
+        {
+            auto route = endpoint;
+            std::optional<group_grow::WorkerStatus> observed;
+            if (unavailable && follow_local) try
+            {
+                if (auto record = pool::LocalWorkerListener::read(*member))
+                {
+                    auto candidate = record->first; candidate.server_name = member->server_name;
+                    if (candidate != endpoint)
+                    {
+                        auto bounded = tls; bounded.deadline = pool::route_deadline(tls.deadline, 2);
+                        auto current = query_worker(&dashboard, candidate, bounded, peer);
+                        if (!current) return 0;
+                        if (current->instance == record->second && current->node_id == node)
+                        { route = std::move(candidate); observed = std::move(current); }
+                    }
+                }
+            }
+            catch (std::exception const&) {} // The last authenticated address is still a candidate.
+            if (!observed) observed = query_worker(&dashboard, endpoint, tls, peer);
+            if (!observed) return 0;
+            require(observed->node_id == node, "the worker at this address changed identity");
+            if (observed->instance != value.instance)
+            {
+                previous.reset(); registered = false;
+                dashboard.registration.clear(); dashboard.gpu_recovery.clear();
+                dashboard.event("Worker restarted", "Delivery totals are for the new worker process");
+            }
+            else if (unavailable) dashboard.event("Worker reachable again", "Authenticated the same running worker");
+            value = std::move(*observed);
+            endpoint = std::move(route); dashboard.route = pool::endpoint_text(endpoint);
+            unavailable = false;
+        }
+        catch (std::exception const& error)
+        {
+            if (!unavailable) dashboard.event("Worker unavailable", "Live observations interrupted");
+            unavailable = true;
+            dashboard.unavailable("Worker unavailable", "Retrying " + dashboard.route, error.what());
+        }
+    }
 }
 } // namespace
 
@@ -266,7 +477,7 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
     pool::ComputeDiscovery browser(std::move(options));
     if (tui)
     {
-        auto choice = pick_compute_pool(&browser, saved, defaults.join_policy, {}, true, false, appearance);
+        auto choice = pick_compute_pool(&browser, saved, defaults.join_policy, {}, pool::PoolPicker::List, appearance);
         std::cout << choice.id << '\n'; return 0;
     }
     auto status = browser.status();
@@ -291,7 +502,7 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
         }
         else if (!output.quiet)
         {
-            std::cout << "Pool " << (output.details() ? id : id.substr(0, 12)) << "  " << row.policy;
+            std::cout << "Pool " << (output.details() ? id : id.substr(0, 12)) << "  " << row.description();
             if (!pools.contains(id)) std::cout << "  no advertisement" << (row.endpoint.empty() ? "" : "  " + row.endpoint);
             std::cout << '\n';
         }
@@ -339,11 +550,14 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
 {
     std::string const command = argv[0]; bool const control = command != "status";
     require(command == "status" || command == "pause" || command == "drain" || command == "resume", "unknown compute control");
-    auto directory = pool::pool_directory(); bool json = false;
+    auto directory = pool::pool_directory(); bool json = false, tui = false;
+    group_grow::DashboardAppearanceOptions appearance;
+    pool::TlsOptions direct_tls;
     std::string selector;
     ComputeOutputOptions output;
     unsigned timeout = 5000, limit = 128;
     std::vector<pool::Endpoint> brokers, workers;
+    bool auto_broker = false;
     for (int i = 1; i < argc; ++i)
     {
         std::string const option = argv[i];
@@ -364,17 +578,34 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 << compute_output_help
                 << "Without addresses, use saved broker settings and LAN discovery. Control commands require the worker's own enrollment.\n";
             if (control) std::cout << "Enrolled workers keep their control setting across service restarts.\n";
+            else std::cout << "  --tui               watch this machine's worker, one --worker, or the selected --broker\n"
+                "  --broker auto       find brokers for the selected saved pool, including its LAN announcements\n"
+                "                      [ and ] switch between brokers; q or Ctrl-C closes the observer\n"
+                "                      JSON, quiet and noninteractive output report status once\n"
+                "  --ca FILE --cert FILE --key FILE  query explicit brokers or one worker using direct TLS credentials\n"
+                << group_grow::dashboard_appearance_help;
             if (command == "pause" || command == "drain") std::cout << "Use compute resume to accept new tasks again.\n";
             return 0;
         }
         if (option == "--json") { json = true; continue; }
         if (option == "--no-json") { json = false; continue; }
+        if (!control && (option == "--tui" || option == "--no-tui")) { tui = option == "--tui"; continue; }
         if (output.parse(option)) continue;
         require(i + 1 < argc, "missing value for " + option); std::string value = argv[++i];
-        if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
+        if (!control && (option == "--ca" || option == "--cert" || option == "--key")) require(!value.empty(), option + " requires a file path");
+        if (!control && group_grow::DashboardAppearanceOptions::accepts(option)) appearance.set(option, value);
+        else if (!control && option == "--ca") direct_tls.ca_file = value;
+        else if (!control && option == "--cert") direct_tls.cert_file = value;
+        else if (!control && option == "--key") direct_tls.key_file = value;
+        else if (option == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
         else if (option == "--pool")
         { validate_compute_pool_selector(value); selector = value; }
-        else if (option == "--broker") brokers.push_back(pool::parse_endpoint(value));
+        else if (option == "--broker")
+        {
+            require(!auto_broker && (value != "auto" || brokers.empty()), "--broker auto cannot be combined with direct routes");
+            if (!control && value == "auto") auto_broker = true;
+            else brokers.push_back(pool::parse_endpoint(value));
+        }
         else if (option == "--worker") workers.push_back(pool::parse_endpoint(value));
         else if (option == "--timeout-ms") timeout = number(value, option);
         else if (option == "--limit") limit = number(value, option);
@@ -384,9 +615,85 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     require(timeout >= 100 && timeout <= 60000, "--timeout-ms must be between 100 and 60000 milliseconds");
     require(limit <= 4096, "--limit must be between 1 and 4096");
     require(brokers.size() <= 128 && workers.size() <= 128, "too many explicit status endpoints");
+    require(!auto_broker || workers.empty(), "--broker auto cannot be combined with --worker");
+    require(!auto_broker || (direct_tls.ca_file.empty() && direct_tls.cert_file.empty() && direct_tls.key_file.empty()),
+        "--broker auto needs a saved enrollment; use explicit endpoints with direct TLS credentials");
+    std::optional<WorkerDashboard> dashboard;
+    if (tui && !json && !output.quiet)
+    {
+        dashboard.emplace(appearance, true);
+        if (!dashboard->terminal.interactive()) dashboard.reset();
+    }
+    require(!dashboard || workers.size() <= 1, "choose one --worker HOST:PORT for the dashboard");
+    if (!direct_tls.ca_file.empty() || !direct_tls.cert_file.empty() || !direct_tls.key_file.empty())
+    {
+        require(!direct_tls.ca_file.empty() && !direct_tls.cert_file.empty() && !direct_tls.key_file.empty() && selector.empty() &&
+            ((workers.size() == 1 && brokers.empty()) || (workers.empty() && !brokers.empty())),
+            "direct status requires one --worker or explicit --broker endpoints and their --ca, --cert and --key files");
+        direct_tls.max_frame_bytes = 65536; direct_tls.timeout_ms = std::min(timeout, 1000u);
+        if (!brokers.empty())
+        {
+            unique_endpoints(brokers, {});
+            if (dashboard) return watch_brokers(dashboard->terminal, brokers, direct_tls, nullptr, limit, timeout);
+            auto const deadline = Clock::now() + std::chrono::milliseconds(timeout);
+            std::set<std::pair<std::string, std::string>> seen;
+            std::vector<std::pair<std::string, std::string>> issues;
+            bool found = false;
+            if (json) std::cout << "{\"credentials\":\"direct-tls\",\"brokers\":[";
+            for (size_t i = 0; i < brokers.size(); ++i) try
+            {
+                auto const& endpoint = brokers[i];
+                auto value = snapshot(pool::BrokerClient(endpoint, direct_tls, 1), endpoint, limit, pool::route_deadline(deadline, brokers.size() - i));
+                if (!value.epoch.empty() && !seen.emplace(value.summary.identity, value.epoch).second) continue;
+                if (json) { if (found) std::cout << ','; broker_json(value, {}); }
+                else broker_text(value, output.details(), !output.quiet);
+                found = true;
+            }
+            catch (std::exception const& e) { issues.emplace_back(pool::endpoint_text(brokers[i]), e.what()); }
+            if (json) std::cout << "],\"errors\":[";
+            for (size_t i = 0; i < issues.size(); ++i)
+            {
+                auto const& [address, message] = issues[i];
+                if (!json) { std::cerr << "broker " << address << ": " << message << '\n'; continue; }
+                if (i) std::cout << ',';
+                std::cout << "{\"role\":\"broker\",\"endpoint\":"; string(address);
+                std::cout << ",\"message\":"; string(message); std::cout << '}';
+            }
+            if (json) std::cout << "]}\n";
+            return found ? 0 : 1;
+        }
+        auto& endpoint = workers.front();
+        direct_tls.deadline = Clock::now() + std::chrono::milliseconds(timeout);
+        auto const address = pool::endpoint_text(endpoint);
+        if (dashboard) { dashboard->route = address; dashboard->unavailable("Connecting", "Authenticating worker", address); }
+        std::optional<group_grow::WorkerStatus> value; std::string issue;
+        try
+        {
+            endpoint.server_name = pool::certificate_server_name(direct_tls.cert_file, endpoint.host);
+            value = query_worker(dashboard ? &*dashboard : nullptr, endpoint, direct_tls, pool::certificate_identity(direct_tls.cert_file));
+        }
+        catch (std::exception const& error) { issue = error.what(); }
+        if (dashboard && issue.empty()) return value ? watch_worker(*dashboard, nullptr, endpoint, direct_tls, timeout, std::move(*value)) : 0;
+        if (dashboard) dashboard.reset();
+        if (json)
+        {
+            std::cout << "{\"credentials\":\"direct-tls\",\"workers\":[";
+            if (value) worker_json(endpoint, *value, {});
+            std::cout << "],\"errors\":[";
+            if (!issue.empty())
+            { std::cout << "{\"role\":\"worker\",\"endpoint\":"; string(address); std::cout << ",\"message\":"; string(issue); std::cout << '}'; }
+            std::cout << "]}\n";
+        }
+        else if (value) worker_text(endpoint, *value, output.details());
+        else std::cerr << "worker " << address << ": " << issue << '\n';
+        return value ? 0 : 1;
+    }
     auto identity = pool::load_pool(directory);
     if (!identity)
     {
+        require(!auto_broker, "--broker auto needs a saved pool enrollment; select it with --directory");
+        require(!dashboard, brokers.empty() ? "select the worker's saved --directory or use its direct TLS credentials with --worker" :
+            "select a saved pool with --directory, or supply --ca, --cert and --key for the broker");
         require(!control && brokers.empty() && workers.empty() && selector.empty(), "shared compute is not configured; use compute create, compute join or compute plotting add-pool");
         std::cout << (json ? "{\"configured\":false}\n" : "Shared compute is not configured. A fill can host a pool automatically. "
             "Use compute join to lend this machine or compute plotting add-pool to use an existing pool.\n"); return 0;
@@ -395,14 +702,61 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     bool const explicit_endpoints = explicit_workers || !brokers.empty();
     auto const local = identity->defaults;
     auto const worker_pool_id = identity->worker_pool_id();
-    if (!selector.empty() || control || explicit_workers) identity = selected_worker_pool(*identity, selector);
-    auto const& limits = control || explicit_workers ? local : identity->defaults;
-    bool const query_primary = control || !selector.empty() || identity->defaults.plotting_source || identity->pool_id == worker_pool_id;
-    if (!explicit_endpoints && query_primary && !identity->defaults.broker.empty()) brokers.push_back(pool::parse_endpoint(identity->defaults.broker));
+    if (!selector.empty() || control || explicit_workers || (dashboard && !auto_broker && brokers.empty())) identity = selected_worker_pool(*identity, selector);
+    auto const& limits = control || explicit_workers || (dashboard && !auto_broker) ? local : identity->defaults;
     auto const deadline = Clock::now() + std::chrono::milliseconds(timeout);
-    auto const discovery_until = Clock::now() + std::chrono::milliseconds(std::min(2000u, timeout / 2));
+    auto tls = identity->tls; tls.max_frame_bytes = 65536; tls.timeout_ms = std::min(timeout, 1000u);
+    if (tui) tls.read_only_membership = true;
+    if (dashboard && !brokers.empty() && !explicit_workers)
+    {
+        unique_endpoints(brokers, identity->server_name);
+        return watch_brokers(dashboard->terminal, brokers, tls, &*identity, limit, timeout);
+    }
+    std::string local_peer, listener_issue;
+    if (dashboard && auto_broker)
+    {
+        group_grow::DashboardFrame frame; frame.role = group_grow::DashboardFrame::Role::broker;
+        frame.title = "Pool broker"; frame.state = "Finding brokers"; frame.summary = "Pool " + identity->pool_id.substr(0, 12);
+        frame.add(group_grow::DashboardFrame::overview, "Finding brokers", "Checking the saved route and this pool's LAN announcements.");
+        dashboard->terminal.observe(std::move(frame));
+    }
+    else if (dashboard)
+    {
+        dashboard->unavailable("Connecting", explicit_workers ? "Authenticating worker" : "Finding this machine's worker",
+            explicit_workers ? pool::endpoint_text(workers.front()) : "Checking the saved worker enrollment");
+        if (!explicit_workers) local_peer = pool::certificate_identity(identity->tls.cert_file);
+        if (!explicit_endpoints)
+        {
+            try
+            {
+                if (auto record = pool::LocalWorkerListener::read(*identity))
+                {
+                    auto& [endpoint, instance] = *record; endpoint.server_name = identity->server_name;
+                    auto bounded = tls; bounded.deadline = pool::route_deadline(deadline, 2);
+                    auto current = query_worker(&*dashboard, endpoint, bounded, local_peer);
+                    if (!current) return 0;
+                    if (current->instance == instance && current->node_id == identity->node_id)
+                        return watch_worker(*dashboard, &*identity, endpoint, tls, timeout, std::move(*current), true);
+                }
+            }
+            catch (std::exception const& error) { listener_issue = error.what(); }
+            if (identity->pool_id == worker_pool_id && local.worker_lifetime != pool::WorkerLifetime::Stopped)
+            {
+                auto listener = local.worker_listener();
+                if (listener.port)
+                {
+                    if (listener.host == "::") workers.push_back({"::1", listener.port});
+                    if (listener.host == "::" || listener.host == "0.0.0.0") listener.host = "127.0.0.1";
+                    workers.push_back(std::move(listener));
+                }
+            }
+        }
+    }
+    bool const query_primary = auto_broker || dashboard || control || !selector.empty() || identity->defaults.plotting_source || identity->pool_id == worker_pool_id;
+    if (!explicit_endpoints && query_primary && !identity->defaults.broker.empty()) brokers.push_back(pool::parse_endpoint(identity->defaults.broker));
+    auto const discovery_until = std::min(deadline, Clock::now() + std::chrono::milliseconds(std::min(2000u, timeout / 2)));
     std::optional<AdditionalPlottingPools> additional;
-    if (!control && !explicit_endpoints && selector.empty()) additional.emplace(directory, AdditionalPlottingPools::Use::ComputeStatus);
+    if (!dashboard && !control && !auto_broker && !explicit_endpoints && selector.empty()) additional.emplace(directory, AdditionalPlottingPools::Use::ComputeStatus);
     std::string discovery_status = explicit_endpoints ? "explicit endpoints selected" : "discovery disabled";
     if (!explicit_endpoints && query_primary && limits.discovery)
     {
@@ -411,46 +765,58 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         pool::ComputeDiscovery discovery(std::move(options));
         // Match live job inspection: leave time for the initial one-second
         // query retry when another browser consumed the throttled first reply.
-        std::this_thread::sleep_until(discovery_until);
+        if (dashboard)
+        {
+            while (Clock::now() < discovery_until)
+            {
+                if (!observer_open(dashboard->terminal)) return 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+        else std::this_thread::sleep_until(discovery_until);
         for (auto const& service : discovery.services())
         {
+            if (auto_broker && service.role != "broker") continue;
             auto& destination = service.role == "broker" ? brokers : workers;
             if (destination.size() < 128 && (!control || !explicit_workers || service.role == "broker")) destination.push_back(service.endpoint);
         }
         discovery_status = discovery.status();
     }
     else if (additional && additional->browsing()) std::this_thread::sleep_until(discovery_until);
-    auto unique = [&](std::vector<pool::Endpoint>& values)
-    {
-        std::set<std::string> seen;
-        std::erase_if(values, [&](auto& endpoint)
-        { endpoint.server_name = identity->server_name; return !seen.insert(pool::endpoint_text(endpoint)).second; });
-    };
-    unique(brokers); unique(workers);
+    unique_endpoints(brokers, identity->server_name); unique_endpoints(workers, identity->server_name);
     struct Error { std::string endpoint, role, message; };
     std::vector<Error> errors;
-    auto tls = identity->tls; tls.max_frame_bytes = 65536; tls.timeout_ms = std::min(timeout, 1000u);
+    if (auto_broker && brokers.empty())
+    {
+        std::string const issue = "No saved or advertised broker for pool " + identity->pool_id.substr(0, 12) +
+            ". Check discovery on both machines or use --broker HOST:PORT.";
+        if (dashboard) throw std::invalid_argument(issue);
+        errors.push_back({{}, "broker", issue});
+    }
+    if (auto_broker && dashboard) return watch_brokers(dashboard->terminal, brokers, tls, &*identity, limit, timeout);
     struct WorkerRoute { pool::Endpoint endpoint; pool::TlsOptions tls; std::string pool_id, identity, instance; };
     std::vector<WorkerRoute> worker_routes;
     std::vector<pool::OwnerBrokerRoute> broker_routes;
     for (auto& endpoint : brokers) broker_routes.push_back({std::move(endpoint), tls, {}, identity->pool_id});
-    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, identity->pool_id, {}, {}});
+    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, identity->pool_id, local_peer, {}});
     if (additional)
     {
         for (auto route : additional->brokers())
         {
             route.tls.max_frame_bytes = tls.max_frame_bytes; route.tls.timeout_ms = tls.timeout_ms;
+            route.tls.read_only_membership = tls.read_only_membership;
             broker_routes.push_back(std::move(route));
         }
         for (auto const& issue : additional->issues()) errors.push_back({issue.pool_id, "enrollment", issue.reason});
     }
-    if (!explicit_endpoints && !local.worker_arguments.empty())
+    if (!auto_broker && !explicit_endpoints && !local.worker_arguments.empty())
     {
         auto add_worker_brokers = [&](pool::PoolIdentity const& member)
         {
             if (member.pool_id != worker_pool_id || member.certificate_expired || member.authority_expired) return;
             auto credentials = member.tls;
             credentials.max_frame_bytes = tls.max_frame_bytes; credentials.timeout_ms = tls.timeout_ms;
+            credentials.read_only_membership = tls.read_only_membership;
             for (size_t i = 0; i + 1 < local.worker_arguments.size(); i += 2)
                 if (local.worker_arguments[i] == "--broker")
                 {
@@ -510,7 +876,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         std::cout << "],\"brokers\":[";
     }
-    else if (!output.quiet)
+    else if (!output.quiet && !dashboard)
     {
         auto const automatic_broker = !identity->defaults.plotting_source ? "automatic discovery" :
             identity->defaults.fill_only ? "automatic for each ordinary fill" : "automatic for each plotting job";
@@ -552,28 +918,35 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     else if (!json && identity->certificate_expired)
         std::cerr << "This machine's certificate needs renewal before it can connect.\n";
     bool comma = false; unsigned authenticated = 0, changed = 0;
+    std::vector<pool::Endpoint> local_brokers;
     std::set<std::pair<std::string, std::string>> live_brokers;
     for (size_t i = 0; i < broker_routes.size(); ++i)
     {
+        if (dashboard && !observer_open(dashboard->terminal)) return 0;
         auto const& route = broker_routes[i];
         auto const& endpoint = route.endpoint;
         if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "broker", "status time budget exhausted"}); continue; }
         try
         {
-            auto value = snapshot(endpoint, route.tls, limit, pool::route_deadline(deadline, broker_routes.size() - i + worker_routes.size()));
+            auto until = pool::route_deadline(deadline, broker_routes.size() - i + worker_routes.size());
+            if (dashboard) until = std::min(until, Clock::now() + std::chrono::milliseconds(route.tls.timeout_ms));
+            auto value = snapshot(pool::BrokerClient(endpoint, route.tls, 1), endpoint, limit, until,
+                control || dashboard ? BrokerQuery::control : BrokerQuery::full);
             if (!value.epoch.empty() && !live_brokers.emplace(value.summary.identity, value.epoch).second) continue;
             ++authenticated;
+            if (dashboard && !explicit_endpoints && !worker_selected && value.summary.identity == local_peer)
+                local_brokers.push_back(endpoint);
             if (!explicit_workers)
-                for (auto const& worker : value.workers) if (worker_routes.size() < 256)
+                for (auto const& worker : value.workers) if (worker_routes.size() < 256 && (local_peer.empty() || worker.identity == local_peer))
                 {
                     auto worker_endpoint = worker.endpoint; worker_endpoint.server_name = endpoint.server_name;
                     worker_routes.push_back({std::move(worker_endpoint), route.tls, route.pool_id, worker.identity, worker.instance});
                 }
             if (json) { if (comma) std::cout << ','; comma = true; broker_json(value, route.pool_id); }
-            else
+            else if (!dashboard)
             {
                 if (additional && !additional->members().empty()) std::cout << "Pool " << route.pool_id.substr(0, 12) << "  ";
-                broker_text(value, output.details());
+                broker_text(value, output.details(), !control && !output.quiet);
             }
         }
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "broker", error.what()}); }
@@ -584,6 +957,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     if (json) std::cout << "],\"workers\":[";
     for (size_t i = 0; i < worker_routes.size(); ++i)
     {
+        if (dashboard && !observer_open(dashboard->terminal)) return 0;
         auto const& route = worker_routes[i];
         auto const& endpoint = route.endpoint;
         if (live_workers.contains({route.identity, route.instance}) ||
@@ -593,7 +967,16 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         {
             auto bounded = route.tls;
             bounded.deadline = pool::route_deadline(deadline, worker_routes.size() - i);
-            auto value = group_grow::WorkerService::remote_status(endpoint, bounded, route.identity);
+            auto observation = query_worker(dashboard ? &*dashboard : nullptr, endpoint, bounded, route.identity);
+            if (!observation) return 0;
+            auto& value = *observation;
+            if (dashboard)
+            {
+                if (!explicit_workers && value.node_id != identity->node_id) continue;
+                require(route.instance.empty() || route.instance == value.instance,
+                    "the worker instance changed; check its current address with compute status");
+                return watch_worker(*dashboard, &*identity, endpoint, route.tls, timeout, std::move(value), !explicit_workers);
+            }
             auto const worker = std::pair{value.identity, value.instance};
             if (live_workers.contains(worker)) continue;
             if (control)
@@ -630,6 +1013,17 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "worker", error.what()}); }
     }
+    if (dashboard)
+    {
+        if (!local_brokers.empty())
+            return watch_brokers(dashboard->terminal, local_brokers, tls, &*identity, limit, timeout);
+        dashboard.reset();
+        if (!listener_issue.empty()) std::cerr << "Saved worker listener: " << listener_issue << '\n';
+        for (auto const& error : errors) std::cerr << error.role << ' ' << error.endpoint << ": " << error.message << '\n';
+        std::cerr << (explicit_workers ? "The selected worker is unreachable. Check its address and enrollment.\n" :
+            "No reachable worker for this machine. Check its enrollment with compute status or select a worker with --worker HOST:PORT.\n");
+        return 1;
+    }
     if (control && !found_control_target) errors.push_back({"", "worker", "no reachable worker for this machine; supply --worker HOST:PORT when discovery is unavailable"});
     if (json)
     {
@@ -649,6 +1043,6 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         if (!authenticated && !control) std::cout << "No authenticated live services found. " << discovery_status << '\n';
         for (auto const& error : errors) std::cerr << error.role << ' ' << error.endpoint << ": " << error.message << '\n';
     }
-    return control ? (changed ? 0 : 1) : (explicit_endpoints && !authenticated ? 1 : 0);
+    return control ? (changed ? 0 : 1) : ((explicit_endpoints || auto_broker) && !authenticated ? 1 : 0);
 }
 catch (std::exception const& error) { std::cerr << "compute: " << error.what() << '\n'; return 1; }

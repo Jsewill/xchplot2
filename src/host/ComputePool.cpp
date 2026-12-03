@@ -51,7 +51,7 @@ enum class ErrorCode : uint8_t { Invalid = 1, StaleOwner = 2, StaleDelivery = 3,
 constexpr char worker_registration_conflict[] = "another worker instance already uses this node certificate";
 constexpr char task_table_full[] = "broker task capacity is full";
 enum class BeginResult : uint8_t { Stale, Running, AwaitingAdmission };
-enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute, PairingList, PairingDecision, Epoch };
+enum class Operation : uint8_t { OpenOwner = 1, Acquire, Cancel, Renew, Register, Begin, Finish, Delivered, Reject, Abandon, GenerationHint, Heartbeat, Unregister, CloseOwner, Status, WorkerAdmission, RetireWorker, GenerationAvailability, GenerationRoutes, RegisterWorkerRoute, RegisterGpuRecovery, StatusGpuRecovery, GenerationRoutesGpuRecovery, AcquireFiniteGeneration, FinitePackedRoute, GenerationPaths, DeliveredOnPath, PublicationRoute, PairingList, PairingDecision, Epoch, StatusPerformance };
 constexpr size_t max_pairing_requests = 16;
 class UnknownOperation : public std::runtime_error { using std::runtime_error::runtime_error; };
 class UnsupportedProfiles : public std::runtime_error { using std::runtime_error::runtime_error; };
@@ -218,7 +218,7 @@ struct BrokerClient::Connections
     // An older reply in flight must not disable them on the replacement.
     struct GenerationApi
     {
-        std::atomic<bool> routes{true}, backlog{true}, gpu_recovery{true}, finite{true}, paths{true}, tier_profiles{true}, publication{true};
+        std::atomic<bool> routes{true}, backlog{true}, gpu_recovery{true}, finite{true}, paths{true}, tier_profiles{true}, publication{true}, performance{true};
     };
     SharedSnapshot<GenerationApi> generation_api{std::make_shared<GenerationApi>()};
     explicit Connections(Endpoint route, TlsOptions value, std::shared_ptr<Channels> budget) :
@@ -729,8 +729,11 @@ BrokerStatusPage BrokerClient::status(StatusRequest const& query)
     };
     auto const api = connections_->generation_api.load();
     bool recovery = query.section == StatusSection::Workers && api->gpu_recovery.load();
+    bool performance = query.performance && query.section == StatusSection::Workers && !query.cursor && api->performance.load();
     std::vector<uint8_t> bytes;
-    if (recovery) try { bytes = page(Operation::StatusGpuRecovery); }
+    if (performance) try { bytes = page(Operation::StatusPerformance); recovery = true; }
+    catch (UnknownOperation const&) { api->performance.store(false); performance = false; }
+    if (!performance && recovery) try { bytes = page(Operation::StatusGpuRecovery); }
     catch (UnknownOperation const&) { api->gpu_recovery.store(false); recovery = false; }
     if (!recovery) bytes = page(Operation::Status);
     Reader in(bytes); result.section = StatusSection(in.u8());
@@ -765,6 +768,24 @@ BrokerStatusPage BrokerClient::status(StatusRequest const& query)
             value.kind = Kind(in.u8()); value.state = JobState(in.u8()); value.waiting = WaitReason(in.u8());
             value.resources = read_resources(in); value.attempt = in.u64(); value.work_units = in.u64(); value.age_ms = in.u64();
             value.k = in.u8(); value.strength = in.u8(); result.job_records.push_back(std::move(value));
+        }
+    }
+    if (performance)
+    {
+        auto& summary = result.performance.emplace();
+        summary.ready = in.u64(); summary.held = in.u64(); summary.offered_slots = in.u64();
+        summary.reserved_slots = in.u64(); summary.open_slots = in.u64();
+        summary.members = in.u64(); summary.chunks = in.u64(); summary.output_bytes = in.u64(); summary.uptime_ms = in.u64();
+        require(summary.held <= result.workers && summary.ready <= result.workers - summary.held &&
+            summary.reserved_slots <= summary.offered_slots && summary.open_slots <= summary.offered_slots - summary.reserved_slots,
+            "invalid broker performance summary");
+        auto const pairing = in.u8(); require(pairing <= 1, "invalid broker pairing availability");
+        result.pairing = bool(pairing);
+        auto const policy = in.u8();
+        if (policy != UINT8_MAX)
+        {
+            require(pairing && policy <= uint8_t(PairingPolicy::Invite), "invalid broker enrollment policy");
+            result.pairing_policy = pairing_policy_name(PairingPolicy(policy));
         }
     }
     in.finish(); return result;
@@ -979,6 +1000,8 @@ struct BrokerServer::Impl
     Listener listener;
     std::string epoch = random_token(), last_owner, last_worker, broker_identity, broker_node_id;
     uint64_t generation = 0, assignments = 0, next_status_id = 0;
+    uint64_t delivered_members = 0, delivered_chunks = 0, delivered_bytes = 0;
+    Clock::time_point started = Clock::now();
     long double service_floor = 0;
     std::mutex mutex;
     struct IdleChannel { Channel channel; Clock::time_point touched; };
@@ -1664,11 +1687,12 @@ struct BrokerServer::Impl
         }
         return busy != WaitReason::None ? busy : reason;
     }
-    void status(Reader& reader, Writer& response, bool recovery)
+    void status(Reader& reader, Writer& response, bool recovery, bool performance)
     {
         auto const section = StatusSection(reader.u8()); auto const cursor = reader.u64(); auto const limit = reader.u32(); reader.finish();
         require(section >= StatusSection::Workers && section <= StatusSection::Jobs && limit && limit <= max_status_page_size,
             "invalid broker status page request");
+        require(!performance || (section == StatusSection::Workers && !cursor), "invalid broker performance page");
         uint64_t queued = 0, granted = 0, running = 0, cancelled = 0;
         auto const capacity = section == StatusSection::Owners ? Availability{} : available();
         std::map<std::string, std::array<uint64_t, 4>> owner_counts;
@@ -1737,6 +1761,25 @@ struct BrokerServer::Impl
             }
             ++index; if (index >= cursor && index - cursor >= count) break;
         }
+        if (performance)
+        {
+            uint64_t ready = 0, held = 0, offered = 0, reserved = 0, open = 0;
+            for (auto const& [id, worker] : workers)
+            {
+                auto const slots = worker.offer.capacity.slots, free = capacity.at(id).slots;
+                offered += slots; reserved += slots - free;
+                if (worker.offer.admission == WorkerAdmission::Accepting) { ready += free != 0; open += free; }
+                else ++held;
+            }
+            response.u64(ready); response.u64(held); response.u64(offered); response.u64(reserved); response.u64(open);
+            response.u64(delivered_members); response.u64(delivered_chunks); response.u64(delivered_bytes);
+            response.u64(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
+            response.u8(options.tls.pairing_listener);
+            uint8_t policy = UINT8_MAX;
+            if (pairing_identity) try { policy = uint8_t(saved_broker_policy(*pairing_identity)); }
+            catch (std::exception const&) {} // The rest of the observation is available while the profile is unreadable.
+            response.u8(policy);
+        }
     }
     Writer process(std::string const& identity, std::span<uint8_t const> payload)
     {
@@ -1768,7 +1811,8 @@ struct BrokerServer::Impl
             p->approved = approved; p->decision.assign(decision.begin(), decision.end()); break;
         }
         case Operation::Status:
-        case Operation::StatusGpuRecovery: status(reader, response, operation == Operation::StatusGpuRecovery); break;
+        case Operation::StatusGpuRecovery:
+        case Operation::StatusPerformance: status(reader, response, operation != Operation::Status, operation == Operation::StatusPerformance); break;
         case Operation::Epoch: reader.finish(); response.string(epoch); break;
         case Operation::WorkerAdmission:
         {
@@ -2148,6 +2192,10 @@ struct BrokerServer::Impl
                 if (job.state == State::Running && !current) throw StaleDelivery("delivery worker registration expired");
                 if (current && worker->second.offer.endpoint == lease.endpoint && job.granted_at >= worker->second.route_since)
                     history(worker->second, lease.task, lease.task.kind, job.owner, lease.task.resources.cpu_threads).add({elapsed, input, output}, lease.task.work_units, lease.task.resources, std::move(origin));
+                auto add = [](uint64_t& count, uint64_t amount) { count += std::min(amount, UINT64_MAX - count); };
+                if (lease.task.kind == Kind::Pack) add(delivered_chunks, lease.task.chunk_count);
+                else add(delivered_members, lease.task.work_units);
+                add(delivered_bytes, output);
                 job.observed = true; job.unreported_finish = {}; break;
             }
             catch (StaleLease const& error) { throw StaleDelivery(error.what()); }
@@ -2418,14 +2466,7 @@ BrokerServer::BrokerServer(BrokerOptions options) : impl_(std::make_unique<Impl>
 BrokerServer::~BrokerServer() = default;
 Endpoint BrokerServer::endpoint() const { return impl_->listener.endpoint(); }
 Endpoint BrokerServer::local_endpoint() const
-{
-    auto const bound = bound_endpoints();
-    auto ipv4 = std::find_if(bound.begin(), bound.end(), [](auto const& e) { return e.host == "0.0.0.0"; });
-    auto local = ipv4 == bound.end() ? bound.front() : *ipv4;
-    if (local.host == "::") local.host = "::1";
-    else if (local.host == "0.0.0.0") local.host = "127.0.0.1";
-    return local;
-}
+{ return impl_->listener.local_endpoint(); }
 std::vector<Endpoint> BrokerServer::bound_endpoints() const { return impl_->listener.bound_endpoints(); }
 void BrokerServer::serve_once()
 {

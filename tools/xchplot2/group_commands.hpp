@@ -122,10 +122,10 @@ struct FarmOptionScope
 GroupOptions parse_group_options(int argc, char** argv, std::string_view command = {},
     std::optional<uint64_t> configured_delete_ahead = {});
 GroupOptions group_batch_options(BatchOptions const&, std::vector<std::string> const&);
-int run_group_command(std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started,
+int run_group_command(std::string_view program, std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started,
     std::optional<uint64_t> configured_delete_ahead);
 int run_compute_broker(int argc, char** argv);
-int run_compute_worker(int argc, char** argv);
+int run_compute_worker(int argc, char** argv, std::string_view program = "xchplot2");
 int run_compute_pool_command(int argc, char** argv);
 int run_compute_firewall(int argc, char** argv);
 void change_dashboard_plotting_pool(std::filesystem::path const&, std::string const&, bool,

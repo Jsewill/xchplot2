@@ -1424,6 +1424,27 @@ std::shared_ptr<void> lock_running_worker(PoolIdentity const& primary, bool wait
     auto lock = std::make_shared<PoolLock>(primary.directory, "worker-running.lock", wait);
     return lock->held ? lock : nullptr;
 }
+LocalWorkerListener::LocalWorkerListener(PoolIdentity const& member, Endpoint const& endpoint, std::string const& instance) :
+    path_(member.directory / "worker-endpoint")
+{
+    replace_private(path_, endpoint_text(endpoint) + ' ' + instance + '\n');
+}
+LocalWorkerListener::~LocalWorkerListener()
+{
+    // The worker still owns its lifetime lock. After a crash, the next worker
+    // replaces the record and observers reject the stale instance.
+    try { remove_file(path_); } catch (...) {}
+}
+std::optional<std::pair<Endpoint, std::string>> LocalWorkerListener::read(PoolIdentity const& member)
+{
+    auto const record = read_private(member.directory / "worker-endpoint", true);
+    if (record.empty()) return {};
+    std::istringstream input(record); std::string address, instance;
+    require(bool(input >> address >> instance) && (input >> std::ws).eof() &&
+        instance.size() == 64 && instance.find_first_not_of("0123456789abcdef") == instance.npos,
+        "invalid saved worker listener");
+    return std::pair{parse_endpoint(address), std::move(instance)};
+}
 static bool pending_start(std::string_view request)
 { return request.size() == 64 && request.find_first_not_of("0123456789abcdef") == request.npos; }
 ServiceStart::ServiceStart(fs::path const& directory, std::string const& service, Role role, bool legacy_broker) :
