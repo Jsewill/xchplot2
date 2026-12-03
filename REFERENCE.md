@@ -3243,9 +3243,15 @@ xchplot2 compute configure --interface enp3s0 --interface wg0
 xchplot2 compute configure --interface auto
 ```
 
-Discovery stays on the local link. Routed networks and VPNs can use a direct
-broker address. Run a dedicated broker on an enrolled machine, then configure
-plotting hosts and workers to use it:
+Discovery stays on the local link. If a worker cannot see the pool, use
+`xchplot2 compute join --broker HOST:PORT`. For a pool started by `fill`,
+select the pool in **Workers** and press Enter to see its current broker port.
+Use the plotting machine’s LAN address. On a point-to-point VPN or an interface
+without multicast support, also select the worker interface so it can receive
+plotting requests, for example `xchplot2 compute join --broker HOST:PORT --interface wg0`.
+
+To use a dedicated broker with a fixed address, run it on an enrolled
+machine and configure the participating machines.
 
 ```bash
 # Dedicated machine; default TCP port 18444:
