@@ -4145,7 +4145,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // guard that cries wolf gets switched off. A real regression — a new buffer,
     // a wider stage — is tens or hundreds of MB, nowhere near this.
     constexpr uint64_t kAssertSlackBytes = 16ULL << 20;
-    if ((scratch.check_vram || plot_runtime_options().check_vram.value_or(false)) && scratch.expected_peak_bytes
+    if ((scratch.check_vram || plot_runtime_options().check_vram) && scratch.expected_peak_bytes
         && stats.peak > scratch.expected_peak_bytes + kAssertSlackBytes) {
         PoolHighWater hw;
         bool const have_hw = s_pool_highwater(stats.pool, hw);

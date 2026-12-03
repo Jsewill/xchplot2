@@ -1744,9 +1744,8 @@ BatchResult run_batch_slice(PendingPlots entries,
     auto const strength = entries[0].strength;
     bool const testnet = entries[0].testnet;
     auto const& tuning = plot_runtime_options();
-    auto const assertion = tuning.check_vram;
-    VramWatchdog vram(device_id, assertion.value_or(false));
-    bool const check_vram = assertion.value_or(opts.check_vram_by_default && vram.available());
+    bool const check_vram = tuning.check_vram;
+    VramWatchdog vram(device_id, check_vram);
     auto const device = query_device_memory();
     if (!device.total_bytes) throw std::runtime_error("Cannot read the selected CUDA device's memory budget");
     auto const host = host_free_bytes_now();
@@ -2094,10 +2093,13 @@ BatchResult run_batch_slice(PendingPlots entries,
             "%s vram: peak %llu MiB of %llu MiB free (%s model %llu MiB, margin %llu MiB)\n",
             log_prefix.c_str(), (unsigned long long)(peak >> 20), (unsigned long long)(vram.baseline() >> 20),
             res.pipeline.c_str(), (unsigned long long)(model >> 20), (unsigned long long)(margin >> 20));
-        if (!check_vram && peak > declared)
-            std::fprintf(stderr, "%s vram: WARNING: sampled driver free-memory delta exceeds the GPU model "
-                "and margin; other GPU activity can affect this sample.\n", log_prefix.c_str());
-        if (check_vram && peak > declared)
+        auto const result = check_sampled_vram_peak(peak, declared, check_vram);
+        if (result == VramPeakResult::Warning)
+            std::fprintf(stderr, "%s vram: WARNING: driver free memory fell by %llu MiB, above the %llu MiB "
+                "allowance. Other applications can affect adapter-wide readings. Repeat on an idle GPU with "
+                "--check-vram on to check the allocation model.\n", log_prefix.c_str(),
+                (unsigned long long)(peak >> 20), (unsigned long long)(declared >> 20));
+        if (result == VramPeakResult::Failure)
             throw InsufficientVramError(log_prefix + " VRAM assertion failed: driver free-memory delta " +
                 std::to_string(peak >> 20) + " MiB exceeds the declared " + std::to_string(declared >> 20) + " MiB");
     }
@@ -2919,11 +2921,11 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     if (strategy == BatchStrategy::ShardPlot && device_ids.size() > 1) {
         auto const& tuning = plot_runtime_options();
         if (opts.has_max_host_ram || tuning.max_vram || tuning.vram_margin_specified ||
-            tuning.vram_margin != tuning.default_vram_margin || tuning.check_vram.value_or(false))
+            tuning.vram_margin != tuning.default_vram_margin || tuning.check_vram)
             throw std::invalid_argument("shard mode has no per-device memory model for --max-host-ram, "
                 "--max-vram, --vram-margin or --check-vram on; use --strategy work-queue for these controls");
     }
-    if (strategy == BatchStrategy::PipelinePlot && plot_runtime_options().check_vram.value_or(false))
+    if (strategy == BatchStrategy::PipelinePlot && plot_runtime_options().check_vram)
         throw std::invalid_argument("pipeline mode does not support --check-vram on; use --strategy work-queue "
             "for measured peak checks or --check-vram off for pipeline plotting");
 
@@ -2950,7 +2952,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
         auto budget = [&](int id, StreamingTier tier) {
             bind_current_device(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
-            if (plot_runtime_options().check_vram.value_or(false)) {
+            if (plot_runtime_options().check_vram) {
                 size_t free = 0, total = 0;
                 if (!dedicated_device_memory(id, free, total))
                     throw std::runtime_error("no dedicated-memory measurement for --check-vram on");

@@ -1173,12 +1173,6 @@ bool run_bench_pass(
         if (!keep_files && !finish_bench_file(file, false))
             throw std::runtime_error("cannot release benchmark output " + io::path_text(file.path));
     };
-    // A benchmark is exactly where a VRAM regression should be caught, so the
-    // watchdog's check is fatal here by default: if a tier's real peak exceeds
-    // what its model promised, the run fails instead of quietly publishing a
-    // throughput number for a configuration that will OOM on a smaller card.
-    run_opts.check_vram_by_default = pos2gpu::resolve_batch_strategy(opts) == pos2gpu::BatchStrategy::WorkQueue;
-
     pass.result = pos2gpu::run_batch(entries, run_opts);
     if (pass.result.plots_failed || pass.result.plots_written != static_cast<std::size_t>(count)) {
         if (pass.result.plots_failed || !pos2gpu::cancel_requested())

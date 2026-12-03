@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 
 namespace pos2gpu
@@ -19,7 +18,7 @@ struct PlotRuntimeOptions
     unsigned drain_slots = 0, spill_io_threads = 2;
     bool phase_timing = false, gpu_trace = false, allow_ram_temp = false;
     bool adaptive_cpu = false, host_guard = false, pipeline_peer_copy = false;
-    std::optional<bool> check_vram;
+    bool check_vram = false;
 };
 inline PlotRuntimeOptions& plot_runtime_options()
 {

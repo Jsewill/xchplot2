@@ -290,7 +290,6 @@ struct BatchOptions {
     // batch strategies (work-queue, shard-plot, pipeline-plot). The
     // CLI defaults this to isatty(stderr); `--progress`/`--no-progress`
     // force it either way.
-    bool check_vram_by_default = false; // Work-queue benchmarks check GPU workers.
     bool progress          = false;
 
     // Quiet (CLI: -q/--quiet): suppress info-level stderr lines —

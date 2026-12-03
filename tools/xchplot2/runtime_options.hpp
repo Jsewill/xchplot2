@@ -55,7 +55,7 @@ inline constexpr char plot_runtime_help[] =
     "  --phase-timing on|off     report detailed phase timings\n"
     "  --gpu-trace on|off        trace GPU allocations and kernel diagnostics\n";
 inline constexpr char batch_tuning_help[] =
-    "  --check-vram on|off       check measured VRAM for independent workers (on for work-queue bench)\n"
+    "  --check-vram on|off       fail if sampled dedicated GPU memory exceeds the model (default: warn)\n"
     "  --host-guard on|off       check pinned allocations with guard regions\n"
     "  --reserve-ram SIZE        reserve host RAM for other work\n"
     "  --pipeline-peer-copy on|off  use device memory for the two-GPU pipeline handoff\n"

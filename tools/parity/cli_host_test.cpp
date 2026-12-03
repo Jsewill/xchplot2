@@ -10,6 +10,7 @@
 #include "host/WindowsFile.hpp"
 #include "host/GroupPlotter.hpp"
 #include "host/PlotFileWriterParallel.hpp"
+#include "host/VramBudget.hpp"
 #include "pos2_keygen.h"
 #ifdef XCHPLOT2_GROUP_COMMANDS
 #include "../xchplot2/group_commands.hpp"
@@ -94,6 +95,7 @@ std::size_t write_limit = std::numeric_limits<std::size_t>::max();
 bool fail_remaining = false;
 bool throw_remaining = false;
 bool lose_gpu = false;
+bool sample_shared_gpu = false;
 class TestGpuUnavailable : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -161,6 +163,13 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
         ++result.plots_written;
         if (opts.on_plot_ready) opts.on_plot_ready(entry);
         worker.completion_seconds.push_back(worker.completion_seconds.size() + 1);
+    }
+    if (sample_shared_gpu) {
+        // The shared RTX 4090 finished the queue while board-wide usage rose
+        // 5,074 MiB, above the worker's 4,808 MiB allowance.
+        auto const peak = check_sampled_vram_peak(5074ULL << 20, 4808ULL << 20, plot_runtime_options().check_vram);
+        assert(peak != VramPeakResult::WithinBudget);
+        if (peak == VramPeakResult::Failure) throw std::runtime_error("VRAM assertion failed");
     }
     result.bytes_written = 9 * result.plots_written;
     result.total_wall_seconds = entries.size(); result.workers.push_back(worker);
@@ -542,9 +551,17 @@ int main(int argc, char** argv)
         bytes_report.find("627974652dff\"}") != std::string::npos);
 #endif
 
-    assert(last_options.check_vram_by_default && !pos2gpu::plot_runtime_options().check_vram.has_value());
-    assert(cli({"bench", "--check-vram", "off", "--config", config.string(), "--out", dir.string()}) == 0);
-    assert(pos2gpu::plot_runtime_options().check_vram == false);
+    sample_shared_gpu = true;
+    std::vector<std::string> shared_bench{"bench", "--config", config.string(), "--out", dir.string(),
+                                          "--warmup", "1", "-n", "10", "--json"};
+    auto const [shared_code, shared_report] = capture(shared_bench);
+    assert(shared_code == 0 && shared_report.find("\"plots_measured\":10") != std::string::npos);
+    shared_bench.insert(shared_bench.end(), {"--check-vram", "on"});
+    auto const [strict_code, strict_report] = capture(shared_bench);
+    assert(strict_code == 2 && strict_report.empty());
+    shared_bench.back() = "off";
+    assert(capture(shared_bench).first == 0);
+    sample_shared_gpu = false;
     for (auto const& fields : {"-1 2 0 0 gplot-v2", "19 2 0 0 gplot-v2", "30 2 0 0 gplot-v2",
                                "18 999 0 0 gplot-v2", "18 2 -1 0 raw-v2", "18 2 1 0 gplot-v2",
                                "18 2 65536 0 raw-v2", "18 2 0 256 gplot-v2", "18 2 0 0 nonsense",
