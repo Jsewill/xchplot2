@@ -133,6 +133,30 @@ to attach to an active local owner, even if the fill started with
 drive observations. Add `--live` to request bounded service and compute
 checks from status. `plan DIR --tui` lets you inspect the proposed layout.
 
+The **Instrument panel** opens by default and arranges readings across the
+terminal. **Farm explorer** provides a directory of views alongside the
+selected view when space permits. Both layouts support the plotting and worker
+dashboards and the interactive pool picker.
+
+Press `t` to open Appearance. Use Up and Down to choose Layout or Theme, then
+Left and Right to preview a choice. Enter applies it to the current session.
+Press `s` to save it as your user default, or Escape to discard unsaved changes.
+The same choices are available as `--tui-layout instrument|explorer` and
+`--tui-theme auto|mint|amber|light|terminal|mono`. The automatic theme uses
+mint for Instrument panel and amber for Farm explorer. Choose `light` for a
+light background, `terminal` to keep your terminal's colors, or `mono` for
+monochrome.
+
+```bash
+xchplot2 status /mnt/plots --tui --tui-layout explorer --tui-theme light
+xchplot2 compute join --tui --tui-theme terminal
+```
+
+You can set `tui-layout` and `tui-theme` in `[defaults]` or a command section
+such as `[fill]` or `[compute.join]` in your TOML config. Command-line values
+override the config, which overrides the preference saved with `s`. Add `--tui`
+when you want to open the dashboard.
+
 Operations opens first. It shows elapsed seconds per newly published member,
 members on disk, groups published, and recent deliveries. Its progress bar
 says **complete** for a fixed target or **of member limit** for a capacity fill
@@ -140,18 +164,31 @@ with a known ceiling. A fill with no known total shows the observed counts.
 Press Enter on a fill to see its forecast, observations, and full output path.
 On a worker, Operations shows current work, the resources offered, and recent
 activity. Press `2` there for the complete activity list. On a plotting host,
-press `2` for Resources, `3` for Workers, `4` for Decisions, `5` for
-the Farm ledger and `6` for Stages. Tab cycles through these views.
-Resources shows hardware readings and configured limits. Workers shows
-eligibility and deliveries. Decisions shows why a group is waiting, where
-it is being built, and its actual path after publication. Use the arrow
-keys to browse. Wide terminals show the selected entry's details alongside
-the list. Press Enter at any width to read the full text.
+press `1` for Operations, `2` for Resources, `3` for Workers, `4` for
+Plot activity or `5` for Farm. Tab cycles through these views. Resources
+shows hardware readings and configured limits. Workers shows eligibility
+and deliveries. Plot activity groups current stages under **In progress**,
+explains blocked work under **Waiting** and lists assignments and publications
+under **Recent activity**. Select an entry to see its reported timings,
+destination or published path. Use the arrow keys to browse. Wide terminals
+show the selected entry's details alongside the list. Press Enter at any
+width to open a snapshot of the selected row. It stays still while the job
+updates. Use Up/Down or Page Up/Page Down for long details. Esc or Enter
+returns you to the same item when it is still present.
 
-Farm shows observed, missing and planned groups and members for the selected
-destination. Its table labels counts from disk inspection or saved progress.
-A dash marks an unavailable count. Stages puts generation, transfer,
-assembly and publication above the newest events. On a worker, Activity
+In Farm, press `d` for **Destinations**. Select a drive to see its observed,
+missing and planned groups and members. The ledger labels counts from disk
+inspection or saved progress. Press `o` for **Farm observations**. With a
+harvester log connected, each source has its own 30-second window. **95%
+within** shows the time by which 95% of its recorded lookups finished.
+**Late** counts completions over their deadline. A dash means the reading
+is unavailable. A quiet log with no completions and a log with no recent
+data have distinct statuses. Enter shows the full source and storage scope,
+sample counts, timing and any gaps in log coverage. The plotting terminal can
+show 256 log sources. If an attached view runs out of room in its snapshot,
+it reports how many sources are outside the lookup table. Other sections show
+plotting I/O, reader readiness or calibration, and plan settings when available.
+A saved job shows its recorded status and settings. On a worker, Activity
 shows session totals and its event history.
 Press `/` to filter the current view by name or detail, then Enter
 to apply the filter. An empty filter shows all rows. Press `a` for the
@@ -1108,7 +1145,7 @@ destinations share physical disks. Shared storage bandwidth comes from
 concurrent observations across the drives involved. Missing observations
 can still give a lower bound. When both modes fit and the current schedule
 has gaps, automatic selection can use repeated comparable whole fills with
-the same worker allocation. The Decisions view shows the reason for an
+the same worker allocation. Plot activity shows the reason for an
 admission and the resources it holds. Use `--construction incremental`,
 `staged`, `merged` or `external` to select a specific method.
 A fresh `--construction external` job needs `--temp-dir PATH` or permission
@@ -2849,7 +2886,7 @@ an earlier build can still supply aggregate capacity during an upgrade.
 
 A participating owner can reuse recent timings for the same worker instance,
 physical receiving interface, resource request and output width. A fresh
-delivery on that route must confirm the cached interval. Decisions shows
+delivery on that route must confirm the cached interval. Plot activity shows
 the sample count and age when the estimate uses earlier deliveries.
 
 Private invitation files also support unattended enrollment. On the creator,

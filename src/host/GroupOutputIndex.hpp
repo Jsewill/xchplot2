@@ -4,6 +4,7 @@
 #pragma once
 #include "host/GroupEngine.hpp"
 #include "host/GroupFarmInventory.hpp"
+#include <charconv>
 #include <map>
 #include <tuple>
 
@@ -162,6 +163,12 @@ public:
             {
                 if (!read(source.handle.fd, {reinterpret_cast<uint8_t*>(&header), sizeof(header)}, 0) ||
                     header.magic != PlotGroupFile::MAGIC) return;
+                // An interrupted installation can leave its zero-member bootstrap
+                // under a random temporary name. It contains no completed work.
+                if (location == Entry::reserved && !header.group_size &&
+                    (header.version == incremental_bootstrap_version || header.version == 0xf2 || header.version == 0xf4) &&
+                    header.chunk_index_offset == sizeof(Header) + header.memo_length &&
+                    held.st_size == file_io::Offset(header.chunk_index_offset)) return;
                 memo.resize(header.memo_length);
                 complete_memo = read(source.handle.fd, memo, sizeof(header));
             }
@@ -313,9 +320,15 @@ public:
                 // These are private publication locators. A completed payload
                 // in one of them can still be awaiting its exclusive rename.
                 auto const temporary = [&](std::string_view prefix) {
-                    auto const tail = std::string_view(filename).substr(std::min(prefix.size(), filename.size()));
-                    return filename.starts_with(prefix) && tail.size() == 6 &&
-                        tail.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") == tail.npos;
+                    if (!filename.starts_with(prefix)) return false;
+                    auto const tail = std::string_view(filename).substr(prefix.size());
+                    if (tail.size() == 6 &&
+                        tail.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") == tail.npos) return true;
+                    // Windows uses the decimal value of a random uint64_t in this slot.
+                    if (tail.empty() || (tail.size() > 1 && tail.front() == '0')) return false;
+                    uint64_t nonce = 0;
+                    auto const [end, error] = std::from_chars(tail.data(), tail.data() + tail.size(), nonce);
+                    return error == std::errc{} && end == tail.data() + tail.size();
                 };
                 bool const stage = filename.starts_with(".xchplot2-stage-") && filename.ends_with(".building");
                 if (stage && farm::inventory_detail::legacy_inventory_entry(path)) return;

@@ -29,12 +29,25 @@
 
 #pragma once
 
+#include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace pos2gpu {
+
+inline std::filesystem::path user_config_directory()
+{
+#ifdef _WIN32
+    if (auto const* base = ::_wgetenv(L"APPDATA"); base && *base) return std::filesystem::path(base) / "xchplot2";
+#else
+    if (auto const* base = std::getenv("XDG_CONFIG_HOME"); base && *base) return std::filesystem::path(base) / "xchplot2";
+    if (auto const* home = std::getenv("HOME"); home && *home) return std::filesystem::path(home) / ".config/xchplot2";
+#endif
+    return {};
+}
 
 class ConfigFile {
 public:

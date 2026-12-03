@@ -59,7 +59,7 @@ void help(std::string_view command, bool all)
         "  Lend this machine to one pool until Ctrl-C. Use compute discover to list pools.\n"
         "  --background            lend now and at login through this user's worker service\n"
         "  --pool ID               select a pool by ID or unique prefix\n"
-        "  --tui                   show worker Operations in the foreground and choose a pool if needed\n"
+        "  --tui                   show worker Operations in the foreground and choose a pool if needed\n" << group_grow::dashboard_appearance_help <<
         "                          press q to close the view and keep lending\n"
         "  --invitation FILE       enroll using this private invitation (also accepted positionally)\n"
         "  --join-policy MODE      enrollment minimum: open (default), approve, code or invite\n"
@@ -257,7 +257,9 @@ void show_worker_progress(group_grow::WorkerProgress& previous, group_grow::Work
 struct WorkerDashboard
 {
     using Frame = group_grow::DashboardFrame;
-    group_grow::DashboardTerminal terminal{false};
+    explicit WorkerDashboard(group_grow::DashboardAppearanceOptions const& appearance) :
+        terminal(false, group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(appearance)) {}
+    group_grow::DashboardTerminal terminal;
     std::deque<Frame::Row> activity;
     std::string registration, route, gpu_recovery;
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
@@ -528,6 +530,7 @@ struct JoinOptions
     fs::path directory = pool::pool_directory(), invitation;
     std::string selector, name;
     bool background = false, tui = false;
+    group_grow::DashboardAppearanceOptions appearance;
     Settings settings, advanced;
     std::vector<std::string> brokers;
     ComputeOutputOptions output;
@@ -671,7 +674,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         for (auto const& broker : options.brokers) direct.parse("--broker", broker);
         prepare_worker(direct);
         std::optional<WorkerDashboard> dashboard;
-        if (options.tui && !options.output.quiet) dashboard.emplace();
+        if (options.tui && !options.output.quiet) dashboard.emplace(options.appearance);
         return offer_worker(std::move(direct), options.output, nullptr, nullptr, {}, dashboard ? &*dashboard : nullptr);
     }
     bool const broker_changed = !options.brokers.empty();
@@ -710,7 +713,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
     else if (!saved)
         member = pos2gpu::pair_compute_machine(options.directory, enrollment,
             options.name.empty() ? (primary ? primary->name : pool::machine_name()) : options.name,
-            "worker", options.selector, pick_pool);
+            "worker", options.selector, pick_pool, options.appearance);
     if (!options.invitation.empty() && !options.output.quiet) std::cout << "Delete the transferred invitation copies after joining.\n";
     if (!primary) primary = pool::load_pool(options.directory);
     require(bool(primary), "worker enrollment is unavailable");
@@ -818,7 +821,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         }
         if (!departed) command.reset();
         std::optional<WorkerDashboard> dashboard;
-        if (options.tui && !options.output.quiet) dashboard.emplace();
+        if (options.tui && !options.output.quiet) dashboard.emplace(options.appearance);
         for (;;)
         {
             if (!options.output.quiet) std::cout << "Lending to pool " << member.pool_id << " until Ctrl-C or compute leave.\n" << std::flush;
@@ -887,6 +890,7 @@ int pos2gpu::run_compute_worker(int argc, char** argv) try
         else if ((command == "join" || command == "leave") && key == "--pool")
         { validate_compute_pool_selector(value); options.selector = value; }
         else if (command != "join") throw std::invalid_argument("unknown compute " + std::string(command) + " option: " + key);
+        else if (group_grow::DashboardAppearanceOptions::accepts(key)) options.appearance.set(key, value);
         else if (key == "--invitation")
         {
             require(options.invitation.empty() && !value.empty(), "supply one invitation file");

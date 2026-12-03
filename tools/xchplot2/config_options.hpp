@@ -66,11 +66,14 @@ struct Rule {
 constexpr std::string_view batch = "plot batch", plots = "plot batch bench", farm = "plan fill",
     build_group = "plot batch plan fill grow", plot_resources = "plot batch bench plan fill grow",
     farm_control = "pause drain resume retire", status = "compute.status compute.pause compute.drain compute.resume",
+    dashboards = "plot batch plan fill grow status compute.join compute.plotting.add-pool compute.plotting.remove-pool compute.discover",
     public_commands = "plot batch bench test verify devices parity-check plan fill grow status pause drain resume retire compute";
 constexpr Rule rules[] = {
     {"verbose quiet", public_commands, Value::flag},
     {"progress", plot_resources, Value::flag},
     {"tui", "plot batch plan fill grow status compute.join compute.plotting compute.discover", Value::flag},
+    {"tui-layout", dashboards, Value::choice, "instrument explorer"},
+    {"tui-theme", dashboards, Value::choice, "auto mint amber light terminal mono"},
     {"json", "bench plan fill grow status pause drain resume retire compute.status compute.pause compute.drain compute.resume compute.discover compute.approve compute.deny", Value::flag},
     {"resume", "plot batch plan fill grow", Value::flag}, {"skip-existing continue-on-error host-bounce", batch, Value::flag},
     {"auto-spill cpu shard-plot pipeline-plot", plots, Value::flag},

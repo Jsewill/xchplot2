@@ -1,5 +1,6 @@
 #pragma once
 #include "host/ComputeIdentity.hpp"
+#include "host/ComputePoolChoice.hpp"
 #include "host/GroupOptions.hpp"
 #include <chrono>
 #include <memory>
@@ -50,6 +51,7 @@ public:
     std::vector<group_grow::pool::PoolIdentity> const& members() const;
     std::vector<group_grow::pool::PoolEnrollmentIssue> const& issues() const;
     bool browsing() const;
+    group_grow::pool::ComputeDiscovery const* cached_browser(group_grow::pool::PoolIdentity const&) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -121,6 +123,8 @@ public:
     void offer_local(group_grow::WorkerConfig);
     std::shared_ptr<group_grow::WorkerService> local_worker() const;
     std::vector<group_grow::pool::OwnerBrokerRoute> owner_brokers() const;
+    // Snapshot the job's enrolled sources and existing announcements without opening a route.
+    std::vector<group_grow::pool::JobPool> dashboard_pools() const;
     bool hosts_broker() const;
     std::unique_ptr<PoolPairings> pairing_authority() const;
     // Total partition, including service baseline, only while this session

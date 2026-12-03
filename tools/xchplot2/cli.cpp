@@ -69,6 +69,15 @@ extern char** environ;
 
 namespace {
 
+bool read_dashboard_option(group_grow::DashboardAppearanceOptions& options, int& index, int argc, char** argv)
+{
+    try {
+        if (index + 1 >= argc) throw std::invalid_argument(std::string(argv[index]) + " requires a value");
+        options.set(argv[index], argv[index + 1]); ++index;
+        return true;
+    } catch (std::invalid_argument const& error) { std::cerr << "Error: " << error.what() << '\n'; return false; }
+}
+
 bool read_runtime_option(int& index, int argc, char** argv)
 {
     try {
@@ -409,7 +418,8 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
     out << "  -v, --verbose       show diagnostics and detailed measurements\n"
         "  -q, --quiet         suppress informational output; keep results and errors\n";
     if (command == "plot" || command == "batch")
-        out << "  --tui                     open the live plotting dashboard\n";
+        out << "  --tui                     open the live plotting dashboard\n"
+            << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help;
     if (command == "plot" || command == "batch" || command == "bench")
         out << "  --progress / --no-progress  override automatic terminal progress\n";
     out << "  --config FILE       load command settings\nUse " << prog << ' ' << command
@@ -1410,15 +1420,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     if (private_worker || help_at(1) || help_at(first_option)) {
         config_path.clear();
     } else if (config_path.empty()) {
-        std::filesystem::path base;
-#ifdef _WIN32
-        if (auto const* data = std::getenv("APPDATA"); data && *data) base = data;
-#else
-        if (auto const* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) base = xdg;
-        else if (auto const* home = std::getenv("HOME"); home && *home) base = std::filesystem::path(home) / ".config";
-#endif
+        auto const base = pos2gpu::user_config_directory();
         if (!base.empty()) {
-            auto const path = base / "xchplot2" / "config.toml";
+            auto const path = base / "config.toml";
             std::error_code error;
             auto const status = std::filesystem::symlink_status(path, error);
             if (error && error != std::errc::no_such_file_or_directory) {
@@ -1528,6 +1532,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         for (auto const& section : sections) {
             for (auto const& argument : configured[section]) {
                 if (pool_command && section != selector_section && pool_selector(argument)) continue;
+                if (group_grow::DashboardAppearanceOptions::accepts(argument.flag) &&
+                    !pos2gpu::config_detail::has_word(pos2gpu::config_detail::dashboards, sections.back())) continue;
                 if (pos2gpu::replot_delete_ahead_option(argument.flag)) {
                     // A configured cap also protects existing jobs reached through a plan file or a destination.
                     if (farm_scope && (expanded[1] == "plan" || expanded[1] == "fill") &&
@@ -2131,6 +2137,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 manifest = a; continue;
             }
             if (a == "--tui" || a == "--no-tui") opts.tui = a == "--tui";
+            else if (group_grow::DashboardAppearanceOptions::accepts(a)) {
+                if (!read_dashboard_option(opts.appearance, i, argc, argv)) return 1;
+            }
             else if (group_value_option(a)) {
                 if (i + 1 == argc) { std::cerr << "Error: " << a << " requires a value\n"; return 1; }
                 if (a == "--compute") compute_mode = argv[i + 1];
@@ -2470,6 +2479,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         bool plot_use_all_cpu_nodes = false; // --devices cpu / all
         bool plot_shard_plot      = false;
         bool plot_tui = false;
+        group_grow::DashboardAppearanceOptions plot_appearance;
         int  plot_progress_tri    = -1;  // -1 auto (TTY), 0 off, 1 on
         bool plot_quiet           = false;
         bool plot_pipeline_plot   = false;
@@ -2528,6 +2538,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if  (a == "-q" || a == "--quiet")      plot_quiet = true;
             else if  (a == "--no-quiet")                plot_quiet = false;
             else if  (a == "--tui" || a == "--no-tui")  plot_tui = a == "--tui";
+            else if (group_grow::DashboardAppearanceOptions::accepts(a)) {
+                if (!read_dashboard_option(plot_appearance, i, argc, argv)) return 1;
+            }
             else if  (a == "--progress")                plot_progress_tri = 1;
             else if  (a == "--no-progress")             plot_progress_tri = 0;
             else if  (a == "--skip-existing"
@@ -2760,6 +2773,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             opts.quiet             = plot_quiet;
             if (plot_tui && plot_progress_tri == 0) throw std::invalid_argument("choose --tui or --no-progress");
             opts.tui = plot_tui;
+            opts.appearance = plot_appearance;
             opts.progress          = plot_tui || resolve_progress(plot_progress_tri, plot_quiet);
 
             namespace io = group_grow::file_io;
@@ -2967,7 +2981,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #ifdef XCHPLOT2_GROUP_COMMANDS
             pos2gpu::locate_saved_plot_outputs(entries, opts);
 #endif
-            if (opts.tui) opts.dashboard = std::make_shared<group_grow::DashboardTerminal>(false);
+            if (opts.tui) opts.dashboard = std::make_shared<group_grow::DashboardTerminal>(false,
+                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance));
             std::mutex output_mutex;
             opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
                 auto path = io::path_text(io::native_path(entry.out_dir) / io::native_path(entry.out_name));
@@ -3070,6 +3085,8 @@ _xchplot2() {
         --tier)            COMPREPLY=( $(compgen -W "${tiers}" -- "$cur") ); return 0 ;;
         -d|--devices)      COMPREPLY=( $(compgen -W "${devices_tokens}" -- "$cur") ); return 0 ;;
         --compute|--replot-delete-ahead) COMPREPLY=( $(compgen -W "auto off" -- "$cur") ); return 0 ;;
+        --tui-layout) COMPREPLY=( $(compgen -W "instrument explorer" -- "$cur") ); return 0 ;;
+        --tui-theme) COMPREPLY=( $(compgen -W "auto mint amber light terminal mono" -- "$cur") ); return 0 ;;
         --compute-output) COMPREPLY=( $(compgen -W "auto packed encoded" -- "$cur") ); return 0 ;;
         --compute-writers) COMPREPLY=( $(compgen -W "auto" -- "$cur") ); return 0 ;;
         --compute-local|--discovery|--pairing|--io-overlap|--cache-release) COMPREPLY=( $(compgen -W "on off" -- "$cur") ); return 0 ;;
@@ -3115,7 +3132,7 @@ _xchplot2() {
         return 0
     fi
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "-v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "-v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --tui-layout --tui-theme --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
         return 0
     fi
     if [[ "${COMP_WORDS[1]}" == plan || "${COMP_WORDS[1]}" == fill || "${COMP_WORDS[1]}" == status || "${COMP_WORDS[1]}" == pause || "${COMP_WORDS[1]}" == drain || "${COMP_WORDS[1]}" == resume || "${COMP_WORDS[1]}" == retire ]]; then
@@ -3234,6 +3251,7 @@ _xchplot2() {
         '--replot-proof-first-groups[Proof-check the first N groups with the sampled policy]:count:' \
         '--replot-proof-every-groups[Proof-check every Nth group across destinations with the sampled policy; 0 disables]:count:' \
         '--status[Inspect saved farm progress]' \
+        '--tui-layout[Dashboard layout]:layout:(instrument explorer)' '--tui-theme[Dashboard colors]:theme:(auto mint amber light terminal mono)' \
         '--tui[Open interactive dashboard]' '--no-tui[Use ordinary output]' '--watch[Refresh status until interrupted]' '--no-watch[Print status once]' \
         '--inspect[Scan outputs and check recovery checkpoints]' '--no-inspect[Read saved status]' \
         '--live[Query shared compute and migration service readiness]' '--no-live[Use saved status only]' \
@@ -3424,6 +3442,8 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_su
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l role -r -a 'broker worker both' -d 'Inbound listener roles'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from setup join worker status pause drain resume' -l pool -r -d 'Select a pool by ID or unique prefix'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from discover' -l json -d 'Print the pool list as JSON'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l tui -d 'Choose a compute pool interactively'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from join discover add-pool remove-pool' -l no-tui -d 'Disable the pool picker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from broker' -l pairing -r -a 'on off' -d 'Accept broker pairing requests'
@@ -3583,6 +3603,8 @@ complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l tier      -x
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch plan fill grow join' -l tier -x -a pool -d 'Grouped GPU pool'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s d -l devices -x -a 'all gpu cpu 0 1 2 3' -d 'Device selector'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l manifest  -r -d 'Saved job'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui -d 'Open the terminal dashboard'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l no-tui -d 'Use ordinary output'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l progress  -d 'Force aggregate progress line on'

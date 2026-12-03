@@ -2799,6 +2799,17 @@ std::vector<uint8_t> native_checkpoint(std::vector<uint8_t> const& record, bool 
 }
 void native_identity_recovery(fs::path const& root, Members input, ExternalConfig const& ext, std::vector<uint8_t> const& reference)
 {
+    // A fresh writer with no group identity does not own a pre-existing
+    // empty destination, even when both the name and file type are valid.
+    auto const occupied = root / "unidentified-existing.gplot";
+    { std::ofstream out(occupied, std::ios::binary); require(bool(out), "cannot create occupied destination fixture"); }
+    file_io::Stat before{}, after{};
+    require(!file_io::inspect_link(occupied, &before), "cannot inspect occupied destination fixture");
+    bool refused = false;
+    try { ExternalEngine attempted(occupied.string(), config(), ext, false); }
+    catch (std::exception const&) { refused = true; }
+    require(refused && !file_io::inspect_link(occupied, &after) && file_io::same_file(before, after) && !after.st_size,
+        "fresh external writer disturbed an occupied destination without a group identity");
     auto replace = [](fs::path const& path, std::vector<uint8_t> const& bytes)
     { std::ofstream out(path, std::ios::binary | std::ios::trunc); out.write(reinterpret_cast<char const*>(bytes.data()), bytes.size()); require(bool(out), "native checkpoint fixture write failed"); };
     for (bool legacy : {false, true}) for (bool changed : {false, true})

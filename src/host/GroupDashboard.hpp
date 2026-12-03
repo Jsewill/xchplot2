@@ -1,9 +1,13 @@
 #pragma once
 #include "host/GroupFillForecast.hpp"
+#include "host/GroupFarmService.hpp"
 #include "host/ComputePoolChoice.hpp"
+#include "host/DashboardPreferences.hpp"
+#include "host/GroupDashboardStyle.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -37,9 +41,12 @@ namespace group_grow
 {
 struct DashboardFrame
 {
+    enum class Section : uint8_t
+    { general, pools, workers, local, waiting, active, choices, published, lookups, farm_io, farm_reader, farm_plan, farm_status };
     struct Row
     {
         std::string value, detail;
+        Section section = Section::general;
     };
     enum View : size_t
     {
@@ -58,6 +65,35 @@ struct DashboardFrame
         enrolled
     };
     enum class Role : uint8_t { general, fill, worker };
+    enum class ResourceKind : uint8_t { process_cpu, host_ram, disk_write, network_receive, gpu_activity };
+    static constexpr size_t resource_samples = 30, resource_devices = 4;
+    struct ResourceSample
+    {
+        uint64_t at_ms; // Monotonic time since the owner's first observation.
+        std::optional<double> value;
+        bool operator==(ResourceSample const&) const = default;
+    };
+    struct ResourceSeries
+    {
+        ResourceKind kind;
+        std::string target; // Matches the resource row, including its device or interface.
+        std::optional<double> scale; // Cores, available bytes, bytes/second, or percent, as for value.
+        std::vector<ResourceSample> samples;
+        bool operator==(ResourceSeries const&) const = default;
+    };
+    std::vector<ResourceSeries> resource_history;
+    struct FarmObservation
+    {
+        std::string source, scope;
+        FarmingServiceWindow window;
+        std::optional<uint64_t> deadline_ns;
+        std::optional<size_t> fallback_row; // Index in rows[farm], when that text row is present.
+    };
+    static constexpr size_t farm_source_limit = 256; // Same owner-side bound as the Farm text view.
+    std::vector<FarmObservation> farm_observations;
+    size_t omitted_farm_observations = 0;
+    using Pool = pool::JobPool;
+    std::vector<Pool> job_pools;
     struct Panel
     {
         std::string heading;
@@ -88,9 +124,9 @@ struct DashboardFrame
     }
     std::array<std::vector<Row>, count> rows;
     std::array<size_t, count> omitted{};
-    void add(View tab, std::string value, std::string detail = {})
+    void add(View tab, std::string value, std::string detail = {}, Section section = Section::general)
     {
-        if (rows[tab].size() < 256) rows[tab].push_back({std::move(value), std::move(detail)});
+        if (rows[tab].size() < 256) rows[tab].push_back({std::move(value), std::move(detail), section});
         else ++omitted[tab];
     }
 };
@@ -101,6 +137,55 @@ inline std::string dashboard_number(double value, unsigned precision = 2)
     out.imbue(std::locale::classic());
     out << std::fixed << std::setprecision(int(precision)) << value;
     return out.str();
+}
+
+inline std::string dashboard_farm_time(uint64_t ns)
+{
+    if (ns == 0) return "0 ms";
+    if (ns < 1'000'000) return "<1 ms";
+    if (ns < 1'000'000'000) return dashboard_number(double(ns) / 1e6, ns < 10'000'000 && ns % 1'000'000 ? 1 : 0) + " ms";
+    return dashboard_number(double(ns) / 1e9, ns % 1'000'000'000 ? 2 : 0) + " s";
+}
+
+inline std::string_view dashboard_farm_status(FarmingServiceWindow const& w)
+{
+    if (w.missed_deadline) return "Over deadline";
+    if (w.lookup_pressure.value_or(false)) return "Slow lookups";
+    if (w.incomplete) return "Partial log";
+    if (w.completions) return w.deadline_known ? "Within deadline" : "Timing observed";
+    return w.log_observed ? "No completions" : "No recent data";
+}
+
+inline bool dashboard_farm_attention(FarmingServiceWindow const& w)
+{
+    return w.missed_deadline || w.lookup_pressure.value_or(false) || w.incomplete;
+}
+
+inline std::string dashboard_farm_late(FarmingServiceWindow const& w)
+{
+    if (!w.completions || (!w.deadline_known && !w.missed_deadline)) return "-";
+    return (w.deadline_known ? "" : ">=") + std::to_string(w.missed_deadline);
+}
+
+inline std::string dashboard_farm_summary(std::span<DashboardFrame::FarmObservation const> sources)
+{
+    unsigned overdue = 0, slow = 0, measured = 0, gaps = 0, unavailable = 0;
+    for (auto const& source : sources)
+    {
+        auto const& w = source.window;
+        overdue += w.missed_deadline != 0;
+        slow += w.lookup_pressure.value_or(false);
+        measured += w.completions != 0;
+        gaps += w.incomplete;
+        unavailable += !w.completions && !w.log_observed && !w.incomplete;
+    }
+    auto count = [](unsigned n) { return std::to_string(n) + (n == 1 ? " source" : " sources"); };
+    auto result = overdue ? count(overdue) + " over deadline" : slow ? count(slow) + " with slow lookups" :
+        measured ? count(measured) + " reported lookups" : unavailable == sources.size() ?
+        std::string("No recent harvester data") : std::string("No lookup completions recorded");
+    if (gaps) result += " / " + std::to_string(gaps) + (gaps == 1 ? " partial log" : " partial logs");
+    if (unavailable && unavailable < sources.size()) result += " / " + std::to_string(unavailable) + " without data";
+    return result;
 }
 
 inline std::string dashboard_group_prefix(std::optional<uint64_t> ordinal)
@@ -128,6 +213,72 @@ inline std::string dashboard_bytes(uint64_t bytes)
         std::to_string(bytes / scale);
     return value + " " + units[unit];
 }
+
+inline std::string dashboard_reading(DashboardFrame::ResourceKind kind, double value)
+{
+    using enum DashboardFrame::ResourceKind;
+    switch (kind)
+    {
+        case process_cpu: return dashboard_number(value, 1) + " cores";
+        case host_ram: return dashboard_number(value / (1ULL << 30), 1) + " GiB";
+        case disk_write: return dashboard_number(value / (1ULL << 20), 1) + " MiB/s";
+        case network_receive: return dashboard_number(value * 8 / 1e9, 2) + " Gb/s";
+        case gpu_activity: return dashboard_number(value, 0) + "%";
+    }
+    return {};
+}
+
+struct DashboardGraph
+{
+    double ceiling = 0;
+    std::vector<std::string> rows;
+    DashboardGraph(DashboardFrame::ResourceSeries const& series, unsigned width, unsigned height, uint64_t from, uint64_t to) :
+        ceiling(series.scale.value_or(0)), rows(height, std::string(width, ' '))
+    {
+        if (!width || !height || to < from) return;
+        auto const& points = series.samples;
+        for (auto const& p : points) if (p.value) ceiling = std::max(ceiling, *p.value);
+        std::array<uint64_t, DashboardFrame::resource_samples> intervals;
+        size_t count = 0;
+        for (size_t i = 1; i < points.size() && count < intervals.size(); ++i)
+            if (points[i].at_ms > points[i - 1].at_ms) intervals[count++] = points[i].at_ms - points[i - 1].at_ms;
+        uint64_t max_gap = 2000;
+        if (count >= 3)
+        {
+            auto median = intervals.begin() + (count - 1) / 2;
+            std::nth_element(intervals.begin(), median, intervals.begin() + count);
+            max_gap = 2 * std::min(*median, UINT64_MAX / 2);
+        }
+        auto column = [&](uint64_t time) {
+            if (from == to) return width - 1;
+            return unsigned(std::lround(double(std::clamp(time, from, to) - from) / double(to - from) * (width - 1)));
+        };
+        auto draw = [&](unsigned x, double value) {
+            unsigned units = ceiling > 0 ? unsigned(std::lround(std::clamp(value / ceiling, 0., 1.) * height * 8)) : 0;
+            for (unsigned y = height; y > 0; --y)
+            {
+                auto block = std::min(units, 8u);
+                rows[y - 1][x] = block ? char('0' + block) : y == height ? '_' : ' ';
+                units -= block;
+            }
+        };
+        for (size_t i = 0; i < points.size(); ++i)
+        {
+            auto const& p = points[i];
+            if (!p.value || p.at_ms < from || p.at_ms > to) continue;
+            auto x = column(p.at_ms);
+            // Connect adjacent observations at the series' measured cadence. Leave missing intervals blank.
+            if (i && points[i - 1].value && points[i - 1].at_ms >= from && p.at_ms >= points[i - 1].at_ms &&
+                p.at_ms - points[i - 1].at_ms <= max_gap)
+            {
+                auto previous = column(points[i - 1].at_ms);
+                for (auto j = previous + 1; j < x; ++j)
+                    draw(j, *points[i - 1].value + (*p.value - *points[i - 1].value) * (j - previous) / (x - previous));
+            }
+            draw(x, *p.value);
+        }
+    }
+};
 
 class DashboardJob
 {
@@ -166,7 +317,13 @@ class DashboardJob
         events_.push_back({Clock::now(), std::move(action), std::move(detail)});
     }
     std::deque<Delivery> deliveries_;
-    std::deque<DashboardFrame::Row> decisions_;
+    struct Decision : DashboardFrame::Row
+    {
+        Clock::time_point at = Clock::now();
+        Decision(std::string value, std::string detail, DashboardFrame::Section section) :
+            Row{std::move(value), std::move(detail), section} {}
+    };
+    std::deque<Decision> decisions_;
     std::vector<DashboardFrame::Row> roster_;
     std::vector<DashboardFrame::Row> admission_rows_;
     DashboardFrame::Row pool_wait_;
@@ -471,7 +628,7 @@ class DashboardJob
             ++decision_count_;
             std::string detail = dashboard_group_prefix(it->second.ordinal) + dashboard_number(actual) + " s from grant to publication";
             if (it->second.expected > 0) detail += "   forecast " + dashboard_number(it->second.expected) + " s";
-            decisions_.push_back({"Published", detail + "   " + published_path});
+            decisions_.push_back({"Published", detail + "   " + published_path, DashboardFrame::Section::published});
         }
         grants_.erase(it);
     }
@@ -579,7 +736,7 @@ class DashboardJob
         {
             ++decision_count_;
             if (decisions_.size() == 32) decisions_.pop_front();
-            decisions_.push_back({"Worker availability", change + "   Existing grants finish. The owner re-evaluates remaining work."});
+            decisions_.push_back({"Worker availability", change + "   Existing grants finish. The owner re-evaluates remaining work.", DashboardFrame::Section::choices});
         }
         return change;
     }
@@ -603,7 +760,7 @@ class DashboardJob
         if (!decisions_.empty() && decisions_.back().value == chosen && decisions_.back().detail == why) return;
         ++decision_count_;
         if (decisions_.size() == 32) decisions_.pop_front();
-        decisions_.push_back({std::move(chosen), std::move(why)});
+        decisions_.push_back({std::move(chosen), std::move(why), DashboardFrame::Section::choices});
     }
     void fill(DashboardFrame& frame, bool shared, uint64_t target = 0, bool exact_target = false,
               std::span<DashboardFrame::Row const> phase_readings = {}) const
@@ -678,9 +835,19 @@ class DashboardJob
             std::to_string(fresh_) + " new members   " + std::to_string(durable - fresh_) + " inherited");
         for (auto const& row : phase_readings) frame.add(DashboardFrame::stages, row.value, row.detail);
         frame.activity_start = frame.rows[DashboardFrame::stages].size();
-        for (auto it = events_.rbegin(); it != events_.rend(); ++it)
-            frame.add(DashboardFrame::stages, it->action, dashboard_number(std::chrono::duration<double>(it->at - started_).count(), 1) +
-                " s from start   " + it->detail);
+        auto event_it = events_.rbegin();
+        auto decision_it = decisions_.rbegin();
+        while (event_it != events_.rend() || decision_it != decisions_.rend())
+        {
+            bool const scheduling = decision_it != decisions_.rend() && (event_it == events_.rend() || decision_it->at >= event_it->at);
+            auto const at = scheduling ? decision_it->at : event_it->at;
+            frame.add(DashboardFrame::stages, scheduling ? decision_it->value : event_it->action,
+                dashboard_clock(uint64_t(std::chrono::duration_cast<std::chrono::seconds>(at - started_).count())) +
+                " from start   " + (scheduling ? decision_it->detail : event_it->detail),
+                scheduling ? decision_it->section : DashboardFrame::Section::general);
+            if (scheduling) ++decision_it;
+            else ++event_it;
+        }
         if (frame.state.empty()) frame.state = !grants_.empty() ? "Constructing" :
             !waiting_.empty() ? "Waiting for admission" : "Observing";
         frame.summary = std::to_string(fresh_) + " new durable members   " +
@@ -707,31 +874,32 @@ class DashboardJob
             auto const& [target, wait] =
                 *std::min_element(waiting_.begin(), waiting_.end(),
                                   [](auto const& a, auto const& b) { return a.second.since < b.second.since; });
-            std::string detail = wait.resource + "   ";
-            auto const held = grants_.find(wait.holder);
-            if (held != grants_.end())
-                detail += release(held->second) + "   Held by " + held->first;
-            else
-                detail += "Holder and release time unmeasured";
-            detail += "   Waiting assignment   " + target;
+            auto describe_wait = [&](AdmissionWait const& entry) {
+                std::string detail = "Waiting for " + entry.resource + ". ";
+                if (auto held = grants_.find(entry.holder); held != grants_.end())
+                    detail += "In use by " + held->first + ". " + release(held->second) + ". ";
+                detail += "The scheduler checks again automatically.";
+                return detail;
+            };
             frame.add(DashboardFrame::overview,
-                      "Oldest waiting admission   " + wait.resource + "   " +
+                      "Longest wait   " + wait.resource + "   " +
                           dashboard_number(std::chrono::duration<double>(now - wait.since).count(), 1) + " s",
-                      detail);
-            frame.add(DashboardFrame::decisions, "Waiting for admission", detail);
+                      target + "   " + describe_wait(wait));
+            frame.add(DashboardFrame::decisions, target, describe_wait(wait), DashboardFrame::Section::waiting);
+            for (auto const& [other, entry] : waiting_)
+                if (other != target) frame.add(DashboardFrame::decisions, other, describe_wait(entry), DashboardFrame::Section::waiting);
         }
         size_t shown_grants = 0;
         for (auto const& [target, grant] : grants_)
         {
             if (shown_grants++ == 32)
             {
-                frame.add(DashboardFrame::decisions, std::to_string(grants_.size() - 32) + " more active grants");
+                frame.add(DashboardFrame::decisions, std::to_string(grants_.size() - 32) + " more active grants", {}, DashboardFrame::Section::active);
                 break;
             }
-            frame.add(DashboardFrame::decisions, "Active grant",
-                      dashboard_group_prefix(grant.ordinal) + grant.description + "   held " +
-                          dashboard_number(std::chrono::duration<double>(now - grant.since).count(), 1) + " s. " +
-                          release(grant) + "   " + target);
+            frame.add(DashboardFrame::decisions, target, grant.description + "   active for " +
+                dashboard_number(std::chrono::duration<double>(now - grant.since).count(), 1) + " s. " +
+                release(grant), DashboardFrame::Section::active);
         }
         if (fill_forecast_)
         {
@@ -787,33 +955,34 @@ class DashboardJob
         if (target) frame.add(DashboardFrame::overview, "Target  " + std::to_string(target) + " members");
         if (shared)
             frame.add(DashboardFrame::workers, "Pool capacity",
-                      roster_state_.empty() ? "Waiting for a broker capacity observation" : roster_state_);
+                      roster_state_.empty() ? "Waiting for a broker capacity observation" : roster_state_, DashboardFrame::Section::pools);
         else
-            frame.add(DashboardFrame::workers, "Local plotting", "This job is using local resources");
+            frame.add(DashboardFrame::workers, "Local plotting", "This job is using local resources", DashboardFrame::Section::local);
         if (shared)
         {
             if (!pool_wait_.value.empty())
             {
                 frame.add(DashboardFrame::overview, pool_wait_.value, pool_wait_.detail);
-                frame.add(DashboardFrame::workers, pool_wait_.value, pool_wait_.detail);
+                frame.add(DashboardFrame::workers, pool_wait_.value, pool_wait_.detail, DashboardFrame::Section::workers);
             }
             for (auto const& row : admission_rows_)
-                frame.add(DashboardFrame::workers, row.value, row.detail);
+                frame.add(DashboardFrame::workers, row.value, row.detail, DashboardFrame::Section::workers);
         }
         for (auto const& [device, status] : local_gpu_status_)
             frame.add(DashboardFrame::workers, "Local " + device,
-                      status.value + (status.detail.empty() ? "" : "   " + status.detail));
+                      status.value + (status.detail.empty() ? "" : "   " + status.detail), DashboardFrame::Section::local);
         auto delivered = [&](Delivery const& d, std::string const& name) {
             if (d.failures)
                 frame.add(DashboardFrame::workers, name, std::to_string(d.failures) +
-                    (d.failures == 1 ? " failed assignment   " : " failed assignments   ") + d.last_failure);
+                    (d.failures == 1 ? " failed assignment   " : " failed assignments   ") + d.last_failure,
+                    d.local_device.empty() ? DashboardFrame::Section::workers : DashboardFrame::Section::local);
             if (!d.members) return;
             auto const delivery = std::to_string(d.members) + " delivered   last " + dashboard_number(d.last_seconds) +
                 " s for " + std::to_string(d.last_units) + (d.last_units == 1 ? " member" : " members");
             if (!d.local_device.empty())
             {
                 frame.add(DashboardFrame::workers, "Local " + d.local_device,
-                          delivery + ". Owner elapsed includes admission and in-process delivery.");
+                          delivery + ". Owner elapsed includes admission and in-process delivery.", DashboardFrame::Section::local);
                 return;
             }
             frame.add(DashboardFrame::workers, name, delivery + " / " +
@@ -822,12 +991,12 @@ class DashboardJob
                           dashboard_number(double(d.send_ns) / 1e9) + " s, receiver " +
                           dashboard_number(double(d.receiver_ns) / 1e9) + " s (may overlap)." +
                           (d.ingress ? " Owner interface index " + std::to_string(d.ingress) + "." : "") +
-                          " Total validated " + dashboard_number(double(d.bytes) / (1u << 20), 1) + " MiB.");
+                          " Total validated " + dashboard_number(double(d.bytes) / (1u << 20), 1) + " MiB.", DashboardFrame::Section::workers);
         };
         for (size_t i = 0; i < previous_routes_.size(); ++i)
         {
             auto const& r = previous_routes_[i];
-            frame.add(DashboardFrame::workers, roster_[i].value, roster_[i].detail);
+            frame.add(DashboardFrame::workers, roster_[i].value, roster_[i].detail, DashboardFrame::Section::workers);
             auto const d = std::find_if(deliveries_.begin(), deliveries_.end(), [&](auto const& entry) {
                 return entry.local_device.empty() && entry.worker == r.id && entry.instance == r.instance;
             });
@@ -837,16 +1006,15 @@ class DashboardJob
             if (!d.local_device.empty() || std::none_of(previous_routes_.begin(), previous_routes_.end(),
                              [&](auto const& r) { return r.id == d.worker && r.instance == d.instance; }))
                 delivered(d, d.worker);
-        if (shared) frame.add(DashboardFrame::workers, "Worker setup", "Press a for worker setup");
         if (decisions_.empty() && waiting_.empty() && grants_.empty())
             frame.add(DashboardFrame::decisions, "Construction", "Waiting for a construction decision");
         for (auto it = decisions_.rbegin(); it != decisions_.rend(); ++it)
-            frame.add(DashboardFrame::decisions, it->value, it->detail);
+            frame.add(DashboardFrame::decisions, it->value, it->detail, it->section);
         if (decision_count_ > decisions_.size())
             frame.add(DashboardFrame::decisions,
                       std::to_string(decision_count_ - decisions_.size()) + " earlier decisions outside this window");
         if (!decisions_.empty())
-            frame.add(DashboardFrame::overview, "Latest decision  " + decisions_.back().value,
+            frame.add(DashboardFrame::overview, "Latest update  " + decisions_.back().value,
                       decisions_.back().detail);
     }
 
@@ -876,12 +1044,21 @@ class DashboardTerminal
   public:
     enum class PoolPicker { Dashboard, List, Lend, Plot, Remove };
   private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     bool enabled_ = false, input_ = false, screen_ = false, stdout_on_screen_ = false, help_ = false, adding_ = false, details_ = false,
          filtering_ = false;
-    enum class ColorDepth { plain, basic, indexed, rgb };
+    using ColorDepth = dashboard_style::Depth;
     ColorDepth colors_ = ColorDepth::basic;
+    DashboardAppearance appearance_;
+    std::optional<DashboardAppearance> appearance_before_;
+    std::optional<DashboardTheme> painted_theme_;
+    dashboard_style::Ink ink_;
+    bool theme_field_ = false;
+    std::string appearance_notice_;
     bool worker_view_ = false;
+    bool farm_observations_ = false, farm_page_chosen_ = false;
+    size_t other_farm_row_ = 0;
+    std::string other_farm_filter_;
     std::vector<std::string> last_lines_;
     std::string last_path_;
     std::array<std::string, DashboardFrame::count> filters_;
@@ -889,10 +1066,115 @@ class DashboardTerminal
     struct RowDetails
     {
         DashboardFrame::Row text;
-        std::optional<std::string> drive_state;
+        std::string_view title, field;
         size_t tab, row, count;
+        bool event;
+        std::optional<DashboardFrame::Ledger> drive;
+        std::optional<DashboardFrame::ResourceSeries> history;
+        std::optional<DashboardFrame::Pool> pool;
+        std::optional<DashboardFrame::FarmObservation> observation;
     };
     std::optional<RowDetails> selected_details_;
+    bool return_to_detail_row_ = false, selection_missing_ = false;
+    size_t detail_page_ = 1;
+    static std::string_view destination_action(DashboardFrame::Ledger const& drive)
+    {
+        if (drive.state == "unavailable" || drive.state == "offline")
+            return "Check that the original drive is mounted and readable at this path.";
+        if (drive.inspected && drive.missing_files.value_or(0))
+            return "Fill can rebuild these groups from the saved job. To restore the originals, pause this destination, restore the files after its writer stops, then resume it.";
+        return {};
+    }
+    static std::vector<DashboardFrame::Row> detail_fields(RowDetails const& opened)
+    {
+        std::vector<DashboardFrame::Row> fields;
+        auto add = [&](std::string label, std::string value) { fields.push_back({std::move(label), std::move(value)}); };
+        auto group = [&](std::string label) { add(std::move(label), {}); };
+        if (opened.drive)
+        {
+            auto const& drive = *opened.drive;
+            auto counts = [](std::optional<uint64_t> files, std::optional<uint64_t> members) {
+                if (!files && !members) return std::string("Unobserved");
+                auto number = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : std::string("Unknown"); };
+                return number(files) + (files == 1 ? " group / " : " groups / ") + number(members) + (members == 1 ? " member" : " members");
+            };
+            add("State", drive.state.empty() ? "Unreported" : drive.state);
+            add(drive.inspected ? "On disk" : "Saved progress", counts(drive.files, drive.members));
+            add(drive.inspected ? "Confirmed missing" : "Missing (saved)", counts(drive.missing_files, drive.missing_members));
+            add("Planned", counts(drive.planned_files, drive.planned_members));
+            auto const action = destination_action(drive);
+            if (!action.empty()) add("Next step", std::string(action));
+        }
+        else if (opened.observation)
+        {
+            auto const& source = *opened.observation;
+            auto const& w = source.window;
+            if (!source.scope.empty()) add("Scope", source.scope);
+            add("Source status", std::string(dashboard_farm_status(w)));
+            add("Window", "30 s");
+            bool const quiet_window = w.log_observed && !w.incomplete && !w.completions;
+            add("Completed lookups", w.completions || quiet_window ? std::to_string(w.completions) : "Unobserved");
+            if (w.completions)
+            {
+                add("Latest completion", (w.age_ms >= 1000 ? dashboard_number(double(w.age_ms)/1000, 2) + " s" : std::to_string(w.age_ms) + " ms") + " ago");
+                group("Completed lookup times");
+                add("Median", dashboard_farm_time(w.p50_ns));
+                add("95th percentile", dashboard_farm_time(w.p95_ns));
+                add("Slowest", dashboard_farm_time(w.max_ns));
+            }
+            group("Deadline observations");
+            add("Configured deadline", source.deadline_ns && *source.deadline_ns ? dashboard_farm_time(*source.deadline_ns) : "Unreported");
+            if (w.completions && w.deadline_known) add("Observed overruns", std::to_string(w.missed_deadline));
+            else if (w.missed_deadline) add("Observed overruns", "At least " + std::to_string(w.missed_deadline) + " (some deadlines unknown)");
+            else add("Observed overruns", w.completions ? "Unknown (some deadlines unavailable)" :
+                quiet_window ? "No completed lookups to assess" : "Unobserved");
+            add("Controller feedback", !w.lookup_pressure ? "Unavailable" : *w.lookup_pressure ? "Elevated lookup pressure" : "No lookup pressure observed");
+            if (w.completions && w.counts_known)
+            {
+                group("Eligible plot observations");
+                add("Eligible completions", std::to_string(w.eligible_completions));
+                add("Empty completions", std::to_string(w.zero_eligible_completions));
+                add("Loaded plots", std::to_string(w.loaded_plots));
+            }
+            group("Coverage");
+            add("Completion records", w.incomplete ? "Partial (a gap was observed)" : w.completions ?
+                "No gap reported in the observed window" : quiet_window ? "No completions observed" : "No recent records");
+            add("Harvester log", w.log_observed ? "Observed in this window" : "No recent log observation");
+            if (w.completions && !w.counts_known) add("Eligibility counts", "Unavailable for some completions");
+            if (w.started_before_window) add("Started before window", std::to_string(w.started_before_window));
+            if (!w.log_observed && !w.completions && !w.incomplete)
+                add("Next check", "Confirm the harvester is writing to this log and the plotting host can read its latest entries.");
+        }
+        else if (opened.pool)
+        {
+            auto const& pool = *opened.pool;
+            if (!pool.endpoint.empty()) add("Broker", pool.endpoint);
+            add("Pool ID", pool.id);
+            if (!pool.policy.empty()) add("Enrollment", pool.policy);
+            add("LAN discovery", pool.advertised ? "Advertised" : "No advertisement observed");
+            if (pool.pairing) add("Broker pairing", *pool.pairing ? "Available" : "Closed");
+            add("Worker setup", "Press a to see how to join this pool.");
+        }
+        else
+        {
+            if (opened.history)
+            {
+                auto const& h = *opened.history;
+                auto const& samples = h.samples;
+                auto const last = samples.empty() ? std::nullopt : samples.back().value;
+                add("Latest sample", last ? dashboard_reading(h.kind, *last) : "Unmeasured");
+                if (!samples.empty())
+                {
+                    auto count = std::count_if(samples.begin(), samples.end(), [](auto const& sample) { return sample.value.has_value(); });
+                    add("Measured samples", std::to_string(count) + " of " + std::to_string(samples.size()));
+                    if (samples.back().at_ms > samples.front().at_ms)
+                        add("History span", dashboard_number(double(samples.back().at_ms - samples.front().at_ms)/1000, 1) + " s");
+                }
+            }
+            if (!opened.text.detail.empty()) add(std::string(opened.field), opened.text.detail);
+        }
+        return fields;
+    }
     size_t tab_ = 0, row_ = 0, scroll_ = 0;
     std::pair<unsigned, unsigned> dimensions_{};
     DashboardFrame attached_frame_;
@@ -905,11 +1187,13 @@ class DashboardTerminal
     PoolPicker pool_picker_;
     bool pool_browser_available_ = false, browsing_pools_ = false, standalone_picker_ = false;
     std::vector<pool::PoolChoice> pools_;
+    std::string setup_pool_id_;
     std::string pool_cursor_, displayed_pool_, pool_status_, pool_notice_;
     std::optional<pool::PoolChoice> chosen_pool_, pool_action_;
     std::string pool_action_status_;
     bool can_change_pool_ = false, changing_pool_ = false;
-    static constexpr std::array<std::string_view, DashboardFrame::count> views{"Operations", "Resources", "Workers", "Decisions", "Farm", "Stages"};
+    // The owner feed keeps independent counters and scheduling records. The operator sees both in Plot activity.
+    static constexpr std::array<std::string_view, 5> views{"Operations", "Resources", "Workers", "Plot activity", "Farm"};
     static constexpr std::array<std::string_view, 2> worker_views{"Operations", "Activity"};
 #ifdef _WIN32
     HANDLE output_ = INVALID_HANDLE_VALUE;
@@ -1047,8 +1331,8 @@ class DashboardTerminal
         auto const* term = std::getenv("TERM");
         return term && std::string_view(term) == "dumb";
     }
-    explicit DashboardTerminal(bool json, PoolPicker mode = PoolPicker::Dashboard) :
-        pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
+    explicit DashboardTerminal(bool json, PoolPicker mode = PoolPicker::Dashboard, DashboardAppearance appearance = {}) :
+        appearance_(appearance), pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
     {
         if (plain_terminal()) return;
         auto const no_color = std::getenv("NO_COLOR");
@@ -1107,6 +1391,11 @@ class DashboardTerminal
     {
         std::lock_guard lock(mutex_);
         return input_;
+    }
+    DashboardAppearance appearance() const
+    {
+        std::lock_guard lock(mutex_);
+        return appearance_;
     }
     void enable_pool_browser(bool can_change = false)
     {
@@ -1189,7 +1478,7 @@ class DashboardTerminal
         std::lock_guard lock(mutex_);
         if (!input_) return false;
         bool changed = false;
-        enum { up = 256, down, left, right };
+        enum { up = 256, down, left, right, page_up, page_down };
         for (unsigned i = 0; i < 32; ++i)
         {
             int c;
@@ -1210,6 +1499,8 @@ class DashboardTerminal
                     case VK_DOWN: repeated_key_ = down; break;
                     case VK_LEFT: repeated_key_ = left; break;
                     case VK_RIGHT: repeated_key_ = right; break;
+                    case VK_PRIOR: repeated_key_ = page_up; break;
+                    case VK_NEXT: repeated_key_ = page_down; break;
                     default: repeated_key_ = uint8_t(key.uChar.AsciiChar); break;
                 }
                 if (!repeated_key_) continue;
@@ -1229,10 +1520,15 @@ class DashboardTerminal
             }
             else if (escape_ == 1 && (c == '[' || c == 'O')) { escape_ = 2; continue; }
             else if (escape_ == 1) { queued_key_ = c; c = 27; escape_ = 0; }
-            else if (escape_ == 2)
+            else if (escape_ >= 2)
             {
-                if (c >= 0x20 && c < 0x40) continue;
-                c = c == 'A' ? up : c == 'B' ? down : c == 'D' || c == 'Z' ? left : c == 'C' ? right : 0;
+                if (c >= 0x20 && c < 0x40)
+                {
+                    escape_ = escape_ == 2 && c == '5' ? 3 : escape_ == 2 && c == '6' ? 4 : 5;
+                    continue;
+                }
+                c = c == '~' && escape_ == 3 ? page_up : c == '~' && escape_ == 4 ? page_down :
+                    c == 'A' ? up : c == 'B' ? down : c == 'D' || c == 'Z' ? left : c == 'C' ? right : 0;
                 escape_ = 0;
             }
             else if (c == 27) { escape_ = 1; escape_time_ = std::chrono::steady_clock::now(); continue; }
@@ -1243,7 +1539,55 @@ class DashboardTerminal
                 if (filtering_ || (!review_pairing_.empty() && needs_code_ && !declining_)) continue;
                 c = c == up ? 'k' : c == down ? 'j' : c == left ? 'h' : 'l';
             }
+            if (std::exchange(selection_missing_, false)) changed = true;
+            if ((c == page_down || c == page_up || (details_ && c == ' ')) && !appearance_before_)
+            {
+                if (details_)
+                {
+                    if (c == page_up) scroll_ -= std::min(scroll_, detail_page_);
+                    else scroll_ += detail_page_;
+                    changed = true;
+                }
+                continue;
+            }
             changed = true;
+            if (appearance_before_)
+            {
+                if (c == 27 || c == 'q')
+                {
+                    appearance_ = *appearance_before_;
+                    appearance_before_.reset();
+                }
+                else if (c == '\r' || c == '\n' || c == 't') appearance_before_.reset();
+                else if (c == 's')
+                {
+                    appearance_notice_ = save_dashboard_appearance(appearance_);
+                    if (appearance_notice_.empty())
+                    {
+                        appearance_before_ = appearance_;
+                        appearance_notice_ = "Saved as your default.";
+                    }
+                }
+                else if (c == 'j' || c == 'k' || c == '\t') theme_field_ = !theme_field_;
+                else if (c == 'i' || c == 'e') appearance_.layout = c == 'i' ? DashboardLayout::instrument : DashboardLayout::explorer;
+                else if (c >= '1' && c <= '6') { theme_field_ = true; appearance_.theme = DashboardTheme(c - '1'); }
+                else if (c == 'h' || c == 'l')
+                {
+                    if (theme_field_)
+                    {
+                        auto const n = int(dashboard_theme_names.size());
+                        appearance_.theme = DashboardTheme((int(appearance_.theme) + (c == 'l' ? 1 : n - 1)) % n);
+                    }
+                    else appearance_.layout = appearance_.layout == DashboardLayout::instrument ? DashboardLayout::explorer : DashboardLayout::instrument;
+                }
+                if (c != 's') appearance_notice_.clear();
+                continue;
+            }
+            if (c == 't' && !filtering_ && review_pairing_.empty() && !choosing_policy_)
+            {
+                appearance_before_ = appearance_; theme_field_ = false; appearance_notice_.clear();
+                continue;
+            }
             if (browsing_pools_)
             {
                 auto cursor = std::find_if(pools_.begin(), pools_.end(), [&](auto const& p) { return p.id == pool_cursor_; });
@@ -1276,7 +1620,7 @@ class DashboardTerminal
                 else if (!review_pairing_.empty()) { review_pairing_.clear(); entered_code_.clear(); }
                 else if (choosing_policy_) choosing_policy_ = false;
                 else if (chosen_pool_) chosen_pool_.reset();
-                else { help_ = details_ = false; }
+                else { return_to_detail_row_ = details_; help_ = details_ = false; }
                 scroll_ = 0;
                 break;
             }
@@ -1350,7 +1694,11 @@ class DashboardTerminal
             {
                 auto& filter = filters_[tab_];
                 if (c == '\r' || c == '\n')
+                {
                     filtering_ = false;
+                    // Draw the accepted results before a queued Enter opens their selected row.
+                    break;
+                }
                 else if (c == 21)
                     filter.clear();
                 else if ((c == 8 || c == 127) && !filter.empty())
@@ -1374,6 +1722,20 @@ class DashboardTerminal
                 row_ = 0;
                 continue;
             }
+            if (!worker_view_ && tab_ == DashboardFrame::farm && !help_ && !details_ && (c == 'd' || c == 'o'))
+            {
+                farm_page_chosen_ = true;
+                if (farm_observations_ != (c == 'o'))
+                {
+                    farm_observations_ = c == 'o';
+                    std::swap(row_, other_farm_row_);
+                    filters_[tab_].swap(other_farm_filter_);
+                    scroll_ = 0;
+                    selected_details_.reset();
+                    break;
+                }
+                continue;
+            }
             if (c == 'q' || c == 'Q')
             {
                 stop();
@@ -1385,6 +1747,8 @@ class DashboardTerminal
                 help_ = !help_ || adding_ != add;
                 adding_ = add;
                 chosen_pool_.reset();
+                setup_pool_id_ = add && selected_details_ && selected_details_->tab == tab_ && selected_details_->pool ?
+                    selected_details_->pool->id : std::string{};
                 review_pairing_.clear();
                 details_ = false;
                 scroll_ = 0;
@@ -1394,11 +1758,17 @@ class DashboardTerminal
             {
                 if (help_)
                     help_ = false;
-                else
+                else if (details_)
                 {
-                    details_ = !details_;
-                    if (!details_ || (selected_details_ && (selected_details_->tab != tab_ || selected_details_->row != row_)))
-                        selected_details_.reset();
+                    details_ = false;
+                    return_to_detail_row_ = true;
+                    scroll_ = 0;
+                    break;
+                }
+                else if (selected_details_ || tab_ == DashboardFrame::overview)
+                {
+                    details_ = true;
+                    if (selected_details_ && (selected_details_->tab != tab_ || selected_details_->row != row_)) selected_details_.reset();
                 }
                 scroll_ = 0;
                 continue;
@@ -1435,6 +1805,7 @@ class DashboardTerminal
             row_ = scroll_ = 0;
             details_ = help_ = false;
             selected_details_.reset();
+            break;
         }
         return changed;
     }
@@ -1459,69 +1830,96 @@ class DashboardTerminal
         auto [cols, rows] = size();
         if (dimensions_ != std::pair{cols, rows}) last_lines_.clear();
         dimensions_ = {cols, rows};
-        unsigned width = std::clamp(cols, 2u, 240u) - 1, height = std::clamp(rows, 2u, 100u);
+        unsigned const terminal_width = std::clamp(cols, 2u, 240u) - 1, height = std::clamp(rows, 2u, 100u);
+        unsigned width = terminal_width, origin = 0;
         worker_view_ = frame.role == DashboardFrame::Role::worker;
         auto const pages = worker_view_ ? worker_views.size() : views.size();
         if (tab_ >= pages) { tab_ = row_ = scroll_ = 0; details_ = false; }
         auto const view = worker_view_ && tab_ == 1 ? DashboardFrame::stages : DashboardFrame::View(tab_);
-        enum Tone { plain, banner, heading, emphasis, selected, keys_color, muted, rule, track, filled, panel_value, attention };
-        // Supply both foreground and background. A user's 16-color theme may map cyan to white.
-        // Basic consoles and NO_COLOR still have the same layout and selection cues.
-        constexpr std::array rgb{
-            "\033[0;38;2;229;236;232;48;2;17;24;32m", "\033[0;1;38;2;16;36;31;48;2;140;230;197m",
-            "\033[0;1;38;2;140;230;197;48;2;17;24;32m", "\033[0;1;38;2;229;236;232;48;2;17;24;32m",
-            "\033[0;1;38;2;140;230;197;48;2;32;61;57m", "\033[0;38;2;192;209;210;48;2;28;42;48m",
-            "\033[0;38;2;169;185;189;48;2;17;24;32m", "\033[0;38;2;65;80;87;48;2;17;24;32m",
-            "\033[0;48;2;65;80;87m", "\033[0;48;2;140;230;197m",
-            "\033[0;1;38;2;229;236;232;48;2;28;42;48m", "\033[0;1;38;2;247;200;130;48;2;17;24;32m"};
-        constexpr std::array indexed{
-            "\033[0;38;5;254;48;5;233m", "\033[0;1;38;5;233;48;5;115m",
-            "\033[0;1;38;5;115;48;5;233m", "\033[0;1;38;5;254;48;5;233m",
-            "\033[0;1;38;5;158;48;5;23m", "\033[0;38;5;250;48;5;236m",
-            "\033[0;38;5;249;48;5;233m", "\033[0;38;5;240;48;5;233m", "\033[0;48;5;240m", "\033[0;48;5;115m",
-            "\033[0;1;38;5;254;48;5;236m", "\033[0;1;38;5;222;48;5;233m"};
-        constexpr std::array basic{
-            "\033[0m", "\033[0;1;30;46m", "\033[0;1;36m", "\033[0;1m", "\033[0;7m",
-            "\033[0;36m", "\033[0m", "\033[0;36m", "\033[0;47m", "\033[0;46m", "\033[0;1m", "\033[0;1;33m"};
-        bool const color = colors_ != ColorDepth::plain;
-        auto const& ink = colors_ == ColorDepth::rgb ? rgb : colors_ == ColorDepth::indexed ? indexed : basic;
+        if (view == DashboardFrame::farm && !farm_page_chosen_ &&
+            (!frame.ledger.empty() || !frame.rows[view].empty() || !frame.farm_observations.empty()))
+        {
+            farm_observations_ = frame.ledger.empty();
+            farm_page_chosen_ = true;
+        }
+        bool const farm_readings = view == DashboardFrame::farm && farm_observations_;
+        bool const plot_activity = !worker_view_ && view == DashboardFrame::decisions;
+        using dashboard_style::Tone;
+        using enum dashboard_style::Tone;
+        bool const explorer = appearance_.layout == DashboardLayout::explorer;
+        auto const theme = appearance_.theme == DashboardTheme::automatic ?
+            (explorer ? DashboardTheme::amber : DashboardTheme::mint) : appearance_.theme;
+        bool const color = colors_ != ColorDepth::plain && theme != DashboardTheme::mono;
+        if (painted_theme_ != theme)
+        {
+            ink_ = dashboard_style::make_ink(theme, colors_);
+            painted_theme_ = theme;
+        }
+        auto const& ink = ink_;
         std::vector<std::string> lines;
         lines.reserve(height);
         unsigned used = 0;
-        auto line = [&](std::string_view text, Tone tone = plain) {
-            if (used == height) return;
-            ++used;
-            auto s = printable(text, width);
-            if (!color) lines.emplace_back(s + "\033[K");
-            else lines.emplace_back(std::string(ink[tone]) + s + "\033[K\033[0m");
+        bool drawing_footer = false;
+        unsigned sidebar_top = 0;
+        std::vector<std::pair<std::string, Tone>> directory;
+        std::string const surface(terminal_width, ' ');
+        auto begin_line = [&](std::ostringstream& out, Tone background) {
+            if (color) out << ink[background];
+            out << "\033[2K";
+            // Painting the cells also works on terminals whose erase command uses the default background.
+            if (color) out << surface << "\033[1G";
+            if (!origin) return;
+            size_t const index = used - sidebar_top;
+            Tone const tone = index < directory.size() ? directory[index].second : keys_color;
+            if (color) out << ink[tone] << std::string(origin - 1, ' ') << "\033[1G";
+            if (index < directory.size()) out << printable(directory[index].first, origin - 2);
+            out << "\033[" << origin << 'G';
+            if (color) out << ink[rule];
+            out << '|';
+            if (color) out << ink[background];
         };
-        struct Cell { unsigned col; std::string_view value; Tone tone = plain; };
+        auto line = [&](std::string_view text, Tone tone = plain) {
+            if (used >= height - (drawing_footer ? 0u : 1u)) return;
+            std::ostringstream out;
+            begin_line(out, tone);
+            out << printable(text, width);
+            if (color) out << "\033[0m";
+            lines.push_back(std::move(out).str());
+            ++used;
+        };
+        struct Cell { unsigned col; std::string_view value; Tone tone = plain; bool graph = false; };
         // Position columns with the terminal's own cursor. UTF-8 input is
         // sanitized before any trusted styling or positioning sequence.
         auto paint_cells = [&](auto const& cells, Tone background, unsigned selection_width = 0, unsigned panel_column = 0) {
-            if (used == height) return;
-            ++used;
+            if (used >= height - (drawing_footer ? 0u : 1u)) return;
             std::ostringstream out;
-            if (color) out << ink[background];
-            out << "\033[2K";
+            begin_line(out, background);
             if (color && panel_column && panel_column < width)
-                out << ink[keys_color] << "\033[" << panel_column + 1 << 'G' << std::string(width - panel_column, ' ') << "\033[1G";
-            if (color && selection_width) out << ink[selected] << std::string(selection_width, ' ') << "\033[1G";
+                out << ink[keys_color] << "\033[" << origin + panel_column + 1 << 'G' << std::string(width - panel_column, ' ') << "\033[" << origin + 1 << 'G';
+            if (color && selection_width) out << ink[selected] << std::string(selection_width, ' ') << "\033[" << origin + 1 << 'G';
             for (auto it = cells.begin(); it != cells.end() && it->col < width; ++it)
             {
                 auto const next = it + 1;
                 auto end = next == cells.end() ? width : std::min(width, next->col);
                 if (end <= it->col) continue;
-                if (it->col) out << "\033[" << it->col + 1 << 'G';
+                if (it->col) out << "\033[" << origin + it->col + 1 << 'G';
                 if (color) out << ink[it->tone];
-                out << printable(it->value, end - it->col);
+                if (!it->graph) out << printable(it->value, end - it->col);
+                else
+                {
+                    constexpr std::array<std::string_view, 9> blocks{" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+                    for (char sample : it->value.substr(0, end - it->col))
+                        if (sample >= '1' && sample <= '8') out << blocks[sample - '0'];
+                        else out << (sample == '_' ? '_' : ' ');
+                }
             }
             if (color) out << "\033[0m";
             lines.push_back(std::move(out).str());
+            ++used;
         };
         auto cells = [&](std::initializer_list<Cell> parts, Tone background = plain) { paint_cells(parts, background); };
-        unsigned const pad = width >= 72 ? 2u : width >= 24 ? 1u : 0u;
-        unsigned const inside = width - 2 * pad;
+        unsigned pad = width >= 72 ? 2u : width >= 24 ? 1u : 0u;
+        unsigned inside = width - 2 * pad;
         auto right = [&](std::string_view value, unsigned earliest) {
             return width - pad > value.size() ? std::max(earliest, width - pad - unsigned(value.size())) : earliest;
         };
@@ -1542,22 +1940,108 @@ class DashboardTerminal
             return text + "...";
         };
         auto section = [&](std::string_view name, std::string_view detail = {}) {
-            cells({{pad, name, heading}, {right(detail, pad + unsigned(name.size()) + 2), detail, muted}});
+            auto const gap = pad + unsigned(name.size()) + 1;
+            auto const edge = detail.empty() ? width - pad : right(detail, gap + 1);
+            std::string divider(edge > gap + 3 ? edge - gap - 1 : 0, '-');
+            cells({{pad, name, heading}, {gap, divider, rule}, {edge, detail, muted}});
+        };
+        using Series = DashboardFrame::ResourceSeries;
+        auto history_for = [&](std::string const& name) -> Series const* {
+            auto it = std::find_if(frame.resource_history.begin(), frame.resource_history.end(),
+                [&](auto const& series) { return series.target == name; });
+            return it == frame.resource_history.end() ? nullptr : &*it;
+        };
+        auto charts = [&](std::span<Series const* const> series, unsigned graph_height) {
+            if (series.empty() || !graph_height) return;
+            unsigned const span = inside / unsigned(series.size());
+            if (span < 12) return;
+            uint64_t first = UINT64_MAX, last = 0;
+            for (auto s : series) if (!s->samples.empty())
+            {
+                first = std::min(first, s->samples.front().at_ms);
+                last = std::max(last, s->samples.back().at_ms);
+            }
+            std::vector<DashboardGraph> plots;
+            std::vector<std::string> readings, scales;
+            for (auto s : series)
+            {
+                plots.emplace_back(*s, span - 2, graph_height, first, last);
+                using enum DashboardFrame::ResourceKind;
+                auto label = s->kind == disk_write ? " written" : s->kind == network_receive ? " received" :
+                    s->kind == host_ram ? " available" : s->kind == gpu_activity ? " busy" : " active";
+                readings.push_back(s->samples.empty() || !s->samples.back().value ? "Unmeasured" :
+                    dashboard_reading(s->kind, *s->samples.back().value) + label);
+                bool const measured = std::any_of(s->samples.begin(), s->samples.end(), [](auto const& sample) { return sample.value.has_value(); });
+                scales.push_back(!measured ? "Awaiting measurement" : first >= last ? "First reading" :
+                    dashboard_number(double(last - first) / 1000, 0) + " s   Scale " + dashboard_reading(s->kind, plots.back().ceiling));
+            }
+            std::vector<Cell> columns;
+            for (unsigned y = 0; y < graph_height + 3; ++y)
+            {
+                columns.clear();
+                for (size_t i = 0; i < series.size(); ++i)
+                {
+                    unsigned const left = pad + span * unsigned(i);
+                    if (!y) columns.push_back({left, series[i]->target, panel_value});
+                    else if (y == 1) columns.push_back({left, readings[i], panel_value});
+                    else if (y == graph_height + 2) columns.push_back({left, scales[i], keys_color});
+                    else columns.push_back({left, plots[i].rows[y - 2], filled_graph, true});
+                }
+                paint_cells(columns, keys_color);
+            }
         };
         auto footer = [&](std::string_view keys) {
             while (used + 1 < height) line("");
+            origin = 0; width = terminal_width;
+            drawing_footer = true;
             cells({{pad, keys, keys_color}}, keys_color);
         };
         auto navigation_footer = [&](std::initializer_list<std::string_view> hints) {
             std::string exit_key = attached ? "q Close" : "q Detach";
             for (auto hint : hints)
-                if (hint.size() + 2 + exit_key.size() <= width)
+                if (hint.size() + 2 + exit_key.size() <= terminal_width - pad)
                 {
                     footer(std::string(hint) + "  " + exit_key);
                     return;
                 }
             footer(exit_key);
         };
+        if (appearance_before_)
+        {
+            cells({{pad, "xchplot2   Appearance", banner}}, banner);
+            if (height >= 22) line("");
+            section("Layout", "i  Instrument    e  Explorer");
+            auto option = [&](bool active, std::string_view name, std::string_view description) {
+                auto const text = std::string(active ? "> " : "  ") + std::string(name);
+                if (width >= 61)
+                    cells({{pad, text, active ? selected : plain}, {pad + 21, description, muted}});
+                else line(text, active ? selected : plain);
+            };
+            option(!explorer, "Instrument panel", "Compare readings and destinations across the screen.");
+            option(explorer, "Farm explorer", "Browse the farm, workers and events in a directory.");
+            if (height >= 20) line("");
+            section("Colors", "1-6  Choose");
+            constexpr std::array theme_labels{"1  Automatic", "2  Mint", "3  Amber", "4  Light", "5  Terminal", "6  Monochrome"};
+            constexpr std::array descriptions{"Mint for Instrument panel, amber for Farm explorer.",
+                "Dark green canvas with mint readings.", "Dark plum canvas with amber readings.",
+                "Light canvas with dark text.", "Use this terminal's foreground and background.", "Plain text and selection markers."};
+            if (height >= 16)
+                for (size_t i = 0; i < theme_labels.size(); ++i)
+                    option(size_t(appearance_.theme) == i, theme_labels[i], descriptions[i]);
+            else line(theme_labels[size_t(appearance_.theme)], selected);
+            if (height >= 19 && used + 2 < height)
+            {
+                line("");
+                cells({{pad, theme_field_ ? "Changing colors" : "Changing layout", panel_value},
+                       {pad + 19, "Up/Down field   Left/Right choice", keys_color}}, keys_color);
+            }
+            if (colors_ == ColorDepth::plain && used + 1 < height)
+                line("NO_COLOR is active. Layout and selection markers are available.", muted);
+            if (!appearance_notice_.empty() && used + 1 < height) line(appearance_notice_, emphasis);
+            footer(width >= 57 ? "Enter  Use for this session    s  Save as default    Esc  Back" : "Enter Use   s Save default   Esc Back");
+            present(std::move(lines));
+            return;
+        }
         if (browsing_pools_)
         {
             std::string_view title = "Choose a compute pool";
@@ -1603,14 +2087,21 @@ class DashboardTerminal
                 if (current) displayed_pool_ = pool.id;
             }
             for (auto const& row : detail) if (used + 1 < height) line(row);
-            if (width >= 48) footer(standalone_picker_ ? "Up/Down Select  Enter Choose  Esc or q Cancel" :
+            if (width >= 64) footer(standalone_picker_ ? "Up/Down Select  Enter Choose  t Appearance  Esc or q Cancel" :
+                "Up/Down Select  Enter Pool actions  t Appearance  Esc or q Back");
+            else if (width >= 48) footer(standalone_picker_ ? "Up/Down Select  Enter Choose  Esc or q Cancel" :
                 "Up/Down Select  Enter Pool actions  Esc or q Back");
             else footer(standalone_picker_ ? "j/k Select  Enter Choose  q Cancel" : "j/k Select  Enter Actions  q Back");
             present(std::move(lines));
             return;
         }
         std::vector<std::string> overlay;
-        auto wrap = [&](std::string_view text) { wrap_lines(text, width, 256, overlay); };
+        std::vector<Tone> overlay_tones;
+        std::vector<size_t> detail_groups;
+        auto wrap = [&](std::string_view text, Tone tone = plain) {
+            wrap_lines(text, inside, details_ ? 4096 : 256, overlay);
+            overlay_tones.resize(overlay.size(), tone);
+        };
         auto title = "xchplot2  " + frame.title;
         auto state = printable(frame.state, width / 2);
         if (state.empty() || width < 30) cells({{pad, title, banner}}, banner);
@@ -1630,15 +2121,128 @@ class DashboardTerminal
             tabs.push_back({column, label, i == tab_ ? selected : muted});
             column += unsigned(label.size()) + 1;
         }
-        if (column <= width + 1) paint_cells(tabs, plain);
-        else cells({{pad, labels[tab_], selected}, {pad + unsigned(labels[tab_].size()) + 2, "Tab to change view", muted}});
+        bool const side_navigation = explorer && width >= 68 && height >= 12;
+        if (!side_navigation)
+        {
+            auto compact_navigation = [&] {
+                auto const start = pad + unsigned(labels[tab_].size()) + 2;
+                cells({{pad, labels[tab_], selected}, {start, start + 14 <= width ? "Tab  Next view" : "Tab", muted}});
+            };
+            if (column <= width + 1) paint_cells(tabs, plain);
+            else if (width >= 64)
+            {
+                column = pad; tabs.clear();
+                for (size_t i = 0; i < pages; ++i)
+                {
+                    labels[i] = std::to_string(i + 1) + " " + std::string(name(i));
+                    if (!color && i == tab_) labels[i] = "[" + labels[i] + "]";
+                    tabs.push_back({column, labels[i], i == tab_ ? selected : muted});
+                    column += unsigned(labels[i].size()) + 1;
+                }
+                if (column <= width + 1) paint_cells(tabs, plain);
+                else compact_navigation();
+            }
+            else compact_navigation();
+        }
+        if (!details_ && (view != DashboardFrame::overview || explorer) && !frame.metrics[0].detail.empty() && width >= 24 && height >= 18)
+        {
+            std::array<std::string, 3> readings;
+            std::vector<Cell> strip;
+            auto const count = width >= 69 ? 3u : width >= 45 ? 2u : 1u;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                if (frame.metrics[i].value.empty()) continue;
+                if (frame.role == DashboardFrame::Role::fill && i == 1 && frame.member_limit_progress)
+                    readings[i] = std::to_string(frame.member_limit_progress->first) + " on disk (limit " +
+                        std::to_string(frame.member_limit_progress->second) + ")";
+                else if (frame.role == DashboardFrame::Role::fill)
+                    readings[i] = frame.metrics[i].detail + (i == 1 ? " on disk" : i == 2 ? " groups published" : "");
+                else readings[i] = frame.metrics[i].value + "  " + frame.metrics[i].detail;
+                readings[i] = excerpt(readings[i], inside / count - 2);
+                strip.push_back({pad + i * inside / count, readings[i], panel_value});
+            }
+            paint_cells(strip, keys_color);
+        }
+        if (side_navigation)
+        {
+            sidebar_top = used;
+            origin = width >= 100 ? 22 : 20;
+            width -= origin; pad = width >= 72 ? 2 : 1; inside = width - pad * 2;
+            directory.emplace_back(" BROWSE", panel_value);
+            for (size_t i = 0; i < pages; ++i)
+            {
+                auto label = std::string(i == tab_ ? "> " : "  ") + std::to_string(i + 1) + " " + std::string(name(i));
+                directory.emplace_back(std::move(label), i == tab_ ? selected : keys_color);
+            }
+            if (height >= 18)
+            {
+                directory.emplace_back("", keys_color);
+                directory.emplace_back(worker_view_ ? " WORKER" : " THIS VIEW", panel_value);
+                if (help_ && adding_) directory.emplace_back(" Worker setup", keys_color);
+                else if (view == DashboardFrame::farm)
+                {
+                    directory.emplace_back(farm_readings ? "  d Destinations" : "> d Destinations", farm_readings ? keys_color : panel_value);
+                    directory.emplace_back(farm_readings ? "> o Observations" : "  o Observations", farm_readings ? panel_value : keys_color);
+                }
+                else
+                {
+                    constexpr std::array<std::string_view, DashboardFrame::count> topics{
+                        " Job overview", " Hardware readings", " Pool directory", " In progress", " Destinations", " Work progress"};
+                    directory.emplace_back(worker_view_ && tab_ == 1 ? " Deliveries" : topics[view], keys_color);
+                }
+                directory.emplace_back("", keys_color);
+                directory.emplace_back(" t Appearance", keys_color);
+                if (!worker_view_) directory.emplace_back(" a Worker setup", keys_color);
+            }
+        }
         displayed_pairing_.clear();
         bool const operations = view == DashboardFrame::overview && !filtering_ && filters_[tab_].empty() &&
             !frame.metrics.front().value.empty() && height >= 8;
         bool const fill_home = operations && frame.role == DashboardFrame::Role::fill;
         if (!help_ && !details_)
         {
-            if (operations)
+            if (fill_home && side_navigation && height >= 18)
+            {
+                if (height >= 22) line("");
+                section("Job overview", frame.elapsed_seconds ? dashboard_clock(*frame.elapsed_seconds) + " elapsed" : "");
+                if (!frame.summary.empty()) cells({{pad, frame.summary, emphasis}});
+                if (auto progress = frame.progress ? frame.progress : frame.member_limit_progress; progress && progress->second)
+                {
+                    auto const [done, total] = *progress;
+                    auto ratio = static_cast<long double>(std::min(done, total)) / total;
+                    unsigned const count = unsigned(ratio * inside);
+                    std::string complete(count, color ? ' ' : '#'), remaining(inside - count, color ? ' ' : '-');
+                    cells({{pad, complete, filled}, {pad + count, remaining, track}});
+                    cells({{pad, std::to_string(done) + " of " + std::to_string(total) +
+                        (frame.progress ? " planned members" : " allowed members"), muted}});
+                }
+                if (height >= 22) line("");
+                section("In progress", "4  Plot activity");
+                auto const& work = frame.rows[DashboardFrame::decisions];
+                auto wait = std::find_if(work.begin(), work.end(), [](auto const& r) { return r.section == DashboardFrame::Section::waiting; });
+                auto group = std::find_if(work.begin(), work.end(), [](auto const& r) { return r.section == DashboardFrame::Section::active; });
+                if (group != work.end()) cells({{pad, excerpt(group->value + "    " + group->detail, inside), emphasis}});
+                else if (!frame.panels[0].rows[1].detail.empty()) cells({{pad, "Last delivery", muted},
+                    {pad + 15, frame.panels[0].rows[1].detail, emphasis}});
+                if (wait != work.end())
+                {
+                    cells({{pad, compact(wait->value, inside), muted}});
+                    cells({{pad, excerpt(wait->detail, inside), attention}});
+                }
+                if (used + 5 < height)
+                {
+                    auto attention_drive = std::find_if(frame.ledger.begin(), frame.ledger.end(), [](auto const& d) {
+                        return d.state == "offline" || d.state == "unavailable" || d.missing_files.value_or(0) > 0;
+                    });
+                    if (attention_drive != frame.ledger.end())
+                    {
+                        line(""); section("Needs attention", "5  Farm");
+                        cells({{pad, compact(attention_drive->path, inside / 2), emphasis},
+                            {pad + inside / 2, attention_drive->state, attention}});
+                    }
+                }
+            }
+            else if (operations)
             {
                 bool const spacious = height >= 26;
                 if (height >= 18) line("");
@@ -1717,10 +2321,10 @@ class DashboardTerminal
                 cells({{pad, "> Latest output", selected}, {pad + label_width, shortened, selected}}, selected);
             }
             if (operations && worker_view_ && used + 3 < height) { line(""); section("RECENT ACTIVITY"); }
-            if (fill_home && height >= 30 && width >= 64 && !frame.rows[DashboardFrame::stages].empty())
+            if (fill_home && !side_navigation && height >= 30 && width >= 64 && !frame.rows[DashboardFrame::stages].empty())
             {
                 line("");
-                section("WORK STAGES", "6  Stages");
+                section("IN PROGRESS", "4  Plot activity");
                 unsigned const next = pad + std::min(inside / 3, 22u);
                 auto const& stages = frame.rows[DashboardFrame::stages];
                 for (auto const& step : std::span(stages).first(std::min<size_t>(3, stages.size())))
@@ -1728,34 +2332,62 @@ class DashboardTerminal
             }
             if (view != DashboardFrame::overview)
             {
-                constexpr std::array titles{"", "Hardware and storage", "Compute workers", "Construction decisions", "Farm ledger", "Work stages"};
+                constexpr std::array titles{"", "Hardware and storage", "Workers and pools", "Plot activity", "Farm ledger", "Worker activity"};
                 if (height >= 16) line("");
                 std::string context;
-                auto const total = frame.rows[view].size() + (view == DashboardFrame::farm ? frame.ledger.size() : 0);
-                if (total > height / 2 && filters_[tab_].empty())
+                auto const total = frame.rows[view].size() + (plot_activity ? frame.rows[DashboardFrame::stages].size() : 0) +
+                    (view == DashboardFrame::farm ? frame.ledger.size() : 0);
+                if (farm_readings && !frame.farm_observations.empty())
+                    context = "Last 30 s";
+                else if (view != DashboardFrame::farm && !plot_activity && view != DashboardFrame::workers && total > height / 2 && filters_[tab_].empty())
                     context = "Row " + std::to_string(std::min(row_, total - 1) + 1) + " of " + std::to_string(total);
-                else if (view == DashboardFrame::farm && !frame.ledger.empty())
+                else if (view == DashboardFrame::farm && !farm_readings && !frame.ledger.empty())
                 {
                     auto drives = frame.ledger.size() + frame.omitted_destinations;
                     context = std::to_string(drives) + (drives == 1 ? " destination" : " destinations");
                 }
-                if (frame.elapsed_seconds && (context.empty() || width >= 72))
+                if (!farm_readings && frame.elapsed_seconds && (context.empty() || width >= 72))
                     context += (context.empty() ? "" : "   ") + dashboard_clock(*frame.elapsed_seconds) + " elapsed";
-                section(worker_view_ ? "Worker activity" : titles[view], context);
-                if (height >= 20) line("");
+                section(worker_view_ ? "Worker activity" : farm_readings ? "Farm observations" : titles[view], context);
+                if (view == DashboardFrame::farm)
+                {
+                    if (!side_navigation || height < 18)
+                    {
+                        std::string drives = inside >= 34 ? "d Destinations" : "d Drives";
+                        std::string readings = "o Observations";
+                        if (!color) (farm_readings ? readings : drives).insert(0, "> ");
+                        cells({{pad, drives, farm_readings ? muted : selected},
+                            {pad + unsigned(drives.size()) + 2, readings, farm_readings ? selected : muted}});
+                    }
+                    if (!frame.farm_observations.empty() && !filtering_ && filters_[tab_].empty() && height >= 14)
+                    {
+                        auto summary = dashboard_farm_summary(frame.farm_observations);
+                        if (!farm_readings) summary = "Harvester lookups (30 s)   " + summary;
+                        auto const tone = std::any_of(frame.farm_observations.begin(), frame.farm_observations.end(),
+                            [](auto const& s) { return dashboard_farm_attention(s.window); }) ? attention : emphasis;
+                        std::vector<std::string> summary_lines;
+                        wrap_lines(summary, inside, 3, summary_lines);
+                        for (auto const& part : summary_lines) cells({{pad, part, tone}});
+                    }
+                }
+                if (height >= 20 && (view != DashboardFrame::farm || height >= 26)) line("");
             }
             if (!attached && !pairings_.empty()) line(std::to_string(pairings_.size()) + " pending compute pairing   a Review");
-            if (frame.omitted[view]) line(std::to_string(frame.omitted[view]) + " additional rows beyond this view");
+            auto const omitted = (view == DashboardFrame::farm && !farm_readings ? 0 : frame.omitted[view]) +
+                (plot_activity ? frame.omitted[DashboardFrame::stages] : 0);
+            if (omitted) line(std::to_string(omitted) + " additional rows beyond this view");
         }
         if (help_ && !adding_)
         {
             section("Dashboard help");
             wrap(worker_view_ ? "1 Operations   2 Activity" :
-                "1 Operations   2 Resources   3 Workers   4 Decisions   5 Farm   6 Stages");
+                "1 Operations   2 Resources   3 Workers   4 Plot activity   5 Farm");
             wrap("Tab / Right / Left    Switch views");
             wrap("Up / Down or j/k      Select a row or scroll its details");
             wrap("Enter                 Show the full row and its action");
             wrap("/                     Find text in names, paths and details");
+            if (!worker_view_) wrap("Farm   d Destinations   o Farm observations");
+            wrap("t                     Change layout or colors");
             wrap("Enter applies a filter. Esc cancels an edit. Use / then Enter to show all rows.");
             if (!worker_view_) wrap(can_change_pool_ && !attached ? "a                     Select plotting pools or review workers" :
                 "a                     Worker and pairing instructions");
@@ -1765,10 +2397,18 @@ class DashboardTerminal
         }
         else if (help_ && chosen_pool_ && !attached)
         {
-            wrap(chosen_pool_->name + "  " + chosen_pool_->policy);
-            wrap(chosen_pool_->can_join ? "Run on the worker" : "Run on an enrolled worker");
-            wrap("xchplot2 compute join --pool " + chosen_pool_->id);
-            if (!chosen_pool_->can_join) wrap("For a new worker, get a private invitation from this pool and run xchplot2 compute join FILE.");
+            section("Worker setup", chosen_pool_->name);
+            wrap("Run on the machine lending compute", heading);
+            if (chosen_pool_->can_join) wrap("xchplot2 compute join --pool " + chosen_pool_->id + " --tui", panel_value);
+            else
+            {
+                wrap("xchplot2 compute join FILE --tui", panel_value);
+                wrap("Get a private invitation from this pool. Replace FILE with its path.");
+                wrap("Already enrolled", heading);
+                wrap("xchplot2 compute join --pool " + chosen_pool_->id + " --tui", panel_value);
+            }
+            wrap("Enrollment   " + chosen_pool_->policy);
+            if (!chosen_pool_->endpoint.empty()) wrap("Broker   " + chosen_pool_->endpoint);
             if (can_change_pool_ && (chosen_pool_->selectable() || chosen_pool_->plotting_source))
             {
                 if (chosen_pool_->fill_only)
@@ -1784,9 +2424,59 @@ class DashboardTerminal
         }
         else if (help_)
         {
+            section("Worker setup");
+            if (review_pairing_.empty() && !choosing_policy_)
+            {
+                auto selected_pool = std::find_if(frame.job_pools.begin(), frame.job_pools.end(),
+                    [&](auto const& p) { return p.id == setup_pool_id_; });
+                if (setup_pool_id_.empty() && frame.job_pools.size() == 1) selected_pool = frame.job_pools.begin();
+                bool const local_only = frame.sharing == DashboardFrame::Sharing::local && frame.job_pools.empty();
+                if (!local_only) wrap("Run on the machine lending compute", heading);
+                if (selected_pool != frame.job_pools.end())
+                {
+                    auto const& p = *selected_pool;
+                    bool const invitation = p.policy == "invite" || p.pairing == false;
+                    if (invitation)
+                    {
+                        wrap("xchplot2 compute join FILE --tui", panel_value);
+                        wrap("Ask the broker operator for a private invitation. Replace FILE with its path.");
+                    }
+                    else
+                    {
+                        // A discovered pool accepts an unambiguous prefix. A direct first enrollment pins its full ID.
+                        auto selector = p.id;
+                        if (p.advertised && p.id.size() > 12)
+                        {
+                            auto prefix = std::string_view(p.id).substr(0, 12);
+                            if (std::count_if(frame.job_pools.begin(), frame.job_pools.end(),
+                                [&](auto const& other) { return other.id.starts_with(prefix); }) == 1) selector.resize(prefix.size());
+                        }
+                        wrap("xchplot2 compute join --pool " + selector + (p.advertised ? "" : " --broker HOST:PORT") + " --tui", panel_value);
+                        if (!p.advertised) wrap(p.endpoint.empty() ? "Use the broker's LAN address for HOST:PORT." :
+                            "Use a broker address reachable from the worker. Reported route   " + p.endpoint);
+                    }
+                    wrap("Pool   " + (p.name.empty() ? p.id.substr(0, 12) : p.name));
+                    if (!p.policy.empty()) wrap("Enrollment   " + p.policy);
+                    if (p.policy == "approve") wrap("An operator approves the worker on the broker.");
+                    else if (p.policy == "code") wrap("The worker displays the code the broker operator will need.");
+                    wrap("Full pool ID   " + p.id, muted);
+                }
+                else if (local_only) wrap("This job uses local compute.");
+                else if (broker_policy_ == "invite")
+                    wrap("xchplot2 compute join FILE --tui", panel_value);
+                else
+                {
+                    wrap("xchplot2 compute join --tui", panel_value);
+                    wrap(frame.job_pools.size() > 1 ? "Choose a pool used by this job. In Workers, select a pool and press a for its command." :
+                         "Choose the plotting host's pool from the list.");
+                }
+                if (!local_only)
+                    wrap("Ctrl-C stops lending. Use --background in place of --tui to keep lending at login.", muted);
+                wrap("On the plotting machine", heading);
+            }
             if (!attached && !pool_action_status_.empty()) wrap(pool_action_status_);
-            if (!attached && pool_browser_available_) wrap("b Browse compute pools");
-            if (!attached && !broker_policy_.empty()) wrap("Broker enrollment: " + broker_policy_ + "   p Change");
+            if (!attached && pool_browser_available_) wrap("b   Browse compute pools", emphasis);
+            if (!attached && !broker_policy_.empty()) wrap("p   Enrollment policy   " + broker_policy_);
             if (!attached && choosing_policy_)
             {
                 wrap("Choose the minimum for new enrollments. A machine can require a stricter policy.");
@@ -1823,16 +2513,13 @@ class DashboardTerminal
             }
             else if (frame.sharing == DashboardFrame::Sharing::local)
             {
-                wrap("This job uses local compute.");
-                if (can_change_pool_ && !attached) wrap("Browse pools to select workers for plotting on this host.");
+                if (can_change_pool_ && !attached) wrap("Select a pool with b to use workers for this job.");
                 else wrap("An ordinary fill can advertise a pool while plotting. Use xchplot2 compute create for a persistent broker.");
             }
             else
             {
                 review_pairing_.clear();
-                wrap("Add a worker during plotting");
-                if (broker_policy_ == "invite") wrap("Create a private invitation with xchplot2 compute invite FILE --name NAME. On the worker run xchplot2 compute join FILE.");
-                else wrap("On the worker run xchplot2 compute join for this session, or xchplot2 compute join --background to keep lending at login.");
+                if (broker_policy_ == "invite") wrap("Create a private invitation with xchplot2 compute invite FILE --name NAME.");
                 if (pairing_authority_ && !attached) wrap("Machines that need approval appear here.");
                 else wrap("The broker can review pending machines with xchplot2 compute approve.");
                 wrap("Open Workers to see registration and delivery.");
@@ -1856,17 +2543,40 @@ class DashboardTerminal
         else
         {
             auto const& query = filters_[tab_];
-            enum class Band { observations, drives, farm_service, live, activity };
-            struct Item { DashboardFrame::Row const* row; DashboardFrame::Ledger const* drive; Band band; };
+            enum class Band { live, waiting, active, activity, choices, observations, pools, workers, local, attention_drives, drives,
+                farm_lookups, farm_lookup_notes, farm_io, farm_reader, farm_plan, farm_status, farm_service };
+            struct Item
+            {
+                DashboardFrame::Row const* row;
+                DashboardFrame::Ledger const* drive;
+                Band band;
+                std::string_view pool_id;
+                DashboardFrame::FarmObservation const* observation;
+            };
             std::vector<Item> items;
             std::vector<DashboardFrame::Row> destinations;
+            std::vector<DashboardFrame::Row> farm_sources;
+            std::map<std::string_view, size_t> source_counts;
+            std::vector<bool> displayed_lookup_rows;
+            std::vector<DashboardFrame::Row> job_pools;
             auto matches = [&](std::string const& value) {
                 auto folded = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : int(c); };
                 return std::search(value.begin(), value.end(), query.begin(), query.end(),
                                    [&](char x, char y) { return folded(x) == folded(y); }) != value.end();
             };
-            auto add = [&](DashboardFrame::Row const& item, Band band, DashboardFrame::Ledger const* drive = nullptr) {
-                if (query.empty() || matches(item.value) || matches(item.detail)) items.push_back({&item, drive, band});
+            auto add = [&](DashboardFrame::Row const& item, Band band, DashboardFrame::Ledger const* drive = nullptr,
+                           std::string_view pool_id = {}, DashboardFrame::FarmObservation const* observation = nullptr) {
+                bool found = query.empty() || matches(item.value) || matches(item.detail);
+                if (!found && observation)
+                {
+                    RowDetails record{};
+                    record.observation = *observation;
+                    auto fields = detail_fields(record);
+                    found = std::any_of(fields.begin(), fields.end(), [&](auto const& field) {
+                        return matches(field.value + " " + field.detail);
+                    });
+                }
+                if (found) items.push_back({&item, drive, band, pool_id, observation});
             };
             auto number = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : std::string("-"); };
             auto groups = [&](std::optional<uint64_t> files, std::optional<uint64_t> members) {
@@ -1874,7 +2584,7 @@ class DashboardTerminal
                 return number(files) + (files == 1 ? " group / " : " groups / ") +
                     number(members) + (members == 1 ? " member" : " members");
             };
-            if (view == DashboardFrame::farm)
+            if (view == DashboardFrame::farm && !farm_readings)
             {
                 destinations.reserve(frame.ledger.size());
                 for (auto const& d : frame.ledger)
@@ -1882,64 +2592,270 @@ class DashboardTerminal
                     std::string counts = d.inspected ? "Present  " : "Saved  ";
                     counts += groups(d.files, d.members) + ". Missing  " + groups(d.missing_files, d.missing_members) +
                         ". Planned  " + groups(d.planned_files, d.planned_members) + ".";
+                    auto const action = destination_action(d);
+                    if (!action.empty()) { counts += ' '; counts += action; }
                     destinations.push_back({d.path + "   " + d.state, std::move(counts)});
-                    add(destinations.back(), Band::drives, &d);
+                    bool const attention_needed = d.state == "unavailable" || d.state == "offline" ||
+                        d.state == "missing-outputs" || d.missing_files.value_or(0) > 0;
+                    add(destinations.back(), explorer && attention_needed ? Band::attention_drives : Band::drives, &d);
                 }
                 if (frame.omitted_destinations && !details_)
                     line(std::to_string(frame.omitted_destinations) + " further destinations", muted);
             }
-            size_t index = 0;
-            for (auto const& item : frame.rows[view])
+            if (farm_readings)
             {
+                displayed_lookup_rows.resize(frame.rows[view].size());
+                farm_sources.reserve(frame.farm_observations.size());
+                for (auto const& source : frame.farm_observations)
+                {
+                    ++source_counts[source.source];
+                    if (source.fallback_row && *source.fallback_row < displayed_lookup_rows.size())
+                        displayed_lookup_rows[*source.fallback_row] = true;
+                    auto const& w = source.window;
+                    std::string description(dashboard_farm_status(w));
+                    if (!source.scope.empty()) description += "   " + source.scope;
+                    if (w.completions || (w.log_observed && !w.incomplete))
+                        description += "   " + std::to_string(w.completions) + " completed lookups in 30 s";
+                    if (w.completions) description += "   95% within " + dashboard_farm_time(w.p95_ns);
+                    if (source.deadline_ns) description += "   Deadline " + dashboard_farm_time(*source.deadline_ns);
+                    if (w.incomplete) description += "   Partial log";
+                    farm_sources.push_back({source.source, std::move(description), DashboardFrame::Section::lookups});
+                    add(farm_sources.back(), Band::farm_lookups, nullptr, {}, &source);
+                }
+                if (frame.omitted_farm_observations && !details_)
+                    line(std::to_string(frame.omitted_farm_observations) + " additional sources outside the lookup table", muted);
+            }
+            if (plot_activity)
+            {
+                auto const& stages = frame.rows[DashboardFrame::stages];
+                auto const boundary = frame.activity_start.value_or(stages.size());
+                for (size_t i = 0; i < stages.size(); ++i)
+                    add(stages[i], i >= boundary ? Band::activity : i < 4 ? Band::live : Band::active);
+            }
+            if (view == DashboardFrame::workers)
+            {
+                job_pools.reserve(frame.job_pools.size());
+                for (auto const& p : frame.job_pools)
+                {
+                    std::string detail = p.advertised ? "Announcing on LAN" : "Selected for plotting";
+                    if (!p.policy.empty()) detail += "   Enrollment " + p.policy;
+                    if (!p.endpoint.empty()) detail += "   " + p.endpoint;
+                    detail += "   Pool " + p.id + ". Press a for worker setup.";
+                    job_pools.push_back({p.name.empty() ? p.id.substr(0, 12) : p.name, std::move(detail)});
+                    add(job_pools.back(), Band::pools, nullptr, p.id);
+                }
+            }
+            auto const& stage_rows = frame.rows[DashboardFrame::stages];
+            bool const has_timed_choices = plot_activity && std::any_of(stage_rows.begin(), stage_rows.end(), [](auto const& item) {
+                return item.section == DashboardFrame::Section::choices || item.section == DashboardFrame::Section::published;
+            });
+            for (size_t index = 0; index < frame.rows[view].size(); ++index)
+            {
+                auto const& item = frame.rows[view][index];
                 Band band = Band::observations;
-                if (view == DashboardFrame::farm) band = Band::farm_service;
+                using Section = DashboardFrame::Section;
+                if (item.section == Section::waiting) band = Band::waiting;
+                else if (item.section == Section::active) band = Band::active;
+                else if (item.section == Section::choices || item.section == Section::published) band = Band::choices;
+                else if (item.section == Section::pools) band = Band::pools;
+                else if (item.section == Section::workers) band = Band::workers;
+                else if (item.section == Section::local) band = Band::local;
+                if (view == DashboardFrame::farm)
+                {
+                    if (!farm_readings) continue;
+                    if (item.section == Section::lookups && displayed_lookup_rows[index]) continue;
+                    switch (item.section)
+                    {
+                    case Section::lookups: band = Band::farm_lookup_notes; break;
+                    case Section::farm_io: band = Band::farm_io; break;
+                    case Section::farm_reader: band = Band::farm_reader; break;
+                    case Section::farm_plan: band = Band::farm_plan; break;
+                    case Section::farm_status: band = Band::farm_status; break;
+                    default: band = Band::farm_service; break;
+                    }
+                }
                 if (view == DashboardFrame::stages && frame.activity_start)
                     band = index < *frame.activity_start ? Band::live : Band::activity;
-                add(item, band);
-                ++index;
+                if (!(has_timed_choices && band == Band::choices)) add(item, band);
             }
+            if (plot_activity || view == DashboardFrame::workers || view == DashboardFrame::farm)
+                std::stable_sort(items.begin(), items.end(), [](auto const& a, auto const& b) { return a.band < b.band; });
             if (filtering_ || !query.empty())
             {
                 auto const matches = details_ ? std::string{} :
                     std::to_string(items.size()) + (items.size() == 1 ? " match" : " matches");
                 section("Filter  " + query + (filtering_ ? "_" : ""), matches);
             }
-            row_ = items.empty() ? 0 : std::min(row_, items.size() - 1);
-            // The open row is the one the operator saw, even when new events
-            // prepend to the live list or the selected worker disappears.
+            auto context = [&](Item const& item) -> std::pair<std::string_view, std::string_view> {
+                if (item.drive) return {"Destination details", "Destination"};
+                if (view == DashboardFrame::farm)
+                {
+                    if (item.band == Band::farm_io) return {"Plotting I/O", "Current limits"};
+                    if (item.band == Band::farm_reader) return {"Farm reader", "Reported reading"};
+                    if (item.band == Band::farm_plan) return {"Farm plan", "Estimate or setting"};
+                    if (item.band == Band::farm_status) return {"Farm status", "Reported state"};
+                    return {"Farm observation", "Reported observation"};
+                }
+                if (view == DashboardFrame::resources) return {"Resource reading", "Reported reading"};
+                if (view == DashboardFrame::workers)
+                {
+                    if (item.band == Band::pools) return {"Pool details", "Reported membership"};
+                    if (item.band == Band::local) return {"Local compute", "Reported work"};
+                    return {"Worker details", "Availability and work"};
+                }
+                if (worker_view_) return {"Worker activity", "Reported activity"};
+                if (item.band == Band::waiting) return {"Waiting group", "Reason and next step"};
+                if (item.band == Band::active) return {"Active group", "Construction and timing"};
+                if (item.band == Band::live) return {"Plotting stage", "Reported progress"};
+                if (item.row->section == DashboardFrame::Section::published) return {"Publication details", "Publication record"};
+                if (item.band == Band::activity || item.band == Band::choices) return {"Plot activity", "Recorded event"};
+                return {"Job observation", "Reported observation"};
+            };
+            auto is_event = [&](Item const& item) {
+                return item.band == Band::activity || item.band == Band::choices || (worker_view_ && view == DashboardFrame::stages);
+            };
+            if (return_to_detail_row_)
+            {
+                return_to_detail_row_ = false;
+                if (selected_details_ && selected_details_->tab == tab_)
+                {
+                    auto const& opened = *selected_details_;
+                    auto const same = [&](Item const& item) {
+                        if (opened.drive) return item.drive && opened.drive->path == item.drive->path;
+                        if (opened.observation) return item.observation && opened.observation->source == item.observation->source && opened.observation->scope == item.observation->scope;
+                        if (opened.pool) return opened.pool->id == item.pool_id;
+                        return opened.text.value == item.row->value && opened.text.section == item.row->section &&
+                            (!opened.event || opened.text.detail == item.row->detail);
+                    };
+                    if (row_ >= items.size() || !same(items[row_]))
+                    {
+                        auto it = std::find_if(items.begin(), items.end(), same);
+                        if (it != items.end()) row_ = size_t(it - items.begin());
+                        else selection_missing_ = true;
+                    }
+                }
+            }
+            if (selection_missing_ && !details_) cells({{pad, "The previous selection is no longer in this list.", muted}});
+            if (!details_ || !selected_details_) row_ = items.empty() ? 0 : std::min(row_, items.size() - 1);
+            // Use the last row actually displayed; arrivals and withdrawals cannot change an open record.
             if (!details_ || !selected_details_)
             {
                 if (items.empty()) selected_details_.reset();
                 else
                 {
                     auto const& item = items[row_];
-                    selected_details_.emplace(RowDetails{{item.drive ? item.drive->path : item.row->value, item.row->detail},
-                        item.drive ? std::optional(item.drive->state) : std::nullopt, tab_, row_, items.size()});
+                    auto const [title, field] = context(item);
+                    auto history = view == DashboardFrame::resources ? history_for(item.row->value) : nullptr;
+                    auto& snap = selected_details_.emplace(RowDetails{*item.row, title, field, tab_, row_, items.size(), is_event(item), {}, {}, {}, {}});
+                    if (item.drive) { snap.drive = *item.drive; snap.text.value = item.drive->path; }
+                    if (item.observation) { snap.observation = *item.observation; snap.text.value = item.observation->source; }
+                    if (history) snap.history = *history;
+                    if (!item.pool_id.empty())
+                    {
+                        auto found = std::find_if(frame.job_pools.begin(), frame.job_pools.end(), [&](auto const& pool) { return pool.id == item.pool_id; });
+                        if (found != frame.job_pools.end()) snap.pool = *found;
+                    }
                 }
             }
             if (details_ && selected_details_)
             {
                 auto const& opened = *selected_details_;
-                section(opened.drive_state ? "Destination details" : "Row details",
-                    std::to_string(opened.row + 1) + " of " + std::to_string(opened.count));
-                wrap(opened.text.value);
-                if (opened.drive_state) wrap("State  " + *opened.drive_state);
-                if (!opened.text.detail.empty()) wrap(opened.text.detail);
+                std::string const position = std::to_string(opened.row + 1) + " of " + std::to_string(opened.count);
+                wrap(opened.text.value, panel_value);
+                auto const subject_lines = overlay.size();
+                wrap("Captured on open", muted);
+                auto const fields = detail_fields(opened);
+                for (auto const& field : fields)
+                {
+                    if (field.detail.empty())
+                    {
+                        detail_groups.push_back(overlay.size());
+                        wrap(field.value, heading);
+                        continue;
+                    }
+                    if (inside < 32 || field.value.size() + 2 >= inside / 2)
+                    { wrap(field.value, heading); wrap(field.detail); }
+                    else
+                    {
+                        // Align the first value and its continuation in the same terminal column.
+                        unsigned const column = std::min<unsigned>(22, inside / 3);
+                        auto const label_width = std::max<unsigned>(column, unsigned(field.value.size()) + 2);
+                        std::vector<std::string> value;
+                        wrap_lines(field.detail, inside - label_width, 4096, value);
+                        for (size_t i = 0; i < value.size(); ++i)
+                        {
+                            auto label = i ? std::string{} : field.value;
+                            label.resize(label_width, ' ');
+                            overlay.push_back(label + value[i]); overlay_tones.push_back(plain);
+                        }
+                    }
+                }
+                if (fields.empty()) wrap("No additional detail was reported.", muted);
+                if (opened.history && inside >= 20)
+                {
+                    auto const& history = *opened.history;
+                    if (history.samples.size() > 1 && history.samples.back().at_ms > history.samples.front().at_ms &&
+                        std::any_of(history.samples.begin(), history.samples.end(), [](auto const& sample) { return sample.value.has_value(); }))
+                    {
+                        DashboardGraph graph(history, inside, height >= 26 ? 4 : 2, history.samples.front().at_ms, history.samples.back().at_ms);
+                        detail_groups.push_back(overlay.size());
+                        wrap("Recent samples", heading);
+                        for (auto& row : graph.rows) { overlay.push_back(std::move(row)); overlay_tones.push_back(filled_graph); }
+                        wrap("Scale  " + dashboard_reading(history.kind, graph.ceiling), muted);
+                    }
+                }
+                auto const room = height > used + 2 ? height - used - 2 : 0;
+                if (scroll_ >= subject_lines && overlay.size() >= subject_lines + room)
+                {
+                    if (opened.title.size() + opened.text.value.size() + 2 <= inside) section(opened.title, opened.text.value);
+                    else section(compact(opened.text.value, inside));
+                }
+                else section(opened.title, position);
             }
             else if (items.empty())
             {
-                if (!query.empty()) line("No matching rows");
+                if (!query.empty()) line("No matching rows. Press / then Enter to clear the filter.");
                 else
                 {
                     constexpr std::array empty{"", "No resource readings available", "No worker observations available",
-                        "Waiting for a construction decision", "No destination observations available", "No work stages observed"};
-                    line(worker_view_ ? "Waiting for worker activity" : empty[view], muted);
+                        "No plotting activity recorded", "No destination observations available", "No work observed"};
+                    if (view == DashboardFrame::farm)
+                        line(farm_readings ? "No farm observations reported for this job." : "No destinations reported. Press o for observations.", muted);
+                    else line(worker_view_ ? "Waiting for worker activity" : empty[view], muted);
                 }
             }
             else
             {
                 auto const& current = items[row_];
                 bool const spacious = height >= 17 && width >= 56 && !filtering_ && query.empty();
+                if (view == DashboardFrame::resources && !frame.resource_history.empty() && query.empty() && !filtering_ &&
+                    inside >= 34 && height >= used + 13)
+                {
+                    if (explorer)
+                    {
+                        auto featured = history_for(current.row->value);
+                        if (featured)
+                        {
+                            std::array<Series const*, 1> one{featured};
+                            charts(one, height >= 29 ? 5 : 2);
+                        }
+                    }
+                    else
+                    {
+                        using enum DashboardFrame::ResourceKind;
+                        std::vector<Series const*> overview;
+                        for (auto kind : {process_cpu, gpu_activity, disk_write, network_receive, host_ram})
+                        {
+                            auto it = std::find_if(frame.resource_history.begin(), frame.resource_history.end(),
+                                [&](auto const& s) { return s.kind == kind; });
+                            if (it != frame.resource_history.end()) overview.push_back(&*it);
+                        }
+                        unsigned const across = std::max(1u, std::min(4u, inside / 27));
+                        for (size_t i = 0; i < overview.size() && height >= used + 12; i += across)
+                            charts(std::span(overview).subspan(i, std::min<size_t>(across, overview.size() - i)), height >= 32 ? 3 : 1);
+                    }
+                    if (height >= used + 10) line("");
+                }
                 auto cards = [&](std::span<DashboardFrame::Row const> data, std::optional<size_t> first_row) {
                     unsigned const span = inside / unsigned(data.size());
                     std::vector<std::string> labels;
@@ -1969,9 +2885,9 @@ class DashboardTerminal
                     }
                 };
                 size_t card_count = 0;
-                if (spacious && view == DashboardFrame::farm && !frame.ledger.empty())
+                if (spacious && current.drive)
                 {
-                    auto const& d = current.drive ? *current.drive : frame.ledger.front();
+                    auto const& d = *current.drive;
                     auto const path = compact(d.path, inside);
                     cells({{pad, path, emphasis}});
                     std::array<DashboardFrame::Row, 3> values{{
@@ -1979,16 +2895,24 @@ class DashboardTerminal
                         {"Missing", groups(d.missing_files, d.missing_members)},
                         {"Planned", groups(d.planned_files, d.planned_members)}}};
                     cards(values, {});
+                    if (explorer && height >= 24)
+                    {
+                        if (d.state == "unavailable" || d.state == "offline")
+                            cells({{pad, "Check that the original drive is mounted and readable.", attention}});
+                        else if (d.inspected && d.missing_files.value_or(0))
+                            cells({{pad, "Some saved groups are missing. Enter for recovery options.", attention}});
+                    }
                     line("");
                 }
-                if (spacious && view == DashboardFrame::stages && frame.activity_start && *frame.activity_start)
+                if (spacious && !explorer && (plot_activity || view == DashboardFrame::stages) && frame.activity_start && *frame.activity_start)
                 {
                     card_count = std::min({size_t(*frame.activity_start), items.size(), size_t(4)});
                     if (card_count)
                     {
-                        size_t const per_row = inside >= 104 ? 4 : 2;
+                        if (plot_activity) section("In progress");
+                        size_t const per_row = inside >= 64 ? 4 : 2;
                         for (size_t i = 0; i < card_count; i += per_row)
-                            cards(std::span(frame.rows[view]).subspan(i, std::min(per_row, card_count - i)), i);
+                            cards(std::span(frame.rows[DashboardFrame::stages]).subspan(i, std::min(per_row, card_count - i)), i);
                         line("");
                     }
                 }
@@ -1998,16 +2922,25 @@ class DashboardTerminal
                 unsigned const reading_col = left >= 56 ? pad + (left - 2 * pad) * 40 / 100 : pad + (left - 2 * pad) / 2;
                 std::vector<std::string> detail_lines;
                 size_t detail_value_end = 0;
+                auto preview_fields = [&](unsigned columns, size_t limit) {
+                    auto const& opened = *selected_details_;
+                    if (opened.pool)
+                    {
+                        auto const& pool = *opened.pool;
+                        if (!pool.endpoint.empty()) wrap_lines("Broker  " + pool.endpoint, columns, limit, detail_lines);
+                        if (!pool.policy.empty()) wrap_lines("Enrollment  " + pool.policy, columns, limit, detail_lines);
+                        wrap_lines("Pool ID  " + pool.id, columns, limit, detail_lines);
+                    }
+                    else if (!opened.text.detail.empty()) wrap_lines(opened.text.detail, columns, limit, detail_lines);
+                    else wrap_lines("No additional detail reported.", columns, limit, detail_lines);
+                };
                 if (sidebar)
                 {
                     unsigned const columns = width - left - pad - 3;
-                    wrap_lines(current.row->value, columns, height, detail_lines);
+                    wrap_lines(selected_details_->text.value, columns, height, detail_lines);
                     detail_value_end = detail_lines.size();
-                    if (!current.row->detail.empty())
-                    {
-                        detail_lines.emplace_back();
-                        wrap_lines(current.row->detail, columns, height, detail_lines);
-                    }
+                    detail_lines.emplace_back();
+                    preview_fields(columns, height);
                 }
                 unsigned const top = used;
                 auto table_line = [&](std::initializer_list<Cell> body, bool focused = false) {
@@ -2016,7 +2949,7 @@ class DashboardTerminal
                     {
                         unsigned const y = used - top;
                         columns.push_back({left, color ? "" : "|", rule});
-                        if (y == 0) columns.push_back({left + 3, "Selection details", panel_value});
+                        if (y == 0) columns.push_back({left + 3, selected_details_->title, panel_value});
                         else if (y - 1 < detail_lines.size()) columns.push_back({left + 3, detail_lines[y - 1],
                             y - 1 < detail_value_end ? panel_value : keys_color});
                     }
@@ -2042,19 +2975,91 @@ class DashboardTerminal
                         table_line({{pad, path, tone}, {state_col, state, tone}, {width * 7 / 10, files, tone},
                             {width * 8 / 10, missing, missing_tone}, {width * 9 / 10, basis, tone}}, focused);
                 };
+                // Shorten common parts of log paths for the table. Details and search keep the full source.
+                std::string_view common_dir, common_leaf;
+                if (farm_readings && frame.farm_observations.size() > 1)
+                {
+                    common_dir = frame.farm_observations.front().source;
+                    for (auto const& source : frame.farm_observations)
+                    {
+                        auto const end = std::mismatch(common_dir.begin(), common_dir.end(), source.source.begin(), source.source.end()).first;
+                        common_dir = common_dir.substr(0, size_t(end - common_dir.begin()));
+                    }
+                    common_dir = common_dir.substr(0, common_dir.find_last_of("/\\") + 1);
+                    std::string_view first = frame.farm_observations.front().source;
+                    if (auto const pos = first.find_last_of("/\\"); pos != first.npos)
+                    {
+                        auto const leaf = first.substr(pos);
+                        if (std::all_of(frame.farm_observations.begin(), frame.farm_observations.end(), [&](auto const& s) {
+                            return s.source.size() > common_dir.size() + leaf.size() && s.source.ends_with(leaf);
+                        })) common_leaf = leaf;
+                    }
+                }
+                bool const stacked_lookups = inside < 57;
+                unsigned const status_col = inside >= 32 ? width - pad - 15 : width / 2;
+                unsigned const age_width = inside >= 102 ? 13 : 0, count_width = inside >= 75 ? 9 : 0;
+                unsigned const first_reading = stacked_lookups ? status_col : status_col - age_width - 6 - 10 - 11 - count_width;
+                auto lookup_line = [&](DashboardFrame::FarmObservation const* source, bool focused) {
+                    auto const tone = !source ? heading : focused ? selected : plain;
+                    auto const status = source ? dashboard_farm_status(source->window) : std::string_view{"Status"};
+                    auto const status_tone = !source || focused ? tone : dashboard_farm_attention(source->window) ? attention :
+                        source->window.completions ? emphasis : muted;
+                    auto const path = source ? std::string_view(source->source).substr(common_dir.size(),
+                        source->source.size() - common_dir.size() - common_leaf.size()) : std::string_view{"Harvester log"};
+                    auto const label = source ? std::string(focused ? "> " : "  ") +
+                        compact(path, first_reading > pad + 3 ? first_reading - pad - 3 : 1) : std::string(path);
+                    std::vector<Cell> readings{{pad, label, tone}};
+                    std::string age, late, deadline, p95, count;
+                    if (!stacked_lookups)
+                    {
+                        if (count_width)
+                        {
+                            count = !source ? "Lookups" : source->window.completions || (source->window.log_observed && !source->window.incomplete) ?
+                                std::to_string(source->window.completions) : "-";
+                            readings.push_back({first_reading, count, tone});
+                        }
+                        p95 = !source ? "95% within" : source->window.completions ? dashboard_farm_time(source->window.p95_ns) : "-";
+                        deadline = !source ? "Deadline" : source->deadline_ns ? dashboard_farm_time(*source->deadline_ns) : "-";
+                        late = source ? dashboard_farm_late(source->window) : "Late";
+                        auto const timing_col = first_reading + count_width;
+                        readings.push_back({timing_col, p95, tone});
+                        readings.push_back({timing_col + 11, deadline, tone});
+                        readings.push_back({timing_col + 21, late, source && !focused && source->window.missed_deadline ? attention : tone});
+                        if (age_width)
+                        {
+                            age = !source ? "Last lookup" : source->window.completions ?
+                                dashboard_number(source->window.age_ms / 1000., source->window.age_ms % 1000 ? 1 : 0) + " s ago" : "-";
+                            readings.push_back({status_col - age_width, age, tone});
+                        }
+                    }
+                    readings.push_back({status_col, status, status_tone});
+                    paint_cells(readings, plain, focused ? width : 0);
+                };
                 auto table_head = [&](Band band) {
-                    if (band == Band::drives && width >= 70) { drive_line(nullptr, false); return; }
-                    std::string_view label = views[view], reading = "Observation";
+                    if (band == Band::drives && width >= 70 && !explorer) { drive_line(nullptr, false); return; }
+                    if (band == Band::farm_lookups) { lookup_line(nullptr, false); return; }
+                    std::string_view label = name(tab_), reading = "Observation";
                     if (view == DashboardFrame::resources) { label = "Resource"; reading = "Reading or limit"; }
-                    else if (view == DashboardFrame::workers) { label = "Worker / pool"; reading = "Availability and work"; }
-                    else if (view == DashboardFrame::decisions) { label = "Decision"; reading = "Reason or next action"; }
-                    else if (band == Band::drives) { label = "Destination"; reading = "State"; }
-                    else if (band == Band::farm_service) { label = "Farm observations"; reading = "Reader / lookup status"; }
+                    else if (band == Band::pools) { label = "Pools"; reading = "Enrollment and capacity"; }
+                    else if (band == Band::workers) { label = "Remote workers"; reading = "Availability and work"; }
+                    else if (band == Band::local) { label = "This machine"; reading = "Local work"; }
+                    else if (band == Band::waiting) { label = "Waiting"; reading = "Reason and next step"; }
+                    else if (band == Band::active) { label = "Active work"; reading = "Construction and timing"; }
+                    else if (band == Band::choices) { label = "Scheduling history"; reading = "Reason"; }
+                    else if (band == Band::live) { label = "In progress"; reading = "Current work"; }
+                    else if (band == Band::drives) { label = "Destinations"; reading = "State"; }
+                    else if (band == Band::attention_drives) { label = "Needs attention"; reading = "State"; }
+                    else if (band == Band::farm_lookup_notes) { label = "Other harvester logs"; reading = "Recorded observation"; }
+                    else if (band == Band::farm_io) { label = "Plotting I/O"; reading = "Current limits"; }
+                    else if (band == Band::farm_reader) { label = "Farm readers"; reading = "Readiness or calibration"; }
+                    else if (band == Band::farm_plan) { label = "Plan and limits"; reading = "Estimate or setting"; }
+                    else if (band == Band::farm_status) { label = "Job status"; reading = "Reported state"; }
+                    else if (band == Band::farm_service) { label = "Farm notes"; reading = "Reported observation"; }
                     else if (band == Band::activity) { label = "Recent activity"; reading = "Newest first"; }
-                    else if (view == DashboardFrame::stages) label = worker_view_ ? "Activity" : "Stage";
+                    else if (plot_activity) { label = "Job notes"; reading = "Reason or next action"; }
                     table_line({{pad, label, heading}, {reading_col, reading, heading}});
                 };
-                struct ListLine { size_t item; bool header; };
+                struct ListLine { size_t item; bool header, extra = false; };
                 std::vector<ListLine> entries;
                 size_t selected_line = 0;
                 for (size_t i = card_count; i < items.size(); ++i)
@@ -2063,21 +3068,45 @@ class DashboardTerminal
                         entries.push_back({i, true});
                     if (row_ == i) selected_line = entries.size();
                     entries.push_back({i, false});
+                    if (auto source = items[i].observation; source && (stacked_lookups || source_counts.at(source->source) > 1))
+                        entries.push_back({i, false, true});
                 }
-                bool const preview = !sidebar && facts && height >= 17 && width >= 33 && !current.row->detail.empty();
+                bool const preview = !sidebar && (facts || (farm_readings && !current.observation)) && height >= 17 && width >= 33;
                 unsigned const footer_rows = preview ? 5 : 1;
                 unsigned const room = height > used + footer_rows ? height - used - footer_rows : 0;
-                size_t const first = room && selected_line >= room ? selected_line - room + 1 : 0;
+                auto const selected_end = selected_line + (view == DashboardFrame::farm && room >= 3 &&
+                    selected_line + 1 < entries.size() && entries[selected_line + 1].extra ? 1 : 0);
+                size_t first = room && selected_end >= room ? selected_end - room + 1 : 0;
+                if (view == DashboardFrame::farm && room >= 3 && first && !entries[first].header)
+                {
+                    // Keep the current columns labeled while the selected source or drive stays in view.
+                    ++first;
+                    if (entries[first].extra) ++first;
+                    if (!entries[first].header) table_head(items[entries[first].item].band);
+                }
                 for (size_t n = first; n < entries.size() && used - top < room; ++n)
                 {
-                    auto const [i, header] = entries[n];
+                    auto const [i, header, extra] = entries[n];
                     if (header) { table_head(items[i].band); continue; }
                     auto const& item = *items[i].row;
                     auto const* d = items[i].drive;
                     bool const focused = row_ == i;
                     auto const prefix = focused ? "> " : "  ";
                     Tone const tone = focused ? selected : plain;
-                    if (d && width >= 70) drive_line(d, focused);
+                    if (auto const* source = items[i].observation)
+                    {
+                        if (!extra) lookup_line(source, focused);
+                        else if (stacked_lookups)
+                        {
+                            auto const timing = source->window.completions ? dashboard_farm_time(source->window.p95_ns) : "-";
+                            auto const deadline = source->deadline_ns ? dashboard_farm_time(*source->deadline_ns) : "-";
+                            auto const summary = (inside >= 40 ? "95% within " : "P95 ") + timing +
+                                "   Deadline " + deadline + "   Late " + dashboard_farm_late(source->window);
+                            table_line({{pad + 2, summary, focused ? selected : muted}}, focused);
+                        }
+                        else table_line({{pad + 2, source->scope, focused ? selected : muted}}, focused);
+                    }
+                    else if (d && width >= 70 && !explorer) drive_line(d, focused);
                     else if (view == DashboardFrame::overview && !(operations && worker_view_))
                         table_line({{pad, prefix + item.value, tone}}, focused);
                     else if (item.detail.empty() && !d)
@@ -2086,15 +3115,25 @@ class DashboardTerminal
                     {
                         auto const label = compact(d ? d->path : item.value, reading_col > pad + 3 ? reading_col - pad - 3 : 1);
                         auto const reading = excerpt(d ? d->state : item.detail, left - reading_col - pad);
-                        table_line({{pad, prefix + label, tone}, {reading_col, reading, focused ? selected : muted}}, focused);
+                        auto const marked = items[i].band == Band::attention_drives || items[i].band == Band::waiting;
+                        table_line({{pad, prefix + label, tone}, {reading_col, reading, focused ? selected : marked ? attention : muted}}, focused);
                     }
+                }
+                if (farm_readings && current.observation && used + 4 < height)
+                {
+                    line("");
+                    section("Selected source", "Enter  Details");
+                    cells({{pad, compact(current.observation->source, inside), emphasis}});
+                    if (!current.observation->scope.empty()) cells({{pad, excerpt(current.observation->scope, inside), muted}});
+                    if (used + 2 < height)
+                        cells({{pad, "Late = over deadline.   - = unavailable.", muted}});
                 }
                 while (sidebar && used + 1 < height && used - top < detail_lines.size() + 1) table_line({});
                 if (preview && used + 3 < height)
                 {
                     line("");
-                    section("Selection details", "Enter  Full text");
-                    wrap_lines(current.row->detail, inside, std::min(3u, height - used - 1), detail_lines);
+                    section(selected_details_->title, "Enter  Full record");
+                    preview_fields(inside, std::min(3u, height - used - 1));
                     for (auto const& s : detail_lines) cells({{pad, s, muted}});
                 }
                 if (card_count && card_count == items.size() && used + 2 < height)
@@ -2104,24 +3143,48 @@ class DashboardTerminal
         if (help_ || details_)
         {
             auto room = height > used + 1 ? height - used - 1 : 0;
+            if (details_) detail_page_ = std::max<size_t>(1, room);
             scroll_ = std::min(scroll_, overlay.size() > room ? overlay.size() - room : 0);
+            bool const space_groups = height > 24 && overlay.size() + detail_groups.size() <= room;
+            auto next_group = detail_groups.begin();
             for (size_t i = scroll_; i < overlay.size() && used + 1 < height; ++i)
-                line(overlay[i]);
+            {
+                if (space_groups && next_group != detail_groups.end() && *next_group == i)
+                {
+                    line("");
+                    ++next_group;
+                }
+                cells({{pad, overlay[i], overlay_tones[i], overlay_tones[i] == filled_graph}}, overlay_tones[i] == panel_value ? keys_color : plain);
+            }
             if (input_ && help_ && adding_ && choosing_policy_) footer("o Open  a Approve  c Code  i Invite  Other key Back");
             else if (input_ && help_ && adding_ && !displayed_pairing_.empty())
                 footer(review_pairing_.empty() ? "Up/Down Select  Enter Approve  d Decline  a Back" :
                      declining_ ? "y Decline  Other key Back" : !needs_code_ ? "y Approve  Other key Back" : "Enter Submit  Ctrl-U Clear  Ctrl-G Back");
+            else if (details_ && input_ && room && overlay.size() > room)
+            {
+                auto range = "Lines " + std::to_string(scroll_ + 1) + "-" + std::to_string(scroll_ + room) + " of " + std::to_string(overlay.size());
+                auto const wide = range + "  Up/Down Scroll  PgUp/PgDn Page  Enter/Esc Back";
+                auto const compact = range + "  PgUp/PgDn  Esc Back";
+                if (wide.size() + pad < terminal_width) footer(wide);
+                else if (compact.size() + pad < terminal_width) footer(compact);
+                else if (range.size() + 11 + pad < terminal_width) footer(range + "  Esc Back");
+                else footer("Esc Back");
+            }
+            else if (input_ && details_) navigation_footer({"Enter or Esc  Back to list", "Esc Back"});
             else if (input_) navigation_footer({"Up/Down Scroll  Enter Back  Esc Back", "Enter Back", "Esc Back"});
         }
         else if (filtering_)
             footer(width >= 35 ? "Enter Apply  Esc Cancel  Ctrl-U Clear" : "Enter Apply  Esc Cancel");
         else if (input_ && worker_view_)
-            navigation_footer({"1 Operations  2 Activity  Enter Details  / Filter  ? Help", "Tab Views  Enter Details  / Filter  ? Help", "/ Filter  ? Help", "? Help"});
+            navigation_footer({"1 Operations  2 Activity  Enter Details  / Filter  t Appearance  ? Help", "Tab Views  Enter Details  t Appearance  ? Help", "t Appearance  ? Help", "? Help"});
         else if (input_ && fill_home)
-            navigation_footer({"1-6 Views  Enter Run details  / Filter  a Add worker  ? Help", "Tab Views  Enter Details  ? Help", "? Help"});
+            navigation_footer({"1-5 Views  Enter Run details  / Filter  a Worker setup  t Appearance  ? Help", "Tab Views  Enter Details  a Worker setup  t Appearance  ? Help", "t Appearance  ? Help", "? Help"});
+        else if (input_ && view == DashboardFrame::farm)
+            navigation_footer({"d Destinations   o Observations   Up/Down Select   Enter Details   / Filter   ? Help",
+                "d Destinations  o Observations  Enter Details  / Filter", "d Drives  o Observations  Enter Details", "d Drives  o Observations", "? Help"});
         else if (input_)
-            navigation_footer({"1-6 Views  Arrows Browse  Enter Details  / Filter  a Add  ? Help",
-                "Tab Views  / Filter  a Add  ? Help", "Tab Views  ? Help", "? Help"});
+            navigation_footer({"1-5 Views  Arrows Browse  Enter Details  / Filter  a Worker setup  t Appearance  ? Help",
+                "Tab Views  Enter Details  a Worker setup  t Appearance  ? Help", "Tab Views  t Appearance  ? Help", "t Appearance  ? Help", "? Help"});
         present(std::move(lines));
     }
 };

@@ -92,6 +92,8 @@ struct Config
     bool io_overlap = true;
     bool release_cache = false;
     bool private_output = false;
+    // Persist an identity before a farm admits another speculative writer.
+    bool identify_new_output = false;
     unsigned workers = 1;
     std::shared_ptr<CodecScheduler> cpu_scheduler;
     // Optional computation service; storage and durable acceptance stay local.
@@ -336,6 +338,54 @@ inline void grow_failpoint(std::string const& name)
     if (hits.fetch_add(1, std::memory_order_relaxed) + 1 == target) std::_Exit(86);
 }
 
+// A second farm writer may be interrupted while the first one checkpoints.
+// Install the complete zero-member identity before exposing its working name.
+inline constexpr uint8_t incremental_bootstrap_version = 0xf0;
+inline int create_group_target(std::string const& path, Config const& config, Identity const& initial, uint8_t version)
+{
+    auto const flags = file_io::read_write | file_io::close_on_exec | file_io::no_follow;
+    if (!config.identify_new_output)
+        return publication::open(path, flags | file_io::create | file_io::exclusive, config.private_output, 0600);
+    require(initial.header.magic == PlotGroupFile::MAGIC && !initial.header.group_size &&
+        initial.memo.size() == initial.header.memo_length, "invalid fresh farm group identity");
+    auto const target = file_io::native_path(path);
+    file_io::Stat occupied{};
+    if (!file_io::inspect_link(target, &occupied)) { errno = EEXIST; return -1; }
+    if (errno != ENOENT) return -1;
+#ifdef __linux__
+    publication::check_publication_support(target);
+#endif
+    auto const work = file_io::native_path(publication::partial(target, true));
+    pos2gpu::PlotOutputTemp temporary(work, pos2gpu::OutputAccess::destination);
+    auto header = initial.header;
+    header.version = version;
+    header.chunk_index_offset = sizeof(Header) + initial.memo.size();
+    std::array<uint8_t, sizeof(Header) + UINT8_MAX> marker{};
+    std::memcpy(marker.data(), &header, sizeof(header));
+    std::copy(initial.memo.begin(), initial.memo.end(), marker.begin() + sizeof(header));
+    auto const bytes = sizeof(header) + initial.memo.size();
+    require(std::fwrite(marker.data(), 1, bytes, temporary.file) == bytes, "cannot write fresh farm group identity");
+    file_io::Stat expected{};
+    temporary.sync_and_close(&expected);
+    grow_failpoint("farm-target-prepared");
+    if (file_io::publish_temporary_file(file_io::native_path(temporary.path), work)) return -1;
+    temporary.renamed = true;
+    file_io::sync_directory(work.parent_path(), "fresh farm group directory", 0);
+    auto const fd = file_io::open_file(work, flags, 0600, file_io::FileUse::group_plot);
+    if (fd < 0) return fd;
+    file_io::Stat opened{};
+    std::array<uint8_t, sizeof(Header) + UINT8_MAX> observed{};
+    if (file_io::inspect_fd(fd, &opened) || !file_io::same_file(expected, opened) || opened.st_nlink != 1 ||
+        opened.st_size != expected.st_size || file_io::read_at(fd, observed.data(), bytes, 0) != file_io::Count(bytes) ||
+        !std::equal(marker.begin(), marker.begin() + bytes, observed.begin()))
+    {
+        file_io::close_file(fd);
+        throw std::runtime_error("fresh farm group changed before its writer acquired it: " + file_io::path_text(work));
+    }
+    grow_failpoint("farm-target-identified");
+    return fd;
+}
+
 class Engine
 {
 public:
@@ -411,7 +461,7 @@ private:
     struct ReadOnly {};
     Engine(std::string path, Config config, ReadOnly, ConstructionInspectionLimits const& limits, std::optional<Identity> const& initial, ConstructionStamp& target,
            std::array<uint8_t, 32>& authority);
-    static constexpr uint8_t construction_version = 0xf0, finalizing_version = 0xf1;
+    static constexpr uint8_t construction_version = incremental_bootstrap_version, finalizing_version = 0xf1;
     static constexpr size_t record_bytes = 1024;
     static constexpr size_t max_tasks = 65536;
     static constexpr size_t digest_words = member_digest_words;
@@ -486,6 +536,7 @@ private:
     uint64_t record_alignment_ = record_bytes, fastest_checkpoint_ = 0;
     bool created_ = false, finalizing_ = false;
     bool initialization_orphan_ = false, confirmed_ = false;
+    uint64_t fresh_header_bytes_ = 0;
     std::vector<uint64_t> old_sizes_;
     std::vector<FragmentBoundaries> member_boundaries_;
     // The encoder alone borrows this source window. Completed codec output
@@ -750,13 +801,13 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
     reset_encoding();
     if (initial && !allow_resume)
     {
-        fd_ = publication::open(path_.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, config_.private_output, 0600);
+        fd_ = create_group_target(path_, config_, *initial, construction_version);
         created_ = fd_ >= 0;
     }
     else fd_ = publication::open(path_.c_str(), file_io::read_write | file_io::close_on_exec | file_io::no_follow);
     if (fd_ < 0 && errno == ENOENT && initial)
     {
-        fd_ = publication::open(path_.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, config_.private_output, 0600);
+        fd_ = create_group_target(path_, config_, *initial, construction_version);
         created_ = fd_ >= 0;
     }
     require(fd_ >= 0, "cannot open growth target: " + path_ + ": " + std::strerror(errno));
@@ -777,11 +828,16 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
 #ifdef __linux__
         cow_filesystem_ = growth_needs_cow_headroom(fd_);
 #endif
+        if (created_ && config_.identify_new_output) fresh_header_bytes_ = sizeof(Header) + initial->memo.size();
         discover(allow_resume, initial);
     }
     catch (...)
     {
-        if (created_ && file_bytes() == 0) publication::remove(path_.c_str());
+        if (created_ && file_bytes() == fresh_header_bytes_) {
+            file_io::Stat named{};
+            if (!publication::inspect(path_, &named) && uint64_t(named.st_dev) == device_ && uint64_t(named.st_ino) == inode_)
+                publication::remove(path_);
+        }
         file_io::close_file(fd_);
         fd_ = -1;
         throw;
@@ -798,7 +854,7 @@ inline Engine::~Engine()
         if (stats_.syncs && !identity_.pending && !finalizing_)
             (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
 #endif
-        if (created_ && file_bytes() == 0)
+        if (created_ && file_bytes() == fresh_header_bytes_)
         {
             file_io::Stat info{};
             if (publication::inspect(path_.c_str(), &info) == 0 && uint64_t(info.st_dev) == device_ &&
@@ -1195,7 +1251,7 @@ inline void Engine::discover(bool allow_resume, std::optional<Identity> const& i
             saved.target.group_size, bytes};
         return;
     }
-    if (bytes == 0)
+    if (bytes == fresh_header_bytes_)
     {
         require(initial.has_value(), "empty target needs its group identity");
         identity_ = *initial;
@@ -1519,7 +1575,7 @@ inline Plan Engine::plan(Members members, MemberBatchHash const* hash)
     require(!identity_.pending, "pending construction requires resume with its saved batch");
     prepare_members(members, identity_.old_members);
     check_path();
-    require(file_bytes() == identity_.bytes, "growth target size changed");
+    require(file_bytes() == std::max(identity_.bytes, fresh_header_bytes_), "growth target size changed");
     reset_encoding();
     Plan result;
     result.new_members = uint16_t(identity_.old_members + members.size());
@@ -1608,7 +1664,7 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
     PhaseTimer timing(stats_, WorkPhase::plan, config_.progress);
     prepare_members(members, 0);
     check_path();
-    require(file_bytes() == 0 && identity_.bytes == 0, "fresh growth target size changed");
+    require(file_bytes() == fresh_header_bytes_ && identity_.bytes == 0, "fresh growth target size changed");
     reset_encoding();
     Plan result;
     result.fresh_single_pass = true;
@@ -1896,7 +1952,7 @@ inline void Engine::initialize_prepared(Plan& plan)
     {
         // A normal initialization failure has not changed a single old byte.
         // If killed here, explicit resume verifies the old index and trims tail.
-        file_io::resize_file(fd_, file_io::Offset(identity_.bytes));
+        file_io::resize_file(fd_, file_io::Offset(std::max(identity_.bytes, fresh_header_bytes_)));
         sync();
         throw;
     }
@@ -2483,7 +2539,10 @@ inline Result Engine::resume(Members members, MemberBatchHash const* hash)
     {
         require(members.empty(), "orphan initialization recovery needs no incoming batch");
         uint64_t const peak = file_bytes();
-        require(file_io::resize_file(fd_, file_io::Offset(identity_.bytes)) == 0, "cannot remove orphan initialization tail");
+        if (!identity_.bytes && config_.identify_new_output)
+            fresh_header_bytes_ = sizeof(Header) + identity_.memo.size();
+        auto const retained = std::max(identity_.bytes, fresh_header_bytes_);
+        require(file_io::resize_file(fd_, file_io::Offset(retained)) == 0, "cannot remove orphan initialization tail");
         sync();
         initialization_orphan_ = false;
         identity_.pending = false;

@@ -1516,6 +1516,7 @@ private:
         return seen;
     }
 public:
+    std::filesystem::path const& local_log() const { return samplers_.front().path(); }
     static uint64_t memory_bound(size_t readers = 1) { return FarmingLogSampler::memory_bound(readers) + sizeof(LocalFarmingService); }
     uint64_t memory_bytes() const { return memory_bound(samplers_.size()); }
     static std::unique_ptr<LocalFarmingService> start(std::optional<std::filesystem::path> const& local_root, uint64_t deadline_ns,
