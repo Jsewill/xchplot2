@@ -59,8 +59,10 @@ Ctrl-C on the worker when you want to stop lending.
 
 **See it working.** On the plotting machine, press `3` for **Workers**.
 Look for the worker’s name and its first delivered member. If the worker
-cannot discover the pool, select the pool in **Workers** and press `a` for
-the join command with its network address. [Network and firewall setup](REFERENCE.md#networks-and-dedicated-brokers)
+cannot find the pool, select the pool in **Workers** and press Enter.
+On the worker, run `xchplot2 compute join --broker HOST:PORT` using the
+plotting machine’s LAN address and the port shown under **Broker**.
+[Network and firewall setup](REFERENCE.md#networks-and-dedicated-brokers)
 
 ### Preview the drives or resume later
 
