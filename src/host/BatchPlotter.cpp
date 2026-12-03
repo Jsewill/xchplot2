@@ -935,7 +935,7 @@ void emit_progress_line(std::string const& log_prefix,
         view.add(Frame::resources,"Process memory",rss ? std::to_string(rss/(1u<<20))+" MiB resident" : "Resident memory unknown");
         view.add(Frame::resources,"Output rate",group_grow::dashboard_number(rate_tib_s*3600)+" TiB/hour since start");
         view.add(Frame::decisions,"Work queue",std::to_string(unclaimed)+" queued entries   "+std::to_string(in_flight_total)+" already assigned");
-        view.add(Frame::farm,"Live harvester data unavailable for this job");
+        view.add(Frame::farm, "Harvester lookups", "This plot or batch job does not monitor a harvester log.", Frame::Section::farm_status);
         if (opts.display_progress(std::move(view))) return;
     }
 
@@ -3809,7 +3809,8 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         throw std::invalid_argument("--sycl-cpu-test allocates SYCL device buffers in host RAM. "
             "Use the native CPU plotter to enforce --max-host-ram.");
     if (opts.tui) {
-        auto screen = opts.dashboard ? opts.dashboard : std::make_shared<group_grow::DashboardTerminal>(false);
+        auto screen = opts.dashboard ? opts.dashboard : std::make_shared<group_grow::DashboardTerminal>(false,
+                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance));
         auto& terminal = *screen;
         auto run_opts=opts; run_opts.tui=false; run_opts.progress=true;
         if (!terminal.active()) return run_batch(entries,run_opts);

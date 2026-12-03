@@ -10,6 +10,7 @@
 // roughly 3 s vs 7 s — about 2x throughput.
 
 #pragma once
+#include "host/DashboardAppearance.hpp"
 
 #include "host/BenchStats.hpp"
 #include "host/GpuPlotter.hpp"
@@ -163,6 +164,7 @@ struct BatchOptions {
     bool verbose           = false;
     bool check_vram_by_default = false; // Work-queue benchmarks check GPU workers.
     bool tui               = false;
+    group_grow::DashboardAppearanceOptions appearance;
     // A command which presents published paths uses the same terminal as its progress renderer.
     std::shared_ptr<group_grow::DashboardTerminal> dashboard;
     std::function<bool(group_grow::DashboardFrame)> display_progress;

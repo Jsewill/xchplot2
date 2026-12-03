@@ -91,7 +91,7 @@ struct FarmOptionScope
         {
             if (key == "--timeout-ms" && status && !live) return "--timeout-ms requires status --live";
             bool const status_input = status && (key == "--status" || key == "--no-status" || key == "--watch" ||
-                key == "--no-watch" || key == "--tui" || key == "--no-tui" || key == "--inspect" || key == "--no-inspect" ||
+                key == "--no-watch" || key == "--tui" || key == "--no-tui" || group_grow::DashboardAppearanceOptions::accepts(key) || key == "--inspect" || key == "--no-inspect" ||
                 key == "--live" || key == "--no-live" || key == "--timeout-ms" || (live && (key == "--compute" ||
                 key == "--compute-directory" || key == "--compute-broker" || key == "--harvester" || key == "--farm-adapter" ||
                 key == "--chia-root" || key == "--chia-executable")));

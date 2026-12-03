@@ -49,15 +49,15 @@ inline file_io::Stat stat(Handle const& handle, file_io::FileUse use = file_io::
 { file_io::Stat result{}; require(!file_io::inspect_fd(handle.fd, &result, use), "cannot inspect farm inventory handle"); return result; }
 #ifdef _WIN32
 inline Handle windows_open(fs::path const& path, bool directory, bool retirement = false, bool share_delete = false,
-    file_io::FileUse use = file_io::FileUse::group)
+    file_io::FileUse use = file_io::FileUse::group, bool share_write = false)
 {
-    // Held ancestors deny delete/rename. Held files also deny writes, so an
-    // adapter observes the same object throughout its bounded operation.
+    // Held ancestors deny delete/rename. Inventory file pins also deny writes.
+    // Publication may share its own payload writer to inspect the signature.
     // A retirement directory needs flush access. Only the source file needs
     // DELETE access for a handle-relative rename or disposition.
     DWORD const access = GENERIC_READ | (retirement ? GENERIC_WRITE : 0) | (retirement && !directory ? DELETE : 0);
     HANDLE native = ::CreateFileW(pos2gpu::private_storage_path(path, directory).c_str(), access,
-        (directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ) | (share_delete ? FILE_SHARE_DELETE : 0), nullptr, OPEN_EXISTING,
+        FILE_SHARE_READ | (directory || share_write ? FILE_SHARE_WRITE : 0) | (share_delete ? FILE_SHARE_DELETE : 0), nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_OVERLAPPED) |
             (retirement ? FILE_FLAG_WRITE_THROUGH : 0), nullptr);
     if (native == INVALID_HANDLE_VALUE)

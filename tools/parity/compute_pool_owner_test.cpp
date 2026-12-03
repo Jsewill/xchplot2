@@ -1523,6 +1523,10 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     require(args.max_ram + args.pool_codec_ram + args.pool_offer_ram + pos2gpu::ComputeSession::memory_bytes == total,
         "mixed owner, codec, session and private device grants exceed the combined cap");
     auto session = std::make_unique<pos2gpu::ComputeSession>(args);
+    auto const pools = session->dashboard_pools();
+    require(pools.size() == 1 && pools[0].id == owner.pool_id && pools[0].name == owner.name &&
+        !pools[0].advertised && pools[0].endpoint.empty() && pools[0].pairing == false,
+        "a job with discovery disabled invented a remote address or an enrollment listener");
     Backend mixed; mixed.cpu_scheduler = std::make_shared<CodecScheduler>(1);
     mixed.test_local_resources = local_resources;
     mixed.configure_network(args);
@@ -1714,6 +1718,73 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
 
 #if defined(__linux__) || defined(_WIN32)
 std::string const multi_observer_job(64, 'e');
+DashboardFrame dashboard_lookup_fixture()
+{
+    using namespace std::chrono_literals;
+    using namespace grow_controller_test;
+    auto const now = DiskIoGovernor::Clock::now();
+    Arguments args;
+    std::vector<DiskIoGovernor::FarmingScope> scopes{{"reader.log", {{"disk-a", {}}}}, {"reader.log", {{"disk-b", {}}}},
+        {"missing.log", {}}, {"mixed.log", {}}};
+    args.disk_io = std::make_shared<DiskIoGovernor>(DiskIoGovernor::sample_device, 8, DiskIoGovernor::Mode::observed_farm, scopes);
+    FarmingServiceRecord seen; seen.at = now; seen.log_seen = true;
+    args.disk_io->record_farming_service(seen, 1000000000, 0);
+    args.disk_io->record_farming_service({now - 2s, 1200000000, 1, 17, true}, 1000000000, 0);
+    args.disk_io->record_farming_service(seen, 1000000000, 1);
+    FarmingServiceRecord gap; gap.at = now; gap.gap = true;
+    args.disk_io->record_farming_service(gap, 1000000000, 1);
+    args.disk_io->record_farming_service({now - 2s, 1000000, 0, 12, true}, 1000000000, 3);
+    args.disk_io->record_farming_service({now - 1s, 2000000}, 0, 3);
+    args.disk_io->refresh_farming_sources(now);
+    DashboardFrame frame; frame.add(DashboardFrame::farm, "Existing reader note");
+    dashboard_farm_io(frame, args, now, 1000000000, {}, false);
+    return frame;
+}
+bool matching_dashboard_lookups(DashboardFrame const& frame)
+{
+    if (frame.farm_observations.size() != 4) return false;
+    auto const& a = frame.farm_observations;
+    auto const& rows = frame.rows[DashboardFrame::farm];
+    return !frame.omitted_farm_observations && rows.size() == 6 && rows[1].section == DashboardFrame::Section::farm_io &&
+        rows[1].detail.find("1 of 4 harvester scopes") != rows[1].detail.npos &&
+        a[0].source == a[1].source && a[0].scope.find("disk-a") != a[0].scope.npos && a[1].scope.find("disk-b") != a[1].scope.npos &&
+        a[0].fallback_row == 2 && a[1].fallback_row == 3 && rows[2].section == DashboardFrame::Section::lookups &&
+        a[0].deadline_ns == 1000000000 && a[0].window.completions == 1 && a[0].window.p95_ns == 1200000000 &&
+        a[0].window.loaded_plots == 17 && a[0].window.counts_known && a[0].window.missed_deadline == 1 &&
+        a[0].window.lookup_pressure == true && a[0].window.age_ms == 2000 && a[1].window.log_observed &&
+        !a[1].window.completions && a[1].window.incomplete && !a[1].window.lookup_pressure &&
+        !a[2].window.log_observed && !a[2].window.completions && !a[2].window.incomplete &&
+        a[3].window.completions == 2 && !a[3].window.counts_known && !a[3].window.deadline_known && !a[3].window.lookup_pressure &&
+        rows[5].detail.find("Overrun count unknown.") != std::string::npos;
+}
+void dashboard_many_lookups(DashboardFeed& feed, std::string const& job, FarmingOwnerHealth const& owner)
+{
+    using namespace grow_controller_test;
+    using Frame = DashboardFrame;
+    auto now = DiskIoGovernor::Clock::now();
+    Arguments args;
+    std::vector<DiskIoGovernor::FarmingScope> scopes;
+    for (size_t i = 0; i < 270; ++i) scopes.push_back({"harvester-" + std::to_string(i) + ".log", {}});
+    args.disk_io = std::make_shared<DiskIoGovernor>(DiskIoGovernor::sample_device, 8, DiskIoGovernor::Mode::observed_farm, scopes);
+    args.disk_io->record_farming_service({now, 1800000000, 1, 17, true}, 1000000000, 230);
+    args.disk_io->record_farming_service({now - std::chrono::seconds(1), 120000000}, 0, 230);
+    Frame frame; frame.title = "Large farm";
+    dashboard_farm_io(frame, args, now, 1000000000, {}, false);
+    require(frame.farm_observations.size() == 256 && frame.omitted_farm_observations == 14 &&
+        frame.farm_observations[230].window.missed_deadline == 1 && !frame.farm_observations[230].window.deadline_known &&
+        frame.farm_observations[230].fallback_row == 231 && frame.rows[Frame::farm][231].detail.find("1800.0 ms") != std::string::npos &&
+        frame.rows[Frame::farm][231].detail.find("At least 1 observed overrun.") != std::string::npos && !frame.farm_observations.back().fallback_row,
+        "a large owner lost a later harvester or linked a fallback beyond the existing Farm view");
+    feed.publish(frame);
+    auto attached = DashboardFeed::read(job, owner);
+    require(attached && attached->farm_observations.size() > 16 && attached->farm_observations.size() < 230 &&
+        attached->omitted_farm_observations == scopes.size() - attached->farm_observations.size() &&
+        attached->rows[Frame::farm].size() > 231 && attached->rows[Frame::farm][231].value == "harvester-230.log" &&
+        attached->rows[Frame::farm][231].detail == frame.rows[Frame::farm][231].detail &&
+        std::none_of(attached->farm_observations.begin(), attached->farm_observations.end(),
+            [](auto const& o) { return o.fallback_row == 231; }),
+        "a full live attachment hid the late harvester's text fallback or reported the wrong source count");
+}
 int dashboard_reader(char** argv)
 {
     FarmingOwnerHealth owner; owner.lock_held = owner.local_process_proven = owner.heartbeat_current = true;
@@ -1726,7 +1797,7 @@ int dashboard_reader(char** argv)
     {
         auto frame = DashboardFeed::read(multi_observer_job, owner);
         if (frame && frame->title == "Shared owner" && frame->rows[DashboardFrame::resources].size() == 1 &&
-            frame->rows[DashboardFrame::resources].front().value == "resource visible") return 0;
+            frame->rows[DashboardFrame::resources].front().value == "resource visible" && matching_dashboard_lookups(*frame)) return 0;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     } while (std::chrono::steady_clock::now() < until);
     return 1;
@@ -1754,8 +1825,60 @@ int run_dashboard_reader(FarmingOwnerHealth const& owner, fs::path const& marker
 #endif
 }
 #endif
+void dashboard_resource_history()
+{
+    using Frame = DashboardFrame;
+    using Kind = Frame::ResourceKind;
+    hardware_telemetry_detail::History history;
+    history.begin(0);
+    history.record(Kind::network_receive, "port", {}, 125000000);
+    history.begin(780);
+    history.record(Kind::network_receive, "port", 0, 125000000);
+    history.begin(1920); // The interface disappeared for this observation.
+    history.begin(6150);
+    history.record(Kind::network_receive, "port", 32000, 125000000);
+    history.begin(6150);
+    require(history.series().size() == 1 && history.series()[0] == Frame::ResourceSeries{
+        Kind::network_receive, "port", 125000000, {{0, {}}, {780, 0}, {1920, {}}, {6150, 32000}}},
+        "a missing, idle, delayed or repeated resource observation changed the measured interval");
+    for (size_t t = 1; t <= Frame::resource_samples + 1; ++t)
+    {
+        history.begin(6150 + t * 1000);
+        for (unsigned i = 0; i < 60; ++i) history.record(Kind::disk_write, "disk" + std::to_string(i), i);
+    }
+    require(history.series().size() == Frame::resource_devices &&
+        std::all_of(history.series().begin(), history.series().end(), [](auto const& s) {
+            return s.kind == Kind::disk_write && s.samples.size() == Frame::resource_samples &&
+                s.samples.front().at_ms == 8150 && !s.scale;
+        }), "resource history grew with the device inventory or retained an expired interface");
+
+    Frame::ResourceSeries slow{Kind::disk_write, "disk", {}, {
+        {0, 0}, {5000, 4}, {10000, 8}, {15000, 4}, {20000, {}}, {25000, 2}, {50000, 6}}};
+    DashboardGraph graph(slow, 51, 2, 0, 50000);
+    auto const& baseline = graph.rows.back();
+    require(baseline[0] == '_' && baseline.substr(1, 15).find(' ') == std::string::npos &&
+        baseline.substr(16, 9) == std::string(9, ' ') && baseline[25] != ' ' &&
+        baseline.substr(26, 24) == std::string(24, ' ') && baseline[50] != ' ',
+        "five-second readings, measured zero, an unknown sample or a long gap drew an incorrect chart");
+
+    HardwareTelemetry host;
+    Frame initial; host.sample(initial, uint64_t(1) << 30, 1);
+    for (auto const& series : initial.resource_history)
+    {
+        require(series.samples.size() == 1 && !series.samples[0].at_ms, "a new observer inherited older host readings");
+        if (series.kind == Kind::process_cpu) require(series.target == "Owner CPU" && !series.samples[0].value,
+            "the first process CPU observation fabricated a busy interval");
+        if (series.kind == Kind::host_ram) require(series.target == "Host RAM" && series.scale && series.samples[0].value &&
+            *series.samples[0].value <= *series.scale, "available host RAM lost its observed capacity");
+    }
+    require(std::any_of(initial.resource_history.begin(), initial.resource_history.end(), [](auto const& s) {
+        return s.kind == Kind::process_cpu;
+    }), "owner CPU history was absent on the first host poll");
+}
+
 void owner_dashboard_feed()
 {
+    dashboard_resource_history();
     DashboardJob healed;
     DashboardFrame::Ledger present{"/farm/a", "missing-outputs", true, 2, 5, 1, 3, 3, 9};
     DashboardFrame::Ledger absent{"/farm/b", "unavailable", false, {}, {}, {}, {}, 1, 3};
@@ -1780,15 +1903,20 @@ void owner_dashboard_feed()
         grow_controller_test::ConstructionTarget{literal, {}}.label() == file_io::path_text(literal),
         "construction labels lost the assigned ordinal or changed an explicitly named file");
     healed.granted(middle, "RAM", 1, 1);
-    healed.waiting(next, dashboard_group_prefix(2) + "storage lease", middle);
+    healed.waiting(next, "a free disk writer", middle);
+    auto const peer = grow_controller_test::ConstructionTarget{fs::path("/farm/b"), 0}.label();
+    healed.waiting(peer, "controller RAM", middle);
     DashboardFrame queued; healed.fill(queued, false);
     auto const& admissions = queued.rows[DashboardFrame::decisions];
     require(std::any_of(admissions.begin(), admissions.end(), [&](auto const& row)
-        { return row.value == "Active grant" && row.detail.starts_with("Group 2   RAM") && row.detail.ends_with(middle); }) &&
+        { return row.section == DashboardFrame::Section::active && row.value == middle && row.detail.starts_with("RAM   active for "); }) &&
         std::any_of(admissions.begin(), admissions.end(), [&](auto const& row)
-        { return row.value == "Waiting for admission" && row.detail.starts_with("Group 3   storage lease") && row.detail.ends_with(next) &&
-            row.detail.find("Held by " + middle) != std::string::npos; }),
-        "a waiting or held grant lost its distinct group at the same destination");
+        { return row.section == DashboardFrame::Section::waiting && row.value == next && row.detail.starts_with("Waiting for a free disk writer.") &&
+            row.detail.find("In use by " + middle + ".") != std::string::npos; }) &&
+        std::any_of(admissions.begin(), admissions.end(), [&](auto const& row)
+        { return row.section == DashboardFrame::Section::waiting && row.value == peer && row.detail.starts_with("Waiting for controller RAM.") &&
+            row.detail.find("In use by " + middle + ".") != std::string::npos; }),
+        "a waiting or held grant lost its group, destination, reason or holder");
     healed.published(3, 0, DashboardJob::LaneFile{0, 1}, "/farm/a/middle", "group-limit");
     healed.released(middle, "/farm/a/middle");
     healed.granted(next, "RAM", 0, 2);
@@ -1808,7 +1936,7 @@ void owner_dashboard_feed()
         { return row.value == "Published" && row.detail.starts_with("Group 2   ") &&
             row.detail.find("s from grant to publication   forecast 1.00 s") != row.detail.npos && row.detail.ends_with("   /farm/a/middle"); }) &&
         std::none_of(decisions.begin(), decisions.end(), [&](auto const& row)
-        { return row.value.starts_with("Active grant") || row.value.starts_with("Waiting for admission") ||
+        { return row.section == DashboardFrame::Section::active || row.section == DashboardFrame::Section::waiting ||
             (row.value == "Published" && (row.detail.ends_with(next) || row.detail.ends_with(middle))); }),
         "a release reported an assignment as its publication or left a stale grant");
     auto const& activity = after.rows[DashboardFrame::stages];
@@ -2018,9 +2146,38 @@ void owner_dashboard_feed()
     std::memcpy(corrupt.data() + offsetof(dashboard_feed_detail::OperationsHeader, bytes), &truncated, sizeof(truncated));
     require(!dashboard_feed_detail::read_operations(corrupt, fallback) && fallback.title == "Legacy frame" && fallback.ledger.empty(),
         "a malformed ledger count leaked a partial extension into the legacy display");
+    auto labelled = rich;
+    using Kind = DashboardFrame::ResourceKind;
+    using Section = DashboardFrame::Section;
+    labelled.resource_history = {{Kind::disk_write, "disk0", {}, {{1000, {}}, {2180, 0}, {5950, 31250.5}}},
+        {Kind::gpu_activity, "card1", 100, {{5950, 78}}}};
+    labelled.job_pools = {{std::string(64, 'a'), "Local owner", "192.0.2.1:18444", "code", true, true},
+        {std::string(64, 'b'), "Enrolled", {}, {}, false, {}}};
+    labelled.rows[DashboardFrame::workers][0].section = Section::pools;
+    labelled.add(DashboardFrame::workers, "One", {}, Section::workers);
+    labelled.add(DashboardFrame::workers, "Two", {}, Section::workers);
+    labelled.rows[DashboardFrame::stages][0].section = Section::active;
+    feed.publish(labelled);
+    for (int repeat = 0; repeat < 2; ++repeat)
+    {
+        auto view = DashboardFeed::read(job, owner);
+        require(view && view->resource_history == labelled.resource_history && view->job_pools == labelled.job_pools &&
+            view->rows[DashboardFrame::workers][0].section == Section::pools &&
+            view->rows[DashboardFrame::workers][1].section == Section::workers && view->rows[DashboardFrame::workers][2].section == Section::workers &&
+            view->rows[DashboardFrame::stages][0].section == Section::active && view->rows[DashboardFrame::resources][0].section == Section::general &&
+            view->activity_start == rich.activity_start && view->ledger.size() == 2,
+            "an attached redraw changed a history, section, stage boundary or legacy row");
+    }
+    std::array<char, 512> observations{};
+    auto const observation_bytes = dashboard_feed_detail::write_observations(observations, labelled);
+    require(observation_bytes > sizeof(dashboard_feed_detail::ObservationsFooter) &&
+        !dashboard_feed_detail::read_observations(std::span(observations).last(observation_bytes - 1), fallback) &&
+        fallback.resource_history.empty() && fallback.title == "Legacy frame",
+        "an incomplete resource trailer changed the legacy frame");
     auto open_frame = rich; open_frame.progress.reset(); open_frame.member_limit_progress.emplace(4, 12);
     feed.publish(open_frame); got = DashboardFeed::read(job, owner);
-    require(got && !got->progress && got->member_limit_progress == open_frame.member_limit_progress && got->elapsed_seconds == 48,
+    require(got && !got->progress && got->member_limit_progress == open_frame.member_limit_progress && got->elapsed_seconds == 48 &&
+        got->resource_history.empty() && got->job_pools.empty() && got->rows[DashboardFrame::workers][0].section == Section::general,
         "attaching changed an open member ceiling into an exact completion target");
     dashboard_feed_detail::write_operations(extension, open_frame);
     std::memcpy(&header, extension.data(), sizeof(header));
@@ -2059,7 +2216,25 @@ void owner_dashboard_feed()
         std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     require(fs::exists(first_path) && fs::exists(second_path) && shared.wants_frame(),
         "separate local observers could not attach to their live job");
-    DashboardFrame common; common.title = "Shared owner"; common.add(DashboardFrame::resources, "resource visible");
+    auto common = dashboard_lookup_fixture();
+    require(matching_dashboard_lookups(common), "owner mixed lookup measurements, scope, deadline or log coverage");
+    common.title = "Shared owner"; common.add(DashboardFrame::resources, "resource visible");
+    auto crowded = common;
+    crowded.farm_observations[0].scope.assign(600, 'x');
+    crowded.omitted_farm_observations = 7;
+    std::array<char, 128> limited{};
+    auto const farm_bytes = dashboard_feed_detail::write_farm_observations(limited, crowded);
+    auto decoded = common;
+    require(farm_bytes && dashboard_feed_detail::read_farm_observations(limited, decoded) &&
+        decoded.farm_observations.size() == 1 && decoded.omitted_farm_observations == 10 &&
+        decoded.farm_observations[0].fallback_row == 3 && decoded.farm_observations[0].window.incomplete &&
+        decoded.rows[DashboardFrame::farm][2].section == DashboardFrame::Section::lookups,
+        "an omitted lookup source hid another source's fallback or lost the omitted count");
+    decoded.rows[DashboardFrame::farm].resize(2);
+    require(dashboard_feed_detail::read_farm_observations(limited, decoded) && !decoded.farm_observations[0].fallback_row &&
+        !dashboard_feed_detail::read_farm_observations(std::span(limited).last(farm_bytes - 1), decoded),
+        "a missing text row or an incomplete lookup attachment created a fallback link");
+    dashboard_many_lookups(feed, job, owner);
     // Readers or writer may deliberately skip a busy frame.
     while (std::chrono::steady_clock::now() < until)
     {

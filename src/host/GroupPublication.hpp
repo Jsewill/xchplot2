@@ -406,17 +406,26 @@ inline bool unrelated_short_sibling(fs::path const& group, file_io::Stat const& 
         saved_group.st_size < file_io::Offset(header_bytes) ||
         !file_io::is_regular(saved_sibling.st_mode) || saved_sibling.st_nlink != 1 || saved_sibling.st_size <= 0 ||
         saved_sibling.st_size >= file_io::Offset(header_bytes)) return false;
-    auto signature = [&](fs::path const& path, file_io::Stat const& saved) -> std::optional<bool> {
+    auto signature = [&](fs::path const& path, file_io::Stat const& saved, [[maybe_unused]] bool payload) -> std::optional<bool> {
         farm::inventory_detail::RootHandle parent(path.has_parent_path() ? path.parent_path() : fs::path("."), use);
+#ifdef _WIN32
+        // The construction engine already holds the payload open for writing.
+        // Pin its name against renames and repeat the signature read below.
+        // The unrelated sibling still denies writers for the whole observation.
+        auto const name = farm::inventory_detail::relative(file_io::path_text(path.filename()));
+        auto const handle = farm::inventory_detail::windows_open(parent.path / name, false, false, false, use, payload);
+#else
         farm::inventory_detail::SourceHandle file(parent, file_io::path_text(path.filename()), false, false, use);
-        auto const held = farm::inventory_detail::stat(file.handle, use);
+        auto const& handle = file.handle;
+#endif
+        auto const held = farm::inventory_detail::stat(handle, use);
         if (!file_io::same_file(held, saved) || held.st_size != saved.st_size || held.st_nlink != saved.st_nlink) return {};
         std::array<char, magic.size()> prefix{};
         auto const size = size_t(std::min<file_io::Offset>(held.st_size, prefix.size()));
         size_t done = 0;
         while (done < size)
         {
-            auto const n = file_io::read_at(file.handle.fd, prefix.data() + done, size - done, done);
+            auto const n = file_io::read_at(handle.fd, prefix.data() + done, size - done, done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return {};
             done += size_t(n);
@@ -424,9 +433,16 @@ inline bool unrelated_short_sibling(fs::path const& group, file_io::Stat const& 
         file_io::Stat current{};
         if (file_io::inspect_link(path, &current, use) || !file_io::same_file(held, current) ||
             current.st_size != held.st_size || current.st_nlink != held.st_nlink) return {};
+#ifdef _WIN32
+        if (payload)
+        {
+            std::array<char, magic.size()> confirmed{};
+            if (file_io::read_at(handle.fd, confirmed.data(), size, 0) != file_io::Count(size) || confirmed != prefix) return {};
+        }
+#endif
         return magic.starts_with(std::string_view(prefix.data(), size));
     };
-    return signature(group, saved_group) == true && signature(sibling, saved_sibling) == false;
+    return signature(group, saved_group, true) == true && signature(sibling, saved_sibling, false) == false;
 }
 inline std::optional<std::string> existing_sibling(fs::path const& target, std::string_view suffix,
     std::string_view private_name, file_io::Stat& info, file_io::FileUse use = file_io::FileUse::group,

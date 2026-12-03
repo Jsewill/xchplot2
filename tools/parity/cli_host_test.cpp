@@ -6,6 +6,7 @@
 #include "host/BatchGpuSelection.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupFile.hpp"
+#include "host/DashboardPreferences.hpp"
 #include "host/WindowsFile.hpp"
 #include "host/GroupPlotter.hpp"
 #include "host/PlotFileWriterParallel.hpp"
@@ -281,6 +282,25 @@ int main(int argc, char** argv)
         auto const saved = original ? std::optional<std::string>(original) : std::nullopt;
         set_base(settings.string().c_str());
         assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 100);
+        using namespace group_grow;
+        auto const preference = automatic.parent_path() / "dashboard.appearance";
+        assert(resolve_dashboard_appearance({}) == DashboardAppearance{} && !std::filesystem::exists(preference));
+        put(automatic, "[defaults]\ntui-layout=instrument\ntui-theme=light\n");
+        assert(cli({"verify", "test.gplot"}) == 0 && !std::filesystem::exists(preference));
+        DashboardAppearance const saved_view{DashboardLayout::explorer, DashboardTheme::mint};
+        assert(save_dashboard_appearance(saved_view).empty() && resolve_dashboard_appearance({}) == saved_view);
+        assert(pos2gpu::ConfigFile::load(automatic.string()).get("defaults", "tui-theme") == "light");
+        DashboardAppearanceOptions explicit_theme;
+        explicit_theme.set("--tui-theme", "mono");
+        assert((resolve_dashboard_appearance(explicit_theme) == DashboardAppearance{DashboardLayout::explorer, DashboardTheme::mono}));
+        assert(save_dashboard_appearance({DashboardLayout::instrument, DashboardTheme::amber}).empty());
+        assert(resolve_dashboard_appearance({}).theme == DashboardTheme::amber);
+        put(preference, "unrecognized or incomplete\n");
+        assert(resolve_dashboard_appearance({}) == DashboardAppearance{});
+        std::filesystem::remove(preference);
+        std::filesystem::create_directory(preference);
+        assert(!save_dashboard_appearance(saved_view).empty() && std::filesystem::is_directory(preference));
+        std::filesystem::remove(preference);
         put(automatic, "[verify]\ntrials = 2\n");
         assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 2);
         put(automatic, "trials=3\nfull=true\n");
@@ -460,7 +480,7 @@ int main(int argc, char** argv)
             assert(script.find("'--trials[Random challenges]:count:'") != std::string::npos);
             assert(script.find("'-n[Random challenges]:count:'") != std::string::npos);
         }
-        for (auto const* option : {"trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "create", "invite", "join", "leave", "plotting", "add-pool", "remove-pool", "background", "configure", "status", "offer-ram", "offer-vram", "max-frame-bytes", "phase-timing", "vram-margin", "max-vram", "lend-when", "windows", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
+        for (auto const* option : {"tui-layout", "tui-theme", "trials", "full", "json", "warmup", "max-host-ram", "cpu-workers", "plan", "fill", "grow", "broker", "worker", "group-members", "plan-only", "paths-from", "paths0-from", "extend", "allow-missing", "relocate", "construction", "compute-broker", "compute-local", "compute-directory", "create", "invite", "join", "leave", "plotting", "add-pool", "remove-pool", "background", "configure", "status", "offer-ram", "offer-vram", "max-frame-bytes", "phase-timing", "vram-margin", "max-vram", "lend-when", "windows", "members", "revoke", "renew-request", "renew-sign", "renew-import", "policy-export", "policy-import", "pause", "drain", "resume", "service", "restart", "remove", "max-brokers", "limit", "role"})
             assert(script.find(option) != std::string::npos);
     }
     put(config, "[batch]\ndevices=\"0\"\nquiet=0\nprogress=false\ncpu=false\nauto-spill=false\n");
@@ -1590,6 +1610,36 @@ int main(int argc, char** argv)
     assert(last_group_options.command == "batch");
     assert(last_group_options.workers == 3 && last_group_options.max_ram == 256ull * 1024 * 1024);
     assert(last_group_options.temporary == std::vector<std::filesystem::path>{dir});
+    put(config, "[defaults]\ntui-layout=explorer\ntui-theme=mint\n[batch]\ntui-theme=amber\n");
+    assert(capture({"batch", group_job.string(), "--resume", "--devices", "cpu", "--config", config.string()}).first == 0);
+    using group_grow::DashboardAppearance;
+    using group_grow::DashboardLayout;
+    using group_grow::DashboardTheme;
+    assert((last_options.appearance.apply() == DashboardAppearance{DashboardLayout::explorer, DashboardTheme::amber}));
+    assert(last_group_options.appearance.apply() == last_options.appearance.apply() && !last_options.tui && !last_group_options.tui);
+    auto styled_plot = group_progress;
+    styled_plot.insert(styled_plot.end(), {"--tui-layout", "instrument", "--tui-theme", "terminal"});
+    assert(capture(styled_plot).first == 0);
+    assert((last_group_options.appearance.apply() == DashboardAppearance{DashboardLayout::instrument, DashboardTheme::terminal}));
+    assert(cli({"status", dir.string(), "--tui-theme", "auto", "--config", config.string()}) == 0);
+    assert((last_group_options.appearance.apply() == DashboardAppearance{DashboardLayout::explorer, DashboardTheme::automatic}));
+    for (std::vector<std::string> route : {std::vector<std::string>{"join"}, {"discover"}, {"plotting", "add-pool"}, {"plotting", "remove-pool"}}) {
+        auto command = route;
+        command.insert(command.begin(), "compute"); command.insert(command.end(), {"--config", config.string()});
+        assert(cli(command) == 0);
+        route.insert(route.end(), {"--tui-layout", "explorer", "--tui-theme", "mint"});
+        assert(last_compute == route);
+    }
+    assert(cli({"compute", "status", "--config", config.string()}) == 0 && last_compute == std::vector<std::string>{"status"});
+    put(config, "");
+    for (auto const* command : {"plot", "batch", "plan", "fill", "grow", "status"}) {
+        std::string errors;
+        auto result = capture({command, "--tui-theme", "ultraviolet", "--config", config.string()}, &errors);
+        assert(result.first != 0 && errors.find("--tui-theme requires") != errors.npos);
+    }
+    put(config, "[plan]\ntui-layout=cartography\n");
+    assert(cli({"plan", dir.string(), "--config", config.string()}) != 0);
+    put(config, "");
     group_args.insert(group_args.end(), {"--group-members", "4"});
     assert(capture(group_args).first != 0);
     auto const invalid_job = dir / "invalid-group.tsv";

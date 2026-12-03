@@ -251,7 +251,7 @@ struct Socket
         if (!okay) { close_socket(fd); fd = invalid_socket; }
     }
     ~Socket() { if (fd != invalid_socket) close_socket(fd); }
-    void send(std::span<uint8_t const> bytes, sockaddr_storage const* peer = nullptr, socklen_t peer_size = 0) const
+    bool send(std::span<uint8_t const> bytes, sockaddr_storage const* peer = nullptr, socklen_t peer_size = 0) const
     {
         sockaddr_storage destination{};
         if (!peer)
@@ -288,11 +288,10 @@ struct Socket
             auto info = reinterpret_cast<IN6_PKTINFO*>(WSA_CMSG_DATA(item));
             info->ipi6_addr = reinterpret_cast<sockaddr_in6 const&>(interface.address).sin6_addr;
             info->ipi6_ifindex = interface.index;
-            DWORD sent = 0; send_message(fd, &message, 0, &sent, nullptr, nullptr);
-            return;
+            DWORD sent = 0; return !send_message(fd, &message, 0, &sent, nullptr, nullptr) && sent == bytes.size();
         }
-        ::sendto(fd, reinterpret_cast<char const*>(bytes.data()), int(bytes.size()), 0,
-            reinterpret_cast<sockaddr const*>(peer), peer_size);
+        return ::sendto(fd, reinterpret_cast<char const*>(bytes.data()), int(bytes.size()), 0,
+            reinterpret_cast<sockaddr const*>(peer), peer_size) == int(bytes.size());
 #else
         if (bound_source)
         {
@@ -305,10 +304,9 @@ struct Socket
             auto info = reinterpret_cast<in6_pktinfo*>(CMSG_DATA(item));
             info->ipi6_addr = reinterpret_cast<sockaddr_in6 const&>(interface.address).sin6_addr;
             info->ipi6_ifindex = interface.index;
-            ::sendmsg(fd, &message, 0);
-            return;
+            return ::sendmsg(fd, &message, 0) == ssize_t(bytes.size());
         }
-        ::sendto(fd, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr const*>(peer), peer_size);
+        return ::sendto(fd, bytes.data(), bytes.size(), 0, reinterpret_cast<sockaddr const*>(peer), peer_size) == ssize_t(bytes.size());
 #endif
     }
     void query(std::string_view service) const
@@ -321,7 +319,7 @@ struct Socket
         data = mdns_htons(data, MDNS_RECORDTYPE_PTR); data = mdns_htons(data, MDNS_CLASS_IN);
         send({buffer.data(), MDNS_POINTER_DIFF(data, buffer.data())});
     }
-    void publish(mdns_record_t answer, std::span<mdns_record_t const> extra, bool goodbye,
+    bool publish(mdns_record_t answer, std::span<mdns_record_t const> extra, bool goodbye,
         sockaddr_storage const* peer, socklen_t peer_size, uint16_t query_id,
         uint16_t query_type, std::string const& query_name) const
     {
@@ -347,7 +345,7 @@ struct Socket
         }
         if (data) data = mdns_answer_add_txt_record(buffer.data(), buffer.size(), data,
             extra.data(), extra.size(), klass, ttl, &strings);
-        if (data) send({buffer.data(), MDNS_POINTER_DIFF(data, buffer.data())}, peer, peer_size);
+        return data && send({buffer.data(), MDNS_POINTER_DIFF(data, buffer.data())}, peer, peer_size);
     }
 };
 uint16_t word(std::span<uint8_t const> bytes, size_t offset)
@@ -385,6 +383,8 @@ struct ComputeDiscovery::Impl
     };
     std::map<std::string, Candidate> candidates;
     std::string diagnostic;
+    std::optional<DiscoveredCompute> announcement;
+    Clock::time_point announcement_expires{};
     explicit Impl(DiscoveryOptions value) : options(std::move(value))
     {
         require(options.role.empty() || options.role == "broker" || options.role == "worker", "invalid discovery role");
@@ -422,6 +422,7 @@ struct ComputeDiscovery::Impl
             if (socket->fd != invalid_socket) sockets.push_back(std::move(socket));
         }
         std::lock_guard lock(mutex); candidates.clear();
+        announcement.reset();
         if (sockets.empty()) diagnostic = "LAN discovery unavailable on the selected interfaces; direct broker addresses still work";
         else diagnostic = "LAN discovery active";
         return true;
@@ -447,14 +448,27 @@ struct ComputeDiscovery::Impl
         extra[4].data.txt = {view("version"), view(version)};
         extra[5].data.txt = {view("pair"), view("1")};
         size_t count = options.pairing ? 6 : 5;
+        std::optional<PairingPolicy> published_policy;
         if (options.pairing && options.broker_policy)
         {
             auto policy = PairingPolicy::Invite;
             try { policy = options.broker_policy(); } catch (std::exception const&) {}
+            published_policy = policy;
             if (policy == PairingPolicy::Invite) extra[5].data.txt.value = view("0");
             extra[6].data.txt = {view("policy"), view(pairing_policy_name(policy))}; count = 7;
         }
-        socket.publish(ptr, std::span(extra).first(count), goodbye, peer, peer_size, query_id, query_type, query_name);
+        bool const sent = socket.publish(ptr, std::span(extra).first(count), goodbye, peer, peer_size, query_id, query_type, query_name);
+        if (sent && !goodbye && !peer && options.role == "broker")
+        {
+            auto const& iface = socket.interface;
+            Endpoint endpoint{numeric_address(iface.address, iface.index), srv.data.srv.port, options.server_name};
+            std::lock_guard lock(mutex);
+            auto const now = Clock::now();
+            if (announcement && announcement->endpoint != endpoint && now < announcement_expires) return;
+            announcement = DiscoveredCompute{options.name, instance, options.role, std::move(endpoint), options.pool_id,
+                options.pairing && published_policy != PairingPolicy::Invite, published_policy};
+            announcement_expires = now + std::chrono::seconds(srv.ttl);
+        }
     }
     void receive(Socket const& socket)
     {
@@ -721,4 +735,6 @@ std::vector<Endpoint> ComputeDiscovery::brokers() const
     return result;
 }
 std::string ComputeDiscovery::status() const { std::lock_guard lock(impl_->mutex); return impl_->diagnostic; }
+std::optional<DiscoveredCompute> ComputeDiscovery::announcement() const
+{ std::lock_guard lock(impl_->mutex); return Clock::now() < impl_->announcement_expires ? impl_->announcement : std::nullopt; }
 } // namespace group_grow::pool

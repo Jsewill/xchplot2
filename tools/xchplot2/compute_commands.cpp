@@ -174,7 +174,7 @@ void help(std::string_view command)
         std::cout << "Stop assigning new plotting work to this pool. Accepted work finishes.\n";
     if (command.starts_with("plotting "))
         std::cout << "  --pool ID               select by full ID or unique prefix of four or more characters\n"
-                     "  --tui                   choose the pool interactively\n";
+                     "  --tui                   choose the pool interactively\n" << group_grow::dashboard_appearance_help;
     if (command == "configure" || command == "create" || command == "plotting add-pool")
         std::cout << "  --join-policy MODE      minimum for enrollment: open (default), approve, code or invite\n";
     if (command == "configure" || command == "create")
@@ -347,6 +347,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
         std::string name = create || add ? pool::machine_name() : "", selector;
         std::filesystem::path file;
         bool tui = false, start = true;
+        group_grow::DashboardAppearanceOptions appearance;
         std::vector<std::pair<std::string, std::string>> settings;
         ComputeOutputOptions output;
         auto select = [&](std::string const& value)
@@ -367,7 +368,8 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
                 file = std::filesystem::path(reinterpret_cast<char8_t const*>(key.c_str())); continue;
             }
             require(i + 1 < argc, "missing value for " + key); std::string value = argv[++i];
-            if (key == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
+            if ((add || remove) && group_grow::DashboardAppearanceOptions::accepts(key)) appearance.set(key, value);
+            else if (key == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
             else if (key == "--name" && (create || add || command == "invite")) name = value;
             else if (key == "--invitation" && add)
             { require(!value.empty() && file.empty(), "supply one invitation"); file = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str())); }
@@ -433,7 +435,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             // source and save a newly supplied direct route only after checking it.
             initial.plotting_source = file.empty();
             if (!file.empty()) initial.broker.clear();
-            auto member = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector, tui) :
+            auto member = file.empty() ? pair_compute_machine(directory, initial, name, "plotter", selector, tui, appearance) :
                 pool::join_pool(file, directory, pool::JoinMode::AddPool, initial);
             auto defaults = configured_compute_defaults(member.defaults, settings);
             if (!defaults.broker.empty() && defaults.broker != member.defaults.broker)
@@ -453,7 +455,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
                 auto const saved = saved_compute_pools(directory);
                 require(std::any_of(saved.begin(), saved.end(), [](auto const& value) { return value.defaults.plotting_source; }),
                     "this machine has no plotting pools to remove");
-                selector = pick_compute_pool(nullptr, saved, identity->defaults.join_policy, {}, true, true).id;
+                selector = pick_compute_pool(nullptr, saved, identity->defaults.join_policy, {}, true, true, appearance).id;
             }
             require(!selector.empty(), "choose a plotting pool with an ID or --tui");
             auto member = selected_worker_pool(*identity, selector);

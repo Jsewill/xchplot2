@@ -557,7 +557,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             }
             require(i + 1 < argc, "missing value for " + key);
             std::string const value = argv[++i];
-            if (key == "--group-id") result.group = value;
+            if (group_grow::DashboardAppearanceOptions::accepts(key)) result.appearance.set(key, value);
+            else if (key == "--group-id") result.group = value;
             else if (key == "--alternative")
             {
                 require(!value.empty(), "--alternative requires explicit names");

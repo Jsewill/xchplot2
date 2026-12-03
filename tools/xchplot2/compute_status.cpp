@@ -228,6 +228,7 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
     ComputeOutputOptions output;
     unsigned timeout = 2000;
     bool json = false, tui = false, interfaces_set = false;
+    group_grow::DashboardAppearanceOptions appearance;
     for (int i = 1; i < argc; ++i)
     {
         std::string option = argv[i];
@@ -238,7 +239,7 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
                 "  --interface NAME   browse this interface; repeat to select several\n"
                 "  --directory DIR    use this enrollment's interface defaults\n"
                 "  --timeout-ms N     discovery window, 100..60000 ms; default 2000\n"
-                "  --tui              browse pools and print the selected full pool ID\n"
+                "  --tui              browse pools and print the selected full pool ID\n" << group_grow::dashboard_appearance_help <<
                 "  --json             machine-readable pool list\n" << compute_output_help;
             return 0;
         }
@@ -246,7 +247,8 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
         if (option == "--tui" || option == "--no-tui") { tui = option == "--tui"; continue; }
         if (output.parse(option)) continue;
         require(i + 1 < argc, "missing value for " + option); std::string value = argv[++i];
-        if (option == "--interface")
+        if (group_grow::DashboardAppearanceOptions::accepts(option)) appearance.set(option, value);
+        else if (option == "--interface")
         {
             interfaces_set = true;
             if (value == "auto") options.interfaces.clear(); else options.interfaces.push_back(value);
@@ -264,7 +266,7 @@ int pos2gpu::run_compute_discover(int argc, char** argv) try
     pool::ComputeDiscovery browser(std::move(options));
     if (tui)
     {
-        auto choice = pick_compute_pool(&browser, saved, defaults.join_policy, {}, true);
+        auto choice = pick_compute_pool(&browser, saved, defaults.join_policy, {}, true, false, appearance);
         std::cout << choice.id << '\n'; return 0;
     }
     auto status = browser.status();

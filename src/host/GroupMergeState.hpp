@@ -536,10 +536,10 @@ inline MergeState::MergeState(std::string path, Config cfg, bool resume, std::op
     require(cfg.window_bytes >= sizeof(Header) && cfg.window_bytes <= SIZE_MAX && cfg.codec_bytes &&
         cfg.checkpoint_bytes && cfg.workers && cfg.capacity_bytes <= uint64_t(INT64_MAX), "invalid merge budgets");
     if (initial && !resume)
-    { fd_ = publication::open(path_.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, config.private_output, 0600); created_ = fd_ >= 0; }
+    { fd_ = create_group_target(path_, config, *initial, bootstrap_version); created_ = fd_ >= 0; }
     else fd_ = publication::open(path_.c_str(), file_io::read_write | file_io::close_on_exec | file_io::no_follow);
     if (fd_ < 0 && errno == ENOENT && initial)
-    { fd_ = publication::open(path_.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, config.private_output, 0600); created_ = fd_ >= 0; }
+    { fd_ = create_group_target(path_, config, *initial, bootstrap_version); created_ = fd_ >= 0; }
     require(fd_ >= 0, "cannot open merged destination: " + path_);
     try
     {
@@ -555,7 +555,7 @@ inline MergeState::MergeState(std::string path, Config cfg, bool resume, std::op
 #ifdef __linux__
         cow_ = growth_needs_cow_headroom(fd_);
 #endif
-        discover(resume, std::move(initial));
+        discover(resume || (created_ && config.identify_new_output), std::move(initial));
     }
     catch (...)
     {
@@ -666,7 +666,8 @@ inline void MergeState::confirm()
 inline void MergeState::restore_extent()
 {
     require(confirmed_, "merge mutation requires confirmed identity"); check_path();
-    uint64_t const committed = active ? state.storage_bytes : identity.bytes;
+    uint64_t const committed = active ? state.storage_bytes :
+        (!identity.bytes && config.identify_new_output ? sizeof(Header) + identity.memo.size() : identity.bytes);
     if (size() != committed) { trim(committed); sync(); }
     if (active && value<Header>(0).version == bootstrap_version)
     {

@@ -4,6 +4,7 @@
 #pragma once
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmOwner.hpp"
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -238,6 +239,266 @@ inline bool read_operations(std::span<char const> data, DashboardFrame& frame)
     extra.omitted[DashboardFrame::stages] = header.stages - extra.rows[DashboardFrame::stages].size();
     extra.omitted_destinations = header.destinations - extra.ledger.size();
     frame = std::move(extra); return true;
+}
+
+// Measured samples and sparse row sections occupy the end of the optional
+// display area. Older readers keep their existing rows and fixed compute slot.
+struct ObservationsFooter
+{
+    std::array<char, 8> id{'X','C','H','O','B','S','0','1'};
+    uint16_t bytes = 0, runs = 0, series = 0, pools = 0;
+};
+struct SeriesHeader
+{
+    double scale;
+    uint32_t known;
+    uint16_t name;
+    uint8_t kind, count;
+};
+struct SectionRun { uint8_t tab, first, last, section; };
+struct PoolHeader { uint16_t endpoint; uint8_t name, policy, flags, reserved; };
+static_assert(sizeof(ObservationsFooter) == 16 && sizeof(SeriesHeader) == 16 && sizeof(SectionRun) == 4);
+inline constexpr size_t max_series = 2 + 3 * DashboardFrame::resource_devices;
+static_assert(DashboardFrame::resource_samples < 32);
+
+// This optional record precedes OBS01. Previous readers still find the same
+// resources and sections at the end of the page, and the original farm rows.
+struct FarmFooter
+{
+    std::array<char, 8> id{'X','C','H','F','R','M','0','1'};
+    uint32_t omitted = 0;
+    uint16_t bytes = 0, sources = 0, runs = 0, reserved = 0;
+};
+inline constexpr std::array farm_fields{&FarmingServiceWindow::completions, &FarmingServiceWindow::eligible_completions,
+    &FarmingServiceWindow::zero_eligible_completions, &FarmingServiceWindow::loaded_plots, &FarmingServiceWindow::p50_ns,
+    &FarmingServiceWindow::p95_ns, &FarmingServiceWindow::max_ns, &FarmingServiceWindow::missed_deadline,
+    &FarmingServiceWindow::age_ms, &FarmingServiceWindow::started_before_window};
+struct FarmHeader
+{
+    uint64_t deadline;
+    uint16_t source, scope, fallback, flags;
+};
+static_assert(sizeof(FarmHeader) == 16 && sizeof(FarmFooter) == 20);
+inline size_t write_farm_observations(std::span<char> space, DashboardFrame const& frame)
+{
+    using Section = DashboardFrame::Section;
+    FarmFooter footer;
+    if (space.size() < sizeof(footer) || space.size() > UINT16_MAX) return 0;
+    auto data = space.first(space.size() - sizeof(footer));
+    auto put = [&](void const* src, size_t bytes) { std::memcpy(data.data(), src, bytes); data = data.subspan(bytes); };
+    auto const& rows = frame.rows[DashboardFrame::farm];
+    for (size_t first = 0; first < std::min<size_t>(rows.size(), 256) && data.size() >= sizeof(SectionRun);)
+    {
+        size_t last = first;
+        while (last + 1 < std::min<size_t>(rows.size(), 256) && rows[last + 1].section == rows[first].section) ++last;
+        if (rows[first].section >= Section::lookups && rows[first].section <= Section::farm_status)
+        {
+            SectionRun r{DashboardFrame::farm, uint8_t(first), uint8_t(last), uint8_t(rows[first].section)};
+            put(&r, sizeof(r)); ++footer.runs;
+        }
+        first = last + 1;
+    }
+    for (auto const& o : frame.farm_observations)
+    {
+        if (footer.sources == DashboardFrame::farm_source_limit) break;
+        auto const& w = o.window;
+        auto const numbers = w.completions ? farm_fields.size() * sizeof(uint64_t) : 0;
+        if (o.source.empty() || o.source.size() > UINT16_MAX || o.scope.size() > UINT16_MAX ||
+            sizeof(FarmHeader) + numbers + o.source.size() + o.scope.size() > data.size()) continue;
+        FarmHeader h{o.deadline_ns.value_or(0), uint16_t(o.source.size()), uint16_t(o.scope.size()),
+            o.fallback_row && *o.fallback_row < rows.size() && *o.fallback_row < 256 &&
+                rows[*o.fallback_row].section == Section::lookups ? uint16_t(*o.fallback_row) : uint16_t(UINT16_MAX),
+            uint16_t(w.counts_known | (w.deadline_known << 1) | (w.incomplete << 2) | (w.log_observed << 3) |
+                (w.lookup_pressure ? (*w.lookup_pressure ? 48 : 16) : 0) | (numbers ? 64 : 0))};
+        put(&h, sizeof(h)); put(o.source.data(), o.source.size()); put(o.scope.data(), o.scope.size());
+        if (numbers) for (auto field : farm_fields) put(&(w.*field), sizeof(uint64_t));
+        ++footer.sources;
+    }
+    footer.omitted = total(frame.farm_observations.size() - footer.sources, frame.omitted_farm_observations);
+    if (!footer.sources && !footer.runs && !footer.omitted) return 0;
+    footer.bytes = uint16_t(space.size() - data.size());
+    auto end = space.last(footer.bytes);
+    std::memmove(end.data(), space.data(), end.size() - sizeof(footer));
+    std::memcpy(end.last(sizeof(footer)).data(), &footer, sizeof(footer));
+    return footer.bytes;
+}
+inline bool read_farm_observations(std::span<char const> space, DashboardFrame& frame)
+{
+    using Section = DashboardFrame::Section;
+    FarmFooter f;
+    if (space.size() < sizeof(f) || std::memcmp(space.last(sizeof(f)).data(), f.id.data(), f.id.size())) return false;
+    std::memcpy(&f, space.last(sizeof(f)).data(), sizeof(f));
+    if (f.bytes > space.size() || f.bytes < sizeof(f) || f.reserved || f.sources > DashboardFrame::farm_source_limit ||
+        f.runs > 256 || size_t(f.runs) * sizeof(SectionRun) > f.bytes - sizeof(f)) return false;
+    auto data = space.last(f.bytes).first(f.bytes - sizeof(f));
+    auto const runs = data.first(f.runs * sizeof(SectionRun)); data = data.subspan(runs.size());
+    std::vector<DashboardFrame::FarmObservation> sources;
+    for (unsigned i = 0; i < f.sources; ++i)
+    {
+        FarmHeader h;
+        if (data.size() < sizeof(h)) return false;
+        std::memcpy(&h, data.data(), sizeof(h)); data = data.subspan(sizeof(h));
+        auto const numbers = (h.flags & 64) ? farm_fields.size() * sizeof(uint64_t) : 0;
+        if (!h.source || size_t(h.source) + h.scope + numbers > data.size() || h.flags > 127 || (h.flags & 48) == 32 ||
+            (h.fallback != UINT16_MAX && h.fallback >= 256)) return false;
+        DashboardFrame::FarmObservation o{{data.data(), h.source}, {data.data() + h.source, h.scope}, {}, {}};
+        if (h.fallback != UINT16_MAX) o.fallback_row = h.fallback;
+        data = data.subspan(size_t(h.source) + h.scope);
+        auto& w = o.window;
+        if (numbers) for (auto field : farm_fields)
+        { std::memcpy(&(w.*field), data.data(), sizeof(uint64_t)); data = data.subspan(sizeof(uint64_t)); }
+        w.counts_known = h.flags & 1; w.deadline_known = h.flags & 2; w.incomplete = h.flags & 4; w.log_observed = h.flags & 8;
+        if (h.flags & 16) w.lookup_pressure = bool(h.flags & 32);
+        if (h.deadline) o.deadline_ns = h.deadline;
+        if (w.eligible_completions > w.completions || w.zero_eligible_completions > w.completions - w.eligible_completions ||
+            w.missed_deadline > w.completions || w.started_before_window > w.completions || w.p50_ns > w.p95_ns ||
+            w.p95_ns > w.max_ns) return false;
+        sources.push_back(std::move(o));
+    }
+    if (!data.empty()) return false;
+    auto& rows = frame.rows[DashboardFrame::farm];
+    for (size_t i = 0; i < runs.size(); i += sizeof(SectionRun))
+    {
+        SectionRun r; std::memcpy(&r, runs.data() + i, sizeof(r));
+        if (r.tab != DashboardFrame::farm || r.first > r.last ||
+            r.section < uint8_t(Section::lookups) || r.section > uint8_t(Section::farm_status)) return false;
+    }
+    for (size_t i = 0; i < runs.size(); i += sizeof(SectionRun))
+    {
+        SectionRun r; std::memcpy(&r, runs.data() + i, sizeof(r));
+        for (size_t j = r.first; j <= r.last && j < rows.size(); ++j) rows[j].section = Section(r.section);
+    }
+    for (auto& o : sources)
+        if (o.fallback_row && (*o.fallback_row >= rows.size() || rows[*o.fallback_row].section != Section::lookups))
+            o.fallback_row.reset();
+    frame.farm_observations = std::move(sources); frame.omitted_farm_observations = f.omitted;
+    return true;
+}
+
+inline size_t write_observations(std::span<char> space, DashboardFrame const& frame)
+{
+    ObservationsFooter footer;
+    if (space.size() < sizeof(footer) || space.size() > UINT16_MAX) return 0;
+    auto data = space.first(space.size() - sizeof(footer));
+    auto put = [&](void const* value, size_t size)
+    { std::memcpy(data.data(), value, size); data = data.subspan(size); };
+    for (auto const& p : frame.job_pools)
+    {
+        if (footer.pools == DashboardFrame::Pool::limit) break;
+        if (!farming_update_digest(p.id) || p.name.size() > 64 || p.policy.size() > 16 || p.endpoint.size() > 320 ||
+            sizeof(PoolHeader) + p.id.size() + p.name.size() + p.policy.size() + p.endpoint.size() > data.size()) continue;
+        PoolHeader h{uint16_t(p.endpoint.size()), uint8_t(p.name.size()), uint8_t(p.policy.size()),
+            uint8_t(unsigned(p.advertised) | (p.pairing ? (*p.pairing ? 6 : 2) : 0)), 0};
+        put(&h, sizeof(h));
+        for (auto const* s : {&p.id, &p.name, &p.endpoint, &p.policy}) put(s->data(), s->size());
+        ++footer.pools;
+    }
+    for (auto const& s : frame.resource_history)
+    {
+        if (footer.series == max_series) break;
+        size_t const n = s.samples.size();
+        if (!n || n > DashboardFrame::resource_samples || s.target.empty() || s.target.size() > UINT8_MAX ||
+            sizeof(SeriesHeader) + s.target.size() + n * (sizeof(uint64_t) + sizeof(double)) > data.size()) continue;
+        SeriesHeader h{s.scale.value_or(0), 0, uint16_t(s.target.size()), uint8_t(s.kind), uint8_t(n)};
+        for (size_t i = 0; i < n; ++i) if (s.samples[i].value) h.known |= uint32_t(1) << i;
+        put(&h, sizeof(h)); put(s.target.data(), s.target.size());
+        for (auto const& p : s.samples)
+        {
+            auto const value = p.value.value_or(0);
+            put(&p.at_ms, sizeof(p.at_ms)); put(&value, sizeof(value));
+        }
+        ++footer.series;
+    }
+    for (size_t tab = 0; tab < frame.rows.size(); ++tab)
+    {
+        auto const& rows = frame.rows[tab];
+        size_t const count = std::min<size_t>(rows.size(), 256);
+        for (size_t first = 0; first < count && data.size() >= sizeof(SectionRun);)
+        {
+            auto const section = rows[first].section;
+            size_t end = first + 1;
+            while (end < count && rows[end].section == section) ++end;
+            if (section != DashboardFrame::Section::general && section <= DashboardFrame::Section::published)
+            {
+                SectionRun const run{uint8_t(tab), uint8_t(first), uint8_t(end - 1), uint8_t(section)};
+                put(&run, sizeof(run)); ++footer.runs;
+            }
+            first = end;
+        }
+    }
+    if (!footer.series && !footer.runs && !footer.pools) return 0;
+    footer.bytes = uint16_t(space.size() - data.size());
+    auto const end = space.last(footer.bytes);
+    std::memmove(end.data(), space.data(), end.size() - sizeof(footer));
+    std::memcpy(end.data() + end.size() - sizeof(footer), &footer, sizeof(footer));
+    return footer.bytes;
+}
+
+inline size_t read_observations(std::span<char const> space, DashboardFrame& frame)
+{
+    ObservationsFooter footer;
+    if (space.size() < sizeof(footer) ||
+        std::memcmp(space.last(sizeof(footer)).data(), footer.id.data(), footer.id.size())) return false;
+    std::memcpy(&footer, space.last(sizeof(footer)).data(), sizeof(footer));
+    if (footer.bytes > space.size() || footer.bytes < sizeof(footer) || footer.series > max_series ||
+        footer.runs > 256 * DashboardFrame::count || footer.pools > DashboardFrame::Pool::limit) return false;
+    auto data = space.last(footer.bytes).first(footer.bytes - sizeof(footer));
+    auto get = [&](auto& value)
+    { std::memcpy(&value, data.data(), sizeof(value)); data = data.subspan(sizeof(value)); };
+    std::vector<DashboardFrame::Pool> pools;
+    for (unsigned i = 0; i < footer.pools; ++i)
+    {
+        PoolHeader h;
+        if (data.size() < sizeof(h)) return false;
+        get(h);
+        if (h.flags > 7 || (h.flags & 6) == 4 || h.reserved || h.name > 64 || h.policy > 16 || h.endpoint > 320 ||
+            64u + h.name + h.policy + h.endpoint > data.size()) return false;
+        auto take = [&](size_t n) { std::string value(data.data(), n); data = data.subspan(n); return value; };
+        DashboardFrame::Pool p{take(64), take(h.name), take(h.endpoint), take(h.policy), bool(h.flags & 1)};
+        if (!farming_update_digest(p.id)) return false;
+        if (h.flags & 2) p.pairing = bool(h.flags & 4);
+        pools.push_back(std::move(p));
+    }
+    std::vector<DashboardFrame::ResourceSeries> histories;
+    for (unsigned i = 0; i < footer.series; ++i)
+    {
+        SeriesHeader h;
+        if (data.size() < sizeof(h)) return false;
+        get(h);
+        if (h.kind > uint8_t(DashboardFrame::ResourceKind::gpu_activity) || !h.name || h.name > UINT8_MAX ||
+            !h.count || h.count > DashboardFrame::resource_samples || (h.known >> h.count) ||
+            !std::isfinite(h.scale) || h.scale < 0 || h.name + h.count * (sizeof(uint64_t) + sizeof(double)) > data.size()) return false;
+        DashboardFrame::ResourceSeries s{DashboardFrame::ResourceKind(h.kind), {data.data(), h.name}, {}, {}};
+        if (h.scale > 0) s.scale = h.scale;
+        data = data.subspan(h.name);
+        for (unsigned p = 0; p < h.count; ++p)
+        {
+            uint64_t time; double value;
+            get(time); get(value);
+            if ((p && time <= s.samples.back().at_ms) || !std::isfinite(value) || value < 0) return false;
+            s.samples.push_back({time, {}});
+            if (h.known & (uint32_t(1) << p)) s.samples.back().value = value;
+        }
+        histories.push_back(std::move(s));
+    }
+    if (data.size() != footer.runs * sizeof(SectionRun)) return false;
+    // Validate the entire trailer before modifying any of the legacy rows.
+    auto const runs = data;
+    for (unsigned i = 0; i < footer.runs; ++i)
+    {
+        SectionRun r; get(r);
+        if (r.tab >= DashboardFrame::count || r.first > r.last || r.section > uint8_t(DashboardFrame::Section::published)) return false;
+    }
+    data = runs;
+    for (unsigned i = 0; i < footer.runs; ++i)
+    {
+        SectionRun r; get(r);
+        auto& rows = frame.rows[r.tab];
+        for (size_t j = r.first; j <= r.last && j < rows.size(); ++j) rows[j].section = DashboardFrame::Section(r.section);
+    }
+    frame.resource_history = std::move(histories);
+    frame.job_pools = std::move(pools);
+    return footer.bytes;
 }
 } // namespace dashboard_feed_detail
 
@@ -491,8 +752,17 @@ public:
             // The v3 reader stops at used and probes only the fixed compute slot.
             // Stage the extension in this same page, leaving at least half the
             // row budget to the five legacy tabs even for a full drive ledger.
-            auto const extra = dashboard_feed_detail::write_operations(std::span(page.data).first(compute_offset / 2), frame);
-            auto const row_bytes = extra ? compute_offset - extra : compute_.present ? compute_offset : page.data.size();
+            auto display = std::span(page.data).first(compute_offset);
+            auto tail = display.last(compute_offset / 4);
+            auto const reserve_farm = !frame.farm_observations.empty() ? tail.size() / 2 :
+                sizeof(dashboard_feed_detail::FarmFooter) + std::min<size_t>(frame.rows[DashboardFrame::farm].size(), 256) *
+                sizeof(dashboard_feed_detail::SectionRun);
+            auto const observations_end = dashboard_feed_detail::write_observations(tail.last(tail.size() - reserve_farm), frame);
+            auto const observations = observations_end + dashboard_feed_detail::write_farm_observations(
+                tail.first(tail.size() - observations_end), frame);
+            auto const extra = dashboard_feed_detail::write_operations(display.first(compute_offset / 2 - observations), frame);
+            auto const row_bytes = extra || observations ? compute_offset - extra - observations :
+                compute_.present ? compute_offset : page.data.size();
             if (extra) std::memmove(page.data.data() + row_bytes, page.data.data(), extra);
             std::array<bool, dashboard_feed_detail::legacy_views> full{};
             for (size_t i = 0; i < page.totals.size(); ++i)
@@ -573,9 +843,20 @@ public:
                 frame.add(DashboardFrame::View(tab), {in + 5, value}, {in + 5 + value, detail});
                 offset += 5u + value + detail;
             }
+            if (page.used <= end)
+            {
+                auto tail = std::span(page.data).first(end).last(std::min(end - page.used, end / 4));
+                auto const observations_end = dashboard_feed_detail::read_observations(tail, frame);
+                (void)dashboard_feed_detail::read_farm_observations(tail.first(tail.size() - observations_end), frame);
+            }
             for (size_t i = 0; i < page.totals.size(); ++i) if (page.totals[i] > frame.rows[i].size())
             {
-                if (frame.rows[i].size() == 256) frame.rows[i].pop_back();
+                if (frame.rows[i].size() == 256)
+                {
+                    frame.rows[i].pop_back();
+                    if (i == DashboardFrame::farm) for (auto& o : frame.farm_observations)
+                        if (o.fallback_row == frame.rows[i].size()) o.fallback_row.reset();
+                }
                 frame.add(DashboardFrame::View(i), std::to_string(page.totals[i] - frame.rows[i].size()) + " additional rows on the plotting host");
             }
             if (age_ms) *age_ms = wall - page.at_ms;

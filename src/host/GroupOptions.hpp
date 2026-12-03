@@ -1,4 +1,5 @@
 #pragma once
+#include "host/DashboardAppearance.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -78,6 +79,7 @@ struct GroupOptions : GroupComputeOptions
     std::string command;
     bool json = false, quiet = false, verbose = false, progress = false, report_metrics = true;
     bool tui = false;
+    group_grow::DashboardAppearanceOptions appearance;
     std::chrono::steady_clock::time_point command_started = std::chrono::steady_clock::now();
     std::shared_ptr<group_grow::DashboardTerminal> dashboard;
     std::shared_ptr<group_grow::DashboardJob> dashboard_job;

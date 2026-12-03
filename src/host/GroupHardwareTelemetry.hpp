@@ -18,6 +18,50 @@
 
 namespace group_grow
 {
+namespace hardware_telemetry_detail
+{
+class History
+{
+    using Frame = DashboardFrame;
+    uint64_t now_ = 0;
+    std::vector<Frame::ResourceSeries> series_;
+  public:
+    void begin(uint64_t at_ms)
+    {
+        now_ = at_ms;
+        for (auto& item : series_)
+        {
+            auto& samples = item.samples;
+            if (samples.back().at_ms == now_) continue;
+            if (samples.size() == Frame::resource_samples) samples.erase(samples.begin());
+            samples.push_back({now_, {}});
+        }
+        // A departed adapter leaves real gaps before its slot becomes available again.
+        std::erase_if(series_, [](auto const& item) {
+            return item.samples.size() == Frame::resource_samples &&
+                std::none_of(item.samples.begin(), item.samples.end(), [](auto const& s) { return s.value.has_value(); });
+        });
+    }
+    void record(Frame::ResourceKind kind, std::string const& target, std::optional<double> value,
+                std::optional<double> scale = {})
+    {
+        auto at = std::find_if(series_.begin(), series_.end(), [&](auto const& s) { return s.kind == kind && s.target == target; });
+        if (at == series_.end())
+        {
+            size_t const limit = kind == Frame::ResourceKind::process_cpu || kind == Frame::ResourceKind::host_ram ? 1 : Frame::resource_devices;
+            if (size_t(std::count_if(series_.begin(), series_.end(), [&](auto const& s) { return s.kind == kind; })) >= limit) return;
+            series_.push_back({kind, target, scale, {{now_, value}}});
+        }
+        else
+        {
+            at->scale = scale;
+            at->samples.back().value = value;
+        }
+    }
+    auto const& series() const { return series_; }
+};
+} // namespace hardware_telemetry_detail
+
 // Host counters are sampled exclusively by the observer. Physical counters
 // include other processes, and phase byte counters include cached I/O.
 class HardwareTelemetry
@@ -28,6 +72,8 @@ class HardwareTelemetry
         uint64_t read = 0, write = 0, ops = 0, milliseconds = 0;
     };
     Clock::time_point previous_{};
+    std::optional<Clock::time_point> first_;
+    hardware_telemetry_detail::History history_;
     double cpu_ = 0;
     bool cpu_known_ = false;
     std::map<std::string, Io> last_;
@@ -207,8 +253,11 @@ class HardwareTelemetry
     }
     void sample(DashboardFrame& frame, uint64_t ram, unsigned cpus, DiskIoGovernor const* bandwidth = nullptr)
     {
+        using Kind = DashboardFrame::ResourceKind;
         auto const now = Clock::now();
         auto const dt = std::chrono::duration<double>(now - previous_).count();
+        if (!first_) first_ = now;
+        history_.begin(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - *first_).count()));
         double cpu = 0;
         bool cpu_known = false;
         std::optional<uint64_t> rss;
@@ -241,15 +290,24 @@ class HardwareTelemetry
             frame.add(DashboardFrame::resources, std::move(s), std::move(detail));
         };
         auto const cpu_budget = "Thread budget " + std::to_string(cpus);
+        std::optional<double> active_cores;
         if (cpu_known && cpu_known_ && dt > 0 && cpu >= cpu_)
-            add("Owner CPU", dashboard_number((cpu - cpu_) / dt, 1) + " active cores over " +
+        {
+            active_cores = (cpu - cpu_) / dt;
+            add("Owner CPU", dashboard_number(*active_cores, 1) + " active cores over " +
                 dashboard_number(dt, 1) + " s. " + cpu_budget + ". Includes controller and receiver threads.");
+        }
         else
             add("Owner CPU", (cpu_known ? "Collecting the first interval. " : "Usage unavailable. ") + cpu_budget);
+        history_.record(Kind::process_cpu, "Owner CPU", active_cores);
         auto mib = [](uint64_t bytes) { return std::to_string(bytes / (1024 * 1024)) + " MiB"; };
         add("Owner RAM", (rss ? mib(*rss) + " resident" : "Resident memory unknown") + "   plotting cap " + mib(ram));
         auto const host_memory = profile_detail::memory_bound();
-        if (host_memory.observed) add("Host RAM", mib(host_memory.available) + " available");
+        if (host_memory.observed)
+        {
+            add("Host RAM", mib(host_memory.available) + " available");
+            history_.record(Kind::host_ram, "Host RAM", double(host_memory.available), double(host_memory.capacity));
+        }
 #ifdef __linux__
         std::map<std::string, Io> next;
         struct ControllerTraffic
@@ -263,8 +321,16 @@ class HardwareTelemetry
                         double link_mbps = 0) {
             auto old = last_.find(key);
             next.emplace(key, io);
-            if (old == last_.end() || dt <= 0 || io.read < old->second.read || io.write < old->second.write) return;
+            auto const kind = disk ? Kind::disk_write : Kind::network_receive;
+            std::optional<double> scale;
+            if (!disk && link_mbps > 0) scale = link_mbps * 1e6 / 8;
+            if (old == last_.end() || dt <= 0 || io.read < old->second.read || io.write < old->second.write)
+            {
+                history_.record(kind, name, {}, scale);
+                return;
+            }
             double r = double(io.read - old->second.read) / dt, w = double(io.write - old->second.write) / dt;
+            history_.record(kind, name, disk ? w : r, scale);
             extra += "   " + dashboard_number(dt, 1) + " s interval";
             if (disk)
             {
@@ -367,8 +433,10 @@ class HardwareTelemetry
                 Nvml::Memory m{};
                 if (nvml_.device(i, &d)) continue;
                 std::string reading;
-                if (nvml_.utilization && !nvml_.utilization(d, &u))
+                auto const name = "NVIDIA GPU " + std::to_string(i);
+                if (nvml_.utilization && !nvml_.utilization(d, &u) && u.gpu <= 100)
                 {
+                    history_.record(Kind::gpu_activity, name, u.gpu, 100);
                     reading = std::to_string(u.gpu) + "% kernel-active   ";
                     measured_gpu = true;
                 }
@@ -380,7 +448,7 @@ class HardwareTelemetry
                     reading += "   SM clock " + std::to_string(value) + " MHz";
                 if (nvml_.temperature && !nvml_.temperature(d, 0, &value))
                     reading += "   " + std::to_string(value) + " C";
-                add("NVIDIA GPU " + std::to_string(i), "Device-wide   " + reading);
+                add(name, "Device-wide   " + reading);
             }
         std::error_code ec;
         for (auto const& card : std::filesystem::directory_iterator("/sys/class/drm", ec))
@@ -390,6 +458,7 @@ class HardwareTelemetry
                 continue;
             auto busy = number(card.path() / "device" / "gpu_busy_percent");
             if (!busy || *busy > 100) continue;
+            history_.record(Kind::gpu_activity, name, double(*busy), 100);
             std::string s = std::to_string(*busy) + "% GPU busy";
             if (auto used = number(card.path() / "device" / "mem_info_vram_used"))
                 s += "   VRAM " + mib(*used) + " used";
@@ -404,6 +473,7 @@ class HardwareTelemetry
         cpu_ = cpu;
         cpu_known_ = cpu_known;
         previous_ = now;
+        frame.resource_history = history_.series();
     }
 };
 } // namespace group_grow

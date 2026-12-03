@@ -129,10 +129,16 @@ the plot directories in your harvester configuration. If you plot on a
 different machine, use the [intended harvester's profile](REFERENCE.md#farming-layout).
 
 Add `--tui` to `fill` to see seconds per newly published member, members on
-disk, and which workers are delivering results. Press `4` to see why a group
-is waiting, `5` to check a drive for missing groups, or `6` to follow work
-from generation through publication. Select a row and press Enter for details.
-Run `xchplot2 status /mnt/plots --tui` in another terminal to attach.
+disk, and which workers are delivering results. Press `4` for Plot activity to
+follow a group through publication or see why it is waiting. Press `5` for
+Farm to check a drive for missing groups, then `o` for Farm observations.
+With a harvester log connected, you can see which lookups went over their
+deadline while plotting. Select a row and press Enter for details. Esc takes
+you back. Run `xchplot2 status /mnt/plots --tui` in another terminal to attach.
+Press `t` to switch between Instrument panel and Farm explorer or change the
+colors. Enter applies your choice to the current terminal, and `s` saves it
+for future dashboards. To open Farm explorer with a light background, run
+`xchplot2 status /mnt/plots --tui --tui-layout explorer --tui-theme light`.
 Use `pause`, `drain`, `resume` and `retire` to control
 the job or individual destinations. You can also
 [revise an existing fill](REFERENCE.md#revising-a-running-fill) as capacity changes.

@@ -198,6 +198,7 @@ void command_help_all(std::string_view command)
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions, construction details and metrics\n"
         "  --tui                     show the live dashboard and worker onboarding\n"
+        << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
         "  --progress / --no-progress  force aggregate progress on or off\n";
     std::cout << pos2gpu::plot_runtime_help;
     std::cout << "Construction recovery requires compatible checkpoint format, algorithm and\n"
@@ -219,6 +220,7 @@ void command_help(std::string_view command, bool all)
             "Supply a saved member or its recorded parent. Without a selector, use the current directory.\n\n"
             "  --watch                  refresh until interrupted\n"
             "  --tui                    watch in an interactive dashboard (q closes)\n"
+            << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
             "  --inspect                scan outputs and check recovery checkpoints\n"
             "  --live                   query shared compute and migration service readiness\n"
             "  --timeout-ms N           total live query time in milliseconds, 100..60000; default 5000\n"
@@ -336,6 +338,7 @@ void command_help(std::string_view command, bool all)
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions and construction details\n"
         "  --tui                     show the live dashboard and worker onboarding\n"
+        << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
         "  --progress / --no-progress  force aggregate progress on or off\n"
         "\nk28 is the farming size; smaller sizes are for testing.\n"
         "Estimates cover this job and use assumed service costs.\n"
@@ -380,6 +383,7 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
     tokens.emplace_back(options.tui ? "--tui" : options.progress ? "--progress" : "--no-progress");
     tokens.insert(tokens.end(), extra.begin(), extra.end());
     auto args = command_arguments("plot", std::move(tokens));
+    args.appearance = options.appearance;
     args.report_metrics = false;
     return args;
 }

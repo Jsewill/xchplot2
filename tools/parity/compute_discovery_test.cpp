@@ -160,6 +160,7 @@ int main()
         auto second = std::make_unique<ComputeDiscovery>(options);
         eventually([&] { return browser.brokers().size() == 2; }, "concurrent brokers on one machine collided");
         options.pool_id = random_token(); options.listeners.front().port = 18446; options.pairing = true;
+        options.broker_policy = [] { return PairingPolicy::Code; };
         ComputeDiscovery other_pool(options);
         DiscoveryOptions public_options; public_options.interfaces = {"lo"};
         ComputeDiscovery public_browser(public_options);
@@ -171,10 +172,17 @@ int main()
                 if (service.role != "broker" || !service.endpoint.server_name.empty())
                     throw std::runtime_error("public discovery supplied a trusted route");
                 enrolled |= service.pool_id == enrolled_pool && service.endpoint.port == 18445 && !service.pairing;
-                other |= service.pool_id == options.pool_id && service.endpoint.port == 18446 && service.pairing;
+                other |= service.pool_id == options.pool_id && service.endpoint.port == 18446 && service.pairing &&
+                    service.policy == PairingPolicy::Code;
             }
             return enrolled && other;
         }, "public discovery did not find both independent pools");
+        eventually([&] {
+            auto const advertised = other_pool.announcement(), closed = second->announcement();
+            return advertised && advertised->pool_id == options.pool_id && advertised->endpoint.host == "127.0.0.1" &&
+                advertised->endpoint.port == 18446 && advertised->pairing && advertised->policy == PairingPolicy::Code &&
+                closed && closed->pool_id == enrolled_pool && !closed->pairing && !public_browser.announcement();
+        }, "displayed pool identity, listener or consent differs from the actual announcement");
         auto inventory = public_browser.pools();
         auto choices = pool_choices(inventory, {}, PairingPolicy::Invite);
         for (auto const& id : {enrolled_pool, options.pool_id})

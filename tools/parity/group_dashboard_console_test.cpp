@@ -139,7 +139,7 @@ void foreground(bool private_console)
     int channel[2];
     check(!::_pipe(channel, 65536, _O_BINARY), "could not create machine output pipe");
     check(!::_dup2(channel[1], ::_fileno(stdout)) && ::SetStdHandle(STD_OUTPUT_HANDLE, native(stdout)), "could not redirect machine output");
-    ::_close(channel[1]); ::_putenv("TERM=xterm");
+    ::_close(channel[1]); ::_putenv("TERM=xterm"); ::_putenv("NO_COLOR=");
     std::cout << "{\"durable\":1}\n" << std::flush;
     group_grow::DashboardFrame frame;
     frame.title = "Private console";
@@ -169,9 +169,122 @@ void foreground(bool private_console)
             keys(input, input_keys);
             check(dashboard.keys(), "dashboard did not receive a console key");
             dashboard.draw(frame);
-            check(console.take().find(expected) != std::string::npos, expected);
+            auto output = console.take();
+            check(output.find(expected) != std::string::npos, expected);
+            return output;
         };
+        using group_grow::DashboardAppearance;
+        using group_grow::DashboardLayout;
+        using group_grow::DashboardTheme;
+        press(L"t", "> Instrument panel");
+        press(L"e", "> Farm explorer");
+        auto const amber = press(L"3", "> 3  Amber");
+        auto const mono = press(L"6", "> 6  Monochrome");
+        check(amber.find("\033[0;") != std::string::npos && mono.find("\033[0;") == std::string::npos,
+            "color and monochrome previews did not use different terminal attributes");
+        key(input, VK_ESCAPE, 27, 1, 0);
+        press(L"", "Operations");
+        check(dashboard.appearance() == DashboardAppearance{}, "Escape did not discard the appearance preview");
+        press(L"te6\r", "Operations");
+        check(dashboard.appearance() == DashboardAppearance{DashboardLayout::explorer, DashboardTheme::mono},
+            "Enter did not apply the layout and theme to this session");
+        auto const applied = press(L"t", "> Farm explorer");
+        check(applied.find("> 6  Monochrome") != std::string::npos, "reopening Appearance lost the active theme");
+        press(L"i\r", "Operations");
+        frame.add(group_grow::DashboardFrame::stages, "Encoding tables", "Group 7");
+        frame.activity_start = 1;
+        frame.add(group_grow::DashboardFrame::stages, "Group 6 published", "Verified on disk",
+            group_grow::DashboardFrame::Section::published);
+        frame.add(group_grow::DashboardFrame::decisions, "Awaiting disk", "Restore the selected drive",
+            group_grow::DashboardFrame::Section::waiting);
+        auto const activity = press(L"4", "Plot activity");
+        auto const current = activity.find("In progress"), waiting = activity.find("Waiting"), recent = activity.find("Recent activity");
+        check(current < waiting && waiting < recent && recent != std::string::npos &&
+            activity.find("Encoding tables") != std::string::npos && activity.find("Awaiting disk") != std::string::npos &&
+            activity.find("Group 6 published") != std::string::npos,
+            "Plot activity did not group current stages, blocked work and published events in order");
+        auto has = [](std::string const& output, std::string_view marker) { return output.find(marker) != output.npos; };
+        frame.add_destination({"W:/farm/original", "offline", false, {}, {}, {}, {}, 2, 4});
+        frame.add_destination({"W:/farm/second", "online", true, 3, 6, 1, 2, 4, 8});
+        press(L"5", "Farm");
+        auto offline = press(L"\r", "Destination details");
+        check(has(offline, "W:/farm/original") && has(offline, "Captured on open") && has(offline, "Saved progress") &&
+            has(offline, "Unobserved") && has(offline, "2 groups / 4 members") && has(offline, "original drive") &&
+            !has(offline, "Up/Down Scroll"), "offline destination did not distinguish the saved state, limits and next action");
+        std::swap(frame.ledger[0], frame.ledger[1]);
+        frame.ledger[1].state = "online"; frame.ledger[1].inspected = true;
+        frame.ledger[1].files = 1; frame.ledger[1].members = 2;
+        dashboard.draw(frame);
+        check(console.take().empty(), "a moved or returning destination replaced the captured detail");
+        key(input, VK_ESCAPE, 27, 1, 0); press(L"", "Farm ledger");
+        auto returned = press(L"\r", "Destination details");
+        check(has(returned, "W:/farm/original") && has(returned, "On disk") && has(returned, "1 group / 2 members"),
+            "Back did not return to the original destination at its new position");
+        press(L"\r", "Farm ledger");
+        group_grow::FarmingServiceWindow mixed;
+        mixed.completions = 3; mixed.incomplete = true; mixed.log_observed = true; mixed.lookup_pressure = true;
+        mixed.p50_ns = 700'000'000; mixed.p95_ns = mixed.max_ns = 2'300'000'000; mixed.missed_deadline = 1;
+        group_grow::FarmingServiceWindow quiet; quiet.log_observed = true;
+        std::string scope;
+        for (unsigned n = 0; n < 240; ++n) scope += "original-storage-scope ";
+        frame.farm_observations = {{"covered-reader", "farm", quiet, {}}, {"absent-reader", "farm", {}, {}},
+            {"mixed-reader", scope, mixed, 2'000'000'000}};
+        press(L"2", "Resources");
+        press(L"5o\r", "Farm ledger");
+        press(L"", "Farm observations");
+        press(L"", "Captured on open");
+        press(L"\r", "Farm observations");
+        press(L"do\r", "Farm ledger");
+        press(L"", "Farm observations");
+        press(L"", "Captured on open");
+        press(L"\r", "Farm observations");
+        auto filtered_source = [&](std::wstring_view input_keys) {
+            press(input_keys, "1 match");
+            return press(L"\r", "Farm observation");
+        };
+        press(L"/absent-reader\r\r", "1 match");
+        auto cold = press(L"", "Farm observation");
+        check(has(cold, "absent-reader") && has(cold, "Completed lookups") && has(cold, "Unobserved") &&
+            has(cold, "Next check") && !has(cold, "Eligible completions"),
+            "an unreadable source invented observed completions or eligibility");
+        press(L"\r", "1 match");
+        auto empty = filtered_source(L"/covered-reader\r");
+        check(has(empty, "Completed lookups") && has(empty, "No completed lookups to assess") &&
+            !has(empty, "Eligible completions") && !has(empty, "Next check"),
+            "observed quiet coverage was not distinguished from an unreadable source");
+        press(L"\r", "1 match");
+        press(L"/median 2.30 s\r", "No matching rows");
+        auto top = filtered_source(L"/median 700 ms\r");
+        check(has(top, "Lines 1-") && has(top, "mixed-reader"),
+            "filtering by the detail-only median did not open the matching source");
+        frame.farm_observations.pop_back();
+        dashboard.draw(frame);
+        check(console.take().empty(), "removing a filtered farm source replaced its open record");
+        std::string pages;
+        for (unsigned n = 0; n < 24; ++n)
+        {
+            key(input, VK_NEXT, 0, 1, ENHANCED_KEY);
+            check(dashboard.keys(), "Page Down was not consumed");
+            dashboard.draw(frame);
+            auto page = console.take(); if (page.empty()) break;
+            if (!n) check(has(page, "mixed-reader"), "paging hid the identity of the captured source");
+            pages += page;
+        }
+        check(has(pages, "Median") && has(pages, "700 ms") && has(pages, "At least 1") &&
+            has(pages, "Elevated lookup pressure") && has(pages, "Partial (a gap was observed)") &&
+            has(pages, "Unavailable for some completions") && !has(pages, "Loaded plots"),
+            "paging lost the observed overrun, controller feedback, missing eligibility or coverage");
+        key(input, VK_PRIOR, 0, 1, ENHANCED_KEY); press(L"", "Lines ");
+        key(input, VK_ESCAPE, 27, 1, 0);
+        auto removed = press(L"", "No matching rows");
+        check(has(removed, "The previous selection is no longer in this list."), "returning from a removed source silently changed the selection");
+        dashboard.draw(frame);
+        check(console.take().empty(), "the unavailable-selection notice disappeared during a redraw");
+        frame.rows[group_grow::DashboardFrame::stages].clear();
+        frame.activity_start.reset();
         press(L"?", "Dashboard help");
+        auto back = press(L"\r", "No matching rows");
+        check(!has(back, "The previous selection"), "an old selection notice survived navigation");
         press(L"a", "xchplot2 compute join");
         press(L"3", "Online worker");
         key(input, VK_DOWN, 0, 2, ENHANCED_KEY);
@@ -200,7 +313,9 @@ void foreground(bool private_console)
         keys(input, L"\r");
         check(dashboard.keys(), "worker Activity detail key was not consumed");
         dashboard.draw(frame);
-        check(console.take().find("Row details") != std::string::npos, "worker Activity detail did not open");
+        auto const record = console.take();
+        check(record.find("Worker activity") != std::string::npos && record.find("Captured on open") != std::string::npos &&
+            record.find("No additional detail was reported.") != std::string::npos, "the complete compact worker activity record did not open");
         auto& events = frame.rows[group_grow::DashboardFrame::stages];
         events.insert(events.begin(), {"New worker event", "Subsequent delivery of 2 members"});
         dashboard.draw(frame);
@@ -209,8 +324,9 @@ void foreground(bool private_console)
         check(dashboard.keys(), "worker Activity return key was not consumed");
         dashboard.draw(frame);
         auto const live = console.take();
-        check(live.find("New worker event") != std::string::npos && live.find("2 matches") != std::string::npos,
-            "closing details did not restore the live activity list and match count");
+        check(live.find("New worker event") != std::string::npos && live.find("2 matches") != std::string::npos &&
+            live.find("> Accepted 2 members") != std::string::npos,
+            "closing details did not restore the live filtered list and its original event after an insertion");
     }
     check(console.take().find("\033[?25h\033[?1049l") != std::string::npos && restored(),
         "dashboard destruction did not restore cursor, screen and console modes");

@@ -1690,7 +1690,9 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
     }
     {
         auto target_guard = target_lock();
-        fd_ = publication::open(path_.c_str(), (resume ? 0 : file_io::create | file_io::exclusive) | file_io::read_write | file_io::close_on_exec | file_io::no_follow, config_.private_output, 0600);
+        require(resume || initial.has_value(), "fresh external construction needs an empty group identity");
+        if (resume) fd_ = publication::open(path_, file_io::read_write | file_io::close_on_exec | file_io::no_follow);
+        else fd_ = create_group_target(path_, config_, *initial, incremental_bootstrap_version);
     }
     require(fd_ >= 0, "cannot open external destination: " + path_); created_ = !resume;
     try
@@ -1705,7 +1707,8 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
         }
         else
         {
-            require(initial && !target.bytes && !initial->header.group_size && initial->memo.size() == initial->header.memo_length,
+            auto const fresh_bytes = initial && config_.identify_new_output ? sizeof(Header) + initial->memo.size() : 0;
+            require(initial && target.bytes == fresh_bytes && !initial->header.group_size && initial->memo.size() == initial->header.memo_length,
                 "fresh external construction needs an empty group identity");
             require(!pending(path_), "external checkpoint already exists"); identity_ = *initial;
             identity_.header.version = PlotGroupFile::FORMAT_VERSION;

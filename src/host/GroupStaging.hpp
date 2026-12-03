@@ -571,10 +571,10 @@ inline StagingEngine::StagingEngine(std::string path, Config config, bool resume
     require(config.window_bytes >= sizeof(Header) && config.window_bytes <= SIZE_MAX && config.codec_bytes && config.checkpoint_bytes && config.workers &&
         config.capacity_bytes <= uint64_t(INT64_MAX), "invalid staging budgets");
     if (initial && !resume)
-    { fd_ = publication::open(path_.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, config_.private_output, 0600); created_ = fd_ >= 0; }
+    { fd_ = create_group_target(path_, config_, *initial, construction_version); created_ = fd_ >= 0; }
     else fd_ = publication::open(path_.c_str(), file_io::read_write | file_io::close_on_exec | file_io::no_follow);
     if (fd_ < 0 && errno == ENOENT && initial)
-    { fd_ = publication::open(path_.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, config_.private_output, 0600); created_ = fd_ >= 0; }
+    { fd_ = create_group_target(path_, config_, *initial, construction_version); created_ = fd_ >= 0; }
     require(fd_ >= 0, "cannot open staging target: " + path_);
     try
     {
@@ -589,7 +589,7 @@ inline StagingEngine::StagingEngine(std::string path, Config config, bool resume
 #ifdef __linux__
         cow_ = growth_needs_cow_headroom(fd_);
 #endif
-        discover(resume, initial);
+        discover(resume || (created_ && config_.identify_new_output), initial);
     }
     catch (...)
     {
@@ -1017,7 +1017,9 @@ inline Result StagingEngine::finish()
     validated_source_.reset();
     if (!active_)
     {
-        if (size() != identity_.bytes) { truncate(identity_.bytes); sync(); }
+        auto const retained = !identity_.bytes && config_.identify_new_output
+            ? sizeof(Header) + identity_.memo.size() : identity_.bytes;
+        if (size() != retained) { truncate(retained); sync(); }
         config_.check_running();
         return {identity_.bytes, identity_.bytes, 0, identity_.header.group_size};
     }

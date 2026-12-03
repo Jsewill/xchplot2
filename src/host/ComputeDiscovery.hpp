@@ -52,6 +52,8 @@ public:
     ComputeDiscovery& operator=(ComputeDiscovery const&) = delete;
     std::vector<DiscoveredCompute> services() const;
     AdvertisedPools pools() const;
+    // The local broker's latest announcement on one of its actual interfaces.
+    std::optional<DiscoveredCompute> announcement() const;
     // Preserve alternate address families and interfaces for route failover.
     std::vector<Endpoint> brokers() const;
     std::string status() const;

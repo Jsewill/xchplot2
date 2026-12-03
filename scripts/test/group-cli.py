@@ -483,8 +483,22 @@ def check_dashboard(binary, root):
         os.write(primary, b"5")
         ledger = until(b"Basis")
         assert b"Farm ledger" in ledger and b"Saved progress" in ledger and b"Missing" in ledger, ledger
-        os.write(primary, b"6")
-        until(b"Work stages")
+        os.write(primary, b"o")
+        observations = until(b"Saved farm progress")
+        assert b"Farm observations" in observations and b"Plan and limits" in observations, observations
+        assert b"Harvester log" not in observations and b"Within deadline" not in observations, observations
+        os.write(primary, b"/saved farm progress\n")
+        until(b"1 match")
+        os.write(primary, b"\r")
+        until(b"unavailable.")
+        os.write(primary, b"\r")
+        until(b"1 match")
+        os.write(primary, b"d")
+        until(b"Basis")
+        os.write(primary, b"o")
+        until(b"1 match")
+        os.write(primary, b"4")
+        until(b"Plot activity")
         os.write(primary, b"1")
         until(b"[Operations]")
         os.write(primary, b"?")
@@ -493,10 +507,18 @@ def check_dashboard(binary, root):
         until(b"xchplot2 compute")
         os.write(primary, b"3")
         until(b"[Workers]")
+        os.write(primary, b"t")
+        until(b"Appearance")
+        os.write(primary, b"e4\r")
+        until(b"BROWSE")
+        os.write(primary, b"t")
+        until(b"> 4  Light")
+        os.write(primary, b"i1\r")
+        until(b"[Workers]")
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 40, 0, 0))
         os.write(primary, b"\t")
-        narrow_navigation = until(b"Tab to change view")
-        assert b"[Decisions]" in narrow_navigation, narrow_navigation
+        narrow_navigation = until(b"Tab  Next view")
+        assert b"[Plot activity]" in narrow_navigation, narrow_navigation
         os.write(primary, b"/absent-worker\n")
         until(b"No matching rows")
         os.write(primary, b"/\n")
@@ -510,12 +532,14 @@ def check_dashboard(binary, root):
                                    stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
         until(b"read-only preview")
         os.write(primary, b"2")
-        until(b"Selection details")
+        until(b"Resource reading")
         os.write(primary, b"5")
         until(b"Farm ledger")
         os.write(primary, b"\r")
-        detail = until(b"Planned  1 group / 2 members")
-        assert b"Present  1 group / 2 members" in detail, detail
+        detail = until(b"Back to list")
+        assert b"Destination details" in detail and b"Captured on open" in detail, detail
+        for label in (b"On disk", b"Planned"):
+            assert re.search(label + rb" +1 group / 2 members", detail), detail
         os.write(primary, b"q")
         process.communicate(timeout=15)
         assert process.returncode == 0 and termios.tcgetattr(terminal) == initial
@@ -574,13 +598,17 @@ def check_dashboard(binary, root):
                     # Rendering may position those cells with spaces or a horizontal cursor address.
                     for row in re.split(rb"\r+\n|\x1b\[[\d;]*H", dashboard):
                         if all(label in row for label in labels):
-                            cells = b""
+                            cells = bytearray(b" " * columns)
+                            cursor = 0
                             for part in re.split(rb"(\x1b\[[\d;:]*[GKJm])", row):
                                 if part.startswith(b"\x1b["):
                                     if part.endswith(b"G"):
-                                        cells = cells.ljust(int(part[2:-1] or b"1") - 1)
+                                        cursor = int(part[2:-1] or b"1") - 1
+                                    elif part.endswith(b"2K"):
+                                        cells[:] = b" " * columns
                                 else:
-                                    cells += part
+                                    cells[cursor:cursor + len(part)] = part
+                                    cursor += len(part)
                             positions = [cells.index(label) for label in labels]
                             assert positions[0] < columns // 4 and positions[-1] + len(labels[-1]) <= columns
                             assert all(b - a >= columns // 5 for a, b in zip(positions, positions[1:])), cells
@@ -3408,8 +3436,16 @@ def check(binary, root, reference=None, suite="all"):
     renamed_independent = fixed / ("grow-group-" + "0" * 20 + "-" + "ef" * 32 + ".gplot")
     independent.rename(renamed_independent)
     sibling = renamed_independent.with_name(renamed_independent.name + ".partial")
+    independent_digest = digest(renamed_independent)
+    sibling.write_bytes(b"PoS2")
+    run("grow", renamed_independent, "--max-members", 2, *construction, code=2)
+    assert digest(renamed_independent) == independent_digest and sibling.read_bytes() == b"PoS2"
     sibling.write_bytes(b"operator notes")
     try:
+        if os.name == "nt":
+            with sibling.open("r+b"):
+                run("grow", renamed_independent, "--max-members", 2, *construction, code=2)
+                assert digest(renamed_independent) == independent_digest and sibling.read_bytes() == b"operator notes"
         run("grow", renamed_independent, "--max-members", 2, *construction, point="publication-ready", code=86)
         assert not renamed_independent.exists() and sibling.read_bytes() == b"operator notes"
         run("grow", renamed_independent, "--max-members", 2, *construction)
@@ -3909,15 +3945,44 @@ def check(binary, root, reference=None, suite="all"):
     # while retaining the exact global policy until both members return.
     # Disable shared scratch so either drive can use its grant independently
     # of which one received the first construction checkpoint.
-    for point in ("farm-plan-before-publication", "farm-plan-all-staged", "initialized"):
-        interrupted = farm / point
+    for point, mode in (("farm-plan-before-publication", "incremental"), ("farm-plan-all-staged", "incremental"),
+                        ("farm-target-prepared", "incremental"), ("farm-target-identified", "incremental"),
+                        ("farm-target-identified", "merged"), ("initialized", "incremental")):
+        # The explicit merge uses the same bounded I/O windows after a restart.
+        recovery = [*resume, "--window-bytes", "64K", "--checkpoint-bytes", "64K"] if mode == "merged" else resume
+        interrupted = farm / (point if mode == "incremental" else f"{mode}-{point}")
         interrupted.mkdir()
         left, right = interrupted / "left", interrupted / "right"
         left.mkdir()
         right.mkdir()
         run("fill", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 1,
-            "--max-groups", 1, *construction, "--construction", "incremental", "--destination-temp", "off",
+            "--max-groups", 1, *construction, "--construction", mode, "--destination-temp", "off",
             "--quiet", left, right, point=point, code=86)
+        if point in ("farm-target-prepared", "farm-target-identified"):
+            pattern = ".partial.*" if point == "farm-target-prepared" else "*.gplot.partial"
+            # Two lanes can prepare concurrently. Take a fully installed identity
+            # from whichever lane reached this boundary, regardless of its peer.
+            candidates = [path for directory in (left, right) for path in directory.glob(pattern)]
+            for marker in candidates:
+                if not HEADER.size <= marker.stat().st_size <= HEADER.size + 255:
+                    continue
+                data = marker.read_bytes()
+                magic, version, _, _, _, members, _, offset, memo = HEADER.unpack_from(data)
+                if (magic == b"PoS2" and version == (0xf4 if mode == "merged" else 0xf0) and
+                    members == 0 and offset == len(data) == HEADER.size + memo):
+                    break
+            else:
+                raise AssertionError(f"missing durable {mode} identity at {point}: {candidates}")
+            if point == "farm-target-prepared":
+                # POSIX and Windows choose different names for the same
+                # unpublished temporary. Either can return on a portable drive.
+                name = ".partial.A1b2C3" if os.name == "nt" else ".partial.18446744073709551615"
+                alternate = marker.with_name(name)
+                with alternate.open("xb") as output:
+                    output.write(data)
+                prepared = [(path, path.stat().st_ino) for path in (marker, alternate)]
+            if marker.parent == left:
+                left, right = right, left
         if point == "farm-plan-before-publication":
             # The controller failpoint follows joined staging. Remove one
             # copy to retain recovery coverage for a partially staged job.
@@ -3927,13 +3992,13 @@ def check(binary, root, reference=None, suite="all"):
         right.rename(pending)
         before = snapshot(left)
         available_hashes = {}
-        if point != "initialized":
-            run(*resume, "--allow-missing", left, code=2)
+        if point.startswith("farm-plan-"):
+            run(*recovery, "--allow-missing", left, code=2)
             assert snapshot(left) == before
         else:
             saved_plan = private_record(left, "grow-farm.plan").read_bytes()
             offline_before = snapshot(pending)
-            available = run(*resume, "--allow-missing", left, code=4)
+            available = run(*recovery, "--allow-missing", left, code=4)
             available_paths = [Path(line) for line in available.stdout.splitlines()]
             assert len(available_paths) == 1 and available_paths[0].parent == left and header(available_paths[0])[3] == 1
             assert sorted(left.glob("*.gplot")) == available_paths and not right.exists()
@@ -3943,15 +4008,33 @@ def check(binary, root, reference=None, suite="all"):
             assert snapshot(pending) == offline_before, "partial recovery changed an unavailable member"
             available_hashes = {path: digest(path) for path in available_paths}
         pending.rename(right)
+        if point == "farm-target-identified":
+            # Changing the bytes at the writer's exact original spelling
+            # revokes its evidence. Retain both the file and healthy outputs.
+            held = interrupted / "original construction header"
+            marker.rename(held)
+            for occupant in (b"", b"operator notes", data[:4]):
+                marker.write_bytes(occupant)
+                before = marker.stat()
+                refused = run(*recovery, right, code=2)
+                assert "occupied by an unverified file" in refused.stderr and str(marker) in refused.stderr
+                after = marker.stat()
+                assert marker.read_bytes() == occupant and (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+                assert all(digest(path) == value for path, value in available_hashes.items())
+                marker.unlink()
+            held.rename(marker)
         if point == "farm-plan-before-publication":
-            run(*resume, right, code=2)  # This member has no recovery copy.
-        finished = run(*resume, left if point == "farm-plan-before-publication" else right)
+            run(*recovery, right, code=2)  # This member has no recovery copy.
+        finished = run(*recovery, left if point == "farm-plan-before-publication" else right)
         paths = [Path(line) for line in finished.stdout.splitlines()]
         assert len(paths) == 2 and all(header(path)[3] == 1 for path in paths)
         assert private_record(left, "grow-farm.plan").read_bytes() == private_record(right, "grow-farm.plan").read_bytes()
         assert not private_record(left, "grow-farm.plan.next").exists() and not private_record(right, "grow-farm.plan.next").exists()
         assert all(digest(path) == value for path, value in available_hashes.items()), "returning member changed healthy completed output"
-        if point == "initialized":
+        if point == "farm-target-prepared":
+            # The unpublished temporary is no authority to reuse or remove it.
+            assert all(path.read_bytes() == data and path.stat().st_ino == inode for path, inode in prepared)
+        if point in ("farm-target-prepared", "farm-target-identified", "initialized"):
             for path in paths:
                 verify(path)
         if point == "farm-plan-before-publication":
@@ -3959,16 +4042,16 @@ def check(binary, root, reference=None, suite="all"):
             # when an empty private metadata directory is already present.
             private_record(left, "grow-farm.plan").rename(left / "grow-farm.plan")
             mixed = snapshot(left), snapshot(right)
-            refused = run(*resume, left, code=2)
+            refused = run(*recovery, left, code=2)
             assert "conflicting metadata layouts" in refused.stdout + refused.stderr
             assert (snapshot(left), snapshot(right)) == mixed, "mixed layouts changed a completed job"
             private_record(right, "grow-farm.plan").rename(right / "grow-farm.plan")
             legacy_before = snapshot(left, observations=False), snapshot(right, observations=False)
-            assert set(run(*resume, right, point="publication-hidden").stdout.splitlines()) == set(map(str, paths))
+            assert set(run(*recovery, right, point="publication-hidden").stdout.splitlines()) == set(map(str, paths))
             assert (snapshot(left, observations=False), snapshot(right, observations=False)) == legacy_before, "legacy completed recovery moved or rewrote records"
             private_record(left, "grow-farm.plan").write_bytes((left / "grow-farm.plan").read_bytes())
             conflict = snapshot(left), snapshot(right)
-            for operation in (("plan", left, "--json"), (*resume, left)):
+            for operation in (("plan", left, "--json"), (*recovery, left)):
                 refused = run(*operation, code=2)
                 assert "both legacy and private farming metadata" in refused.stdout + refused.stderr
             assert (snapshot(left), snapshot(right)) == conflict, "conflicting private/top-level records changed the job"

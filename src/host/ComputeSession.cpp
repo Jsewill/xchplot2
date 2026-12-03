@@ -228,6 +228,11 @@ std::optional<pool::PoolIdentity> const& AdditionalPlottingPools::primary() cons
 std::vector<pool::PoolIdentity> const& AdditionalPlottingPools::members() const { return impl_->members; }
 std::vector<pool::PoolEnrollmentIssue> const& AdditionalPlottingPools::issues() const { return impl_->issues; }
 bool AdditionalPlottingPools::browsing() const { return !impl_->browsers.empty(); }
+pool::ComputeDiscovery const* AdditionalPlottingPools::cached_browser(pool::PoolIdentity const& member) const
+{
+    auto const at = impl_->browsers.find(member.defaults.interfaces);
+    return member.defaults.discovery && at != impl_->browsers.end() ? at->second.get() : nullptr;
+}
 std::vector<pool::OwnerBrokerRoute> AdditionalPlottingPools::brokers(std::vector<pool::OwnerBrokerRoute>* direct_workers)
 {
     impl_->refresh();
@@ -1081,10 +1086,12 @@ struct ComputeSession::Impl
     std::shared_ptr<PlottingWorkerIdentity> plotting_worker_identity;
     std::condition_variable changed;
     bool offering = false, closing = false, verbose = false;
-    bool const include_fill_source;
+    bool const include_fill_source, pinned;
+    bool pairing_listener = false;
     explicit Impl(GroupOptions& args) : identity(required_pool(
         std::filesystem::path(reinterpret_cast<char8_t const*>(args.pool_directory.c_str())))),
-        plotting_worker_identity(args.plotting_worker_identity), verbose(args.verbose), include_fill_source(include_fill_pool(args))
+        plotting_worker_identity(args.plotting_worker_identity), verbose(args.verbose), include_fill_source(include_fill_pool(args)),
+        pinned(pinned_compute_broker(args))
     {
         require(!args.protected_resources || bool(args.compute_admit_session), "protected compute session has no reviewed service admission");
         if (args.compute_admit_session) args.compute_admit_session();
@@ -1097,7 +1104,7 @@ struct ComputeSession::Impl
             bool const host_pool = args.protected_resources || (identity.can_invite && !identity.defaults.fill_only) ||
                 identity.defaults.used_for_plotting(include_fill_source);
             pool::BrokerOptions options; options.listen = {host_pool ? "::" : "127.0.0.1", 0}; options.tls = identity.tls;
-            options.tls.pairing_listener = host_pool && identity.defaults.discovery;
+            pairing_listener = options.tls.pairing_listener = host_pool && identity.defaults.discovery;
             options.tls.timeout_ms = 1000; options.tls.max_frame_bytes = 65536;
             if (host_pool) options.tls.share_on(identity.defaults.interfaces);
             else options.tls.listen_interfaces = {"lo"};
@@ -1220,6 +1227,59 @@ void ComputeSession::offer_local(group_grow::WorkerConfig config) { impl_->offer
 std::shared_ptr<group_grow::WorkerService> ComputeSession::local_worker() const
 { std::lock_guard lock(impl_->mutex); return impl_->worker; }
 std::vector<pool::OwnerBrokerRoute> ComputeSession::owner_brokers() const { return impl_->owner_routes(); }
+std::vector<pool::JobPool> ComputeSession::dashboard_pools() const
+{
+    std::lock_guard lock(impl_->owner_routes_mutex);
+    std::vector<pool::JobPool> result;
+    auto add = [&](pool::PoolIdentity const& member, bool primary) {
+        if (result.size() == pool::JobPool::limit || member.certificate_expired || member.authority_expired) return;
+        auto const& id = member.pool_id;
+        pool::JobPool row{id, member.can_invite ? member.name : "Pool " + id.substr(0, 12)};
+        bool const bound = primary && id == impl_->identity.pool_id;
+        auto const* browse = bound && member.defaults.interfaces == impl_->identity.defaults.interfaces ? impl_->discovery.get() :
+            impl_->additional ? impl_->additional->cached_browser(member) : nullptr;
+        if (bound && impl_->broker)
+        {
+            row.pairing = impl_->pairing_listener;
+            if (impl_->pairing_listener)
+            {
+                if (auto announcement = impl_->discovery->announcement())
+                {
+                    row.advertised = true; row.pairing = announcement->pairing;
+                    if (announcement->policy) row.policy = pool::pairing_policy_name(*announcement->policy);
+                    row.endpoint = pool::endpoint_text(announcement->endpoint);
+                }
+            }
+        }
+        else if (bound && impl_->pinned) row.endpoint = pool::endpoint_text(impl_->primary_endpoint);
+        else row.endpoint = member.defaults.broker;
+        if (browse && !row.advertised && !(bound && impl_->pinned))
+        {
+            // Only read the cache populated for this plotting enrollment. A
+            // broker advertisement never authenticates a worker or a route.
+            auto const heard = browse->pools();
+            if (auto at = heard.find(id); at != heard.end() && !at->second.brokers.empty())
+            {
+                auto const& brokers = at->second.brokers;
+                auto selected = std::find_if(brokers.begin(), brokers.end(), [](auto const& item) {
+                    return item.second.pairing && item.second.policy != pool::PairingPolicy::Invite;
+                });
+                auto const& broker = (selected == brokers.end() ? brokers.begin() : selected)->second;
+                row.advertised = true; row.pairing = broker.pairing;
+                row.policy = broker.policy ? pool::pairing_policy_name(*broker.policy) : "";
+                row.endpoint = pool::endpoint_text(broker.endpoints.front());
+            }
+        }
+        result.push_back(std::move(row));
+    };
+    auto const* primary = &impl_->identity;
+    if (!impl_->pinned && impl_->additional) primary = impl_->additional->primary() ? &*impl_->additional->primary() : nullptr;
+    if (primary && (impl_->pinned || primary->defaults.used_for_plotting(impl_->include_fill_source))) add(*primary, true);
+    if (!impl_->pinned && impl_->additional)
+        for (auto const& member : impl_->additional->members())
+            if (!primary || member.pool_id != primary->pool_id) add(member, false);
+    return result;
+}
 bool ComputeSession::hosts_broker() const { return bool(impl_->broker); }
 std::unique_ptr<PoolPairings> ComputeSession::pairing_authority() const
 {
