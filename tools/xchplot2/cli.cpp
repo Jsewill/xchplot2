@@ -418,7 +418,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
     out << "  -v, --verbose       show diagnostics and detailed measurements\n"
         "  -q, --quiet         suppress informational output; keep results and errors\n";
     if (command == "plot" || command == "batch")
-        out << "  --tui                     open the live plotting dashboard\n"
+        out << "  --tui                     open the live plotting dashboard. Press q to hide it and Enter to reopen it\n"
             << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help;
     if (command == "plot" || command == "batch" || command == "bench")
         out << "  --progress / --no-progress  override automatic terminal progress\n";

@@ -9,6 +9,7 @@
 #include "host/GroupDashboardStyle.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -34,6 +35,7 @@
 #include <windows.h>
 #else
 #include <poll.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <termios.h>
@@ -1154,6 +1156,7 @@ class DashboardTerminal
     mutable std::mutex mutex_;
     bool enabled_ = false, input_ = false, screen_ = false, stdout_on_screen_ = false, help_ = false, adding_ = false, details_ = false,
          filtering_ = false;
+    bool json_output_, dismissed_ = false, blank_line_ = true;
     using ColorDepth = dashboard_style::Depth;
     ColorDepth colors_ = ColorDepth::basic;
     DashboardAppearance appearance_;
@@ -1309,13 +1312,21 @@ class DashboardTerminal
     bool pairing_authority_ = false, declining_ = false, needs_code_ = true, choosing_policy_ = false;
     PoolPicker pool_picker_;
     bool pool_browser_available_ = false, browsing_pools_ = false, standalone_picker_ = false;
-    bool pool_identity_ = false, background_command_ = false;
+    bool pool_identity_ = false, background_command_ = false, pools_from_view_ = false;
     std::vector<pool::PoolChoice> pools_;
     std::string setup_pool_id_;
     std::string pool_cursor_, displayed_pool_, pool_status_, pool_notice_;
     std::optional<pool::PoolChoice> chosen_pool_, pool_action_;
-    std::string pool_action_status_;
+    std::string pool_action_status_, pool_selection_limit_, pool_address_command_;
     bool can_change_pool_ = false, changing_pool_ = false;
+    bool may_select(pool::PoolChoice const& choice) const
+    { return can_change_pool_ && !changing_pool_ && (choice.selectable() || choice.plotting_source); }
+    void select_for_plotting(pool::PoolChoice const& choice)
+    {
+        if (!may_select(choice)) return;
+        changing_pool_ = true; pool_action_ = choice;
+        pool_action_status_ = "Updating plotting selection for " + choice.name + "…";
+    }
     // The owner feed keeps independent counters and scheduling records. The operator sees both in Plot activity.
     struct Page { std::string_view name; DashboardFrame::View view; };
     std::span<Page const> pages() const
@@ -1377,16 +1388,90 @@ class DashboardTerminal
         screen_ = true;
         last_lines_ = std::move(lines);
     }
+    bool foreground_input() const
+    {
+#ifdef _WIN32
+        DWORD mode;
+        return console_input_ == ::GetStdHandle(STD_INPUT_HANDLE) && ::GetConsoleMode(console_input_, &mode) &&
+               output_ == ::GetStdHandle(STD_ERROR_HANDLE) && ::GetConsoleMode(output_, &mode);
+#else
+        struct stat input{}, output{};
+        return ::tcgetpgrp(STDIN_FILENO) == ::getpgrp() && !::fstat(STDIN_FILENO, &input) &&
+               !::fstat(STDERR_FILENO, &output) && S_ISCHR(output.st_mode) && input.st_rdev == output.st_rdev;
+#endif
+    }
+#if defined(SIGUSR1) && !defined(_WIN32)
+    static_assert(std::atomic<unsigned>::is_always_lock_free);
+    inline static std::atomic<unsigned> reopen_signals_{0};
+    unsigned signal_at_detach_ = 0;
+    static bool listen_for_reopen()
+    {
+        // Install only for an interactive job. Signal handling never performs terminal I/O.
+        static bool const installed = [] {
+            struct sigaction prior{}, action{};
+            if (::sigaction(SIGUSR1, nullptr, &prior) || (prior.sa_handler != SIG_DFL && prior.sa_handler != SIG_IGN)) return false;
+            action.sa_handler = [](int) { reopen_signals_.fetch_add(1, std::memory_order_relaxed); };
+            ::sigemptyset(&action.sa_mask);
+            action.sa_flags = SA_RESTART;
+            return ::sigaction(SIGUSR1, &action, nullptr) == 0;
+        }();
+        return installed;
+    }
+#endif
+    void claim_terminal()
+    {
+#ifdef _WIN32
+        if (!::_isatty(::_fileno(stderr))) return;
+        DWORD stdout_mode = 0;
+        stdout_on_screen_ = ::GetConsoleMode(::GetStdHandle(STD_OUTPUT_HANDLE), &stdout_mode) != 0;
+        if (json_output_ && stdout_on_screen_) return;
+        output_ = ::GetStdHandle(STD_ERROR_HANDLE);
+        enabled_ = ::GetConsoleMode(output_, &old_mode_) &&
+                   ::SetConsoleMode(output_, old_mode_ | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        console_input_ = ::GetStdHandle(STD_INPUT_HANDLE);
+        input_ = enabled_ && ::GetConsoleMode(console_input_, &old_input_mode_) &&
+                 ::SetConsoleMode(console_input_, old_input_mode_ & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT |
+                     (standalone_picker_ ? ENABLE_PROCESSED_INPUT : 0)));
+#else
+        if (!::isatty(STDERR_FILENO)) return;
+        struct stat dst{}, out{};
+        if (::fstat(STDERR_FILENO, &dst)) return;
+        stdout_on_screen_ = ::isatty(STDOUT_FILENO) && !::fstat(STDOUT_FILENO, &out) && dst.st_rdev == out.st_rdev;
+        if (json_output_ && stdout_on_screen_) return;
+        enabled_ = true;
+        if (foreground_input() && !::tcgetattr(STDIN_FILENO, &old_input_))
+        {
+            auto mode = old_input_;
+            mode.c_lflag &= ~(ICANON | ECHO);
+            if (standalone_picker_) mode.c_lflag &= ~ISIG;
+            mode.c_cc[VMIN] = 0;
+            mode.c_cc[VTIME] = 0;
+            input_ = ::tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0;
+        }
+#endif
+    }
     void stop()
     {
         leave();
 #ifdef _WIN32
         if (input_) ::SetConsoleMode(console_input_, old_input_mode_);
         if (enabled_) ::SetConsoleMode(output_, old_mode_);
+        repeats_left_ = 0;
 #else
         if (input_) ::tcsetattr(STDIN_FILENO, TCSANOW, &old_input_);
+        escape_ = 0; queued_key_ = -1;
 #endif
         enabled_ = input_ = false;
+    }
+    bool reopen()
+    {
+        claim_terminal();
+        if (!input_) { stop(); return false; }
+#ifdef _WIN32
+        repeats_left_ = 0;
+#endif
+        dismissed_ = false;
+        return true;
     }
     // Strip terminal controls in paths, worker names and status reasons. Keep
     // complete UTF-8 characters and use a conservative byte-width limit.
@@ -1467,7 +1552,7 @@ class DashboardTerminal
         return term && std::string_view(term) == "dumb";
     }
     explicit DashboardTerminal(bool json, PoolPicker mode = PoolPicker::Dashboard, DashboardAppearance appearance = {}) :
-        appearance_(appearance), pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
+        json_output_(json), appearance_(appearance), pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
     {
         if (plain_terminal()) return;
         auto const no_color = std::getenv("NO_COLOR");
@@ -1480,42 +1565,18 @@ class DashboardTerminal
                  term == "xterm-kitty" || term == "xterm-ghostty" || !env("WT_SESSION").empty())
             colors_ = ColorDepth::rgb;
         else if (term.find("256color") != term.npos) colors_ = ColorDepth::indexed;
-#ifdef _WIN32
-        if (!::_isatty(::_fileno(stderr))) return;
-        DWORD stdout_mode = 0;
-        stdout_on_screen_ = ::GetConsoleMode(::GetStdHandle(STD_OUTPUT_HANDLE), &stdout_mode) != 0;
-        if (json && stdout_on_screen_) return;
-        output_ = ::GetStdHandle(STD_ERROR_HANDLE);
-        enabled_ = ::GetConsoleMode(output_, &old_mode_) &&
-                   ::SetConsoleMode(output_, old_mode_ | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-        console_input_ = ::GetStdHandle(STD_INPUT_HANDLE);
-        input_ = enabled_ && ::GetConsoleMode(console_input_, &old_input_mode_) &&
-                 ::SetConsoleMode(console_input_, old_input_mode_ & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT |
-                     (standalone_picker_ ? ENABLE_PROCESSED_INPUT : 0)));
-#else
-        if (!::isatty(STDERR_FILENO)) return;
-        struct stat dst{}, in{}, out{};
-        if (::fstat(STDERR_FILENO, &dst)) return;
-        stdout_on_screen_ = ::isatty(STDOUT_FILENO) && !::fstat(STDOUT_FILENO, &out) && dst.st_rdev == out.st_rdev;
-        if (json && stdout_on_screen_) return;
-        enabled_ = true;
-        if (::isatty(STDIN_FILENO) && !::fstat(STDIN_FILENO, &in) && in.st_rdev == dst.st_rdev &&
-            ::tcgetpgrp(STDIN_FILENO) == ::getpgrp() && !::tcgetattr(STDIN_FILENO, &old_input_))
-        {
-            auto mode = old_input_;
-            mode.c_lflag &= ~(ICANON | ECHO);
-            if (standalone_picker_) mode.c_lflag &= ~ISIG;
-            mode.c_cc[VMIN] = 0;
-            mode.c_cc[VTIME] = 0;
-            input_ = ::tcsetattr(STDIN_FILENO, TCSANOW, &mode) == 0;
-        }
-#endif
+        claim_terminal();
     }
     ~DashboardTerminal() { stop(); }
     bool active()
     {
         std::lock_guard lock(mutex_);
         return enabled_;
+    }
+    bool can_display()
+    {
+        std::lock_guard lock(mutex_);
+        return enabled_ || dismissed_;
     }
     bool owns_stdout()
     {
@@ -1542,9 +1603,11 @@ class DashboardTerminal
         std::lock_guard lock(mutex_);
         return appearance_;
     }
-    void enable_pool_browser(bool can_change = false)
+    void enable_pool_browser(std::string restriction, std::string address_command)
     {
-        std::lock_guard lock(mutex_); pool_browser_available_ = true; can_change_pool_ = can_change;
+        std::lock_guard lock(mutex_); pool_browser_available_ = true;
+        pool_selection_limit_ = std::move(restriction); can_change_pool_ = pool_selection_limit_.empty();
+        pool_address_command_ = std::move(address_command);
     }
     bool browsing_pools()
     {
@@ -1576,11 +1639,20 @@ class DashboardTerminal
     {
         std::lock_guard lock(mutex_); return std::exchange(pool_action_, std::nullopt);
     }
-    void pool_action_status(std::string status, bool finished = false, bool changed = false)
+    void pool_action_status(std::string status, bool finished = false, pool::PoolChoice const* changed = nullptr)
     {
         std::lock_guard lock(mutex_); pool_action_status_ = std::move(status);
         if (finished) changing_pool_ = false;
-        if (changed) chosen_pool_.reset();
+        if (!changed) return;
+        for (auto& row : pools_) if (row.id == changed->id)
+        {
+            row.plotting_source = !changed->plotting_source; row.enrolled = true; row.fill_only = false;
+        }
+        if (chosen_pool_ && chosen_pool_->id == changed->id)
+        {
+            chosen_pool_.reset();
+            if (pools_from_view_ && help_ && adding_) browsing_pools_ = true;
+        }
     }
     void pairing_requests(std::vector<DashboardPairing> requests, std::string status, std::string policy = {})
     {
@@ -1618,10 +1690,22 @@ class DashboardTerminal
         if (!enabled_ || !stdout_on_screen_) std::cout << path << '\n' << std::flush;
         else if (!existing || (!previous.empty() && last_path_ == previous)) last_path_ = path;
     }
-    bool keys()
+    bool keys() { return read_keys(false); }
+    bool foreground_keys() { return read_keys(true); }
+  private:
+    bool read_keys(bool running_job)
     {
         std::lock_guard lock(mutex_);
-        if (!input_) return false;
+        if (!input_ && !(running_job && dismissed_ && foreground_input())) return false;
+#if defined(SIGUSR1) && !defined(_WIN32)
+        bool const signal_ready = running_job && listen_for_reopen();
+        if (dismissed_ && signal_ready && reopen_signals_.load(std::memory_order_relaxed) != signal_at_detach_)
+        {
+            // A partly typed line in ordinary output must not become dashboard commands.
+            ::tcflush(STDIN_FILENO, TCIFLUSH);
+            return reopen();
+        }
+#endif
         bool changed = false;
         enum { up = 256, down, left, right, page_up, page_down };
         for (unsigned i = 0; i < 32; ++i)
@@ -1678,6 +1762,16 @@ class DashboardTerminal
             }
             else if (c == 27) { escape_ = 1; escape_time_ = std::chrono::steady_clock::now(); continue; }
 #endif
+            if (dismissed_)
+            {
+                // Enter works in the original line mode. Pasted commands and other complete lines are ignored.
+                if (c == '\r' || c == '\n')
+                {
+                    if (std::exchange(blank_line_, true)) return reopen();
+                }
+                else blank_line_ = false;
+                continue;
+            }
             if (c >= up && c <= right)
             {
                 // Navigation keys must not become printable filter or pairing-code text.
@@ -1740,6 +1834,7 @@ class DashboardTerminal
                 {
                     browsing_pools_ = false;
                     if (standalone_picker_) stop();
+                    else if (pools_from_view_) { help_ = adding_ = pools_from_view_ = false; }
                 }
                 else if (!pools_.empty() && (c == 'j' || c == 'k'))
                 {
@@ -1749,6 +1844,8 @@ class DashboardTerminal
                     pool_cursor_ = cursor->id; pool_notice_.clear();
                 }
                 else if (c == 'i' && cursor != pools_.end()) pool_identity_ = !pool_identity_;
+                else if (c == 's' && !standalone_picker_ && cursor != pools_.end() && cursor->id == displayed_pool_)
+                    select_for_plotting(*cursor);
                 else if ((c == '\r' || c == '\n') && cursor != pools_.end() && cursor->id == displayed_pool_)
                 {
                     if (standalone_picker_ && pool_picker_ != PoolPicker::List && pool_picker_ != PoolPicker::Remove && !cursor->selectable())
@@ -1766,24 +1863,33 @@ class DashboardTerminal
                 if (filtering_) { filters_[tab_] = std::move(previous_filter_); filtering_ = false; }
                 else if (!review_pairing_.empty()) { review_pairing_.clear(); entered_code_.clear(); }
                 else if (choosing_policy_) choosing_policy_ = false;
-                else if (chosen_pool_) chosen_pool_.reset();
+                else if (chosen_pool_)
+                {
+                    chosen_pool_.reset();
+                    if (pools_from_view_) { browsing_pools_ = true; pool_notice_.clear(); }
+                }
                 else { return_to_detail_row_ = details_; help_ = details_ = false; }
                 scroll_ = 0;
                 break;
             }
-            if (help_ && adding_ && c == 'b' && pool_browser_available_ && review_pairing_.empty() && !choosing_policy_)
+            if (c == 'b' && pool_browser_available_ && !filtering_ && !details_ && review_pairing_.empty() && !choosing_policy_ &&
+                (!help_ || adding_))
             {
+                if (!help_) { pools_from_view_ = true; help_ = adding_ = true; }
                 browsing_pools_ = true; pool_identity_ = false; pool_notice_.clear(); displayed_pool_.clear(); chosen_pool_.reset(); scroll_ = 0; break;
             }
             if (help_ && adding_ && c == 'm' && !choosing_policy_ && review_pairing_.empty())
             { background_command_ = !background_command_; scroll_ = 0; break; }
-            if (help_ && adding_ && chosen_pool_ && c == 's' && can_change_pool_ && !changing_pool_ &&
-                (chosen_pool_->selectable() || chosen_pool_->plotting_source))
+            if (help_ && adding_ && chosen_pool_ && c == 's')
             {
-                changing_pool_ = true; pool_action_ = chosen_pool_; pool_action_status_ = "Updating plotting pools…"; break;
+                select_for_plotting(*chosen_pool_); break;
             }
             if (help_ && adding_ && chosen_pool_ && (c == '\r' || c == '\n' || c == 'a'))
-            { chosen_pool_.reset(); scroll_ = 0; break; }
+            {
+                chosen_pool_.reset(); scroll_ = 0;
+                if (pools_from_view_) { browsing_pools_ = true; pool_notice_.clear(); }
+                break;
+            }
             if (help_ && adding_ && choosing_policy_)
             {
                 if (c == 'j') { ++scroll_; break; }
@@ -1896,7 +2002,20 @@ class DashboardTerminal
             }
             if (c == 'q' || c == 'Q')
             {
+                dismissed_ = running_job;
+                blank_line_ = true;
+#if defined(SIGUSR1) && !defined(_WIN32)
+                signal_at_detach_ = reopen_signals_.load(std::memory_order_relaxed);
+#endif
                 stop();
+                if (dismissed_)
+                {
+                    std::cerr << "Press Enter here to reopen the dashboard.";
+#if defined(SIGUSR1) && !defined(_WIN32)
+                    if (signal_ready) std::cerr << " To reopen it from another terminal, run\n  kill -USR1 " << ::getpid();
+#endif
+                    std::cerr << '\n' << std::flush;
+                }
                 break;
             }
             if (c == '?' || (c == 'a' && (fill_controls() || broker_setup_)))
@@ -1904,6 +2023,7 @@ class DashboardTerminal
                 bool const add = c == 'a';
                 help_ = !help_ || adding_ != add;
                 adding_ = add;
+                pools_from_view_ = false;
                 chosen_pool_.reset();
                 setup_pool_id_ = add && selected_details_ && selected_details_->tab == tab_ && selected_details_->pool ?
                     selected_details_->pool->id : std::string{};
@@ -1967,6 +2087,7 @@ class DashboardTerminal
         }
         return changed;
     }
+  public:
     void observe(DashboardFrame frame)
     {
         attached_frame_ = std::move(frame);
@@ -2213,16 +2334,27 @@ class DashboardTerminal
                 case PoolPicker::LendAtLogin: title = "Lend in the background"; action = "Lend at login"; effect = "Start the worker now and at login. Stop with xchplot2 compute leave."; break;
                 case PoolPicker::Plot: title = "Add a pool for plotting"; action = "Use for plotting"; effect = "New plotting work can use this pool's workers."; break;
                 case PoolPicker::Remove: title = "Remove a plotting pool"; action = "Remove pool"; effect = "Stop assigning new work to this pool. Accepted work finishes."; break;
-                case PoolPicker::Dashboard: title = "Manage plotting pools"; action = "Pool actions"; break;
+                case PoolPicker::Dashboard: title = "Manage plotting pools"; action = "Details"; break;
             }
             cells({{pad, title, banner}}, banner);
             auto const selected_pool = std::find_if(pools_.begin(), pools_.end(), [&](auto const& p) { return p.id == pool_cursor_; });
             std::vector<std::string> detail;
             auto describe = [&](std::string_view text) { wrap_lines(text, inside, height, detail); };
+            bool const plotting_pools = pool_picker_ == PoolPicker::Dashboard;
+            if (plotting_pools && !pool_selection_limit_.empty()) describe(pool_selection_limit_);
+            if (plotting_pools && !pool_action_status_.empty()) describe(pool_action_status_);
+            if (plotting_pools && !pools_.empty() && !pool_status_.empty()) describe(pool_status_);
             if (!pool_notice_.empty()) describe(pool_notice_);
             if (selected_pool != pools_.end())
             {
                 auto const& p = *selected_pool;
+                if (plotting_pools)
+                {
+                    if (inside < 78) describe(std::string("Access  ") + p.access_label());
+                    if (may_select(p)) describe(p.plotting_source ? "Press s to stop assigning new work. Accepted work finishes." :
+                        "Press s to use this pool for plotting on this machine.");
+                    else if (!p.selectable()) describe("Open Details for the private invitation command.");
+                }
                 bool const joining = pool_picker_ == PoolPicker::Lend || pool_picker_ == PoolPicker::LendAtLogin || pool_picker_ == PoolPicker::Plot;
                 if (joining && !p.selectable())
                 {
@@ -2241,7 +2373,7 @@ class DashboardTerminal
                 if (pool_notice_.empty() && !effect.empty()) describe(effect);
                 if (p.worker_default) describe("Default pool for lending from this machine.");
                 if (p.fill_only) describe("Used for ordinary fills only.");
-                else if (p.plotting_source && pool_picker_ != PoolPicker::Remove && pool_picker_ != PoolPicker::Plot) describe("Used for plotting on this machine.");
+                else if (p.plotting_source && !plotting_pools && pool_picker_ != PoolPicker::Remove && pool_picker_ != PoolPicker::Plot) describe("Used for plotting on this machine.");
                 if (pool_identity_)
                 {
                     describe("Full pool ID"); describe(p.id);
@@ -2251,6 +2383,12 @@ class DashboardTerminal
                 else if (inside < 78) describe(std::string(p.advertised() ? "LAN announcement" : "Saved enrollment") + "  " + p.id.substr(0, 12));
             }
             else if (pools_.empty()) describe(pool_status_);
+            if (plotting_pools && can_change_pool_ && (pool_identity_ ||
+                std::none_of(pools_.begin(), pools_.end(), [](auto const& p) { return p.advertised(); })))
+            {
+                describe("To add an unlisted broker, run this on the plotting machine");
+                describe(pool_address_command_);
+            }
             bool const show_id = inside >= 56, show_source = inside >= 78;
             unsigned const access_col = pad + (show_id ? inside * 36 / 100 : inside / 2);
             auto pool_row = [&](std::string_view name, std::string_view access, std::string_view source, std::string_view id, Tone tone) {
@@ -2260,7 +2398,7 @@ class DashboardTerminal
                 paint_cells(fields, tone == selected ? selected : plain);
             };
             if (!pools_.empty() && height >= 9)
-                pool_row("Pool", "Access", "Found via", "Pool ID", heading);
+                pool_row("Pool", plotting_pools ? "Plotting" : "Access", plotting_pools ? "Access" : "Found via", "Pool ID", heading);
             auto const index = selected_pool == pools_.end() ? size_t(0) : size_t(selected_pool - pools_.begin());
             size_t const room = height > used + 1 ? std::max<size_t>(1, height - used - 1 -
                 std::min<size_t>(detail.size(), height - used - 2)) : 0;
@@ -2272,15 +2410,23 @@ class DashboardTerminal
                 bool const current = pool.id == pool_cursor_;
                 auto const tone = current ? Tone::selected : plain;
                 auto const name = std::string(current ? "> " : "  ") + pool.name;
-                pool_row(name, pool.access_label(), pool.advertised() ? "LAN announcement" : "Saved enrollment", pool.id.substr(0, 12), tone);
+                if (plotting_pools)
+                    pool_row(name, pool.plotting_source ? "Selected" : "Not selected", pool.access_label(), pool.id.substr(0, 12), tone);
+                else pool_row(name, pool.access_label(), pool.advertised() ? "LAN announcement" : "Saved enrollment", pool.id.substr(0, 12), tone);
                 if (current) displayed_pool_ = pool.id;
             }
             if (!detail.empty() && !pools_.empty() && height > used + detail.size() + 2) line("");
             for (auto const& row : detail) if (used + 1 < height) cells({{pad, row, plain}});
             std::string keys = selected_pool == pools_.end() ? "" : "Enter " + std::string(action) + "  ";
+            if (plotting_pools && selected_pool != pools_.end() && may_select(*selected_pool))
+            {
+                std::string label = selected_pool->plotting_source ? "s Stop using" :
+                    selected_pool->enrolled || selected_pool->join_policy == "open" ? "s Use pool" : "s Request access";
+                keys = label + "  " + (width >= 45 ? keys : "");
+            }
             std::string const back = standalone_picker_ ? "q Cancel" : "q Back";
             if (selected_pool == pools_.end()) footer(width >= 38 ? "Up/Down Select  t Appearance  " + back : back);
-            else for (std::string_view hints : {"Up/Down Select  i Details  t Appearance  Esc or ", "j/k Select  i Details  ", "i Details  ", "i ID  ", ""})
+            else for (std::string_view hints : {"Up/Down Select  i ID/address  t Appearance  Esc or ", "j/k Select  i ID/address  ", "i ID/address  ", "i ID  ", ""})
                 if (keys.size() + hints.size() + back.size() <= width - pad || hints.empty())
                 { footer(keys + std::string(hints) + back); break; }
             present(std::move(lines));
@@ -2387,6 +2533,7 @@ class DashboardTerminal
                 directory.emplace_back("", keys_color);
                 directory.emplace_back(" t Appearance", keys_color);
                 if (fill_controls() || broker_setup_) directory.emplace_back(" a Worker setup", keys_color);
+                if (pool_browser_available_ && !attached) directory.emplace_back(" b Find pools", keys_color);
                 if (broker_view && broker_routes_ > 1) directory.emplace_back(" [ ] Switch broker", keys_color);
             }
         }
@@ -2605,15 +2752,16 @@ class DashboardTerminal
             wrap("Enter                 Show the full row and its action");
             wrap("/                     Find text in names, paths and details");
             if (fill_controls()) wrap("Farm   d Destinations   o Farm observations");
+            if (pool_browser_available_ && !attached) wrap("b                     Find pools to use for plotting");
             if (broker_view && broker_routes_ > 1) wrap("[ / ]                 Switch to the previous or next broker");
             wrap("t                     Change layout or colors");
             wrap("Enter applies a filter. Esc cancels an edit. Use / then Enter to show all rows.");
-            if (fill_controls()) wrap(can_change_pool_ && !attached ? "a                     Select plotting pools or review workers" :
+            if (fill_controls()) wrap(can_change_pool_ && !attached ? "a                     Add a worker or review pairing requests" :
                 "a                     Worker and pairing instructions");
             if (broker_setup_) wrap("a                     How to add a worker to this pool");
             wrap("Esc                   Return from details or help");
             wrap(attached ? "q or Ctrl-C           Close this observer" : worker_view ?
-                "q returns to ordinary worker output. Ctrl-C stops lending." : "q returns to progress. Ctrl-C stops plotting.");
+                "q hides the dashboard. Enter reopens it. Ctrl-C stops lending." : "q hides the dashboard. Enter reopens it. Ctrl-C stops plotting.");
         }
         else if (help_)
         {
@@ -2673,7 +2821,8 @@ class DashboardTerminal
                 if (choice)
                 {
                     wrap("Plotting on this machine", heading);
-                    if (can_change_pool_ && (choice->selectable() || choice->plotting_source))
+                    if (!pool_selection_limit_.empty()) wrap(pool_selection_limit_, emphasis);
+                    else if (can_change_pool_ && (choice->selectable() || choice->plotting_source))
                     {
                         if (choice->fill_only)
                             wrap(choice->plotting_source ? "s  Stop using this pool for ordinary fills" : "s  Use this pool for all plotting jobs", emphasis);
@@ -3484,6 +3633,9 @@ class DashboardTerminal
                 broker_setup_ ? "Tab Views  a Add worker" : "Tab Views  ? Help", "? Help"});
         else if (input_ && worker_view)
             navigation_footer({"1 Operations  2 Activity  Enter Details  / Filter  t Appearance  ? Help", "Tab Views  Enter Details  t Appearance  ? Help", "t Appearance  ? Help", "? Help"});
+        else if (input_ && pool_browser_available_ && !attached && (fill_home || view == DashboardFrame::workers))
+            navigation_footer({"1-5 Views  Enter Details  b Find pools  a Worker setup  / Filter  t Appearance  ? Help",
+                "Tab Views  Enter Details  b Find pools  a Worker setup", "b Find pools  a Worker setup", "b Pools"});
         else if (input_ && fill_home)
             navigation_footer({"1-5 Views  Enter Run details  / Filter  a Worker setup  t Appearance  ? Help", "Tab Views  Enter Details  a Worker setup  t Appearance  ? Help", "t Appearance  ? Help", "? Help"});
         else if (input_ && view == DashboardFrame::farm)

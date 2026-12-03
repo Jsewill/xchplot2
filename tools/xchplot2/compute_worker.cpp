@@ -59,7 +59,7 @@ void help(std::string_view command, bool all)
     }
     std::cout << "Usage: xchplot2 compute join [INVITATION] [OPTIONS]\n"
         "Lend this machine to one pool. Start with compute join --tui to choose a pool and watch the worker.\n"
-        "  Foreground lending stops with Ctrl-C. Press q to close the dashboard and keep lending.\n"
+        "  Press q to hide the dashboard and keep lending. Press Enter in the same terminal to reopen it. Ctrl-C stops lending.\n"
         "  --background            lend now and at login through this user's worker service\n"
         "  --pool ID               select a pool by ID or unique prefix\n"
         "  --tui                   choose a pool interactively; foreground workers open Operations\n" << group_grow::dashboard_appearance_help <<
@@ -363,7 +363,7 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
             bool const lost = !status.healthy_brokers && last_contact.has_value();
             bool const screen = dashboard && dashboard->terminal.active();
             bool const lines = !output.quiet && !(screen && dashboard->terminal.owns_stdout());
-            if (screen) dashboard->draw(identity, status, lost, previous);
+            if (dashboard) dashboard->draw(identity, status, lost, previous);
             if (lines && status.waiting_for_idle != idle_wait)
             {
                 idle_wait = status.waiting_for_idle;
@@ -414,13 +414,13 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
             }
             if (lines) show_worker_progress(previous, progress, output.details() && !screen);
             else previous = progress;
-            if (screen)
+            if (dashboard)
             {
                 for (int tick = 0; tick < 5 && !worker_stopped(); ++tick)
                 {
-                    if (dashboard->terminal.keys())
+                    if (dashboard->terminal.foreground_keys())
                     {
-                        if (!dashboard->terminal.active() && !worker_stopped())
+                        if (screen && !dashboard->terminal.active() && !worker_stopped())
                         {
                             std::cerr << "Lending continues. Press Ctrl-C here to stop.\n";
                             try { std::cerr << "Open the dashboard in another terminal with\n  "

@@ -3175,7 +3175,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
                 group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance));
         auto& terminal = *screen;
         auto run_opts=opts; run_opts.tui=false; run_opts.progress=true;
-        if (!terminal.active()) return run_batch(entries,run_opts);
+        if (!terminal.can_display()) return run_batch(entries,run_opts);
         std::mutex mutex;
         group_grow::DashboardFrame frame; frame.title="local plotting";
         frame.sharing = group_grow::DashboardFrame::Sharing::local;
@@ -3183,17 +3183,16 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         frame.add(group_grow::DashboardFrame::overview,std::to_string(entries.size())+" plots requested");
         frame.add(group_grow::DashboardFrame::workers,"Local workers","Initializing");
         run_opts.display_progress = [&](group_grow::DashboardFrame next) {
-            if (!terminal.active()) return false;
-            std::lock_guard lock(mutex); frame=std::move(next); return true;
+            std::lock_guard lock(mutex); frame=std::move(next); return terminal.active();
         };
         if (opts.on_plot_ready && !opts.dashboard) run_opts.on_plot_ready = [&](BatchEntry const& entry) {
             terminal.output([&] { opts.on_plot_ready(entry); });
         };
         std::jthread renderer([&](std::stop_token stop) {
             auto next=std::chrono::steady_clock::now();
-            while (!stop.stop_requested() && terminal.active()) {
-                bool keys=terminal.keys(); auto now=std::chrono::steady_clock::now();
-                if (keys || now>=next) {
+            while (!stop.stop_requested()) {
+                bool keys=terminal.foreground_keys(); auto now=std::chrono::steady_clock::now();
+                if (terminal.active() && (keys || now>=next)) {
                     group_grow::DashboardFrame current;
                     { std::lock_guard lock(mutex); current=frame; }
                     terminal.draw(current); next=now+std::chrono::seconds(1);

@@ -167,7 +167,7 @@ void foreground(bool private_console)
         auto press = [&](std::wstring_view input_keys, char const* expected)
         {
             keys(input, input_keys);
-            check(dashboard.keys(), "dashboard did not receive a console key");
+            check(dashboard.foreground_keys(), "dashboard did not receive a console key");
             dashboard.draw(frame);
             auto output = console.take();
             check(output.find(expected) != std::string::npos, expected);
@@ -290,8 +290,16 @@ void foreground(bool private_console)
         key(input, VK_DOWN, 0, 2, ENHANCED_KEY);
         press(L"", "> Local GPU");
         press(L"/absent\r", "No matching rows");
+        auto const hidden = press(L"q", "\033[?25h\033[?1049l");
+        check(!dashboard.active() && restored() && has(hidden, "Press Enter here to reopen"),
+            "q did not restore the console and explain how to return");
+        keys(input, L"test\r");
+        check(!dashboard.foreground_keys() && !dashboard.active() && restored(), "a nonempty line reopened the dashboard");
+        auto const reopened = press(L"\r", "\033[?1049h");
+        check(dashboard.active() && dashboard.interactive() && has(reopened, "No matching rows"),
+            "Enter did not reopen the filtered Workers view");
         press(L"q", "\033[?25h\033[?1049l");
-        check(!dashboard.active() && restored(), "q did not restore the console and return to foreground work");
+        check(restored(), "dismissing the reopened dashboard did not restore the console");
     }
     {
         group_grow::DashboardTerminal dashboard(true);

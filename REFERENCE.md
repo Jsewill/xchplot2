@@ -196,10 +196,13 @@ A saved job shows its recorded status and settings. On a worker, Activity
 shows session totals and its event history.
 Press `/` to filter the current view by name or detail, then Enter
 to apply the filter. An empty filter shows all rows. Press `a` for the
-commands to add a worker during a fill and `?` for keyboard help. In a
-foreground fill, `q` returns to ordinary progress and prints the command
-to reopen the dashboard from another terminal. Ctrl-C in the plotting
-terminal requests a cooperative stop. In an attached view either key
+commands to add a worker during a fill, `b` to find plotting pools and
+`?` for keyboard help. In a foreground fill or worker, `q` hides the dashboard.
+Press Enter on an empty line in the same terminal to reopen it on the same view.
+On Linux and macOS the detach message also shows a `kill -USR1 PID` command
+you can run from another terminal to reopen the original dashboard. For
+a separate observer, run the printed `status --tui` command. Ctrl-C in the
+plotting terminal requests a cooperative stop. In an attached view either `q` or Ctrl-C
 closes the observer. Esc backs out of details, help, or a menu and keeps
 the dashboard open at the top level.
 When stdout shares the dashboard terminal, the dashboard shows the latest
@@ -2839,9 +2842,17 @@ resume the previous worker.
 a later join. In `compute discover`, **worker default** marks the pool a
 subsequent `compute join` selects. Use `compute status` to see the saved
 worker mode and live registrations.
-From the plotting dashboard, press `a`, then `b`. Select a pool and press
-Enter to see its worker command. Press `s` to add or remove the pool as a
-plotting source on this machine. During other plotting jobs, `s` can select
+From any main view in a running `fill --tui`, press `b` for
+**Find pools**. Choose a saved or advertised pool with the arrow keys.
+**Plotting** shows which pools are selected. Press `s` to use a pool or
+stop sending it new work. Enter opens its details and worker command.
+Automatic fills pick up the selection while running, and future jobs use the
+saved choice. Fills with compute off, a fixed broker, or a reviewed plan that
+fixes the compute resources show their restriction in the picker. To add a
+broker by address, press `i` for the command or run
+`xchplot2 compute plotting add-pool --broker HOST:PORT` on the plotting
+machine. If the fill uses `--compute-directory DIR`, pass
+`--directory DIR` to the compute command. During other plotting jobs, `s` can select
 a pool marked **ordinary fills only** for all plotting jobs. In the JSON
 output of `compute discover` and `compute status`, `plotting_scope` is
 `ordinary-fill`, `all`, or `none`. New enrollments follow the policies of both ends.
@@ -3112,7 +3123,7 @@ uses the same elapsed interval, up to 60 seconds, including time spent waiting.
 Each delivery counts toward the pool that assigned it, including when the
 plotting host has several routes to a worker. **Operations** measures members
 published on disk.
-Select a pool and press `a` for worker setup or press `a`, then `b`, to manage
+Select a pool and press `a` for worker setup or press `b` to manage
 pools for plotting. On a lending machine, `compute join --tui` lets you
 choose a pool. Press `i` in the picker for the full ID and broker address.
 
