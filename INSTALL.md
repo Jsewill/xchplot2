@@ -528,11 +528,14 @@ AdaptiveCpp's CMake launcher expects their GNU-style command line.
 The generic-only Windows CPU JIT requires Visual Studio's static CRT libraries
 at runtime; the packaged application avoids that dependency.
 
-Choose a writable output volume and use ACL-capable storage for an explicitly
-selected private manifest and spill. On a destination such as exFAT, Windows
-applies the volume's access rules to plot files and keeps private job records
-under `%LOCALAPPDATA%\xchplot2`. Grouped files require reliable identity,
-locking and write-through publication. See the
+Use a local directory, a mapped drive or a network path such as `\\nas\plots`.
+The account connected to the share needs permission to create, rename and
+remove files there. If the share uses a different account from your Windows
+login, xchplot2 keeps automatic private job records under `%LOCALAPPDATA%\xchplot2`.
+It also uses that location for destinations such as exFAT, where plot files
+follow the volume's access rules. For an explicit manifest or spill directory,
+choose a location that can restrict access to your Windows account.
+Grouped files require reliable identity, locking and write-through publication. See the
 [grouped storage limits](REFERENCE.md#grouped-plotting-and-drive-filling). The
 Windows group and background-service ports remain experimental. See the
 [shared-compute reference](REFERENCE.md#shared-compute) for enrollment,

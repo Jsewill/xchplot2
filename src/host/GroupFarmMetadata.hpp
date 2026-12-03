@@ -363,7 +363,14 @@ inline std::string state_nonce()
 inline bool supports_private_records(farm::inventory_detail::RootHandle const& root)
 {
 #ifdef _WIN32
-    return pos2gpu::persistent_file_acls(file_io::handle(root.handle.fd));
+    auto const directory = file_io::handle(root.handle.fd);
+    if (!pos2gpu::persistent_file_acls(directory)) return false;
+    if (!pos2gpu::remote_storage_handle(directory)) return true;
+    // A redirector may report persistent ACLs while authenticating as a
+    // different account. Test without placing any recovery data on the share.
+    try { pos2gpu::PlotOutputTemp probe(root.path / ".xchplot2", pos2gpu::OutputAccess::private_record); }
+    catch (pos2gpu::PrivateStorageUnavailable const&) { return false; }
+    return true;
 #else
     // Fixed-mode mounts can set independent masks for regular files and
     // directories. Test both empty objects before writing any private data.
@@ -498,9 +505,18 @@ inline std::string native_directory_identity(std::filesystem::path const& path)
     if (::GetVolumeNameForVolumeMountPointW(mount.c_str(), name.data(), DWORD(name.size())))
         value << file_io::path_text(std::filesystem::path(name.data()));
     else {
-        std::wstring_view const prefix(mount.c_str());
-        require(pos2gpu::windows_share_root_length(prefix) == prefix.size() && !prefix.empty(),
-            "cannot identify farming destination volume or share");
+        std::wstring prefix(mount.c_str());
+        if (prefix.empty() || pos2gpu::windows_share_root_length(prefix) != prefix.size()) {
+            // A mapped drive returns its letter (and no volume GUID). Bind
+            // it to the same share and native IDs as its direct UNC spelling.
+            farm::inventory_detail::Handle held(file_io::open_file(path, file_io::read_only | file_io::directory | file_io::no_follow));
+            file_io::Stat pinned{};
+            require(held.fd >= 0 && !file_io::inspect_fd(held.fd, &pinned) && file_io::same_file(pinned, info),
+                "farming destination changed while identifying its network share");
+            auto const share = pos2gpu::remote_storage_root(file_io::handle(held.fd));
+            require(!share.empty(), "cannot identify farming destination volume or network share");
+            prefix = share.native() + L'\\';
+        }
         value << file_io::path_text(std::filesystem::path(prefix)) << ':' << uint64_t(info.st_dev);
     }
 #else

@@ -41,6 +41,19 @@ ctest --test-dir build-group-tests --output-on-failure --no-tests=error --timeou
 This Linux suite covers construction, crash recovery, cross-build checkpoints,
 compute admission, and authenticated loopback worker/membership operations.
 
+To test Windows storage with a separate SMB login, map a writable share as
+`Q:` and create an empty test directory there. Run these commands from the
+directory containing the test executables. Supply the same directory by both
+names and use a Windows account with a private, writable `%LOCALAPPDATA%`.
+
+```powershell
+.\group_file_test.exe --smb-destination 'Q:\empty'
+.\group_farm_metadata_test.exe --smb-destination 'Q:\empty' '\\server\share\empty'
+```
+
+The first test publishes a file and checks its permissions. The second starts
+a farm through one name and reopens its private records through the other.
+
 The parity binaries under `tools/parity/` are the correctness gate:
 
 - AES, Xs, T1, T2, and T3 tests check agreement with pos2-chip's CPU reference.
