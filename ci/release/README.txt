@@ -4,9 +4,26 @@ This archive includes NVIDIA, AMD, and Intel GPU backends together.
 Keep bin/ and lib/ together when moving the extracted directory.
 Run ./bin/xchplot2 --help or ./bin/xchplot2 devices from that directory.
 
+Replot a full PoS1 farm
+
+On the harvester, use its Chia data directory and installed chia executable.
+If chia is on your PATH, command -v chia shows its path.
+Preview the configured plot drives and the early-deletion limit first.
+
+  ./bin/xchplot2 plan --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia
+
+To replace the selected old plots, use the same paths and your plotting keys.
+
+  ./bin/xchplot2 fill --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia -f FARMER_KEY -c POOL_ADDRESS --tui
+
+On a full drive the default can delete whole old plots to make room.
+Add --replot-delete-ahead off to both commands to require room for the
+replacement first. Resume with ./bin/xchplot2 fill DIR on a member drive.
+The farmer, harvester, solver and synced full node must support active PoS2.
+
 Fill drives with one remote worker
 
-Use two machines on the same LAN. Run each command from the extracted
+To use free space and keep existing plots, run each command from the extracted
 xchplot2 directory on the machine named below.
 
   Machine with the plot drives

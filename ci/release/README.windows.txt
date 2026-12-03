@@ -3,9 +3,28 @@ xchplot2 — Windows SYCL/AdaptiveCpp binary
 Run .\bin\xchplot2.exe --help or .\bin\xchplot2.exe devices.
 Add the extracted bin directory to PATH to run the CLI elsewhere.
 
+Replot a full PoS1 farm
+
+In PowerShell on the harvester, set the paths to the farm's Chia data
+directory and installed chia.exe. Preview the configured drives first.
+If chia.exe is on your PATH, (Get-Command chia.exe).Source shows its path.
+
+  $farm = "$env:USERPROFILE\.chia\mainnet"
+  $chia = "C:\path\to\chia.exe"
+  .\bin\xchplot2.exe plan --replot --chia-root $farm --chia-executable $chia
+
+To replace the selected old plots, use the same paths and your plotting keys.
+
+  .\bin\xchplot2.exe fill --replot --chia-root $farm --chia-executable $chia -f FARMER_KEY -c POOL_ADDRESS --tui
+
+On a full drive the default can delete whole old plots to make room.
+Add --replot-delete-ahead off to both commands to require room for the
+replacement first. Resume with .\bin\xchplot2.exe fill DIR on a member drive.
+The farmer, harvester, solver and synced full node must support active PoS2.
+
 Fill drives with one remote worker
 
-Use two machines on the same LAN. Run each command from the extracted
+To use free space and keep existing plots, run each command from the extracted
 xchplot2 directory on the machine named below.
 
   Machine with the plot drives

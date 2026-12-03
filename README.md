@@ -29,18 +29,56 @@ starting with version 0.15.0.
 
 Install xchplot2 on each machine from a [binary archive](INSTALL.md#binary-archives),
 use a [container](INSTALL.md#container), or [build from source](#build).
+For `FARMER_KEY`, use the farmer public key in hex from `chia keys show`.
+For `POOL_ADDRESS`, use the pool contract address for plotting from
+`chia plotnft show` on your Chia wallet machine. [Finding your plotting keys](https://docs.chia.net/reference-client/plotting/plotting-how-to/)
+
+### Replot a full PoS1 farm
+
+On the machine with the plot drives, preview an in-place conversion to k28
+PoS2 plots. With no drive paths, a fresh replot uses the plot directories
+in your harvester configuration. Replace the two paths with your Chia data
+directory and the absolute path to its installed `chia` executable. If Chia
+is on your PATH, `command -v chia` on Linux or `(Get-Command chia.exe).Source`
+in PowerShell shows that path.
+
+```bash
+xchplot2 plan --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia
+```
+
+Check how many old plots were selected, how many replacements are planned
+and how much space may be freed ahead of time. The preview leaves the farm
+untouched. When you're ready, run the same selection with your plotting keys.
+
+```bash
+xchplot2 fill --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  -f FARMER_KEY -c POOL_ADDRESS --tui
+```
+
+Execution needs a synced node on a network where PoS2 is active, a connected
+farmer and compatible harvester, and a running PoS2 solver.
+
+**On a full drive**, the default `--replot-delete-ahead auto` can delete
+whole old plots to make room for the first replacement. The preview shows
+the limit. If the drive has no space for recovery records, the preview names
+the drive and tells you how many bytes to free before starting. To keep each
+old plot until its replacement is ready, add
+`--replot-delete-ahead off` to both commands and provide enough free space
+for construction. To resume, run `xchplot2 fill DIR` with any available plot
+directory in the job. [Replotting, shared compute and recovery](REFERENCE.md#replacing-an-existing-farm)
+
+To include a remote worker in a replot, set up the pool before the preview.
+Run `xchplot2 compute create` on the plotting machine and `xchplot2 compute join`
+on the worker. The replot uses workers that fit its farming limits.
 
 ### Fill drives with one remote worker
 
-Use two machines on the same LAN. The machine with the plot drives runs the
-job and writes the files. It can plot locally while the worker generates
-additional plot members and sends them back over the network.
+Use this example to fill **free space** while keeping existing plots.
+The machine with the drives plots locally and writes the files. A second
+machine on the same LAN can generate additional members and send them back.
 
-**1. On the machine with the drives**, replace `/mnt/farm` with the directory
-containing your mounted plot drives. For `FARMER_KEY`, use the farmer public
-key in hex from `chia keys show`. For `POOL_ADDRESS`, use the pool contract
-address for plotting from `chia plotnft show` on your Chia wallet machine.
-[Finding your plotting keys](https://docs.chia.net/reference-client/plotting/plotting-how-to/)
+**1. On the machine with the drives**, replace `/mnt/farm` with the
+directory containing your mounted plot drives.
 
 ```bash
 xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
@@ -148,17 +186,9 @@ Use `pause`, `drain`, `resume` and `retire` to control
 the job or individual destinations. You can also
 [revise an existing fill](REFERENCE.md#revising-a-running-fill) as capacity changes.
 
-To replace an existing farm, use the separate
-[inventory and migration workflow](REFERENCE.md#replacing-an-existing-farm).
-Ordinary `fill` uses free space and does not remove existing plots. `fill --replot`
-prepares and saves its migration before removing selected old plots. By default
-it may delete old plots early when a replacement needs their space or farming
-resources. Use `--replot-delete-ahead off` to keep each old plot until its
-replacement is ready, or supply a size such as `200G` to cap early deletion
-across the job. Complete farming resource bounds are required.
-New reviews use bounded structural checks on replacement groups; optional
-`sampled` or `strict` verification adds full proofs. Those later checks cannot
-recover old plots already deleted under the allowance.
+For a full PoS1 destination, start with the [replot quick start](#replot-a-full-pos1-farm).
+You can limit retirement to selected drives or a number of old files, cap early
+deletion in bytes, and verify full proofs on replacement groups. [Migration options](REFERENCE.md#replacing-an-existing-farm)
 
 ### Continue a stopped or interrupted fill
 
