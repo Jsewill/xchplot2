@@ -779,6 +779,53 @@ void direct(fs::path const& path, Members input, Config cfg)
     Engine output(path.string(), cfg, false, identity()); output.confirm_identity();
     require(output.append(input).accepted, "direct merge test reference did not fit");
 }
+void replot_single_member_workspace(fs::path const& root, Members input, Config cfg)
+{
+    using namespace grow_controller_test;
+    auto const initial = identity();
+    auto const final = canonical_bound(identity_from(initial), 1);
+    auto const ram = 2ull << 30;
+    auto const workspace = replot_workspace_bound("incremental", 1, final, 4096, ram);
+    require(workspace >= 16 * mib && workspace < ram &&
+        replot_workspace_bound("incremental", 2, final, 4096, ram) == ram &&
+        replot_workspace_bound("external", 1, final, 4096, ram) == ram &&
+        replot_workspace_bound("auto", 1, final, 4096, ram) == ram &&
+        replot_workspace_bound("staged", 1, final, 4096, ram) == ram + final &&
+        replot_workspace_bound("merged", 1, final, 4096, ram) == ram + final,
+        "single-member migration changed another construction policy");
+    auto const wide_alignment = uint64_t(2) * mib;
+    auto const wide = replot_workspace_bound("incremental", 1, final, wide_alignment, ram);
+    require(wide > workspace && replot_workspace_bound("incremental", 1, final, wide_alignment, 16 * mib) == 16 * mib,
+        "migration lost recovery-record alignment or rejected its historical allowance");
+    cfg.capacity_bytes = final + workspace; cfg.memory_limit_bytes = ram; cfg.workers = 1; cfg.io_overlap = false;
+    auto const member = input.subspan(0, 1);
+    auto const reference = root / "migration-fresh-single"; direct(reference, member, cfg);
+    auto const path = root / "migration-exact-single";
+    {
+        auto tiny = cfg; tiny.window_bytes = 1;
+        Engine refused(path.string(), tiny, false, initial); refused.confirm_identity();
+        require(!refused.append(member, nullptr, true).accepted && !refused.identity().pending && fs::file_size(path) == 0,
+            "undersized writer window left an unreviewed partial replacement");
+    }
+    cfg.window_bytes = 8 * mib;
+    {
+        Engine* live = nullptr; auto interrupted = cfg;
+        interrupted.cancelled = [&] { return live && live->identity().pending; };
+        Engine engine(path.string(), interrupted, true, initial); engine.confirm_identity(); live = &engine;
+        auto exact = engine.plan(member);
+        require(exact.accepted && !exact.fresh_single_pass &&
+            exact.peak_file_bytes <= engine.fresh_storage_bytes(2 * exact.final_bytes, true),
+            "fresh exact sizing reserved more redo than its entire payload");
+        bool stopped = false;
+        try { (void)engine.apply(exact, member); }
+        catch (ConstructionInterrupted const&) { stopped = true; }
+        require(stopped && engine.identity().pending && fs::file_size(path) <= cfg.capacity_bytes,
+            "exact singleton cancellation did not retain its bounded checkpoint");
+    }
+    Engine resumed(path.string(), cfg, true, initial); resumed.confirm_identity();
+    require(resumed.resume(member).members == 1 && contents(path) == contents(reference),
+        "replayed exact singleton differs from a fresh migration output");
+}
 Result complete(fs::path const& path, Members input, bool resume, Config cfg, size_t batch = 1)
 {
     if (resume && fs::file_size(path) >= sizeof(Header) && !MergeEngine::pending(path.string()))
@@ -5240,8 +5287,149 @@ void replot_status_protocol(fs::path const& root)
     replot_status_receipt_evidence(root);
 }
 
+void replot_group_space()
+{
+    using namespace grow_controller_test;
+    FarmingConfig config;
+    auto const identity = replot_bound_identity(config);
+    auto const file_bytes = [&](uint16_t members) { return canonical_bound(identity, members); };
+    auto const [receipt, staging] = replot_receipt_allowances(4096, true);
+    FarmingConstruction::Lane const publication[] = {{UINT16_MAX, receipt, staging}};
+    FarmingDestination drive; drive.known_device = true;
+    // A nearly full k28 migration with no group or member-count overrides.
+    // The input allocation and free bytes are measured independently of the
+    // writer's bound and leave only enough room for seven grouped members.
+    drive.capacity_bytes = 25578545152ull + 100659200 - 64 * mib - 15111225344ull - 14757056;
+    auto plan = [&](bool separate = false)
+        { return farming_plan(config, {drive}, 64 * mib, {}, {publication, file_bytes, separate}); };
+    auto actual = plan();
+    require(actual.feasible && actual.destinations.front().files == 1 && actual.destinations.front().total_members == 7 &&
+        file_bytes(7) + receipt + staging <= drive.capacity_bytes && file_bytes(8) + receipt + staging > drive.capacity_bytes,
+        "k28 capacity charged each shared group header once per member");
+    drive.max_file_bytes = file_bytes(4);
+    for (bool separate : {false, true})
+    {
+        drive.capacity_bytes = file_bytes(4) + file_bytes(3) + 2 * receipt + staging + (separate ? file_bytes(4) : 0);
+        for (auto fixed : {0, 4})
+        {
+            config.group_members_override = uint16_t(fixed); auto at = plan(separate);
+            require(at.feasible && at.destinations.front().files == 2 && at.destinations.front().total_members == 7,
+                "a balanced group or fixed tail lost a member at its exact publication bound");
+            --drive.capacity_bytes;
+            require(plan(separate).destinations.front().total_members < 7,
+                "a grouped layout exceeded its canonical file, receipt or staging bound");
+            ++drive.capacity_bytes;
+        }
+    }
+    drive.capacity_bytes = 32ull << 30; drive.max_total_members = 7;
+    drive.max_file_bytes = file_bytes(4) - 1;
+    auto clipped = plan();
+    require(clipped.feasible && clipped.destinations.front().total_members == 7 && clipped.destinations.front().group_members == 3,
+        "the exact filesystem file-size boundary lost smaller fixed groups or allowed an oversized one");
+    drive.max_file_bytes = file_bytes(1) - 1;
+    auto refused = plan();
+    require(!refused.feasible && refused.reason.find("file-size limit is too small") != std::string::npos,
+        "a filesystem smaller than the first canonical group lacked its applicable file-size diagnostic");
+}
+void replot_opening_group()
+{
+    using namespace grow_controller_test;
+    ReplotOpeningCredit credit;
+    for (auto bytes : {4, 7, 11}) credit.add(bytes, 10);
+    require(credit.first_source == 4 && credit.before_ready() == 7,
+        "an opening group credited a partial old plot or omitted a larger eligible whole plot");
+    ReplotOpeningCredit off; off.add(96, 0);
+    require(!off.before_ready() && off.first_source == 96, "replacement-first policy spent a later retirement before readiness");
+    FarmingConstruction::Lane bounds[] = {{5, 2, 1, 1}};
+    FarmingDestination drive; drive.known_device = true; drive.max_groups = 3;
+    drive.capacity_bytes = 3 * 12 + 9 * 100 + 1; // one header and one receipt per file, plus one staging grant
+    FarmingConfig config; config.k = 18;
+    auto const byte_bound = [](uint16_t members) { return 10 + 100 * uint64_t(members); };
+    // Keep the ordinary estimated-size constraint above this synthetic canonical bound.
+    auto const unit = uint64_t(1) << 20; drive.capacity_bytes *= unit;
+    bounds[0].receipt_bytes *= unit; bounds[0].staging_bytes *= unit;
+    auto plan = farming_plan(config, {drive}, 32 * mib, {}, {bounds,
+        [&](uint16_t members) { return byte_bound(members) * unit; }});
+    auto const& layout = plan.destinations.at(0);
+    require(plan.feasible && layout.opening_members == 1 && layout.files == 3 && layout.total_members == 9 &&
+        layout.file_members(0) == 1 && layout.file_members(1) == 4 && layout.file_members(2) == 4,
+        "first-file credit constrained the next two groups or exceeded the selected canonical capacity");
+    auto state = farming_format_fixture(6); state.capacity_fill = false; state.config = config;
+    state.directories.resize(1); auto& directory = state.directories.front();
+    directory.identity_resources = 1; directory.layout = layout; directory.extents.clear(); directory.sealed_files = 0;
+    auto const body = farming_state_text(state);
+    require(body.starts_with("ordinary-group-farming-v6-opening\n") &&
+        farming_state_text(parse_farming_state(body)) == body, "migration opening assignment did not survive its fixed-state round-trip");
+    auto invalid = state; invalid.directories.front().layout.opening_members = 5;
+    group_farm_progress_test::rejects([&] { parse_farming_state(farming_state_text(invalid)); },
+        "a first group larger than the protected suffix was accepted");
+    ReplotJournal journal; journal.farm = parse_farming_state(body); journal.completed_lanes.resize(1);
+    uint64_t served = 0;
+    for (size_t count = 0; count <= layout.files; ++count)
+    {
+        journal.completed_lanes.front().files = count;
+        require(replot_completed_members(journal) == served && farm::replot_ready_members(state, count) == served,
+            "ready or completed migration members used the usual maximum for a smaller first group");
+        if (count < layout.files) served += layout.file_members(count);
+    }
+    --drive.capacity_bytes;
+    auto smaller = farming_plan(config, {drive}, 32 * mib, {}, {bounds,
+        [&](uint16_t members) { return byte_bound(members) * unit; }});
+    require(smaller.feasible && smaller.destinations.front().total_members == 8 &&
+        smaller.destinations.front().file_members(1) == 4 && smaller.destinations.front().file_members(2) == 3,
+        "a one-byte canonical deficit failed to shrink the balanced suffix of a migration");
+}
+void replot_reader_limited_opening()
+{
+    using namespace grow_controller_test;
+    FarmingConfig config; auto const identity = replot_bound_identity(config);
+    constexpr uint64_t free = 34358616064ull, source = 109508554752ull, workspace = 14ull << 30, journal = 14 * mib;
+    auto const [receipt, staging] = replot_receipt_allowances(4096, true);
+    auto file = [&](uint16_t members) { return canonical_bound(identity, members); };
+    FarmingDestination drive; drive.known_device = true;
+    drive.capacity_bytes = free + 1024 * source - workspace - journal - 64 * mib;
+    for (auto const allowance : {0ull, 110ull << 30})
+    {
+        ReplotOpeningCredit credit; for (size_t i = 0; i < 1024; ++i) credit.add(source, allowance);
+        auto fits = [&](uint64_t available) { return uint16_t(farming_detail::largest_fitting_extent(UINT16_MAX, [&](uint64_t members)
+            { return workspace + journal + 64 * mib + file(uint16_t(members)) + receipt + staging <= available; })); };
+        auto const first = fits(free + credit.before_ready());
+        FarmingConstruction::Lane policy[] = {{std::max(first, fits(free + source - file(first) - receipt)), receipt, staging, first}};
+        auto plan = [&] { return farming_plan(config, {drive}, 64 * mib, {}, {policy, file}); };
+        auto initial = plan(); auto const& narrow = initial.destinations.at(0);
+        require(initial.feasible && narrow.files == 256 && narrow.total_members < 32000, "large-farm fixture missed its reader ceiling");
+        uint64_t published = 0;
+        for (uint64_t i = 0; i < narrow.files; ++i) published += file(narrow.file_members(i));
+        auto const expanded = replot_suffix_extent(config, narrow, policy[0], drive.capacity_bytes, published, credit, identity, false);
+        require(expanded > policy[0].max_members, "larger after-ready groups were not priced at the reader file-count limit");
+        policy[0].max_members = expanded;
+        auto complete = plan(); auto const& layout = complete.destinations.at(0);
+        require(complete.feasible && layout.files <= 256 && layout.total_members > 100000 && layout.file_members(0) == first,
+            "large-farm opening lost its first-group budget or left space empty at the reader ceiling");
+        ReplotInputs inputs; auto& review = inputs.review; review.farm.headroom = 64 * mib; review.reclaim_before_bytes = allowance;
+        FarmingDirectory lane; lane.directory = "/farm"; lane.filesystem = "local"; lane.layout = layout;
+        review.farm.directories = {lane}; review.space = {{free, 1024 * source, 0, workspace, journal}};
+        farm::InventoryRoot root; root.storage.filesystem = "local"; inputs.inventory.roots = {root};
+        std::vector<uint64_t> ranked; ranked.reserve(1024);
+        for (size_t i = 0; i < 1024; ++i)
+        {
+            ranked.push_back(i); inputs.inventory.plots.emplace_back();
+            inputs.inventory.plots.back().identity.allocated_bytes = source;
+        }
+        for (uint64_t i = 0; i < layout.files; ++i)
+            review.batches.push_back({0, i, 0, 0, file(layout.file_members(i)), workspace, receipt, staging});
+        std::array<uint16_t, 1> suffix{expanded};
+        map_replot_sources(review, inputs.inventory, ranked, 64 * mib, {}, nullptr, false, {}, suffix);
+        std::vector<std::vector<uint64_t>> early;
+        require(replot_prefix_capacity(inputs, {}, {}, &early).empty() && review.sources == ranked &&
+            review.batches.front().sources < 8 && review.batches.front().sources > 1 &&
+            std::all_of(early.begin(), early.end(), [&](auto const& files) { return files.size() <= allowance / source; }),
+            "a larger suffix spent old-plot credit before readiness or exceeded the whole-file debt policy");
+    }
+}
 void replot_capacity_prefix()
 {
+    replot_group_space(); replot_opening_group(); replot_reader_limited_opening();
     using namespace grow_controller_test;
     require(replot_metadata_remaining(64, 0) == 64 && replot_metadata_remaining(64, 24) == 40 &&
         !replot_metadata_remaining(64, 64) && !replot_metadata_remaining(64, 80),
@@ -5262,7 +5450,10 @@ void replot_capacity_prefix()
     require(!replot_prefix_capacity(input).empty(),
         "replacement-first prefix spent source bytes before its mapped replacement was ready");
     input.review.reclaim_before_bytes = 36;
-    require(!replot_prefix_capacity(input).empty(), "pre-delete limit admitted a fraction of an indivisible old file");
+    auto const limited = replot_prefix_capacity(input);
+    require(limited.size() == 1 && limited.front().find("Replacement group 2") != std::string::npos &&
+        limited.front().find("--replot-delete-ahead allowance") != std::string::npos && limited.front().find("52 more bytes") != std::string::npos,
+        "an indivisible old file did not report the actual remaining shortfall under the selected deletion allowance");
     input.review.reclaim_before_bytes = 64;
     require(replot_prefix_capacity(input).empty(),
         "ready replacement failed to release its outstanding pre-delete allowance for the next batch");
@@ -5283,8 +5474,21 @@ void replot_capacity_prefix()
     require(!replot_prefix_capacity(resources, requires_retirement, {"output-fs"}, &early).empty() && early.front().empty(),
         "resource-driven retirement exceeded the physical early-deletion cap");
     auto no_journal = input; no_journal.review.space[0].free_bytes = 7;
+    no_journal.review.farm.directories[0].directory = "first plot directory";
     no_journal.review.reclaim_before_bytes = 1024;
-    require(!replot_prefix_capacity(no_journal).empty(), "retirement began without space for durable private state");
+    auto const shortfall = replot_prefix_capacity(no_journal);
+    require(shortfall.size() == 1 && shortfall.front().find("first plot directory") != std::string::npos &&
+        shortfall.front().find("1 more byte on") != std::string::npos,
+        "missing recovery space did not identify the destination and its shortfall");
+    no_journal.review.farm.directories.push_back(destination);
+    no_journal.review.space.push_back(no_journal.review.space.front());
+    auto const shared_shortfall = replot_prefix_capacity(no_journal);
+    require(shared_shortfall.size() == 1 && shared_shortfall.front().find("9 more bytes") != std::string::npos,
+        "recovery space on one filesystem did not include both directory reservations");
+    no_journal.private_job_allocations = {1, 2};
+    auto const direct_shortfall = replot_prefix_capacity(no_journal);
+    require(direct_shortfall.size() == 1 && direct_shortfall.front().find("12 more bytes") != std::string::npos,
+        "direct migration did not charge one private preparation per destination on the shared filesystem");
     auto oversized = input;
     oversized.review.batches = {{0, 0, 0, 2, 120, 0, 0, 0}};
     oversized.review.reclaim_before_bytes = 32;
@@ -5507,6 +5711,18 @@ void replot_source_mapping()
     auto repeated = input.review;
     map_replot_sources(input.review, input.inventory, ranked, 16 * mib);
     map_replot_sources(repeated, input.inventory, ranked, 16 * mib);
+    {
+        auto farm = input.review;
+        farm.space[0].free_bytes = farm.space[1].free_bytes = 8;
+        farm.reclaim_before_bytes = 80;
+        farm.batches.assign(4, {0, 0, 0, 0, 20, 0, 0, 0});
+        for (size_t i = 0; i < farm.batches.size(); ++i) farm.batches[i].ordinal = i;
+        std::vector<uint64_t> same_workload(ranked.begin(), ranked.begin() + 80);
+        map_replot_sources(farm, input.inventory, same_workload, 16 * mib, {}, nullptr, false);
+        for (auto const& batch : farm.batches)
+            require(batch.sources == 20, "an adaptive farm assigned a whole workload to the first equally sized replacement");
+        require(farm.sources == same_workload, "spreading old plots across replacements changed their selected identities or order");
+    }
     require(input.review.sources == repeated.sources && input.review.batches[0].sources == repeated.batches[0].sources &&
         input.review.batches[1].sources == repeated.batches[1].sources && input.review.sources.size() == ranked.size(),
         "source mapping is not deterministic or lost a selected source");
@@ -9075,6 +9291,7 @@ int main(int argc, char** argv) try
     replot_actionable_ranking();
     replot_preview_models(root, identity());
     replot_save_diagnostics(root);
+    if (argc == 1 || std::string(argv[1]) == "--replot-capacity-only") replot_single_member_workspace(root, input, cfg);
     if (argc == 1) { replot_legacy_destination_metadata(root); replot_execution_resource_bindings(root); }
     if (argc == 2 && std::string(argv[1]) == "--replot-capacity-only")
     {

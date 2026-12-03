@@ -20,6 +20,7 @@ struct AdapterCommand
     std::filesystem::path executable, root;
     unsigned threads = 1;
     uint32_t height = 0;
+    bool background_health = false;
 };
 struct AdapterResult
 {
@@ -106,7 +107,10 @@ inline AdapterResult run_farm_adapter(AdapterCommand const& command, calibration
     DWORD_PTR offered = 0, system = 0, affinity = 0;
     check(::GetProcessAffinityMask(::GetCurrentProcess(), &offered, &system), "cannot inspect farm adapter CPU allocation");
     for (unsigned i = 0; i < sizeof(offered) * 8 && result.cpu_lanes < command.threads; ++i)
-        if (offered & (DWORD_PTR(1) << i)) { affinity |= DWORD_PTR(1) << i; ++result.cpu_lanes; }
+    {
+        auto const cpu = command.background_health ? sizeof(offered) * 8 - 1 - i : i;
+        if (offered & (DWORD_PTR(1) << cpu)) { affinity |= DWORD_PTR(1) << cpu; ++result.cpu_lanes; }
+    }
     check(affinity, "farm adapter has no admitted CPU lane");
     bound.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY |
         JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_AFFINITY;
@@ -164,8 +168,11 @@ inline AdapterResult run_farm_adapter(AdapterCommand const& command, calibration
     check(cap && cap <= std::numeric_limits<rlim_t>::max(), "invalid farm adapter memory limit"); struct rlimit bound{rlim_t(cap), rlim_t(cap)};
     cpu_set_t inherited_cpu, selected_cpu; CPU_ZERO(&inherited_cpu); CPU_ZERO(&selected_cpu);
     check(!::sched_getaffinity(0, sizeof(inherited_cpu), &inherited_cpu), "cannot inspect farm adapter CPU allocation");
-    for (unsigned cpu = 0; cpu < CPU_SETSIZE && result.cpu_lanes < command.threads; ++cpu)
+    for (unsigned i = 0; i < CPU_SETSIZE && result.cpu_lanes < command.threads; ++i)
+    {
+        auto const cpu = command.background_health ? CPU_SETSIZE - 1 - i : i;
         if (CPU_ISSET(cpu, &inherited_cpu)) { CPU_SET(cpu, &selected_cpu); ++result.cpu_lanes; }
+    }
     check(result.cpu_lanes, "farm adapter has no admitted CPU lane");
     struct Child
     {

@@ -145,6 +145,7 @@ struct HarvesterAdapterOptions
     // catalog/plan memory before offering this additional process/parse grant.
     InventoryLimits limits;
     uint64_t max_peak_age_seconds = 600;
+    bool background_health = false;
 };
 inline void RetirementConfigurationAllowance::authorize(HarvesterAdapterOptions const& options, InventoryRoot const& root)
 {
@@ -829,13 +830,15 @@ public:
         if (auto found = services_.find(service); found != services_.end()) return found->second->rpc(operation, height);
         AdapterCommand command; command.operation = operation; command.root = options_.root; command.executable = options_.executable;
         command.height = height;
+        command.background_health = options_.background_health;
         // DrChia's published Chia 2.2-based RPC exposes no get_version.
         // Record CLI implementation provenance honestly; get_plots supplies
         // the fresh authoritative public metadata, not a made-up version RPC.
         if (operation == AdapterOperation::harvester_version && options_.kind == HarvesterAdapterKind::drchia)
             command.operation = AdapterOperation::reader_cli_version;
         // Reserve parent capture/JSON structure separately from the child OS cap.
-        calibration_process::Limits limits{options_.limits.memory_bytes / 2, remaining_timeout_ms(until_ - calibration_process::Clock::now(), options_.limits.timeout_ms),
+        auto const rpc_limit = options_.limits.rpc_timeout_ms ? options_.limits.rpc_timeout_ms : options_.limits.timeout_ms;
+        calibration_process::Limits limits{options_.limits.memory_bytes / 2, remaining_timeout_ms(until_ - calibration_process::Clock::now(), rpc_limit),
             std::min(options_.limits.max_output_bytes, options_.limits.memory_bytes / 64), options_.limits.cancelled};
         AdapterResult result;
         try { result = run_farm_adapter(command, limits); }
@@ -1988,9 +1991,10 @@ public:
         TargetServiceExpectation expected)
     {
         options.retirement = nullptr; options.revalidation = nullptr;
+        // Health has its own CPU reservation. Leave the first inherited lane to foreground RPCs.
+        options.background_health = true;
         options.limits.memory_bytes = farming_health_memory_bytes;
         options.limits.max_output_bytes = options.limits.memory_bytes / 64;
-        options.limits.timeout_ms = std::min(uint64_t(30000), options.limits.timeout_ms);
         thread_ = std::jthread([this, options = std::move(options), reviewed = std::move(reviewed), k, strength,
             expected = std::move(expected)](std::stop_token stop) mutable
         {

@@ -1,5 +1,8 @@
 #include "host/GroupFarmReplotResources.hpp"
 #include <iostream>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 using namespace group_grow;
 using namespace group_grow::farm;
 namespace fs = std::filesystem;
@@ -83,6 +86,51 @@ int main() try
     pos2gpu::GroupOptions args; args.backend = "cpu"; args.construction = "reference"; args.workers = 1; args.max_ram = 16 * mib; args.batch = 65535; args.compute_mode = "off";
     ReplotSupervision supervision{mib, 8 * mib, 1, 100000}; supervision.source_roots = {directory}; native.source_resources = {disk};
     auto request = replot_native_request(args, profile, state, {}, 0, 16 * mib, supervision);
+    {
+        auto many = state; auto selected = args; auto budget = supervision; auto declared = profile;
+        declared.native.scratch_resources = {disk};
+        many.directories.clear(); budget.source_roots.clear();
+        for (unsigned i = 0; i < 129; ++i)
+        {
+            auto const path = directory / std::to_string(i); fs::create_directory(path);
+            auto lane = destination; lane.directory = file_io::path_text(path); lane.directory_identity = farming_directory_identity(path);
+            if (i) { lane.layout = {}; lane.layout.schedule = i; }
+            many.directories.push_back(std::move(lane)); budget.source_roots.push_back(path); selected.temporary.push_back(path);
+        }
+        auto check = [&]
+        {
+            auto const mapped = replot_native_request(selected, declared, many, {}, 0, 16 * mib, budget);
+            require(mapped.output_resources == native.output_resources && mapped.source_resources == native.source_resources &&
+                mapped.scratch_resources == declared.native.scratch_resources, "many plot directories multiplied or lost shared physical storage");
+        };
+        check();
+        auto const ordinary = replot_native_farming_assessment(state, 64 * mib);
+        auto const expanded = replot_native_farming_assessment(many, 64 * mib);
+        require(expanded.feasible == ordinary.feasible && expanded.response_bound_seconds == ordinary.response_bound_seconds,
+            "empty directories sharing the same storage changed the fixed farming forecast");
+        fs::remove(budget.source_roots.back()); budget.allow_missing_roots = true; check();
+#ifndef _WIN32
+        auto const observed = scan_farm_inventory(std::span(budget.source_roots).first(1)).roots.front();
+        rlimit original{}; require(!getrlimit(RLIMIT_NOFILE, &original), "cannot inspect fixture open-file limit");
+        auto reduced = original; reduced.rlim_cur = std::min<rlim_t>(32, original.rlim_cur);
+        require(!setrlimit(RLIMIT_NOFILE, &reduced), "cannot limit fixture descriptors");
+        std::vector<inventory_detail::Handle> held;
+        while (true)
+        {
+            int fd = ::dup(STDERR_FILENO);
+            if (fd < 0) break;
+            held.emplace_back(fd);
+        }
+        bool limit = false;
+        try { (void)replot_root_available(observed); }
+        catch (inventory_detail::OpenFileLimit const& error) {
+            auto const message = std::string_view(error.what());
+            limit = message.find("ulimit -Sn") != message.npos && message.find(observed.path) != message.npos;
+        }
+        held.clear(); require(!setrlimit(RLIMIT_NOFILE, &original), "cannot restore fixture descriptor limit");
+        require(limit && replot_root_available(observed), "descriptor shortage was reported as an unavailable migration drive");
+#endif
+    }
     auto filtered = args; filtered.destination_temp = device.rotating ? "ssd" : "hdd";
     require(replot_native_request(filtered, profile, state, {}, 0, 16 * mib, supervision).scratch_resources.empty(),
         "migration reserved scratch on a destination excluded by its media policy");

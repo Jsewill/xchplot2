@@ -16,10 +16,13 @@ enum class PlotAlgorithm { unknown, pos1, pos2 };
 enum class PlotContainer { unknown, chiapos_v1, chiapos_v2, pos2_group };
 struct InventoryLimits
 {
+    static constexpr size_t maximum_roots = 1024;
     uint64_t memory_bytes = 256 * 1024 * 1024, max_files = 100000;
     uint64_t max_header_bytes = 4096, timeout_ms = 30000, max_output_bytes = 16 * 1024 * 1024;
-    size_t max_roots = 128;
+    uint64_t rpc_timeout_ms = 0; // Zero lets a single RPC use the remaining snapshot deadline.
+    size_t max_roots = maximum_roots;
     std::function<bool()> cancelled;
+    size_t max_retirement_readers() const { return std::min(max_roots, size_t(128)); }
 };
 struct InventoryFileIdentity
 {
@@ -147,9 +150,17 @@ inline void check(InventoryLimits const& limits, std::chrono::steady_clock::time
 inline void validate_limits(InventoryLimits const& l)
 {
     require(l.memory_bytes >= 1024 * 1024 && l.max_files && l.max_files <= 1000000 &&
-        l.max_roots && l.max_roots <= 128 && l.max_header_bytes >= 512 && l.max_header_bytes <= 65536 &&
-        l.timeout_ms && l.timeout_ms <= 3600000 && l.max_output_bytes && l.max_output_bytes <= l.memory_bytes / 4,
+        l.max_roots && l.max_roots <= InventoryLimits::maximum_roots && l.max_header_bytes >= 512 && l.max_header_bytes <= 65536 &&
+        l.timeout_ms && l.timeout_ms <= 3600000 && l.rpc_timeout_ms <= 3600000 &&
+        l.max_output_bytes && l.max_output_bytes <= l.memory_bytes / 4,
         "invalid farm inventory limits");
+}
+inline void require_root_count(size_t count, InventoryLimits const& limits)
+{
+    require(count, "farm inventory needs at least one plot directory");
+    if (count > limits.max_roots)
+        throw std::runtime_error("farm inventory contains " + std::to_string(count) + " plot directories. The limit is " +
+            std::to_string(limits.max_roots) + " per inventory. A migration must cover every active farming workload");
 }
 inline std::chrono::steady_clock::time_point catalog_deadline(InventoryLimits const& limits, uint64_t entries)
 {
@@ -171,6 +182,7 @@ inline bool legacy_record(fs::path const& path, std::string_view type)
     file_io::Stat info{};
     if (file_io::inspect_link(path, &info) || !file_io::is_regular(info.st_mode)) return false;
     try { return saved_plan_header(path).starts_with(type); }
+    catch (OpenFileLimit const&) { throw; }
     catch (std::runtime_error const&) { return false; } // Retain unproven data as an ordinary inventory entry.
 }
 inline bool legacy_inventory_entry(fs::path const& path)
@@ -200,6 +212,7 @@ inline bool legacy_inventory_entry(fs::path const& path)
             if (legacy_record(record, "ordinary-group-replot-journal-v"))
             {
                 try { return bool(FarmingReplotDirectory(parent, std::string(job), false, true).pin); }
+                catch (OpenFileLimit const&) { throw; }
                 catch (std::runtime_error const&) { return false; }
             }
         }
@@ -557,14 +570,15 @@ inline char const* name(PlotContainer value)
 }
 inline void validate(FarmInventory const& v, InventoryLimits const& limits)
 {
-    validate_limits(limits); require(v.version >= 1 && v.version <= 3 && !v.roots.empty() && v.roots.size() <= limits.max_roots &&
+    validate_limits(limits); require_root_count(v.roots.size(), limits);
+    require(v.version >= 1 && v.version <= 3 &&
         v.plots.size() <= limits.max_files && memory(v) < limits.memory_bytes / 2, "farm inventory exceeds its schema or memory bound");
     for (auto const* text : {&v.host, &v.captured_at, &v.producer_build, &v.network.network, &v.network.genesis_challenge,
         &v.network.source, &v.network.version, &v.network.captured_at, &v.network.target_route, &v.network.reader_version, &v.network.reader_identity,
         &v.network.farmer_version, &v.network.solver_version, &v.network.service_status}) bounded_text(*text);
     require(!v.network.available || (!v.network.network.empty() && hex(v.network.genesis_challenge, 32)), "invalid inventory network projection");
     if (v.resource_preparation) validate_resource_preparation(*v.resource_preparation);
-    require(v.retirement_readers.size() <= limits.max_roots, "inventory retirement reader count exceeds its bound");
+    require(v.retirement_readers.size() <= limits.max_retirement_readers(), "inventory retirement reader count exceeds its bound");
     std::set<std::string> readers;
     for (auto const& reader : v.retirement_readers)
     {
@@ -790,7 +804,7 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
     result.network.min_strength = integer(n, "min_strength"); result.network.max_strength = integer(n, "max_strength"); result.network.plot_size = integer(n, "plot_size");
     if (auto const* readers = profile_detail::field(j, "retirement_readers"))
     {
-        require(readers->kind == Json::array && readers->items.size() <= limits.max_roots, "inventory retirement reader count exceeds its bound");
+        require(readers->kind == Json::array && readers->items.size() <= limits.max_retirement_readers(), "inventory retirement reader count exceeds its bound");
         auto shape = [](Json const& object, std::initializer_list<std::string_view> names)
         {
             require(object.kind == Json::object, "expected retirement reader context object");
@@ -814,8 +828,9 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
         }
     }
     auto const& roots = required_field(j, "roots"); auto const& plots = required_field(j, "plots");
-    require(roots.kind == Json::array && !roots.items.empty() && roots.items.size() <= limits.max_roots &&
-        plots.kind == Json::array && plots.items.size() <= limits.max_files &&
+    require(roots.kind == Json::array, "farm inventory roots must be an array of plot directories");
+    require_root_count(roots.items.size(), limits);
+    require(plots.kind == Json::array && plots.items.size() <= limits.max_files &&
         plots.items.size() <= limits.memory_bytes / (4 * sizeof(InventoryPlot)), "farm inventory count exceeds its bound");
     result.roots.reserve(roots.items.size()); result.plots.reserve(plots.items.size());
     for (auto const& r : roots.items)
@@ -878,6 +893,14 @@ struct FarmResourceBindings
     std::map<std::string, std::string> target_hosts;
     std::map<std::string, std::set<std::string>> workload_hosts;
 };
+inline void require_storage_resource_slot(size_t used, std::string const& path)
+{
+    if (used >= max_resources)
+        throw std::runtime_error("Cannot add the filesystem containing " + path + " to the farm resource profile. The limit is " +
+            std::to_string(max_resources) + " resource entries, including CPU and memory on each host. "
+            "If filesystems share physical storage, supply a reviewed --harvester profile with their observed drive aliases. "
+            "Keep every active farming workload in the review");
+}
 inline Profile make_inventory_resource_template(FarmInventory const& inventory,
     std::vector<Remaining> const& counts, FarmResourceBindings const& bindings = {})
 {
@@ -894,6 +917,7 @@ inline Profile make_inventory_resource_template(FarmInventory const& inventory,
     std::set<std::string> filesystems;
     for (auto const& root : inventory.roots) if (filesystems.insert(root.storage.filesystem).second)
     {
+        require_storage_resource_slot(resources.size(), root.path);
         Resource resource; resource.id = "storage:" + root.storage.filesystem; resource.host = inventory.host; resource.kind = ResourceKind::storage;
         if (root.storage.drives.empty()) resource.aliases.push_back("storage:unknown:" + inventory.host);
         else for (auto const& drive : root.storage.drives) resource.aliases.push_back("drive:" + drive);
@@ -1028,7 +1052,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
     std::span<InventoryRoot const> reviewed_roots = {})
 {
     using namespace inventory_detail;
-    validate_limits(limits); require(!paths.empty() && paths.size() <= limits.max_roots, "invalid farm inventory root count");
+    validate_limits(limits); require_root_count(paths.size(), limits);
     auto const deadline = catalog_deadline(limits, limits.max_files);
     FarmInventory result; result.host = profile_detail::host_name(); result.captured_at = timestamp(); result.producer_build = GROW_IDENTITY;
     result.roots.reserve(paths.size());
@@ -1066,7 +1090,9 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
             Handle directory(::dup(root.handle.fd));
             if (!current.empty()) for (auto const& part : relative(current))
                 directory = Handle(::openat(directory.fd, part.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-            DIR* native = ::fdopendir(::dup(directory.fd)); require(native, "cannot enumerate farm inventory directory");
+            Handle enumeration(::dup(directory.fd)); DIR* native = ::fdopendir(enumeration.fd);
+            if (!native) { check_open_file_limit(errno); throw std::runtime_error("cannot enumerate farm inventory directory"); }
+            enumeration.fd = -1; // fdopendir took ownership.
             struct CloseDir { DIR* value; ~CloseDir() { ::closedir(value); } } close{native};
             for (;;)
             {
@@ -1147,6 +1173,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
                 }
                 InventoryPlot plot; plot.relative_path = relative_name; plot.root = index; plot.host = result.host;
                 try { plot = observe(root, relative_name, limits); plot.root = index; plot.host = result.host; }
+                catch (OpenFileLimit const&) { throw; }
                 catch (std::exception const&)
                 {
                     plot.status = "protected"; plot.reason = "unreadable, changed, linked or unsupported native file; occupancy is not reclaimable";

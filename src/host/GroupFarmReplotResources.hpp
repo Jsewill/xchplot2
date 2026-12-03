@@ -296,7 +296,7 @@ inline std::vector<std::string> replot_physical_storage(Profile const& profile,
     std::vector<std::filesystem::path> const& directories, std::string const& host)
 {
     using namespace resource_detail;
-    require(directories.size() <= max_resources, "too many migration physical storage mappings");
+    require(directories.size() <= InventoryLimits::maximum_roots, "migration storage mapping exceeds 1024 plot or scratch directories");
     Graph graph(profile); std::set<size_t> used; std::vector<std::string> result;
     for (auto const& path : directories)
     {
@@ -386,7 +386,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     result.controller_ram_bytes = supervision.controller_ram_bytes; result.adapter_ram_bytes = supervision.adapter_ram_bytes;
     result.adapter_cpu_threads = supervision.adapter_cpu_threads; result.adapter_timeout_us = supervision.adapter_timeout_us;
     std::vector<std::filesystem::path> outputs, scratch = args.temporary;
-    require(state.directories.size() <= max_resources, "too many migration destination mappings");
+    require(state.directories.size() <= InventoryLimits::maximum_roots, "migration execution exceeds 1024 destination directories");
     for (auto const& directory : state.directories)
     {
         auto const path = file_io::native_path(directory.directory);
@@ -399,9 +399,8 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
             outputs.push_back(path);
             if (args.destination_temp != "off") add_destination_temporary(scratch, args.destination_temp, path, storage_device(path));
         }
-        // Both supported fixed-forecast layouts put their largest membership
-        // in the first file; later files can only have equal/fewer members.
-        if (directory.layout.files) result.group_members = std::max<uint64_t>(result.group_members, directory.layout.file_members(0));
+        if (directory.layout.files) result.group_members = std::max<uint64_t>(result.group_members,
+            directory.layout.file_members(bool(directory.layout.opening_members)));
     }
     auto mappings = [&](std::vector<std::filesystem::path> paths, std::vector<std::string> const& expected)
     {
@@ -487,12 +486,7 @@ inline uint64_t replot_ready_members(FarmingState const& state, uint64_t ready_f
         auto const& layout = directory.layout; uint64_t const files = std::min(ready_files, layout.files);
         ready_files -= files;
         if (!files) continue;
-        if (layout.fixed_members) result = add(result, std::min(layout.total_members, multiply(files, layout.group_members)));
-        else
-        {
-            require(layout.files, "migration ready prefix has no forecast files");
-            result = add(result, add(multiply(files, layout.total_members / layout.files), std::min(files, layout.total_members % layout.files)));
-        }
+        result = add(result, layout.prefix_members(files));
     }
     require(!ready_files, "migration ready prefix exceeds immutable output assignments"); return result;
 }
@@ -628,7 +622,7 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
 inline FarmingAssessment replot_native_farming_assessment(FarmingState const& state, uint64_t memory_limit)
 {
     using namespace resource_detail;
-    require(state.fixed_extent && !state.capacity_fill && !state.directories.empty() && state.directories.size() <= max_resources,
+    require(state.fixed_extent && !state.capacity_fill && !state.directories.empty() && state.directories.size() <= InventoryLimits::maximum_roots,
             "migration requires a fixed ordinary farming forecast");
     std::vector<StorageDevice> devices; std::vector<FarmingDestination> destinations; std::vector<FarmingDrivePlan> layouts;
     std::vector<std::vector<uint16_t>> members; uint64_t files = 0;

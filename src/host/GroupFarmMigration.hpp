@@ -656,9 +656,8 @@ inline uint64_t replot_completed_members(ReplotJournal const& journal)
     {
         auto const& layout = journal.farm.directories[lane].layout; auto const files = journal.completed_lanes[lane].files;
         if (!files) continue;
-        if (layout.fixed_members) result = add(result, std::min(layout.total_members, multiply(files, layout.group_members)));
-        else { group_tools::require(layout.files, "completed migration destination has no fixed file layout");
-            result = add(result, add(multiply(files, layout.total_members / layout.files), std::min(files, layout.total_members % layout.files))); }
+        group_tools::require(files <= layout.files, "completed migration destination exceeds its fixed file layout");
+        result = add(result, layout.prefix_members(files));
     }
     return result;
 }
@@ -1619,6 +1618,8 @@ struct ReplotJournalSet
 inline bool replot_root_available(farm::InventoryRoot const& root)
 {
     try { farm::inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root); return true; }
+    catch (farm::inventory_detail::OpenFileLimit const& error)
+    { throw farm::inventory_detail::OpenFileLimit(std::string(error.what()) + ". Affected directory is " + root.path); }
     catch (std::exception const&) { return false; }
 }
 inline bool replot_destination_available(ReplotReview const& review, size_t lane)
@@ -1626,6 +1627,7 @@ inline bool replot_destination_available(ReplotReview const& review, size_t lane
     if (!review.owned_roots.empty()) return replot_root_available(review.owned_roots.at(lane));
     auto const& directory = review.farm.directories.at(lane); auto const path = file_io::native_path(directory.directory);
     try { return std::filesystem::is_directory(path) && farming_directory_identity(path) == directory.directory_identity; }
+    catch (farm::inventory_detail::OpenFileLimit const&) { throw; }
     catch (std::exception const&) { return false; }
 }
 inline std::optional<stream_state::Stamp> replot_journal_stamp(std::filesystem::path const& path)
@@ -1776,6 +1778,7 @@ inline bool replot_journals_unchanged(ReplotJournalSet const& saved, bool report
         }
         return true;
     }
+    catch (farm::inventory_detail::OpenFileLimit const&) { throw; }
     catch (std::exception const&) { if (report_errors) throw; return false; }
 }
 inline void publish_replot_journals(ReplotJournalSet& saved, ReplotJournal const& state,

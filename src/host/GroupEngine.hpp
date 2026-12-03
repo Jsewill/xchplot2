@@ -428,6 +428,7 @@ public:
     void fresh_write(std::function<void(uint64_t, long double)> observe) { fresh_write_ = std::move(observe); }
     // The farm accounts allocated blocks as well as the logical end of the checkpoint.
     uint64_t fresh_storage_bytes(uint64_t final_bytes, bool allocated = false) const;
+    static uint64_t single_member_workspace_bytes(uint64_t final_bound, uint64_t alignment);
     uint64_t checkpoint_bytes() const { return config_.checkpoint_bytes; }
     uint64_t fastest_checkpoint() const { return fastest_checkpoint_; }
     void seed_checkpoint(uint64_t bytes)
@@ -463,6 +464,7 @@ private:
            std::array<uint8_t, 32>& authority);
     static constexpr uint8_t construction_version = incremental_bootstrap_version, finalizing_version = 0xf1;
     static constexpr size_t record_bytes = 1024;
+    static uint64_t recovery_storage_bytes(uint64_t payload, uint64_t alignment, uint64_t last_record);
     static constexpr size_t max_tasks = 65536;
     static constexpr size_t digest_words = member_digest_words;
     struct Record;
@@ -1613,9 +1615,7 @@ inline Plan Engine::plan(Members members, MemberBatchHash const* hash)
     result.header.chunk_index_offset = new_offset;
     result.final_bytes = grow_add(new_offset, ChunkIndexSize(result.new_members).bytes(result.sizes));
     uint64_t const needed = std::max(grow_add(new_offset, result.largest_chunk_bytes), identity_.bytes);
-    uint64_t const first_record = grow_add(needed,
-        needed % record_alignment_ ? record_alignment_ - needed % record_alignment_ : 0);
-    uint64_t const journal_end = grow_add(grow_add(first_record, record_alignment_), record_bytes);
+    uint64_t const journal_end = recovery_storage_bytes(needed, record_alignment_, record_bytes);
     result.peak_file_bytes = std::max(result.final_bytes, journal_end);
     result.minimum_peak_file_bytes = result.peak_file_bytes;
     result.workspace_bytes = result.peak_file_bytes - result.final_bytes;
@@ -1626,14 +1626,14 @@ inline Plan Engine::plan(Members members, MemberBatchHash const* hash)
     // bound the redo workspace by one I/O window so overlapping transactions
     // can commit many chunks with the same durability barriers.
     uint64_t const journal_padding = grow_add(grow_add(record_alignment_, record_alignment_), record_bytes);
+    // A fresh target has no old payload. Its redo window can never hold more
+    // than the entire new payload, even when sizing fell back to the exact plan.
+    uint64_t const redo_window = identity_.old_members ? config_.window_bytes : std::min(config_.window_bytes, new_offset);
     if (result.accepted && journal_padding <= uint64_t(INT64_MAX) - new_offset &&
-        config_.window_bytes <= uint64_t(INT64_MAX) - new_offset - journal_padding)
+        redo_window <= uint64_t(INT64_MAX) - new_offset - journal_padding)
     {
-        uint64_t const wanted = std::max(grow_add(new_offset, config_.window_bytes), identity_.bytes);
-        uint64_t const aligned = grow_add(wanted, wanted % record_alignment_ ?
-            record_alignment_ - wanted % record_alignment_ : 0);
-        uint64_t const peak = std::max(result.final_bytes,
-            grow_add(grow_add(aligned, record_alignment_), record_bytes));
+        uint64_t const wanted = std::max(grow_add(new_offset, redo_window), identity_.bytes);
+        uint64_t const peak = std::max(result.final_bytes, recovery_storage_bytes(wanted, record_alignment_, record_bytes));
         if (peak <= config_.capacity_bytes && peak > result.peak_file_bytes)
         {
             file_io::Space space{};
@@ -1642,8 +1642,8 @@ inline Plan Engine::plan(Members members, MemberBatchHash const* hash)
             uint64_t needed = peak - identity_.bytes;
             if (cow_filesystem_)
             {
-                if (config_.window_bytes > (uint64_t(INT64_MAX) - needed) / 2) return result;
-                needed += config_.window_bytes * 2;
+                if (redo_window > (uint64_t(INT64_MAX) - needed) / 2) return result;
+                needed += redo_window * 2;
             }
             uint64_t const blocks = needed / space.f_frsize + (needed % space.f_frsize != 0);
             if (blocks <= space.f_bavail)
@@ -1706,11 +1706,28 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
     return result;
 }
 
+inline uint64_t Engine::recovery_storage_bytes(uint64_t payload, uint64_t alignment, uint64_t last_record)
+{
+    auto const rem = payload % alignment;
+    auto const aligned = grow_add(payload, rem ? alignment - rem : 0);
+    return grow_add(grow_add(aligned, alignment), last_record);
+}
+
 inline uint64_t Engine::fresh_storage_bytes(uint64_t final_bytes, bool allocated) const
 {
-    auto const rem = final_bytes % record_alignment_;
-    auto const aligned = grow_add(final_bytes, rem ? record_alignment_ - rem : 0);
-    return grow_add(grow_add(aligned, record_alignment_), allocated ? record_alignment_ : record_bytes);
+    return recovery_storage_bytes(final_bytes, record_alignment_, allocated ? record_alignment_ : record_bytes);
+}
+
+inline uint64_t Engine::single_member_workspace_bytes(uint64_t final_bound, uint64_t alignment)
+{
+    // Fresh creation needs the aligned result and two records. Exact sizing
+    // can also retain a redo window as large as the whole new payload.
+    alignment = std::max<uint64_t>(record_bytes, alignment);
+    auto const file = recovery_storage_bytes(grow_add(final_bound, final_bound), alignment, alignment);
+    // preallocate() on a filesystem with unknown extent sharing allows for
+    // two overwrite windows and two record blocks in addition to the file.
+    auto const cow = grow_add(grow_add(file, file), grow_add(alignment, alignment));
+    return grow_add(file - final_bound, cow);
 }
 
 inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset)

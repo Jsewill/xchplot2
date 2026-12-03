@@ -321,6 +321,17 @@ void inventory(fs::path const& directory)
 int fake_adapter(int argc, char** argv)
 {
     std::string mode = argc > 2 ? fs::path(argv[2]).filename().string() : "";
+#if defined(_WIN32) || defined(__linux__)
+    if (mode == "affinity")
+    {
+#ifdef _WIN32
+        std::cout << ::GetCurrentProcessorNumber();
+#else
+        std::cout << ::sched_getcpu();
+#endif
+        return 0;
+    }
+#endif
     if (mode == "timeout") { std::this_thread::sleep_for(std::chrono::seconds(5)); return 0; }
     if (mode == "flood") { for (unsigned i = 0; i < 65536; ++i) std::cout << "private-memo-must-never-be-logged\n"; return 1; }
     if (mode == "failed") { std::cout << "private-memo-must-never-be-logged"; return 1; }
@@ -683,6 +694,13 @@ void adapters(fs::path const& directory)
     {
         auto const config_before = stream_state::stamp(root / "config" / "config.yaml");
         { std::ofstream flag(root / "version-delay"); flag << '1'; }
+        auto short_rpc = options;
+        short_rpc.limits.rpc_timeout_ms = 1;
+        adapter_detail::Session single(short_rpc);
+        rejects<FarmServiceUnavailable>([&] { (void)single.rpc(AdapterOperation::harvester_version); },
+            "a stalled native RPC used the whole snapshot grant");
+        require(single.remaining_limits().timeout_ms > short_rpc.limits.rpc_timeout_ms,
+            "a single RPC timeout exhausted a longer snapshot budget");
         adapter_detail::Session aggregate(options);
         auto remaining = aggregate.remaining_limits().timeout_ms;
         for (unsigned i = 0; i < 2; ++i)
@@ -1161,6 +1179,17 @@ void adapters(fs::path const& directory)
     AdapterCommand command; command.executable = self; command.root = directory / "flood";
     calibration_process::Limits limits{64 * 1024 * 1024, 2000, 4096, {}};
     rejects([&] { (void)run_farm_adapter(command, limits); }, "native output bound ignored");
+#if defined(_WIN32) || defined(__linux__)
+    command.root = directory / "affinity";
+    auto const foreground = run_farm_adapter(command, limits);
+    command.background_health = true;
+    auto const background = run_farm_adapter(command, limits);
+    command.background_health = false;
+    require(foreground.exit_code == 0 && background.exit_code == 0 &&
+        foreground.cpu_lanes == 1 && background.cpu_lanes == 1 &&
+        (foreground.output == background.output) == (profile_detail::affinity_cpus() == 1),
+        "concurrent farm health and readiness probes did not use their separate available CPU lanes");
+#endif
     command.root = directory / "timeout"; limits.timeout_ms = 50;
     rejects<calibration_process::DeadlineExpired>([&] { (void)run_farm_adapter(command, limits); }, "native adapter deadline ignored");
     command.root = root; limits.timeout_ms = 2000; limits.cancelled = [] { return true; };
@@ -1466,6 +1495,55 @@ void retired_workload_batches(fs::path const& directory)
     rejects([&] { (void)observe_source_batches_retired(expired, catalog, batches, {}, &scope); },
         "grouped source lookup ignored its bounded phase deadline");
 }
+void many_inventory_roots(fs::path const& directory)
+{
+    fs::create_directory(directory);
+    std::vector<fs::path> roots;
+    std::ostringstream config;
+    config << "self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n";
+    for (size_t i = 0; i < 1024; ++i)
+    {
+        roots.push_back(directory / std::to_string(i));
+        fs::create_directory(roots.back());
+        config << "  - "; profile_detail::quote(config, file_io::path_text(roots.back())); config << '\n';
+    }
+    write(roots.back() / "last.plot", legacy(false));
+    auto catalog = scan_farm_inventory(roots);
+    require(catalog.complete && catalog.roots.size() == roots.size() && catalog.plots.size() == 1 &&
+        catalog.plots.front().root == roots.size() - 1, "inventory missed the final plot directory at the supported limit");
+    HarvesterAdapterOptions reader; reader.root = directory; reader.executable = calibration_process::executable();
+    fs::create_directory(directory / "config");
+    auto const yaml = directory / "config" / "config.yaml";
+    { std::ofstream out(yaml); out << config.str(); }
+    { adapter_detail::Session session(reader); record_retirement_reader(catalog, session); }
+    require(catalog.retirement_readers.size() == 1 && catalog.retirement_readers.front().configurations.size() == 1 &&
+        catalog.retirement_readers.front().configurations.front().plot_directories.size() == roots.size(),
+        "native reader lost retirement compatibility for a supported plot directory list");
+    auto const saved = farm_inventory_text(catalog);
+    require(farm_inventory_text(parse_farm_inventory(saved)) == saved, "large directory list changed across saved inventory recovery");
+    auto limited = reader.limits; --limited.max_roots;
+    rejects([&] { (void)parse_farm_inventory(saved, limited); }, "saved inventory escaped a smaller configured directory limit");
+    roots.push_back(directory / "one-too-many");
+    fs::create_directory(roots.back());
+    rejects([&] { (void)scan_farm_inventory(roots); }, "inventory accepted more than 1024 plot directories");
+    { std::ofstream out(yaml, std::ios::app); out << "  - "; profile_detail::quote(out, file_io::path_text(roots.back())); out << '\n'; }
+    require(adapter_detail::Session(reader).retirement_context().retirement_identity.empty(),
+        "oversized native plot directory list gained retirement authority");
+    // Distinct filesystems still need resource entries beside the host's CPU and memory.
+    catalog.plots.clear(); catalog.roots.resize(126);
+    for (size_t i = 0; i < catalog.roots.size(); ++i) {
+        catalog.roots[i].storage.filesystem = "volume-" + std::to_string(i);
+        catalog.roots[i].storage.drives = {"drive-" + std::to_string(i)};
+    }
+    require(make_inventory_resource_template(catalog, {}).resources.size() == 128, "valid automatic storage topology was rejected");
+    auto next = catalog.roots.back(); next.path = file_io::path_text(roots[126]); next.storage.filesystem = "volume-126"; next.storage.drives = {"drive-126"};
+    catalog.roots.push_back(next);
+    bool named = false;
+    try { (void)make_inventory_resource_template(catalog, {}); }
+    catch (std::runtime_error const& error) { named = std::string_view(error.what()).find(next.path) != std::string_view::npos; }
+    require(named, "resource topology failed to identify the first filesystem beyond the physical profile limit");
+    fs::remove_all(directory);
+}
 void large_catalog(fs::path const& directory)
 {
     std::array<fs::path, 1> roots{directory}; auto catalog = scan_farm_inventory(roots);
@@ -1651,6 +1729,6 @@ int main(int argc, char** argv)
 {
     if (argc > 1 && std::string_view(argv[1]) == "--root-path") return fake_adapter(argc, argv);
     auto root = fs::temp_directory_path() / ("xchplot2-inventory-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); migration_inventory(root / "migration"); inventory(root); large_catalog(root); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
+    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); migration_inventory(root / "migration"); inventory(root); large_catalog(root); many_inventory_roots(root / "many-roots"); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
     catch (std::exception const& error) { fs::remove_all(root); std::cerr << error.what() << '\n'; return 1; }
 }

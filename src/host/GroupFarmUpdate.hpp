@@ -516,22 +516,21 @@ class FarmingUpdateMailbox
             "cannot inspect farming update allocation units");
         return space.f_frsize;
     }
-    void admit(Replica const& replica, uint64_t bytes, bool control = false) const
+    void admit(Replica const& replica, uint64_t bytes, std::optional<uint64_t> control_headroom = {}) const
     {
         uint64_t const updates = farming_update_allocation(replica.metadata->path);
         uint64_t used = grow_add(replica.metadata->allocation(), updates);
         uint64_t reserved = state_.manifest_reserved_bytes;
         if (migration_)
         {
-            require(control, "migration permits ordinary controls only; revalidate its saved policy separately");
+            require(control_headroom.has_value(), "migration permits ordinary controls only; revalidate its saved policy separately");
             auto const allowance = state_.update_reserved_bytes;
             auto const needed = farming_update_aligned(bytes, alignment(replica));
             require(updates <= allowance && needed <= allowance - updates, "migration control metadata exceeds its reserved allowance");
             file_io::Space space{}; require(!file_io::space_path(replica.metadata->record_volume(), &space) && space.f_frsize &&
                 space.f_bavail <= UINT64_MAX / space.f_frsize, "cannot inspect migration control free space");
             auto const free = space.f_bavail * space.f_frsize;
-            auto const headroom = replica.metadata->root == migration_authority_ || replica.metadata->separate_record_volume() ? 0 : state_.headroom;
-            require(headroom <= free && needed <= free - headroom, "migration controls would consume declared headroom");
+            require(*control_headroom <= free && needed <= free - *control_headroom, "migration controls would consume declared headroom");
             return;
         }
         uint64_t update_reserved = state_.update_reserved_bytes;
@@ -574,9 +573,9 @@ class FarmingUpdateMailbox
             {
                 auto const controls = farming_update_allocation(replica.metadata->path, true);
                 require(controls <= updates, "farming control allocation exceeds total request bookkeeping");
-                auto const category_reserved = control ? std::min(control_reserved, update_reserved) :
+                auto const category_reserved = control_headroom ? std::min(control_reserved, update_reserved) :
                     update_reserved > control_reserved ? update_reserved - control_reserved : 0;
-                auto const category_used = control ? controls : updates - controls;
+                auto const category_used = control_headroom ? controls : updates - controls;
                 require(category_used <= category_reserved, "farming request metadata exceeds its protected control or policy allowance; review plan --upgrade-job");
                 available = std::min(available, category_reserved - category_used);
             }
@@ -638,7 +637,8 @@ class FarmingUpdateMailbox
             if (successor != saved.end()) finish(record.file.update.id, "superseded", "replaced by a later accepted request", successor->file.update.id);
         }
     }
-    std::string replace_controls(FarmingControlState const& value, std::vector<std::optional<stream_state::Stamp>> const& expected)
+    std::string replace_controls(FarmingControlState const& value, std::vector<std::optional<stream_state::Stamp>> const& expected,
+        bool reclaim_before_construction = false)
     {
         require_writer(); require(expected.size() == replicas_.size(), "incomplete farming control replacement stamps");
         auto const body = farming_control_state_text(value), contents = checked(body);
@@ -663,12 +663,13 @@ class FarmingUpdateMailbox
             };
             unchanged();
             if (expected[i] && read_farming_state(path, memory_).body == body) continue;
-            admit(*replica, contents.size(), true); replica->metadata->check();
+            auto const headroom = replica->metadata->separate_record_volume() || replica->metadata->root == migration_authority_ ||
+                (migration_ && reclaim_before_construction) ? 0 : state_.headroom;
+            admit(*replica, contents.size(), headroom); replica->metadata->check();
             auto const staged = stage_farming_state(path, contents, false);
             require(farming_update_allocation(replica->metadata->path) <= state_.update_reserved_bytes,
                 "staged farming controls exceed their reserved update metadata allowance");
             file_io::Space staged_space{};
-            auto const headroom = replica->metadata->separate_record_volume() || replica->metadata->root == migration_authority_ ? 0 : state_.headroom;
             require(!file_io::space_path(replica->metadata->record_volume(), &staged_space) && staged_space.f_frsize &&
                 staged_space.f_bavail <= UINT64_MAX / staged_space.f_frsize &&
                 staged_space.f_bavail * staged_space.f_frsize >= headroom,
@@ -799,7 +800,8 @@ public:
         }
         check(); return result;
     }
-    std::string submit_control(std::string_view action, std::vector<std::string> const& destinations = {})
+    std::string submit_control(std::string_view action, std::vector<std::string> const& destinations = {},
+        bool reclaim_before_construction = false)
     {
         if (terminal_)
         {
@@ -833,7 +835,7 @@ public:
         bool const repeated = destinations.empty() ? same("control") :
             std::all_of(destinations.begin(), destinations.end(), [&](auto const& destination) { return same("control:" + destination); });
         auto next = repeated ? current : advance_farming_controls(state_, std::move(current), actor, action, destinations, farming_policy_digest(state_));
-        return replace_controls(next, expected);
+        return replace_controls(next, expected, reclaim_before_construction);
     }
     std::string handoff_controls()
     {

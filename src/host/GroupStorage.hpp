@@ -765,6 +765,42 @@ struct FarmingDestinationDiscovery
     std::map<std::filesystem::path, std::string> read_only; // Readable, verified mounts for an existing job.
 };
 
+// Probe the rights needed to create plots and their private recovery directory
+// without writing a test file during a preview.
+inline std::string farming_write_issue(std::filesystem::path const& directory)
+{
+#ifdef _WIN32
+    auto const path = pos2gpu::private_storage_path(directory, true);
+    auto const file = ::CreateFileW(path.c_str(), FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        auto const error = ::GetLastError();
+        if (error == ERROR_WRITE_PROTECT) return "read-only volume";
+        return "cannot write to the directory (" + std::system_category().message(int(error)) + ")";
+    }
+    DWORD flags = 0;
+    bool const read_only = ::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) &&
+        (flags & FILE_READ_ONLY_VOLUME);
+    ::CloseHandle(file);
+    if (read_only) return "read-only volume";
+#else
+    if (::access(directory.c_str(), W_OK | X_OK))
+    {
+        if (errno == EROFS) return "read-only mount";
+        return "cannot write to the directory (" + std::generic_category().message(errno) + ")";
+    }
+#endif
+    return {};
+}
+
+inline void require_farming_write_access(std::filesystem::path const& directory)
+{
+    auto const issue = farming_write_issue(directory);
+    if (!issue.empty()) throw std::runtime_error(file_io::path_text(directory) + ": " + issue +
+        ". Restore write access on the original drive and retry");
+}
+
 inline std::vector<std::filesystem::path> farming_mount_paths(std::istream& mounts,
     std::vector<std::pair<std::filesystem::path, std::string>>* skipped = nullptr,
     std::map<std::filesystem::path, std::set<uint64_t>>* visible_mounts = nullptr, bool include_read_only = false)

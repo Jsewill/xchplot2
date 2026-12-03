@@ -1457,7 +1457,9 @@ int main(int argc, char** argv)
     assert(cli({"status", "--config", config.string(), other.string(), "--live", "--timeout-ms", "1500", "--compute", "off"}) == 0);
     assert(last_group_options.status_live && last_group_options.status_timeout_ms == 1500 && last_group_options.compute_mode == "off");
     assert(cli({"status", "--config", config.string(), other.string(), "--live", "--no-live"}) == 0 && !last_group_options.status_live);
-    for (auto const* timeout : {"0", "99", "60001"})
+    assert(cli({"status", "--config", config.string(), other.string(), "--live", "--timeout-ms", "180000"}) == 0 &&
+        last_group_options.status_timeout_ms == 180000);
+    for (auto const* timeout : {"0", "99", "3600001"})
         assert(cli({"status", "--config", config.string(), other.string(), "--live", "--timeout-ms", timeout}) != 0);
     assert(cli({"status", "--config", config.string(), other.string(), "--timeout-ms", "1500"}) != 0);
     assert(cli({"plan", "--config", config.string(), other.string(), "--live"}) != 0);

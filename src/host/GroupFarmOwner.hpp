@@ -396,9 +396,10 @@ public:
     // The caller holds this destination's DirectoryLock for the complete
     // lifetime. This observational lock never replaces construction authority.
     FarmingOwner(FarmingMetadataDirectory const& metadata, FarmingState const& state, size_t lane,
-        std::string control_digest, uint64_t reserved_bytes, uint64_t memory_limit, std::optional<std::string> const& approved_source = {}) :
+        std::string control_digest, uint64_t reserved_bytes, uint64_t memory_limit, std::optional<std::string> const& approved_source = {},
+        bool reclaim_before_construction = false) :
         metadata_(metadata.root, metadata.legacy), owner_(farming_owner_detail::local_record(state, lane)),
-        reserved_(reserved_bytes), headroom_(state.headroom)
+        reserved_(reserved_bytes), headroom_(reclaim_before_construction ? 0 : state.headroom)
     {
         using namespace farming_owner_detail;
         require(farming_owner_memory_bound(metadata.root) < memory_limit, "farming owner exceeds its retained-memory allowance");

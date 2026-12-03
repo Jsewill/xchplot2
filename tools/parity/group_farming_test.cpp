@@ -335,6 +335,19 @@ void test_layout_and_limits()
     auto empty = hdd(0);
     check(farming_plan(c, {empty}).feasible, "empty capacity is not harmless");
 
+    auto drive = hdd();
+    drive.max_total_members = 16;
+    drive.max_groups = 4;
+    FarmingConstruction::Lane const construction_limits[] = {{1}, {}};
+    auto mixed = farming_plan(c, {drive, drive}, 64ull << 20, {}, {construction_limits});
+    check(mixed.feasible && mixed.destinations[0].files == 4 && mixed.destinations[0].total_members == 4 &&
+              mixed.destinations[1].total_members == 16 && mixed.destinations[1].group_members > 1,
+          "a one-member writer bound changed the extent on a different destination or escaped the group limit");
+    drive.max_total_members = drive.max_groups = 1024;
+    auto reader_limited = farming_plan(c, {drive}, 64ull << 20, {}, {std::span(construction_limits, 1)});
+    check(reader_limited.feasible && reader_limited.destinations[0].files == 256 && reader_limited.destinations[0].total_members == 256,
+          "one-member construction did not respect the reader's collection and family limits");
+
     // A Rice boundary makes 92-member k18 groups exceed the modeled chunk
     // code even though 93-member groups fit. Both sizes occur in a balanced
     // fill; fixed layouts can encounter the same boundary in their last file.
