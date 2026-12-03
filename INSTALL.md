@@ -212,10 +212,14 @@ with CUDA 13.4.2. It contains native code for every GPU architecture reported
 by that toolkit, plus PTX for forward compatibility. CUDA 13 supports Turing
 and newer GPUs. ARM64 GPU execution still requires hardware qualification.
 
-Choose a writable output volume. On a destination such as exFAT, Windows
-applies the volume's access rules to plot files and keeps private job records
-under `%LOCALAPPDATA%\xchplot2`. Use ACL-capable storage for an explicitly
-selected private manifest and spill. Select spill storage with `--temp-dir`.
+Use a local directory, a mapped drive or a network path such as `\\nas\plots`.
+The account connected to the share needs permission to create, rename and
+remove files there. If the share uses a different account from your Windows
+login, xchplot2 keeps automatic private job records under `%LOCALAPPDATA%\xchplot2`.
+It also uses that location for destinations such as exFAT, where plot files
+follow the volume's access rules. For an explicit manifest or spill directory,
+choose a location that can restrict access to your Windows account.
+Select spill storage with `--temp-dir`.
 The default configuration is `%APPDATA%\xchplot2\config.toml`. Ctrl-C or
 Ctrl-Break drains the current plots. A second signal aborts. Resume with the
 automatically saved manifest. Grouped construction needs reliable identity,

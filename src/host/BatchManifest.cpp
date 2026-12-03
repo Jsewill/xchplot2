@@ -395,8 +395,9 @@ void windows_names(fs::path const& directory, fs::path const& parent, std::map<s
     auto const probe = directory / ("xchplot2-names-" + std::to_string(random()) + "-" + std::to_string(random()));
     auto const storage = private_storage_path(probe, true);
     group_grow::farm::inventory_detail::Handle volume(io::open_file(directory, io::read_only | io::directory | io::no_follow, 0600, io::FileUse::ordinary));
-    if (persistent_file_acls(io::handle(volume.fd))) create_private_directory(probe);
-    else if (!::CreateDirectoryW(storage.c_str(), nullptr))
+    DestinationStorageOwner owner(directory);
+    PrivateFileSecurity security(false, owner.sid() != nullptr);
+    if (!::CreateDirectoryW(storage.c_str(), persistent_file_acls(io::handle(volume.fd)) ? &security.attributes : nullptr))
         throw fs::filesystem_error("create batch filename comparison", probe, {int(::GetLastError()), std::system_category()});
     HANDLE pin = ::CreateFileW(storage.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
@@ -406,7 +407,7 @@ void windows_names(fs::path const& directory, fs::path const& parent, std::map<s
         throw fs::filesystem_error("open batch filename comparison directory", probe, {int(error), std::system_category()});
     }
     struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } guard{pin};
-    validate_private_file_handle(pin, true, false, OutputAccess::destination);
+    validate_private_file_handle(pin, true, false, OutputAccess::destination, owner.sid());
     auto const witness = windows_entry(probe);
     if (!witness) throw std::runtime_error("cannot identify batch filename comparison directory: " + io::path_text(probe));
     if (!*witness->cAlternateFileName) return;

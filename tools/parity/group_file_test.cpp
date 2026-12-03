@@ -24,6 +24,76 @@ File hold_without_delete(fs::path const& path, bool writable = false)
     if (fd < 0) ::CloseHandle(handle);
     return File(fd);
 }
+
+// Run the redirected-account case against a new empty directory on an
+// authenticated share. The network user must differ from the local user.
+void redirected_destination(fs::path const& directory)
+{
+    require(fs::is_empty(directory), "SMB test directory must be empty");
+    pos2gpu::DestinationStorageOwner owner(directory);
+    pos2gpu::PrivateFileSecurity local;
+    require(owner.remote && owner.sid() && !::EqualSid(owner.sid(), local.sid()),
+        "SMB fixture needs an alternate account and persistent ACLs");
+    pos2gpu::DestinationStorageOwner observed(directory, false);
+    require(observed.remote && observed.persistent && (!observed.sid() || ::EqualSid(observed.sid(), owner.sid())),
+        "a read-only account lookup trusted a different SMB user");
+    require(fs::is_empty(directory), "destination owner check left a file");
+    auto const path = directory / L"protected-output";
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    constexpr DWORD rw = GENERIC_READ | GENERIC_WRITE;
+    {
+        bool unavailable = false;
+        try { ::CloseHandle(pos2gpu::create_private_file_handle(path)); }
+        catch (pos2gpu::PrivateStorageUnavailable const&) { unavailable = true; }
+        require(unavailable && fs::is_empty(directory), "an alternate-account share admitted a private Windows record or left a file");
+    }
+    HANDLE const file = pos2gpu::create_storage_file_handle(path, rw, CREATE_NEW, 0, FILE_SHARE_DELETE, pos2gpu::OutputAccess::destination);
+    DWORD count = 0;
+    require(::WriteFile(file, "sample", 6, &count, nullptr) && count == 6 && ::CloseHandle(file), "cannot write protected SMB output");
+    bool occupied = false;
+    try { ::CloseHandle(pos2gpu::create_storage_file_handle(path, rw, CREATE_NEW, 0, share, pos2gpu::OutputAccess::destination)); }
+    catch (std::system_error const& error) { occupied = error.code().value() == ERROR_ALREADY_EXISTS || error.code().value() == ERROR_FILE_EXISTS; }
+    require(occupied, "fresh SMB publication overwrote a competing file");
+    bool refused = false;
+    try { ::CloseHandle(pos2gpu::create_private_file_handle(path, GENERIC_READ, OPEN_EXISTING)); }
+    catch (std::exception const&) { refused = true; }
+    require(refused, "an existing foreign-account file was accepted as a private record");
+    HANDLE const reader = ::CreateFileW(path.c_str(), GENERIC_READ | DELETE, share, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    char text[6]{};
+    require(reader != INVALID_HANDLE_VALUE && ::ReadFile(reader, text, sizeof(text), &count, nullptr) &&
+        count == sizeof(text) && std::string_view(text, sizeof(text)) == "sample", "verified SMB output changed across collision");
+    pos2gpu::validate_private_file_handle(reader, false, false, pos2gpu::OutputAccess::destination, owner.sid());
+    FILE_DISPOSITION_INFO remove{TRUE};
+    require(::SetFileInformationByHandle(reader, FileDispositionInfo, &remove, sizeof(remove)) && ::CloseHandle(reader) &&
+        fs::is_empty(directory), "SMB validation left a file");
+}
+
+void destination_grants(fs::path const& directory)
+{
+    auto const path = directory / L"destination-permissions";
+    pos2gpu::PrivateFileSecurity owner;
+    HANDLE const file = pos2gpu::create_private_file_handle(path, GENERIC_READ | WRITE_DAC | DELETE, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE);
+    struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } close{file};
+    auto grant = [&](std::wstring_view rights) {
+        std::wstring sddl = L"D:P(A;;FA;;;" + std::wstring(owner.sid_text) + L")(A;;" + std::wstring(rights) + L";;;WD)";
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        require(::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr), "cannot build ACL fixture");
+        PACL acl = nullptr; BOOL present = false, derived = false;
+        bool const changed = ::GetSecurityDescriptorDacl(descriptor, &present, &acl, &derived) && present &&
+            ::SetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, acl, nullptr) == ERROR_SUCCESS;
+        ::LocalFree(descriptor);
+        require(changed, "cannot apply ACL fixture");
+    };
+    grant(L"0x0");
+    pos2gpu::validate_private_file_handle(file, false, false, pos2gpu::OutputAccess::destination, owner.sid());
+    // NTFS may remove an explicit zero-mask ACE when storing the DACL.
+    grant(L"FR");
+    bool refused = false;
+    try { pos2gpu::validate_private_file_handle(file, false, false, pos2gpu::OutputAccess::destination, owner.sid()); }
+    catch (std::exception const&) { refused = true; }
+    require(refused, "a fresh sensitive destination accepted a real grant to another user");
+}
 #endif
 void same_metadata(io::Stat const& before, io::Stat const& after)
 {
@@ -61,6 +131,11 @@ struct Directory
 int main(int argc, char** argv) try
 {
 #ifdef _WIN32
+    if (argc == 3 && std::string_view(argv[1]) == "--smb-destination") {
+        redirected_destination(io::native_path(argv[2]));
+        std::cout << "authenticated SMB output and private-record isolation passed\n";
+        return 0;
+    }
     uint64_t first_index = 0, second_index = 0;
     require(io::refs_group_inode(0, 1794, first_index) && io::refs_group_inode(0, 1795, second_index) &&
         first_index != second_index && first_index == (uint64_t(1794) << 32) &&
@@ -84,6 +159,9 @@ int main(int argc, char** argv) try
 #endif
     require(argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--here"), "usage: group_file_test [--here]");
     Directory directory(argc == 2 ? fs::current_path() : fs::temp_directory_path());
+#ifdef _WIN32
+    destination_grants(directory.path);
+#endif
     auto const target = directory.path / fs::path(u8"positioned-\u00e9.dat");
     auto const flags = io::read_write | io::create | io::exclusive | io::no_follow | io::close_on_exec;
     File file(io::open_file(target, flags));

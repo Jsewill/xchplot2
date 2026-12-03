@@ -560,8 +560,52 @@ void casefolded_checkpoints(fs::path const& path)
     }
 }
 #endif
-int main() try
+#ifdef _WIN32
+void redirected_farm(fs::path const& root, fs::path const& alias)
 {
+    check(fs::equivalent(root, alias), "mapped and UNC fixtures must name the same directory");
+    pos2gpu::PrivateFileSecurity local;
+    pos2gpu::DestinationStorageOwner connected(root);
+    check(connected.sid() && !::EqualSid(connected.sid(), local.sid()), "SMB farm fixture requires an alternate account");
+    auto const name = L"farm-metadata-" + std::to_wstring(std::random_device{}());
+    auto const target = root / name;
+    check(fs::create_directory(target), "cannot create fresh SMB farm fixture");
+    fs::path records, account;
+    {
+        FarmingMetadataDirectory farm(target);
+        farm.create();
+        check(farm.private_pin && farm.account_pin && fs::is_regular_file(target / L".xchplot2"),
+            "the SMB destination did not receive its account-storage locator");
+        account = farm.account_pin->path; records = farm.path;
+        auto const record = records / L"grow-farm.plan";
+        pos2gpu::PlotOutputTemp temp(record, pos2gpu::OutputAccess::private_record);
+        check(farm_metadata_detail::publish_new_record(temp, record, "permission fixture\n"), "cannot publish fixture's private farm record");
+        auto file = pos2gpu::create_private_file_handle(record, GENERIC_READ, OPEN_EXISTING);
+        ::CloseHandle(file);
+    }
+    {
+        FarmingMetadataDirectory reopened(alias / name);
+        check(reopened.recorded && reopened.account_pin && reopened.path == records &&
+            farm_metadata_detail::location_key(target / L".xchplot2") == reopened.account_key,
+            "reopening the SMB farm by its other spelling lost its private records");
+        reopened.check();
+    }
+    check(fs::remove(target / L".xchplot2") && fs::remove(target), "the SMB farm left more than its public locator");
+    check(fs::remove(records / L"grow-farm.plan") && fs::remove(records) && fs::remove(account / L"destination") && fs::remove(account),
+        "cannot clean the private SMB farm test records");
+}
+#endif
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) try
+{
+#ifdef _WIN32
+    if (argc == 4 && std::string_view(argv[1]) == "--smb-destination") {
+        auto const root = file_io::native_path(argv[2]), alias = file_io::native_path(argv[3]);
+        redirected_farm(root, alias);
+        redirected_farm(alias, root);
+        std::cout << "mapped and UNC farming locator, private account records and read-only recovery passed\n";
+        return 0;
+    }
+#endif
     Directory fixture;
 #ifdef _WIN32
     for (fs::path const root : {LR"(\\server\share\)", LR"(\\?\UNC\server\share\)", LR"(\\.\unc\server\share\)",

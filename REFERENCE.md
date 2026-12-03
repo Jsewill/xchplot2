@@ -422,8 +422,12 @@ ordinary, uncompressed, unencrypted files, consistent file identifiers,
 shared locking, and durable publication. FAT32 limits each output file to
 4 GiB minus one byte. On ReFS, each 64-bit word of the native file identifier
 must fit 32 bits for grouped checkpoints. For a larger identifier, choose
-another directory or volume for construction. Windows network shares must
-support native file identity, byte-range locks and write-through renames.
+another directory or volume for construction. On Windows, supply either a
+mapped drive or a UNC path such as `\\nas\plots`. A grouped destination needs
+native file identity, byte-range locks and write-through renames. When the
+share uses a different account from your Windows login, automatic private
+manifests and farm records live under `%LOCALAPPDATA%\xchplot2`. Keep that
+directory when backing up the job.
 See the [Windows installation guide](INSTALL.md#windows).
 Windows retains compact retirement records beside completed external jobs
 for recovery. Keep them with the output until recovery is no longer needed.

@@ -264,7 +264,7 @@ struct PrivateFileSecurity
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     std::vector<unsigned char> token_user;
     SECURITY_ATTRIBUTES attributes{};
-    explicit PrivateFileSecurity(bool name_index = false)
+    explicit PrivateFileSecurity(bool name_index = false, bool storage_owner = false)
     {
         try
         {
@@ -275,8 +275,10 @@ struct PrivateFileSecurity
             token_user.resize(size);
             if (!::GetTokenInformation(token, TokenUser, token_user.data(), size, &size)) fail();
             if (!::ConvertSidToStringSidW(sid(), &sid_text)) fail();
-            // Explicit ownership and a protected DACL also apply when elevated.
-            std::wstring sddl = L"O:" + std::wstring(sid_text) + L"D:P(A;;FA;;;" + sid_text + L")";
+            // A redirected drive authenticates at the server. OWNER RIGHTS
+            // applies the protected grant to its creating account at creation.
+            std::wstring sddl = storage_owner ? L"D:P(A;;FA;;;OW)" :
+                L"O:" + std::wstring(sid_text) + L"D:P(A;;FA;;;" + sid_text + L")";
             if (name_index) sddl += L"(A;;FRFX;;;WD)"; // List names only; child workspaces have protected DACLs.
             if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) fail();
             attributes = {sizeof(attributes), descriptor, FALSE};
@@ -305,7 +307,7 @@ inline bool persistent_file_acls(HANDLE file)
 }
 
 inline void validate_private_file_handle(HANDLE file, bool directory, bool name_index = false,
-                                        OutputAccess access = OutputAccess::private_record)
+                                        OutputAccess access = OutputAccess::private_record, PSID destination_owner = nullptr)
 {
     BY_HANDLE_FILE_INFORMATION information{};
     if (file == INVALID_HANDLE_VALUE || ::GetFileType(file) != FILE_TYPE_DISK || !::GetFileInformationByHandle(file, &information) ||
@@ -313,17 +315,25 @@ inline void validate_private_file_handle(HANDLE file, bool directory, bool name_
         (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
         throw std::runtime_error("private storage must be a regular file or directory, without reparse points");
     if (!persistent_file_acls(file)) {
-        if (access == OutputAccess::destination) return;
+        if (access == OutputAccess::destination && !destination_owner) return;
         throw PrivateStorageUnavailable("this filesystem cannot protect private records with owner-only permissions");
     }
     PrivateFileSecurity security; PSID owner = nullptr; PACL acl = nullptr; PSECURITY_DESCRIPTOR descriptor = nullptr;
     auto error = ::GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &descriptor);
     struct Cleanup { PSECURITY_DESCRIPTOR value; ~Cleanup() { if (value) ::LocalFree(value); } } cleanup{descriptor};
     SECURITY_DESCRIPTOR_CONTROL control = 0; DWORD revision = 0;
-    if (error != ERROR_SUCCESS || !owner || !::EqualSid(owner, security.sid()) || !acl ||
+    if (error != ERROR_SUCCESS)
+        throw std::system_error(int(error), std::system_category(), "inspect storage owner and DACL");
+    auto mismatch = [&](char const* message) {
+        if (destination_owner && access == OutputAccess::private_record) throw PrivateStorageUnavailable(message);
+        throw std::runtime_error(message);
+    };
+    bool const server_payload = destination_owner && access == OutputAccess::destination;
+    PSID const expected = server_payload ? destination_owner : security.sid();
+    if (!owner || !::EqualSid(owner, expected) || !acl ||
         !::GetSecurityDescriptorControl(descriptor, &control, &revision) || !(control & SE_DACL_PROTECTED))
-        throw std::runtime_error("private storage must be owned by this user with a protected owner-only DACL");
-    bool public_names = false;
+        mismatch("private storage must be owned by this user with a protected owner-only DACL");
+    bool public_names = false, owner_reads = false;
     for (DWORD index = 0; index < acl->AceCount; ++index)
     {
         void* entry = nullptr;
@@ -335,28 +345,189 @@ inline void validate_private_file_handle(HANDLE file, bool directory, bool name_
             if (::IsWellKnownSid(const_cast<DWORD*>(&allowed->SidStart), WinWorldSid) &&
                 allowed->Mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)) { public_names = true; continue; }
         }
-        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE || !::EqualSid(const_cast<DWORD*>(&static_cast<ACCESS_ALLOWED_ACE const*>(entry)->SidStart), security.sid()))
-            throw std::runtime_error("private storage DACL grants access to another user");
+        if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            auto const* allowed = static_cast<ACCESS_ALLOWED_ACE const*>(entry);
+            auto const trustee = const_cast<DWORD*>(&allowed->SidStart);
+            if (::EqualSid(trustee, expected) || (server_payload && ::IsWellKnownSid(trustee, WinCreatorOwnerRightsSid))) {
+                if (!(header->AceFlags & INHERIT_ONLY_ACE) && (allowed->Mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL))) owner_reads = true;
+                continue;
+            }
+            // POSIX-backed SMB servers report explicit zero permissions for
+            // group and everyone. These ACEs confer no access.
+            if (server_payload && !allowed->Mask) continue;
+        }
+        mismatch("private storage DACL grants access to another user");
     }
+    if (server_payload && !owner_reads) mismatch("the destination DACL must allow its plotting account to read the file");
     if (name_index && !public_names) throw std::runtime_error("group filename index must allow other users to look up names");
 }
+
+inline std::filesystem::path remote_storage_root(HANDLE handle)
+{
+    std::wstring name(32768, L'\0');
+    DWORD const size = ::GetFinalPathNameByHandleW(handle, name.data(), DWORD(name.size()), VOLUME_NAME_DOS | FILE_NAME_OPENED);
+    if (!size || size >= name.size()) {
+        auto const error = size ? ERROR_FILENAME_EXCED_RANGE : ::GetLastError();
+        // A local volume mounted only by its GUID may have no DOS name.
+        if (error == ERROR_PATH_NOT_FOUND && ::GetFinalPathNameByHandleW(handle, name.data(), DWORD(name.size()),
+            VOLUME_NAME_GUID | FILE_NAME_OPENED)) return {};
+        throw std::system_error(int(error), std::system_category(), "identify destination filesystem");
+    }
+    name.resize(size);
+    size_t const root = windows_share_root_length(name);
+    if (!root) return {};
+    name.resize(root);
+    if (name.back() == L'\\') name.pop_back();
+    return windows_dos_path(name);
+}
+
+inline bool remote_storage_handle(HANDLE handle) { return !remote_storage_root(handle).empty(); }
+
+// Read-only callers cannot create a witness. Ask the redirector which
+// account established this connection, then resolve that user at its server.
+// An unresolvable connection (including some DFS or alternate-port routes)
+// provides no extra principal: existing checks then require the local SID.
+inline std::vector<unsigned char> connected_storage_user(std::filesystem::path const& share)
+{
+    struct Module {
+        HMODULE handle = ::LoadLibraryExW(L"mpr.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        ~Module() { if (handle) ::FreeLibrary(handle); }
+    } mpr;
+    using GetUser = DWORD (WINAPI*)(LPCWSTR, LPWSTR, LPDWORD);
+    auto const get_user = mpr.handle ? reinterpret_cast<GetUser>(::GetProcAddress(mpr.handle, "WNetGetUserW")) : nullptr;
+    if (!get_user) return {};
+    wchar_t user[1024]{}, domain[1024]{};
+    DWORD count = DWORD(std::size(user));
+    if (get_user(share.c_str(), user, &count) != NO_ERROR || !count || !*user) return {};
+    auto const& name = share.native();
+    auto const separator = name.find(L'\\', 2);
+    if (!name.starts_with(L"\\\\") || separator == name.npos) return {};
+    auto const server = name.substr(0, separator);
+    std::vector<unsigned char> account(SECURITY_MAX_SID_SIZE);
+    DWORD size = DWORD(account.size()), width = DWORD(std::size(domain)); SID_NAME_USE type{};
+    if (!::LookupAccountNameW(server.c_str(), user, account.data(), &size, domain, &width, &type) || type != SidTypeUser) return {};
+    account.resize(size);
+    return account;
+}
+
+// Only a freshly created, empty file can establish the server's default
+// owner. An existing plot, workspace or inherited directory is not evidence.
+struct DestinationStorageOwner
+{
+    bool remote = false, persistent = false;
+    std::vector<unsigned char> owner;
+    PSID sid() const { return owner.empty() ? nullptr : const_cast<unsigned char*>(owner.data()); }
+
+    explicit DestinationStorageOwner(std::filesystem::path const& directory, bool probe = true)
+    {
+        auto const parent = private_storage_path(directory.empty() ? std::filesystem::path(L".") : directory, true);
+        struct Close { HANDLE file; ~Close() { if (file != INVALID_HANDLE_VALUE) ::CloseHandle(file); } };
+        constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        Close source{::CreateFileW(parent.c_str(), FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+        if (source.file == INVALID_HANDLE_VALUE)
+            throw std::filesystem::filesystem_error("inspect destination directory", directory, {int(::GetLastError()), std::system_category()});
+        auto const root = remote_storage_root(source.file);
+        remote = !root.empty();
+        persistent = persistent_file_acls(source.file);
+        if (!remote || !persistent) return;
+        if (!probe) { owner = connected_storage_user(root); return; }
+
+        PrivateFileSecurity creator(false, true);
+        std::random_device random;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            auto const name = private_storage_path(parent / (L".xchplot2-owner-" + std::to_wstring((std::uint64_t(random()) << 32) | random())));
+            Close held{::CreateFileW(name.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES | DELETE, share, &creator.attributes,
+                CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+            if (held.file == INVALID_HANDLE_VALUE) {
+                auto const error = ::GetLastError();
+                if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) continue;
+                throw std::filesystem::filesystem_error("create empty destination permission check", directory, {int(error), std::system_category()});
+            }
+            PSID account = nullptr, group = nullptr; PSECURITY_DESCRIPTOR descriptor = nullptr;
+            auto const error = ::GetSecurityInfo(held.file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+                &account, &group, nullptr, nullptr, &descriptor);
+            struct Release { PSECURITY_DESCRIPTOR sd; ~Release() { if (sd) ::LocalFree(sd); } } release{descriptor};
+            if (error != ERROR_SUCCESS)
+                throw std::system_error(int(error), std::system_category(), "inspect authenticated destination owner");
+            // Windows assigns the creating user or BUILTIN Administrators as
+            // default owner. A group or a well-known identity cannot stand in
+            // for an individual plotting account. Samba maps its creating uid.
+            if (!account || !::IsValidSid(account) || !group)
+                throw PrivateStorageUnavailable("the destination did not identify the owner and group of its new file");
+            if (!::EqualSid(account, creator.sid())) {
+                auto connected = connected_storage_user(root);
+                // Native Windows assigns the caller or BUILTIN Administrators
+                // by default. Prefer the independently resolved session user.
+                if (!connected.empty() && !::EqualSid(connected.data(), account)) {
+                    if (::EqualSid(connected.data(), creator.sid()) && ::IsWellKnownSid(account, WinBuiltinAdministratorsSid)) return;
+                    throw PrivateStorageUnavailable("the destination assigns new files to a different account than the connected user");
+                }
+                // With an unresolvable standalone server, accept only the
+                // ordinary account form on a fresh object of that session.
+                // Reserved accounts and groups cannot stand in for its user.
+                SID_IDENTIFIER_AUTHORITY const nt = SECURITY_NT_AUTHORITY;
+                auto const parts = *::GetSidSubAuthorityCount(account);
+                bool const account_shape = parts == 5 && !std::memcmp(::GetSidIdentifierAuthority(account), &nt, sizeof(nt)) &&
+                    *::GetSidSubAuthority(account, 0) == SECURITY_NT_NON_UNIQUE &&
+                    *::GetSidSubAuthority(account, 4) > DOMAIN_USER_RID_MAX;
+                if (connected.empty() && (!account_shape || ::EqualSid(account, group)))
+                    throw PrivateStorageUnavailable("select a destination that assigns new files to the individual plotting account");
+            }
+            try { validate_private_file_handle(held.file, false, false, OutputAccess::destination, account); }
+            catch (std::system_error const&) { throw; }
+            catch (std::runtime_error const&) {
+                throw PrivateStorageUnavailable("the destination must protect new plot files with an owner-only DACL");
+            }
+            // ReOpenFile applies the current SMB session's access check to
+            // this very object. No path lookup, backup privilege or content.
+            Close reader{::ReOpenFile(held.file, FILE_READ_DATA, share, FILE_FLAG_OPEN_REPARSE_POINT)};
+            if (reader.file == INVALID_HANDLE_VALUE)
+                throw PrivateStorageUnavailable("the plotting account cannot reopen its protected destination files");
+            owner.resize(::GetLengthSid(account));
+            if (!::CopySid(DWORD(owner.size()), owner.data(), account))
+                throw std::system_error(int(::GetLastError()), std::system_category(), "retain authenticated destination owner");
+            return;
+        }
+        throw std::runtime_error("cannot create a unique destination permission check");
+    }
+};
 
 inline HANDLE create_storage_file_handle(std::filesystem::path const& path, DWORD access, DWORD creation,
                                          DWORD flags, DWORD sharing, OutputAccess permissions)
 {
     if (path.filename().native().find(L':') != std::wstring::npos)
         throw std::invalid_argument("alternate data streams are not supported: " + path.string());
-    PrivateFileSecurity security;
     auto const native = private_storage_path(path);
-    HANDLE file = ::CreateFileW(native.c_str(), access | READ_CONTROL, sharing, &security.attributes, creation,
-        flags | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    // OPEN_ALWAYS and existing records retain their original account check.
+    // Choose the descriptor before CREATE_NEW: some servers leave an empty
+    // name even when they refuse the supplied owner and return no handle.
+    std::vector<unsigned char> owner;
+    bool remote = false, persistent = true;
+    if (creation == CREATE_NEW) {
+        DestinationStorageOwner storage(path.parent_path());
+        remote = storage.remote;
+        persistent = storage.persistent;
+        owner = std::move(storage.owner);
+    }
+    bool const payload = remote && permissions == OutputAccess::destination;
+    PrivateFileSecurity security(false, payload && !owner.empty());
+    if (remote && !payload && (!persistent || (!owner.empty() && !::EqualSid(owner.data(), security.sid()))))
+        throw PrivateStorageUnavailable("this destination cannot protect private records for the Windows account");
+    HANDLE file = ::CreateFileW(native.c_str(), access | READ_CONTROL | (remote ? DELETE : 0), sharing,
+        payload && !persistent ? nullptr : &security.attributes, creation, flags | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE)
     {
         auto const error = ::GetLastError();
         throw std::filesystem::filesystem_error("open private file", path, {static_cast<int>(error), std::system_category()});
     }
-    try { validate_private_file_handle(file, false, false, permissions); }
-    catch (...) { ::CloseHandle(file); if (creation == CREATE_NEW) ::DeleteFileW(native.c_str()); throw; }
+    try { validate_private_file_handle(file, false, false, permissions,
+        !owner.empty() ? owner.data() : (remote && persistent ? security.sid() : nullptr)); }
+    catch (...) {
+        if (remote) { FILE_DISPOSITION_INFO remove{TRUE}; ::SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove)); }
+        ::CloseHandle(file);
+        if (!remote && creation == CREATE_NEW) ::DeleteFileW(native.c_str());
+        throw;
+    }
     return file;
 }
 
@@ -452,18 +623,18 @@ inline int create_storage_temp(std::string& path, DWORD flags, OutputAccess perm
         path = prefix + std::to_string((std::uint64_t(random()) << 32) | random());
         auto const native = private_storage_path(std::filesystem::path(reinterpret_cast<char8_t const*>(path.c_str())));
         HANDLE file;
-        try { file = create_storage_file_handle(native, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, flags, FILE_SHARE_DELETE, permissions); }
+        try { file = create_storage_file_handle(native, GENERIC_READ | GENERIC_WRITE | DELETE, CREATE_NEW, flags, FILE_SHARE_DELETE, permissions); }
         catch (std::system_error const& error) { if (error.code().value() == ERROR_FILE_EXISTS || error.code().value() == ERROR_ALREADY_EXISTS) continue; throw; }
         struct Cleanup {
             HANDLE file;
-            std::filesystem::path const& path;
             ~Cleanup() {
                 if (file != INVALID_HANDLE_VALUE) {
+                    FILE_DISPOSITION_INFO remove{TRUE};
+                    ::SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
                     ::CloseHandle(file);
-                    ::DeleteFileW(path.c_str());
                 }
             }
-        } cleanup{file, native};
+        } cleanup{file};
         int const fd = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(file), _O_RDWR | _O_BINARY);
         if (fd < 0) throw std::system_error(errno, std::generic_category(), "open file descriptor: " + path);
         cleanup.file = INVALID_HANDLE_VALUE; // descriptor now owns the handle
