@@ -865,12 +865,11 @@ xchplot2 status /disk/plots
 ```
 
 Completed plots and started groups retain their identities and reservations.
-A combined file uses the CNI plotter's naming convention. For example, in
+A combined file uses the cpos plotter's naming convention. For example, in
 `gplot-<group-id>-s02-m007-x00024-2026-12-02-19-30.gplot`, the ID belongs
 to the plot group, `s02` is strength 2, `m007` is collection 7 and `x00024`
-means the file contains 24 members. The timestamp is in UTC. The Chia
-reference writer's singleton form is `plot-k28-<group-id>.gplot` for
-index zero. A filename you supply explicitly is preserved.
+means the file contains 24 members. The timestamp is in UTC. If you supply
+a filename, xchplot2 uses it as given.
 
 To check a saved fill after moving or renaming a completed group within its
 destination, run `xchplot2 status DIR --inspect`. The writer matches the
@@ -1137,22 +1136,9 @@ On Linux, use `cp --reflink=never` when making a copy to grow. Growth refuses
 extents reported as shared. A filesystem that cannot report sharing needs
 enough free space to copy the existing file and keep its recovery workspace.
 
-If Chia's harvester loaded the file before growth, check the `group_size`
-for its filename with `chia rpc harvester get_plots`. The hardfork-testnet
-harvester caches the prover by path. A refresh can retain the old member
-count, and a restart can reload the same prover from disk.
-
-For a completed group, stop the writer before giving the file a previously
-unused `.gplot` name in the same destination. Then run
-`chia rpc harvester refresh_plots`. Saved fills and `batch --resume` can
-locate a uniquely assigned group by its contents. A fresh `batch` writes
-the filename requested in each row. If the harvester continues to report
-the old size, stop
-the harvester, move `cache/plot_manager_v2.dat` aside under its Chia root
-if present, and restart it. Allow time for it to reopen the plots.
-
-After the refresh and plot sync finish, confirm the new `group_size` in
-`chia rpc harvester get_plots` and `chia rpc farmer get_harvesters`.
+After growth, run `xchplot2 verify /plots/example.gplot --full` to check
+proofs in the updated file. Saved fills and `batch --resume` can locate a
+renamed group by its contents. A fresh `batch` uses the filename in each row.
 
 ### Construction and recovery
 
@@ -1688,6 +1674,9 @@ xchplot2 plan --replot
 | Plot directories | Uses the directories in the harvester configuration. Extra paths add to the inventory. Use `--replot-source-root DIR` to choose which directories can supply old plots for replacement. |
 | `-f` and one pool identity | A preview needs neither. Supply both when starting a new job. An existing job restores its keys on resume. |
 | `--tui` | Starts with ordinary terminal output by default. Press Enter on an empty line during an interactive fill to open the dashboard. |
+
+When you replot, xchplot2 reads the activation height and eligible strengths
+from the full node for your selected network.
 
 xchplot2 searches the absolute directories on `PATH` first. On Linux it then
 checks `/usr/bin/chia`, `/usr/local/bin/chia` and `~/.local/bin/chia`.

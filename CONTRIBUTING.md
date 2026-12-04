@@ -484,25 +484,6 @@ Use `correctness` on a shared desktop. Reserve strict `vram` and `physical`
 qualification for isolated GPUs; retrying until a shared-device counter passes
 does not establish memory attribution.
 
-## Pinned testnet farming fixture
-
-`contrib/testnet-farming.patch` targets chia-blockchain commit `39f8bec88`
-(2.7.0 Checkpoint Merge). It fixes the v2 service wiring, proof challenge,
-and dependency issues present at that revision. This historical fixture targets
-the pre-1.0 plot format and cannot farm plots from the current build. It is not
-a claim about current upstream support.
-
-```bash
-git clone https://github.com/Chia-Network/chia-blockchain
-cd chia-blockchain
-git checkout 39f8bec88
-git apply /path/to/xchplot2/contrib/testnet-farming.patch
-```
-
-The patch header explains its changes. The separate
-[pos2-chip PR #118 compatibility notes](contrib/pos2-pr118/README.md) record
-the current PoS2 1.0 format and the experimental member-index extension.
-
 ## Documentation checks
 
 README is the short entry point. Keep installation recipes in `INSTALL.md`,
