@@ -198,7 +198,7 @@ inline void* s_malloc_host_raw(StreamingStats& s, size_t bytes,
     // damaging whichever allocation follows it. Off by default and then
     // pad is 0, i.e. byte-for-byte the original request. See HostGuard.hpp.
     size_t const pad = pos2gpu::host_guard_pad();
-    void* p = sycl::malloc_host(bytes + 2 * pad, q);
+    void* p = sycl_backend::malloc_host(bytes + 2 * pad, q);
     if (!p) {
         throw std::runtime_error(
             std::string("sycl::malloc_host(") + what + ") failed");
@@ -1030,7 +1030,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         !device.get_info<sycl::info::device::host_unified_memory>() &&
         base <= device.get_info<sycl::info::device::max_mem_alloc_size>()) {
         stats.workspace_bytes = base;
-        stats.workspace = sycl_backend::try_device_allocation(q, [&] { return sycl::malloc_device<unsigned char>(base, q); });
+        stats.workspace = sycl_backend::try_allocation(q, sycl::usm::alloc::device, [&] { return sycl::malloc_device<unsigned char>(base, q); });
         if (!stats.workspace) {
             InsufficientVramError error("could not allocate streaming device workspace of " + fmt_alloc_bytes(base));
             error.required_bytes = base;
@@ -4643,8 +4643,8 @@ uint64_t* streaming_alloc_pinned_uint64(size_t count)
     // drain slots and the caller-provided scratch tables — the buffers
     // device kernels write into through a cursor, so the ones most worth
     // guarding.
-    void* p = sycl::malloc_host(bytes + 2 * pos2gpu::host_guard_pad(),
-                                sycl_backend::queue());
+    void* p = sycl_backend::malloc_host(bytes + 2 * pos2gpu::host_guard_pad(),
+                                        sycl_backend::queue());
     if (!p) return nullptr;
     return static_cast<uint64_t*>(
         pos2gpu::host_guard_arm(p, bytes, "streaming pinned u64"));
@@ -4654,8 +4654,8 @@ uint32_t* streaming_alloc_pinned_uint32(size_t count)
 {
     size_t const bytes = count * sizeof(uint32_t);
     host_pinned_reserve_check(bytes, "streaming pinned u32");
-    void* p = sycl::malloc_host(bytes + 2 * pos2gpu::host_guard_pad(),
-                                sycl_backend::queue());
+    void* p = sycl_backend::malloc_host(bytes + 2 * pos2gpu::host_guard_pad(),
+                                        sycl_backend::queue());
     if (!p) return nullptr;  // nullptr on failure
     return static_cast<uint32_t*>(
         pos2gpu::host_guard_arm(p, bytes, "streaming pinned u32"));

@@ -53,6 +53,10 @@ struct InsufficientVramError : std::runtime_error {
     bool   from_allocation = false;
 };
 
+struct InsufficientHostMemoryError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct GpuBufferPool {
     struct Sizing {
         uint64_t total_xs = 0, cap = 0;
@@ -115,13 +119,10 @@ struct GpuBufferPool {
     static constexpr int kNumPinnedBuffers = 3;
     uint64_t* h_pinned_t3[kNumPinnedBuffers] = {};
 
-    // Returns pool.h_pinned_t3[idx], allocating the slot if it
-    // hasn't been used yet. Thread-safe via a per-slot mutex
-    // (concurrent callers with the same idx cooperate through
-    // double-checked locking; different idx values proceed
-    // independently). Throws std::runtime_error on host alloc
-    // failure.
-    uint64_t* ensure_pinned(int idx);
+    // Allocates each slot once under its own mutex. Optional callers can
+    // recover an InsufficientHostMemoryError after the queue's allocation
+    // errors have been attributed.
+    uint64_t* ensure_pinned(int idx, bool optional = false);
 
     // Release an idle output slot when switching to a bounded consumer. The
     // caller must finish every host consumer and exclude concurrent slot use

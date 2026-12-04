@@ -333,11 +333,11 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
             "pipeline-parallel stage boundary");
 
         buf.pinned_dst = static_cast<std::uint64_t*>(
-            sycl::malloc_host(cap * sizeof(std::uint64_t), q));
+            sycl_backend::malloc_host(cap * sizeof(std::uint64_t), q));
         buf.h_meta     = static_cast<std::uint64_t*>(
-            sycl::malloc_host(cap * sizeof(std::uint64_t), q));
+            sycl_backend::malloc_host(cap * sizeof(std::uint64_t), q));
         buf.h_keys_merged = static_cast<std::uint32_t*>(
-            sycl::malloc_host(cap * sizeof(std::uint32_t), q));
+            sycl_backend::malloc_host(cap * sizeof(std::uint32_t), q));
 
         if (peer_copy) {
             buf.h_t2_meta     = static_cast<std::uint64_t*>(
@@ -346,9 +346,9 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
                 sycl_backend::malloc_device(cap * sizeof(std::uint32_t), q));
         } else {
             buf.h_t2_meta     = static_cast<std::uint64_t*>(
-                sycl::malloc_host(cap * sizeof(std::uint64_t), q));
+                sycl_backend::malloc_host(cap * sizeof(std::uint64_t), q));
             buf.h_t2_xbits    = static_cast<std::uint32_t*>(
-                sycl::malloc_host(cap * sizeof(std::uint32_t), q));
+                sycl_backend::malloc_host(cap * sizeof(std::uint32_t), q));
         }
         if (!buf.pinned_dst || !buf.h_meta || !buf.h_t2_meta ||
             !buf.h_t2_xbits || !buf.h_keys_merged)
@@ -603,7 +603,7 @@ try
         }
         std::string detail = "out of memory";
         try {
-            void* ptr = on_device ? sycl_backend::malloc_device(bytes, alloc_q) : sycl::malloc_host(bytes, alloc_q);
+            void* ptr = on_device ? sycl_backend::malloc_device(bytes, alloc_q) : sycl_backend::malloc_host(bytes, alloc_q);
             if (ptr) return ptr;
         } catch (sycl::exception const& e) {
             if (is_gpu_device_loss(e.what()) ||

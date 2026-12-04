@@ -56,11 +56,11 @@ inline void async_error_handler(sycl::exception_list exns, std::string_view back
     // The allocation lock excludes other application mallocs. If the runtime
     // reports several matching failures we cannot identify the optional one.
     std::exception_ptr refusal;
-    if (delivering_allocation_refusal) {
+    if (delivering_allocation_refusal != sycl::usm::alloc::unknown) {
         for (auto const& ep : exns) {
             try { std::rethrow_exception(ep); }
             catch (sycl::exception const& e) {
-                if (is_device_allocation_refusal(e, backend)) {
+                if (is_allocation_refusal(e, backend, delivering_allocation_refusal)) {
                     if (refusal) { refusal = nullptr; break; }
                     refusal = ep;
                 }

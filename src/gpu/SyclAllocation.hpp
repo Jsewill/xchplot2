@@ -24,6 +24,12 @@ inline void* malloc_device(std::size_t bytes, sycl::queue& q)
     return sycl::malloc_device(bytes, q);
 }
 
+inline void* malloc_host(std::size_t bytes, sycl::queue& q)
+{
+    std::shared_lock lock(allocation_mutex());
+    return sycl::malloc_host(bytes, q);
+}
+
 template<class T>
 T* malloc_device(std::size_t count, sycl::queue& q)
 {
@@ -45,7 +51,7 @@ inline void deliver_async_errors(sycl::queue& q)
     q.throw_asynchronous();
 }
 
-inline thread_local bool delivering_allocation_refusal = false;
+inline thread_local sycl::usm::alloc delivering_allocation_refusal = sycl::usm::alloc::unknown;
 
 inline bool allocation_resource_error(std::string_view message)
 {
@@ -55,22 +61,24 @@ inline bool allocation_resource_error(std::string_view message)
         message.find("CL:-5)") != message.npos || message.find("CL:-6)") != message.npos;
 }
 
-inline bool is_device_allocation_refusal(sycl::exception const& error, std::string_view backend)
+inline bool is_allocation_refusal(sycl::exception const& error, std::string_view backend, sycl::usm::alloc kind)
 {
     std::string_view const message(error.what());
     auto const source = queue_error_backend(message);
     // The runtime also classifies failed frees and other native allocator
-    // errors as memory_allocation. Only the failed device malloc is optional.
+    // errors as memory_allocation. Only the requested malloc is optional.
     // The registered result identifies the originating runtime function.
     auto const origin = message.substr(0, message.find("(): "));
     return error.code() == sycl::make_error_code(sycl::errc::memory_allocation) &&
         (source.empty() || source == backend) && !is_gpu_device_loss(message) &&
         allocation_resource_error(message) &&
-        (origin.ends_with(" @ raw_allocate") || origin.ends_with(" @ allocate_device"));
+        (kind == sycl::usm::alloc::host
+            ? origin.ends_with(" @ raw_allocate_optimized_host") || origin.ends_with(" @ allocate_host")
+            : origin.ends_with(" @ raw_allocate") || origin.ends_with(" @ allocate_device"));
 }
 
 template<class Allocate>
-auto try_device_allocation(sycl::queue& q, Allocate allocate) -> decltype(allocate())
+auto try_allocation(sycl::queue& q, sycl::usm::alloc kind, Allocate allocate) -> decltype(allocate())
 {
     std::unique_lock allocations(allocation_mutex());
     std::lock_guard dispatch(async_dispatch_mutex());
@@ -81,15 +89,16 @@ auto try_device_allocation(sycl::queue& q, Allocate allocate) -> decltype(alloca
     } catch (sycl::exception const& e) {
         // A native allocator can give a device loss or an invalid argument
         // the SYCL memory_allocation code as well. Keep the native cause.
-        if (is_gpu_device_loss(e.what()) ||
-            (!allocation_resource_error(e.what()) &&
-             (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) ||
-              !queue_error_backend(e.what()).empty()))) throw;
+        // Host USM also uses memory_allocation when the context has no
+        // backend capable of allocating. Preserve that synchronous error.
+        auto const plain_device_oom = kind == sycl::usm::alloc::device &&
+            e.code() == sycl::make_error_code(sycl::errc::memory_allocation) && queue_error_backend(e.what()).empty();
+        if (is_gpu_device_loss(e.what()) || (!allocation_resource_error(e.what()) && !plain_device_oom)) throw;
     }
     struct Delivery {
-        Delivery() { delivering_allocation_refusal = true; }
-        ~Delivery() { delivering_allocation_refusal = false; }
-    } delivery;
+        explicit Delivery(sycl::usm::alloc kind) { delivering_allocation_refusal = kind; }
+        ~Delivery() { delivering_allocation_refusal = sycl::usm::alloc::unknown; }
+    } delivery(kind);
     q.throw_asynchronous();
     check_gpu_output();
     return {};

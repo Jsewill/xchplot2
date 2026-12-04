@@ -156,7 +156,7 @@ inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q,
     free_twophase_scratch(s, q);
     s.cap = cand_cap; // Also sizes partial allocations if the driver fails during cleanup.
     try {
-        if (try_device_allocation(q, [&] {
+        if (try_allocation(q, sycl::usm::alloc::device, [&] {
             s.d_cand_l = sycl::malloc_device<uint32_t>(cand_cap, q);
             if (!s.d_cand_l) return false;
             s.d_cand_r = sycl::malloc_device<uint32_t>(cand_cap, q);

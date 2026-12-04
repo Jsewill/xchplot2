@@ -57,7 +57,7 @@ void readback_and_scratch_errors(sycl::device const& device)
     AsyncErrorLog sibling;
     WorkerErrorRegistration same_backend(sibling, std::string(backend), {});
     sibling.generating = true;
-    assert(!try_device_allocation(*q, [&] {
+    assert(!try_allocation(*q, sycl::usm::alloc::device, [&] {
         device_oom("raw_allocate");
         std::thread competing_allocator([&] {
             assert(!sycl_backend::allocation_mutex().try_lock_shared());
@@ -74,7 +74,7 @@ void readback_and_scratch_errors(sycl::device const& device)
     // A resource error from a different operation may share the exact
     // type, native code and delivery list with the refused malloc.
     try {
-        try_device_allocation(*q, [&] {
+        try_allocation(*q, sycl::usm::alloc::device, [&] {
             device_oom("raw_allocate");
             device_oom("raw_free");
             return false;
@@ -94,10 +94,48 @@ void preexisting_allocation_error(sycl::device const& device)
     bool attempted = false;
     device_oom("raw_allocate");
     try {
-        try_device_allocation(*q, [&] { attempted = true; return false; });
+        try_allocation(*q, sycl::usm::alloc::device, [&] { attempted = true; return false; });
         assert(false);
     } catch (std::runtime_error const&) {}
     assert(!attempted && async_error_count() == 1);
+}
+
+void pinned_output_errors(sycl::device const& device)
+{
+    using namespace sycl_backend;
+    ScopedAsyncErrors reader(std::make_shared<AsyncErrorLog>());
+    auto q = make_queue(device, queue_error_handler(device));
+    auto host_oom = [] {
+        rt::register_error({"raw_allocate_optimized_host", __FILE__, __LINE__},
+            rt::error_info("OUT_OF_HOST_MEMORY", rt::error_type::memory_allocation_error));
+    };
+    assert(!try_allocation(*q, sycl::usm::alloc::host, [&] { host_oom(); return false; }));
+    assert(!async_error_count());
+
+    for (auto cause : {"CUDA_ERROR_ILLEGAL_ADDRESS", "USM: Context has no devices"}) {
+        try {
+            try_allocation(*q, sycl::usm::alloc::host, [&]() -> bool {
+                throw sycl::exception(sycl::make_error_code(sycl::errc::memory_allocation), cause);
+            });
+            assert(false);
+        } catch (sycl::exception const& error) {
+            assert(std::string_view(error.what()).find(cause) != std::string_view::npos);
+        }
+    }
+
+    // Only the host refusal is recoverable. A concurrent device operation
+    // with the same error code must still reach its worker.
+    try {
+        try_allocation(*q, sycl::usm::alloc::host, [&] {
+            host_oom();
+            device_oom("raw_allocate");
+            return false;
+        });
+        assert(false);
+    } catch (std::runtime_error const& error) {
+        assert(std::string_view(error.what()).find("OUT_OF_DEVICE_MEMORY") != std::string_view::npos);
+    }
+    assert(async_error_count() == 1);
 }
 
 void ambiguous_allocation_errors(sycl::device const& device)
@@ -106,7 +144,7 @@ void ambiguous_allocation_errors(sycl::device const& device)
     ScopedAsyncErrors reader(std::make_shared<AsyncErrorLog>());
     auto q = make_queue(device, queue_error_handler(device));
     try {
-        try_device_allocation(*q, [&] {
+        try_allocation(*q, sycl::usm::alloc::device, [&] {
             device_oom("raw_allocate");
             device_oom("raw_allocate");
             return false;
@@ -149,4 +187,5 @@ int main()
     readback_and_scratch_errors(q.get_device());
     preexisting_allocation_error(q.get_device());
     ambiguous_allocation_errors(q.get_device());
+    pinned_output_errors(q.get_device());
 }

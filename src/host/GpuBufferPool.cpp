@@ -65,11 +65,10 @@ DeviceMemInfo observed_device_memory()
     return memory;
 }
 
-InsufficientVramError pool_allocation_error(size_t bytes, char const* what,
-                                             std::string const& detail)
+InsufficientVramError pool_allocation_error(size_t bytes, char const* what)
 {
     InsufficientVramError error(
-        std::string("sycl::malloc_device(") + what + ", " + fmt_alloc_bytes(bytes) + ") " + detail +
+        std::string("sycl::malloc_device(") + what + ", " + fmt_alloc_bytes(bytes) + ") failed (out of device memory)" +
         (is_cpu_device(sycl_backend::current_device_id())
             ? ". The SYCL CPU worker allocates its device buffers in host RAM. Check available host memory."
             : ". Likely transient OOM — check for other GPU consumers, or set "
@@ -77,26 +76,6 @@ InsufficientVramError pool_allocation_error(size_t bytes, char const* what,
     error.required_bytes = bytes;
     error.from_allocation = true;
     return error;
-}
-
-inline void* sycl_alloc_host_or_throw(size_t bytes, sycl::queue& q,
-                                      char const* what)
-{
-    host_pinned_reserve_check(bytes, what);
-    void* p = nullptr;
-    try {
-        p = sycl::malloc_host(bytes, q);
-    } catch (sycl::exception const& e) {
-        throw std::runtime_error(
-            std::string("sycl::malloc_host(") + what + ", " +
-            fmt_alloc_bytes(bytes) + ") failed: " + e.what());
-    }
-    if (!p) {
-        throw std::runtime_error(
-            std::string("sycl::malloc_host(") + what + ", " +
-            fmt_alloc_bytes(bytes) + ") returned null (out of host pinned memory)");
-    }
-    return p;
 }
 
 } // namespace
@@ -227,8 +206,9 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     // Streaming can recover a refusal during construction. Attribute the
     // driver's queued malloc error before any sibling dispatches it.
     auto allocate = [&](size_t bytes, char const* what) {
-        auto* ptr = sycl_backend::try_device_allocation(q, [&] { return sycl::malloc_device(bytes, q); });
-        if (!ptr) throw pool_allocation_error(bytes, what, "failed (out of device memory)");
+        auto* ptr = sycl_backend::try_allocation(q, sycl::usm::alloc::device,
+            [&] { return sycl::malloc_device(bytes, q); });
+        if (!ptr) throw pool_allocation_error(bytes, what);
         return ptr;
     };
     try {
@@ -250,24 +230,17 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
 
 void* GpuBufferPool::ensure_pair_a()
 {
-    if (d_pair_a) return d_pair_a;
     std::lock_guard<std::mutex> lk(pair_a_mu_);
     if (d_pair_a) return d_pair_a;
     sycl::queue& q = sycl_backend::queue();
-    // Fence queued errors before reporting an allocation refusal.
-    std::string detail;
-    try {
-        d_pair_a = sycl_backend::malloc_device(pair_a_bytes, q);
-    } catch (sycl::exception const& e) {
-        if (is_gpu_device_loss(e.what()) ||
-            (e.code() != sycl::make_error_code(sycl::errc::memory_allocation) && !is_gpu_allocation_error(e.what()))) throw;
-        detail = e.what();
-    }
+    d_pair_a = sycl_backend::try_allocation(q, sycl::usm::alloc::device,
+        [&] { return sycl::malloc_device(pair_a_bytes, q); });
     if (!d_pair_a) {
+        // Xs was already submitted. Surface any execution fault before
+        // reporting the device allocation refusal.
         sycl_backend::finish_queue(q);
         check_gpu_output();
-        throw pool_allocation_error(pair_a_bytes, "d_pair_a",
-                                    detail.empty() ? "returned null (out of device memory)" : "failed: " + detail);
+        throw pool_allocation_error(pair_a_bytes, "d_pair_a");
     }
     return d_pair_a;
 }
@@ -280,24 +253,28 @@ void GpuBufferPool::release_pair_a()
     checked_gpu_free(pair_a_bytes, &GpuCleanupCharges::device, [&] { sycl::free(owned, sycl_backend::queue()); });
 }
 
-uint64_t* GpuBufferPool::ensure_pinned(int idx)
+uint64_t* GpuBufferPool::ensure_pinned(int idx, bool optional)
 {
     if (idx < 0 || idx >= kNumPinnedBuffers) {
         throw std::runtime_error("GpuBufferPool::ensure_pinned: idx out of range");
     }
-    // Double-checked locking: fast path skips the mutex once the
-    // slot's pointer is visible. Writes inside the mutex are
-    // release-ordered w.r.t. the mutex release; the unlocked read
-    // on the fast path is an acquire (relaxed access is fine here
-    // because x86 and arm64 give us acquire ordering for aligned
-    // pointer reads; if this ever needs to be portable to weaker
-    // architectures, make h_pinned_t3 std::atomic<uint64_t*>[]).
-    if (h_pinned_t3[idx]) return h_pinned_t3[idx];
     std::lock_guard<std::mutex> lk(pinned_mu_[idx]);
     if (h_pinned_t3[idx]) return h_pinned_t3[idx];
     sycl::queue& q = sycl_backend::queue();
-    h_pinned_t3[idx] = static_cast<uint64_t*>(
-        sycl_alloc_host_or_throw(pinned_bytes, q, "h_pinned_t3"));
+    auto allocate = [&] {
+        host_pinned_reserve_check(pinned_bytes, "h_pinned_t3");
+        return sycl::malloc_host(pinned_bytes, q);
+    };
+    void* ptr;
+    if (optional) {
+        ptr = sycl_backend::try_allocation(q, sycl::usm::alloc::host, allocate);
+    } else {
+        std::shared_lock allocation(sycl_backend::allocation_mutex());
+        ptr = allocate();
+    }
+    if (!ptr) throw InsufficientHostMemoryError("sycl::malloc_host(h_pinned_t3, " +
+        fmt_alloc_bytes(pinned_bytes) + ") failed (out of host pinned memory)");
+    h_pinned_t3[idx] = static_cast<uint64_t*>(ptr);
     return h_pinned_t3[idx];
 }
 
@@ -1074,7 +1051,7 @@ void host_allocation_reserve_check(size_t bytes, char const* what, char const* k
         "RAM, or plot on a host with more. "
         "(--reserve-ram overrides the reserve.)",
         kind, gib(bytes), what, gib(reserve), gib(free_b), gib(total_b));
-    throw std::runtime_error(msg);
+    throw InsufficientHostMemoryError(msg);
 }
 
 } // namespace pos2gpu

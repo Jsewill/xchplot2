@@ -283,7 +283,7 @@ struct GpuProducer::Impl
                     if (candidate_queue)
                     {
                         auto allocate = [&](size_t count) {
-                            return pos2gpu::sycl_backend::try_device_allocation(*queue, [&] {
+                            return pos2gpu::sycl_backend::try_allocation(*queue, sycl::usm::alloc::device, [&] {
                                 return sycl::malloc_device<uint64_t>(count, *queue);
                             });
                         };
@@ -745,11 +745,11 @@ bool GpuProducer::try_prepare_borrowed_output()
     OutputWallTimings wall(impl_->profile, "host-output-allocation", 0);
     try
     {
-        impl_->prepared_borrowed_output = impl_->pool->ensure_pinned(0) != nullptr;
+        impl_->prepared_borrowed_output = impl_->pool->ensure_pinned(0, true) != nullptr;
         wall.complete = impl_->prepared_borrowed_output;
         return wall.complete;
     }
-    catch (std::runtime_error const&) { return false; }
+    catch (pos2gpu::InsufficientHostMemoryError const&) { return false; }
     catch (std::bad_alloc const&) { return false; }
 }
 std::shared_future<uint64_t> GpuProducer::generate_borrowed_into_async(std::array<uint8_t, 32> const& plot_id,

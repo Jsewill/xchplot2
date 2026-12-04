@@ -2,6 +2,7 @@
 
 #include "host/HostPinnedPool.hpp"
 #include "host/GpuCleanup.hpp"
+#include "gpu/SyclAllocation.hpp"
 
 #include "host/GpuBufferPool.hpp"   // host_pinned_reserve_check
 
@@ -40,7 +41,7 @@ void* HostPinnedPool::acquire(std::string_view name, std::size_t bytes,
     // After the free above, so a grown slot is charged only its delta against
     // what the host actually has left.
     host_pinned_reserve_check(bytes, std::string(name).c_str());
-    void* p = sycl::malloc_host(bytes, q);
+    void* p = sycl_backend::malloc_host(bytes, q);
     if (!p) {
         throw std::runtime_error(
             "HostPinnedPool::acquire('" + std::string(name) + "'): "

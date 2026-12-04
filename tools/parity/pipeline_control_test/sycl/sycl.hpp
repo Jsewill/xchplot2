@@ -7,6 +7,7 @@
 #include <mutex>
 #include <stdexcept>
 namespace sycl {
+namespace usm { enum class alloc { unknown, device, host }; }
 namespace info::device { struct global_mem_size {}; }
 struct device {
     std::uint64_t memory = 8ULL << 30;

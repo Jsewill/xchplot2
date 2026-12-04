@@ -35,15 +35,19 @@
 #include "gpu/SyclBackend.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/GpuPipeline.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/PoolSizing.hpp"
 
 #include <sycl/sycl.hpp>
 
 #include <array>
+#include <barrier>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -99,6 +103,34 @@ void derive_plot_id(std::array<uint8_t, 32>& out, uint8_t seed)
     for (int i = 0; i < 32; ++i) {
         out[i] = static_cast<uint8_t>(seed * 17u + i * 19u);
     }
+}
+
+bool lazy_pool_allocations()
+{
+    using namespace pos2gpu;
+    GpuBufferPool pool(18, 2, false);
+    size_t free = 0, total = 0;
+    if (device_memory_probe(kCpuDeviceId, free, total)) {
+        auto const reserve = std::exchange(plot_runtime_options().reserve_ram, UINT64_MAX);
+        bool refused = false;
+        try { pool.ensure_pinned(0, true); }
+        catch (InsufficientHostMemoryError const&) { refused = true; }
+        plot_runtime_options().reserve_ram = reserve;
+        if (!refused) return false;
+    }
+    auto const device = sycl_backend::current_device_id();
+    std::barrier start(2);
+    auto acquire = [&] {
+        sycl_backend::set_current_device_id(device);
+        start.arrive_and_wait();
+        return std::pair{pool.ensure_pinned(0), pool.ensure_pair_a()};
+    };
+    auto other = std::async(std::launch::async, acquire);
+    auto const slots = acquire();
+    if (slots != other.get() || !slots.first || !slots.second) return false;
+    pool.release_pinned(0);
+    pool.release_pair_a();
+    return pool.ensure_pinned(0, true) && pool.ensure_pair_a();
 }
 
 bool refuses_failed_pinned_output()
@@ -244,6 +276,10 @@ int main(int argc, char** argv)
     if (!ref_name) {
         std::printf("\nFAIL: no tier completed — nothing to compare\n");
         return 1;
+    }
+    if (!lazy_pool_allocations()) {
+        std::printf("FAIL: shared pool allocation, reserve or reuse\n");
+        ++failures;
     }
     if (!refuses_failed_pinned_output()) {
         std::printf("FAIL: a reused pooled slot survived a reported GPU output error\n");

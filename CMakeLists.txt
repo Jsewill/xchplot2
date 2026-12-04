@@ -968,7 +968,7 @@ get_filename_component(_xchplot2_acpp_lib_dir
     "${_xchplot2_acpp_cmake_dir}" DIRECTORY)  # /opt/adaptivecpp/lib
 get_filename_component(_xchplot2_acpp_root
     "${_xchplot2_acpp_lib_dir}" DIRECTORY)  # /opt/adaptivecpp
-target_include_directories(pos2_gpu PUBLIC
+target_include_directories(pos2_gpu SYSTEM PUBLIC
     ${_xchplot2_acpp_root}/include
     ${_xchplot2_acpp_root}/include/AdaptiveCpp)
 if(XCHPLOT2_BUILD_CUDA)
@@ -976,7 +976,7 @@ if(XCHPLOT2_BUILD_CUDA)
     # include dir to the OBJECT lib explicitly so its .cu TUs see the
     # kernel-wrapper headers (T*Offsets.cuh / PipelineKernels.cuh / ...)
     # that pull in sycl/sycl.hpp.
-    target_include_directories(pos2_gpu_cuda_obj PRIVATE
+    target_include_directories(pos2_gpu_cuda_obj SYSTEM PRIVATE
         ${_xchplot2_acpp_root}/include
         ${_xchplot2_acpp_root}/include/AdaptiveCpp)
 endif()
