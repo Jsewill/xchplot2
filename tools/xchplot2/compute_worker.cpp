@@ -1,4 +1,8 @@
 #include "runtime_options.hpp"
+#include "gpu/GpuPci.hpp"
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+#include "gpu/SyclDeviceList.hpp"
+#endif
 #include "host/ComputeWorker.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
@@ -87,7 +91,7 @@ void help(std::string_view command, bool all)
         "  --offer-vram SIZE        GPU memory offered to the pool\n"
         "  --offer-slots N          concurrent pool tasks (0 uses the saved limit or 1)\n"
         "  --offer-backend auto|cpu|gpu  offered generation backend\n"
-        "  --device N --tier NAME   GPU device and memory tier\n"
+        "  --device ID --tier NAME  GPU index or pci:DOMAIN:BUS:DEVICE.FUNCTION and memory tier\n"
         "  --harvester local        pause new tasks during slow lookups on this worker\n";
     if (all) std::cout <<
         "  --listen HOST:PORT        override the saved worker listener address\n"
@@ -127,6 +131,7 @@ pool::ComputeDefaults worker_defaults(pool::ComputeDefaults const& saved, Settin
 struct WorkerOptions
 {
     group_grow::WorkerConfig config;
+    std::string device_pci;
     std::unique_ptr<pool::Listener> listener;
     Settings offers;
     std::optional<std::vector<std::string>> interfaces;
@@ -177,7 +182,20 @@ struct WorkerOptions
         else if (option == "--offer-backend") config.backend = value;
         else if (option == "--tier") config.tier = value;
         else if (option == "--device")
-        { auto const device = number32(value, option); if (device > INT32_MAX) throw std::runtime_error("--device must be between 0 and 2147483647"); config.device = int(device); }
+        {
+            device_pci.clear();
+            if (argument.starts_with("pci:"))
+            {
+                device_pci = pos2gpu::pci_identity(std::string_view(value).substr(4));
+                require(!device_pci.empty(), "--device expects an index or pci:DOMAIN:BUS:DEVICE.FUNCTION");
+            }
+            else
+            {
+                auto const device = number32(value, option);
+                require(device <= INT32_MAX, "--device must be between 0 and 2147483647");
+                config.device = int(device);
+            }
+        }
         else if (option == "--max-frame-bytes")
         {
             auto const bytes = pos2gpu::compute_byte_size(value, option);
@@ -228,6 +246,14 @@ void prepare_worker(WorkerOptions& options, pool::ComputeDefaults const* machine
     if (!machine && (config.brokers.empty() || !config.listen.port || config.tls.ca_file.empty() ||
         config.tls.cert_file.empty() || config.tls.key_file.empty()))
         throw std::runtime_error("worker needs saved pool membership, or explicit broker/listen endpoints and CA/cert/key");
+    if (config.backend != "cpu" && !options.device_pci.empty())
+    {
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        config.device = pos2gpu::gpu_at_pci(options.device_pci, pos2gpu::list_gpu_devices());
+#else
+        throw std::runtime_error("PCI device selection requires a GPU-enabled build");
+#endif
+    }
     if (options.brokers_set) group_grow::default_worker_resources(config);
     else group_grow::fit_worker_broker_budget(config);
     group_grow::validate_worker_config(config);
@@ -346,7 +372,8 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     if (ready) ready();
     if (!output.quiet) std::cout << "Worker listening on port " << worker.endpoint().port << ": "
         << capacity.cpu_threads << " CPU threads, " << capacity.host_bytes / (uint64_t(1) << 20)
-        << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM.\n" << std::flush;
+        << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM"
+        << (initial.local_gpu.empty() ? "" : " on " + group_grow::DashboardTerminal::label(initial.local_gpu)) << ".\n" << std::flush;
     uint64_t healthy = UINT64_MAX;
     bool registration_conflict = false, reported_loss = false;
     using Clock = std::chrono::steady_clock;

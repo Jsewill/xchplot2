@@ -152,9 +152,9 @@ void command_help_all(std::string_view command)
         "  -S, --seed HEX            optional 32-byte seed; otherwise generated and saved privately\n";
     std::cout <<
         "  --backend cpu|gpu|auto    CPU/GPU plot generation, default auto\n"
-        "  -d, --devices SPEC        select cpu, gpu, all, or named local devices\n"
+        "  -d, --devices SPEC        select cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
         "                           combine with commas; GPU selectors accept :tier\n"
-        "  --device N --tier NAME    local GPU and production tier\n"
+        "  --device ID --tier NAME   local GPU index or PCI address and production tier\n"
         "  -M, --max-host-ram SIZE   combined plotting RAM budget (e.g. 14G)\n"
         "  -j, --workers N           shared plotting CPU budget\n"
         "  --batch-members N         maximum members generated per construction batch\n"
@@ -319,7 +319,7 @@ void command_help(std::string_view command, bool all)
             "  --replot-inventory FILE   optionally reuse a saved inventory\n"
             "  --replot-confirmation directory|file  confirm each directory, then reconcile (default), or every file\n"
             << fill_key_help <<
-            "  -d, --devices SPEC        select cpu, gpu, all, or named local devices\n"
+            "  -d, --devices SPEC        select cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
             "  -M, --max-host-ram SIZE   cap plotting RAM; uses available RAM when omitted\n"
             "  -t, --temp-dir DIR        temporary plotting storage\n"
             "  --temp-dirs DIR...        several temporary directories with one flag\n";
@@ -379,6 +379,7 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
             auto const tier = options.per_device_tier.find(device);
             append("gpu" + std::to_string(device) + (tier == options.per_device_tier.end() ? "" : ':' + tier->second));
         }
+        for (auto const& [pci, tier] : options.pci_device_tiers) append(pci + (tier.empty() ? "" : ':' + tier));
         if (options.cpu_selected())
         {
             if (options.use_all_cpu_nodes || options.cpu_node_ids.empty()) append("cpu");

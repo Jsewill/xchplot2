@@ -53,7 +53,7 @@ inline bool applies(std::string_view sections, std::string_view section)
     return false;
 }
 
-enum class Value { flag, text, filename, integer, bytes, choice, hex, plot_k, devices, runtime, decimal,
+enum class Value { flag, text, filename, integer, bytes, choice, hex, plot_k, device, devices, runtime, decimal,
     address, tiers, pool_id, endpoint, alternatives, owner_share, identifier, printable_name,
     saved_interface, firewall_source, firewall_interface };
 struct Rule {
@@ -116,7 +116,7 @@ constexpr Rule rules[] = {
     {"io-overlap cache-release", build_group, Value::choice, "on off"},
     {"generation-overlap", build_group, Value::choice, "auto on off"},
     {"backend", build_group, Value::choice, "auto gpu cpu"},
-    {"device", "plot batch plan fill grow compute.join", Value::integer, {}, 0, INT_MAX},
+    {"device", "plot batch plan fill grow compute.join", Value::device, {}, 0, INT_MAX},
     {"workers", build_group, Value::integer, {}, 0, 1024},
     {"batch-members", build_group, Value::integer, {}, 1, 65535},
     {"max-members", "grow", Value::integer, {}, 1, 65535},
@@ -246,6 +246,9 @@ inline bool valid_scalar(Rule const& rule, std::string_view section, std::string
         if (!value.empty()) validate_batch_output_name(value);
         return true;
     case Value::choice: return false;
+    case Value::device:
+        if (value.starts_with("pci:")) return !pci_identity(std::string_view(value).substr(4)).empty();
+        [[fallthrough]];
     case Value::integer:
         return integer(value, number, signed_syntax) && number >= rule.minimum && number <= rule.maximum;
     case Value::bytes:

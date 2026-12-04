@@ -4,6 +4,7 @@
 #include "gpu/SyclDeviceList.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/BatchGpuSelection.hpp"
+#include "../xchplot2/device_options.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupFile.hpp"
 #include "host/DashboardPreferences.hpp"
@@ -272,6 +273,34 @@ int main(int argc, char** argv)
         if (errors) { std::cerr.rdbuf(previous_error); *errors = error.str(); }
         return std::pair{code, output.str()};
     };
+    {
+        using namespace pos2gpu;
+        BatchOptions selection;
+        constexpr auto pci = "pci:0000:2a:00.0";
+        assert(parse_devices_arg("cpu,pci:00000000:2A:00.0:tiny,gpu1", selection));
+        assert(selection.pci_device_tiers.at(pci) == "tiny" && selection.use_all_cpu_nodes);
+        GpuDeviceInfo first{}, other{};
+        first.id = 1; first.backend = "cuda"; first.physical_identity = pci; first.auto_dispatchable = true;
+        other.id = 0; other.backend = "cuda"; other.physical_identity = "pci:0000:01:00.0";
+        auto bound = selection;
+        bind_batch_pci_devices(bound, std::vector{other, first});
+        assert(bound.device_ids == std::vector<int>{1} && bound.per_device_tier.at(1) == "tiny");
+        std::swap(first.id, other.id);
+        assert(gpu_at_pci(pci, std::vector{first, other}) == 0);
+        auto rejected = [](auto run) { try { run(); return false; } catch (std::invalid_argument const&) { return true; } };
+        assert(rejected([&] { gpu_at_pci(pci, std::vector{other}); }));
+        auto alias = first; alias.id = 2; alias.backend = "opencl"; alias.auto_dispatchable = false;
+        assert(gpu_at_pci(pci, std::vector{alias, first}) == 0);
+        alias.backend = "cuda";
+        assert(rejected([&] { gpu_at_pci(pci, std::vector{first, alias}); }));
+        assert(parse_devices_arg("gpu0:plain,pci:0000:2a:00.0:tiny", selection));
+        assert(rejected([&] { bind_batch_pci_devices(selection, std::vector{first}); }));
+        assert(parse_devices_arg("cpu", selection) && selection.pci_device_tiers.empty());
+        assert(!parse_devices_arg("pci:0000:00:00.8", selection));
+        assert(!parse_devices_arg("pci:0000:00:20.0", selection));
+        assert(!parse_devices_arg("pci:0000:01:00.0:", selection));
+        assert(!parse_devices_arg("pci:01:00", selection));
+    }
     put(manifest, line("18 2 0 0 gplot-v2"));
     assert(cli({"batch", manifest.string(), "--config", (dir / "absent.toml").string()}) == 1);
     assert(cli({"batch", manifest.string(), "--config", dir.string()}) == 1);
@@ -1618,6 +1647,10 @@ int main(int argc, char** argv)
     group_args.emplace_back("--resume");
     assert(capture(group_args).first == 0 && last_entries == group_entries && keygen_calls == prior_derivations);
     auto gpu_resume = group_args;
+    auto pci_resume = gpu_resume;
+    pci_resume.insert(pci_resume.end(), {"--devices", "pci:0000:2a:00.0:tiny"});
+    assert(capture(pci_resume).first == 0 && last_group_options.device_pci == "pci:0000:2a:00.0" &&
+        last_group_options.tier == "tiny" && last_entries == group_entries);
     gpu_resume.insert(gpu_resume.end(), {"--devices", "gpu1"});
     assert(capture(gpu_resume).first == 0 && last_group_options.gpu_device_id() == 1 && last_entries == group_entries);
     auto group_progress = group_args;

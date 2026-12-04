@@ -675,6 +675,7 @@ uint64_t GpuProducer::device_resident_bytes() const
         (p->d_pair_b ? p->pair_b_bytes : 0) + (p->d_sort_scratch ? p->sort_scratch_bytes : 0) +
         (p->d_counter ? sizeof(uint64_t) : 0);
 }
+int GpuProducer::device_id() const { return impl_->options.device_id; }
 std::string const& GpuProducer::tier() const { return impl_->selected; }
 bool GpuProducer::profile_enabled() const { return impl_->profile; }
 

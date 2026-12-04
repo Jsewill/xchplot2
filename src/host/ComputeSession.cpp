@@ -403,15 +403,18 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
             std::set<std::string> physical;
             try
             {
-                for (auto const& gpu : list_gpu_devices())
+                auto const inventory = list_gpu_devices();
+                auto const selected = args.device_pci.empty() ? args.device : uint64_t(gpu_at_pci(args.device_pci, inventory));
+                for (auto const& gpu : inventory)
                 {
-                    if (args.device_set ? gpu.id != args.device : !gpu.auto_dispatchable) continue;
+                    if (args.device_set ? gpu.id != selected : !gpu.auto_dispatchable) continue;
                     if (!gpu.physical_identity.empty() && !physical.insert(gpu.physical_identity).second) continue;
                     args.automatic_devices.push_back({int(gpu.id), args.tier, {}});
                 }
             }
             catch (std::exception const& error)
             {
+                if (!args.device_pci.empty()) throw;
                 inventory_complete = false;
                 if (args.verbose) std::cerr << "[compute] Local GPU discovery: " << error.what() << '\n';
             }

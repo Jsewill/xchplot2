@@ -10,7 +10,7 @@
 
 #pragma once
 
-#include <array>
+#include "gpu/GpuPci.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -55,7 +55,7 @@ int default_gpu_device();
 // plotting queue. PCI functions also keep partitioned devices in one shared
 // physical resource; they are not evidence of isolated GPU capacity.
 std::string gpu_physical_identity(int device_id);
-std::string gpu_pci_identity(std::array<unsigned, 4> const& address);
+std::string gpu_display_label(int device_id);
 std::optional<bool> native_gpu_unified_memory(std::string_view backend, std::string const& pci);
 
 } // namespace pos2gpu

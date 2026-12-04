@@ -141,7 +141,8 @@ struct GroupOptions : GroupComputeOptions
     static constexpr uint64_t default_checkpoint_bytes = 256ull * 1024 * 1024;
     uint64_t checkpoint_bytes = default_checkpoint_bytes, device = 0;
     // Protected runs have already bound their reviewed physical GPU.
-    int gpu_device_id() const { return device_set || protected_resources ? int(device) : -1; }
+    std::string device_pci;
+    int gpu_device_id() const;
     std::string devices, local_device_backend;
     std::vector<GroupLocalDevice> local_devices;
     auto const& generation_devices() const { return local_devices.empty() ? automatic_devices : local_devices; }

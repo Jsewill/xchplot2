@@ -16,6 +16,7 @@
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
 #include "plot/Plotter.hpp"
 #include "gpu/SyclDeviceList.hpp"
+#include "gpu/DeviceIds.hpp"
 #include "gpu/AsyncErrorLog.hpp"
 #include "host/WorkerGpuProcess.hpp"
 #include "host/GpuCleanup.hpp"
@@ -1399,6 +1400,8 @@ struct WorkerService::Impl
         auto const sampled = current_capacity();
         value.capacity = sampled.capacity;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        if (gpu_enabled)
+            value.local_gpu = pos2gpu::device_label(config.device) + (gpu_identity.name.empty() ? "" : " " + gpu_identity.name);
         if (auto state = gpu_recovery.load(); state && !state->gpu_bytes) value.gpu_recovery = state->cause;
 #endif
         auto const memory = budget->active();

@@ -217,9 +217,9 @@ output for JSON. Redirected stderr and terminals
 with `TERM=dumb` use ordinary output. Use `--no-tui` to select it explicitly.
 Set `NO_COLOR` to a nonempty value for a monochrome dashboard.
 
-For grouped jobs, Operations divides the time since this invocation started
-by the number of newly published members. The rate includes time spent
-waiting between publications. Members already visible at a final output
+For grouped jobs, Operations shows seconds per newly published member from
+command start through the latest durable publication. The rate includes waits
+leading up to that publication. Members already visible at a final output
 name when the job opens are inherited. Work recovered from a private
 construction file counts when its output becomes visible. The recent rate
 and remaining-time estimates use observed publication intervals. For an open
@@ -230,9 +230,9 @@ and `seconds_per_new_durable_member`. Those publication times are null until
 new work reaches publication. Each construction summary also reports
 `elapsed_seconds` from command start to that report and
 `elapsed_seconds_per_new_durable_member`, which is null for an inherited-only
-run. The final text summary includes shutdown of the invocation's compute
-session. The construction reason and the RAM and scratch forecasts describe
-the last construction choice.
+run. The final text summary reports the rate through the last new publication.
+The construction reason and the RAM and scratch forecasts describe the last
+construction choice.
 
 Resources shows owner CPU and resident memory. On Linux it also samples
 physical disks and interfaces and reads GPU activity where the driver
@@ -445,8 +445,9 @@ run independently. Unsupported or unknown NVMe identities retain conservative
 whole-job serialization.
 
 Ordinary grouped plotting, filling and growth accept the same `--devices`
-selectors as batch plotting: `cpu`, `cpu0`, `gpu`, `gpu0`, `all`, and comma
-combinations such as `gpu0:tiny,cpu0`. Repeated selectors are deduplicated.
+selectors as batch plotting, including `cpu`, `cpu0`, `gpu`, `gpu0`, PCI
+addresses and `all`. Combine selectors with commas, as in `gpu0:tiny,cpu0`.
+Repeated selectors are deduplicated.
 Multiple selected devices and explicit CPU NUMA selectors share one local
 `--workers` and `--max-host-ram` budget. With shared compute enabled,
 enrolled workers can join or leave during the fill. A queued packed or
@@ -607,6 +608,18 @@ storage bandwidth or previously committed work. A range based on earlier fills
 describes observed variation at the displayed member count. If a predicted
 publication takes longer, Operations keeps the remaining members visible and
 waits for a fresh timing observation.
+
+To check a prediction, open **Plot activity**. Once the scheduler can price
+all remaining members, it keeps the first such forecast for that plan and worker
+roster. A completed fill compares its predicted duration with the time from that
+decision to the last new durable group. A fixed batch of named groups uses the
+same comparison when the full remaining batch is priced. The report shows how
+many members were left when the forecast was made. In `fill --json`,
+`schedule_comparison` contains both durations and their difference in seconds.
+When earlier fills supplied an initial estimate, `plan_comparison` compares
+that estimate separately, even if some stage timings are unknown. A positive
+difference means the job took longer than predicted. A partial schedule, a
+changed target or an interruption can leave the comparison unavailable.
 
 To execute a reviewed layout, save a plan without private plot keys:
 
@@ -3776,6 +3789,11 @@ can differ from a system monitor. To match identical cards on NVIDIA systems,
 compare the PCI addresses in `xchplot2 devices -v` with
 `nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv`.
 
+PCI selection also works with the worker’s `--device` option, for example
+`xchplot2 compute join --device pci:0000:01:00.0`. If several runtime devices
+share an address and there is no unique backend choice, use the index beside
+the intended device.
+
 An ordinary single-member `plot` without shared compute uses one GPU by default.
 Grouped plotting and `fill` can select eligible CPU and GPU resources
 automatically. CPU plotting uses xchplot2's native C++ member generator.
@@ -3793,7 +3811,8 @@ Combine selectors with commas:
 
 | Selector | Workers |
 |---|---|
-| `0` or `gpu0` | One GPU |
+| `0` or `gpu0` | One GPU by its current xchplot2 index |
+| `pci:0000:01:00.0` | The GPU at that PCI address on this machine. Copy its address from `xchplot2 devices -v`. |
 | `gpu` | Every GPU eligible for automatic plotting |
 | `cpu` | Every CPU NUMA node available to the process |
 | `cpu1` | One CPU NUMA node |
@@ -3802,6 +3821,7 @@ Combine selectors with commas:
 ```bash
 xchplot2 plot ... --devices gpu
 xchplot2 plot ... --devices 0,2,cpu
+xchplot2 plot ... --devices pci:0000:01:00.0:tiny,cpu
 xchplot2 plot ... --cpu
 xchplot2 plot ... --devices cpu --cpu-workers 2
 ```

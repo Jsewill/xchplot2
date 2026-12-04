@@ -1,5 +1,5 @@
 #pragma once
-#include "host/BatchPlotter.hpp"
+#include "host/BatchGpuSelection.hpp"
 #include "host/GroupGpu.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -60,6 +60,7 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
     // cpu_workers is deliberately NOT reset: it is a count, not a selection,
     // and an explicit --cpu-workers must survive a later --devices.
     opts.device_ids.clear();
+    opts.pci_device_tiers.clear();
     opts.use_all_devices = false;
     opts.per_device_tier.clear();
     opts.all_gpus_tier.clear();
@@ -77,7 +78,11 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
 
         std::string selector = tok;
         std::string tier_suffix;
-        if (size_t const colon = tok.find(':'); colon != std::string::npos) {
+        bool const pci = tok.starts_with("pci:");
+        auto const function = tok.find('.');
+        if (pci && function == tok.npos) return bad("expected pci:DOMAIN:BUS:DEVICE.FUNCTION");
+        auto const colon = tok.find(':', pci ? function + 1 : 0);
+        if (colon != tok.npos) {
             selector    = tok.substr(0, colon);
             tier_suffix = tok.substr(colon + 1);
             if (tier_suffix.empty())  return bad("empty tier after `:`");
@@ -116,7 +121,15 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
             return true;
         };
 
-        if (selector == "all") {
+        if (pci) {
+            auto const identity = pci_identity(std::string_view(selector).substr(4));
+            if (identity.empty()) return bad("invalid PCI address (example: pci:0000:01:00.0)");
+            auto& tier = opts.pci_device_tiers[identity];
+            if (!tier.empty() && !tier_suffix.empty() && tier != tier_suffix)
+                return bad("conflicting tiers for the same GPU; select one :tier per GPU");
+            if (!tier_suffix.empty()) tier = tier_suffix;
+            any_gpu_token = true;
+        } else if (selector == "all") {
             opts.use_all_devices  = true;
             opts.use_all_cpu_nodes = true;  // "all" means every GPU *and* every CPU node
             any_gpu_token = true;
@@ -143,7 +156,7 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
             long const v = std::strtol(selector.c_str(), &endp, 10);
             if (endp == selector.c_str() || endp != selector.c_str() + selector.size() || errno == ERANGE || v < 0 || v > 1023) {
                 return bad("unrecognised device token "
-                           "(expect all|gpu|cpu|gpu<n>|cpu<n>|<id>)");
+                           "(expect all|gpu|cpu|gpu<n>|cpu<n>|<id>|pci:DOMAIN:BUS:DEVICE.FUNCTION)");
             }
             if (!add_gpu(static_cast<int>(v))) return false;
         }

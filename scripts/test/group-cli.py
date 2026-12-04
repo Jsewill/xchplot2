@@ -428,6 +428,8 @@ def check_dashboard(binary, root):
     group, _, _, _, collection, _ = header(published)
     assert Path(grant["target"]).samefile(directory) and int(grant["ordinal"]) == 0, grant
     assert grant["group_id"] == group and int(grant["collection"]) == collection, grant
+    assert grant["construction"] in ("incremental", "staged", "merged", "external"), grant
+    assert 0 < int(grant["batch_limit"]) <= int(grant["members"]), grant
     assert b"\x1b" not in result.stdout + result.stderr
     assert metrics["new_durable_members"] == 2 and metrics["inherited_members"] == 0, metrics
     assert 0 < metrics["first_new_publication_seconds"] <= metrics["last_new_publication_seconds"]
@@ -440,7 +442,7 @@ def check_dashboard(binary, root):
     assert metrics["new_durable_members"] == 0 and metrics["inherited_members"] == 2, metrics
     assert metrics["elapsed_seconds"] > 0 and metrics["elapsed_seconds_per_new_durable_member"] is None
     assert all(metrics[name] is None for name in ("first_new_publication_seconds", "last_new_publication_seconds",
-                                                   "seconds_per_new_durable_member"))
+                                                   "seconds_per_new_durable_member", "plan_comparison", "schedule_comparison"))
 
     private = root / "dashboard private publication"
     private.mkdir()

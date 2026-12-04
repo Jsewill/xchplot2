@@ -29,36 +29,11 @@
 
 namespace pos2gpu {
 
-std::string gpu_pci_identity(std::array<unsigned, 4> const& fields)
-{
-    if (fields[0] > 65535 || fields[1] > 255 || fields[2] > 31 || fields[3] > 7) return {};
-    std::ostringstream out;
-    out << "pci:" << std::hex << std::setfill('0') << std::setw(4) << fields[0] << ':'
-        << std::setw(2) << fields[1] << ':' << std::setw(2) << fields[2] << '.' << fields[3];
-    return out.str();
-}
-
 #ifdef XCHPLOT2_WINDOWS_HIP_BUDGET
 bool windows_hip_luid(HMODULE runtime, int ordinal, std::array<uint8_t, 8>& raw, unsigned& mask);
 #endif
 
 namespace {
-std::string pci_identity(std::string_view address)
-{
-    // CUDA and HIP use domain:bus:device.function. Normalize optional wider
-    // domain padding and reject incomplete/overflowed responses.
-    std::array<unsigned, 4> fields{};
-    for (size_t i = 0; i < fields.size(); ++i) {
-        auto const separator = i < 2 ? ':' : '.';
-        auto const end = i == 3 ? address.size() : address.find(separator);
-        if (end == address.npos || !end) return {};
-        auto const result = std::from_chars(address.data(), address.data() + end, fields[i], 16);
-        if (result.ec != std::errc{} || result.ptr != address.data() + end) return {};
-        address.remove_prefix(end + (i != 3));
-    }
-    return address.empty() ? gpu_pci_identity(fields) : std::string{};
-}
-
 #if __has_include(<CL/cl.h>)
 OpenClMemory opencl_device(sycl::device const& d)
 {
@@ -239,6 +214,17 @@ bool sycl_backend::opencl_memory_probe([[maybe_unused]] sycl::device const& devi
 #else
     return false;
 #endif
+}
+
+std::string gpu_display_label(int device_id)
+{
+    auto label = "gpu" + std::to_string(device_id);
+    try {
+        auto const devices = sycl_backend::usable_gpu_devices();
+        if (device_id >= 0 && size_t(device_id) < devices.size())
+            label += " " + devices[size_t(device_id)].get_info<sycl::info::device::name>();
+    } catch (sycl::exception const&) {} // A display query cannot revoke an admitted GPU.
+    return label;
 }
 
 std::string gpu_physical_identity(int device_id)
