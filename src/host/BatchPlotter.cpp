@@ -3172,11 +3172,11 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
                       BatchOptions const& opts)
 {
     if (entries.empty()) return BatchResult{};
-    if (opts.tui) {
+    if (group_grow::DashboardTerminal::available(opts.tui)) {
         auto screen = opts.dashboard ? opts.dashboard : std::make_shared<group_grow::DashboardTerminal>(false,
-                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance));
+                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance), opts.tui);
         auto& terminal = *screen;
-        auto run_opts=opts; run_opts.tui=false; run_opts.progress=true;
+        auto run_opts=opts; run_opts.tui=group_grow::DashboardStart::off; run_opts.progress=true;
         if (!terminal.can_display()) return run_batch(entries,run_opts);
         std::mutex mutex;
         group_grow::DashboardFrame frame; frame.title="local plotting";

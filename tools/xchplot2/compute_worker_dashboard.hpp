@@ -9,8 +9,9 @@ namespace pos2gpu
 struct WorkerDashboard
 {
     using Frame = group_grow::DashboardFrame;
-    explicit WorkerDashboard(group_grow::DashboardAppearanceOptions const& appearance, bool observer = false) :
-        terminal(false, group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(appearance)),
+    explicit WorkerDashboard(group_grow::DashboardAppearanceOptions const& appearance, bool observer = false,
+        group_grow::DashboardStart start = group_grow::DashboardStart::open) :
+        terminal(false, group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(appearance), start),
         observing(observer) {}
     group_grow::DashboardTerminal terminal;
     bool observing;
@@ -61,12 +62,6 @@ struct WorkerDashboard
     void draw(group_grow::pool::PoolIdentity const* member, group_grow::WorkerStatus const& status, bool lost,
               std::optional<group_grow::WorkerProgress> const& previous)
     {
-        Frame frame;
-        frame.role = Frame::Role::worker;
-        auto const& host = status.hardware.host;
-        frame.title = host.empty() ? "Worker" : "Worker  " + host;
-        frame.summary = member ? "Pool " + member->pool_id.substr(0, 12) : "Direct TLS";
-        if (observing) frame.summary += "   Totals since worker start";
         auto const brokers = count(status.healthy_brokers, "broker");
         std::string const connection = status.healthy_brokers ? "Registered" : status.registration_conflict ? "Registration conflict" :
             lost ? "Reconnecting" : "Waiting for broker";
@@ -79,6 +74,19 @@ struct WorkerDashboard
         }
         auto const current = status.progress.value_or(group_grow::WorkerProgress{});
         if (status.progress && previous) deliveries(*previous, current);
+        if (gpu_recovery != status.gpu_recovery)
+        {
+            gpu_recovery = status.gpu_recovery;
+            if (gpu_recovery.empty()) event("GPU available", "GPU generation recovered");
+            else event("GPU recovering", gpu_recovery);
+        }
+        if (!terminal.active()) return;
+        Frame frame;
+        frame.role = Frame::Role::worker;
+        auto const& host = status.hardware.host;
+        frame.title = host.empty() ? "Worker" : "Worker  " + host;
+        frame.summary = member ? "Pool " + member->pool_id.substr(0, 12) : "Direct TLS";
+        if (observing) frame.summary += "   Totals since worker start";
         auto const active_members = current.active_members(), active_chunks = current.active_chunks();
         bool const working = active_members || active_chunks || status.accepted_tasks;
         frame.state = working ? "Working" : !status.healthy_brokers ? connection :
@@ -111,12 +119,6 @@ struct WorkerDashboard
         resources.rows[1] = {"CPU offer", count(status.capacity.cpu_threads, "thread")};
         resources.rows[2] = {"Host RAM offer", group_grow::dashboard_bytes(status.capacity.host_bytes)};
         resources.rows[3] = {"GPU offer", status.capacity.gpu_bytes ? group_grow::dashboard_bytes(status.capacity.gpu_bytes) + " VRAM" : "None"};
-        if (gpu_recovery != status.gpu_recovery)
-        {
-            gpu_recovery = status.gpu_recovery;
-            if (gpu_recovery.empty()) event("GPU available", "GPU generation recovered");
-            else event("GPU recovering", gpu_recovery);
-        }
         frame.add(Frame::stages, "In flight", frame.metrics[0].detail);
         frame.add(Frame::stages, observing ? "Worker accepted" : "Accepted this session",
             status.progress ? work(current.accepted_members, current.accepted_chunks) : "Unreported");

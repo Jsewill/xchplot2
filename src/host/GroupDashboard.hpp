@@ -1388,16 +1388,27 @@ class DashboardTerminal
         screen_ = true;
         last_lines_ = std::move(lines);
     }
-    bool foreground_input() const
+    static bool foreground_input()
     {
 #ifdef _WIN32
         DWORD mode;
-        return console_input_ == ::GetStdHandle(STD_INPUT_HANDLE) && ::GetConsoleMode(console_input_, &mode) &&
-               output_ == ::GetStdHandle(STD_ERROR_HANDLE) && ::GetConsoleMode(output_, &mode);
+        return ::GetConsoleMode(::GetStdHandle(STD_INPUT_HANDLE), &mode) &&
+               ::GetConsoleMode(::GetStdHandle(STD_ERROR_HANDLE), &mode);
 #else
         struct stat input{}, output{};
         return ::tcgetpgrp(STDIN_FILENO) == ::getpgrp() && !::fstat(STDIN_FILENO, &input) &&
                !::fstat(STDERR_FILENO, &output) && S_ISCHR(output.st_mode) && input.st_rdev == output.st_rdev;
+#endif
+    }
+    static bool shared_stdout()
+    {
+#ifdef _WIN32
+        DWORD mode;
+        return ::GetConsoleMode(::GetStdHandle(STD_OUTPUT_HANDLE), &mode);
+#else
+        struct stat dst{}, out{};
+        return ::isatty(STDOUT_FILENO) && !::fstat(STDERR_FILENO, &dst) &&
+               !::fstat(STDOUT_FILENO, &out) && dst.st_rdev == out.st_rdev;
 #endif
     }
 #if defined(SIGUSR1) && !defined(_WIN32)
@@ -1422,8 +1433,7 @@ class DashboardTerminal
     {
 #ifdef _WIN32
         if (!::_isatty(::_fileno(stderr))) return;
-        DWORD stdout_mode = 0;
-        stdout_on_screen_ = ::GetConsoleMode(::GetStdHandle(STD_OUTPUT_HANDLE), &stdout_mode) != 0;
+        stdout_on_screen_ = shared_stdout();
         if (json_output_ && stdout_on_screen_) return;
         output_ = ::GetStdHandle(STD_ERROR_HANDLE);
         enabled_ = ::GetConsoleMode(output_, &old_mode_) &&
@@ -1434,9 +1444,7 @@ class DashboardTerminal
                      (standalone_picker_ ? ENABLE_PROCESSED_INPUT : 0)));
 #else
         if (!::isatty(STDERR_FILENO)) return;
-        struct stat dst{}, out{};
-        if (::fstat(STDERR_FILENO, &dst)) return;
-        stdout_on_screen_ = ::isatty(STDOUT_FILENO) && !::fstat(STDOUT_FILENO, &out) && dst.st_rdev == out.st_rdev;
+        stdout_on_screen_ = shared_stdout();
         if (json_output_ && stdout_on_screen_) return;
         enabled_ = true;
         if (foreground_input() && !::tcgetattr(STDIN_FILENO, &old_input_))
@@ -1551,10 +1559,16 @@ class DashboardTerminal
         auto const* term = std::getenv("TERM");
         return term && std::string_view(term) == "dumb";
     }
-    explicit DashboardTerminal(bool json, PoolPicker mode = PoolPicker::Dashboard, DashboardAppearance appearance = {}) :
+    static bool available(DashboardStart start, bool json = false)
+    {
+        return start == DashboardStart::open || (start == DashboardStart::on_request &&
+            !plain_terminal() && foreground_input() && !(json && shared_stdout()));
+    }
+    explicit DashboardTerminal(bool json, PoolPicker mode = PoolPicker::Dashboard, DashboardAppearance appearance = {},
+        DashboardStart start = DashboardStart::open) :
         json_output_(json), appearance_(appearance), pool_picker_(mode), browsing_pools_(mode != PoolPicker::Dashboard), standalone_picker_(browsing_pools_)
     {
-        if (plain_terminal()) return;
+        if (plain_terminal() || !available(start, json)) return;
         auto const no_color = std::getenv("NO_COLOR");
         auto const env = [](char const* name) -> std::string_view {
             auto value = std::getenv(name); return value ? value : "";
@@ -1565,7 +1579,22 @@ class DashboardTerminal
                  term == "xterm-kitty" || term == "xterm-ghostty" || !env("WT_SESSION").empty())
             colors_ = ColorDepth::rgb;
         else if (term.find("256color") != term.npos) colors_ = ColorDepth::indexed;
-        claim_terminal();
+        if (start == DashboardStart::on_request)
+        {
+            // Keep ordinary output and the terminal's original input mode until requested.
+            dismissed_ = true;
+#ifdef _WIN32
+            console_input_ = ::GetStdHandle(STD_INPUT_HANDLE);
+            output_ = ::GetStdHandle(STD_ERROR_HANDLE);
+#endif
+            std::cerr << "Press Enter on an empty line to open the dashboard.";
+#if defined(SIGUSR1) && !defined(_WIN32)
+            signal_at_detach_ = reopen_signals_.load(std::memory_order_relaxed);
+            if (listen_for_reopen()) std::cerr << " To open it here from another terminal, run kill -USR1 " << ::getpid();
+#endif
+            std::cerr << '\n' << std::flush;
+        }
+        else claim_terminal();
     }
     ~DashboardTerminal() { stop(); }
     bool active()
@@ -1696,6 +1725,9 @@ class DashboardTerminal
     bool read_keys(bool running_job)
     {
         std::lock_guard lock(mutex_);
+#ifdef _WIN32
+        if (console_input_ != ::GetStdHandle(STD_INPUT_HANDLE) || output_ != ::GetStdHandle(STD_ERROR_HANDLE)) return false;
+#endif
         if (!input_ && !(running_job && dismissed_ && foreground_input())) return false;
 #if defined(SIGUSR1) && !defined(_WIN32)
         bool const signal_ready = running_job && listen_for_reopen();

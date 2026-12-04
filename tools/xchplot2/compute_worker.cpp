@@ -23,6 +23,7 @@ namespace
 namespace pool = group_grow::pool;
 namespace fs = std::filesystem;
 using pos2gpu::ComputeOutputOptions;
+using group_grow::DashboardStart;
 using pos2gpu::WorkerDashboard;
 using Settings = std::vector<std::pair<std::string, std::string>>;
 void require(bool value, std::string const& message) { if (!value) throw std::invalid_argument(message); }
@@ -58,11 +59,13 @@ void help(std::string_view command, bool all)
         return;
     }
     std::cout << "Usage: xchplot2 compute join [INVITATION] [OPTIONS]\n"
-        "Lend this machine to one pool. Start with compute join --tui to choose a pool and watch the worker.\n"
-        "  Press q to hide the dashboard and keep lending. Press Enter in the same terminal to reopen it. Ctrl-C stops lending.\n"
+        "With no arguments, lend to the saved worker pool or discover a pool on the LAN.\n"
+        "If several pools are available, choose one in the terminal or supply --pool ID.\n"
+        "Lending runs in the foreground. Ctrl-C stops it after accepted work finishes.\n"
         "  --background            lend now and at login through this user's worker service\n"
         "  --pool ID               select a pool by ID or unique prefix\n"
-        "  --tui                   choose a pool interactively; foreground workers open Operations\n" << group_grow::dashboard_appearance_help <<
+        "  --tui                   choose a pool interactively and open the foreground worker dashboard\n"
+        "                          Press Enter during ordinary lending to open the dashboard, or q to hide it.\n" << group_grow::dashboard_appearance_help <<
         "  --invitation FILE       enroll using this private invitation (also accepted positionally)\n"
         "  --join-policy MODE      enrollment minimum: open (default), approve, code or invite\n"
         "  --name NAME             this machine's display name on first enrollment\n"
@@ -276,7 +279,7 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr,
     std::function<void()> const& ready = {}, WorkerDashboard* dashboard = nullptr, std::string_view program = "xchplot2")
 {
-    if (dashboard && !dashboard->terminal.interactive()) dashboard = nullptr;
+    if (dashboard && (!dashboard->terminal.can_display() || (dashboard->terminal.active() && !dashboard->terminal.interactive()))) dashboard = nullptr;
     auto& config = options.config;
     bool const discover = bool(config.discover_brokers);
     std::shared_ptr<pool::ComputeDiscovery> discovery;
@@ -453,7 +456,8 @@ struct JoinOptions
     fs::path directory = pool::pool_directory(), invitation;
     std::string selector, name;
     std::string_view program = "xchplot2";
-    bool background = false, tui = false;
+    bool background = false;
+    DashboardStart tui = DashboardStart::on_request;
     group_grow::DashboardAppearanceOptions appearance;
     Settings settings, advanced;
     std::vector<std::string> brokers;
@@ -598,12 +602,12 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         for (auto const& broker : options.brokers) direct.parse("--broker", broker);
         prepare_worker(direct);
         std::optional<WorkerDashboard> dashboard;
-        if (options.tui && !options.output.quiet) dashboard.emplace(options.appearance);
+        if (!options.output.quiet && group_grow::DashboardTerminal::available(options.tui)) dashboard.emplace(options.appearance, false, options.tui);
         return offer_worker(std::move(direct), options.output, nullptr, nullptr, {}, dashboard ? &*dashboard : nullptr, options.program);
     }
     bool const broker_changed = !options.brokers.empty();
     auto const route = broker_changed && options.brokers.front() != "auto" ? options.brokers.front() : "";
-    bool const pick_pool = options.tui && options.invitation.empty() && route.empty();
+    bool const pick_pool = options.tui == DashboardStart::open && options.invitation.empty() && route.empty();
     for (size_t i = 0; i < options.brokers.size(); ++i)
     {
         if (options.brokers[i] == "auto") require(options.brokers.size() == 1, "--broker auto cannot be combined with direct routes");
@@ -745,7 +749,7 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         }
         if (!departed) command.reset();
         std::optional<WorkerDashboard> dashboard;
-        if (options.tui && !options.output.quiet) dashboard.emplace(options.appearance);
+        if (!options.output.quiet && group_grow::DashboardTerminal::available(options.tui)) dashboard.emplace(options.appearance, false, options.tui);
         for (;;)
         {
             if (!options.output.quiet) std::cout << "Lending to pool " << member.pool_id << " until Ctrl-C or compute leave.\n" << std::flush;
@@ -800,7 +804,7 @@ int pos2gpu::run_compute_worker(int argc, char** argv, std::string_view program)
         if (command == "join")
         {
             if (key == "--background" || key == "--no-background") { options.background = key == "--background"; continue; }
-            if (key == "--tui" || key == "--no-tui") { options.tui = key == "--tui"; continue; }
+            if (key == "--tui" || key == "--no-tui") { options.tui = key == "--tui" ? DashboardStart::open : DashboardStart::off; continue; }
             if (key == "--no-discovery") { options.settings.emplace_back("--discovery", "off"); continue; }
             if (!key.starts_with('-'))
             {

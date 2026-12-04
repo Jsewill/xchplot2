@@ -1174,11 +1174,12 @@ int main(int argc, char** argv)
 #ifdef XCHPLOT2_GROUP_COMMANDS
     auto const [fill_help_code, fill_help] = capture({"fill", "--config", config.string(), "--help"});
     assert(fill_help_code == 0 && fill_help.find("fill [OPTIONS] -F PLAN") != std::string::npos);
-    assert(fill_help.find("-F, --from-plan") != std::string::npos && fill_help.find("-r --manifest FILE") != std::string::npos);
+    assert(fill_help.find("-F, --from-plan") != std::string::npos && fill_help.find("[-r] --manifest FILE") != std::string::npos);
     assert(fill_help.find("fill farm.plan") != std::string::npos && fill_help.find("destination directory") != std::string::npos);
     assert(fill_help.find("--discover-drives") != std::string::npos && fill_help.find("--leave-free") != std::string::npos);
     auto const [fill_all_code, fill_all] = capture({"fill", "--config", config.string(), "--help-all"});
     assert(fill_all_code == 0 && fill_all.find("--paths-from") != std::string::npos && fill_all.size() > fill_help.size());
+    assert(fill_help.find("Enter on an empty line") != std::string::npos && fill_all.find("Enter on an empty line") != std::string::npos);
     assert(fill_help.find("--collection") != std::string::npos && fill_all.find("--collection") != std::string::npos);
     assert(fill_help.find("--replot-delete-ahead auto|off|SIZE") != std::string::npos &&
         fill_all.find("--replot-delete-ahead auto|off|SIZE") != std::string::npos);
@@ -1640,7 +1641,8 @@ int main(int argc, char** argv)
     using group_grow::DashboardLayout;
     using group_grow::DashboardTheme;
     assert((last_options.appearance.apply() == DashboardAppearance{DashboardLayout::explorer, DashboardTheme::amber}));
-    assert(last_group_options.appearance.apply() == last_options.appearance.apply() && !last_options.tui && !last_group_options.tui);
+    assert(last_group_options.appearance.apply() == last_options.appearance.apply() &&
+        last_options.tui != group_grow::DashboardStart::open && last_group_options.tui == last_options.tui);
     auto styled_plot = group_progress;
     styled_plot.insert(styled_plot.end(), {"--tui-layout", "instrument", "--tui-theme", "terminal"});
     assert(capture(styled_plot).first == 0);

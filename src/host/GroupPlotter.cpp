@@ -1005,7 +1005,7 @@ uint64_t space_above_reserve(fs::path const& directory, uint64_t available, uint
         message += " Free space on this filesystem or select a destination on another drive.";
         if (headroom) message += " Reduce --leave-free only if that space can be used for plots.";
         if (new_farm) message += " To replace existing PoS1 plots, first preview your configured farm with "
-            "xchplot2 plan --replot --chia-root DIR --chia-executable FILE.";
+            "xchplot2 plan --replot.";
         throw std::runtime_error(message);
     }
     return available - reserved;
@@ -9734,8 +9734,8 @@ std::optional<group_grow::ExternalEngine::PublishedTarget> retired_farming_publi
                 require(group_grow::farming_directory_identity(path) == directory.directory_identity,
                     "published migration alias lost its reviewed destination root");
                 auto const info = group_grow::farm::inventory_detail::stat(object.parent);
-                auto& owner = parent.emplace(); owner.file = {uint64_t(info.st_dev), uint64_t(info.st_ino)};
-                (void)file_io::capture_durable_identity(object.parent.fd, &owner.identity);
+                parent = group_grow::ExternalEngine::PublicationParent{{uint64_t(info.st_dev), uint64_t(info.st_ino)}, {}};
+                (void)file_io::capture_durable_identity(object.parent.fd, &parent->identity);
             }
             if (metadata) metadata->check();
             require(stream_state::stamp(published) == object_stamp, "the located migration publication changed while opening its parent");
@@ -12596,6 +12596,12 @@ group_grow::farm::FarmAdapterTable replot_adapter_table(Arguments const& args)
     auto file = replot_text_file(args.farming_profile_path);
     return group_grow::farm::read_farm_adapters(file, replot_inventory_limits(args));
 }
+std::string missing_replot_reader(Arguments const& args)
+{
+    std::string message = args.farm_adapter == "chia" ? group_grow::profile_detail::chia_executable_not_found :
+        "Set --chia-executable FILE to the installed " + args.farm_adapter + " reader";
+    return message + ", or use --harvester FILE with farm_adapters routes.";
+}
 uint64_t replot_adapter_memory(group_grow::farm::FarmAdapterTable const& table)
 {
     uint64_t bytes = sum(sizeof(table), table.target_route.capacity() + 1);
@@ -12770,8 +12776,8 @@ group_grow::farm::FarmAdapterTable replot_setup_adapters(Arguments const& args,
 {
     if (!adapters.routes.empty() || args.chia_executable.empty()) return adapters;
     auto options = replot_adapter(args);
-    require(options.root.is_absolute() && options.executable.is_absolute(),
-        "reusable local reader selection requires explicit absolute --chia-root and --chia-executable paths");
+    require(options.root.is_absolute(), "Could not locate the Chia configuration root. Set --chia-root DIR.");
+    require(options.executable.is_absolute(), "Could not resolve the reader executable. Set --chia-executable FILE to its installed path.");
     group_grow::farm::FarmAdapterRoute route; route.id = options.harvester; route.options = std::move(options);
     for (auto const& root : inventory.roots) route.source_roots.push_back(root.path);
     adapters.target_route = route.id; adapters.routes.push_back(std::move(route)); return adapters;
@@ -13193,7 +13199,7 @@ group_grow::farm::FarmInventory prepare_replot_setup(Arguments const& args)
         "declared", "command-line-and-documented-defaults", "Software selections and allocation limits; no measured spare capacity, worst-case service cost or full-proof bound is inferred."});
     if (!reader_error.empty()) preparation.missing.push_back({"local-reader", "farm_adapters", "Refresh the selected reader/configuration observation: " + reader_error});
     if (adapters.routes.empty() && args.chia_executable.empty()) preparation.missing.push_back({"local-reader", "farm_adapters",
-        "Select the installed target/source reader with explicit --chia-root and --chia-executable, or --harvester LOCAL_PROFILE containing farm_adapters."});
+        missing_replot_reader(args)});
     if (!inventory.network.available) preparation.missing.push_back({"network", "inventory.network",
         "Refresh inventory with the selected installed reader to observe the actual network and replacement plot parameters."});
     if (!inventory.complete) preparation.missing.push_back({"inventory", "inventory.complete", "Repeat inventory until the complete active farm scope is observed before saving an executable migration review."});
@@ -14060,7 +14066,9 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
         observe_harvester_inventory(result.inventory, replot_adapter(args));
         result.inventory.network = observe_network_projection(replot_adapter(args), &result.inventory);
     }
-    require(result.inventory.network.available, "replot review requires a genuine network projection; select --chia-root and --chia-executable");
+    if (!result.inventory.network.available && adapters.routes.empty() && args.chia_executable.empty())
+        throw std::runtime_error(missing_replot_reader(args));
+    require(result.inventory.network.available, "replot could not read the network parameters from the selected reader. Check its configuration and full node RPC.");
     if (supplied_resources) result.resources = std::move(*supplied_resources);
     else
     {
@@ -24746,6 +24754,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         (args.farming_profile_set && !args.farming_profile_path.empty() && !replot_adapter_table(args).routes.empty());
     auto local_bindings = load_replot_local_bindings(inputs, args.max_ram - inputs.memory_bytes, explicit_connections);
     if (local_bindings && local_bindings->usable) apply_replot_local_bindings(args, local_bindings->bindings, inputs.policy_digest);
+    if (!args.chia_executable.empty() && args.chia_root.empty()) args.chia_root = profile_detail::chia_root({});
     if (local_bindings) inputs.preparation_binding = ReplotMetadataFile{local_bindings->path, local_bindings->stamp};
     std::optional<stream_state::Stamp> local_profile_stamp;
     if (!args.farming_profile_path.empty()) local_profile_stamp = stream_state::stamp(args.farming_profile_path);
@@ -24847,7 +24856,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     auto routes = replot_adapter_table(args);
     auto target_options = routes.routes.empty() ? replot_adapter(args) : resolve_target(routes, inventory.network.target_route);
     require(inventory.network.target_route.empty() || !routes.routes.empty(), "saved migration requires an explicit local farm_adapters profile");
-    require(target_options.root.is_absolute() && target_options.executable.is_absolute(), "migration requires an explicit installed target reader and configuration");
+    require(target_options.root.is_absolute() && target_options.executable.is_absolute(),
+        "This saved migration needs its original local reader. Use --chia-executable FILE to select it, or --harvester FILE to load the reviewed reader settings. If Chia uses another data directory, set --chia-root DIR.");
     std::vector<HarvesterAdapterOptions const*> source_bindings(inventory.roots.size(), nullptr), source_routes;
     for (auto const& plot : inventory.plots) if (!replot_nonplot(plot))
     {
@@ -29110,9 +29120,9 @@ void discover_farm_destinations(Arguments& args, std::map<fs::path, std::string>
     };
     if (!args.target.empty()) add(args.target);
     for (auto const& path : args.destinations) add(path);
+    std::map<fs::path, bool> configs;
     if (configured)
     {
-        std::map<fs::path, bool> configs;
         auto config = [&](fs::path path, bool required)
         {
             if (fs::is_directory(path)) path /= "config/config.yaml";
@@ -29158,17 +29168,27 @@ void discover_farm_destinations(Arguments& args, std::map<fs::path, std::string>
         args.destination_temp_set = true; // An explicitly empty selection must survive saved-policy restoration.
     if (roots.empty() && !(args.inventory && !args.inventory_roots.empty()))
     {
+        std::string const preview = args.replot ? "xchplot2 plan --replot --no-discover-farm DIR" : "xchplot2 plan --directory-only DIR";
         if (!configured && args.excluded_destinations.empty() && !args.mounts_under.empty())
         {
             std::vector<std::string> inspect{"xchplot2", "plan", "--verbose"};
+            if (args.replot) inspect.insert(inspect.end(), {"--replot", "--no-discover-farm"});
             for (auto const& scope : args.mounts_under)
                 inspect.insert(inspect.end(), {"--discover-drives", file_io::path_text(scope)});
             throw std::runtime_error("no eligible drives found. Check that the intended drives are mounted. "
                 "To inspect the selection, run " + farming_next_command(inspect) +
-                ". To preview a specific plot directory, use xchplot2 plan --directory-only DIR");
+                ". To preview a specific plot directory, use " + preview);
         }
-        std::string message = "no eligible farm directories. Check --exclude-destination and the plot paths in "
-            "your selected farm configuration, or use xchplot2 plan --directory-only DIR with an existing plot directory";
+        std::string message = "no eligible farm directories. ";
+        if (args.replot)
+        {
+            if (configs.size() == 1) message += "Check the harvester plot directories in " + file_io::path_text(configs.begin()->first) + ". ";
+            else if (!configs.empty()) message += "Check the plot directories in the selected farm configurations. ";
+            if (!args.excluded_destinations.empty()) message += "Check --exclude-destination. ";
+            message += "If your Chia data is elsewhere, set --chia-root DIR. To preview a specific plot directory, use " + preview;
+        }
+        else message += "Check --exclude-destination and the plot paths in your selected farm configuration, or use " + preview +
+            " with an existing plot directory";
         for (auto const& [path, reason] : args.skipped_destinations)
             message += "\n  " + file_io::path_text(path) + ": " + reason;
         throw std::runtime_error(message);
@@ -29327,6 +29347,15 @@ int run(Arguments const& supplied)
     if (args.inventory) return print_farm_inventory(args);
     if (args.replot)
     {
+        // Fresh reviews may select the installed Chia CLI. Saved reviews and
+        // resumed directories restore the reader accepted for that job.
+        if (replot_adapter_table(args).routes.empty())
+        {
+            if (args.chia_executable.empty() && args.farm_adapter == "chia")
+                args.chia_executable = group_grow::profile_detail::find_chia_executable();
+            if (!args.chia_executable.empty() && args.chia_root.empty())
+                args.chia_root = group_grow::profile_detail::chia_root({});
+        }
         if (!args.save_profile.empty()) return print_replot_setup(args);
         std::function<void(ReplotInputs&)> prepare;
 #if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
@@ -29462,11 +29491,11 @@ int pos2gpu::run_group(GroupOptions const& options)
 #endif
     auto args = options;
     if (!args.plan_only && !args.replot_status) args.dashboard_job = std::make_shared<group_grow::DashboardJob>(args.command_started);
-    if (args.tui)
+    if (group_grow::DashboardTerminal::available(args.tui, args.json))
     {
         args.dashboard = std::make_shared<group_grow::DashboardTerminal>(args.json,
-                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(args.appearance));
-        if (!args.dashboard->active() || ((args.plan_only || args.replot_status) && !args.dashboard->interactive())) args.dashboard.reset();
+                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(args.appearance), args.tui);
+        if (!args.dashboard->can_display() || ((args.plan_only || args.replot_status) && !args.dashboard->interactive())) args.dashboard.reset();
         else if (args.replot_status && args.dashboard->interactive()) args.status_watch = true;
     }
     if (!args.max_ram && !args.max_ram_set) args.max_ram = group_grow::profile_detail::available_memory();
@@ -29620,10 +29649,10 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
     BatchResult result;
     if (entries.empty()) return result;
     args.dashboard_job = std::make_shared<group_grow::DashboardJob>(args.command_started);
-    if (args.tui)
+    if (group_grow::DashboardTerminal::available(args.tui, args.json))
     {
         args.dashboard = options.dashboard ? options.dashboard : std::make_shared<group_grow::DashboardTerminal>(args.json,
-                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(args.appearance));
+                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(args.appearance), args.tui);
         if (!args.dashboard->can_display()) args.dashboard.reset();
     }
     if (!args.max_ram && !args.max_ram_set) args.max_ram = group_grow::profile_detail::available_memory();

@@ -1231,12 +1231,17 @@ def check(binary, root, service_manager=False):
                 master, terminal = open_terminal()
                 initial = termios.tcgetattr(terminal)
                 with (root / ("worker-operations-" + mode + ".log")).open("w+b") as output:
-                    worker = subprocess.Popen(command(lender, "join", *routes, "--tui", "--pool", pool_id, *listener,
+                    display = [] if mode == "direct" else ["--tui"]
+                    worker = subprocess.Popen(command(lender, "join", *routes, *display, "--pool", pool_id, *listener,
                         "--offer-cpus", 1, "--offer-ram", "512M", "--offer-backend", "cpu", "--discovery", "off"),
                         stdin=subprocess.DEVNULL if mode == "no-keyboard" else terminal, stderr=terminal,
                         stdout=output if mode == "direct" else terminal, env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
                         preexec_fn=None if mode == "no-keyboard" else foreground)
                     try:
+                        if mode == "direct":
+                            notice = screen(master, f"kill -USR1 {worker.pid}".encode())
+                            assert b"\x1b[?1049h" not in notice and termios.tcgetattr(terminal) == initial
+                            os.kill(worker.pid, signal.SIGUSR1)
                         if mode in ("no-keyboard", "quiet"):
                             assert until(lambda: observe_worker(run, lender, endpoint, ready="healthy_brokers"))["pool_id"] == pool_id
                             if mode == "quiet":

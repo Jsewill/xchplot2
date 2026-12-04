@@ -11,6 +11,18 @@ constexpr std::string_view replot_delete_ahead_help =
     "                           off keeps each old plot until its replacement is ready\n"
     "                           SIZE caps the allocated bytes awaiting ready replacements across all drives (e.g. 200G)\n"
     "                           Deleting an old plot is irreversible.\n";
+constexpr std::string_view dashboard_start_help =
+    "  --tui / --no-tui          open the dashboard immediately or keep ordinary output\n"
+    "                            By default, press Enter on an empty line during a foreground fill or grow to open it\n"
+    "                            During a fill, b finds pools and q hides the dashboard\n";
+constexpr std::string_view chia_path_help =
+    "  --chia-root DIR           Chia data root (default CHIA_ROOT, then ~/.chia/mainnet)\n"
+    "  --chia-executable FILE    override the reader path (a new Chia replot searches PATH, then install locations)\n";
+constexpr std::string_view fill_key_help =
+    "  -f, --farmer-pk HEX       farmer public key, required for a new fill\n"
+    "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address\n"
+    "  --pool-ph HEX             pool contract puzzle hash\n"
+    "  -p, --pool-pk HEX         OG pool public key\n";
 void require(bool condition, std::string const& message)
 { if (!condition) throw std::invalid_argument(message); }
 pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<std::string> tokens,
@@ -41,10 +53,11 @@ void command_usage(std::string_view command)
     }
     if (command == "fill")
         std::cout << "Usage: xchplot2 fill [OPTIONS] DIR...\n"
+            "       xchplot2 fill [OPTIONS] (--discover-drives ROOT | --discover-farm)\n"
             "       xchplot2 fill [OPTIONS] PLAN\n"
             "       xchplot2 fill [OPTIONS] -F PLAN\n"
             "       xchplot2 fill [OPTIONS] -r [DIR...]\n"
-            "       xchplot2 fill [OPTIONS] -r --manifest FILE\n"
+            "       xchplot2 fill [OPTIONS] [-r] --manifest FILE\n"
             "       xchplot2 fill [OPTIONS] --extend DIR...\n"
             "       xchplot2 fill [OPTIONS] --relocate OLD NEW\n"
             "       xchplot2 fill [OPTIONS] (--paths-from FILE | --paths0-from FILE)\n"
@@ -65,11 +78,11 @@ void command_help_all(std::string_view command)
     if (command == "grow")
         std::cout << "Add members to an existing ordinary v2 group, recovering interrupted construction first.\n";
     else if (command == "plan")
-        std::cout << "Preview a farming layout; without directories, suggest mounted storage.\n"
+        std::cout << "Preview a farming layout without plotting keys. With no arguments, plan lists candidate volumes.\n"
             "Writes only requested --save-plan or --save-profile files; no plotting services are started.\n";
     else
-        std::cout << "Plan and populate destination directories. --plan-only is the same preview as plan.\n"
-            "Resume through any destination in the job, --manifest FILE, or the current destination directory.\n";
+        std::cout << "A new fill needs -f and exactly one of -c, --pool-ph or -p. Use --plan-only for an optional preview.\n"
+            "A saved job restores its keys. Use fill DIR, fill --manifest FILE, or fill -r from a destination directory.\n";
     if (command == "plan") std::cout <<
         "  --alternative NAMES      review assessed resource changes, or capacity alone\n"
         "  --upgrade-job            review additional space for a stopped job's recovery records\n";
@@ -82,7 +95,8 @@ void command_help_all(std::string_view command)
         "  --directory-only         use each positional directory itself\n"
         "  --discover-drives DIR    select writable data volumes mounted at or below DIR; repeatable\n"
         "  --mounts-under DIR       alias for --discover-drives\n"
-        "  --discover-farm          merge plot directories from configured Chia-family readers\n"
+        "  --discover-farm          include configured plot directories (default for a fresh replot scan)\n"
+        "  --no-discover-farm       skip automatic inclusion of configured farm directories\n"
         "  --farm-config PATH...    additional reader roots or config.yaml files\n"
         "  --exclude-destination DIR...  exclude these paths from output, scratch and retirement\n"
         "  --manifest FILE          locate an existing farming job directly\n"
@@ -114,7 +128,7 @@ void command_help_all(std::string_view command)
         "  --live                   status: query shared compute and migration service readiness\n"
         "  --timeout-ms N           status --live: total query time in milliseconds, 100..3600000; default 5000\n"
         "  --revalidate             plan: save a successor for updated resources or verification policy\n"
-        "  --farm-adapter chia|gigahorse|drchia  explicit installed inventory/reader adapter\n"
+        "  --farm-adapter chia|gigahorse|drchia  select the installed reader (default chia)\n"
         "  --farm-adapter-timeout-ms N  farm snapshot deadline, default 180000 ms (30000 per RPC)\n"
         "  --extend                 add destinations or refresh capacity, including during fill\n"
         "  --update                 revise capacity and parameters for future groups\n"
@@ -129,15 +143,12 @@ void command_help_all(std::string_view command)
         "  --max-members N           total members in the existing file\n"
         "  -r, --resume              recover interrupted work before growing (always enabled)\n";
     else std::cout <<
-        "  --group-members auto|N    members per file (plan/fill); default auto\n"
+        "  --group-members auto|N    maximum members per file (default auto)\n"
         "  --max-groups N            per-directory file limit (fill)\n"
         "  --max-total-members N     per-directory member limit (fill)\n"
         "  --plan-only               preview a fill without writing\n"
         "  -r, --resume              load keys and all destinations from any directory in the job\n"
-        "  -f, --farmer-pk HEX        farmer public key (fill)\n"
-        "  -p, --pool-pk HEX          pool public key; choose one pool source\n"
-        "  --pool-ph HEX             pool contract puzzle hash\n"
-        "  -c, --pool-contract-address ADDRESS  pool contract address\n"
+        << fill_key_help <<
         "  -S, --seed HEX            optional 32-byte seed; otherwise generated and saved privately\n";
     std::cout <<
         "  --backend cpu|gpu|auto    CPU/GPU plot generation, default auto\n"
@@ -162,8 +173,7 @@ void command_help_all(std::string_view command)
         "  --io-overlap on|off --generation-overlap auto|on|off --cache-release on|off\n";
     if (command != "grow") std::cout <<
         "  --harvester local|FILE    use this harvester or import its saved profile\n"
-        "  --chia-root DIR           Chia configuration root for local detection\n"
-        "  --chia-executable FILE    installed Chia CLI for local read-only detection\n"
+        << chia_path_help <<
         "  --farming-objective energy|latency  choose layout objective\n"
         "  --farming-reader stateless|cached  final harvester reader profile\n"
         "  --farming-cores N --farming-lookup-workers N  final harvester CPU/concurrency\n"
@@ -197,8 +207,7 @@ void command_help_all(std::string_view command)
         "  --json                    machine-readable plan/metrics on stdout\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions, construction details and metrics\n"
-        "  --tui                     show the dashboard. During a fill, b finds pools, q hides it and Enter reopens it\n"
-        << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
+        << dashboard_start_help << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
         "  --progress / --no-progress  force aggregate progress on or off\n";
     std::cout << pos2gpu::plot_runtime_help;
     std::cout << "Construction recovery requires compatible checkpoint format, algorithm and\n"
@@ -259,10 +268,11 @@ void command_help(std::string_view command, bool all)
     if (command == "grow" || all) { command_help_all(command); return; }
     command_usage(command);
     if (command == "plan")
-        std::cout << "Preview a layout for the selected destinations. Without directories, suggest mounted storage.\n"
-            "Optionally save a plan and pass it directly to fill:\n\n"
-            "  xchplot2 plan /disk-a/plots /disk-b/plots --harvester local --save-plan farm.plan\n"
-            "  xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS\n\n"
+        std::cout << "Preview a layout without plotting keys. With no arguments, plan lists candidate volumes.\n\n"
+            "  xchplot2 plan /disk-a/plots\n"
+            "  xchplot2 plan --replot\n\n"
+            "A fresh replot preview uses the plot directories in your harvester configuration.\n"
+            "Add --save-plan farm.plan to keep the preview for a later fill.\n\n"
             "  --save-plan FILE          save a plan for fill without private plot keys\n"
             "  --alternative NAMES       review assessed memory, eligible-groups, deadline, cpu-cores or lookup-workers changes; capacity alone\n"
             "  --upgrade-job             review additional space for a stopped job's recovery records\n"
@@ -287,17 +297,16 @@ void command_help(std::string_view command, bool all)
             "  --status DIR|PLAN        inspect completed work, allowance and blocked reasons\n"
             "  --revalidate              review updated resources or verification; use --from-plan and --save-plan\n";
     else
-        std::cout << "Fill selected directories or execute a saved plan.\n\n"
-            "  xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS\n"
+        std::cout << "A new fill needs your farmer public key (-f) and exactly one of -c, --pool-ph or -p.\n\n"
             "  xchplot2 fill /disk-a/plots -f FARMER_KEY -c POOL_ADDRESS\n"
-            "  xchplot2 fill /disk-a/plots\n"
-            "Repeat fill DIR to continue a saved job; explicit options revise future work.\n"
+            "  xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS\n"
+            "  xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS\n\n"
+            "Repeat fill DIR to continue a saved job with its original keys. Explicit options revise future work.\n"
             "Run fill -r from a destination directory to keep its saved policy without supplying a path.\n"
-            "New jobs require a farmer key and one pool source; saved jobs restore their keys.\n"
-            "An ordinary fill uses free space and can advertise a pool. On a worker, run xchplot2 compute join.\n"
-            "To replace a full PoS1 farm, preview xchplot2 plan --replot --chia-root DIR --chia-executable FILE.\n"
-            "Run fill with the same selection and plotting keys to start the replot.\n"
-            "Use --compute off for a local-only job.\n\n"
+            "An ordinary fill uses free space. A fresh replot uses configured harvester directories and\n"
+            "may delete old plots to make room. For an optional preview, run xchplot2 plan --replot.\n"
+            "To lend a worker to the fill's advertised pool, run xchplot2 compute join on the worker.\n"
+            "Use --compute off for local-only plotting.\n\n"
             "  -F, --from-plan FILE      execute a saved plan (also accepts positional PLAN)\n"
             "  --status DIR|PLAN        inspect ordinary job or migration progress without plotting\n"
             "  -r, --resume              recover the saved job without changing its future policy\n"
@@ -309,8 +318,7 @@ void command_help(std::string_view command, bool all)
             "  --replot                  replace eligible old plots; no separate plan command required\n"
             "  --replot-inventory FILE   optionally reuse a saved inventory\n"
             "  --replot-confirmation directory|file  confirm each directory, then reconcile (default), or every file\n"
-            "  -f, --farmer-pk HEX        farmer public key (new fill)\n"
-            "  -c, --pool-contract-address ADDRESS  pool contract address (new fill)\n"
+            << fill_key_help <<
             "  -d, --devices SPEC        select cpu, gpu, all, or named local devices\n"
             "  -M, --max-host-ram SIZE   cap plotting RAM; uses available RAM when omitted\n"
             "  -t, --temp-dir DIR        temporary plotting storage\n"
@@ -322,25 +330,26 @@ void command_help(std::string_view command, bool all)
 #endif
     std::cout << replot_delete_ahead_help <<
         "  --harvester local|FILE    use this harvester or a profile from another machine\n"
+        << chia_path_help <<
         "  DIR                      select mounted drives beneath DIR for a new job, or DIR if it has no child mounts\n"
         "  --directory-only         use the supplied directories themselves, including a parent with mounted drives\n"
         "  --discover-drives DIR    select writable data volumes mounted at or below DIR, at any depth\n"
         "  --discover-farm          include configured farm directories; automatic with a fresh --replot scan\n"
+        "  --no-discover-farm       skip automatic inclusion of configured farm directories\n"
         "  --farm-config PATH...    additional Chia-family reader roots or config.yaml files\n"
         "  --exclude-destination DIR...  protect paths from output, scratch and retirement\n"
         "                           End path lists with another option or -- before positional destinations.\n"
         "  -k, --k N                 plot size, default 28\n"
         "  -s, --strength N          plot strength, default 2\n"
         "  -g, --collection N        collection number (0..255)\n"
-        "  --group-members auto|N    automatic layout or a member limit per file\n"
+        "  --group-members auto|N    maximum members per file (default auto)\n"
         "  --capacity-bytes SIZE     budget per filesystem, e.g. 500G\n"
         "  --leave-free SIZE         leave this space free, default 64M; also --headroom-bytes\n"
         "                           byte sizes accept K, M, G, T suffixes (binary units)\n"
         "  --json                    machine-readable output\n"
         "  -q, --quiet               suppress informational summaries\n"
         "  -v, --verbose             show assumptions and construction details\n"
-        "  --tui                     show the dashboard. During a fill, b finds pools, q hides it and Enter reopens it\n"
-        << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
+        << dashboard_start_help << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
         "  --progress / --no-progress  force aggregate progress on or off\n"
         "\nk28 is the farming size; smaller sizes are for testing.\n"
         "Estimates cover this job and use assumed service costs.\n"
@@ -382,7 +391,8 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
     if (options.skip_existing) tokens.emplace_back("--resume");
     if (options.quiet) tokens.emplace_back("--quiet");
     if (options.verbose) tokens.emplace_back("--verbose");
-    tokens.emplace_back(options.tui ? "--tui" : options.progress ? "--progress" : "--no-progress");
+    tokens.emplace_back(options.tui == group_grow::DashboardStart::open ? "--tui" : options.progress ? "--progress" : "--no-progress");
+    if (options.tui == group_grow::DashboardStart::off) tokens.emplace_back("--no-tui");
     tokens.insert(tokens.end(), extra.begin(), extra.end());
     auto args = command_arguments("plot", std::move(tokens));
     args.appearance = options.appearance;

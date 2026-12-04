@@ -590,8 +590,9 @@ def check_dashboard(binary, root):
         columns, rows = {"terminal": (168, 40), "redirected": (120, 24), "detach": (80, 24)}[mode]
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
         with tempfile.TemporaryFile() as paths:
+            display = [] if mode == "detach" else ["--tui"]
             process = subprocess.Popen([program, "fill", *selector, "--config", os.devnull, *map(str, limits),
-                                        *runtime, *fill_limits, "--tui"],
+                                        *runtime, *fill_limits, *display],
                                        cwd=root, stdin=terminal, stderr=terminal, stdout=paths if mode == "redirected" else terminal,
                                        env={**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor" if mode == "terminal" else "",
                                             "NO_COLOR": "1" if mode == "detach" else ""}, preexec_fn=foreground)
@@ -599,6 +600,10 @@ def check_dashboard(binary, root):
                 data = bytearray()
                 deadline = time.monotonic() + 120
                 streaming = detached = False
+                if mode == "detach":
+                    data.extend(until(b"Press Enter on an empty line to open the dashboard."))
+                    assert b"\x1b[?1049h" not in data and termios.tcgetattr(terminal) == initial
+                    os.write(primary, b"not a dashboard command\n\n")
                 while time.monotonic() < deadline:
                     if select.select([primary], [], [], 0.1)[0]:
                         data.extend(os.read(primary, 32768))
@@ -961,7 +966,7 @@ def check_farm_guided_plans(run, command, verify, root):
     assert "--capacity-bytes" in json.loads(run("plan", *capped, "--json").stdout)["construction_next"]
     no_room = run("plan", fresh, *runtime, "--leave-free", shutil.disk_usage(fresh).free + (128 << 20), code=2)
     assert str(fresh) in no_room.stderr and "--leave-free" in no_room.stderr and "Free space" in no_room.stderr
-    assert "xchplot2 plan --replot --chia-root DIR --chia-executable FILE" in no_room.stderr
+    assert "xchplot2 plan --replot." in no_room.stderr
     assert not list(fresh.iterdir())
     if sys.platform.startswith("linux") and os.access("/dev/shm", os.W_OK):
         # Exercise different filesystem capacities without filling either one.
@@ -4182,6 +4187,71 @@ def replot_command(binary, name, *args):
     return [str(binary), name, "--config", os.devnull, *options]
 
 
+def check_replot_reader_discovery(run, directory, farm, reader, executable, options):
+    area = directory / "reader lookup"
+    cwd, skipped, installed = (area / name for name in ("working directory", "not executable", "installed CLI"))
+    for path in (cwd, skipped, installed):
+        path.mkdir(parents=True)
+    unexpected = area / "unexpected Chia invocation"
+    (cwd / "chia").write_text("#!/bin/sh\n: > " + shlex.quote(str(unexpected)) + "\nexit 91\n", encoding="utf-8")
+    (cwd / "chia").chmod(0o700)
+    (skipped / "chia").touch(mode=0o600)
+    (installed / "chia").symlink_to(executable)
+    home = area / "account"
+    default_root = home / ".chia/mainnet"
+    shutil.copytree(reader, default_root)
+    environment = {"PATH": os.pathsep.join(("", str(skipped), str(installed))), "HOME": str(home), "CHIA_ROOT": ""}
+    before = snapshot(farm)
+
+    def preview(operation, *args, code=0, **overrides):
+        return run(operation, "--replot", *options, *args, "--json", code=code, cwd=cwd,
+                   environment={**environment, **overrides})
+
+    profile = area / "discovered profile.json"
+    setup = json.loads(preview("plan", "--save-profile", profile).stdout)
+    assert not setup["resource_preparation"]["missing"], setup
+    route, = json.loads(profile.read_text(encoding="utf-8"))["farm_adapters"]["routes"]
+    assert Path(route["root"]) == default_root and Path(route["executable"]) == executable, route
+    missing = area / "missing"
+    cases = [
+        ((), {"CHIA_ROOT": str(reader), "HOME": str(missing)}),
+        (("--chia-root", reader), {"CHIA_ROOT": str(missing)}),
+        (("--chia-executable", executable), {"CHIA_ROOT": str(reader), "PATH": str(cwd)}),
+        (("--harvester", profile), {"CHIA_ROOT": str(missing), "PATH": str(cwd)}),
+    ]
+    for args, overrides in cases:
+        review = json.loads(preview("fill", "--plan-only", *args, **overrides).stdout)
+        assert review["feasible"] and review["selected_source_files"] == 1, review
+    for flag in ("--chia-root", "--chia-executable"):
+        failed = preview("plan", flag, missing, code=2)
+        assert str(missing) in failed.stderr, failed.stderr
+    custom = preview("plan", "--farm-adapter", "gigahorse", "--harvester", "local", PATH=str(cwd), code=2)
+    assert "--chia-executable" in custom.stderr and not unexpected.exists(), custom.stderr
+
+    # PATH can be isolated here. The system package locations can contain a real Chia installation.
+    if not any(os.access(path, os.X_OK) for path in ("/usr/bin/chia", "/usr/local/bin/chia")):
+        failed = preview("plan", PATH=str(skipped), code=2)
+        assert "Could not find the Chia CLI" in failed.stderr and "--chia-executable" in failed.stderr, failed.stderr
+        partial = area / "incomplete profile.json"
+        setup = json.loads(preview("plan", "--save-profile", partial, PATH=str(skipped)).stdout)
+        assert any(need["group"] == "local-reader" for need in setup["resource_preparation"]["missing"])
+        assert "farm_adapters" not in json.loads(partial.read_text(encoding="utf-8"))
+        local_cli = home / ".local/bin/chia"
+        local_cli.parent.mkdir(parents=True)
+        local_cli.symlink_to(executable)
+        review = json.loads(preview("fill", "--plan-only", PATH="").stdout)
+        assert review["feasible"] and review["selected_source_files"] == 1, review
+        failed = preview("plan", "--chia-executable", missing, PATH="", code=2)
+        assert str(missing) in failed.stderr and not unexpected.exists(), failed.stderr
+    clean_home = area / "new account"
+    clean_home.mkdir()
+    failed = preview("plan", HOME=str(clean_home), PATH=str(skipped), code=2)
+    assert str(clean_home / ".chia/mainnet/config/config.yaml") in failed.stderr and "--chia-root" in failed.stderr, failed.stderr
+    assert re.search(r"xchplot2 (?:plan|fill)\b[^\n]*\s--replot\b", failed.stderr), failed.stderr
+    assert snapshot(farm) == before
+    return {"PATH": str(installed), "CHIA_ROOT": str(reader)}, {"PATH": str(cwd), "CHIA_ROOT": str(missing)}
+
+
 def check_farm_exports(run, root):
     area = root / "public exports"
     source, other = area / "source", area / "other farm"
@@ -5233,9 +5303,9 @@ def check_replot(binary, root, reference=None):
     def command(*args):
         return replot_command(binary, *args)
 
-    def run(*args, code=0, point=None, sync_fault=None, sync_absent=False):
+    def run(*args, code=0, point=None, sync_fault=None, sync_absent=False, environment=None, cwd=None):
         nonlocal counter
-        env = dict(os.environ)
+        env = {**os.environ, **(environment or {})}
         env.pop("XCHPLOT2_GROW_FAILPOINT", None)
         if point:
             env["XCHPLOT2_GROW_FAILPOINT"] = point
@@ -5244,7 +5314,7 @@ def check_replot(binary, root, reference=None):
             env.update(sync_probe, SYNC_DIRECTORY=str(parent), SYNC_PLOT=str(plot), SYNC_FAIL="1")
             if sync_absent:
                 env["SYNC_ABSENT"] = "1"
-        result = subprocess.run(command(*args),
+        result = subprocess.run(command(*args), cwd=cwd,
                                 capture_output=True, text=True, encoding="utf-8", env=env, timeout=180)
         counter += 1
         (directory / f"{counter:03d}.log").write_text(result.stdout + result.stderr, encoding="utf-8")
@@ -5434,6 +5504,7 @@ def check_replot(binary, root, reference=None):
                "--workers", 1, "--batch-members", 1, "--construction", "incremental", "--destination-temp", "off",
                "--devices", "cpu", "--compute", "off", "-M", ram, "--headroom-bytes", 0,
                "--capacity-bytes", ram + 256 * mib, "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    available_chia, other_chia = check_replot_reader_discovery(run, directory, farm, reader, executable, options)
     check_replot_receipt_cursor(run, directory, legacy, executable, options)
     check_existing_group_registry(run, directory, legacy, executable, profile, options)
     # A fresh job needs no hand-written resource graph. Public preview remains
@@ -5460,7 +5531,8 @@ def check_replot(binary, root, reference=None):
     reader_log = automatic_reader / "log/debug.log"
     reader_log.touch()
     automatic_source = [automatic, "--replot", "--chia-root", automatic_reader, "--chia-executable", executable]
-    automatic_args = [*automatic_source, *options, "--group-members", 8, "--max-total-members", 8]
+    automatic_limits = [*options, "--group-members", 8, "--max-total-members", 8]
+    automatic_args = [*automatic_source, *automatic_limits]
     before = snapshot(farm), snapshot(automatic)
     writer_options = ("--construction", "--destination-temp")
     default_writer = [value for index, value in enumerate(options)
@@ -5495,12 +5567,12 @@ def check_replot(binary, root, reference=None):
     assert all(not workload["bounded"] and workload["cost"] == "unknown"
                for workload in automatic_profile["farm_resources"]["workloads"])
     assert not automatic_setup["resource_preparation"]["missing"], automatic_setup["resource_preparation"]
-    run("fill", *automatic_args, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
-        point="replot-job-prepared", code=86)
+    run("fill", automatic, "--replot", *automatic_limits, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        environment={**available_chia, "CHIA_ROOT": str(automatic_reader)}, point="replot-job-prepared", code=86)
     prepared_automatic = private_record(automatic, "grow-replot.review").read_bytes()
     health_log = directory / "automatic-health.log"
     with health_log.open("w", encoding="utf-8") as output:
-        process = subprocess.Popen(command("fill", automatic), stdout=output, stderr=output)
+        process = subprocess.Popen(command("fill", automatic), stdout=output, stderr=output, env={**os.environ, **other_chia})
         try:
             until = time.monotonic() + 120
             while time.monotonic() < until:
@@ -5828,7 +5900,9 @@ def check_replot(binary, root, reference=None):
     inventory_profile = json.loads(inventory_profile_file.read_text(encoding="utf-8"))
     assert inventory_profile["farming_profile"]["memory_bytes"] == profile["memory_bytes"]
     assert all(not resource["capacity_known"] for resource in ordinary_inventory["farm_resources"]["resources"])
-    setup = json.loads(run("plan", farm, "--replot", inventory_file, *setup_options, "--harvester", ordinary_reader_file,
+    # A deliberately unbound third-party reader keeps resource-only setup independent of any installed Chia CLI.
+    unbound_reader = ["--farm-adapter", "gigahorse"]
+    setup = json.loads(run("plan", farm, "--replot", inventory_file, *setup_options, *unbound_reader, "--harvester", ordinary_reader_file,
                            "--resource-setting", cpu_setting, "--save-profile", setup_file, "--json").stdout)
     assert setup["migration_setup"] and setup["feasible"] is None and setup["assessment_required"]
     assert setup["resource_preparation"]["missing"]
@@ -5879,7 +5953,7 @@ def check_replot(binary, root, reference=None):
                 settings.append(setting_fields(f"native.cohorts[{cohort['max_members']}].{name}[{demand['resource']}]", {
                     name: value for name, value in demand.items() if name != "resource"}))
     guided_profile_file = directory / "completed guided profile.json"
-    guided = json.loads(run("plan", farm, "--replot", inventory_file, *setup_options, "--harvester", setup_file,
+    guided = json.loads(run("plan", farm, "--replot", inventory_file, *setup_options, *unbound_reader, "--harvester", setup_file,
                             *(argument for setting in settings for argument in ("--resource-setting", setting)),
                             "--save-profile", guided_profile_file, "--json").stdout)
     assert not guided["resource_preparation"]["resource_settings"]
@@ -6135,7 +6209,7 @@ def check_replot(binary, root, reference=None):
     status_options = ["plan", "--status", "--from-plan", review_file]
     unstarted = json.loads(run(*status_options, "--json").stdout)
     assert unstarted["diagnosis"]["status"] == "history-unknown" and unstarted["live_service_health"] == "not-queried"
-    unbound = json.loads(run(*status_options, "--live", "--compute", "off", "--json", code=2).stdout)
+    unbound = json.loads(run(*status_options, "--live", "--compute", "off", "--json", code=2, environment=available_chia).stdout)
     assert not unbound["services"]["checked"] and "no trusted local reader binding" in unbound["services"]["diagnosis"]["condition"]
     public_live = json.loads(run(*status_options, "--live", "--compute", "off", "--farm-adapter", "chia", *adapter,
                                  "--timeout-ms", 10000, "--json", code=2).stdout)
@@ -6151,8 +6225,9 @@ def check_replot(binary, root, reference=None):
     run("plan", farm, "--replot", inventory_file, "--harvester", profile_file, *adapter, *options,
         "--replot-verification", "sampled", "--replot-proof-first-groups", 0, "--replot-proof-every-groups", 0, code=2)
     assert snapshot(farm) == before
-    public_only = run("fill", "--from-plan", review_file, *options, *keys, code=2)
-    assert "explicit installed target reader" in public_only.stdout + public_only.stderr and snapshot(farm) == before
+    public_only = run("fill", "--from-plan", review_file, *options, *keys, code=2, environment=available_chia)
+    assert "original local reader" in public_only.stderr and "--chia-executable" in public_only.stderr, public_only.stderr
+    assert snapshot(farm) == before
     for failure in ("farmer_unavailable", "solver_unavailable", "farmer_disconnected", "solver_stopped", "node_mismatch"):
         flags(**{failure: True})
         wait_for_service(*execute, *keys)
@@ -6289,7 +6364,7 @@ def check_replot(binary, root, reference=None):
         assert "--max-host-ram" not in unavailable["services"]["diagnosis"]["next_safe_action"]
         assert unavailable["compute"]["diagnosis"]["status"] == "disabled" and migration_snapshot() == before_status
     flags()
-    live_status = json.loads(run(*live_status_options, "--json").stdout)
+    live_status = json.loads(run(*live_status_options, "--json", environment=other_chia).stdout)
     assert live_status["inspection_complete"] and live_status["live_service_health"] == "prerequisites-observed"
     assert live_status["diagnosis"]["status"] == "live-prerequisites-observed" and live_status["blocking_reason"] is None
     assert "farming confirmation policy" in live_status["services"]["diagnosis"]["unknowns"]

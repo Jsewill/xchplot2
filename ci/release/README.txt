@@ -6,19 +6,24 @@ Extract the archive, then run:
 
 Replot a full PoS1 farm
 
-On the harvester, use its Chia data directory and installed chia executable.
-If chia is on your PATH, command -v chia shows its path.
-Preview the configured plot drives and the early-deletion limit first.
+Run this on the harvester to replace eligible PoS1 plots in its configured
+plot directories. On a full drive the default can delete old plots to make room.
 
-  ./bin/xchplot2 plan --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia
+  ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
-To replace the selected old plots, use the same paths and your plotting keys.
+Use the farmer public key from chia keys show and the Plot NFT contract
+address from chia plotnft show. xchplot2 looks for chia on PATH, then in
+the usual install locations. The data directory defaults to CHIA_ROOT if
+set, otherwise ~/.chia/mainnet. You can override either with
+--chia-executable FILE or --chia-root DIR.
 
-  ./bin/xchplot2 fill --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia -f FARMER_KEY -c POOL_ADDRESS --tui
+fill plans automatically. For an optional preview, run this without keys.
 
-On a full drive the default can delete whole old plots to make room.
-Add --replot-delete-ahead off to both commands to require room for the
-replacement first. Resume with ./bin/xchplot2 fill DIR on a member drive.
+  ./bin/xchplot2 plan --replot
+
+To keep each old plot until its replacement is ready, add
+--replot-delete-ahead off to fill and to any preview.
+Resume with ./bin/xchplot2 fill DIR on a member drive.
 The farmer, harvester, solver and synced full node must support active PoS2.
 
 Fill drives with one remote worker
@@ -33,10 +38,12 @@ xchplot2 directory on the machine named below.
     ./bin/xchplot2 compute join
 
 Replace /mnt/farm with your plot directory or the parent of your mounted
-plot drives. Use the farmer public key in hex from chia keys show and the
-pool contract address from chia plotnft show on your Chia wallet machine.
+plot drives. Use the same kinds of plotting keys as above. The worker
+needs no keys or drive paths. The optional --tui opens the dashboard immediately.
 On first use, fill starts a compute pool when RAM permits. Leave the worker
 running. Press 3 for Workers on the plotting machine to see its deliveries.
+If you started fill without --tui, press Enter on an empty line to open the
+dashboard. Press q to hide it while plotting continues.
 
 Requirements:
   Linux x86_64 or ARM64 with glibc 2.35+ and libstdc++.so.6 with GLIBCXX_3.4.30.
