@@ -297,9 +297,14 @@ xchplot2 plot -k 28 -n 10 -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots
 ```
 
 Ordinary `plot` without shared compute uses one GPU by default.
-Use `--devices gpu` for all GPUs or `--devices all` to include CPU workers.
+On a multi-GPU machine, run `xchplot2 devices` and use the selector beside the
+model you want, such as `--devices gpu0`. System monitors can number GPUs differently.
+Use `--devices gpu` for all eligible GPUs or `--devices all` to include CPU workers.
 Add `--group-members N` to put several members in each file. Combined files
 use the CNI group name, which includes the collection and member count.
+You can omit `-t`. Automatic construction can keep the members in RAM and write
+the finished group directly to the output drive. It can also use an eligible
+output drive for scratch. [Construction and scratch options](REFERENCE.md#construction-and-recovery)
 Keep the generated `xchplot2-job-*.tsv` manifest private. It contains plot
 keys and lets you [resume an interrupted job](REFERENCE.md#plotting-and-recovery).
 

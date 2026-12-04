@@ -1384,29 +1384,34 @@ public:
             file_io::Stat opened{};
             if (file_io::inspect_fd(file.fd, &opened) || !file_io::is_regular(opened.st_mode) ||
                 std::pair{uint64_t(opened.st_dev), uint64_t(opened.st_ino)} != identity) return unavailable();
-            if (restarted)
-            {
-                // Starting/rotating logs may contain historical records.
-                // Establish a new end cursor and wait for an actual append.
-                gap(); identity_ = identity; offset_ = size; partial_.clear(); began_ = now; log_seen(); return {};
-            }
             constexpr uint64_t tail = 65536;
-            bool const skipped = size - offset_ > tail;
-            if (skipped) { gap(); offset_ = size - tail; partial_.clear(); }
-            std::string bytes(size_t(size - offset_), '\0'); size_t read = 0;
+            bool const skipped = !restarted && size - offset_ > tail;
+            if (restarted) offset_ = size;
+            else if (skipped) offset_ = size - tail;
+            // A new cursor may be inside a line. Read its preceding byte so
+            // a complete first lookup survives, including at the tail bound.
+            bool const check_boundary = (restarted || skipped) && offset_ != 0;
+            auto const start = offset_ - (check_boundary ? 1 : 0);
+            std::string bytes(size_t(size - start), '\0'); size_t read = 0;
             while (read < bytes.size())
             {
-                auto const count = file_io::read_at(file.fd, bytes.data() + read, bytes.size() - read, offset_ + read);
+                auto const count = file_io::read_at(file.fd, bytes.data() + read, bytes.size() - read, start + read);
                 if (count < 0 && errno == EINTR) continue;
                 if (count <= 0) return unavailable();
                 read += size_t(count);
             }
             offset_ = size;
+            if (restarted || skipped)
+            {
+                gap(); partial_.clear(); discard_line_ = check_boundary && bytes.front() != '\n';
+                if (check_boundary) bytes.erase(0, 1);
+            }
             log_seen();
-            if (skipped)
+            if (restarted) { identity_ = identity; began_ = now; return {}; }
+            if (discard_line_)
             {
                 auto const end = bytes.find('\n'); if (end == bytes.npos) return {};
-                bytes.erase(0, end + 1);
+                bytes.erase(0, end + 1); discard_line_ = false;
             }
             partial_ += bytes; std::optional<uint64_t> result; size_t first = 0;
             for (auto end = partial_.find('\n'); end != partial_.npos; end = partial_.find('\n', first))
@@ -1422,7 +1427,7 @@ public:
                 first = end + 1;
             }
             partial_.erase(0, first);
-            if (partial_.size() > 4096) { gap(); partial_.clear(); }
+            if (partial_.size() > 4096) { gap(); partial_.clear(); discard_line_ = true; }
             return result;
         }
         catch (std::exception const&) { return unavailable(); }
@@ -1480,6 +1485,7 @@ private:
     std::optional<std::pair<uint64_t, uint64_t>> identity_;
     uint64_t offset_ = 0;
     std::string partial_;
+    bool discard_line_ = false;
     Clock::time_point polled_{}, began_{};
 };
 

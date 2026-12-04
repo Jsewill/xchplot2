@@ -252,12 +252,13 @@ public:
         {
             auto const& drive = at->second;
             service = std::max(service, drive.counters ? (drive.bulk_bytes ? drive.bulk_ns / drive.bulk_bytes : 0) : drive.ns_per_byte);
-            if (now < drive.share_until) occupied = std::max(occupied, drive.foreign_fraction);
+            occupied = std::max(occupied, drive.occupied_fraction(now));
         }
         return service > 0 ? (1 - occupied) / service : 0;
     }
     // Only combine rates observed during the same busy interval. In
     // particular, isolated drive peaks cannot establish a shared HBA rate.
+    // Reserve each volume's current outside traffic before adding its rate.
     long double concurrent_bandwidth(std::span<StorageDevice const> devices, Clock::time_point now = Clock::now())
     {
         if (devices.size() < 2) return 0;
@@ -266,17 +267,18 @@ public:
         size_t covered = 0, width = 0;
         for (auto const& device : devices)
         {
-            Clock::time_point latest{}; long double rate = 0;
+            Clock::time_point latest{}; long double rate = 0, occupied = 0;
             size_t paths = 0;
             for (auto const& name : device.drives) if (auto it = drives_.find(name); it != drives_.end())
             {
                 auto const& drive = it->second;
+                occupied = std::max(occupied, drive.occupied_fraction(now));
                 if (drive.busy_sample > latest) { latest = drive.busy_sample; rate = 0; paths = 0; }
                 if (drive.busy_sample == latest && drive.busy_rate > 0)
                 { rate = std::max(rate, drive.busy_rate); width = drive.busy_width; ++paths; }
             }
             if (!rate || (total && latest != sampled)) return 0;
-            sampled = latest; total += rate; covered += paths;
+            sampled = latest; total += rate * (1 - occupied); covered += paths;
         }
         return covered == width ? total : 0;
     }
@@ -411,7 +413,7 @@ public:
         if (it == drives_.end() || !it->second.bulk_ns) return {};
         auto const& drive = it->second;
         auto const rate = drive.bulk_bytes / drive.bulk_ns;
-        return std::pair{rate, now < drive.share_until ? rate * (1 - drive.foreign_fraction) : rate};
+        return std::pair{rate, rate * (1 - drive.occupied_fraction(now))};
     }
     void record_farming_service(FarmingServiceRecord const& record, uint64_t deadline_ns, size_t source = 0)
     { std::lock_guard lock(mutex_); (scoped() ? sources_.at(source).history : farming_service_).add(record, deadline_ns); }
@@ -475,6 +477,8 @@ private:
         Clock::time_point sampled{}, own_at{}, next{}, foreign_until{};
         long double ns_per_byte = 0, device_ns_per_byte = 0, foreign_fraction = 0;
         Clock::time_point busy_sample{}, share_until{}, traffic_since{};
+        long double occupied_fraction(Clock::time_point now) const
+        { return now < share_until ? foreign_fraction : 0; }
         long double traffic_busy_ns = 0;
         long double busy_rate = 0, interval_rate = 0, bulk_bytes = 0, bulk_ns = 0;
         size_t busy_width = 0;

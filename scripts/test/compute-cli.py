@@ -2004,23 +2004,24 @@ def check(binary, root, service_manager=False):
         run("fill-owner", "plotting", "remove-pool", first_pool)
         run("fill-owner", "plotting", "remove-pool", second_pool)
         if sys.platform == "linux":
-            master, terminal = open_terminal()
-            picker = subprocess.Popen(command("fill-owner", "plotting", "add-pool", "--discovery", "off"),
-                                      stdin=terminal, stderr=terminal, stdout=subprocess.PIPE, preexec_fn=foreground)
-            try:
-                screen(master, b"Pool number")
-                os.write(master, b"\x03")
-                assert picker.wait(timeout=5) == 1
-                saved = status("fill-owner")
-                assert not saved["plotting_source"] and not saved["additional_pools"][0]["plotting_source"], saved
-                assert {broker["pool_id"] for broker in saved["brokers"]} == {saved["worker_pool_id"]}, saved
-            finally:
-                if picker.poll() is None:
-                    picker.kill()
-                    picker.wait()
-                picker.stdout.close()
-                os.close(master)
-                os.close(terminal)
+            for reply in (b"\x03", b"\n", b" 2 \n"):
+                with worker_observer(command("fill-owner", "plotting", "add-pool", "--discovery", "off")) as (master, picker):
+                    listing = screen(master, b"Pool number")
+                    second_row = re.search(rb"(?m)^  2\. .*?  ([0-9a-f]{12})  ", listing)
+                    assert second_row, listing
+                    for typo in (b"99\n", b"2x\n"):
+                        os.write(master, typo)
+                        screen(master, b"Enter a number from 1 to 2", b"Pool number")
+                    os.write(master, reply)
+                    selected = reply.strip() == b"2"
+                    assert picker.wait(timeout=5) == (0 if selected else 1)
+                    saved = status("fill-owner")
+                    enabled = [p["pool_id"] for p in [saved, *saved["additional_pools"]] if p["plotting_source"]]
+                    if selected:
+                        assert len(enabled) == 1 and enabled[0].startswith(second_row[1].decode()), saved
+                        run("fill-owner", "plotting", "remove-pool", enabled[0])
+                    else:
+                        assert not enabled and {b["pool_id"] for b in saved["brokers"]} == {saved["worker_pool_id"]}, saved
         continuing = root / "unusable-first-pool"
         continuing.mkdir()
         local_fill = pool.Process([*fill_command(continuing, "fill-owner", 8, remote_only=False, selection=("--backend", "cpu")),
