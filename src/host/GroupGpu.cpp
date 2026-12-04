@@ -571,7 +571,12 @@ bool GpuProducer::try_prepare_borrowed_output()
         wall.complete = impl_->prepared_borrowed_output;
         return wall.complete;
     }
-    catch (pos2gpu::CudaError const& error) { if (error.code != cudaErrorMemoryAllocation) throw; return false; }
+    catch (pos2gpu::CudaError const& error)
+    {
+        if (error.code != cudaErrorMemoryAllocation) throw;
+        (void)cudaGetLastError();
+        return false;
+    }
     catch (std::bad_alloc const&) { return false; }
 }
 std::shared_future<uint64_t> GpuProducer::generate_borrowed_into_async(std::array<uint8_t, 32> const& plot_id,
