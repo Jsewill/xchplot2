@@ -131,6 +131,34 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
     return false;
 }
 
+bool group_delta_boundaries(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
+{
+    entry.out_name = "group-deltas.gplot";
+    auto const path = (dir / entry.out_name).string();
+    unsigned const low_bits = entry.k - 8;
+    uint64_t const chunk_range = 1ull << (entry.k + 6);
+    uint64_t const largest_delta = (64 - low_bits) * (178ull << low_bits) - 1;
+    std::vector<uint64_t> fragments;
+    for (uint64_t start = 0, chunk = 0; start < (1ull << (2 * entry.k)); start += chunk_range, ++chunk) {
+        // At k18 a unit delta uses 11 bits. These prefixes place a 64-bit
+        // field at every starting bit in a word, including an exact fit.
+        uint64_t value = start;
+        for (unsigned i = 0; i < chunk % 64; ++i) fragments.push_back(++value);
+        value += largest_delta;
+        // The reference writer checks that the ANS payload fits the raw symbol count.
+        for (unsigned i = 0; i < 64; ++i) fragments.push_back(value++);
+    }
+    pos2gpu::write_plot_file_parallel(path, fragments, entry);
+    if (pos2gpu::read_plot_file_fragments(path) != fragments) return false;
+
+    ++fragments.front(); // The first field now needs 65 bits.
+    try { pos2gpu::write_plot_file_parallel(path, fragments, entry); }
+    catch (std::invalid_argument const& e) {
+        return std::string_view(e.what()) == "unencodable group fragment delta";
+    }
+    return false;
+}
+
 bool file_safety(bool raw)
 {
     auto dir = std::filesystem::temp_directory_path();
@@ -333,6 +361,7 @@ bool file_safety(bool raw)
     if (!pos2gpu::plot_file_matches(path.string(), entry)) return false;
     { std::ofstream junk(path); junk << "pos2" << std::string(60, 'x'); }
     if (pos2gpu::plot_file_matches(path.string(), entry) || !refuses_replacement()) return false;
+    if (!raw && !group_delta_boundaries(dir, entry)) return false;
     std::printf("  OK exclusive temp, concurrent writers, resume identity/bounds, and %zu full proofs\n",
                 verification.full_proofs_validated);
     return true;

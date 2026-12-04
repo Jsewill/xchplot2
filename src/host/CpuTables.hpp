@@ -33,7 +33,8 @@ public:
     Table(Layout const& layout, uint32_t rows, uint32_t bins)
         : block_(layout.block), limit_(rows), bins_(bins), lanes_(layout.lanes),
           capacity_(layout.blocks(rows, bins)), data_(std::make_unique_for_overwrite<T[]>(size_t(capacity_) * block_)),
-          next_(std::make_unique_for_overwrite<uint32_t[]>(capacity_)), directory_(size_t(lanes_) * bins)
+          next_(std::make_unique_for_overwrite<uint32_t[]>(capacity_)), directory_(size_t(lanes_) * bins),
+          runs_(lanes_)
     {}
 
     void append(unsigned lane, unsigned bin, T value)
@@ -41,7 +42,12 @@ public:
         auto& dest = directory_[size_t(lane) * bins_ + bin];
         const uint32_t offset = dest.count & (block_ - 1);
         if (offset == 0) {
-            const auto id = allocated_.fetch_add(1, std::memory_order_relaxed);
+            auto& run = runs_[lane];
+            if (run.next == run.end) {
+                run.next = allocated_.fetch_add(BlockRun::length, std::memory_order_relaxed);
+                run.end = run.next + BlockRun::length;
+            }
+            const auto id = run.next++;
             if (id >= capacity_) throw std::length_error("CPU table exceeds admitted capacity");
             if (dest.count) next_[dest.last] = id;
             else dest.first = id;
@@ -54,6 +60,7 @@ public:
     void reset()
     {
         std::fill(directory_.begin(), directory_.end(), Bin{});
+        std::fill(runs_.begin(), runs_.end(), BlockRun{});
         allocated_.store(0, std::memory_order_relaxed);
     }
 
@@ -84,6 +91,7 @@ private:
     std::unique_ptr<T[]> data_;
     std::unique_ptr<uint32_t[]> next_;
     std::vector<Bin> directory_;
+    std::vector<BlockRun> runs_;
     std::atomic<uint32_t> allocated_{0};
 };
 
@@ -342,7 +350,11 @@ void match(Layout const& layout, PlotProofParams const& params, HashBatch const&
     };
 
     std::unique_ptr<Table<Row>> queries;
-    if (query_bins > 1) queries = std::make_unique<Table<Row>>(layout, layout.query_rows, query_bins);
+    std::vector<uint64_t> present;
+    if (query_bins > 1) {
+        queries = std::make_unique<Table<Row>>(layout, layout.query_rows, query_bins);
+        present.resize(size_t(mask) / 64 + 1);
+    }
     for (unsigned section = 0; section < params.get_num_sections(); ++section) {
         std::vector<std::span<const Row>> left;
         for (unsigned i = 0; i < section_bins; ++i)
@@ -374,11 +386,25 @@ void match(Layout const& layout, PlotProofParams const& params, HashBatch const&
                 });
                 continue;
             }
+            // Mark every target across the right index's tiles before storing
+            // left queries. Each right bin owns disjoint bitmap words.
+            std::fill(present.begin(), present.end(), uint64_t{0});
+            work.parallel(query_bins, [&](unsigned, size_t bin) {
+                unsigned blocks_seen = 0;
+                input.visit(first_bin + unsigned(bin), [&](auto block) {
+                    if (!(blocks_seen++ % 16)) work.poll();
+                    for (auto const& row : block) {
+                        const auto target = row.info & mask;
+                        present[target / 64] |= uint64_t{1} << (target % 64);
+                    }
+                });
+            });
             // Bound the left batch even when a section exceeds its expected size.
             const size_t batch = layout.query_rows / layout.block;
             for (size_t first = 0; first < left.size(); first += batch) {
                 queries->reset();
                 targets(first, std::min(batch, left.size() - first), key, [&](unsigned lane, Row row, uint32_t target) {
+                    if ((present[target / 64] & (uint64_t{1} << (target % 64))) == 0) return;
                     row.info = target;
                     queries->append(lane, target >> shift, row);
                 });
