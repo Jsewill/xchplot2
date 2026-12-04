@@ -2785,6 +2785,12 @@ def check(binary, root, reference=None, suite="all"):
 
     devices = run("devices").stdout
     assert "Host CPU plotter" in devices and "backend=" not in devices
+    gpu_rows = [line for line in devices.splitlines() if "MiB VRAM" in line]
+    for row in gpu_rows:
+        ordinal = re.match(r"\s*\[(\d+)\]", row)
+        selector = re.search(r"--devices gpu(\d+)\b", row)
+        assert ordinal and selector and ordinal[1] == selector[1], row
+    assert ("System monitors can number GPUs differently" in devices) == (len(gpu_rows) > 1)
     cpu_devices = [line for line in run("devices", "-v").stdout.splitlines() if "Host CPU plotter" in line]
     assert cpu_devices and all("backend=native" in line for line in cpu_devices)
     run("bench", "-k", 18, "-n", 1, "--devices", "cpu", "--pipeline-plot", "--check-vram", "on",
@@ -3340,7 +3346,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert not requested.exists() and partial.stat().st_ino == inode
     run(*custom, "--resume", point="publication-ready", code=86)
     assert digest(partial) == before[output / rows[0][8]] and not requested.exists()
-    run(*custom, "--resume")
+    finished_batch = run(*custom, "--resume", "--no-quiet")
+    assert "[batch] wrote 1 file in " in finished_batch.stderr and " s/file)" in finished_batch.stderr
     assert digest(requested) == before[output / rows[0][8]] and requested.stat().st_ino == inode and not partial.exists()
     # batch uses the saved membership even when no group-specific flags are repeated.
     run("batch", job, "--resume", *construction, "--quiet")
@@ -3363,7 +3370,8 @@ printf '%s\n' "${COMPREPLY[@]}"
             run(*recovery)
         assert header(paths[1])[3] == 4 and (digest(paths[1]), paths[1].stat().st_ctime_ns) == grown
         assert digest(paths[0]) == before[paths[0]] and job.read_bytes() == saved
-    fresh = run(*plot)
+    fresh = run(*plot, "--no-quiet")
+    assert "6 new durable members" in fresh.stderr and "[plot] wrote 2 files in " in fresh.stderr and " s/file)" in fresh.stderr
     assert not set(fresh.stdout.splitlines()) & set(map(str, paths)), "new jobs reused plot identities"
     print("PASS file counts, membership, private manifests, fresh identities, resume and full proofs", flush=True)
 

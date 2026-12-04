@@ -736,13 +736,14 @@ void print_run_workers(char const* prefix, pos2gpu::BatchResult const& res)
     print_batch_sizing(prefix, pos2gpu::pick_batch_sizing(rates, ids), ids);
 }
 
-void print_run_summary(char const* prefix, pos2gpu::BatchResult const& res, bool verbose)
+void print_run_summary(char const* prefix, pos2gpu::BatchResult const& res, bool verbose, bool grouped)
 {
     double const per = res.plots_written
         ? res.total_wall_seconds / double(res.plots_written) : 0.0;
-    std::cerr << prefix << " wrote " << res.plots_written << " plots in "
+    char const* unit = grouped ? "file" : "plot";
+    std::cerr << prefix << " wrote " << res.plots_written << ' ' << unit << (res.plots_written == 1 ? " in " : "s in ")
               << res.total_wall_seconds << " s";
-    if (res.plots_written) std::cerr << " (" << per << " s/plot)";
+    if (res.plots_written) std::cerr << " (" << per << " s/" << unit << ')';
     if (res.plots_skipped) std::cerr << "; skipped " << res.plots_skipped;
     if (res.plots_failed)  std::cerr << "; failed "  << res.plots_failed;
     if (res.bytes_written > 0 && res.total_wall_seconds > 0.0) {
@@ -1677,8 +1678,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             char const* auto_note = !d.memory_probe_available ? "  (no matching free-memory counter for plotting)" :
                 d.auto_dispatchable ? "" : "  (auto-dispatch skips this — explicit --devices only)";
             std::printf("  %-7s%-32s %5zu MiB VRAM", tag.c_str(), d.name.c_str(), vram_mb);
+            if (!quiet) std::printf("  --devices %s", pos2gpu::device_label(int(d.id)).c_str());
             if (verbose) std::printf("  backend=%s CUs=%u sort:%s physical=%s", d.backend.c_str(), d.cu_count, sort_hint,
                 d.physical_identity.empty() ? "unknown" : d.physical_identity.c_str());
+            else if (!quiet && devices.size() > 1 && !d.physical_identity.empty()) std::printf("  %s", d.physical_identity.c_str());
             if (d.plotting_error.empty()) std::printf("%s\n", auto_note);
             else std::printf("  (%s)\n", d.plotting_error.c_str());
         }
@@ -1725,6 +1728,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         "plots run on each CPU node.\n");
         }
         if (!quiet && !verbose) std::printf("Use --devices with a listed ID, gpu, cpu, or all on plotting commands.\n");
+        if (!quiet && devices.size() > 1) std::printf("System monitors can number GPUs differently. Match the model or PCI address.\n");
         return 0;
     }
 
@@ -2281,7 +2285,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 ordinary_manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
                 res = pos2gpu::run_batch(entries, opts);
             }
-            if (!opts.quiet) print_run_summary("[batch]", res, opts.verbose);
+            if (!opts.quiet) print_run_summary("[batch]", res, opts.verbose, grouped);
             if (res.plots_failed && !ordinary_manifest.empty())
                 print_job_recovery("batch", ordinary_manifest, opts, recovery_devices, res.gpu_admission_failed || !res.lost_gpu_devices.empty());
             return batch_exit_code(res, entries.size());
@@ -3009,7 +3013,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 ordinary_manifest = io::absolute_path(job_path);
                 res = pos2gpu::run_batch(entries, opts);
             }
-            if (!plot_quiet) print_run_summary("[plot]", res, verbose);
+            if (!plot_quiet) print_run_summary("[plot]", res, verbose, group_requested);
             if (res.plots_failed && !ordinary_manifest.empty())
                 print_job_recovery("plot", ordinary_manifest, opts, recovery_devices, res.gpu_admission_failed || !res.lost_gpu_devices.empty());
             return batch_exit_code(res, entries.size());

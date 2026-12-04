@@ -1724,6 +1724,24 @@ void farming_log(fs::path const& directory)
     auto remote_config = settings; remote_config.replace(remote_config.find("localhost"), std::string("localhost").size(), "remote.example");
     { std::ofstream out(config); out << remote_config; }
     require(!LocalFarmingService::start(directory, 8000000000, grant), "an ordinary remote RPC configuration supplied local farming evidence");
+
+    write("unfinished line ", false);
+    FarmingLogSampler fragments(log);
+    auto tick = begin;
+    auto sample = [&] { tick += seconds(1); return fragments.sample(tick, wall); };
+    auto const slow = record("8.00000", wall), fast = record("0.12500", wall);
+    require(!sample(), "starting a forwarded log replayed history");
+    write(slow + fast);
+    require(sample() == 125000000, "a partial line at subscription became a farming lookup");
+    for (size_t length : {4097u, 70000u})
+    {
+        write(std::string(length, 'x'));
+        require(!sample(), "an unfinished long line became a farming lookup");
+        write(slow + fast);
+        require(sample() == 125000000, "a discarded line's suffix became a farming lookup");
+    }
+    write("noise\n" + slow + std::string(65536 - slow.size() - 1, 'x') + '\n');
+    require(sample() == 8000000000, "the first complete lookup at the bounded tail's start was lost");
     fs::remove_all(directory);
 }
 int main(int argc, char** argv)

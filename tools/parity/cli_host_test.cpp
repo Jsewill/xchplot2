@@ -1622,6 +1622,9 @@ int main(int argc, char** argv)
     int const prior_derivations = keygen_calls;
     group_args.emplace_back("--resume");
     assert(capture(group_args).first == 0 && last_entries == group_entries && keygen_calls == prior_derivations);
+    auto gpu_resume = group_args;
+    gpu_resume.insert(gpu_resume.end(), {"--devices", "gpu1"});
+    assert(capture(gpu_resume).first == 0 && last_group_options.gpu_device_id() == 1 && last_entries == group_entries);
     auto group_progress = group_args;
     group_progress.emplace_back("--progress");
     assert(capture(group_progress).first == 0);

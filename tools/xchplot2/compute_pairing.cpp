@@ -119,7 +119,7 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
         std::erase_if(rows, [](auto const& row) { return !row.selectable(); });
         require(!rows.empty(), worker ? "the matching pools require a private invitation; use compute join FILE" :
             "the matching pools require a private invitation; use compute plotting add-pool --invitation FILE");
-        unsigned number = 1;
+        size_t number = 1;
         if (rows.size() > 1)
         {
             std::cerr << (worker ? "Choose a pool to lend this machine to\n" : "Choose a pool for plotting on this machine\n");
@@ -127,9 +127,17 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
                 std::cerr << "  " << i + 1 << ". " << group_grow::DashboardTerminal::label(rows[i].name) << "  " << rows[i].id.substr(0, 12)
                           << "  " << rows[i].endpoint << "  " << rows[i].description() << '\n';
             require(terminal_input(), "several pools are available; repeat with --pool ID from the list");
-            std::cerr << "Pool number (Enter to cancel): " << std::flush;
-            auto const line = pool_number_input(); auto parsed = std::from_chars(line.data(), line.data() + line.size(), number);
-            require(parsed.ec == std::errc{} && parsed.ptr == line.data() + line.size() && number && number <= rows.size(), "pool selection cancelled");
+            for (;;)
+            {
+                std::cerr << "Pool number (Enter to cancel): " << std::flush;
+                auto const line = pool_number_input();
+                auto const first = line.find_first_not_of(" \t\r");
+                require(first != line.npos, "pool selection cancelled");
+                auto const end = line.data() + line.find_last_not_of(" \t\r") + 1;
+                auto const parsed = std::from_chars(line.data() + first, end, number);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && number && number <= rows.size()) break;
+                std::cerr << "Enter a number from 1 to " << rows.size() << ".\n";
+            }
         }
         selected = std::move(rows[number - 1]);
     }

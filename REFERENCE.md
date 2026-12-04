@@ -3763,8 +3763,13 @@ do not establish support in a released farmer or network activation.
 
 ## Devices and CPU workers
 
-`xchplot2 devices` lists the IDs accepted by `--devices`. An ordinary
-single-member `plot` without shared compute uses one GPU by default.
+`xchplot2 devices` lists each visible GPU by model and shows its `--devices`
+selector. GPU numbers follow the plotting runtime's visible device order and
+can differ from a system monitor. To match identical cards on NVIDIA systems,
+compare the PCI addresses in `xchplot2 devices -v` with
+`nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv`.
+
+An ordinary single-member `plot` without shared compute uses one GPU by default.
 Grouped plotting and `fill` can select eligible CPU and GPU resources
 automatically. CPU plotting uses xchplot2's native C++ member generator.
 A CPU worker generates and sorts the member in RAM, then hands the fragments to

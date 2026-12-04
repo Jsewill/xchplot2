@@ -683,8 +683,11 @@ void rotating_bandwidth(fs::path const& directory)
     std::array<StorageDevice, 2> pair{disks[0].device, disks[1].device};
     for (auto const& device : pair) shared.register_device(device);
     auto const begin = DiskIoGovernor::Clock::now(); shared.poll(begin);
+    shared.observe_transfer(pair[0], 200000 * 512, 0, DiskIoGovernor::Transfer::read, begin + milliseconds(100));
     counters[0].read_sectors = 200000; counters[0].busy_ms = 1000;
     require(!shared.concurrent_bandwidth(pair, begin + seconds(1)), "an isolated drive supplied aggregate controller bandwidth");
+    shared.observe_transfer(pair[0], 100000 * 512, 0, DiskIoGovernor::Transfer::read, begin + milliseconds(1100));
+    shared.observe_transfer(pair[1], 150000 * 512, 0, DiskIoGovernor::Transfer::write, begin + milliseconds(1100));
     counters[0].read_sectors += 100000; counters[0].busy_ms += 1000;
     counters[1].write_sectors = 150000; counters[1].busy_ms = 1000;
     require(std::abs(shared.concurrent_bandwidth(pair, begin + seconds(2)) - 250000 * 512.L / 1000000000) < 1e-15L,
@@ -697,6 +700,9 @@ void rotating_bandwidth(fs::path const& directory)
         !shared.observed_bulk_bandwidth("unobserved"), "read-only disk telemetry disagreed with scheduler bandwidth");
     require(concurrent > 0 && available < shared.bandwidth(pair[0], begin + seconds(5)),
         "a partial foreign load failed to reserve its bandwidth or erased a joint measurement");
+    require(std::abs(concurrent - 200000 * 512.L / 1000000000) < 1e-15L &&
+        std::abs(shared.concurrent_bandwidth(pair, begin + seconds(5)) - 250000 * 512.L / 1000000000) < 1e-15L,
+        "shared bandwidth credited another reader's active share or failed to recover when it stopped");
 
     // Both disks complete our writes. A competing sequential reader on one
     // of them cannot turn its extra sectors into bandwidth for this plot.
