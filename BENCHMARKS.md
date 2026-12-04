@@ -2,6 +2,7 @@
 
 The September GPU measurements use the pre-1.0 cipher and raw format.
 Current `.gplot` measurements cover [GPU matching with limited VRAM](#gpu-matching-with-limited-vram),
+[writing a single-member plot](#writing-a-single-member-plot),
 [native CPU plotting](#native-cpu-plotting),
 [native Windows grouped plotting](#native-windows-grouped-plotting)
 and [grouped plots on HDDs](#grouped-plots-on-hdds). See also the
@@ -12,10 +13,13 @@ Use [`xchplot2 bench`](REFERENCE.md#benchmarking) to measure your system.
 
 On December 1, 2026, a Linux Radeon RX 6700 XT built the same k28 plot
 groups before and after the matching and buffer changes. With a 10 GiB
-VRAM limit, the earlier build selected the Plain streaming tier. Reusing
-the radix sort's key storage saves 1,040 MiB at k28, so the updated build
-could use the in-memory GPU pool. Each matching kernel can also share
-candidate pairs among the threads in a workgroup.
+VRAM limit, the earlier build selected the Plain streaming tier. Experiments
+in akamaya’s fork inspired us to reuse GPU memory between stages and share
+matching work across threads. Our GPU pool reuses the radix sort's inactive
+key storage, saving 1,040 MiB at k28 and letting the updated build use the
+in-memory pool. Our matching kernels distribute candidate pairs among the
+threads in a workgroup.
+[akamaya’s GPU matching and memory experiments](https://github.com/akamaya/xchplot2/blob/b1160084a7767c9484acf3c05f1f427bb539f8c9/README.md#measured-progress)
 
 | Strength | Members per group | Earlier seconds per completed member | Updated seconds per completed member |
 |---:|---:|---:|---:|
@@ -241,7 +245,46 @@ released, the same worker instance became eligible and delivered the
 member. The published file matched the reference and passed 84 full-proof
 checks. Plot construction used RAM throughout.
 
+## Writing a single-member plot
+
+The CPU and GPU plotters use the same writer for ordinary single-member
+`.gplot` files. Measurements by akamaya of time spent writing and syncing
+plots prompted us to profile this writer. We changed its existing compressor
+to pack the low bits of fragment deltas a word at a time and divide the
+upper bits by a constant. The table gives our k28, strength-2 timings from
+sorted fragments to a durable file.
+[akamaya’s CUDA writer measurements](https://github.com/akamaya/xchplot2/blob/594331585f75bf8d9b7212a43f097d9ad178eea2/docs/NATIVE_CUDA_PLOT_EXPERIMENT_RESULTS_2026-11-23.md)
+
+| Linux build | Compression before → after | Complete writer before → after |
+|---|---:|---:|
+| Clang | 585.2 → 534.9 ms | 836.9 → 792.0 ms |
+| GCC | 586.7 → 524.5 ms | 862.9 → 785.4 ms |
+
+Each figure is the median of four runs on the same four cores of an Intel
+Core Ultra 7 270K Plus, alternating builds. All runs consumed the same
+already-generated fragments and published the same 1,002,771,036-byte file.
+When generation and writing overlap, the slower stage determines how much
+of the writer time saved reaches the completed-member interval.
+
 ## Native CPU plotting
+
+### Ten-plot CPU benchmark
+
+On a shared Intel Core Ultra 7 270K Plus, the main CLI ran
+`xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices cpu` on the local
+filesystem. Each version used one worker with all 24 CPU lanes. Each run
+published one warmup file, then measured ten more single-member plot files.
+
+| CPU generator | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---:|---:|
+| Before | 13.21 | 11.57–15.42 s | 7.97 GiB |
+| With per-lane block reservations and a target bitmap | 8.20 | 8.08–8.36 s | 7.69 GiB |
+
+Reserving consecutive table blocks lets each lane write to nearby pages.
+An exact bitmap lets the matcher skip storing queries whose target is absent
+from the right-hand table. The shared CPU generator also serves grouped plots
+and compute workers. These timings include compression and publication of
+ordinary plot files. A `fill` job also has to assemble and publish its groups.
 
 ### Batched CPU matching
 

@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <condition_variable>
 #include <chrono>
 #include <cmath>
@@ -356,27 +357,40 @@ auto group_compression_table()
 
 void compress_group_chunk(std::vector<uint8_t>& output, std::span<uint64_t const> fragments,
     uint64_t start, uint8_t k, FSE_CTable const* table,
-    std::vector<uint8_t>& high, std::vector<uint8_t>& ans, BitWriter& bits)
+    std::vector<uint8_t>& high, std::vector<uint8_t>& ans, std::vector<uint64_t>& low)
 {
     if (fragments.empty()) throw std::invalid_argument("group chunk has no proof fragments");
     high.clear();
-    bits.clear();
-    uint64_t const threshold = 178ull << (k - 8);
-    uint64_t previous = start;
+    low.clear();
+    // A delta stays within one chunk, so its upper part fits in a 32-bit word.
+    static_assert(PlotGroupFile::PROOFS_PER_CHUNK_BITS + 8 <= 32);
+    uint32_t const low_bits = k - 8;
+    uint64_t const low_mask = (1ull << low_bits) - 1;
+    uint64_t previous = start, packed_word = 0;
+    uint32_t packed_bits = 0;
     bool first = true;
     for (auto fragment : fragments) {
         if (!first && fragment == previous) continue;
         first = false;
         auto const delta = fragment - previous;
         previous = fragment;
-        auto const quotient = delta / threshold;
-        auto const remainder = delta % threshold;
-        if (quotient + 1 + k - 8 > 64)
+        auto const upper = uint32_t(delta >> low_bits);
+        auto const quotient = upper / 178;
+        uint32_t const width = quotient + 1 + low_bits;
+        if (width > 64)
             throw std::invalid_argument("unencodable group fragment delta");
-        bits.append((((1ull << quotient) - 1) << (k - 8)) |
-            (remainder & ((1ull << (k - 8)) - 1)), uint32_t(quotient + 1 + k - 8));
-        high.push_back(uint8_t(remainder >> (k - 8)));
+        uint64_t const value = (((1ull << quotient) - 1) << low_bits) | (delta & low_mask);
+        packed_word |= value << packed_bits;
+        uint32_t const remaining = 64 - packed_bits;
+        if (width >= remaining) {
+            low.push_back(packed_word);
+            packed_word = width > remaining ? value >> remaining : 0;
+            packed_bits = width - remaining;
+        } else packed_bits += width;
+        high.push_back(uint8_t(upper % 178));
     }
+    size_t const low_bytes = low.size() * sizeof(uint64_t) + (packed_bits + 7) / 8;
+    if (packed_bits) low.push_back(packed_word);
     ans.resize(POS2_FSE_compressBound(high.size()));
     size_t const size = POS2_FSE_compress_usingCTable(
         ans.data(), ans.size(), high.data(), high.size(), table);
@@ -388,7 +402,8 @@ void compress_group_chunk(std::vector<uint8_t>& output, std::span<uint64_t const
         leb >>= 7;
     } while (leb);
     output.insert(output.end(), ans.begin(), ans.begin() + size);
-    auto const bytes = bits.asBytes();
+    static_assert(std::endian::native == std::endian::little, "group bit fields require a little-endian host");
+    auto const bytes = std::span(reinterpret_cast<uint8_t const*>(low.data()), low_bytes);
     output.insert(output.end(), bytes.begin(), bytes.end());
 }
 
@@ -506,7 +521,7 @@ size_t write_plot_file_parallel(
                 auto table = entry.raw ? decltype(group_compression_table())(
                     nullptr, POS2_FSE_freeCTable) : group_compression_table();
                 std::vector<uint8_t> high, ans;
-                BitWriter bits;
+                std::vector<uint64_t> low;
                 for (uint64_t i = begin; i < end; ++i) {
                     if (check_cancelled && (i - begin) % 256 == 0) check_cancelled();
                     auto const fragments = t3_fragments.subspan(boundaries[i],
@@ -521,7 +536,7 @@ size_t write_plot_file_parallel(
                         output.insert(output.end(), chunk.begin(), chunk.end());
                     } else {
                         compress_group_chunk(output, fragments, i * range_per_chunk,
-                            k, table.get(), high, ans, bits);
+                            k, table.get(), high, ans, low);
                     }
                     chunk_sizes[i] = output.size() - offset;
                 }

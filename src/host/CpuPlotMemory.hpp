@@ -20,6 +20,13 @@ inline uint32_t member_bound(unsigned k)
     return n + (uint32_t{4} << (k - (8 - (28 - k) / 2)));
 }
 
+// A lane claims consecutive blocks so its first writes stay on nearby pages.
+// Separate cursors keep other lanes' allocations off the same cache line.
+struct alignas(64) BlockRun {
+    static constexpr uint32_t length = 16;
+    uint32_t next = 0, end = 0;
+};
+
 struct Layout {
     unsigned k, lanes, bucket_bits;
     uint32_t n, bound, buckets, block, query_rows, right_tile, heads;
@@ -41,13 +48,14 @@ struct Layout {
 
     uint32_t blocks(uint32_t rows, uint32_t bins) const
     {
-        return (rows + block - 1) / block + bins * lanes;
+        // Each other lane may still own an unused tail before the last live block.
+        return (rows + block - 1) / block + bins * lanes + (lanes - 1) * (BlockRun::length - 1);
     }
 
     uint64_t table_bytes(uint32_t rows, uint32_t bins, unsigned stride) const
     {
         return uint64_t(blocks(rows, bins)) * (uint64_t(block) * stride + sizeof(uint32_t))
-             + uint64_t(lanes) * bins * 3 * sizeof(uint32_t);
+             + uint64_t(lanes) * (bins * 3 * sizeof(uint32_t) + sizeof(BlockRun));
     }
 
     uint64_t peak_bytes(unsigned strength = 2) const
@@ -61,7 +69,8 @@ struct Layout {
             const uint32_t targets = (n / 4) >> key_bits;
             const auto tables = table_bytes(bound, buckets, input) + table_bytes(bound, buckets, output);
             if (bins == 1) return tables + uint64_t(targets) * (2 * input + sizeof(uint32_t));
-            return tables + table_bytes(query_rows, bins, input)
+            const uint64_t target_bitmap = ((uint64_t(targets) + 63) / 64) * sizeof(uint64_t);
+            return tables + table_bytes(query_rows, bins, input) + target_bitmap
                 + uint64_t(std::min(lanes, bins)) * (uint64_t(right_tile) * input + uint64_t(heads) * sizeof(uint32_t));
         };
         // The left block directory contains at most one span per block.
