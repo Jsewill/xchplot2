@@ -9291,11 +9291,20 @@ int main(int argc, char** argv) try
     replot_actionable_ranking();
     replot_preview_models(root, identity());
     replot_save_diagnostics(root);
-    if (argc == 1 || std::string(argv[1]) == "--replot-capacity-only") replot_single_member_workspace(root, input, cfg);
+    if (argc == 1 || std::string(argv[1]) == "--replot-capacity-only")
+    {
+        replot_single_member_workspace(root, input, cfg);
+        // Automatic destination scratch must be on disk, even when TMPDIR is in RAM.
+        auto const parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(parent);
+        auto name = (parent / "replot-external-projection-XXXXXX").string();
+        require(::mkdtemp(name.data()), "cannot create migration scratch projection test directory");
+        Cleanup projection_cleanup{fs::path(name)};
+        replot_external_projection(projection_cleanup.root, identity());
+    }
     if (argc == 1) { replot_legacy_destination_metadata(root); replot_execution_resource_bindings(root); }
     if (argc == 2 && std::string(argv[1]) == "--replot-capacity-only")
     {
-        temporary_admission(root, identity()); replot_external_projection(root, identity()); replot_capacity_prefix();
+        temporary_admission(root, identity()); replot_capacity_prefix();
         replot_status_protocol(root);
         construction_inspection_recovery(root, input, cfg);
         replot_bootstrap_inspection(root, input, cfg);
@@ -9350,7 +9359,7 @@ int main(int argc, char** argv) try
     }
     writers(root); group_prefetch(root, input); destination_admission(); execution_planning();
     if (prefetch_only) { std::cout << "next-group prefetch and receiver admission checks passed\n"; return 0; }
-    construction_selection(); construction_histories(); cache_frontiers(root, cfg); temporary_admission(root, identity()); replot_external_projection(root, identity());
+    construction_selection(); construction_histories(); cache_frontiers(root, cfg); temporary_admission(root, identity());
     {
         // External scratch needs physical allocation, while the existing
         // same-file cases may keep using a RAM-backed temporary directory.
