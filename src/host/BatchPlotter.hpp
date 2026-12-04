@@ -162,7 +162,7 @@ inline constexpr int kCpuWorkersMax  = -2;  // as many as fit in RAM, capped at 
 
 struct BatchOptions {
     bool verbose           = false;
-    bool tui               = false;
+    group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;
     // A command which presents published paths uses the same terminal as its progress renderer.
     std::shared_ptr<group_grow::DashboardTerminal> dashboard;

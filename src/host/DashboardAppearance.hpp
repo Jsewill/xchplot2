@@ -6,6 +6,7 @@
 
 namespace group_grow
 {
+enum class DashboardStart { off, on_request, open };
 enum class DashboardLayout { instrument, explorer };
 enum class DashboardTheme { automatic, mint, amber, light, terminal, mono };
 

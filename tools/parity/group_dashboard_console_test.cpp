@@ -302,7 +302,11 @@ void foreground(bool private_console)
         check(restored(), "dismissing the reopened dashboard did not restore the console");
     }
     {
-        group_grow::DashboardTerminal dashboard(true);
+        group_grow::DashboardTerminal dashboard(true, group_grow::DashboardTerminal::PoolPicker::Dashboard,
+            {}, group_grow::DashboardStart::on_request);
+        check(dashboard.can_display() && !dashboard.active() && restored(), "plain worker changed the original console mode");
+        keys(input, L"\r");
+        check(dashboard.foreground_keys() && dashboard.interactive(), "Enter did not open the ordinary worker console");
         frame.role = group_grow::DashboardFrame::Role::worker;
         frame.metrics[0] = {"In flight", "2 members / 0 chunks"};
         frame.add(group_grow::DashboardFrame::stages, "Accepted 2 members");

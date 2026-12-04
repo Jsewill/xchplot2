@@ -29,48 +29,56 @@ starting with version 0.15.0.
 
 Install xchplot2 on each machine from a [binary archive](INSTALL.md#binary-archives),
 use a [container](INSTALL.md#container), or [build from source](#build).
-For `FARMER_KEY`, use the farmer public key in hex from `chia keys show`.
-For `POOL_ADDRESS`, use the pool contract address for plotting from
-`chia plotnft show` on your Chia wallet machine. [Finding your plotting keys](https://docs.chia.net/reference-client/plotting/plotting-how-to/)
+A new fill needs your farmer public key (`-f`) and one pool identity. In the
+examples, replace `FARMER_KEY` with the hex key from `chia keys show` and
+`POOL_ADDRESS` with the Plot NFT contract address from `chia plotnft show`
+on your wallet machine. If you plot with an OG pool public key, use `-p`
+in place of `-c`. [Finding your plotting keys](https://docs.chia.net/reference-client/plotting/plotting-how-to/)
 
 ### Replot a full PoS1 farm
 
-On the machine with the plot drives, preview an in-place conversion to k28
-PoS2 plots. With no drive paths, a fresh replot uses the plot directories
-in your harvester configuration. Replace the two paths with your Chia data
-directory and the absolute path to its installed `chia` executable. If Chia
-is on your PATH, `command -v chia` on Linux or `(Get-Command chia.exe).Source`
-in PowerShell shows that path.
+Run this on the harvester to replace eligible PoS1 plots with k28 PoS2 plots.
+By default it uses the plot directories in your Chia configuration. On a
+full drive, it can delete old plots to make room for the first replacement.
 
 ```bash
-xchplot2 plan --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia
+xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 ```
 
-Check how many old plots were selected, how many replacements are planned
-and how much space may be freed ahead of time. The preview leaves the farm
-untouched. When you're ready, run the same selection with your plotting keys.
+xchplot2 looks for `chia` on your `PATH`, then in the usual installation
+locations. It uses `CHIA_ROOT` for the data directory if set, otherwise
+`.chia/mainnet` in your home directory. Use `--chia-executable FILE` to
+select another Chia installation or `--chia-root DIR` to select another
+data directory. You can set either one independently.
+
+To replace old plots from just one configured directory, add
+`--replot-source-root /mnt/plots`. Repeat it to include more directories.
+xchplot2 still accounts for the plots your harvester is farming elsewhere.
+
+`fill` plans automatically. For an **optional preview**, run the following
+without plotting keys. It shows which drives are selected and how much space
+may be freed. Add `--verbose` to list individual files.
 
 ```bash
-xchplot2 fill --replot --chia-root ~/.chia/mainnet --chia-executable /opt/chia/bin/chia \
-  -f FARMER_KEY -c POOL_ADDRESS --tui
+xchplot2 plan --replot
 ```
 
-Execution needs a synced node on a network where PoS2 is active, a connected
-farmer and compatible harvester, and a running PoS2 solver.
+The preview reads your harvester and full node. To start replotting, you need
+a synced node on a network where PoS2 is active, a connected farmer and
+compatible harvester, and a running PoS2 solver.
 
-**On a full drive**, the default `--replot-delete-ahead auto` can delete
-whole old plots to make room for the first replacement. The preview shows
-the limit. If the drive has no space for recovery records, the preview names
+The preview shows the deletion limit for `--replot-delete-ahead auto`.
+If a drive has no space for recovery records, the preview names
 the drive and tells you how many bytes to free before starting. To keep each
 old plot until its replacement is ready, add `--replot-delete-ahead off` to
-both commands. The planner can start with a smaller group that fits the
-available space and use larger groups as old plots retire. To resume, run
-`xchplot2 fill DIR` with any available plot directory in the job.
+`fill` and to any preview. The planner can start with a smaller group that
+fits the available space and use larger groups as old plots retire. To resume,
+run `xchplot2 fill DIR` with any available plot directory in the job.
 [Replotting, shared compute and recovery](REFERENCE.md#replacing-an-existing-farm)
 
-To include a remote worker in a replot, set up the pool before the preview.
-Run `xchplot2 compute create` on the plotting machine and `xchplot2 compute join`
-on the worker. The replot uses workers that fit its farming limits.
+To include a remote worker in a replot, run `xchplot2 compute create` on the
+plotting machine and `xchplot2 compute join` on the worker before the replot
+or its preview. The replot uses workers that fit its farming limits.
 
 ### Fill drives with one remote worker
 
@@ -79,13 +87,16 @@ The machine with the drives plots locally and writes the files. A second
 machine on the same LAN can generate additional members and send them back.
 
 **1. On the machine with the drives**, replace `/mnt/farm` with the
-directory containing your mounted plot drives.
+directory containing your mounted plot drives. The optional `--tui` opens
+the dashboard immediately. You can also open it later by pressing Enter on
+an empty line during an interactive fill.
 
 ```bash
 xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
 ```
 
-**2. On the worker**, run this command while the fill is running.
+**2. On the worker**, run this command while the fill is running. It needs
+no plotting keys or drive paths.
 
 ```bash
 xchplot2 compute join
@@ -105,8 +116,8 @@ plotting machine’s LAN address and the port shown under **Broker**.
 
 ### Preview the drives or resume later
 
-Run `xchplot2 plan /mnt/farm` to see the selected drives before writing
-anything. A new fill uses eligible mounted drives beneath the supplied
+For an optional preview of the selected drives, run `xchplot2 plan /mnt/farm`.
+A new fill uses eligible mounted drives beneath the supplied
 directory. If there are no mounts beneath it, the directory itself is the
 destination. Use `--directory-only` to target the parent itself, or pass
 specific directories to write into a subdirectory on each drive.
@@ -169,14 +180,18 @@ With no paths, `xchplot2 plan` lists candidate volumes. Use
 the plot directories in your harvester configuration. If you plot on a
 different machine, use the [intended harvester's profile](REFERENCE.md#farming-layout).
 
-Add `--tui` to `fill` to see seconds per newly published member, members on
-disk, and which workers are delivering results. Press `4` for Plot activity to
+Press **Enter on an empty line** during a foreground `fill` to open the
+dashboard, or start with `--tui` to open it immediately. It shows seconds per
+newly published member, members on disk, and which workers are delivering
+results. Press `4` for Plot activity to
 follow a group through publication or see why it is waiting. Press `5` for
 Farm to check a drive for missing groups, then `o` for Farm observations.
 With a harvester log connected, you can see which lookups went over their
 deadline while plotting. Press Enter for row details and Esc to go back.
 Press `q` to return to ordinary output while plotting continues. Press **Enter**
-in that terminal to bring the dashboard back. To watch from a second terminal,
+in that terminal to bring the dashboard back. On Linux, you can also run the
+printed `kill -USR1 PID` command from another terminal to open it in the original
+terminal. To watch from a second terminal,
 run `xchplot2 status /mnt/plots --tui` there. When the fill reaches
 its limit, Operations shows what finished and why.
 Press `t` to switch between Instrument panel and Farm explorer or change the
@@ -219,8 +234,9 @@ For unattended retries on removable drives, use `xchplot2 fill --resume` with an
 On the worker, `xchplot2 compute discover` lists nearby pools.
 Use `xchplot2 compute join --pool ID` to choose one explicitly or
 `xchplot2 compute join --tui` to choose a pool and watch the work this
-machine accepts and sends. Press `q` to hide the dashboard while lending
-continues and **Enter** to bring it back. To watch from a second terminal on
+machine accepts and sends. A foreground `compute join` also opens its
+dashboard when you press **Enter on an empty line**. Press `q` to hide it while
+lending continues. To watch from a second terminal on
 that machine, run `xchplot2 compute status --tui`. Add `--background` to `compute join`
 to keep lending at future logins, or `--lend-when idle` to wait for low CPU
 and GPU activity. `xchplot2 compute leave` finishes accepted work and stops lending.

@@ -140,6 +140,7 @@ void load_harvester_profile(pos2gpu::GroupOptions& result, bool migration = fals
     {
         group_grow::ChiaDetectionOptions options;
         options.root = result.chia_root; options.executable = result.chia_executable;
+        options.discover_chia = result.farm_adapter == "chia";
         options.max_memory_bytes = std::min(result.max_ram / 8, uint64_t(256 * mib));
         if (result.farming_lookup_workers) options.lookup_workers = unsigned(*result.farming_lookup_workers);
         result.farming_profile = std::make_shared<group_grow::FarmingProfile>(group_grow::detect_farming_profile(options));
@@ -395,6 +396,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     result.backend = "auto";
 #endif
     result.command = command;
+    using group_grow::DashboardStart;
+    if (command == "fill" || command == "grow" || command == "plot") result.tui = DashboardStart::on_request;
     result.plan_only = command == "plan";
     result.resume = command == "grow";
     result.replot_status = command == "status";
@@ -500,7 +503,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--no-inventory") { result.inventory = false; continue; }
         if (key == "--status") { result.replot_status = true; continue; }
         if (key == "--no-status") { result.replot_status = command == "status"; continue; }
-        if (key == "--tui" || key == "--no-tui") { result.tui = key == "--tui"; continue; }
+        if (key == "--tui" || key == "--no-tui") { result.tui = key == "--tui" ? DashboardStart::open : DashboardStart::off; continue; }
         if (key == "--watch") { result.status_watch = true; continue; }
         if (key == "--no-watch") { result.status_watch = false; continue; }
         if (key == "--inspect") { result.status_inspect = true; continue; }
@@ -781,9 +784,10 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     }
     bool const farm_command = command == "fill" || command == "plan";
     require(!result.directory_only || farm_command, "--directory-only applies to plan or fill destinations");
-    require(!result.tui || result.replot_status || command == "plan" || command == "fill" || command == "grow" || command == "plot",
+    bool const open_dashboard = result.tui == DashboardStart::open;
+    require(!open_dashboard || result.replot_status || command == "plan" || command == "fill" || command == "grow" || command == "plot",
         "--tui is available for planning, plotting or status");
-    require(!result.tui || progress != 0, "choose --tui or --no-progress");
+    require(!open_dashboard || progress != 0, "choose --tui or --no-progress");
     require((!result.status_watch && !result.status_inspect) || result.replot_status, "--watch and --inspect require status");
     require(!result.status_live || result.replot_status, "--live requires status");
     require(!status_timeout_set || (result.replot_status && result.status_live), "--timeout-ms requires status --live");
@@ -960,12 +964,14 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(command.empty() || !result.quiet || !result.verbose, "--quiet and --verbose are mutually exclusive");
     // Match plot/batch: an explicit progress choice wins; otherwise use stderr
     // TTY detection, with quiet suppressing the automatic progress display.
-    if (result.tui || progress >= 0) result.progress = result.tui || progress != 0;
+    if (open_dashboard || progress >= 0) result.progress = open_dashboard || progress != 0;
 #ifdef _WIN32
     else result.progress = !result.quiet && ::_isatty(::_fileno(stderr)) != 0;
 #else
     else result.progress = !result.quiet && ::isatty(::fileno(stderr)) != 0;
 #endif
+    if (result.tui == DashboardStart::on_request && (result.quiet || !result.progress || result.plan_only || result.replot_status))
+        result.tui = DashboardStart::off;
     result.directory_farm = farm_command || (directory_target &&
         (!result.group_members || !result.destinations.empty() || result.plan_only || farming_options));
     if (!result.directory_farm && result.resume && directory_target)

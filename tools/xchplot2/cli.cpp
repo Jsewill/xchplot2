@@ -71,6 +71,7 @@ extern char** environ;
 #endif
 
 namespace {
+using group_grow::DashboardStart;
 
 bool read_dashboard_option(group_grow::DashboardAppearanceOptions& options, int& index, int argc, char** argv)
 {
@@ -173,12 +174,15 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
     out
         << "Usage:\n"
         << "  " << prog << " plan [OPTIONS] [--] [DIR...]\n"
-        << "  " << prog << " fill [OPTIONS] [-r|--resume] [--] [DIR...]\n"
+        << "  " << prog << " fill [OPTIONS] [--] [DIR... | PLAN]\n"
+        << "  " << prog << " fill --replot [OPTIONS] [DIR...]\n"
+        << "  " << prog << " fill --resume [OPTIONS] [DIR...]\n"
         << "  " << prog << " status [DIR|PLAN|--manifest FILE] [--watch] [--inspect] [--live] [--tui]\n"
         << "  " << prog << " pause|drain|resume|retire [DIR|--manifest FILE] [--destination DIR]...\n"
         << "  " << prog << " grow FILE [--max-members N] [OPTIONS]\n"
         << "  " << prog << " compute COMMAND [OPTIONS]\n"
         << "    Farming-layout preview, capacity-driven plotting, group growth and shared compute.\n"
+        << "    A new ordinary fill needs supplied or discovered destinations, or a saved plan.\n"
         << "    Use COMMAND --help for its options. Previews write only requested plan or profile exports.\n"
         << "  " << prog << " test <k> <group_id_hex> [strength] [plot_index] [collection] [verbose]\n"
         << "         [--raw] [-o|--out DIR] [-m|--memo HEX] [-N|--out-name NAME]\n"
@@ -198,8 +202,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    synthetic unfarmable plots (default queue: 1 warmup + 10 measured\n"
         << "    plots/worker). Each .gplot file is removed after measurement.\n"
         << "    Add --keep to retain the plots in the output directory.\n"
-        << "  " << prog << " plot -k K -n N -f HEX  ( -p HEX | --pool-ph HEX | -c xch1... )\n"
-        << "         [-s S] [-o DIR] [-i N] [-g N] [-S HEX] [-v] [-q]\n"
+        << "  " << prog << " plot -f FARMER_KEY (-c POOL_ADDRESS | --pool-ph HEX | -p POOL_KEY)\n"
+        << "         [-k K] [-n N] [-s S] [-o DIR] [-i N] [-g N] [-S HEX] [-v] [-q]\n"
         << "         [-r|--resume] [--manifest FILE] [--continue-on-error]\n"
         << "         [--group-members N] [--construction auto|incremental|staged|merged|external]\n"
         << "         [--compute auto|off] [--compute-local on|off] [--compute-directory DIR]\n"
@@ -211,12 +215,12 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    -c, --pool-contract-address ADR : Chia bech32m address (xch1.../txch1...);\n"
         << "                                      decoded internally to a 32-byte hash.\n"
         << "    -k, --k K                       : k size: 28 for farming (default); smaller sizes for testing.\n"
-        << "    -n, --num N                     : number of plots to create.\n"
+        << "    -n, --num N                     : number of output files (default 1).\n"
         << "    --group-members N               : members per file, 1..65535.\n"
         << "                                      -n still counts files; default is one member per file.\n"
         << "    -j, --workers N                 : shared plotting CPU budget for grouped jobs.\n"
         << "    -s, --strength S                : v2 PoS strength (default 2).\n"
-        << "    -o, --out DIR                   : output directory.\n"
+        << "    -o, --out DIR                   : output directory (default current directory).\n"
         << "    --manifest FILE                 : save/reuse this job manifest (default: unique\n"
         << "                                      xchplot2-job-*.tsv in the output directory).\n"
         << "    -i, --plot-index N              : member index (must be 0 for single-member groups).\n"
@@ -374,15 +378,18 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
         return;
     }
     if (command == "plot")
-        out << " -f FARMER_KEY -c POOL_ADDRESS [OPTIONS]\n"
-            "Create plots and save a resumable job. Farming uses k=28; other sizes are test-only.\n"
-            "  -n, --num N           plots to create\n"
-            "  -o, --out DIR         output directory\n"
+        out << " -f FARMER_KEY (-c POOL_ADDRESS | --pool-ph HEX | -p POOL_KEY) [OPTIONS]\n"
+            "Create plots and save a resumable job. The default is one k28 file. Smaller sizes are for testing.\n"
+            "  -f, --farmer-pk HEX   farmer public key\n"
+            "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address\n"
+            "  --pool-ph HEX         pool contract puzzle hash\n"
+            "  -p, --pool-pk HEX     OG pool public key\n"
+            "  -n, --num N           number of output files\n"
+            "  -o, --out DIR         output directory (default current directory)\n"
             "  -d, --devices SPEC    cpu, gpu, all, or selected device IDs\n"
             "  -M, --max-host-ram N  host RAM budget (for example, 14G)\n"
             "  -r, --resume          continue a saved job\n"
-            "  --manifest FILE      choose the saved job file\n"
-            "  --pool-ph HEX        pool hash instead of a contract address; --pool-pk also supported\n";
+            "  --manifest FILE       choose the saved job file\n";
     else if (command == "batch")
         out << " MANIFEST [OPTIONS]\n"
             "Run or resume a saved plotting job.\n"
@@ -422,7 +429,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
     out << "  -v, --verbose       show diagnostics and detailed measurements\n"
         "  -q, --quiet         suppress informational output; keep results and errors\n";
     if (command == "plot" || command == "batch")
-        out << "  --tui                     open the live plotting dashboard. Press q to hide it and Enter to reopen it\n"
+        out << "  --tui                     open the live dashboard immediately. During plotting, Enter opens it and q hides it\n"
             << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help;
     if (command == "plot" || command == "batch" || command == "bench")
         out << "  --progress / --no-progress  override automatic terminal progress\n";
@@ -1265,6 +1272,9 @@ bool group_value_option(std::string_view option)
 }
 
 // Automatic offers and explicit defaults must preserve single-member manifest semantics.
+constexpr char single_member_pool_help[] =
+    "--tier pool requires grouped plotting. Use --tier auto for ordinary single members to select the pool when it fits.";
+
 bool requests_group_executor(std::vector<std::string> const& options)
 {
     std::map<std::string_view, std::string_view> effective;
@@ -2135,6 +2145,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         std::string recovery_devices;
         pos2gpu::BatchOptions opts{};
         std::vector<std::string> group_options;
+        opts.tui = DashboardStart::on_request;
         std::string single_member_tuning;
         std::string_view compute_mode = "auto";
         bool literal = false;
@@ -2152,7 +2163,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 if (!manifest.empty()) { std::cerr << "Error: unexpected argument: " << a << '\n'; return 1; }
                 manifest = a; continue;
             }
-            if (a == "--tui" || a == "--no-tui") opts.tui = a == "--tui";
+            if (a == "--tui" || a == "--no-tui") opts.tui = a == "--tui" ? DashboardStart::open : DashboardStart::off;
             else if (group_grow::DashboardAppearanceOptions::accepts(a)) {
                 if (!read_dashboard_option(opts.appearance, i, argc, argv)) return 1;
             }
@@ -2258,8 +2269,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             return 1;
         }
         if (manifest.empty()) { print_command_help(argv[0], mode, std::cerr); return 1; }
-        if (opts.tui && progress_tri == 0) { std::cerr << "Choose --tui or --no-progress.\n"; return 1; }
-        opts.progress = opts.tui || resolve_progress(progress_tri, opts.quiet);
+        if (opts.tui == DashboardStart::open && progress_tri == 0) { std::cerr << "Choose --tui or --no-progress.\n"; return 1; }
+        opts.progress = opts.tui == DashboardStart::open || resolve_progress(progress_tri, opts.quiet);
+        if (opts.tui == DashboardStart::on_request && (!opts.progress || opts.quiet)) opts.tui = DashboardStart::off;
         try {
             bool saved_plot_job = false;
             auto entries = pos2gpu::parse_manifest(manifest, &saved_plot_job);
@@ -2285,7 +2297,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             } else {
                 if (compute_mode != "auto" && compute_mode != "off")
                     throw std::invalid_argument("--compute requires auto or off");
-                if (requests_group_executor(group_options) || opts.streaming_tier == "pool")
+                if (opts.streaming_tier == "pool") throw std::invalid_argument(single_member_pool_help);
+                if (requests_group_executor(group_options))
                     throw std::invalid_argument("group construction options require a grouped manifest created with plot --group-members");
                 ordinary_manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
                 res = pos2gpu::run_batch(entries, opts);
@@ -2494,7 +2507,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         std::vector<int> plot_cpu_node_ids;  // --devices cpu0,cpu1
         bool plot_use_all_cpu_nodes = false; // --devices cpu / all
         bool plot_shard_plot      = false;
-        bool plot_tui = false;
+        auto plot_tui = DashboardStart::on_request;
         group_grow::DashboardAppearanceOptions plot_appearance;
         int  plot_progress_tri    = -1;  // -1 auto (TTY), 0 off, 1 on
         bool plot_quiet           = false;
@@ -2553,7 +2566,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if  (a == "--no-verbose")              verbose = false;
             else if  (a == "-q" || a == "--quiet")      plot_quiet = true;
             else if  (a == "--no-quiet")                plot_quiet = false;
-            else if  (a == "--tui" || a == "--no-tui")  plot_tui = a == "--tui";
+            else if  (a == "--tui" || a == "--no-tui")  plot_tui = a == "--tui" ? DashboardStart::open : DashboardStart::off;
             else if (group_grow::DashboardAppearanceOptions::accepts(a)) {
                 if (!read_dashboard_option(plot_appearance, i, argc, argv)) return 1;
             }
@@ -2787,10 +2800,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             opts.has_max_host_ram  = plot_has_max_host_ram;
             opts.max_host_ram      = plot_max_host_ram;
             opts.quiet             = plot_quiet;
-            if (plot_tui && plot_progress_tri == 0) throw std::invalid_argument("choose --tui or --no-progress");
+            if (plot_tui == DashboardStart::open && plot_progress_tri == 0) throw std::invalid_argument("choose --tui or --no-progress");
             opts.tui = plot_tui;
             opts.appearance = plot_appearance;
-            opts.progress          = plot_tui || resolve_progress(plot_progress_tri, plot_quiet);
+            opts.progress          = plot_tui == DashboardStart::open || resolve_progress(plot_progress_tri, plot_quiet);
+            if (opts.tui == DashboardStart::on_request && (!opts.progress || plot_quiet)) opts.tui = DashboardStart::off;
 
             namespace io = group_grow::file_io;
             auto const output_directory = io::normalized_absolute(io::native_path(out_dir));
@@ -2936,7 +2950,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             if (group_requested && !group_commands_available()) return 1;
             if (!group_requested && plot_streaming_tier == "pool") {
-                std::cerr << "Error: an explicit pool tier requires --group-members; ordinary plotting selects it automatically\n";
+                std::cerr << "Error: " << single_member_pool_help << '\n';
                 return 1;
             }
             pos2gpu::GroupOptions parsed_group_options;
@@ -2997,8 +3011,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #ifdef XCHPLOT2_GROUP_COMMANDS
             pos2gpu::locate_saved_plot_outputs(entries, opts);
 #endif
-            if (opts.tui) opts.dashboard = std::make_shared<group_grow::DashboardTerminal>(false,
-                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance));
+            if (group_grow::DashboardTerminal::available(opts.tui)) opts.dashboard = std::make_shared<group_grow::DashboardTerminal>(false,
+                group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance), opts.tui);
             std::mutex output_mutex;
             opts.on_plot_ready = [&](pos2gpu::BatchEntry const& entry) {
                 auto path = io::path_text(io::native_path(entry.out_dir) / io::native_path(entry.out_name));

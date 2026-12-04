@@ -106,6 +106,7 @@ struct ChiaDetectionOptions
     std::chrono::milliseconds timeout{10000};
     uint64_t max_output_bytes = 16 * 1024 * 1024;
     uint64_t max_memory_bytes = 256 * 1024 * 1024;
+    bool discover_chia = true;
 };
 inline uint64_t farming_profile_metadata_memory(FarmingProfileMetadata const& profile)
 {
@@ -958,17 +959,89 @@ inline std::string host_name()
 }
 inline std::filesystem::path chia_root(std::filesystem::path supplied)
 {
-    if (supplied.empty()) { if (auto value = std::getenv("CHIA_ROOT")) supplied = value; }
 #ifdef _WIN32
-    auto const home = std::getenv("USERPROFILE");
+    auto const* configured = ::_wgetenv(L"CHIA_ROOT");
+    auto const* home = ::_wgetenv(L"USERPROFILE");
 #else
-    auto const home = std::getenv("HOME");
+    auto const* configured = std::getenv("CHIA_ROOT");
+    auto const* home = std::getenv("HOME");
 #endif
+    if (supplied.empty() && configured && *configured) supplied = configured;
     if (supplied.empty() && home && *home) supplied = std::filesystem::path(home) / ".chia/mainnet";
-    auto const encoded = supplied.generic_u8string(); std::string const value(encoded.begin(), encoded.end());
-    if (home && value == "~") supplied = std::filesystem::path(home);
-    else if (home && value.starts_with("~/")) supplied = std::filesystem::path(home) / value.substr(2);
+    auto part = supplied.begin();
+    if (home && part != supplied.end() && *part == "~")
+    {
+        std::filesystem::path expanded(home);
+        while (++part != supplied.end()) expanded /= *part;
+        supplied = std::move(expanded);
+    }
     return supplied.empty() ? supplied : file_io::normalized_absolute(supplied);
+}
+inline constexpr char chia_executable_not_found[] = "Could not find the Chia CLI. Set --chia-executable FILE to its installed path";
+inline std::filesystem::path find_chia_executable()
+{
+    namespace fs = std::filesystem;
+    auto executable = [](fs::path const& candidate) -> fs::path
+    {
+        std::error_code error;
+        auto path = fs::canonical(candidate, error);
+        if (error || !fs::is_regular_file(path, error)) return {};
+#ifndef _WIN32
+        if (::access(path.c_str(), X_OK)) return {};
+#endif
+        return path;
+    };
+#ifdef _WIN32
+    auto const* search = ::_wgetenv(L"PATH");
+    constexpr wchar_t separator = L';';
+    fs::path const cli = L"resources/app.asar.unpacked/daemon/chia.exe";
+    std::vector<fs::path> installations;
+    if (auto const* local = ::_wgetenv(L"LOCALAPPDATA"); local && *local)
+        installations.push_back(fs::path(local) / L"Programs/Chia");
+    if (auto const* shared = ::_wgetenv(L"ProgramFiles"); shared && *shared)
+        installations.push_back(fs::path(shared) / L"Chia");
+#else
+    auto const* search = std::getenv("PATH");
+    constexpr char separator = ':';
+#endif
+    if (search)
+    {
+        std::basic_istringstream<fs::path::value_type> entries(search);
+        fs::path::string_type entry;
+        while (std::getline(entries, entry, separator))
+        {
+#ifdef _WIN32
+            if (entry.size() >= 2 && entry.front() == L'"' && entry.back() == L'"')
+                entry = entry.substr(1, entry.size() - 2);
+#endif
+            fs::path const directory(entry);
+            if (!file_io::is_absolute_path(directory)) continue;
+#ifdef _WIN32
+            // The install root's Chia.exe launches Electron. Its CLI lives
+            // under resources, including when the root itself is on PATH.
+            std::error_code error;
+            auto const installer = fs::is_directory(directory / L"resources/app.asar.unpacked", error) ||
+                fs::is_regular_file(directory / L"resources/app.asar", error) ||
+                std::any_of(installations.begin(), installations.end(), [&](auto const& root) {
+                    return fs::equivalent(directory, root, error);
+                });
+            auto path = executable(directory / (installer ? cli : fs::path(L"chia.exe")));
+#else
+            auto path = executable(directory / "chia");
+#endif
+            if (!path.empty()) return path;
+        }
+    }
+#ifdef _WIN32
+    for (auto const& root : installations) if (file_io::is_absolute_path(root))
+        if (auto path = executable(root / cli); !path.empty()) return path;
+#else
+    for (auto const* file : {"/usr/bin/chia", "/usr/local/bin/chia"})
+        if (auto path = executable(file); !path.empty()) return path;
+    if (auto const* home = std::getenv("HOME"); home && file_io::is_absolute_path(home))
+        return executable(fs::path(home) / ".local/bin/chia");
+#endif
+    return {};
 }
 inline Json const& required_field(Json const& object, char const* key)
 {
@@ -1084,7 +1157,11 @@ inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options
     if (config.workers && !options.lookup_workers) result.config.lookup_workers = *config.workers;
     if (options.lookup_workers) result.config_status += "; using explicit lookup worker budget";
     if (!config.local_rpc) { result.inventory_status = "unavailable: Chia self_hostname is not a supported loopback address"; return result; }
-    auto executable = options.executable.empty() ? std::filesystem::path("chia") : options.executable;
+    if (options.executable.empty() && !options.discover_chia)
+    { result.inventory_status = "unavailable: select the installed reader with --chia-executable FILE."; return result; }
+    auto executable = options.executable.empty() ? find_chia_executable() : options.executable;
+    if (executable.empty())
+    { result.inventory_status = std::string("unavailable: ") + chia_executable_not_found + "."; return result; }
     uint64_t const capture_limit = std::min(options.max_output_bytes, options.max_memory_bytes / 4);
     if (!capture_limit) { result.inventory_status = "unavailable: detection memory budget is too small"; return result; }
     auto version = run_chia(executable, root, "get_version", options.timeout, capture_limit);

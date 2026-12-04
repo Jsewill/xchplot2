@@ -5,21 +5,25 @@ Add the extracted bin directory to PATH to run the CLI elsewhere.
 
 Replot a full PoS1 farm
 
-In PowerShell on the harvester, set the paths to the farm's Chia data
-directory and installed chia.exe. Preview the configured drives first.
-If chia.exe is on your PATH, (Get-Command chia.exe).Source shows its path.
+Run this in PowerShell on the harvester to replace eligible PoS1 plots in
+its configured plot directories. On a full drive the default can delete old
+plots to make room.
 
-  $farm = "$env:USERPROFILE\.chia\mainnet"
-  $chia = "C:\path\to\chia.exe"
-  .\bin\xchplot2.exe plan --replot --chia-root $farm --chia-executable $chia
+  .\bin\xchplot2.exe fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
-To replace the selected old plots, use the same paths and your plotting keys.
+Use the farmer public key from chia keys show and the Plot NFT contract
+address from chia plotnft show. xchplot2 looks for chia.exe on PATH, then
+in the usual per-user and system-wide install locations. The data directory
+defaults to CHIA_ROOT if set, otherwise .chia\mainnet in your user profile.
+You can override either with --chia-executable FILE or --chia-root DIR.
 
-  .\bin\xchplot2.exe fill --replot --chia-root $farm --chia-executable $chia -f FARMER_KEY -c POOL_ADDRESS --tui
+fill plans automatically. For an optional preview, run this without keys.
 
-On a full drive the default can delete whole old plots to make room.
-Add --replot-delete-ahead off to both commands to require room for the
-replacement first. Resume with .\bin\xchplot2.exe fill DIR on a member drive.
+  .\bin\xchplot2.exe plan --replot
+
+To keep each old plot until its replacement is ready, add
+--replot-delete-ahead off to fill and to any preview.
+Resume with .\bin\xchplot2.exe fill DIR on a member drive.
 The farmer, harvester, solver and synced full node must support active PoS2.
 
 Fill drives with one remote worker
@@ -34,10 +38,12 @@ xchplot2 directory on the machine named below.
     .\bin\xchplot2.exe compute join
 
 Replace D:\Plots with your plot directory or the parent of your mounted
-plot drives. Use the farmer public key in hex from chia keys show and the
-pool contract address from chia plotnft show on your Chia wallet machine.
+plot drives. Use the same kinds of plotting keys as above. The worker
+needs no keys or drive paths. The optional --tui opens the dashboard immediately.
 On first use, fill starts a compute pool when RAM permits. Leave the worker
 running. Press 3 for Workers on the plotting machine to see its deliveries.
+If you started fill without --tui, press Enter on an empty line to open the
+dashboard. Press q to hide it while plotting continues.
 
 x86_64 requirements:
   Windows 10 22H2, Windows 11, or Windows Server 2022/2025, x86_64.

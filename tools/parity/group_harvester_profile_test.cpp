@@ -342,12 +342,49 @@ void config_tests()
         check(!value.workers && value.status.starts_with("unsupported:"), "unsupported Chia config was treated as observed");
     }
 }
+#ifdef _WIN32
+void windows_chia_installations(fs::path const& root)
+{
+    struct Environment
+    {
+        wchar_t const* name;
+        std::wstring previous;
+        Environment(wchar_t const* key, fs::path const& directory) : name(key)
+        {
+            if (auto const* value = ::_wgetenv(name)) previous = value;
+            check(!::_wputenv_s(name, directory.c_str()), "could not isolate the Chia installation fixture");
+        }
+        ~Environment() { ::_wputenv_s(name, previous.c_str()); }
+    };
+    auto const account = root / L"local data", shared = root / L"program files";
+    auto const daemon = fs::path(L"resources/app.asar.unpacked/daemon/chia.exe");
+    auto const user_cli = account / L"Programs/Chia" / daemon, machine_cli = shared / L"Chia" / daemon;
+    for (auto const& path : {user_cli, machine_cli})
+    {
+        fs::create_directories(path.parent_path());
+        write(path, "Chia CLI fixture");
+    }
+    write(shared / L"Chia/Chia.exe", "Chia desktop fixture");
+    Environment local(L"LOCALAPPDATA", account), program_files(L"ProgramFiles", shared);
+    {
+        Environment search(L"PATH", shared / L"Chia");
+        check(profile_detail::find_chia_executable() == fs::canonical(machine_cli), "installer root on PATH did not select its daemon CLI");
+    }
+    Environment search(L"PATH", root / L"absent");
+    check(profile_detail::find_chia_executable() == fs::canonical(user_cli), "per-user Chia installation was not found");
+    fs::remove(user_cli);
+    check(profile_detail::find_chia_executable() == fs::canonical(machine_cli), "machine-wide Chia installation was not found");
+}
+#endif
 void process_tests(fs::path const& executable)
 {
     auto root = fs::temp_directory_path() / utf8_path("xchplot2-profile-test space-\xc3\xa9-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(root / "config");
     struct Cleanup { fs::path root; ~Cleanup() { std::error_code error; fs::remove_all(root, error); } } cleanup{root};
+#ifdef _WIN32
+    windows_chia_installations(root);
+#endif
     auto const config_path = root / "config/config.yaml";
     std::string const local = "self_hostname: localhost\nharvester:\n  num_threads: 30\n";
     std::string const inventory = "{\"success\":true,\"plots\":[{\"size\":32},{\"size\":130,\"group_size\":25},{\"size\":131,\"group_size\":7}],\"failed_to_open_filenames\":[\"private/path\"],\"not_found_filenames\":[\"no-key\"]}";

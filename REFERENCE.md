@@ -11,11 +11,13 @@
 
 ## Plotting and recovery
 
+To plot a single k28 file at the default strength of 2, supply your farmer
+public key and one pool identity. This example uses a Plot NFT contract
+address. Omit `-o` to write in the current directory, or add `-n 10` to make
+ten files.
+
 ```bash
-xchplot2 plot -k 28 -n 10 \
-    -f <farmer-pk> \
-    -c <pool-contract-address> \
-    -o <output-dir>
+xchplot2 plot -f "$FARMER_PK" -c "$POOL_ADDRESS" -o /mnt/plots
 ```
 
 | Option | Meaning |
@@ -25,10 +27,10 @@ xchplot2 plot -k 28 -n 10 \
 | `--group-members N` | Members per file, 1..65535; default 1 |
 | `--compute auto\|off` | Use saved compute pool membership when present; default `auto` |
 | `-s`, `--strength S` | Proof strength from 2 through `min(17, k - 3)` (default 2) |
-| `-f`, `--farmer-pk HEX` | Farmer public key, 96 hex characters |
-| `-p`, `--pool-pk HEX` | Pool public key, 96 hex characters |
-| `--pool-ph HEX` | Pool puzzle hash, 64 hex characters |
-| `-c`, `--pool-contract-address ADDRESS` | Pool contract address, `xch1...` or `txch1...` |
+| `-f`, `--farmer-pk HEX` | Required for a new plot. Farmer public key, 96 hex characters. |
+| `-p`, `--pool-pk HEX` | Choose one pool identity. This form takes a 96-character hex public key. |
+| `--pool-ph HEX` | Alternative pool identity for a 64-character hex puzzle hash. |
+| `-c`, `--pool-contract-address ADDRESS` | Alternative pool identity for a contract address starting with `xch1` or `txch1`. |
 | `-o`, `--out DIR` | Output directory; default current directory |
 | `-d`, `--devices SPEC` | Select [GPUs and CPU workers](#devices-and-cpu-workers) |
 | `-M`, `--max-host-ram SIZE` | Host-memory budget, such as `8G` or `512M` |
@@ -157,7 +159,10 @@ xchplot2 compute join --tui --tui-theme terminal
 You can set `tui-layout` and `tui-theme` in `[defaults]` or a command section
 such as `[fill]` or `[compute.join]` in your TOML config. Command-line values
 override the config, which overrides the preference saved with `s`. Add `--tui`
-when you want to open the dashboard.
+to open the dashboard immediately. During an interactive foreground `fill`,
+`grow`, `plot`, `batch` or `compute join`, you can also start with ordinary
+output and press Enter on an empty line to open it. `--no-tui` keeps ordinary
+output for the entire command.
 
 Operations opens first. It shows elapsed seconds per newly published member,
 members on disk, groups published, and recent deliveries. Its progress bar
@@ -199,8 +204,8 @@ to apply the filter. An empty filter shows all rows. Press `a` for the
 commands to add a worker during a fill, `b` to find plotting pools and
 `?` for keyboard help. In a foreground fill or worker, `q` hides the dashboard.
 Press Enter on an empty line in the same terminal to reopen it on the same view.
-On Linux and macOS the detach message also shows a `kill -USR1 PID` command
-you can run from another terminal to reopen the original dashboard. For
+On Linux, the on-demand and detach messages show the exact `kill -USR1 PID`
+command you can run from another terminal to open the original dashboard. For
 a separate observer, run the printed `status --tui` command. Ctrl-C in the
 plotting terminal requests a cooperative stop. In an attached view either `q` or Ctrl-C
 closes the observer. Esc backs out of details, help, or a menu and keeps
@@ -666,10 +671,12 @@ a path containing invalid UTF-8 is represented as `{"bytes_hex":"..."}`.
 The hex covers the entire native path. For example, the UTF-8 name `ÿ`
 is a string. A name consisting of the single byte `0xff` is `{"bytes_hex":"ff"}`.
 
-For a new layout, supply the farmer public key (`-f`) and exactly one Chia
-pool source. Choose a pool contract address (`-c`), a pool public key
-(`-p`), or a pool contract puzzle hash (`--pool-ph`). The plotter generates
-the seed automatically. Use `-S "$SEED"` for reproducible identities.
+To **start a new fill**, supply the farmer public key (`-f`) and exactly one
+pool identity. Choose a pool contract address (`-c`), a pool public key
+(`-p`), or a pool contract puzzle hash (`--pool-ph`). A preview needs no
+plotting keys. When you resume an existing job, it restores its keys. The
+plotter generates the seed automatically. Use `-S "$SEED"` for reproducible
+identities.
 
 ```bash
 xchplot2 fill -f "$FARMER_PK" -c "$POOL_ADDRESS" -- /disk-{a,b}/plots
@@ -1463,8 +1470,10 @@ uses its declared defaults and reports them as assumptions.
 Detection observes the CPUs and RAM available to this process, reads
 the local Chia configuration, and attempts read-only authenticated harvester
 RPCs through the installed `chia` executable. It starts no Chia services.
-Use `--chia-root DIR` and `--chia-executable FILE` when needed. The default root
-follows `CHIA_ROOT`, then `~/.chia/mainnet`. RPC detection is limited to a
+You can override the Chia data directory with `--chia-root DIR` and the
+installed CLI with `--chia-executable FILE`. With both omitted, the root
+follows `CHIA_ROOT`, then `~/.chia/mainnet`, and xchplot2 looks for the CLI
+on `PATH` and in the usual installation locations. RPC detection is limited to a
 configured loopback endpoint; missing tools, unsupported configuration or an
 offline service are reported as unavailable, not as an empty farm.
 
@@ -1643,21 +1652,39 @@ relying on a latency bound.
 
 ### Replacing an existing farm
 
-Ordinary `fill` uses available space without deleting existing plots. Add
-`--replot` to authorize replacement of eligible old plots. It inventories the
-selected farm, checks the replacement schedule and saves a private resumable
-job before retiring any source. `plan` and `fill --plan-only` preview the same
-operation without changing the farm. For an in-place replot, point the command
-at the installed Chia CLI and configuration that serve the drives. Omit the
-drive paths to use the harvester's configured plot directories.
+Ordinary `fill` uses available space and keeps existing plots. On the
+harvester, add `--replot` to replace eligible old plots in the configured
+plot directories. xchplot2 checks which files can be replaced and saves a
+resumable job before retiring them.
 
 ```bash
-xchplot2 plan --replot \
-  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia
-xchplot2 fill --replot \
-  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
-  -f "$FARMER_PK" -c "$POOL_ADDRESS"
+xchplot2 fill --replot -f "$FARMER_PK" -c "$POOL_ADDRESS"
 ```
+
+`fill` plans the replacement itself. For an optional preview, use `plan` or
+`fill --plan-only`. You can see the selected drives and files before starting.
+
+```bash
+xchplot2 plan --replot
+```
+
+| For a new local Chia replot | What happens if you leave it out |
+|---|---|
+| `--chia-executable FILE` | xchplot2 looks for the Chia CLI on `PATH`, then in the usual install locations. Set this to choose a particular installation. |
+| `--chia-root DIR` | Uses `CHIA_ROOT` if set, otherwise `.chia/mainnet` under your home directory. Set this if you keep Chia data elsewhere. |
+| Plot directories | Uses the directories in the harvester configuration. Extra paths add to the inventory. Use `--replot-source-root DIR` to choose which directories can supply old plots for replacement. |
+| `-f` and one pool identity | A preview needs neither. Supply both when starting a new job. An existing job restores its keys on resume. |
+| `--tui` | Starts with ordinary terminal output by default. Press Enter on an empty line during an interactive fill to open the dashboard. |
+
+xchplot2 searches the absolute directories on `PATH` first. On Linux it then
+checks `/usr/bin/chia`, `/usr/local/bin/chia` and `~/.local/bin/chia`.
+On Windows it checks the CLI in Chia’s
+per-user and system-wide installations. If you installed Chia in a virtual
+environment, activating it puts its CLI on `PATH`. [Chia installation locations](https://docs.chia.net/reference-client/install-and-setup/installation/#cli)
+
+A local harvester profile with configured readers supplies its own paths.
+For a Gigahorse or DrChia farm, select the matching `--farm-adapter` and
+provide its executable or use a profile with that reader configured.
 
 On a drive with too little room for the first replacement, the default can
 retire selected old plots to start. A new automatic review spreads the old
@@ -1722,7 +1749,9 @@ Inventory scans traverse subdirectories on the root's filesystem. Supply mounted
 filesystems as separate roots. Each mounted child is scanned under its own
 root regardless of the order supplied. An unlisted child mount stops the scan.
 `--discover-farm` enables configuration discovery for ordinary `plan`/`fill` or
-`plan --inventory`; `--no-discover-farm` limits a replot scan to supplied roots.
+`plan --inventory`. With `--no-discover-farm`, supply every directory that
+contains plots loaded by the selected readers. To keep farming some of those
+directories while replacing plots in others, use `--replot-source-root DIR`.
 Use `--farm-config /path/to/config.yaml /other/reader/root` to include several
 Chia-family configurations. A root names its `config/config.yaml`. The selected
 profile's adapter roots and `--chia-root` are included; otherwise discovery uses
@@ -1816,8 +1845,9 @@ are valid. Unknown files without that metadata, links, aliases and unreadable
 or changed objects stay protected. Existing PoS2 files remain part of the
 workload and are not PoS1 retirement candidates.
 
-`--farm-adapter chia|gigahorse|drchia` selects the installed reader interface;
-`--chia-executable` must name its actual executable. Each source phase captures
+`--farm-adapter chia|gigahorse|drchia` selects the installed reader interface.
+The default is Chia. If you set `--chia-executable`, use the CLI belonging
+to that reader. Each source phase captures
 and fences a coherent bounded reader registry for the selected batch. After
 construction and verification, migration refreshes source metadata before
 retirement and checks each reviewed source and target reader's loaded scope
@@ -2418,12 +2448,14 @@ Resume a direct job with `xchplot2 fill DIR`, or an exported review with
 in place of that filename after revalidation. Private state restores the keys.
 Accepted local reader paths, adapter kind and profile selection are also saved
 privately on the first destination when its metadata allowance has room.
-These defaults belong to the local host and user. Both resume forms accept
+On the same host and account, the job reuses those paths even if `PATH` or
+`CHIA_ROOT` has changed. Both resume forms accept
 explicit `--harvester`, `--farm-adapter`, `--farm-adapter-timeout-ms`,
-`--chia-root` and `--chia-executable` overrides. A public review never
-supplies a local executable. Missing defaults
-require the original explicit local selections. Compute connection options remain
-explicit. Work that needs a missing source, destination or retained scratch root
+`--chia-root` and `--chia-executable` overrides. If you start an exported
+review on a machine without saved reader settings, select its original reader
+with `--chia-executable FILE` or `--harvester FILE`. Set `--chia-root DIR`
+if its data directory differs from the default. Supply any compute connection
+options you used for the review. Work that needs a missing source, destination or retained scratch root
 waits until it returns with the same native identity. Other independent batches
 can proceed within the pending-output limit. If an unavailable drive holds a
 retained checkpoint whose scratch grants cannot be read, potentially shared

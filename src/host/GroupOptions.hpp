@@ -78,7 +78,7 @@ struct GroupOptions : GroupComputeOptions
         std::function<void(std::string)> const&)> change_plotting_pool;
     std::string command, program = "xchplot2";
     bool json = false, quiet = false, verbose = false, progress = false, report_metrics = true;
-    bool tui = false;
+    group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;
     std::chrono::steady_clock::time_point command_started = std::chrono::steady_clock::now();
     std::shared_ptr<group_grow::DashboardTerminal> dashboard;
