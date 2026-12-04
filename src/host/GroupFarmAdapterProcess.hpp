@@ -205,7 +205,7 @@ inline AdapterResult run_farm_adapter(AdapterCommand const& command, calibration
             check(!error || errno == EINTR, "cannot inspect farm adapter exit");
             if (!error && child.information.si_pid == child.pid) child.done = true;
         }
-        if (!child.done || !eof) { pollfd wait{pipe.fd[0], POLLIN | POLLHUP, 0}; (void)::poll(&wait, 1, 20); }
+        if (!child.done || !eof) { pollfd wait{eof ? -1 : pipe.fd[0], POLLIN | POLLHUP, 0}; (void)::poll(&wait, 1, 20); }
     }
     result.exit_code = child.information.si_code == CLD_EXITED ? child.information.si_status : -1;
     result.cap_kind = "linux-address-space"; result.memory_cap_bytes = cap;

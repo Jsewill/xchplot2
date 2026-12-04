@@ -564,7 +564,7 @@ inline std::string run_worker(std::filesystem::path const& plot, uint64_t sample
             { child.done = errno == ECHILD; throw std::runtime_error("cannot reap calibration worker"); }
         }
         if (child.done && eof) break;
-        pollfd descriptor{pipe.values[0], POLLIN, 0};
+        pollfd descriptor{eof ? -1 : pipe.values[0], POLLIN, 0};
         check(::poll(&descriptor, 1, int(poll_interval.count())) >= 0 || errno == EINTR, "cannot wait for calibration worker output");
     }
     if (!WIFEXITED(child.status) || WEXITSTATUS(child.status)) throw std::runtime_error("calibration worker failed: " + output);

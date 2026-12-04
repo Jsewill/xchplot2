@@ -2868,6 +2868,21 @@ def check(binary, root, reference=None, suite="all"):
     for shell in ("bash", "zsh", "fish"):
         completions = run("completions", shell).stdout
         assert "farm-adapter-timeout-ms" in completions
+        prefix = "-l " if shell == "fish" else "--"
+        assert all(prefix + name in completions for name in ("directory-only", "no-directory-only"))
+        if shell == "bash" and os.name != "nt" and shutil.which("bash"):
+            complete = completions + r'''
+COMP_WORDS=(xchplot2 "$@")
+COMP_CWORD=$#
+_xchplot2
+printf '%s\n' "${COMPREPLY[@]}"
+'''
+            for words, expected in ((["plan", "--directory-o"], ["--directory-only"]),
+                                    (["fill", "--no-directory-o"], ["--no-directory-only"]),
+                                    (["fill", "--directory-only", "--", "--directory-o"], [])):
+                answer = subprocess.run(["bash", "-s", "--", *words], input=complete, cwd=root,
+                                        text=True, capture_output=True, check=True, timeout=5)
+                assert answer.stdout.split() == expected, (words, answer.stdout)
         if shell == "fish":
             assert not re.search(r" -[ls]\s+(?:-|$)", completions, re.MULTILINE), "fish completion has an unnamed option"
     unprojected = root / "unprojected-migration.plan"
@@ -4196,7 +4211,8 @@ def check_replot_reader_discovery(run, directory, farm, reader, executable, opti
     (cwd / "chia").write_text("#!/bin/sh\n: > " + shlex.quote(str(unexpected)) + "\nexit 91\n", encoding="utf-8")
     (cwd / "chia").chmod(0o700)
     (skipped / "chia").touch(mode=0o600)
-    (installed / "chia").symlink_to(executable)
+    link = installed / "chia"
+    link.symlink_to(executable)
     home = area / "account"
     default_root = home / ".chia/mainnet"
     shutil.copytree(reader, default_root)
@@ -4212,11 +4228,25 @@ def check_replot_reader_discovery(run, directory, farm, reader, executable, opti
     assert not setup["resource_preparation"]["missing"], setup
     route, = json.loads(profile.read_text(encoding="utf-8"))["farm_adapters"]["routes"]
     assert Path(route["root"]) == default_root and Path(route["executable"]) == executable, route
+    linked_profile = area / "explicit profile.json"
+    preview("plan", "--chia-root", "~/.chia/mainnet", "--chia-executable", link, "--save-profile", linked_profile)
+    explicit_route, = json.loads(linked_profile.read_text(encoding="utf-8"))["farm_adapters"]["routes"]
+    assert explicit_route == route, explicit_route
+    link.unlink()
+    link.symlink_to(cwd / "chia")
+    try:
+        review = json.loads(preview("fill", "--plan-only", "--harvester", linked_profile).stdout)
+        assert review["feasible"] and review["selected_source_files"] == 1 and not unexpected.exists(), review
+    finally:
+        link.unlink()
+        link.symlink_to(executable)
     missing = area / "missing"
     cases = [
         ((), {"CHIA_ROOT": str(reader), "HOME": str(missing)}),
         (("--chia-root", reader), {"CHIA_ROOT": str(missing)}),
         (("--chia-executable", executable), {"CHIA_ROOT": str(reader), "PATH": str(cwd)}),
+        (("--chia-executable", link), {"CHIA_ROOT": str(reader), "PATH": str(cwd)}),
+        (("--chia-root", "~/.chia/mainnet"), {"CHIA_ROOT": str(missing)}),
         (("--harvester", profile), {"CHIA_ROOT": str(missing), "PATH": str(cwd)}),
     ]
     for args, overrides in cases:
@@ -4225,6 +4255,7 @@ def check_replot_reader_discovery(run, directory, farm, reader, executable, opti
     for flag in ("--chia-root", "--chia-executable"):
         failed = preview("plan", flag, missing, code=2)
         assert str(missing) in failed.stderr, failed.stderr
+        assert flag in preview("plan", flag, "", code=2).stderr
     custom = preview("plan", "--farm-adapter", "gigahorse", "--harvester", "local", PATH=str(cwd), code=2)
     assert "--chia-executable" in custom.stderr and not unexpected.exists(), custom.stderr
 
