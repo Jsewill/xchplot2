@@ -560,14 +560,18 @@ inline ProcessResult run_chia(std::filesystem::path const& executable, std::file
 #ifdef _WIN32
     HANDLE read = nullptr, write = nullptr; SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
     if (!::CreatePipe(&read, &write, &attributes, 0)) return result;
-    ::SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0);
+    if (!::SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0))
+    { ::CloseHandle(read); ::CloseHandle(write); return result; }
+    HANDLE input = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &attributes, OPEN_EXISTING, 0, nullptr);
+    if (input == INVALID_HANDLE_VALUE) { ::CloseHandle(read); ::CloseHandle(write); return result; }
     std::wstring command = windows_argument(executable.wstring()) + L" --root-path " + windows_argument(root.wstring()) + L" rpc harvester ";
     for (char const* c = endpoint; *c; ++c) command += wchar_t(*c);
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.dwFlags = STARTF_USESTDHANDLES;
-    startup.hStdOutput = write; startup.hStdError = write; startup.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = write; startup.hStdError = write; startup.hStdInput = input;
     PROCESS_INFORMATION process{};
     result.started = ::CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
-    ::CloseHandle(write);
+    ::CloseHandle(input); ::CloseHandle(write);
     if (!result.started) { ::CloseHandle(read); return result; }
     bool done = false;
     for (;;)
@@ -583,56 +587,83 @@ inline ProcessResult run_chia(std::filesystem::path const& executable, std::file
                 result.output.append(buffer, count); continue;
             }
         }
-        done = ::WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0;
         if (done) break;
+        auto const state = ::WaitForSingleObject(process.hProcess, 0);
+        // A final write can land between PeekNamedPipe and process exit.
+        if (state == WAIT_OBJECT_0) { done = true; continue; }
+        if (state != WAIT_TIMEOUT) break;
         ::WaitForSingleObject(process.hProcess, 20);
     }
     if (!done) { ::TerminateProcess(process.hProcess, 1); ::WaitForSingleObject(process.hProcess, INFINITE); }
     DWORD code = 0; if (::GetExitCodeProcess(process.hProcess, &code)) result.exit_code = int(code);
     ::CloseHandle(process.hThread); ::CloseHandle(process.hProcess); ::CloseHandle(read);
 #else
-    int descriptors[2]; if (::pipe(descriptors)) return result;
-    ::fcntl(descriptors[0], F_SETFD, FD_CLOEXEC); ::fcntl(descriptors[1], F_SETFD, FD_CLOEXEC);
+    struct Pipe
+    {
+        int fd[2]{-1, -1};
+        ~Pipe() { for (int value : fd) if (value >= 0) ::close(value); }
+    } pipe;
+#ifdef __linux__
+    if (::pipe2(pipe.fd, O_CLOEXEC)) return result;
+#else
+    if (::pipe(pipe.fd)) return result;
+    for (int value : pipe.fd) if (::fcntl(value, F_SETFD, FD_CLOEXEC) < 0) return result;
+#endif
+    for (int& fd : pipe.fd) if (fd <= STDERR_FILENO)
+    {
+        int const moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (moved < 0) return result;
+        ::close(fd); fd = moved;
+    }
+    if (::fcntl(pipe.fd[0], F_SETFL, O_NONBLOCK) < 0) return result;
     posix_spawn_file_actions_t actions;
-    if (::posix_spawn_file_actions_init(&actions)) { ::close(descriptors[0]); ::close(descriptors[1]); return result; }
-    int error = ::posix_spawn_file_actions_adddup2(&actions, descriptors[1], STDOUT_FILENO);
-    if (!error) error = ::posix_spawn_file_actions_adddup2(&actions, descriptors[1], STDERR_FILENO);
-    if (!error) error = ::posix_spawn_file_actions_addclose(&actions, descriptors[0]);
-    if (!error) error = ::posix_spawn_file_actions_addclose(&actions, descriptors[1]);
+    if (::posix_spawn_file_actions_init(&actions)) return result;
+    int error = ::posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (!error) error = ::posix_spawn_file_actions_adddup2(&actions, pipe.fd[1], STDOUT_FILENO);
+    if (!error) error = ::posix_spawn_file_actions_adddup2(&actions, pipe.fd[1], STDERR_FILENO);
+    if (!error) error = ::posix_spawn_file_actions_addclose(&actions, pipe.fd[0]);
+    if (!error) error = ::posix_spawn_file_actions_addclose(&actions, pipe.fd[1]);
     std::vector<std::string> arguments{executable.string(), "--root-path", root.string(), "rpc", "harvester", endpoint};
     std::vector<char*> argv; for (auto& argument : arguments) argv.push_back(argument.data()); argv.push_back(nullptr);
     pid_t child = 0;
     if (!error) error = ::posix_spawnp(&child, argv.front(), &actions, nullptr, argv.data(), environ);
-    ::posix_spawn_file_actions_destroy(&actions); ::close(descriptors[1]);
-    if (error) { ::close(descriptors[0]); return result; }
-    result.started = true; ::fcntl(descriptors[0], F_SETFL, O_NONBLOCK);
+    ::posix_spawn_file_actions_destroy(&actions); ::close(pipe.fd[1]); pipe.fd[1] = -1;
+    if (error) return result;
+    result.started = true;
     int status = 0; bool done = false, eof = false;
     for (;;)
     {
         if (std::chrono::steady_clock::now() >= deadline) { result.timed_out = true; break; }
-        char buffer[4096]; auto const count = ::read(descriptors[0], buffer, sizeof(buffer));
+        char buffer[4096]; auto const count = ::read(pipe.fd[0], buffer, sizeof(buffer));
         if (count > 0)
         {
             if (uint64_t(count) > limit - result.output.size()) { result.limit_exceeded = true; break; }
             result.output.append(buffer, size_t(count)); continue;
         }
         if (!count) eof = true;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
         if (!done)
         {
             auto const waited = ::waitpid(child, &status, WNOHANG);
             if (waited == child) done = true;
-            else if (waited < 0 && errno != EINTR) break;
+            else if (waited < 0 && errno != EINTR)
+            {
+                // An automatically reaped child no longer belongs to us.
+                if (errno == ECHILD) return result;
+                break;
+            }
         }
         if (done && eof) break;
-        pollfd descriptor{descriptors[0], POLLIN, 0}; ::poll(&descriptor, 1, 20);
+        pollfd descriptor{eof ? -1 : pipe.fd[0], POLLIN, 0}; ::poll(&descriptor, 1, 20);
     }
     if (!done)
     {
         ::kill(child, SIGKILL);
-        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+        pid_t waited;
+        do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+        if (waited != child) return result;
     }
     if (WIFEXITED(status)) result.exit_code = WEXITSTATUS(status);
-    ::close(descriptors[0]);
 #endif
     return result;
 }
@@ -969,7 +1000,7 @@ inline std::filesystem::path chia_root(std::filesystem::path supplied)
     if (supplied.empty() && configured && *configured) supplied = configured;
     if (supplied.empty() && home && *home) supplied = std::filesystem::path(home) / ".chia/mainnet";
     auto part = supplied.begin();
-    if (home && part != supplied.end() && *part == "~")
+    if (home && *home && part != supplied.end() && *part == "~")
     {
         std::filesystem::path expanded(home);
         while (++part != supplied.end()) expanded /= *part;

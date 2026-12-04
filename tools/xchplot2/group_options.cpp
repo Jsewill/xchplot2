@@ -632,8 +632,20 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 group_grow::farm::inventory_detail::bounded_text(group_grow::file_io::path_text(binding.first));
                 group_grow::farm::inventory_detail::bounded_text(group_grow::file_io::path_text(binding.second));
             }
-            else if (key == "--chia-root") { result.chia_root = path(value); result.chia_root_set = true; }
-            else if (key == "--chia-executable") { result.chia_executable = path(value); result.chia_executable_set = true; }
+            else if (key == "--chia-root")
+            {
+                require(!value.empty(), "--chia-root requires a directory");
+                result.chia_root = group_grow::profile_detail::chia_root(group_grow::file_io::native_path(value));
+                result.chia_root_set = true;
+            }
+            else if (key == "--chia-executable")
+            {
+                require(!value.empty(), "--chia-executable requires a file");
+                // Pin the selected installation just as PATH discovery does. A
+                // saved migration subsequently reopens that exact reader.
+                result.chia_executable = group_grow::file_io::resolved_path(path(value));
+                result.chia_executable_set = true;
+            }
             else if (key == "--relocate")
             {
                 require(i + 1 < argc, "--relocate requires OLD and NEW paths");

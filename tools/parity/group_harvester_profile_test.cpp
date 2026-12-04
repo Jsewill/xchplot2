@@ -144,7 +144,13 @@ int fake_chia(int argc, char** argv)
 #endif
     if (fs::exists(root / "slow")) std::this_thread::sleep_for(std::chrono::seconds(5));
     if (fs::exists(root / "fail")) return 31;
-    if (std::string_view(argv[5]) == "get_version") std::cout << "{\"success\":true,\"version\":\"fixture-development\"}";
+    if (std::string_view(argv[5]) == "probe_stdio")
+    {
+        if (std::cin.get() != std::char_traits<char>::eof()) return 35;
+        std::cout << "stdout" << std::flush;
+        std::cerr << "stderr";
+    }
+    else if (std::string_view(argv[5]) == "get_version") std::cout << "{\"success\":true,\"version\":\"fixture-development\"}";
     else if (std::string_view(argv[5]) == "get_plots")
     {
         std::ifstream input(root / "rpc.json", std::ios::binary); if (!input) return 32;
@@ -386,6 +392,50 @@ void process_tests(fs::path const& executable)
     windows_chia_installations(root);
 #endif
     auto const config_path = root / "config/config.yaml";
+    // A reader probe must not consume the plotting command's input, even
+    // when the command's own output streams were closed before launch.
+    write(root / "operator-input", "x");
+    auto probe_stdio = [&] {
+        auto result = profile_detail::run_chia(executable, root, "probe_stdio", std::chrono::seconds(5), 1024);
+        return result.exit_code == 0 && result.output == "stdoutstderr";
+    };
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), nullptr, TRUE};
+    auto input = ::CreateFileW((root / "operator-input").c_str(), GENERIC_READ, FILE_SHARE_READ,
+        &attributes, OPEN_EXISTING, 0, nullptr);
+    auto saved = ::GetStdHandle(STD_INPUT_HANDLE);
+    check(input != INVALID_HANDLE_VALUE && ::SetStdHandle(STD_INPUT_HANDLE, input), "cannot set probe input");
+    bool const captured = probe_stdio();
+    ::SetStdHandle(STD_INPUT_HANDLE, saved); ::CloseHandle(input);
+    check(captured, "reader inherited the operator's input or lost output");
+#else
+    auto const child = ::fork();
+    check(child >= 0, "cannot start redirected reader fixture");
+    if (!child)
+    {
+        int input = ::open((root / "operator-input").c_str(), O_RDONLY);
+        if (input < 0 || ::dup2(input, STDIN_FILENO) < 0) ::_exit(1);
+        if (input != STDIN_FILENO) ::close(input);
+        ::close(STDOUT_FILENO); ::close(STDERR_FILENO);
+        ::_exit(probe_stdio() ? 0 : 1);
+    }
+    int status;
+    pid_t waited;
+    do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    check(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "reader inherited the operator's input or lost output");
+    struct sigaction ignore{}, previous{};
+    ignore.sa_handler = SIG_IGN; ::sigemptyset(&ignore.sa_mask);
+    check(!::sigaction(SIGCHLD, &ignore, &previous), "cannot set automatic child reaping");
+    auto reaped = profile_detail::run_chia(executable, root, "get_version", std::chrono::seconds(5), 1024);
+    check(!::sigaction(SIGCHLD, &previous, nullptr), "cannot restore child reaping");
+    check(reaped.started && !reaped.timed_out && reaped.exit_code == -1,
+        "reader reported success without observing its exit status");
+#endif
+    std::string const response = std::string(32768, ' ') + "{\"success\":true}";
+    write(root / "rpc.json", response);
+    auto complete = profile_detail::run_chia(executable, root, "get_plots", std::chrono::seconds(5), response.size());
+    check(complete.exit_code == 0 && complete.output == response, "reader lost the final bytes at process exit");
     std::string const local = "self_hostname: localhost\nharvester:\n  num_threads: 30\n";
     std::string const inventory = "{\"success\":true,\"plots\":[{\"size\":32},{\"size\":130,\"group_size\":25},{\"size\":131,\"group_size\":7}],\"failed_to_open_filenames\":[\"private/path\"],\"not_found_filenames\":[\"no-key\"]}";
     write(config_path, local); write(root / "rpc.json", inventory);
